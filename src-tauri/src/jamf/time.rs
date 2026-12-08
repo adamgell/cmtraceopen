@@ -1,8 +1,9 @@
 //! Timestamp normalization for the JAMF log parsers.
 
+use cmtraceopen_parser::timestamp::earlier_local_offset;
 use jiff::{
     civil::DateTime,
-    tz::{AmbiguousOffset, Offset, TimeZone},
+    tz::{Offset, TimeZone},
     Timestamp,
 };
 
@@ -22,11 +23,10 @@ use jiff::{
 ///   occurred locally, so fall back to interpreting it as UTC rather than
 ///   inventing a nearby instant and silently misreporting it.
 pub fn local_naive_to_utc(naive: DateTime) -> Option<Timestamp> {
-    let local = TimeZone::system().to_ambiguous_timestamp(naive);
-    match local.offset() {
-        AmbiguousOffset::Gap { .. } => Offset::UTC.to_timestamp(naive).ok(),
-        _ => local.earlier().ok(),
-    }
+    earlier_local_offset(&TimeZone::system(), naive)
+        .unwrap_or(Offset::UTC)
+        .to_timestamp(naive)
+        .ok()
 }
 
 #[cfg(test)]

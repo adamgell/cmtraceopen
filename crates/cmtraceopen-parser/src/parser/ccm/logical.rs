@@ -633,7 +633,7 @@ fn build_utc_timestamp(
 
 fn local_earlier(naive: jiff::civil::DateTime) -> Option<jiff::Timestamp> {
     let zone = TimeZone::system();
-    match crate::parser::local_clock_offset(&zone, naive) {
+    match crate::timestamp::local_clock_offset(&zone, naive) {
         AmbiguousOffset::Unambiguous { offset } => offset.to_timestamp(naive).ok(),
         AmbiguousOffset::Fold { before, .. } => before.to_timestamp(naive).ok(),
         AmbiguousOffset::Gap { after, .. } if crate::parser::BROWSER_LOCAL_CLOCK => {

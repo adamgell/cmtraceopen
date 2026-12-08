@@ -1,7 +1,7 @@
 use crate::models::log_entry::LogEntry;
-use cmtraceopen_parser::timestamp::{epoch_millis, rfc3339_millis};
+use cmtraceopen_parser::timestamp::{earlier_local_offset, epoch_millis, rfc3339_millis};
 use jiff::civil::{Date, DateTime};
-use jiff::tz::{AmbiguousOffset, TimeZone};
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
 /// The types of filter clause operations.
@@ -229,11 +229,10 @@ fn parse_filter_timestamp_millis(value: &str) -> Result<i64, crate::error::AppEr
 /// Falls back to the earlier candidate when the wall-clock instant is
 /// ambiguous (DST fall-back) and returns `None` for nonexistent times.
 fn naive_to_local_millis(naive: DateTime) -> Option<i64> {
-    let candidate = TimeZone::system().to_ambiguous_timestamp(naive);
-    if matches!(candidate.offset(), AmbiguousOffset::Gap { .. }) {
-        return None;
-    }
-    candidate.earlier().ok().map(epoch_millis)
+    earlier_local_offset(&TimeZone::system(), naive)?
+        .to_timestamp(naive)
+        .ok()
+        .map(epoch_millis)
 }
 
 fn invalid_timestamp_filter_value(value: &str) -> crate::error::AppError {
