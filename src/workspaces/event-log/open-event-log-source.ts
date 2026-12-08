@@ -1,6 +1,6 @@
 import { expandEventLogSources } from "../../lib/commands";
 import type { LogSource } from "../../types/log";
-import { useEvtxStore } from "./evtx-store";
+import { type EventLogSourceOpenOperation, useEvtxStore } from "./evtx-store";
 import type {
   EventLogSourceCoverage,
   EventLogSourceManifest,
@@ -18,22 +18,12 @@ export type EventLogOpenSource =
 const MAX_COVERAGE_DETAILS = 3;
 const MAX_DIAGNOSTIC_FIELD_LENGTH = 160;
 
-interface SourceOpenOperation {
-  loadGeneration: number;
-}
-
-function beginSourceOpen(): SourceOpenOperation {
-  return {
-    loadGeneration: useEvtxStore.getState().supersedePendingLoad(),
-  };
-}
-
-function isCurrentSourceOpen(operation: SourceOpenOperation): boolean {
+function isCurrentSourceOpen(operation: EventLogSourceOpenOperation): boolean {
   return useEvtxStore.getState().loadGeneration === operation.loadGeneration;
 }
 
 function startSourceLoad(
-  operation: SourceOpenOperation,
+  operation: EventLogSourceOpenOperation,
   load: () => Promise<void>,
 ): Promise<void> {
   const pending = load();
@@ -45,7 +35,7 @@ function startSourceLoad(
 
 async function expandCurrentSource(
   sources: EventLogSourceSelection[],
-  operation: SourceOpenOperation,
+  operation: EventLogSourceOpenOperation,
 ): Promise<EventLogSourceManifest | null> {
   const manifest = await expandEventLogSources(sources);
   return isCurrentSourceOpen(operation) ? manifest : null;
@@ -87,7 +77,7 @@ function requireManifestEntries(
 export async function openEventLogSources(
   sources: EventLogSourceSelection[],
 ): Promise<void> {
-  const operation = beginSourceOpen();
+  const operation = useEvtxStore.getState().beginSourceOpen();
   try {
     const manifest = await expandCurrentSource(sources, operation);
     if (!manifest) return;
@@ -101,12 +91,14 @@ export async function openEventLogSources(
       .getState()
       .setLoadError(error instanceof Error ? error.message : String(error));
     throw error;
+  } finally {
+    operation.finish();
   }
 }
 
 /** Open a single source while preserving known-source folder discovery. */
 export async function openEventLogSource(source: EventLogOpenSource): Promise<void> {
-  const operation = beginSourceOpen();
+  const operation = useEvtxStore.getState().beginSourceOpen();
 
   try {
     if (
@@ -158,5 +150,7 @@ export async function openEventLogSource(source: EventLogOpenSource): Promise<vo
       .getState()
       .setLoadError(error instanceof Error ? error.message : String(error));
     throw error;
+  } finally {
+    operation.finish();
   }
 }

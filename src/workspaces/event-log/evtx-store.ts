@@ -727,6 +727,11 @@ function snapshotFilterInputs(
   };
 }
 
+export interface EventLogSourceOpenOperation {
+  loadGeneration: number;
+  finish: () => void;
+}
+
 interface EvtxState {
   records: EvtxRecord[];
   channels: EvtxChannelInfo[];
@@ -770,7 +775,7 @@ loadGeneration: number;
   tailRequestId: string | null;
   tailChannels: Set<string>;
   tailCoverageGaps: string[];
-  supersedePendingLoad: () => number;
+  beginSourceOpen: () => EventLogSourceOpenOperation;
   parseFiles: (paths: string[]) => Promise<void>;
   parseManifest: (manifest: EventLogSourceManifest) => Promise<void>;
   enumerateChannels: () => Promise<void>;
@@ -884,6 +889,28 @@ function applyParseResult(
 export const useEvtxStore = create<EvtxState>()((set, get) => {
   let refreshScheduled = false;
   let refreshRequested = false;
+  let pendingSourceOpenGeneration: number | null = null;
+
+  const supersedePendingLoad = (generation: number) => {
+    const state = get();
+    if (!state.isLoading || activeRefetchRequestId === activeRequestId) {
+      set({ loadGeneration: generation });
+      return;
+    }
+
+    // Retire the old load before notifying subscribers that may start a new one.
+    automaticLoad = null;
+    refreshRequested = false;
+    cancelAllPendingStreams();
+    activeRequestIds.clear();
+    set({
+      loadGeneration: generation,
+      isLoading: false,
+      loadingChannel: null,
+      loadingProgress: null,
+    });
+  };
+
   const refreshBeforeLoad = () => {
     refreshRequested = true;
     if (refreshScheduled) return;
@@ -892,7 +919,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       refreshScheduled = false;
       if (!refreshRequested) return;
       const state = get();
-      if (state.isLoading) return;
+      if (state.isLoading || pendingSourceOpenGeneration === state.loadGeneration) return;
       if (state.sourceMode === "live" && state.loadedChannels.size > 0) {
         refreshRequested = false;
         void state.refreshLoadedChannels();
@@ -937,26 +964,18 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   tailRequestId: null,
   tailChannels: new Set<string>(),
   tailCoverageGaps: [],
-  supersedePendingLoad: () => {
-    const state = get();
-    const generation = state.loadGeneration + 1;
-    if (!state.isLoading || activeRefetchRequestId === activeRequestId) {
-      set({ loadGeneration: generation });
-      return generation;
-    }
-
-    // Retire the old load before notifying subscribers that may start a new one.
-    automaticLoad = null;
-    refreshRequested = false;
-    cancelAllPendingStreams();
-    activeRequestIds.clear();
-    set({
+  beginSourceOpen: () => {
+    const generation = get().loadGeneration + 1;
+    pendingSourceOpenGeneration = generation;
+    supersedePendingLoad(generation);
+    return {
       loadGeneration: generation,
-      isLoading: false,
-      loadingChannel: null,
-      loadingProgress: null,
-    });
-    return generation;
+      finish: () => {
+        if (pendingSourceOpenGeneration !== generation) return;
+        pendingSourceOpenGeneration = null;
+        if (generation === get().loadGeneration && refreshRequested) refreshBeforeLoad();
+      },
+    };
   },
   parseFiles: async (paths) => {
     const previousTimeWindow = get().timeWindow;
@@ -1318,7 +1337,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     await get().enumerateChannels();
   },
   enumerateRemoteChannels: async (machine) => {
-    get().supersedePendingLoad();
+    supersedePendingLoad(get().loadGeneration + 1);
     beginRequest();
     set({
       remoteMachine: null,

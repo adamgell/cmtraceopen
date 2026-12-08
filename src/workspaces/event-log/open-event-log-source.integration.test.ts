@@ -323,6 +323,106 @@ describe("source-open integration", () => {
     expect(settledState.loadError).toBe("expansion unavailable");
   });
 
+  it.each(["succeeds", "fails"] as const)(
+    "defers a queued live refresh while folder expansion is pending and %s",
+    async (outcome) => {
+      const completeStream = listeners.get("evtx-record-stream-complete");
+      if (!completeStream) throw new Error("Missing live query completion listener");
+
+      const source = { kind: "folder", path: "/logs/newer" } as const;
+      const newerManifest = manifest("/logs/newer/Application.evtx");
+      const expansion = deferred<EventLogSourceManifest>();
+      const refetchReply = deferred<EvtxParseResult>();
+      const liveResult: EvtxParseResult = {
+        records: [],
+        channels: [{ name: "Application", eventCount: 0, sourceType: "live" }],
+        totalRecords: 0,
+        parseErrors: 0,
+        errorMessages: [],
+      };
+      const finishLiveQuery = (requestId: string) =>
+        completeStream({
+          payload: { channel: "Application", requestId, sequenceCount: 0, totalRecords: 0 },
+        });
+
+      useEvtxStore.setState({
+        channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+        sourceMode: "live",
+        loadedChannels: new Set(["Application"]),
+      });
+      expandEventLogSources.mockReturnValueOnce(expansion.promise);
+      invoke
+        .mockReturnValueOnce(refetchReply.promise)
+        .mockImplementation((command: string, args: { requestId: string }) => {
+          if (command === "evtx_query_channels") {
+            finishLiveQuery(args.requestId);
+            return Promise.resolve(liveResult);
+          }
+          if (command === "evtx_parse_manifest") {
+            return Promise.resolve(parseResult(record("Application")));
+          }
+          throw new Error(`Unexpected command: ${command}`);
+        });
+
+      const refetch = useEvtxStore.getState().refreshLoadedChannels();
+      expect(invoke).toHaveBeenCalledWith(
+        "evtx_query_channels",
+        expect.objectContaining({ channels: ["Application"], requestId: expect.any(String) }),
+      );
+      const { requestId } = invoke.mock.calls[0][1];
+      useEvtxStore.getState().setFilterEventIds("1000");
+      const folderResult = (
+        outcome === "succeeds" ? openEventLogSources([source]) : openEventLogSource(source)
+      ).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(expandEventLogSources).toHaveBeenCalledWith([source]);
+
+      finishLiveQuery(requestId);
+      refetchReply.resolve(liveResult);
+      await refetch;
+      const liveQueryCountWhileExpanding = invoke.mock.calls.filter(
+        ([command]) => command === "evtx_query_channels",
+      ).length;
+      const stateWhileExpanding = useEvtxStore.getState();
+
+      const expansionError = new Error("expansion unavailable");
+      if (outcome === "succeeds") expansion.resolve(newerManifest);
+      else expansion.reject(expansionError);
+      const openError = await folderResult;
+
+      expect(liveQueryCountWhileExpanding).toBe(1);
+      expect(stateWhileExpanding.channels).toEqual(liveResult.channels);
+      expect(stateWhileExpanding.loadedChannels).toEqual(new Set(["Application"]));
+
+      if (outcome === "succeeds") {
+        expect(openError).toBeNull();
+        expect(invoke).toHaveBeenCalledTimes(2);
+        expect(invoke).toHaveBeenNthCalledWith(2, "evtx_parse_manifest", {
+          manifest: newerManifest,
+        });
+        expect(useEvtxStore.getState().sourceMode).toBe("files");
+        expect(useEvtxStore.getState().sourceManifest).toEqual(newerManifest);
+      } else {
+        expect(openError).toEqual(expansionError);
+        await vi.waitFor(() =>
+          expect(invoke).toHaveBeenNthCalledWith(
+            2,
+            "evtx_query_channels",
+            expect.objectContaining({
+              channels: ["Application"],
+              filter: expect.objectContaining({
+                eventIds: [{ kind: "single", id: 1000 }],
+                eventIdMode: "include",
+              }),
+            }),
+          ),
+        );
+      }
+    },
+  );
+
   it("keeps stable live data and tailing when a new expansion fails", async () => {
     const existingRecord = record("Application");
     useEvtxStore.setState({
