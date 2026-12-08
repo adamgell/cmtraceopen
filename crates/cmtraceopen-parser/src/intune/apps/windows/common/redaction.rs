@@ -889,7 +889,22 @@ pub fn redact_text(value: &str) -> String {
     if value.len() > MAX_REDACTION_INPUT_BYTES {
         return REMOVED_OVERSIZE.to_owned();
     }
-    let masked = security_event_field_re().replace_all(value, |caps: &regex::Captures<'_>| {
+    let masked = secret_token_re().replace_all(value, |caps: &regex::Captures<'_>| {
+        let token = caps
+            .get(0)
+            .expect("secret token lookalike capture must include the full match")
+            .as_str();
+        if is_redaction_token(token) {
+            token.to_owned()
+        } else {
+            stable_token("secret", token)
+        }
+    });
+    let masked = upn_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
+        stable_token("upn", &caps[0])
+    });
+    // Keep UPNs comparable across rendered Security labels and existing account labels.
+    let masked = security_event_field_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
         let field_value = &caps["value"];
         let inner = field_value.trim_end();
         let absent_address =
@@ -905,20 +920,6 @@ pub fn redact_text(value: &str) -> String {
         let token =
             preserve_token_mask_tail(inner, kind).unwrap_or_else(|| stable_token(kind, inner));
         format!("{}{token}{}", &caps["label"], &field_value[inner.len()..])
-    });
-    let masked = secret_token_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        let token = caps
-            .get(0)
-            .expect("secret token lookalike capture must include the full match")
-            .as_str();
-        if is_redaction_token(token) {
-            token.to_owned()
-        } else {
-            stable_token("secret", token)
-        }
-    });
-    let masked = upn_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        stable_token("upn", &caps[0])
     });
     let masked = user_path_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
         // Trailing whitespace is not part of the profile name; keeping it out
@@ -1202,6 +1203,32 @@ mod tests {
         assert!(masked.contains("\tNetwork Account Name:\t-\r\n"));
         assert!(masked
             .contains("\tNetwork Account Domain:\t\r\n\tAuthentication Package:\tNegotiate\r\n"));
+        assert_eq!(super::redact_text(&masked), masked);
+    }
+
+    #[test]
+    fn security_logon_labels_use_the_existing_upn_token() {
+        let upn = "jane.doe@example.invalid";
+        let ordinary = super::redact_text(&format!("UserName: {upn}"));
+        let token = ordinary.strip_prefix("UserName: ").unwrap();
+        assert!(token.starts_with("[upn:"));
+
+        let message = format!(
+            "Account Name:\t{upn} (aka CONTOSO\\jsmith.adm)\r\nLogon Type:\t9\r\nNetwork Account Name:\t{upn}\r\nAuthentication Package:\tNegotiate"
+        );
+        let masked = super::redact_text(&message);
+        assert!(
+            masked.contains(&format!("Account Name:\t{token} [account:")),
+            "{masked}"
+        );
+        assert!(
+            masked.contains(&format!("Network Account Name:\t{token}\r\n")),
+            "{masked}"
+        );
+        assert!(masked.contains("\r\nLogon Type:\t9\r\n"));
+        assert!(masked.ends_with("\r\nAuthentication Package:\tNegotiate"));
+        assert!(!masked.contains(upn));
+        assert!(!masked.contains("jsmith.adm"));
         assert_eq!(super::redact_text(&masked), masked);
     }
 
