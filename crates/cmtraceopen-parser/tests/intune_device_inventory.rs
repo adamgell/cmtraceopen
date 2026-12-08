@@ -206,24 +206,33 @@ fn a_device_inventory_selection_without_a_dialect_degrades_instead_of_panicking(
 
 #[test]
 fn detects_rotation_failure_from_exception_evidence_without_the_literal_wording() {
-    // The producer's rotation wording is not a fixed string. A .NET exception
-    // beneath an ISO-8601 header is sufficient evidence on its own.
-    let other_wording = "2026-07-30T13:05:01.1234567-04:00 Could not roll the inventory log over.\nSystem.UnauthorizedAccessException: Access to the path is denied.\n   at Synthetic.Inventory.Rotate()";
-
-    for path in ["unrelated.log", "IntuneDeviceInventory.log"] {
-        assert_eq!(
-            detect_dialect(path, other_wording),
-            Some(DeviceInventoryLogDialect::RotationFailure)
+    for exception_type in ["System.UnauthorizedAccessException", "System.Exception"] {
+        let other_wording = format!(
+            "2026-07-30T13:05:01.1234567-04:00 Could not roll the inventory log over.\n{exception_type}: Access to the path is denied.\n   at Synthetic.Inventory.Rotate()"
         );
 
-        let (result, selection) =
-            parse_with_dispatcher(other_wording, path, other_wording.len() as u64);
-        assert_eq!(selection.parser, ParserKind::IntuneDeviceInventory);
-        assert_eq!(
-            selection.specialization,
-            Some(ParserSpecialization::IntuneDeviceInventoryRotationFailure)
-        );
-        assert_eq!(result.entries[0].severity, Severity::Error);
+        for path in ["unrelated.log", "IntuneDeviceInventory.log"] {
+            assert_eq!(
+                detect_dialect(path, &other_wording),
+                Some(DeviceInventoryLogDialect::RotationFailure),
+                "{exception_type} should identify the rotation failure for {path}"
+            );
+
+            let (result, selection) =
+                parse_with_dispatcher(&other_wording, path, other_wording.len() as u64);
+            assert_eq!(selection.parser, ParserKind::IntuneDeviceInventory);
+            assert_eq!(
+                selection.specialization,
+                Some(ParserSpecialization::IntuneDeviceInventoryRotationFailure)
+            );
+            assert_eq!(selection.record_framing, RecordFraming::LogicalRecord);
+            assert_eq!(result.entries.len(), 1);
+            let entry = &result.entries[0];
+            assert_eq!(entry.severity, Severity::Error);
+            assert_eq!(entry.format, LogFormat::Timestamped);
+            assert!(entry.timestamp.is_some());
+            assert_eq!(entry.timezone_offset, Some(-240));
+        }
     }
 }
 

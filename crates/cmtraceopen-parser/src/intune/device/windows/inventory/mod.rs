@@ -459,8 +459,10 @@ fn looks_like_dotnet_exception(line: &str) -> bool {
 fn dotnet_exception_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*Exception\b")
-            .expect("Device Inventory .NET exception regex must compile")
+        Regex::new(
+            r"^(?:System\.Exception|(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*Exception)\b",
+        )
+        .expect("Device Inventory .NET exception regex must compile")
     })
 }
 
