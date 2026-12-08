@@ -919,7 +919,11 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   };
 
   const discardSourceOpenRefresh = () => {
-    if (pendingSourceOpenGeneration !== get().loadGeneration) return;
+    const generation = get().loadGeneration;
+    if (
+      pendingSourceOpenGeneration !== generation &&
+      sourceOpenErrorGeneration !== generation
+    ) return;
     pendingSourceOpenGeneration = null;
     discardQueuedRefresh();
   };

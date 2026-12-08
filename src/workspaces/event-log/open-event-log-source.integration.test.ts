@@ -288,7 +288,12 @@ describe("source-open integration", () => {
     },
   );
 
-  it("uses the latest criteria once when enumeration supersedes a pending folder", async () => {
+  it.each([
+    ["local", "pending"],
+    ["local", "rejected"],
+    ["remote", "pending"],
+    ["remote", "rejected"],
+  ] as const)("uses the latest criteria once when %s enumeration supersedes a %s folder", async (target, folderState) => {
     const completeStream = listeners.get("evtx-record-stream-complete");
     if (!completeStream) throw new Error("Missing live query completion listener");
 
@@ -312,15 +317,24 @@ describe("source-open integration", () => {
       sourceMode: "live",
       loadedChannels: new Set(["Application"]),
     });
+    const enumerateCommand = target === "local"
+      ? "evtx_enumerate_channels"
+      : "evtx_enumerate_remote_channels";
+    const currentQueryCommand = target === "local"
+      ? "evtx_query_channels"
+      : "evtx_query_remote_channels";
+    const enumerate = () => target === "local"
+      ? useEvtxStore.getState().enumerateLocalChannels()
+      : useEvtxStore.getState().enumerateRemoteChannels("REMOTE");
     expandEventLogSources.mockReturnValueOnce(expansion.promise);
     invoke.mockImplementation(
       (command: string, args: { channels: string[]; requestId: string }) => {
-        if (command === "evtx_enumerate_channels") {
+        if (command === enumerateCommand) {
           return Promise.resolve([
             { name: "Security", eventCount: 0, sourceType: "live", enabledState: "enabled" },
           ]);
         }
-        if (command === "evtx_query_channels") {
+        if (command === "evtx_query_channels" || command === currentQueryCommand) {
           const [channel] = args.channels;
           if (channel === "Application") return refetchReply.promise;
           finishLiveQuery(channel, args.requestId);
@@ -336,31 +350,47 @@ describe("source-open integration", () => {
     const refetch = useEvtxStore.getState().refreshLoadedChannels();
     const { requestId } = invoke.mock.calls[0][1];
     useEvtxStore.getState().setFilterEventIds("1000");
-    const olderOpen = openEventLogSource({ kind: "folder", path: "/logs/older" });
+    const olderResult = openEventLogSource({ kind: "folder", path: "/logs/older" }).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    const expansionError = new Error("expansion unavailable");
+    let enumeration: Promise<void> | undefined;
+    if (folderState === "rejected") {
+      expansion.reject(expansionError);
+      expect(await olderResult).toEqual(expansionError);
+      expect(useEvtxStore.getState().isLoading).toBe(true);
+      enumeration = enumerate();
+      expect(invoke.mock.calls.map(([command]) => command)).toContain(enumerateCommand);
+    }
 
     finishLiveQuery("Application", requestId);
     refetchReply.resolve(emptyLiveResult("Application"));
     await refetch;
-    await useEvtxStore.getState().enumerateLocalChannels();
-    expansion.resolve(olderManifest);
-    await olderOpen;
+    await (enumeration ?? enumerate());
+    if (folderState === "pending") {
+      expansion.resolve(olderManifest);
+      expect(await olderResult).toBeNull();
+    }
     await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
 
     expect(invoke).not.toHaveBeenCalledWith("evtx_parse_manifest", {
       manifest: olderManifest,
     });
     const liveQueries = invoke.mock.calls
-      .filter(([command]) => command === "evtx_query_channels")
-      .map(([, args]) => args);
+      .filter(([command]) => command === "evtx_query_channels" || command === currentQueryCommand);
     expect(liveQueries).toEqual([
-      expect.objectContaining({ channels: ["Application"] }),
-      expect.objectContaining({
-        channels: ["Security"],
-        filter: expect.objectContaining({
-          eventIds: [{ kind: "single", id: 1000 }],
-          eventIdMode: "include",
+      ["evtx_query_channels", expect.objectContaining({ channels: ["Application"], requestId })],
+      [
+        currentQueryCommand,
+        expect.objectContaining({
+          channels: ["Security"],
+          filter: expect.objectContaining({
+            eventIds: [{ kind: "single", id: 1000 }],
+            eventIdMode: "include",
+          }),
         }),
-      }),
+      ],
     ]);
   });
 
