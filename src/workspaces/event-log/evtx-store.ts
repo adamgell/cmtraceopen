@@ -1814,14 +1814,21 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const finalGaps: string[] = [];
     for (const outcome of outcomes) {
       if (!isLatestTailStop(outcome)) continue;
+      const failureKey = tailSequenceKey(requestId, outcome.channel);
+      if (!current.tailChannels.has(outcome.channel)) {
+        // A clear can finish removing this watch while the aggregate stop is in flight.
+        forgetTailStop(requestId, outcome.channel);
+        tailSequences.delete(failureKey);
+        tailSequenceSnapshots.delete(failureKey);
+        continue;
+      }
       if (outcome.error) {
         const gap = `${outcome.channel}: live tail stop failed (${outcome.error})`;
-        rememberTailStopGapOwner(gap, tailSequenceKey(requestId, outcome.channel));
+        rememberTailStopGapOwner(gap, failureKey);
         finalGaps.push(gap);
         continue;
       }
       successfulChannels.add(outcome.channel);
-      const failureKey = tailSequenceKey(requestId, outcome.channel);
       const previousGap = staleTailStopFailures.get(failureKey);
       if (previousGap) {
         staleTailStopFailures.delete(failureKey);
@@ -1844,14 +1851,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     for (const channel of successfulChannels) {
       tailSequences.delete(tailSequenceKey(requestId, channel));
     }
-    const failedChannels = new Set(
-      outcomes
-        .filter((outcome) => isLatestTailStop(outcome) && outcome.error)
-        .map((outcome) => outcome.channel)
-    );
     const clearedGapSet = new Set(clearedGaps);
     const remainingChannels = new Set(
-      channels.filter((channel) => !successfulChannels.has(channel) || failedChannels.has(channel))
+      [...current.tailChannels].filter((channel) => !successfulChannels.has(channel))
     );
     if (
       activeTailRequestId === requestId &&

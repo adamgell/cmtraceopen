@@ -157,6 +157,38 @@ describe("event-log live operations", () => {
     expect(after.tailChannels.size).toBe(0);
   });
 
+  it("does not restore a cleared channel when a concurrent Stop reports it already stopped", async () => {
+    const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
+    const lateStop = deferred<never>();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    let applicationStops = 0;
+    invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_clear_channel") return pendingClear.promise;
+      if (name === "evtx_stop_tail" && args.channel === "Application" && ++applicationStops === 2) {
+        return lateStop.promise;
+      }
+      return defaultInvoke(name, args);
+    });
+    await useEvtxStore.getState().startLiveTail();
+
+    const clear = useEvtxStore.getState().clearChannel("Application", true);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "evtx_clear_channel", expect.objectContaining({ channel: "Application" }),
+    ));
+    const stop = useEvtxStore.getState().stopLiveTail();
+    await waitFor(() => expect(applicationStops).toBe(2));
+    pendingClear.resolve({ channel: "Application", result: { status: "cleared" } });
+    expect(await clear).toEqual({ status: "cleared" });
+    lateStop.reject(new Error("live tail for Application was not found"));
+    await stop;
+    const after = useEvtxStore.getState();
+    await after.stopLiveTail();
+
+    expect(after.tailChannels.size).toBe(0);
+    expect(after.tailRequestId).toBeNull();
+    expect(after.tailCoverageGaps).not.toContainEqual(expect.stringMatching(/^Application:/));
+  });
+
   it("does not start an invisible watch while the only loaded channel is being cleared", async () => {
     const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
     const defaultInvoke = invoke.getMockImplementation()!;
