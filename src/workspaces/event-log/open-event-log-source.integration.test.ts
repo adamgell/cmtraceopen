@@ -109,6 +109,7 @@ describe("source-open integration", () => {
     newerExpansion.reject(new Error("newer expansion failed"));
     expect(await newerResult).toEqual(new Error("newer expansion failed"));
     expect(useEvtxStore.getState().loadError).toBe("newer expansion failed");
+    expect(useEvtxStore.getState().isLoading).toBe(false);
   });
 
   it("does not let an older enumeration replace a newer expanding source", async () => {
@@ -218,6 +219,7 @@ describe("source-open integration", () => {
     olderParse.reject(new Error("older parse failed"));
     expect(await olderResult).toBeNull();
     expect(useEvtxStore.getState().loadError).toBe("newer expansion failed");
+    expect(useEvtxStore.getState().isLoading).toBe(false);
   });
 
   it("does not parse an older expansion after local enumeration becomes current", async () => {
