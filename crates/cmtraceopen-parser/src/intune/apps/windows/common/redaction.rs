@@ -895,7 +895,7 @@ pub fn redact_text(value: &str) -> String {
     let masked = security_event_field_re().replace_all(value, |caps: &regex::Captures<'_>| {
         let field_value = &caps["value"];
         let inner = field_value.trim_end();
-        if inner.is_empty() || inner == "-" || already_masked(inner) {
+        if inner.is_empty() || inner == "-" || inner.starts_with('(') || already_masked(inner) {
             return caps[0].to_owned();
         }
         let kind = if caps.name("account").is_some() {
@@ -1205,6 +1205,20 @@ mod tests {
             .contains("\tNetwork Account Domain:\t\r\n\tAuthentication Package:\tNegotiate\r\n"));
         assert_eq!(super::redact_text(&masked), masked);
     }
+
+    #[test]
+    fn preserves_rendered_security_logon_absence_placeholders() {
+        let message = concat!(
+            "Account Name:\t(missing)\r\n",
+            "Workstation Name:\t(unknown)\r\n",
+            "Account Name:\tAdministrator\r\n",
+        );
+        let masked = super::redact_text(message);
+        assert!(masked.starts_with("Account Name:\t(missing)\r\nWorkstation Name:\t(unknown)\r\n"));
+        assert!(masked.contains("Account Name:\t[account:"));
+        assert!(!masked.contains("Administrator"));
+    }
+
     use super::{
         caseless_equal, caseless_key, decode_entity_value, find_ignore_case, fold_with_offsets,
         preserve_token_mask_tail, redact_field_value, redact_text, sid_occurrences,
