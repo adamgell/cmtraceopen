@@ -33,14 +33,6 @@ function startSourceLoad(
   return pending;
 }
 
-async function expandCurrentSource(
-  sources: EventLogSourceSelection[],
-  operation: EventLogSourceOpenOperation,
-): Promise<EventLogSourceManifest | null> {
-  const manifest = await expandEventLogSources(sources);
-  return isCurrentSourceOpen(operation) ? manifest : null;
-}
-
 function boundedDiagnosticField(value: string): string {
   const normalized = value.replace(/\s+/g, " ").trim();
   return normalized.length <= MAX_DIAGNOSTIC_FIELD_LENGTH
@@ -79,8 +71,8 @@ export async function openEventLogSources(
 ): Promise<void> {
   const operation = useEvtxStore.getState().beginSourceOpen();
   try {
-    const manifest = await expandCurrentSource(sources, operation);
-    if (!manifest) return;
+    const manifest = await expandEventLogSources(sources);
+    if (!isCurrentSourceOpen(operation)) return;
     requireManifestEntries(manifest, "No .evtx files were found.");
     await startSourceLoad(operation, () =>
       useEvtxStore.getState().parseManifest(manifest),
@@ -106,8 +98,8 @@ export async function openEventLogSource(source: EventLogOpenSource): Promise<vo
       source.kind === "archive" ||
       source.kind === "vss"
     ) {
-      const manifest = await expandCurrentSource([source], operation);
-      if (!manifest) return;
+      const manifest = await expandEventLogSources([source]);
+      if (!isCurrentSourceOpen(operation)) return;
       requireManifestEntries(manifest, "No .evtx files were found.");
       await startSourceLoad(operation, () =>
         useEvtxStore.getState().parseManifest(manifest),
@@ -130,11 +122,8 @@ export async function openEventLogSource(source: EventLogOpenSource): Promise<vo
       return;
     }
 
-    const manifest = await expandCurrentSource(
-      [{ kind: "folder", path }],
-      operation,
-    );
-    if (!manifest) return;
+    const manifest = await expandEventLogSources([{ kind: "folder", path }]);
+    if (!isCurrentSourceOpen(operation)) return;
     requireManifestEntries(
       manifest,
       source.kind === "known"

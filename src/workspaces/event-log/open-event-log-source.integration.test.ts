@@ -248,6 +248,122 @@ describe("source-open integration", () => {
     expect(useEvtxStore.getState().records).toEqual([]);
   });
 
+  it.each(["single", "multiple"] as const)(
+    "keeps newer enumeration when a %s source open has just expanded",
+    async (opener) => {
+      const source = { kind: "folder", path: "/logs/older" } as const;
+      const olderManifest = manifest("/logs/older/Application.evtx");
+      const olderExpansion = deferred<EventLogSourceManifest>();
+      const olderParse = deferred<EvtxParseResult>();
+      expandEventLogSources.mockReturnValueOnce(olderExpansion.promise);
+      invoke.mockImplementation((command: string) => {
+        if (command === "evtx_enumerate_channels") return Promise.resolve([]);
+        if (command === "evtx_parse_manifest") {
+          return olderParse.promise;
+        }
+        throw new Error(`Unexpected command: ${command}`);
+      });
+
+      const olderOpen = opener === "single"
+        ? openEventLogSource(source)
+        : openEventLogSources([source]);
+      olderExpansion.resolve(olderManifest);
+      const enumeration = new Promise<void>((resolve, reject) => {
+        // Enumeration starts in the microtask immediately after expansion resumes.
+        queueMicrotask(() => {
+          useEvtxStore.getState().enumerateLocalChannels().then(resolve, reject);
+        });
+      });
+      await enumeration;
+      olderParse.resolve(parseResult(record("Older")));
+      await olderOpen;
+
+      const commands = invoke.mock.calls.map(([command]) => command);
+      const enumerationIndex = commands.indexOf("evtx_enumerate_channels");
+      expect(enumerationIndex).toBeGreaterThanOrEqual(0);
+      expect(commands.slice(enumerationIndex + 1)).not.toContain("evtx_parse_manifest");
+      expect(useEvtxStore.getState().sourceMode).toBe("live");
+      expect(useEvtxStore.getState().records).toEqual([]);
+      expect(useEvtxStore.getState().sourceManifest).toBeNull();
+    },
+  );
+
+  it("uses the latest criteria once when enumeration supersedes a pending folder", async () => {
+    const completeStream = listeners.get("evtx-record-stream-complete");
+    if (!completeStream) throw new Error("Missing live query completion listener");
+
+    const expansion = deferred<EventLogSourceManifest>();
+    const refetchReply = deferred<EvtxParseResult>();
+    const olderManifest = manifest("/logs/older/Application.evtx");
+    const emptyLiveResult = (channel: string): EvtxParseResult => ({
+      records: [],
+      channels: [{ name: channel, eventCount: 0, sourceType: "live" }],
+      totalRecords: 0,
+      parseErrors: 0,
+      errorMessages: [],
+    });
+    const finishLiveQuery = (channel: string, requestId: string) =>
+      completeStream({
+        payload: { channel, requestId, sequenceCount: 0, totalRecords: 0 },
+      });
+
+    useEvtxStore.setState({
+      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+      sourceMode: "live",
+      loadedChannels: new Set(["Application"]),
+    });
+    expandEventLogSources.mockReturnValueOnce(expansion.promise);
+    invoke.mockImplementation(
+      (command: string, args: { channels: string[]; requestId: string }) => {
+        if (command === "evtx_enumerate_channels") {
+          return Promise.resolve([
+            { name: "Security", eventCount: 0, sourceType: "live", enabledState: "enabled" },
+          ]);
+        }
+        if (command === "evtx_query_channels") {
+          const [channel] = args.channels;
+          if (channel === "Application") return refetchReply.promise;
+          finishLiveQuery(channel, args.requestId);
+          return Promise.resolve(emptyLiveResult(channel));
+        }
+        if (command === "evtx_parse_manifest") {
+          return Promise.resolve(parseResult(record("Older")));
+        }
+        throw new Error(`Unexpected command: ${command}`);
+      },
+    );
+
+    const refetch = useEvtxStore.getState().refreshLoadedChannels();
+    const { requestId } = invoke.mock.calls[0][1];
+    useEvtxStore.getState().setFilterEventIds("1000");
+    const olderOpen = openEventLogSource({ kind: "folder", path: "/logs/older" });
+
+    finishLiveQuery("Application", requestId);
+    refetchReply.resolve(emptyLiveResult("Application"));
+    await refetch;
+    await useEvtxStore.getState().enumerateLocalChannels();
+    expansion.resolve(olderManifest);
+    await olderOpen;
+    await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
+
+    expect(invoke).not.toHaveBeenCalledWith("evtx_parse_manifest", {
+      manifest: olderManifest,
+    });
+    const liveQueries = invoke.mock.calls
+      .filter(([command]) => command === "evtx_query_channels")
+      .map(([, args]) => args);
+    expect(liveQueries).toEqual([
+      expect.objectContaining({ channels: ["Application"] }),
+      expect.objectContaining({
+        channels: ["Security"],
+        filter: expect.objectContaining({
+          eventIds: [{ kind: "single", id: 1000 }],
+          eventIdMode: "include",
+        }),
+      }),
+    ]);
+  });
+
   it("does not parse an older expansion after remote validation becomes current", async () => {
     const olderManifest = manifest("/logs/older/Application.evtx");
     const olderExpansion = deferred<EventLogSourceManifest>();

@@ -911,6 +911,12 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     });
   };
 
+  const discardSourceOpenRefresh = () => {
+    if (pendingSourceOpenGeneration !== get().loadGeneration) return;
+    pendingSourceOpenGeneration = null;
+    refreshRequested = false;
+  };
+
   const refreshBeforeLoad = () => {
     refreshRequested = true;
     if (refreshScheduled) return;
@@ -1321,6 +1327,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
 
   enumerateLocalChannels: async () => {
+    discardSourceOpenRefresh();
     set({
       remoteMachine: null,
       channels: [],
@@ -1337,6 +1344,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     await get().enumerateChannels();
   },
   enumerateRemoteChannels: async (machine) => {
+    discardSourceOpenRefresh();
     supersedePendingLoad(get().loadGeneration + 1);
     beginRequest();
     set({
