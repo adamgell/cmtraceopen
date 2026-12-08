@@ -8,7 +8,7 @@
 //! Formatting is deliberately separate from writing files, so the rules below are unit-testable
 //! without touching the filesystem.
 
-use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+use cmtraceopen_parser::intune::apps::windows::common::{redact_text, split_leading_token};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
@@ -135,17 +135,41 @@ fn mapped_property_label(property: &str) -> &str {
         })
         .unwrap_or(property)
 }
+fn split_export_marker(value: &str) -> Option<(&str, &str)> {
+    if let Some(token) = split_leading_token(value) {
+        return Some(token);
+    }
+    let label = value.strip_prefix("[sensitive:")?;
+    let end = label.find(['[', ']'])?;
+    let name = &label[..end];
+    if label.as_bytes()[end] == b']'
+        && (name == "XmlData" || sensitive_xml_label(name) == Some(name))
+    {
+        return Some(value.split_at("[sensitive:".len() + end + 1));
+    }
+    None
+}
+
+fn is_export_value_boundary(character: char) -> bool {
+    character.is_ascii_whitespace() || matches!(character, ',' | ';' | ')' | ']' | '}')
+}
+
 fn redact_export_text(value: &str) -> String {
     let mut redacted = redact_text(value);
     let mut cursor = 0;
     while cursor < redacted.len() {
         let Some((relative_index, delimiter)) = redacted[cursor..]
             .char_indices()
-            .find(|(_, character)| *character == '=' || *character == ':')
+            .find(|(_, character)| matches!(character, '[' | '=' | ':'))
         else {
             break;
         };
         let index = cursor + relative_index;
+        if delimiter == '[' {
+            cursor =
+                index + split_export_marker(&redacted[index..]).map_or(1, |(token, _)| token.len());
+            continue;
+        }
         let key = redacted[..index]
             .rsplit(|character: char| {
                 character.is_ascii_whitespace()
@@ -167,13 +191,15 @@ fn redact_export_text(value: &str) -> String {
             break;
         };
         let value_start = value_start + value_offset;
-        let value_end = redacted[value_start..]
-            .char_indices()
-            .find(|(_, character)| {
-                character.is_ascii_whitespace() || matches!(character, ',' | ';' | ')' | ']' | '}')
-            })
-            .map(|(offset, _)| value_start + offset)
-            .unwrap_or(redacted.len());
+        let marker_end = split_export_marker(&redacted[value_start..])
+            .map_or(value_start, |(token, _)| value_start + token.len());
+        let value_end = redacted[marker_end..]
+            .find(is_export_value_boundary)
+            .map_or(redacted.len(), |offset| marker_end + offset);
+        if marker_end > value_start && value_end == marker_end {
+            cursor = marker_end;
+            continue;
+        }
         let marker = format!("[sensitive:{sensitive}]");
         redacted.replace_range(value_start..value_end, &marker);
         cursor = value_start + marker.len();
@@ -975,6 +1001,73 @@ pub fn export_records(records: &[EvtxRecord], format: ExportFormat) -> Result<St
 mod tests {
     use super::*;
     use crate::event_log::models::EvtxLevel;
+
+    #[test]
+    fn repeated_exports_keep_shared_account_tokens_intact() {
+        use cmtraceopen_parser::diagnosis::{
+            redacted_display_projection, DiagnosisSummary, EventEvidenceRef, EvidenceRef,
+        };
+
+        let message = r"SubjectUserName=CONTOSO\Comment User";
+        let display = redacted_display_projection(DiagnosisSummary {
+            evidence: vec![EvidenceRef::Event(EventEvidenceRef {
+                source: message.into(),
+                provider: "Security".into(),
+                event_id: 4624,
+                record_id: 42,
+                record_id_text: None,
+                fallback_identity: None,
+                machine: None,
+                channel: None,
+                activity_id: None,
+            })],
+            ..Default::default()
+        });
+        let EvidenceRef::Event(evidence) = &display.evidence[0] else {
+            panic!("expected projected event evidence");
+        };
+        let shared_projection = &evidence.source;
+        assert!(shared_projection.contains("[account:"));
+        assert_eq!(&redact_export_text(shared_projection), shared_projection);
+
+        let mut event = record(message);
+        event.raw_xml = format!("<Event><Message>{message}</Message></Event>");
+        let mut displayed_event = record(shared_projection);
+        displayed_event.raw_xml = format!("<Event><Message>{shared_projection}</Message></Event>");
+        let projected = redact_record(&event);
+        for format in [
+            ExportFormat::Csv,
+            ExportFormat::Tsv,
+            ExportFormat::Json,
+            ExportFormat::Html,
+            ExportFormat::Xml,
+            ExportFormat::RawXml,
+        ] {
+            let first = export_records(std::slice::from_ref(&event), format).unwrap();
+            let second = export_records(std::slice::from_ref(&projected), format).unwrap();
+            assert!(
+                first.contains(shared_projection.as_str()),
+                "{format:?} lost the shared account token"
+            );
+            assert_eq!(first, second, "{format:?} changed on a second pass");
+            let displayed = export_records(std::slice::from_ref(&displayed_event), format).unwrap();
+            assert_eq!(first, displayed, "{format:?} rewrote display projection");
+            assert!(!first.contains("]]"), "{format:?} nested a token");
+        }
+    }
+
+    #[test]
+    fn export_text_preserves_markers_and_masks_unprojected_values() {
+        let projected =
+            "CredentialCustom=[sensitive:SensitiveXmlValue]; [account:0123456789abcdef]";
+        let original = "CredentialCustom=ABC123456; [account:0123456789abcdef]";
+        assert_eq!(redact_export_text(original), projected);
+        assert_eq!(redact_export_text(projected), projected);
+        assert_eq!(
+            redact_export_text("CredentialCustom=[sensitive:SensitiveXmlValue]ABC123456"),
+            "CredentialCustom=[sensitive:SensitiveXmlValue]"
+        );
+    }
 
     fn record(message: &str) -> EvtxRecord {
         EvtxRecord {
