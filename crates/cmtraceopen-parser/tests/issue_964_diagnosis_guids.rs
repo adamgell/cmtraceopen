@@ -69,6 +69,20 @@ fn prefixed_xml_field_names_and_other_attributes_can_report_errors() {
 }
 
 #[test]
+fn identity_values_from_quoted_keys_do_not_supply_error_tokens() {
+    assert_access_denied_only(&enrich_error_tokens(
+        r#"{"Session_ID":"0x80070490","ErrorCode":"0x80070005"}"#,
+    ));
+}
+
+#[test]
+fn identity_values_in_cdata_do_not_supply_error_tokens() {
+    assert_access_denied_only(&enrich_error_tokens(
+        r#"<Event><EventData><Data Name="SessionId"><![CDATA[-2147024891]]></Data><Data Name="ErrorCode">0x80070005</Data></EventData></Event>"#,
+    ));
+}
+
+#[test]
 fn correlation_fields_leave_adjacent_fields_and_sentence_boundaries() {
     for message in [
         "ErrorCode=0x80070005 SessionId=1234. 2026 records scanned",
@@ -106,6 +120,17 @@ fn guid_in_event_xml_does_not_supply_error_tokens() {
         correlation_activity_id: Some("2f8b0c1e-0000-0000-0000-000000000000".into()),
         source_file: "MDM.evtx".into(),
     };
+
+    let truncated_message = EventLogEntry {
+        message: "Enrollment failed <SessionId>123".into(),
+        ..entry.clone()
+    };
+    let diagnosis = adapt_event_entry_with_data_and_raw_xml(
+        truncated_message,
+        &["ErrorCode=0x80070005".into()],
+        "",
+    );
+    assert_access_denied_only(&diagnosis.error_tokens);
 
     let diagnosis =
         adapt_event_entry_with_data_and_raw_xml(entry, &["Session ID=-2147024891".into()], xml);

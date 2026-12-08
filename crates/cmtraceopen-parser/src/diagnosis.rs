@@ -405,9 +405,9 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
     static FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"(?ix)
-                <(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*)
+                <(?P<element>(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*))
                     (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
-                | \b(?P<assignment>[a-z_][a-z0-9_.-]*)\s*[:=]
+                | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>[a-z_][a-z0-9_.-]*))\s*[:=]
             "#,
         )
         .expect("diagnosis field boundary regex")
@@ -422,6 +422,10 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
         Regex::new(r#"(?ix)\A\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|\{[+-]?[a-z0-9_-]+\}|[+-]?[a-z0-9_-]+)"#)
             .expect("diagnosis identifier assignment value regex")
     });
+    static XML_ELEMENT_TEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A(?P<value>(?:[^<]|<!\[CDATA\[(?s:.*?)\]\]>)+)</(?P<close>[A-Za-z_][A-Za-z0-9_.:-]*)\s*>")
+            .expect("diagnosis XML element text regex")
+    });
 
     let mut ranges: Vec<Range<usize>> = Vec::new();
     for captures in FIELD_RE.captures_iter(message) {
@@ -430,7 +434,10 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
             continue;
         }
         let value_start = field.end();
-        if let Some(assignment) = captures.name("assignment") {
+        if let Some(assignment) = captures
+            .name("assignment")
+            .or_else(|| captures.name("quoted"))
+        {
             if is_correlation_id_name(assignment.as_str()) {
                 if let Some(value) = ASSIGNMENT_VALUE_RE.find(&message[value_start..]) {
                     ranges.push(value_start..value_start + value.end());
@@ -458,11 +465,11 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
             }
         }
         if identity_element && !field.as_str().ends_with("/>") {
-            let value_length = message[value_start..]
-                .find('<')
-                .unwrap_or(message.len() - value_start);
-            if value_length > 0 {
-                ranges.push(value_start..value_start + value_length);
+            if let Some(element_text) = XML_ELEMENT_TEXT_RE.captures(&message[value_start..]) {
+                if element_text["close"] == captures["element"] {
+                    let length = element_text["value"].len();
+                    ranges.push(value_start..value_start + length);
+                }
             }
         }
     }
