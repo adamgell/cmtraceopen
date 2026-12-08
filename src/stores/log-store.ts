@@ -1529,3 +1529,16 @@ export const useLogStore = create<LogState>((set, get) => ({
     });
   },
 }));
+
+// Navigation belongs to one view of the source, even while the list is unmounted.
+useLogStore.subscribe((state, previous) => {
+  if (!state.pendingScrollTarget || state.pendingScrollTarget !== previous.pendingScrollTarget) return;
+  if (
+    state.entries !== previous.entries ||
+    state.activeSource !== previous.activeSource ||
+    state.openFilePath !== previous.openFilePath ||
+    state.sourceOpenMode !== previous.sourceOpenMode
+  ) {
+    state.setPendingScrollTarget(null);
+  }
+});

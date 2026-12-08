@@ -262,7 +262,20 @@ describe("LogListView selection and jump fixtures", () => {
 
     expect(useLogStore.getState().pendingScrollTarget).toBeNull();
     expect(useLogStore.getState().selectedId).toBeNull();
-    expect(screen.getByRole("status", { name: "Go to log line" })).toHaveTextContent("source changed");
+  });
+
+  it("disarms a jump when the unmounted viewer leaves and restores a cached entry array", () => {
+    const state = useLogStore.getState();
+    const cached = state.entries;
+    const target = cached[2];
+    state.setPendingScrollTarget({ filePath: target.filePath, lineNumber: target.lineNumber });
+    state.setEntries([makeEntry(3, "A different source snapshot")]);
+    state.setEntries(cached);
+
+    render(<LogListView />);
+
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useLogStore.getState().selectedId).toBeNull();
   });
 
   it("waits for the active filter on the current snapshot before selecting", () => {

@@ -495,7 +495,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
       return;
     }
     if (scrollTargetFilterStatus === "pending") {
-      setScrollTargetStatus("Filters are applying before navigating to the requested line.");
+      setScrollTargetStatus(null);
       return;
     }
 
@@ -774,6 +774,9 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
   const activeRowDomId = activeRowMounted
     ? `log-list-row-${displayEntries[selectedEntryIndex].id}`
     : undefined;
+  const navigationStatus = !dataSource && pendingScrollTarget && scrollTargetFilterStatus === "pending"
+    ? "Filters are applying before navigating to the requested line."
+    : scrollTargetStatus;
 
   return (
     <div
@@ -847,7 +850,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
         </Button>
       </div>
 
-      {scrollTargetStatus && (
+      {navigationStatus && (
         <div role="status" aria-label="Go to log line" style={{
           padding: "4px 8px",
           backgroundColor: tokens.colorNeutralBackground2,
@@ -855,7 +858,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
           fontSize: 12,
           flexShrink: 0,
         }}>
-          {scrollTargetStatus}
+          {navigationStatus}
         </div>
       )}
       <FirewallCoverageNotice />
