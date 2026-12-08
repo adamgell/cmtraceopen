@@ -108,6 +108,8 @@ pub struct TailBatch {
     /// with an empty `entries` list (file truncated to empty), which still
     /// means the prior view should be cleared.
     pub reset: bool,
+    /// Finalization from the retired generation, delivered before a reset.
+    before_reset: Option<Box<TailBatch>>,
 }
 
 impl TailBatch {
@@ -118,10 +120,12 @@ impl TailBatch {
             parse_errors: 0,
             observed_through_line: None,
             reset,
+            before_reset: None,
         }
     }
 
     fn append(&mut self, other: Self) {
+        debug_assert!(other.before_reset.is_none());
         self.entries.extend(other.entries);
         self.amendments.extend(other.amendments);
         self.parse_errors = self.parse_errors.saturating_add(other.parse_errors);
@@ -409,10 +413,13 @@ impl TailReader {
                 self.pending_fragment.clear();
                 self.pending_fragment_selection = None;
             }
-            // Keep the existing truncation finalization contract, but never
-            // mix records from a replaced generation into its replacement.
+            // Same-file truncation can finalize buffered input from the old
+            // generation. Deliver it before publishing the replacement reset.
             if self.pending_reset == Some(PendingReset::Truncated) {
-                batch.append(self.finalize_pending_input());
+                let retired = self.finalize_pending_input();
+                if retired.is_reportable() {
+                    batch.before_reset = Some(Box::new(retired));
+                }
             }
             self.pending_fragment.clear();
             self.pending_fragment_selection = None;
@@ -569,6 +576,7 @@ impl TailReader {
             parse_errors,
             observed_through_line: self.next_line.checked_sub(1).filter(|line| *line > 0),
             reset: false,
+            before_reset: None,
         });
 
         // We already keep incomplete text in pending_fragment. Advance to the
@@ -1219,6 +1227,7 @@ impl TailReader {
                 .then(|| self.next_line.saturating_sub(1))
                 .filter(|line| *line > 0),
             reset: false,
+            before_reset: None,
         }
     }
 
@@ -1245,6 +1254,7 @@ impl TailReader {
                 .then(|| self.next_line.saturating_sub(1))
                 .filter(|line| *line > 0),
             reset: false,
+            before_reset: None,
         }
     }
 
@@ -1454,6 +1464,17 @@ fn collect_complete_ime_lines<'a>(text: &'a str, pending_fragment: &mut String) 
     text[..cutoff].lines().collect()
 }
 
+fn emit_read_tail_batches(tail_reader: &mut TailReader, mut on_new_entries: impl FnMut(TailBatch)) {
+    if let Ok(mut batch) = tail_reader.read_new_entries() {
+        if let Some(retired) = batch.before_reset.take() {
+            on_new_entries(*retired);
+        }
+        if batch.is_reportable() {
+            on_new_entries(batch);
+        }
+    }
+}
+
 fn emit_final_tail_batch<F>(tail_reader: &mut TailReader, on_new_entries: F)
 where
     F: FnOnce(TailBatch),
@@ -1595,11 +1616,7 @@ where
                             if event.paths.iter().any(|p| p == &watch_path)
                                 && !paused_clone.load(Ordering::Relaxed) =>
                         {
-                            if let Ok(batch) = tail_reader.read_new_entries() {
-                                if batch.is_reportable() {
-                                    on_new_entries(batch);
-                                }
-                            }
+                            emit_read_tail_batches(&mut tail_reader, &on_new_entries);
                         }
                         _ => {}
                     }
@@ -1610,11 +1627,7 @@ where
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     // Periodic poll — check for changes even without FS event
                     if !paused_clone.load(Ordering::Relaxed) {
-                        if let Ok(batch) = tail_reader.read_new_entries() {
-                            if batch.is_reportable() {
-                                on_new_entries(batch);
-                            }
-                        }
+                        emit_read_tail_batches(&mut tail_reader, &on_new_entries);
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -2126,14 +2139,21 @@ mod tests {
                 reader_with_terminal_utf8_prefix(&format!("terminal-truncation-{label}"), prefix);
             fs::write(&path, []).expect("should truncate terminal UTF-8 fixture");
 
-            let finalized = reader
-                .read_new_entries()
-                .expect("truncation should finalize old decoder state");
-            assert!(finalized.reset, "{label}");
+            let mut emitted = Vec::new();
+            emit_read_tail_batches(&mut reader, |batch| emitted.push(batch));
+            assert_eq!(emitted.len(), 2, "{label}");
+            let finalized = &emitted[0];
+            assert!(!finalized.reset, "{label}");
             assert_eq!(finalized.parse_errors, 1, "{label}");
             assert_eq!(finalized.entries.len(), 1, "{label}");
             assert_eq!(finalized.entries[0].message, "TERMINAL-CONTENT", "{label}");
             assert!(!finalized.entries[0].message.contains('�'), "{label}");
+            let reset = &emitted[1];
+            assert!(reset.reset, "{label}");
+            assert!(reset.entries.is_empty(), "{label}");
+            assert!(reset.amendments.is_empty(), "{label}");
+            assert_eq!(reset.parse_errors, 0, "{label}");
+            assert_eq!(reset.observed_through_line, None, "{label}");
             assert!(reader.pending_utf8_bytes.is_empty(), "{label}");
             assert!(reader.pending_fragment.is_empty(), "{label}");
             assert!(reader.pending_logical_record.is_none(), "{label}");
@@ -3711,6 +3731,7 @@ mod tests {
             parse_errors: 1,
             observed_through_line: None,
             reset: false,
+            before_reset: None,
         };
         assert!(parse_errors_only.is_reportable());
     }
@@ -3975,6 +3996,10 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "tests/tail_truncation_batches.rs"]
+mod truncation_batch_tests;
+
+#[cfg(test)]
 mod replacement_regression_tests {
     use super::*;
     use std::fs;
@@ -4041,13 +4066,12 @@ mod replacement_regression_tests {
         let replacement = INVENTORY.replace("Adapter result:", "Replacement adapter result:");
         assert!(replacement.len() as u64 > reader.byte_offset);
         replace_file(&path, replacement.as_bytes());
-        let batch = reader.read_new_entries().unwrap();
+        let mut emitted = Vec::new();
+        emit_read_tail_batches(&mut reader, |batch| emitted.push(batch));
+        assert_eq!(emitted.len(), 1, "replacement discards old pending content");
+        let batch = &emitted[0];
         assert!(batch.reset);
-        assert_eq!(
-            batch.entries.len(),
-            1,
-            "old-generation pending content must not enter the reset batch"
-        );
+        assert_eq!(batch.entries.len(), 1);
         assert!(batch.entries[0]
             .message
             .starts_with("Replacement adapter result:"));
@@ -4142,27 +4166,34 @@ mod replacement_regression_tests {
             .repeat(2);
         assert!(repaired.len() as u64 > old_offset);
         fs::write(&path, &repaired).unwrap();
-        let batch = reader.read_new_entries().unwrap();
+        let mut emitted = Vec::new();
+        emit_read_tail_batches(&mut reader, |batch| emitted.push(batch));
+        assert_eq!(emitted.len(), 2);
+        let retired = &emitted[0];
+        let reset = &emitted[1];
+        assert!(!retired.reset);
+        assert_eq!(retired.entries.len(), 1);
+        assert!(retired.entries[0]
+            .message
+            .starts_with("Old completed action"));
         assert!(
-            batch.reset,
+            reset.reset,
             "the observed truncation must survive a failed read and regrowth"
         );
-        assert!(
-            batch.entries[0].message.starts_with("Old completed action"),
-            "truncation must still finalize its old pending record exactly once"
-        );
+        assert!(reset.entries[0].message.starts_with("New adapter result:"));
+        assert_eq!(reset.entries[0].line_number, 1);
+        assert_eq!(reset.entries[0].id, retired.entries[0].id + 1);
+        assert!(!reset
+            .entries
+            .iter()
+            .any(|entry| entry.message.starts_with("Old completed action")));
+
+        emit_read_tail_batches(&mut reader, |batch| emitted.push(batch));
         assert_eq!(
-            batch
-                .entries
-                .iter()
-                .filter(|e| e.message.starts_with("Old completed action"))
-                .count(),
-            1
+            emitted.len(),
+            2,
+            "the next poll must not emit either batch again"
         );
-        assert_eq!(batch.entries[1].line_number, 1);
-        let again = reader.read_new_entries().unwrap();
-        assert!(!again.reset);
-        assert!(again.entries.is_empty());
     }
     #[test]
     fn replacement_empty_then_append_detects_its_encoding() {
