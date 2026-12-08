@@ -71,6 +71,10 @@ fn native_fallback_summary_excludes_spaced_identity_names() {
             .collect::<Vec<_>>(),
         ["-2147024891", "0x80070005"]
     );
+    assert_access_denied_only(&enrich_error_tokens("Error Session ID: 0x80070005"));
+    assert_access_denied_only(&enrich_error_tokens(
+        "Status: Failed; Error Session ID: 0x80070005",
+    ));
 }
 
 #[test]

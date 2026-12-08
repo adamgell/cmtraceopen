@@ -404,23 +404,14 @@ fn is_correlation_id_name(name: &str) -> bool {
 
 fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
     static FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
-        let spaced_names = CORRELATION_ID_NAMES
-            .iter()
-            .map(|name| {
-                name.chars()
-                    .map(|ch| ch.to_string())
-                    .collect::<Vec<_>>()
-                    .join(r"[\t\x20_.-]*")
-            })
-            .collect::<Vec<_>>()
-            .join("|");
-        Regex::new(&format!(
+        Regex::new(
             r#"(?ix)
                 <(?P<element>(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*))
                     (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
-                | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>{spaced_names}|[a-z_][a-z0-9_.-]*))\s*[:=]
+                | (?:^|[;\r\n])[\t\x20]*(?P<summary>[^=:;<>"'\r\n]+)[:=]
+                | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>[a-z_][a-z0-9_.-]*))\s*[:=]
             "#,
-        ))
+        )
         .expect("diagnosis field boundary regex")
     });
     static ATTRIBUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -451,6 +442,7 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
         if let Some(assignment) = captures
             .name("assignment")
             .or_else(|| captures.name("quoted"))
+            .or_else(|| captures.name("summary"))
         {
             if is_correlation_id_name(assignment.as_str()) {
                 if let Some(value) = ASSIGNMENT_VALUE_RE.find(&message[value_start..]) {
