@@ -1530,57 +1530,88 @@ fn active_tails() -> &'static Mutex<HashMap<String, ActiveTail>> {
     &ACTIVE_TAILS
 }
 #[cfg(target_os = "windows")]
-fn merge_tail_coverage_gaps(stored: &Mutex<Vec<String>>, gaps: &mut Vec<String>) {
-    let pending = stored
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for gap in pending.iter() {
-        if !gaps.iter().any(|existing| existing == gap) {
-            push_bounded_tail_coverage_gap(gaps, gap.clone());
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn remember_tail_coverage_gaps(stored: &Mutex<Vec<String>>, gaps: &[String]) {
-    let mut pending = stored
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for gap in gaps {
-        if !pending.iter().any(|existing| existing == gap) {
-            push_bounded_tail_coverage_gap(&mut pending, gap.clone());
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn clear_tail_coverage_gaps(stored: &Mutex<Vec<String>>) {
-    stored
+fn has_pending_tail_coverage(stored: &Mutex<Vec<String>>) -> bool {
+    !stored
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
+        .is_empty()
 }
 
 #[cfg(target_os = "windows")]
-fn emit_tail_event(app: &AppHandle, stored_gaps: &Mutex<Vec<String>>, mut batch: EvtxTailBatch) {
-    merge_tail_coverage_gaps(stored_gaps, &mut batch.coverage_gaps);
-    let sequence = batch.sequence;
-    let channel = batch.channel.clone();
-    let delivered_gaps = batch.coverage_gaps.clone();
-    if let Err(error) = app.emit("evtx-tail-batch", batch) {
-        remember_tail_coverage_gaps(stored_gaps, &delivered_gaps);
+fn take_tail_coverage_summary(gaps: &mut Vec<String>) -> usize {
+    let count = gaps.last().and_then(|summary| {
+        summary
+            .strip_prefix(TAIL_COVERAGE_SUMMARY_PREFIX)?
+            .strip_suffix(TAIL_COVERAGE_SUMMARY_SUFFIX)?
+            .parse::<usize>()
+            .ok()
+    });
+    if count.is_some() {
+        gaps.pop();
+    }
+    count.unwrap_or_default()
+}
+
+#[cfg(target_os = "windows")]
+fn append_replayed_tail_coverage(gaps: &mut Vec<String>, mut pending: Vec<String>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut omitted =
+        take_tail_coverage_summary(gaps).saturating_add(take_tail_coverage_summary(&mut pending));
+    for gap in pending {
+        if gaps.contains(&gap) {
+            continue;
+        }
+        if gaps.len() < MAX_TAIL_COVERAGE_GAPS - 1 {
+            gaps.push(gap);
+        } else {
+            omitted = omitted.saturating_add(1);
+        }
+    }
+    if omitted > 0 {
+        gaps.push(format!(
+            "{TAIL_COVERAGE_SUMMARY_PREFIX}{omitted}{TAIL_COVERAGE_SUMMARY_SUFFIX}"
+        ));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn deliver_tail_batch<E: std::fmt::Display>(
+    stored_gaps: &Mutex<Vec<String>>,
+    mut batch: EvtxTailBatch,
+    emit: impl FnOnce(&EvtxTailBatch) -> Result<(), E>,
+) {
+    // Subscription flushes serialize delivery, and polling has one delivery worker per tail.
+    let pending = std::mem::take(
+        &mut *stored_gaps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    append_replayed_tail_coverage(&mut batch.coverage_gaps, pending);
+    if let Err(error) = emit(&batch) {
+        let sequence = batch.sequence;
+        let channel = batch.channel;
         let delivery_gap =
             format!("{channel}: live tail batch {sequence} was not delivered ({error})");
-        remember_tail_coverage_gaps(stored_gaps, &[delivery_gap]);
+        push_bounded_tail_coverage_gap(&mut batch.coverage_gaps, delivery_gap);
+        *stored_gaps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = batch.coverage_gaps;
         log::warn!(
             "event=evtx_tail_batch_dropped channel=\"{}\" sequence={} error=\"{}\"",
             channel,
             sequence,
             error
         );
-    } else {
-        clear_tail_coverage_gaps(stored_gaps);
     }
+}
+
+#[cfg(target_os = "windows")]
+fn emit_tail_event(app: &AppHandle, stored_gaps: &Mutex<Vec<String>>, batch: EvtxTailBatch) {
+    deliver_tail_batch(stored_gaps, batch, |batch| {
+        app.emit("evtx-tail-batch", batch)
+    });
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1890,12 +1921,8 @@ fn start_polling_tail(
                             worker_fallback_gap.clone(),
                         );
                     }
-                    merge_tail_coverage_gaps(
-                        worker_coverage_gaps.as_ref(),
-                        &mut projected.coverage_gaps,
-                    );
                     first_poll = false;
-                    if !projected.is_empty() {
+                    if !projected.is_empty() || has_pending_tail_coverage(&worker_coverage_gaps) {
                         let sequence_number = worker_sequence.fetch_add(1, Ordering::AcqRel);
                         emit_tail_event(
                             &app,
@@ -3544,30 +3571,93 @@ mod tests {
             .expect_err("missing tails must not report a clean stop");
         assert!(error.contains("was not found"));
     }
+    fn tail_test_batch(sequence: u64, coverage_gaps: Vec<String>) -> EvtxTailBatch {
+        EvtxTailBatch {
+            request_id: "tail-request".into(),
+            channel: "Application".into(),
+            sequence,
+            mode: EvtxLiveMode::Polling,
+            records: Vec::new(),
+            coverage_gaps,
+        }
+    }
+
     #[test]
     fn tail_delivery_gaps_are_replayed_and_cleared() {
-        let stored = Mutex::new(vec!["previous gap".to_string()]);
-        let mut gaps = vec!["current gap".to_string()];
-        merge_tail_coverage_gaps(&stored, &mut gaps);
-        assert_eq!(gaps, vec!["current gap", "previous gap"]);
+        let stored = Mutex::new(vec!["previous gap".into(), "current gap".into()]);
+        let batch = tail_test_batch(0, vec!["current gap".into()]);
+        deliver_tail_batch(&stored, batch, |attempt| {
+            assert_eq!(attempt.coverage_gaps, ["current gap", "previous gap"]);
+            Err("test emit failure")
+        });
+        assert!(has_pending_tail_coverage(&stored));
+        deliver_tail_batch(&stored, tail_test_batch(1, Vec::new()), |replay| {
+            assert_eq!(replay.request_id, "tail-request");
+            assert_eq!(replay.channel, "Application");
+            assert_eq!(replay.sequence, 1);
+            assert!(replay.records.is_empty());
+            assert_eq!(
+                replay.coverage_gaps,
+                [
+                    "current gap",
+                    "previous gap",
+                    "Application: live tail batch 0 was not delivered (test emit failure)",
+                ]
+            );
+            Ok::<_, &str>(())
+        });
+        assert!(!has_pending_tail_coverage(&stored));
+    }
 
-        remember_tail_coverage_gaps(
-            &stored,
-            &["current gap".to_string(), "delivery failed".to_string()],
-        );
-        let mut replay = Vec::new();
-        merge_tail_coverage_gaps(&stored, &mut replay);
+    #[test]
+    fn failed_tail_delivery_replays_coalesced_gap_count() {
+        let stored = Mutex::new(Vec::new());
+        let mut gaps = (0..255)
+            .map(|index| format!("gap-{index}"))
+            .collect::<Vec<_>>();
+        gaps.push("<live tail coverage>: 7 additional live tail diagnostics were coalesced".into());
+        deliver_tail_batch(&stored, tail_test_batch(0, gaps.clone()), |_| {
+            Err("test emit failure")
+        });
+        deliver_tail_batch(&stored, tail_test_batch(1, Vec::new()), |replay| {
+            assert_eq!(replay.coverage_gaps.len(), 256);
+            assert_eq!(replay.coverage_gaps[..255], gaps[..255]);
+            assert_eq!(
+                replay.coverage_gaps[255],
+                "<live tail coverage>: 8 additional live tail diagnostics were coalesced"
+            );
+            Err("test emit failure")
+        });
+        deliver_tail_batch(&stored, tail_test_batch(2, Vec::new()), |replay| {
+            assert_eq!(replay.coverage_gaps.len(), 256);
+            assert_eq!(replay.coverage_gaps[..255], gaps[..255]);
+            assert_eq!(
+                replay.coverage_gaps[255],
+                "<live tail coverage>: 9 additional live tail diagnostics were coalesced"
+            );
+            Ok::<_, &str>(())
+        });
+        assert!(!has_pending_tail_coverage(&stored));
+    }
+
+    #[test]
+    fn replay_adds_both_summary_counts_and_new_overflow() {
+        let mut fresh = (0..255)
+            .map(|index| format!("fresh-{index}"))
+            .collect::<Vec<_>>();
+        let summary = "<live tail coverage>: 3 additional live tail diagnostics were coalesced";
+        fresh.push(summary.into());
+        let mut pending = fresh.clone();
+        pending[254] = "pending-only".into();
+
+        append_replayed_tail_coverage(&mut fresh, pending);
+
+        assert_eq!(fresh.len(), 256);
+        assert_eq!(fresh[254], "fresh-254");
         assert_eq!(
-            replay,
-            vec![
-                "previous gap".to_string(),
-                "current gap".to_string(),
-                "delivery failed".to_string(),
-            ]
+            fresh[255],
+            "<live tail coverage>: 7 additional live tail diagnostics were coalesced"
         );
-
-        clear_tail_coverage_gaps(&stored);
-        assert!(stored.lock().expect("gap state").is_empty());
     }
 
     #[test]
