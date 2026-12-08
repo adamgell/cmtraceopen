@@ -419,7 +419,7 @@ let activeTailRequestId: string | null = null;
 let activeTailSourceRequestId: string | null = null;
 let activeTailChannels = new Set<string>();
 const pendingTailStarts = new Map<string, Set<string>>();
-const pendingChannelClears = new Map<string, Set<string>>();
+const pendingChannelClears = new Set<string>();
 
 function resolveTailStart(requestId: string, channel: string): void {
   const channels = pendingTailStarts.get(requestId);
@@ -778,7 +778,7 @@ loadGeneration: number;
   queryChannels: (channels: string[], maxEvents?: number) => Promise<void>;
   loadSelectedChannels: () => Promise<void>;
   refreshLoadedChannels: () => Promise<void>;
-  startLiveTail: () => Promise<EvtxTailStatus[]>;
+  startLiveTail: (options?: { preserveCoverage?: boolean }) => Promise<EvtxTailStatus[]>;
   stopLiveTail: () => Promise<void>;
   clearChannel: (channel: string, confirmed: boolean) => Promise<EvtxClearStatusResult>;
   setLoadError: (error: string | null) => void;
@@ -1701,13 +1701,13 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     });
     if (refreshRequested) refreshBeforeLoad();
   },
-  startLiveTail: async () => {
+  startLiveTail: async ({ preserveCoverage = false } = {}) => {
     const state = get();
     if (state.sourceMode !== "live" || pendingChannelClears.has(activeRequestId)) return [];
     const channels = [...state.loadedChannels];
     if (channels.length === 0) return [];
     tailStopGapOwners.clear();
-    set({ tailCoverageGaps: [] });
+    if (!preserveCoverage) set({ tailCoverageGaps: [] });
 
     const sourceRequestId = activeRequestId;
     const filterSnapshot = snapshotFilterInputs(
@@ -1893,155 +1893,137 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const requestId = state.tailRequestId;
     const sourceRequestId = activeRequestId;
     const wasTailing = requestId !== null && state.tailChannels.has(channel);
-    if (wasTailing) {
-      const key = tailSequenceKey(requestId, channel);
-      const received = new Set(
-        tailSequenceSnapshots.get(key) ?? tailSequences.get(key) ?? []
-      );
-      tailSequenceSnapshots.set(key, received);
-      if (activeTailRequestId === requestId) activeTailChannels.delete(channel);
-      const outcome = await stopTailRequest(requestId, channel);
-      if (outcome.error) {
-        const gap = `${channel}: live tail stop failed (${outcome.error})`;
-        rememberTailStopGapOwner(gap, tailSequenceKey(requestId, channel));
-        if (
-          isLatestTailStop(outcome) &&
-          get().tailRequestId === requestId &&
-          isCurrentRequest(sourceRequestId) &&
-          activeTailRequestId === requestId &&
-          activeTailSourceRequestId === sourceRequestId
-        ) {
-          set((current) => ({
-            tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, [gap]),
-          }));
-        }
-        if (
-          isLatestTailStop(outcome) &&
-          activeTailRequestId === requestId &&
-          activeTailSourceRequestId === sourceRequestId
-        ) {
-          activeTailChannels.add(channel);
-        }
-        return {
-          status: "unavailable",
-          detail: `${channel}: live tail stop failed (${outcome.error})`,
-        };
-      }
-      if (outcome.status && isLatestTailStop(outcome)) {
-        const missingSequences = Array.from(
-          { length: outcome.status.nextSequence },
-          (_, sequence) =>
-            received.has(sequence)
-              ? null
-              : `${outcome.status!.channel}: live tail batch ${sequence} was not received`
-        ).filter((gap): gap is string => gap !== null);
-        if (
-          isCurrentRequest(sourceRequestId) &&
-          get().tailRequestId === requestId &&
-          activeTailRequestId === requestId &&
-          activeTailSourceRequestId === sourceRequestId &&
-          (outcome.status.coverageGaps.length > 0 || missingSequences.length > 0)
-        ) {
-          set((current) => ({
-            tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, [
-              ...outcome.status!.coverageGaps,
-              ...missingSequences,
-            ]),
-          }));
-        }
-      }
-      tailSequences.delete(key);
-      tailSequenceSnapshots.delete(key);
-    }
-    const currentAfterStop = get();
-    const tailIdentityStillCurrent =
-      requestId === null
-        ? activeTailRequestId === null
-        : activeTailRequestId === requestId &&
-          activeTailSourceRequestId === sourceRequestId;
-    if (
-      !isCurrentRequest(sourceRequestId) ||
-      currentAfterStop.tailRequestId !== requestId ||
-      !tailIdentityStillCurrent
-    ) {
-      return {
-        status: "unavailable",
-        detail: `${channel}: clear cancelled because the event-log source or live tail changed`,
-      };
-    }
-    const clearingChannels = pendingChannelClears.get(sourceRequestId) ?? new Set<string>();
-    if (clearingChannels.has(channel)) {
+    if (pendingChannelClears.has(sourceRequestId)) {
       return { status: "unavailable", detail: `${channel}: a clear is already in progress` };
     }
-    clearingChannels.add(channel);
-    pendingChannelClears.set(sourceRequestId, clearingChannels);
     const ownsClearTail = () =>
       isCurrentRequest(sourceRequestId) &&
       requestId === get().tailRequestId &&
       (requestId === null
         ? activeTailRequestId === null
         : activeTailRequestId === requestId && activeTailSourceRequestId === sourceRequestId);
-    let result: EvtxClearStatusResult;
+    pendingChannelClears.add(sourceRequestId);
+    let completion: { result: EvtxClearStatusResult } | { error: unknown };
     try {
-      const response = await clearEventLogChannel(channel, confirmed, currentAfterStop.remoteMachine)
-        .finally(() => {
-          clearingChannels.delete(channel);
-          if (clearingChannels.size === 0) pendingChannelClears.delete(sourceRequestId);
-        });
-      result = response.result;
-    } catch (error) {
-      if (wasTailing && ownsClearTail()) await get().startLiveTail();
-      throw error;
-    }
-    const currentAfterClear = get();
-    const canMutateCurrentTail = ownsClearTail();
-    if (result.status === "cleared" && isCurrentRequest(sourceRequestId)) {
-      const remainingTailChannels = new Set(
-        [...currentAfterClear.tailChannels].filter((name) => name !== channel)
-      );
-      if (
-        canMutateCurrentTail &&
-        wasTailing &&
-        remainingTailChannels.size === 0 &&
-        activeTailRequestId === requestId &&
-        activeTailSourceRequestId === sourceRequestId
-      ) {
-        activeTailRequestId = null;
-        activeTailSourceRequestId = null;
-        activeTailChannels = new Set<string>();
+      if (wasTailing) {
+        const key = tailSequenceKey(requestId, channel);
+        const received = new Set(
+          tailSequenceSnapshots.get(key) ?? tailSequences.get(key) ?? []
+        );
+        tailSequenceSnapshots.set(key, received);
+        if (activeTailRequestId === requestId) activeTailChannels.delete(channel);
+        const outcome = await stopTailRequest(requestId, channel);
+        if (outcome.error) {
+          const gap = `${channel}: live tail stop failed (${outcome.error})`;
+          rememberTailStopGapOwner(gap, tailSequenceKey(requestId, channel));
+          if (
+            isLatestTailStop(outcome) &&
+            get().tailRequestId === requestId &&
+            isCurrentRequest(sourceRequestId) &&
+            activeTailRequestId === requestId &&
+            activeTailSourceRequestId === sourceRequestId
+          ) {
+            set((current) => ({
+              tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, [gap]),
+            }));
+          }
+          if (
+            isLatestTailStop(outcome) &&
+            activeTailRequestId === requestId &&
+            activeTailSourceRequestId === sourceRequestId
+          ) {
+            activeTailChannels.add(channel);
+          }
+          return {
+            status: "unavailable",
+            detail: `${channel}: live tail stop failed (${outcome.error})`,
+          };
+        }
+        if (outcome.status && isLatestTailStop(outcome)) {
+          const missingSequences = Array.from(
+            { length: outcome.status.nextSequence },
+            (_, sequence) =>
+              received.has(sequence)
+                ? null
+                : `${outcome.status!.channel}: live tail batch ${sequence} was not received`
+          ).filter((gap): gap is string => gap !== null);
+          if (
+            isCurrentRequest(sourceRequestId) &&
+            get().tailRequestId === requestId &&
+            activeTailRequestId === requestId &&
+            activeTailSourceRequestId === sourceRequestId &&
+            (outcome.status.coverageGaps.length > 0 || missingSequences.length > 0)
+          ) {
+            set((current) => ({
+              tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, [
+                ...outcome.status!.coverageGaps,
+                ...missingSequences,
+              ]),
+            }));
+          }
+        }
+        tailSequences.delete(key);
+        tailSequenceSnapshots.delete(key);
       }
-      set((current) => ({
-        records: current.records.filter((record) => record.channel !== channel),
-        loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
-        channels: current.channels.map((info) =>
-          info.name === channel ? { ...info, eventCount: 0 } : info
-        ),
-        sourceManifest: null,
-        coverageGaps: current.coverageGaps.filter(
-          (gap) => !coverageBelongsToChannel(gap, channel, current.remoteMachine)
-        ),
-        coverageDetails: current.coverageDetails.filter(
-          (detail) => !coverageBelongsToChannel(detail.source, channel, current.remoteMachine)
-        ),
-        tailCoverageGaps: current.tailCoverageGaps.filter(
-          (gap) => !gap.startsWith(`${channel}:`)
-        ),
-        ...(canMutateCurrentTail ? {
-          tailMode: remainingTailChannels.size > 0 ? current.tailMode : null,
-          tailRequestId: remainingTailChannels.size > 0 ? current.tailRequestId : null,
-          tailChannels: remainingTailChannels,
-        } : {}),
-      }));
-    } else if (
-      result.status !== "cleared" &&
-      wasTailing &&
-      canMutateCurrentTail
-    ) {
-      // A denied, unavailable, or cancelled clear must leave the live view in the state the
-      // operator was using before confirmation.
-      await get().startLiveTail();
+      if (!ownsClearTail()) {
+        return {
+          status: "unavailable",
+          detail: `${channel}: clear cancelled because the event-log source or live tail changed`,
+        };
+      }
+      completion = await clearEventLogChannel(channel, confirmed, get().remoteMachine).then(
+        ({ result }) => ({ result }),
+        (error: unknown) => ({ error }),
+      );
+      const currentAfterClear = get();
+      const canMutateCurrentTail = ownsClearTail();
+      if ("result" in completion && completion.result.status === "cleared" && isCurrentRequest(sourceRequestId)) {
+        const remainingTailChannels = new Set(
+          [...currentAfterClear.tailChannels].filter((name) => name !== channel)
+        );
+        if (
+          canMutateCurrentTail &&
+          wasTailing &&
+          remainingTailChannels.size === 0 &&
+          activeTailRequestId === requestId &&
+          activeTailSourceRequestId === sourceRequestId
+        ) {
+          activeTailRequestId = null;
+          activeTailSourceRequestId = null;
+          activeTailChannels = new Set<string>();
+        }
+        set((current) => ({
+          records: current.records.filter((record) => record.channel !== channel),
+          loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
+          channels: current.channels.map((info) =>
+            info.name === channel ? { ...info, eventCount: 0 } : info
+          ),
+          sourceManifest: null,
+          coverageGaps: current.coverageGaps.filter(
+            (gap) => !coverageBelongsToChannel(gap, channel, current.remoteMachine)
+          ),
+          coverageDetails: current.coverageDetails.filter(
+            (detail) => !coverageBelongsToChannel(detail.source, channel, current.remoteMachine)
+          ),
+          tailCoverageGaps: current.tailCoverageGaps.filter(
+            (gap) => !gap.startsWith(`${channel}:`)
+          ),
+          ...(canMutateCurrentTail ? {
+            tailMode: remainingTailChannels.size > 0 ? current.tailMode : null,
+            tailRequestId: remainingTailChannels.size > 0 ? current.tailRequestId : null,
+            tailChannels: remainingTailChannels,
+          } : {}),
+        }));
+      }
+    } finally {
+      pendingChannelClears.delete(sourceRequestId);
     }
-    return result;
+    if (("error" in completion || completion.result.status !== "cleared") && wasTailing && ownsClearTail()) {
+      // Restore a watch stopped for this clear, retaining coverage from before the restart.
+      await get().startLiveTail({ preserveCoverage: true });
+    }
+    if ("error" in completion) throw completion.error;
+    return completion.result;
   },
   setLoadError: (error) =>
     set(

@@ -214,12 +214,40 @@ describe("event-log live operations", () => {
     });
     await useEvtxStore.getState().startLiveTail();
     const previousRequest = useEvtxStore.getState().tailRequestId;
+    useEvtxStore.setState({ tailCoverageGaps: ["System: earlier diagnostic"] });
 
     await expect(useEvtxStore.getState().clearChannel("Application", true)).rejects.toThrow();
     const after = useEvtxStore.getState();
     await after.stopLiveTail();
 
     expect(after.tailRequestId).not.toBe(previousRequest);
+    expect(after.tailChannels).toEqual(new Set(["Application", "System"]));
+    expect(after.tailCoverageGaps).toContain("System: earlier diagnostic");
+  });
+
+  it("keeps a second clear from stopping a different watch on the same source", async () => {
+    const pending = deferred<{ channel: string; result: { status: "denied"; detail: string } }>();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
+      name === "evtx_clear_channel" && args.channel === "Application" ? pending.promise : defaultInvoke(name, args)
+    );
+    await useEvtxStore.getState().startLiveTail();
+
+    const clear = useEvtxStore.getState().clearChannel("Application", true);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "evtx_clear_channel", expect.objectContaining({ channel: "Application" }),
+    ));
+    const overlapping = await useEvtxStore.getState().clearChannel("System", true);
+    const stoppedSystem = invoke.mock.calls.some(([name, args]) =>
+      name === "evtx_stop_tail" && args.channel === "System"
+    );
+    pending.resolve({ channel: "Application", result: { status: "denied", detail: "Clear denied" } });
+    await clear;
+    const after = useEvtxStore.getState();
+    await after.stopLiveTail();
+
+    expect(overlapping.status).toBe("unavailable");
+    expect(stoppedSystem).toBe(false);
     expect(after.tailChannels).toEqual(new Set(["Application", "System"]));
   });
 
