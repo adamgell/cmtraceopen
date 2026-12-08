@@ -155,23 +155,22 @@ fn is_export_value_boundary(character: char) -> bool {
 }
 
 fn export_value_marker_len(value: &str) -> usize {
-    let quote = value.chars().next().filter(|ch| matches!(ch, '"' | '\''));
-    let mut rest = quote
-        .and_then(|quote| value.strip_prefix(quote))
-        .unwrap_or(value);
-    let original = rest;
+    let mut rest = value;
     while let Some((_, tail)) = split_export_marker(rest) {
         rest = tail;
     }
-    if rest.len() == original.len() {
-        return 0;
-    }
-    if let Some(quote) = quote {
-        return rest
-            .strip_prefix(quote)
-            .map_or(0, |tail| value.len() - tail.len());
-    }
     value.len() - rest.len()
+}
+
+fn closing_export_quote(value: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (index, character) in value.char_indices() {
+        if !escaped && character == quote {
+            return Some(index);
+        }
+        escaped = !escaped && character == '\\';
+    }
+    None
 }
 
 fn redact_shared_export_text(value: &str) -> String {
@@ -256,17 +255,40 @@ fn redact_export_text(value: &str) -> String {
             break;
         };
         let value_start = value_start + value_offset;
-        let marker_end = value_start + export_value_marker_len(&redacted[value_start..]);
-        let value_end = redacted[marker_end..]
-            .find(is_export_value_boundary)
-            .map_or(redacted.len(), |offset| marker_end + offset);
-        if marker_end > value_start && value_end == marker_end {
-            cursor = marker_end;
+        let quote = redacted[value_start..]
+            .chars()
+            .next()
+            .filter(|ch| matches!(ch, '"' | '\''));
+        let content_start = value_start + usize::from(quote.is_some());
+        let content = &redacted[content_start..];
+        let marker_len = export_value_marker_len(content);
+        let (content_end, closing_quote_len) = if let Some(quote) = quote {
+            let line_end = content.find(['\r', '\n']).unwrap_or(content.len());
+            match closing_export_quote(&content[..line_end], quote) {
+                Some(end) => (end, 1),
+                None => (line_end, 0),
+            }
+        } else {
+            let end = content[marker_len..]
+                .find(is_export_value_boundary)
+                .map_or(content.len(), |offset| marker_len + offset);
+            (end, 0)
+        };
+        if marker_len == content_end {
+            cursor = content_start + marker_len + closing_quote_len;
             continue;
         }
         let marker = format!("[sensitive:{sensitive}]");
-        redacted.replace_range(value_start..value_end, &marker);
-        cursor = value_start + marker.len();
+        let replacement = if content[..marker_len].ends_with(&marker) {
+            ""
+        } else {
+            &marker
+        };
+        redacted.replace_range(
+            content_start + marker_len..content_start + content_end,
+            replacement,
+        );
+        cursor = content_start + marker_len + replacement.len() + closing_quote_len;
     }
     redacted
 }
@@ -1157,6 +1179,20 @@ mod tests {
             assert_eq!(redact_export_text(value), projected);
             assert_eq!(redact_export_text(&projected), projected);
         }
+    }
+
+    #[test]
+    fn export_text_masks_a_quoted_tail_after_a_marker() {
+        let raw = r#"CredentialCustom="[account:0123456789abcdef]ABC123456"; EventID=4624"#;
+        let expected = r#"CredentialCustom="[account:0123456789abcdef][sensitive:SensitiveXmlValue]"; EventID=4624"#;
+        assert_eq!(redact_export_text(raw), expected);
+        assert_eq!(redact_export_text(expected), expected);
+
+        let native_raw =
+            r"CredentialCustom='[sensitive:SensitiveXmlValue]before\'after'; EventID=4624";
+        let native_expected = "CredentialCustom='[sensitive:SensitiveXmlValue]'; EventID=4624";
+        assert_eq!(redact_export_text(native_raw), native_expected);
+        assert_eq!(redact_export_text(native_expected), native_expected);
     }
 
     fn record(message: &str) -> EvtxRecord {
