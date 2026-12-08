@@ -824,8 +824,59 @@ describe("merged tab live tailing", () => {
     { filePath: AGENT, label: "Agent" },
   );
 
+  it("keeps the single-file tail live while comparison rows stay fixed", async () => {
+    const initialEntry = tailed(IME, 1, 1_000, "ime start");
+    for (const entry of [initialEntry, tailed(AGENT, 1, 2_000, "agent start")]) {
+      setCachedTabSnapshot(entry.filePath, {
+        entries: [entry],
+        totalLines: 1,
+        byteOffset: 100,
+        formatDetected: "Timestamped",
+        parserSelection: PLAIN_SELECTION,
+        sourceOpenMode: "single-file",
+        selectedSourceFilePath: entry.filePath,
+        activeColumns: ["message"],
+      });
+    }
+    useLogStore.setState({
+      openFilePath: IME,
+      sourceOpenMode: "single-file",
+      formatDetected: "Timestamped",
+      byteOffset: 100,
+      totalLines: 1,
+      entries: [initialEntry],
+    });
+
+    renderHook(() => useFileWatcher());
+    await waitFor(() => expect(eventMocks.tailListener).not.toBeNull());
+    expect(startTailMock).toHaveBeenCalledOnce();
+    expect(startTailMock.mock.calls[0][0]).toBe(IME);
+
+    emit({ filePath: IME, entries: [{ ...tailed(IME, 2, 4_000, "[Sync] finished"), id: 1 }] });
+    expect(messages()).toEqual(["ime start", "[Sync] finished"]);
+
+    act(compareSources);
+    const comparison = useLogStore.getState().diffState!;
+    const comparisonMessages = [comparison.entriesA, comparison.entriesB].map((rows) =>
+      rows.map((entry) => entry.message),
+    );
+
+    emit({ filePath: IME, entries: [{ ...tailed(IME, 3, 5_000, "ime later"), id: 2 }] });
+    expect(messages()).toEqual(["ime start", "[Sync] finished", "ime later"]);
+    const currentComparison = useLogStore.getState().diffState!;
+    expect([currentComparison.entriesA, currentComparison.entriesB].map((rows) =>
+      rows.map((entry) => entry.message),
+    )).toEqual(comparisonMessages);
+    expect(stopTailMock).not.toHaveBeenCalled();
+
+    act(() => useLogStore.getState().closeDiff());
+    expect(messages()).toEqual(["ime start", "[Sync] finished", "ime later"]);
+    expect(startTailMock).toHaveBeenCalledOnce();
+    expect(stopTailMock).not.toHaveBeenCalled();
+  });
+
   it.each(["single-file", "merged", "aggregate-folder"] as const)(
-    "restores %s tailing after closing a replacement diff",
+    "keeps %s tailing through replacement comparisons",
     async (mode) => {
       seedMergedTab();
       if (mode !== "merged") {
@@ -841,24 +892,38 @@ describe("merged tab live tailing", () => {
       }
       renderHook(() => useFileWatcher());
       await waitFor(() => expect(eventMocks.tailListener).not.toBeNull());
-      const initialStarts = startTailMock.mock.calls.length;
-      act(compareSources);
-      act(compareSources);
+      const initialStarts = mode === "merged" ? 2 : 1;
       expect(startTailMock).toHaveBeenCalledTimes(initialStarts);
+
+      act(compareSources);
+      act(compareSources);
+      expect(useLogStore.getState().sourceOpenMode).toBe("diff");
+      emit({ filePath: IME, entries: [{ ...tailed(IME, 3, 5_000, "[Sync] finished"), id: 1 }] });
+      const expectedMessages = mode === "merged"
+        ? ["ime start", "agent start", "ime later", "[Sync] finished"]
+        : ["ime start", "[Sync] finished"];
+      expect(messages()).toEqual(expectedMessages);
+      expect(stopTailMock).not.toHaveBeenCalled();
 
       act(() => useLogStore.getState().closeDiff());
 
       expect(useLogStore.getState().sourceOpenMode).toBe(mode);
-      await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(initialStarts * 2));
-      emit({ filePath: IME, entries: [tailed(IME, 3, 5_000, "ime later")] });
-      expect(messages().filter((message) => message === "ime later")).toHaveLength(mode === "merged" ? 2 : 1);
+      expect(messages()).toEqual(expectedMessages);
+      expect(startTailMock).toHaveBeenCalledTimes(initialStarts);
+      expect(stopTailMock).not.toHaveBeenCalled();
     },
   );
 
-  it("ignores ordinary tail events while a diff is active", async () => {
-    await mountMerged();
+  it("ignores tail events during a comparison with no retained source", async () => {
+    seedMergedTab();
+    useLogStore.getState().closeMergedTab();
+    renderHook(() => useFileWatcher());
+    await waitFor(() => expect(eventMocks.tailListener).not.toBeNull());
     act(compareSources);
     const before = useLogStore.getState();
+    expect(before.sourceOpenMode).toBe("diff");
+    expect(before.preDiffSourceOpenMode).toBeNull();
+    expect(startTailMock).not.toHaveBeenCalled();
 
     emit({ filePath: IME, entries: [tailed(IME, 3, 5_000, "ime later")] });
     emit({ filePath: IME, reset: true, entries: [] });
@@ -870,11 +935,30 @@ describe("merged tab live tailing", () => {
     expect(useLogStore.getState()).toBe(before);
   });
 
-  it("does not restore a stale diff mode after switching views", async () => {
+  it("stops the retained tails when another source replaces the compared view", async () => {
     await mountMerged();
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));
     act(compareSources);
-    act(() => useLogStore.getState().setSourceOpenMode("single-file"));
+    expect(stopTailMock).not.toHaveBeenCalled();
+
+    const replacement = "/logs/Other.log";
+    act(() => useLogStore.setState({
+      sourceOpenMode: "single-file",
+      mergedTabState: null,
+      openFilePath: replacement,
+      entries: [],
+      totalLines: 0,
+      byteOffset: 0,
+    }));
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(3));
+    expect(startTailMock.mock.calls[2][0]).toBe(replacement);
+    expect(stopTailMock).toHaveBeenCalledTimes(2);
+    expect(stopTailMock).toHaveBeenCalledWith(IME);
+    expect(stopTailMock).toHaveBeenCalledWith(AGENT);
+
     act(() => useLogStore.getState().closeDiff());
     expect(useLogStore.getState().sourceOpenMode).toBe("single-file");
+    expect(startTailMock).toHaveBeenCalledTimes(3);
+    expect(stopTailMock).toHaveBeenCalledTimes(2);
   });
 });

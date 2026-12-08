@@ -8,7 +8,7 @@ import {
   parseRegistryFile,
   stopTail,
 } from "./commands";
-import { useLogStore, setCachedTabSnapshot, getCachedTabSnapshot } from "../stores/log-store";
+import { getTailSourceOpenMode, useLogStore, setCachedTabSnapshot, getCachedTabSnapshot } from "../stores/log-store";
 import type { TabEntrySnapshot } from "./tab-snapshot-cache";
 import { getColumnsForParser, getColumnsForAggregate } from "./column-config";
 import { getBaseName } from "./file-paths";
@@ -137,9 +137,11 @@ export function getLogSourcePath(source: LogSource): string {
 
 async function stopCurrentTailIfNeeded(nextFilePath: string | null): Promise<void> {
   const state = useLogStore.getState();
-  const currentPaths =
-    state.sourceOpenMode === "aggregate-folder"
-      ? state.aggregateFiles.map((file) => file.filePath)
+  const mode = getTailSourceOpenMode(state);
+  const currentPaths = mode === "aggregate-folder"
+    ? state.aggregateFiles.map((file) => file.filePath)
+    : mode === "merged"
+      ? Object.keys(state.mergedTabState?.sourceTails ?? {})
       : state.openFilePath
         ? [state.openFilePath]
         : [];
