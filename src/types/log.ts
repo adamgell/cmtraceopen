@@ -283,6 +283,8 @@ export interface FirewallSourceMetadata {
 }
 
 export interface ParseResult extends FirewallSourceMetadata {
+  /** Native watch state from this parse. The viewer carries it unchanged. */
+  ordinaryTailSeed?: string;
   entries: LogEntry[];
   formatDetected: LogFormat;
   parserSelection: ParserSelectionInfo;
@@ -300,6 +302,7 @@ export interface ParseResult extends FirewallSourceMetadata {
 }
 
 export interface AggregateParsedFileResult extends FirewallSourceMetadata {
+  ordinaryTailSeed?: string;
   filePath: string;
   totalLines: number;
   parseErrors: number;

@@ -139,37 +139,37 @@ export function getLogSourcePath(source: LogSource): string {
 async function stopCurrentTailIfNeeded(nextFilePath: string | null): Promise<void> {
   const state = useLogStore.getState();
   const mode = getTailSourceOpenMode(state);
-  const currentPaths = mode === "aggregate-folder"
-    ? state.aggregateFiles.map((file) => file.filePath)
+  const currentWatches = mode === "aggregate-folder"
+    ? state.aggregateFiles.map(file => ({
+      path: file.filePath, expectsOrdinary: file.ordinaryTailSeed !== undefined,
+    }))
     : mode === "merged"
-      ? Object.keys(state.mergedTabState?.sourceTails ?? {})
+      ? Object.keys(state.mergedTabState?.sourceTails ?? {}).map(path => ({ path, expectsOrdinary: true }))
       : state.openFilePath
-        ? [state.openFilePath]
+        ? [{ path: state.openFilePath, expectsOrdinary: state.ordinaryTailSeed !== undefined }]
         : [];
 
-  if (currentPaths.length === 0) {
+  if (currentWatches.length === 0) {
     return;
   }
 
-  if (nextFilePath && currentPaths.length === 1 && currentPaths[0] === nextFilePath) {
+  if (nextFilePath && currentWatches.length === 1 && currentWatches[0].path === nextFilePath) {
     return;
   }
 
   const ordinaryWatches = new Map<string, number>();
-  for (const path of currentPaths) {
-    if (state.firewallSources[path]) continue;
+  for (const { path } of currentWatches) {
     const epoch = state.ordinaryWatchEpochs.get(path);
     if (epoch !== undefined) ordinaryWatches.set(path, epoch);
   }
   state.endOrdinaryWatches(ordinaryWatches);
 
   await Promise.all(
-    currentPaths.map((currentPath) => {
-      const owner = state.firewallSources[currentPath];
-      if (owner && !owner.active) return;
-      const control = owner
+    currentWatches.map(({ path: currentPath, expectsOrdinary }) => {
+      const owner = expectsOrdinary ? undefined : state.firewallSources[currentPath];
+      const control = ordinaryWatches.get(currentPath) ?? (owner?.active
         ? { sourceSessionId: owner.sessionId, watchEpoch: owner.watchEpoch }
-        : ordinaryWatches.get(currentPath);
+        : undefined);
       if (control === undefined) return;
       if (typeof control !== "number") state.endFirewallWatch(currentPath, control);
       return stopTail(currentPath, control).catch((error) => {
@@ -241,7 +241,7 @@ async function applyParseResultToStore(
   state.setSelectedSourceFilePath(selectedFilePath);
   state.setSourceOpenMode("single-file");
   state.setAggregateFiles([]);
-  state.setEntries(result.entries);
+  state.setEntries(result.entries, result.ordinaryTailSeed);
   state.setFormatDetected(result.formatDetected);
   state.setParserSelection(result.parserSelection);
   state.setTotalLines(result.totalLines);
@@ -260,6 +260,7 @@ async function applyParseResultToStore(
     formatDetected: result.formatDetected,
     parserSelection: result.parserSelection,
     totalLines: result.totalLines,
+    ordinaryTailSeed: result.ordinaryTailSeed,
     byteOffset: result.byteOffset,
     selectedSourceFilePath: selectedFilePath,
     sourceOpenMode: "single-file",
@@ -375,6 +376,7 @@ async function loadFolderProgressive(
       formatDetected: result.formatDetected,
       parserSelection: result.parserSelection,
       totalLines: result.totalLines,
+      ordinaryTailSeed: result.ordinaryTailSeed,
       byteOffset: result.byteOffset,
       selectedSourceFilePath: result.filePath,
       sourceOpenMode: "single-file",
@@ -396,6 +398,7 @@ async function loadFolderProgressive(
       totalLines: result.totalLines,
       parseErrors: result.parseErrors,
       fileSize: result.fileSize,
+      ordinaryTailSeed: result.ordinaryTailSeed,
       byteOffset: result.byteOffset,
       formatDetected: result.formatDetected,
       parserSelection: result.parserSelection,
@@ -627,6 +630,7 @@ function cachedParseResult(
     filePath,
     fileSize: 0,
     modifiedUnixMs: null,
+    ordinaryTailSeed: cached.ordinaryTailSeed,
     byteOffset: cached.byteOffset,
     ...overrides,
   } as ParseResult;
@@ -716,7 +720,7 @@ export async function loadSelectedLogFile(
       });
     }
 
-    state.setEntries(cached.entries);
+    state.setEntries(cached.entries, cached.ordinaryTailSeed);
     state.setSelectedSourceFilePath(cached.selectedSourceFilePath);
     state.setOpenFilePath(filePath);
     state.setFormatDetected(cached.formatDetected);
@@ -835,7 +839,7 @@ export async function switchToTab(
       logState.setBundleMetadata(null);
     }
 
-    logState.setEntries(cached.entries);
+    logState.setEntries(cached.entries, cached.ordinaryTailSeed);
     logState.setSelectedSourceFilePath(cached.selectedSourceFilePath);
     logState.setOpenFilePath(filePath);
     logState.setFormatDetected(cached.formatDetected);
@@ -998,6 +1002,7 @@ export async function loadFilesAsLogSource(paths: string[]): Promise<boolean> {
         formatDetected: result.formatDetected,
         parserSelection: result.parserSelection,
         totalLines: result.totalLines,
+        ordinaryTailSeed: result.ordinaryTailSeed,
         byteOffset: result.byteOffset,
         selectedSourceFilePath: result.filePath,
         sourceOpenMode: "single-file",
@@ -1018,6 +1023,7 @@ export async function loadFilesAsLogSource(paths: string[]): Promise<boolean> {
         totalLines: result.totalLines,
         parseErrors: result.parseErrors,
         fileSize: result.fileSize,
+        ordinaryTailSeed: result.ordinaryTailSeed,
         byteOffset: result.byteOffset,
         formatDetected: result.formatDetected,
         parserSelection: result.parserSelection,

@@ -1,9 +1,9 @@
 use crate::error::AppError;
-use crate::models::log_entry::{LogEntry, LogFormat, ParserKind};
+use crate::models::log_entry::LogEntry;
 use crate::state::app_state::{AppState, TailSessionLease};
 use crate::watcher::{
     firewall::{self, FirewallControlToken, FirewallDecodingStatus, StartAdmission},
-    tail::{self, TailEntryAmendment},
+    tail::{self, OrdinaryTailSeed, TailEntryAmendment},
 };
 use cmtraceopen_parser::{
     models::firewall::FirewallCoverage, parser::firewall_stream::FirewallRowReplacement,
@@ -60,8 +60,10 @@ fn tail_lease(
     ordinary_watch_epoch: Option<u64>,
 ) -> Result<TailSessionLease, AppError> {
     match (firewall_control, ordinary_watch_epoch) {
-        (Some(control), None) => Ok(TailSessionLease::Firewall(control)),
-        (None, Some(epoch)) if state.issued_ordinary_watch_epoch(epoch) => {
+        (Some(control), None) if state.issued_tail_watch_epoch(control.watch_epoch) => {
+            Ok(TailSessionLease::Firewall(control))
+        }
+        (None, Some(epoch)) if state.issued_tail_watch_epoch(epoch) => {
             Ok(TailSessionLease::Ordinary(epoch))
         }
         _ => Err(AppError::InvalidInput(
@@ -87,34 +89,41 @@ fn admit_tail_start(
     state: &AppState,
     path: &Path,
     lease: &TailSessionLease,
-    byte_offset: u64,
-    next_id: u64,
-    next_line: u32,
+    ordinary_tail_seed: Option<&str>,
     launch: impl FnOnce(TailLaunch) -> Result<tail::TailSession, crate::error::AppError>,
 ) -> Result<(), crate::error::AppError> {
-    let mut files = state
-        .open_files
-        .lock()
-        .map_err(|e| crate::error::AppError::State(e.to_string()))?;
+    let mut files = if matches!(lease, TailSessionLease::Firewall(_)) {
+        Some(
+            state
+                .open_files
+                .lock()
+                .map_err(|e| AppError::State(e.to_string()))?,
+        )
+    } else {
+        None
+    };
     let mut sessions = state
         .tail_sessions
         .lock()
         .map_err(|e| crate::error::AppError::State(e.to_string()))?;
-    if let TailSessionLease::Ordinary(epoch) = lease {
-        if sessions
-            .get(path)
-            .is_some_and(|slot| *epoch <= slot.ordinary_high_water)
-        {
-            return Ok(());
-        }
+    if sessions
+        .get(path)
+        .is_some_and(|slot| lease.epoch() <= slot.watch_high_water)
+    {
+        return Ok(());
     }
-    let opened = files.get_mut(path).ok_or_else(|| {
-        crate::error::AppError::InvalidInput(format!("file is not open: {}", path.display()))
-    })?;
-    let slot = sessions.entry(path.to_path_buf()).or_default();
+    let mut owner = files
+        .as_mut()
+        .and_then(|files| files.get_mut(path))
+        .and_then(|opened| opened.firewall.as_mut());
     let start = match lease {
         TailSessionLease::Firewall(control) => {
-            let Some(owner) = opened.firewall.as_mut() else {
+            if ordinary_tail_seed.is_some() {
+                return Err(AppError::InvalidInput(
+                    "A firewall watcher cannot use an ordinary tail seed".into(),
+                ));
+            }
+            let Some(owner) = owner.as_deref_mut() else {
                 return Ok(());
             };
             if owner.start(Some(control)) != StartAdmission::Started {
@@ -123,36 +132,20 @@ fn admit_tail_start(
             TailLaunch::Firewall(control.clone())
         }
         TailSessionLease::Ordinary(epoch) => {
-            if opened.firewall.is_some() {
-                return Ok(());
-            }
-            if opened.parser_selection.parser == ParserKind::WindowsFirewall {
-                return Err(crate::error::AppError::State(
-                    "Firewall continuation is unavailable; reopen the source".into(),
-                ));
-            }
-            slot.ordinary_high_water = *epoch;
-            TailLaunch::Ordinary(
-                tail::TailStart {
-                    byte_offset,
-                    next_id,
-                    next_line,
-                    parser_selection: opened.parser_selection.clone(),
-                    file_identity: opened.file_identity,
-                    initial_logical_record: (opened.byte_offset == byte_offset)
-                        .then(|| opened.initial_logical_record.take())
-                        .flatten(),
-                },
-                *epoch,
-            )
+            let encoded = ordinary_tail_seed.ok_or_else(|| {
+                AppError::InvalidInput(
+                    "An ordinary watcher requires its accepted parse seed".into(),
+                )
+            })?;
+            TailLaunch::Ordinary(OrdinaryTailSeed::decode_for_path(encoded, path)?, *epoch)
         }
     };
+    let slot = sessions.entry(path.to_path_buf()).or_default();
+    slot.watch_high_water = lease.epoch();
     let session = match launch(start) {
         Ok(session) => session,
         Err(error) => {
-            if let (TailSessionLease::Firewall(control), Some(owner)) =
-                (lease, opened.firewall.as_mut())
-            {
+            if let (TailSessionLease::Firewall(control), Some(owner)) = (lease, owner) {
                 owner.stop(Some(control));
             }
             return Err(error);
@@ -195,9 +188,11 @@ fn control_tail(
         .tail_sessions
         .lock()
         .map_err(|e| crate::error::AppError::State(e.to_string()))?;
-    let slot = if let (TailControl::Stop, TailSessionLease::Ordinary(epoch)) = (action, lease) {
+    let cancel_pending_start = matches!(action, TailControl::Stop)
+        && (firewall_admitted || matches!(lease, TailSessionLease::Ordinary(_)));
+    let slot = if cancel_pending_start {
         let slot = sessions.entry(path.to_path_buf()).or_default();
-        slot.ordinary_high_water = slot.ordinary_high_water.max(*epoch);
+        slot.watch_high_water = slot.watch_high_water.max(lease.epoch());
         slot
     } else {
         let Some(slot) = sessions.get_mut(path) else {
@@ -235,21 +230,16 @@ fn control_tail(
 
 // The native process outlives a WebView reload, as can its tail workers.
 #[tauri::command]
-pub fn allocate_ordinary_watch_epoch(state: State<'_, AppState>) -> Result<u64, AppError> {
-    state.allocate_ordinary_watch_epoch()
+pub fn allocate_tail_watch_epoch(state: State<'_, AppState>) -> Result<u64, AppError> {
+    state.allocate_tail_watch_epoch()
 }
 
-// Tauri injects app/state; retain the ordinary IPC arguments alongside the firewall token.
-#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub fn start_tail(
     path: String,
-    _format: LogFormat,
-    byte_offset: u64,
-    next_id: u64,
-    next_line: u32,
     firewall_control: Option<FirewallControlToken>,
     ordinary_watch_epoch: Option<u64>,
+    ordinary_tail_seed: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), crate::error::AppError> {
@@ -259,9 +249,7 @@ pub fn start_tail(
         &state,
         &path_buf,
         &lease,
-        byte_offset,
-        next_id,
-        next_line,
+        ordinary_tail_seed.as_deref(),
         |launch| match launch {
             TailLaunch::Firewall(control) => {
                 firewall::start_session(path_buf.clone(), control, app)
@@ -327,6 +315,7 @@ mod ordinary_tail_admission_tests;
 #[cfg(test)]
 mod firewall_control_tests {
     use super::*;
+    use crate::commands::file_ops::open_log_file_impl;
     use crate::state::app_state::OpenFile;
     use crate::watcher::firewall::*;
     fn state() -> (AppState, tempfile::TempDir, PathBuf, FirewallControlToken) {
@@ -361,20 +350,21 @@ mod firewall_control_tests {
             ..current.clone()
         });
         let current = TailSessionLease::Firewall(current);
-        let ordinary = TailSessionLease::Ordinary(2);
+        let ordinary = TailSessionLease::Ordinary(3);
         let mut stop = None;
-        admit_tail_start(&state, &path, &current, 999, 999, 999, |launch| {
+        admit_tail_start(&state, &path, &current, None, |launch| {
             assert!(matches!(launch, TailLaunch::Firewall(_)));
             let (session, flag) = tail::TailSession::controlled();
             stop = Some(flag);
             Ok(session)
         })
         .unwrap();
-        for token in [&ordinary, &older, &current] {
-            admit_tail_start(&state, &path, token, 999, 999, 999, |_| {
-                panic!("must not launch")
-            })
-            .unwrap();
+        assert!(admit_tail_start(&state, &path, &ordinary, None, |_| {
+            panic!("an ordinary start must provide a matching seed")
+        })
+        .is_err());
+        for token in [&older, &current] {
+            admit_tail_start(&state, &path, token, None, |_| panic!("must not launch")).unwrap();
         }
         assert!(!stop
             .as_ref()
@@ -388,23 +378,67 @@ mod firewall_control_tests {
             .load(std::sync::atomic::Ordering::Relaxed));
         control_tail(&state, &path, &current, TailControl::Stop).unwrap();
         assert!(stop.unwrap().load(std::sync::atomic::Ordering::Relaxed));
-        admit_tail_start(&state, &path, &current, 0, 0, 0, |_| {
-            panic!("cancelled epoch")
-        })
-        .unwrap();
+        admit_tail_start(&state, &path, &current, None, |_| panic!("cancelled epoch")).unwrap();
     }
+    #[test]
+    fn delayed_ordinary_start_does_not_replace_a_newer_firewall_worker() {
+        let (state, _dir, path, _) = state();
+        std::fs::write(&path, "earlier ordinary log\n").unwrap();
+        let ordinary = open_log_file_impl(path.to_str().unwrap(), &state).unwrap();
+        let earlier = state.allocate_tail_watch_epoch().unwrap();
+        std::fs::write(&path, "#Software: Microsoft Windows Firewall\n").unwrap();
+        let parsed = open_log_file_impl(path.to_str().unwrap(), &state).unwrap();
+        let firewall = TailSessionLease::Firewall(FirewallControlToken {
+            source_session_id: parsed.firewall_session_id.unwrap(),
+            watch_epoch: state.allocate_tail_watch_epoch().unwrap(),
+        });
+        let (worker, stopped) = tail::TailSession::controlled();
+        admit_tail_start(&state, &path, &firewall, None, |_| Ok(worker)).unwrap();
+        admit_tail_start(
+            &state,
+            &path,
+            &TailSessionLease::Ordinary(earlier),
+            ordinary.ordinary_tail_seed.as_deref(),
+            |_| panic!("an older ordinary start must not replace the firewall worker"),
+        )
+        .unwrap();
+        control_tail(
+            &state,
+            &path,
+            &TailSessionLease::Ordinary(earlier),
+            TailControl::Stop,
+        )
+        .unwrap();
+        assert!(!stopped.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn cancelling_a_newer_firewall_start_fences_pending_ordinary_and_firewall_starts() {
+        let (state, _dir, path, firewall) = state();
+        let earlier = state.allocate_tail_watch_epoch().unwrap();
+        assert_eq!(
+            state.allocate_tail_watch_epoch().unwrap(),
+            firewall.watch_epoch
+        );
+        let latest = TailSessionLease::Firewall(firewall);
+        control_tail(&state, &path, &latest, TailControl::Stop).unwrap();
+
+        for older in [TailSessionLease::Ordinary(earlier), latest] {
+            admit_tail_start(&state, &path, &older, None, |_| {
+                panic!("a cancelled or older start must stay retired")
+            })
+            .unwrap();
+        }
+    }
+
     #[test]
     fn firewall_late_control_cannot_touch_reopened_ordinary_source() {
         let (state, _dir, path, old) = state();
         let old = TailSessionLease::Firewall(old);
         let (firewall, stopped_firewall) = tail::TailSession::controlled();
-        admit_tail_start(&state, &path, &old, 0, 0, 1, |_| Ok(firewall)).unwrap();
-        {
-            let mut files = state.open_files.lock().unwrap();
-            let opened = files.get_mut(&path).unwrap();
-            opened.firewall = None;
-            opened.parser_selection = crate::parser::ResolvedParser::plain_text();
-        }
+        admit_tail_start(&state, &path, &old, None, |_| Ok(firewall)).unwrap();
+        std::fs::write(&path, "ordinary replacement\n").unwrap();
+        let replacement = open_log_file_impl(path.to_str().unwrap(), &state).unwrap();
         // The matching firewall worker can still retire after its parse is replaced.
         control_tail(&state, &path, &old, TailControl::Stop).unwrap();
         assert!(stopped_firewall.load(std::sync::atomic::Ordering::Relaxed));
@@ -412,15 +446,13 @@ mod firewall_control_tests {
         admit_tail_start(
             &state,
             &path,
-            &TailSessionLease::Ordinary(1),
-            0,
-            0,
-            1,
+            &TailSessionLease::Ordinary(3),
+            replacement.ordinary_tail_seed.as_deref(),
             |_| Ok(session),
         )
         .unwrap();
         control_tail(&state, &path, &old, TailControl::Stop).unwrap();
         assert!(!stopped.load(std::sync::atomic::Ordering::Relaxed));
-        admit_tail_start(&state, &path, &old, 0, 0, 0, |_| panic!("old source")).unwrap();
+        admit_tail_start(&state, &path, &old, None, |_| panic!("old source")).unwrap();
     }
 }

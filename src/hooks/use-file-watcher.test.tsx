@@ -1,7 +1,7 @@
 import { firewallSnapshot, firewallPayload } from "../test-utils/firewall";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { allocateOrdinaryWatchEpoch, listLogSourceFolder, parseFilesBatch, startTail, stopTail, pauseTail, resumeTail } from "../lib/commands";
+import { allocateTailWatchEpoch, listLogSourceFolder, parseFilesBatch, startTail, stopTail, pauseTail, resumeTail, type TailWatchStart } from "../lib/commands";
 import { loadLogSource } from "../lib/log-source";
 import { deferred } from "../test-utils/deferred";
 import { useLogStore } from "../stores/log-store";
@@ -46,7 +46,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 let nextNativeEpoch = 0;
 
 vi.mock("../lib/commands", () => ({
-  allocateOrdinaryWatchEpoch: vi.fn(async () => ++nextNativeEpoch),
+  allocateTailWatchEpoch: vi.fn(async () => ++nextNativeEpoch),
   listLogSourceFolder: vi.fn(),
   parseFilesBatch: vi.fn(),
   startTail: vi.fn(async () => undefined),
@@ -91,9 +91,13 @@ function emptyTailPayload(overrides: Partial<TailPayload> = {}): TailPayload {
 
 function ordinaryTailEpoch(filePath: string): number {
   const starts = startTailMock.mock.calls.filter(([path]) => path === filePath);
-  const control = starts[starts.length - 1]?.[5];
+  const control = startControl(starts[starts.length - 1]?.[1]);
   // Untracked-path fixtures still need a valid wire value.
   return typeof control === "number" ? control : 1;
+}
+
+function startControl(start: TailWatchStart | undefined) {
+  return start && ("ordinaryWatchEpoch" in start ? start.ordinaryWatchEpoch : start.firewallControl);
 }
 
 describe("useFileWatcher tail start state", () => {
@@ -107,26 +111,41 @@ describe("useFileWatcher tail start state", () => {
     cleanup();
   });
 
-  it("starts a single-file tail after the authoritative physical line count", async () => {
+  it("starts a single-file tail with the seed attached to its accepted parse", async () => {
+    const entry = multilineEntry();
+    const allocation = deferred<number>();
+    vi.mocked(allocateTailWatchEpoch).mockReturnValueOnce(allocation.promise);
     useLogStore.setState({
       openFilePath: "/logs/Log_1.log",
       sourceOpenMode: "single-file",
+      ordinaryTailSeed: "fixture-seed",
       formatDetected: "Timestamped",
       byteOffset: 512,
       totalLines: 3,
-      entries: [multilineEntry()],
+      entries: [entry],
     });
+    useLogStore.getState().registerFirewallSource(firewallSnapshot(entry.filePath));
+    const staleFirewall = useLogStore.getState().beginFirewallWatch(entry.filePath, ++nextNativeEpoch);
+    if (!staleFirewall) throw new Error("Expected a stale firewall owner");
 
     renderHook(() => useFileWatcher());
+    act(() => {
+      eventMocks.tailListener?.({
+        payload: firewallPayload({
+          filePath: entry.filePath, reset: true, observedThroughLine: 0, firewallControl: staleFirewall,
+        }),
+      });
+      useLogStore.setState({ isPaused: true });
+    });
+    expect(useLogStore.getState().entries).toEqual([entry]);
+    expect(pauseTail).not.toHaveBeenCalled();
+    expect(startTailMock).not.toHaveBeenCalled();
+    await act(async () => allocation.resolve(++nextNativeEpoch));
 
     await waitFor(() =>
       expect(startTailMock).toHaveBeenCalledWith(
         "/logs/Log_1.log",
-        "Timestamped",
-        512,
-        1,
-        4,
-        expect.any(Number),
+        { ordinaryTailSeed: "fixture-seed", ordinaryWatchEpoch: expect.any(Number) },
       ),
     );
   });
@@ -135,6 +154,7 @@ describe("useFileWatcher tail start state", () => {
     useLogStore.setState({
       openFilePath: "/logs/Log_1.log",
       sourceOpenMode: "single-file",
+      ordinaryTailSeed: "fixture-seed",
       formatDetected: "Timestamped",
       byteOffset: 512,
       totalLines: 1,
@@ -194,6 +214,7 @@ describe("useFileWatcher tail start state", () => {
     useLogStore.setState({
       openFilePath: "/logs/Log_1.log",
       sourceOpenMode: "single-file",
+      ordinaryTailSeed: "fixture-seed",
       formatDetected: "Timestamped",
       byteOffset: 512,
       totalLines: 5,
@@ -221,6 +242,7 @@ describe("useFileWatcher tail start state", () => {
     useLogStore.setState({
       openFilePath: "/logs/Log_1.log",
       sourceOpenMode: "single-file",
+      ordinaryTailSeed: "fixture-seed",
       formatDetected: "Timestamped",
       byteOffset: 512,
       totalLines: 1,
@@ -272,6 +294,7 @@ describe("useFileWatcher tail start state", () => {
           filePath: "/logs/a.log",
           totalLines: 1,
           parseErrors: 0,
+          ordinaryTailSeed: "fixture-seed",
           fileSize: 512,
           byteOffset: 512,
           formatDetected: "Plain",
@@ -281,6 +304,7 @@ describe("useFileWatcher tail start state", () => {
           filePath: "/logs/b.log",
           totalLines: 1,
           parseErrors: 0,
+          ordinaryTailSeed: "fixture-seed",
           fileSize: 256,
           byteOffset: 256,
           formatDetected: "Plain",
@@ -375,6 +399,7 @@ describe("useFileWatcher tail start state", () => {
           filePath: "/logs/a.log",
           totalLines: 1,
           parseErrors: 0,
+          ordinaryTailSeed: "fixture-seed",
           fileSize: 512,
           byteOffset: 512,
           formatDetected: "Plain",
@@ -413,6 +438,7 @@ describe("useFileWatcher tail start state", () => {
         filePath: "/logs/a.log",
         totalLines: 1,
         parseErrors: 0,
+        ordinaryTailSeed: "fixture-seed",
         fileSize: 512,
         byteOffset: 512,
         formatDetected: "Plain",
@@ -457,6 +483,7 @@ describe("useFileWatcher tail start state", () => {
       formatDetected: "Timestamped" as const,
       parserSelection: PLAIN_SELECTION,
       byteOffset: 512,
+      ordinaryTailSeed: message,
       fileSize: 512,
       modifiedUnixMs: null,
       totalLines: 1,
@@ -474,11 +501,14 @@ describe("useFileWatcher tail start state", () => {
     await act(async () => { expect(await loadLogSource(source)).not.toBeNull(); });
     await waitFor(() => {
       expect(startTailMock.mock.calls.map(([path]) => path)).toEqual([filePath, filePath]);
+      expect(startTailMock.mock.calls.map(([, start]) =>
+        "ordinaryTailSeed" in start ? start.ordinaryTailSeed : undefined,
+      )).toEqual(["[Sync] started", "[Sync] finished"]);
       expect(eventMocks.tailListener).not.toBeNull();
     });
 
-    const retiredEpoch = startTailMock.mock.calls[0][5];
-    const currentEpoch = startTailMock.mock.calls[1][5];
+    const retiredEpoch = startControl(startTailMock.mock.calls[0][1]);
+    const currentEpoch = startControl(startTailMock.mock.calls[1][1]);
     if (typeof retiredEpoch !== "number" || typeof currentEpoch !== "number") {
       throw new Error("Expected ordinary watch epochs for both accepted loads");
     }
@@ -525,6 +555,7 @@ describe("useFileWatcher tail start state", () => {
     useLogStore.setState({
       openFilePath: path,
       sourceOpenMode: "single-file",
+      ordinaryTailSeed: "fixture-seed",
       formatDetected: "Timestamped",
       totalLines: 1,
       entries: [entry],
@@ -535,7 +566,7 @@ describe("useFileWatcher tail start state", () => {
     const replacement = { ...entry, message: "replacement" };
 
     act(() => {
-      useLogStore.getState().setEntries([replacement]);
+      useLogStore.getState().setEntries([replacement], "replacement-seed");
       // Deliver while the old effect is still mounted.
       expect(startTailMock).toHaveBeenCalledTimes(1);
       eventMocks.tailListener?.({
@@ -556,20 +587,24 @@ describe("useFileWatcher tail start state", () => {
     const path = entry.filePath;
     const retiredAllocation = deferred<number>();
     const retiredEpoch = ++nextNativeEpoch;
-    vi.mocked(allocateOrdinaryWatchEpoch).mockReturnValueOnce(retiredAllocation.promise);
+    vi.mocked(allocateTailWatchEpoch).mockReturnValueOnce(retiredAllocation.promise);
     useLogStore.setState({
       openFilePath: path,
       sourceOpenMode: "single-file",
+      ordinaryTailSeed: "fixture-seed",
       formatDetected: "Timestamped",
       entries: [entry],
     });
     renderHook(() => useFileWatcher());
     expect(startTailMock).not.toHaveBeenCalled();
 
-    act(() => useLogStore.getState().setEntries([{ ...entry, message: "replacement" }]));
+    act(() => useLogStore.getState().setEntries([{ ...entry, message: "replacement" }], "replacement-seed"));
     await waitFor(() => expect(startTailMock).toHaveBeenCalledOnce());
     const currentEpoch = ordinaryTailEpoch(path);
     expect(currentEpoch).toBeGreaterThan(retiredEpoch);
+    expect(startTailMock).toHaveBeenCalledWith(path, {
+      ordinaryWatchEpoch: currentEpoch, ordinaryTailSeed: "replacement-seed",
+    });
 
     await act(async () => retiredAllocation.resolve(retiredEpoch));
     expect(startTailMock).toHaveBeenCalledOnce();
@@ -591,6 +626,7 @@ describe("useFileWatcher tail start state", () => {
     useLogStore.setState({
       openFilePath: path,
       sourceOpenMode: "single-file",
+      ordinaryTailSeed: "fixture-seed",
       formatDetected: "Timestamped",
       totalLines: 1,
       entries: [entry],
@@ -600,7 +636,7 @@ describe("useFileWatcher tail start state", () => {
     const replacement = { ...entry, message: "replacement" };
     const unsubscribe = useLogStore.subscribe((state) => {
       if (state.entries[state.entries.length - 1]?.message === "late line") {
-        state.setEntries([replacement]);
+        state.setEntries([replacement], "replacement-seed");
         state.setTotalLines(1);
       }
     });
@@ -630,6 +666,7 @@ describe("useFileWatcher tail start state", () => {
           filePath: "/logs/a.log",
           totalLines: 4,
           parseErrors: 1,
+          ordinaryTailSeed: "fixture-seed",
           fileSize: 512,
           byteOffset: 512,
           formatDetected: "Plain",
@@ -639,6 +676,7 @@ describe("useFileWatcher tail start state", () => {
           filePath: "/logs/b.log",
           totalLines: 2,
           parseErrors: 0,
+          ordinaryTailSeed: "fixture-seed",
           fileSize: 256,
           byteOffset: 256,
           formatDetected: "Plain",
@@ -691,12 +729,14 @@ describe("firewall watch epochs", () => {
     let finish!: () => void;
     startTailMock.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
     const first = renderHook(() => useFileWatcher());
-    const oldToken = startTailMock.mock.calls[0][5];
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledOnce());
+    const oldToken = startControl(startTailMock.mock.calls[0][1]);
     act(() => useLogStore.setState({ isPaused: true }));
     await waitFor(() => expect(pauseTail).toHaveBeenCalledWith(snapshot.filePath, oldToken));
     first.unmount();
     renderHook(() => useFileWatcher());
-    const token = startTailMock.mock.calls[1][5];
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));
+    const token = startControl(startTailMock.mock.calls[1][1]);
     await waitFor(() => expect(pauseTail).toHaveBeenCalledWith(snapshot.filePath, token));
     vi.mocked(pauseTail).mockClear(); vi.mocked(resumeTail).mockClear();
     await act(async () => finish());
@@ -707,8 +747,9 @@ describe("firewall watch epochs", () => {
   it("ignores same-path events from an old native session or watch epoch", async () => {
     const snapshot = install();
     renderHook(() => useFileWatcher());
-    const current = startTailMock.mock.calls[0][5];
-    if (typeof current === "number") throw new Error("Expected firewall watch control");
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledOnce());
+    const current = startControl(startTailMock.mock.calls[0][1]);
+    if (!current || typeof current === "number") throw new Error("Expected firewall watch control");
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     act(() => {
       eventMocks.tailListener?.({ payload: firewallPayload({ reset: true, firewallControl: { ...current, sourceSessionId: "old-session" } }) });
@@ -728,13 +769,14 @@ describe("firewall watch epochs", () => {
     useLogStore.setState({ openFilePath: snapshot.filePath, sourceOpenMode: "single-file", formatDetected: "Timestamped", entries: snapshot.entries });
     const first = renderHook(() => useFileWatcher());
     await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(1));
-    const firstToken = startTailMock.mock.calls[0][5];
-    expect(firstToken).toMatchObject({ sourceSessionId: snapshot.firewallSessionId, watchEpoch: 1 });
+    const firstToken = startControl(startTailMock.mock.calls[0][1]);
+    if (!firstToken || typeof firstToken === "number") throw new Error("Expected firewall watch control");
+    expect(firstToken.sourceSessionId).toBe(snapshot.firewallSessionId);
     first.unmount();
     expect(stopTailMock).toHaveBeenCalledWith(snapshot.filePath, firstToken);
     renderHook(() => useFileWatcher());
     await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));
-    expect(startTailMock.mock.calls[1][5]).toMatchObject({ watchEpoch: 2 });
+    expect(startControl(startTailMock.mock.calls[1][1])).toMatchObject({ watchEpoch: firstToken.watchEpoch + 1 });
   });
 });
 
@@ -758,6 +800,7 @@ describe("merged tab live tailing", () => {
       ["/logs/AgentExecutor.log", [at("/logs/AgentExecutor.log", 0, 1, 2_000, "agent start")]],
     ] as const) {
       setCachedTabSnapshot(filePath, {
+        ordinaryTailSeed: options.firewallPaths?.includes(filePath) ? undefined : filePath,
         entries: [...entries], totalLines: entries.length, byteOffset: 100, formatDetected: "Timestamped",
         parserSelection: PLAIN_SELECTION, sourceOpenMode: "single-file", selectedSourceFilePath: filePath, activeColumns: ["message"],
       });
@@ -781,8 +824,8 @@ describe("merged tab live tailing", () => {
       const watched = startTailMock.mock.calls.map((call) => call[0]);
       expect(watched).toEqual(expect.arrayContaining(["/logs/IntuneManagementExtension.log", "/logs/AgentExecutor.log"]));
     });
-    expect(allocateOrdinaryWatchEpoch).toHaveBeenCalledOnce();
-    expect(new Set(startTailMock.mock.calls.map((call) => call[5])).size).toBe(1);
+    expect(allocateTailWatchEpoch).toHaveBeenCalledOnce();
+    expect(new Set(startTailMock.mock.calls.map((call) => startControl(call[1]))).size).toBe(1);
   });
 
   it("inserts tailed lines into the merged timeline in timestamp order", async () => {
@@ -846,6 +889,7 @@ describe("merged tab live tailing", () => {
     const emptyPath = "/logs/empty.log";
     setCachedTabSnapshot(emptyPath, {
       ...agentSnapshot,
+      ordinaryTailSeed: emptyPath,
       entries: [],
       totalLines: 2,
       selectedSourceFilePath: emptyPath,
@@ -856,13 +900,13 @@ describe("merged tab live tailing", () => {
 
     const agentStart = startTailMock.mock.calls.find(([path]) => path === AGENT);
     if (!agentStart) throw new Error("Agent watcher did not start");
-    expect.soft(agentStart).toEqual([AGENT, "Timestamped", 100, 1, 4, expect.any(Number)]);
-    expect.soft(startTailMock).toHaveBeenCalledWith(IME, "Timestamped", 100, 2, 3, expect.any(Number));
-    expect(startTailMock).toHaveBeenCalledWith(emptyPath, "Timestamped", 100, 0, 3, expect.any(Number));
+    expect.soft(agentStart).toEqual([AGENT, { ordinaryTailSeed: AGENT, ordinaryWatchEpoch: expect.any(Number) }]);
+    expect.soft(startTailMock).toHaveBeenCalledWith(IME, { ordinaryTailSeed: IME, ordinaryWatchEpoch: expect.any(Number) });
+    expect(startTailMock).toHaveBeenCalledWith(emptyPath, { ordinaryTailSeed: emptyPath, ordinaryWatchEpoch: expect.any(Number) });
 
     emit({
       filePath: AGENT,
-      entries: [{ ...tailed(AGENT, agentStart[4], 3_000, "agent finished"), id: agentStart[3] }],
+      entries: [{ ...tailed(AGENT, 4, 3_000, "agent finished"), id: 1 }],
     });
 
     expect(entryWithMessage("agent finished")).toMatchObject({
@@ -976,7 +1020,7 @@ describe("merged tab live tailing", () => {
   it("leaves firewall sources as a snapshot and ignores their tail events", async () => {
     seedMergedTab({ firewallPaths: [AGENT] });
     renderHook(() => useFileWatcher());
-    await waitFor(() => expect(startTailMock).toHaveBeenCalledWith(IME, "Timestamped", 100, 2, 3, expect.any(Number)));
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledWith(IME, { ordinaryTailSeed: IME, ordinaryWatchEpoch: expect.any(Number) }));
     await waitFor(() => expect(eventMocks.tailListener).not.toBeNull());
     expect(startTailMock.mock.calls.map((call) => call[0])).not.toContain(AGENT);
     const before = useLogStore.getState().entries;
@@ -1064,6 +1108,7 @@ describe("merged tab live tailing", () => {
         formatDetected: "Timestamped",
         parserSelection: PLAIN_SELECTION,
         sourceOpenMode: "single-file",
+        ordinaryTailSeed: "fixture-seed",
         selectedSourceFilePath: entry.filePath,
         activeColumns: ["message"],
       });
@@ -1071,6 +1116,7 @@ describe("merged tab live tailing", () => {
     useLogStore.setState({
       openFilePath: IME,
       sourceOpenMode: "single-file",
+      ordinaryTailSeed: "fixture-seed",
       formatDetected: "Timestamped",
       byteOffset: 100,
       totalLines: 1,
@@ -1209,10 +1255,11 @@ describe("merged tab live tailing", () => {
       if (mode !== "merged") {
         useLogStore.setState({
           sourceOpenMode: mode,
+          ordinaryTailSeed: mode === "single-file" ? IME : undefined,
           mergedTabState: null,
           entries: [tailed(IME, 1, 1_000, "ime start")],
           aggregateFiles: mode === "aggregate-folder" ? [{
-            filePath: IME, totalLines: 1, parseErrors: 0, fileSize: 100,
+            filePath: IME, totalLines: 1, parseErrors: 0, fileSize: 100, ordinaryTailSeed: "fixture-seed",
             byteOffset: 100, formatDetected: "Timestamped", parserSelection: PLAIN_SELECTION,
           }] : [],
         });
@@ -1271,6 +1318,7 @@ describe("merged tab live tailing", () => {
     const replacement = "/logs/Other.log";
     act(() => useLogStore.setState({
       sourceOpenMode: "single-file",
+      ordinaryTailSeed: "fixture-seed",
       mergedTabState: null,
       openFilePath: replacement,
       entries: [],

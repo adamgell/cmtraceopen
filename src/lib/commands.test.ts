@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  allocateOrdinaryWatchEpoch, startTail, stopTail, pauseTail, resumeTail,
+  allocateTailWatchEpoch, startTail, stopTail, pauseTail, resumeTail,
   captureSccmDiagnostics,
   authorizeSccmAdvancedCapture,
   cancelSccmAdvancedCapture,
@@ -2494,7 +2494,7 @@ describe("tail watcher command tokens", () => {
   it("passes the same source token to all four controls", async () => {
     vi.mocked(invoke).mockResolvedValue(undefined);
     const token = { sourceSessionId: "synthetic-session", watchEpoch: 7 };
-    await startTail("/synthetic/firewall.log", "Timestamped", 0, 0, 1, token);
+    await startTail("/synthetic/firewall.log", { firewallControl: token });
     await pauseTail("/synthetic/firewall.log", token);
     await resumeTail("/synthetic/firewall.log", token);
     await stopTail("/synthetic/firewall.log", token);
@@ -2507,12 +2507,13 @@ describe("tail watcher command tokens", () => {
     vi.mocked(invoke).mockResolvedValue(undefined);
     const path = "/logs/ordinary.log";
     const epoch = 7;
-    await startTail(path, "Timestamped", 0, 0, 1, epoch);
+    const ordinaryTailSeed = "accepted-native-seed";
+    await startTail(path, { ordinaryWatchEpoch: epoch, ordinaryTailSeed });
     await pauseTail(path, epoch);
     await resumeTail(path, epoch);
     await stopTail(path, epoch);
     expect(invoke).toHaveBeenCalledWith("start_tail", {
-      path, format: "Timestamped", byteOffset: 0, nextId: 0, nextLine: 1, ordinaryWatchEpoch: epoch,
+      path, ordinaryWatchEpoch: epoch, ordinaryTailSeed,
     });
     for (const command of ["pause_tail", "resume_tail", "stop_tail"]) {
       expect(invoke).toHaveBeenCalledWith(command, { path, ordinaryWatchEpoch: epoch });
@@ -2521,9 +2522,9 @@ describe("tail watcher command tokens", () => {
 
   it("allocates watch epochs through native IPC and rejects invalid responses", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(7).mockResolvedValueOnce(0);
-    await expect(allocateOrdinaryWatchEpoch()).resolves.toBe(7);
-    expect(invoke).toHaveBeenCalledWith("allocate_ordinary_watch_epoch", undefined);
-    await expect(allocateOrdinaryWatchEpoch()).rejects.toThrow();
+    await expect(allocateTailWatchEpoch()).resolves.toBe(7);
+    expect(invoke).toHaveBeenCalledWith("allocate_tail_watch_epoch", undefined);
+    await expect(allocateTailWatchEpoch()).rejects.toThrow();
   });
 });
 

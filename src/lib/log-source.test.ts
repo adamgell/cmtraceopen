@@ -161,6 +161,7 @@ function makeEntry(id: number, filePath: string, message: string): LogEntry {
 
 function snapshotFor(filePath: string, message: string): TabEntrySnapshot {
   return {
+    ordinaryTailSeed: filePath,
     entries: [makeEntry(1, filePath, message)],
     formatDetected: "Ccm",
     parserSelection: {
@@ -401,6 +402,8 @@ describe("switchToTab", () => {
 
     const result = await loadSelectedLogFile(fileB, folderSource);
 
+    expect(result?.ordinaryTailSeed).toBe(fileB);
+    expect(useLogStore.getState().ordinaryTailSeed).toBe(fileB);
     expect(result?.modifiedUnixMs).toBeNull();
     expect(result?.entries).toEqual(snapshotFor(fileB, "CIAgent line").entries);
     expect(useLogStore.getState().sourceEntries).toEqual(listed);
@@ -484,10 +487,12 @@ describe("switchToTab", () => {
 
     await switchToTab(fileB, ctx);
     expect(useLogStore.getState().openFilePath).toBe(fileB);
+    expect(useLogStore.getState().ordinaryTailSeed).toBe(fileB);
     expect(useLogStore.getState().entries[0]?.message).toBe("CIAgent line");
 
     await switchToTab(fileA, ctx);
     expect(useLogStore.getState().openFilePath).toBe(fileA);
+    expect(useLogStore.getState().ordinaryTailSeed).toBe(fileA);
     expect(useLogStore.getState().entries[0]?.message).toBe("AppEnforce line");
   });
 
@@ -1143,7 +1148,7 @@ describe("firewall source ownership ingestion", () => {
     commands.openLogSourceFile.mockResolvedValueOnce(snapshot);
     await loadLogSource({ kind: "file", path: snapshot.filePath });
     expect(useLogStore.getState().firewallSources[snapshot.filePath]?.sessionId).toBe(snapshot.firewallSessionId);
-    const token = useLogStore.getState().beginFirewallWatch(snapshot.filePath);
+    const token = useLogStore.getState().beginFirewallWatch(snapshot.filePath, 1);
     const next = "/synthetic/ordinary.log";
     commands.openLogSourceFile.mockResolvedValueOnce({ ...parseResult, filePath: next });
     await loadLogSource({ kind: "file", path: next });
