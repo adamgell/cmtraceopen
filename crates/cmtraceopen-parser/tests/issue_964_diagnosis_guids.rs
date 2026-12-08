@@ -41,9 +41,21 @@ fn numeric_correlation_fields_do_not_supply_error_tokens() {
 }
 
 #[test]
+fn correlation_fields_leave_adjacent_fields_and_sentence_boundaries() {
+    for message in [
+        "ErrorCode=0x80070005 SessionId=1234. 2026 records scanned",
+        "SessionId=42|ErrorCode=0x80070005",
+        "TransactionId=-2147024891; Session=-2147024891; HRESULT 0x80070005",
+        "ParentActivityId={-2147024891}; HRESULT 0x80070005",
+    ] {
+        assert_access_denied_only(&enrich_error_tokens(message));
+    }
+}
+
+#[test]
 fn guid_in_event_xml_does_not_supply_error_tokens() {
     // ActivityID from the EvtRender exemplar in src-tauri/src/event_log/event_node.rs.
-    let xml = r#"<Event><System><Correlation ActivityID="{2f8b0c1e-0000-0000-0000-000000000000}" /></System><EventData><Data Name="SessionId">-2147024891</Data><Data Name="ErrorCode">0x80070005</Data></EventData></Event>"#;
+    let xml = r#"<Event><System><Correlation ActivityID="{2f8b0c1e-0000-0000-0000-000000000000}" /></System><EventData><Data Name="ParentActivityId">-2147024891</Data><Data Name="SessionId">-2147024891</Data><Data Name="ErrorCode">0x80070005</Data></EventData></Event>"#;
     let entry = EventLogEntry {
         id: 12,
         channel: EventLogChannel::DeviceManagementOperational,

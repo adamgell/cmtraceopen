@@ -382,13 +382,15 @@ fn error_token_re() -> &'static Regex {
 }
 
 fn correlation_id_field_re() -> &'static Regex {
-    const FIELDS: &str = "(?:ActivityId|RelatedActivityId|SessionId)";
+    // Activity and session aliases recognized by the Event Log identity extractor.
+    const FIELDS: &str =
+        "(?:ActivityId|CorrelationId|TransactionId|RelatedActivityId|ParentActivityId|SessionId|Session)";
     static CELL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
             r#"(?ix)
                 <(?:Data|Field)\s+[^>]*\bName\s*=\s*["']{FIELDS}["'][^>]*>[^<]*
                 | <{FIELDS}\b[^>]*>[^<]*
-                | \b{FIELDS}\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s<>,;]+)
+                | \b{FIELDS}\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|\{{[+-]?[A-Z0-9_-]+\}}|[+-]?[A-Z0-9_-]+)
             "#
         ))
         .expect("diagnosis correlation identifier field regex")
