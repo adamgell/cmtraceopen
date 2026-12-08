@@ -890,6 +890,13 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   let refreshScheduled = false;
   let refreshRequested = false;
   let pendingSourceOpenGeneration: number | null = null;
+  let sourceOpenErrorGeneration: number | null = null;
+  const preserveSourceOpenError = Symbol();
+
+  const discardQueuedRefresh = () => {
+    refreshRequested = false;
+    sourceOpenErrorGeneration = null;
+  };
 
   const supersedePendingLoad = (generation: number) => {
     const state = get();
@@ -900,7 +907,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
 
     // Retire the old load before notifying subscribers that may start a new one.
     automaticLoad = null;
-    refreshRequested = false;
+    discardQueuedRefresh();
     cancelAllPendingStreams();
     activeRequestIds.clear();
     set({
@@ -914,10 +921,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   const discardSourceOpenRefresh = () => {
     if (pendingSourceOpenGeneration !== get().loadGeneration) return;
     pendingSourceOpenGeneration = null;
-    refreshRequested = false;
+    discardQueuedRefresh();
   };
 
-  const refreshBeforeLoad = () => {
+  const refreshBeforeLoad = (): void => {
     refreshRequested = true;
     if (refreshScheduled) return;
     refreshScheduled = true;
@@ -925,17 +932,18 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       refreshScheduled = false;
       if (!refreshRequested) return;
       const state = get();
+      if (sourceOpenErrorGeneration !== state.loadGeneration) sourceOpenErrorGeneration = null;
       if (state.isLoading || pendingSourceOpenGeneration === state.loadGeneration) return;
+
+      const preserveError = sourceOpenErrorGeneration !== null;
+      discardQueuedRefresh();
       if (state.sourceMode === "live" && state.loadedChannels.size > 0) {
-        refreshRequested = false;
-        void state.refreshLoadedChannels();
-      } else if (!state.isLoading) {
-        refreshRequested = false;
+        void store.refreshLoadedChannels(preserveError ? preserveSourceOpenError : undefined);
       }
     });
   };
 
-  return ({
+  const store = ({
   records: [],
   remoteMachine: null,
   channels: [],
@@ -979,7 +987,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       finish: () => {
         if (pendingSourceOpenGeneration !== generation) return;
         pendingSourceOpenGeneration = null;
-        if (generation === get().loadGeneration && refreshRequested) refreshBeforeLoad();
+        if (generation !== get().loadGeneration || !refreshRequested) return;
+        // A successful parse advances the generation before its source open finishes.
+        sourceOpenErrorGeneration = generation;
+        refreshBeforeLoad();
       },
     };
   },
@@ -989,7 +1000,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const requestId = beginRequest();
     preservedSelectedRecordKey = null;
     invalidateAllStreamedRecords(requestId);
-    refreshRequested = false;
+    discardQueuedRefresh();
     set({
       loadGeneration: generation,
       records: [],
@@ -1049,7 +1060,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const requestId = beginRequest();
     preservedSelectedRecordKey = null;
     invalidateAllStreamedRecords(requestId);
-    refreshRequested = false;
+    discardQueuedRefresh();
     set({
       loadGeneration: generation,
       records: [],
@@ -1548,7 +1559,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       };
     });
     if (refreshRequested && get().sourceMode === "live") {
-      refreshRequested = false;
+      discardQueuedRefresh();
       const refreshChannels = [...new Set([...channels, ...get().loadedChannels])];
       set((s) => ({
         records: s.records.filter((record) => !refreshChannels.includes(record.channel)),
@@ -1571,7 +1582,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       }));
       void get().queryChannels(refreshChannels, maxEvents);
     } else {
-      refreshRequested = false;
+      discardQueuedRefresh();
     }
   },
   loadSelectedChannels: async () => {
@@ -1582,7 +1593,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (unloaded.length === 0) return;
     await get().queryChannels(unloaded);
   },
-  refreshLoadedChannels: async () => {
+  refreshLoadedChannels: async (mode?: typeof preserveSourceOpenError): Promise<void> => {
     const state = get();
     const loaded = [...state.loadedChannels];
     if (loaded.length === 0) return;
@@ -1601,7 +1612,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       sourceManifest: null,
       loadGeneration: generation,
       isLoading: true,
-      loadError: null,
+      loadError: mode === preserveSourceOpenError ? state.loadError : null,
       loadStartTime: startTime,
       loadElapsedMs: null,
       coverageGaps: [],
@@ -2175,6 +2186,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   setSelectedRecordId: (id) => set({ selectedRecordId: id }),
 
   reset: () => {
+    discardQueuedRefresh();
+    pendingSourceOpenGeneration = null;
     const loadGeneration = get().loadGeneration + 1;
     staleTailStopFailures.clear();
     preservedSelectedRecordKey = null;
@@ -2221,7 +2234,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       tailCoverageGaps: [],
     });
   },
-});
+}) satisfies EvtxState;
+  return store;
 });
 
 // Listen for progress events from the Rust backend
