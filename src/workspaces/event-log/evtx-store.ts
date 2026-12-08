@@ -1540,6 +1540,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const state = get();
     const loaded = [...state.loadedChannels];
     if (loaded.length === 0) return;
+    // Source expansion advances the generation before it starts a replacement request.
+    // The active live refetch can still settle while its native request is current.
     const requestId = beginRequest();
     const generation = state.loadGeneration + 1;
     const remoteMachine = state.remoteMachine;
@@ -1574,7 +1576,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loaded,
       MAX_CONCURRENT_CHANNEL_QUERIES,
       async (channel) => {
-        if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) {
+        if (!isCurrentRequest(requestId)) {
           return { channel, result: null, error: null, stale: true };
         }
         try {
@@ -1598,7 +1600,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         }
       }
     );
-    if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+    if (!isCurrentRequest(requestId)) return;
     const recordsToMerge: EvtxRecord[] = [];
     const eventCounts = new Map<string, number>();
     const channelUsability = new Map<string, boolean>();
@@ -1607,12 +1609,12 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     let loadError: string | null = null;
 
     for (const { channel, result, error, stale } of results) {
-      if (stale || !isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+      if (stale || !isCurrentRequest(requestId)) return;
       const context = remoteMachine ? `${remoteMachine}/${channel}` : channel;
       try {
         if (!result) {
           await waitForStreamReconciliation(channel, requestId);
-          if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+          if (!isCurrentRequest(requestId)) return;
           appendRecords(recordsToMerge, drainStreamedRecords(channel, requestId).records);
           acknowledgeStreamedRecords(channel, requestId);
           const message = error ?? "unknown error";
@@ -1624,7 +1626,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         }
 
         await waitForStreamReconciliation(channel, requestId);
-        if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+        if (!isCurrentRequest(requestId)) return;
         const reconciliation = reconcileStreamedResult(
           channel,
           requestId,
@@ -1632,7 +1634,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           context,
           AUTO_LOAD_MAX_EVENTS
         );
-        if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+        if (!isCurrentRequest(requestId)) return;
         const { checked, records } = reconciliation;
         appendRecords(recordsToMerge, records);
         for (const resultChannel of result.channels) {
@@ -1652,7 +1654,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         );
         acknowledgeStreamedRecords(channel, requestId);
       } catch (processingError) {
-        if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+        if (!isCurrentRequest(requestId)) return;
         appendRecords(recordsToMerge, drainStreamedRecords(channel, requestId).records);
         acknowledgeStreamedRecords(channel, requestId);
         const message =
@@ -1693,7 +1695,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       ),
       sourceMode: remoteRefreshFailed ? null : finalState.sourceMode,
       isLoading: false,
-      loadError,
+      loadError: loadError ?? finalState.loadError,
       loadingChannel: null,
       loadingProgress: null,
       loadElapsedMs: performance.now() - startTime,
@@ -2032,12 +2034,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     }
     return result;
   },
-  setLoadError: (error) =>
-    set(
-      error === null
-        ? { loadError: null }
-        : { isLoading: false, loadError: error },
-    ),
+  setLoadError: (error) => set({ loadError: error }),
 
   setTimeZoneMode: (mode) => set({ timeZoneMode: mode }),
 

@@ -14,8 +14,14 @@ vi.mock("../../lib/commands", () => ({
   expandEventLogSources,
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+const listeners = vi.hoisted(
+  () => new Map<string, (event: { payload: unknown }) => void>(),
+);
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(() => Promise.resolve(() => undefined)),
+  listen: vi.fn((name: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.set(name, handler);
+    return Promise.resolve(() => undefined);
+  }),
 }));
 
 const { useEvtxStore } = await import("./evtx-store");
@@ -265,6 +271,54 @@ describe("source-open integration", () => {
     expect(useEvtxStore.getState().loadError).toBe(
       "Enter a valid remote computer name.",
     );
+  });
+
+  it("keeps a live channel refetch loading after a folder expansion fails", async () => {
+    const completeStream = listeners.get("evtx-record-stream-complete");
+    if (!completeStream) throw new Error("Missing live query completion listener");
+
+    const refetchReply = deferred<EvtxParseResult>();
+    useEvtxStore.setState({
+      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+      sourceMode: "live",
+      loadedChannels: new Set(["Application"]),
+    });
+    invoke.mockReturnValueOnce(refetchReply.promise);
+    expandEventLogSources.mockRejectedValueOnce(new Error("expansion unavailable"));
+
+    const refetch = useEvtxStore.getState().refreshLoadedChannels();
+    expect(invoke).toHaveBeenCalledWith(
+      "evtx_query_channels",
+      expect.objectContaining({ channels: ["Application"], requestId: expect.any(String) }),
+    );
+    const { requestId } = invoke.mock.calls[0][1];
+    expect(useEvtxStore.getState().isLoading).toBe(true);
+
+    await expect(
+      openEventLogSource({ kind: "folder", path: "/logs/newer" }),
+    ).rejects.toThrow("expansion unavailable");
+    const pendingState = useEvtxStore.getState();
+
+    completeStream({
+      payload: { channel: "Application", requestId, sequenceCount: 0, totalRecords: 0 },
+    });
+    refetchReply.resolve({
+      records: [],
+      channels: [{ name: "Application", eventCount: 0, sourceType: "live" }],
+      totalRecords: 0,
+      parseErrors: 0,
+      errorMessages: [],
+    });
+    await refetch;
+
+    expect(pendingState.loadError).toBe("expansion unavailable");
+    expect(pendingState.isLoading).toBe(true);
+    const settledState = useEvtxStore.getState();
+    expect(settledState.isLoading).toBe(false);
+    expect(settledState.channels).toEqual([
+      { name: "Application", eventCount: 0, sourceType: "live" },
+    ]);
+    expect(settledState.loadError).toBe("expansion unavailable");
   });
 
   it("keeps stable live data and tailing when a new expansion fails", async () => {
