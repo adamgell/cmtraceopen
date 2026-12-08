@@ -420,6 +420,7 @@ let activeTailSourceRequestId: string | null = null;
 let activeTailChannels = new Set<string>();
 const pendingTailStarts = new Map<string, Set<string>>();
 const pendingChannelClears = new Set<string>();
+const pendingTailStopsByRequest = new Set<string>();
 
 function resolveTailStart(requestId: string, channel: string): void {
   const channels = pendingTailStarts.get(requestId);
@@ -1782,7 +1783,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const state = get();
     const requestId = state.tailRequestId;
     const sourceRequestId = activeRequestId;
-    if (!requestId || pendingChannelClears.has(sourceRequestId)) return;
+    if (!requestId || pendingChannelClears.has(sourceRequestId) || pendingTailStopsByRequest.has(requestId)) return;
     const channels = [...state.tailChannels];
     const sequenceSnapshots = new Map(
       channels.map((channel) => {
@@ -1794,9 +1795,13 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         return [channel, received] as const;
       })
     );
-    const outcomes = await Promise.all(
-      channels.map((channel) => stopTailRequest(requestId, channel))
-    );
+    pendingTailStopsByRequest.add(requestId);
+    let outcomes: TailStopOutcome[];
+    try {
+      outcomes = await Promise.all(channels.map((channel) => stopTailRequest(requestId, channel)));
+    } finally {
+      pendingTailStopsByRequest.delete(requestId);
+    }
     const current = get();
     if (
       current.tailRequestId !== requestId ||
@@ -1893,6 +1898,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const requestId = state.tailRequestId;
     const sourceRequestId = activeRequestId;
     const wasTailing = requestId !== null && state.tailChannels.has(channel);
+    if (requestId !== null && pendingTailStopsByRequest.has(requestId)) {
+      return { status: "unavailable", detail: "Wait for Live Tail to finish stopping before clearing a channel." };
+    }
     if (pendingChannelClears.has(sourceRequestId)) {
       return { status: "unavailable", detail: `${channel}: a clear is already in progress` };
     }
