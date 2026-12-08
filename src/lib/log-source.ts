@@ -44,6 +44,7 @@ function buildTabSourceContext(source: LogSource): TabSourceContext {
 
 export interface LoadLogSourceOptions {
   selectedFilePath?: string | null;
+  preserveViewerOnFailure?: boolean;
 }
 
 export interface LoadPathAsLogSourceOptions extends LoadLogSourceOptions {
@@ -154,16 +155,23 @@ async function stopCurrentTailIfNeeded(nextFilePath: string | null): Promise<voi
     return;
   }
 
+  const ordinaryWatches = new Map<string, number>();
+  for (const path of currentPaths) {
+    if (state.firewallSources[path]) continue;
+    const epoch = state.ordinaryWatchEpochs.get(path);
+    if (epoch !== undefined) ordinaryWatches.set(path, epoch);
+  }
+  state.endOrdinaryWatches(ordinaryWatches);
+
   await Promise.all(
     currentPaths.map((currentPath) => {
       const owner = state.firewallSources[currentPath];
       if (owner && !owner.active) return;
       const control = owner
         ? { sourceSessionId: owner.sessionId, watchEpoch: owner.watchEpoch }
-        : state.ordinaryWatchEpochs.get(currentPath);
+        : ordinaryWatches.get(currentPath);
       if (control === undefined) return;
-      if (typeof control === "number") state.endOrdinaryWatch(currentPath, control);
-      else state.endFirewallWatch(currentPath, control);
+      if (typeof control !== "number") state.endFirewallWatch(currentPath, control);
       return stopTail(currentPath, control).catch((error) => {
         console.warn("[log-source] failed to stop current tail", {
           currentPath,
@@ -1202,6 +1210,7 @@ export async function loadLogSource(
   const loadGeneration = existingGeneration ?? ++tabSwitchGeneration;
   const state = useLogStore.getState();
   const originatingComparison = getActiveComparisonIdentity(state);
+  const preserveViewer = source.kind === "file" && options.preserveViewerOnFailure;
   state.setFolderLoadProgress(null);
 
   console.info("[log-source] loading source container", {
@@ -1210,17 +1219,16 @@ export async function loadLogSource(
   });
 
   state.setLoading(true);
-  state.setSourceStatus({
-    kind: "loading",
-    message: "Loading source...",
-  });
+  if (!preserveViewer) {
+    state.setSourceStatus({ kind: "loading", message: "Loading source..." });
+  }
 
   try {
     if (source.kind === "file") {
       if (!isCurrentTabSwitch(loadGeneration)) {
         return null;
       }
-      await stopCurrentTailIfNeeded(source.path);
+      if (!preserveViewer) await stopCurrentTailIfNeeded(source.path);
       if (!isCurrentTabSwitch(loadGeneration)) {
         return null;
       }
@@ -1229,17 +1237,17 @@ export async function loadLogSource(
         return null;
       }
 
-      state.setSourceEntries([]);
-      state.setBundleMetadata(null);
       const applied = await applyParseResultToStore(
         source,
         result.filePath,
         result,
         loadGeneration,
       );
-      if (!applied) {
+      if (!applied || !isCurrentTabSwitch(loadGeneration)) {
         return null;
       }
+      state.setSourceEntries([]);
+      state.setBundleMetadata(null);
 
       return {
         source,
@@ -1379,6 +1387,7 @@ export async function loadLogSource(
     if (!isCurrentTabSwitch(loadGeneration)) {
       return null;
     }
+    if (preserveViewer) throw error;
     const { kind, message, accessDenied } = classifySourceError(error);
 
     state.setActiveSource(source);

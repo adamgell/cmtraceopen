@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  startTail, stopTail, pauseTail, resumeTail,
+  allocateOrdinaryWatchEpoch, startTail, stopTail, pauseTail, resumeTail,
   captureSccmDiagnostics,
   authorizeSccmAdvancedCapture,
   cancelSccmAdvancedCapture,
@@ -2517,6 +2517,13 @@ describe("tail watcher command tokens", () => {
     for (const command of ["pause_tail", "resume_tail", "stop_tail"]) {
       expect(invoke).toHaveBeenCalledWith(command, { path, ordinaryWatchEpoch: epoch });
     }
+  });
+
+  it("allocates watch epochs through native IPC and rejects invalid responses", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(7).mockResolvedValueOnce(0);
+    await expect(allocateOrdinaryWatchEpoch()).resolves.toBe(7);
+    expect(invoke).toHaveBeenCalledWith("allocate_ordinary_watch_epoch", undefined);
+    await expect(allocateOrdinaryWatchEpoch()).rejects.toThrow();
   });
 });
 

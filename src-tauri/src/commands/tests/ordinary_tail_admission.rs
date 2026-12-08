@@ -74,6 +74,27 @@ fn ordinary_watch_epoch_is_positive_safe_and_exclusive() {
 }
 
 #[test]
+fn ordinary_renderer_reload_allocates_a_new_epoch_for_the_same_path() {
+    let (state, _dir, path, _, _, _) = portal_state();
+    let previous_epoch = state.allocate_ordinary_watch_epoch().unwrap();
+    let previous = start_controlled(&state, &path, previous_epoch);
+
+    let replacement_epoch = state.allocate_ordinary_watch_epoch().unwrap();
+    assert!(replacement_epoch > previous_epoch);
+    let replacement = start_controlled(&state, &path, replacement_epoch);
+    assert!(previous.load(Ordering::Relaxed));
+
+    control_tail(
+        &state,
+        &path,
+        &TailSessionLease::Ordinary(previous_epoch),
+        TailControl::Stop,
+    )
+    .unwrap();
+    assert!(!replacement.load(Ordering::Relaxed));
+}
+
+#[test]
 fn ordinary_cancellation_fences_late_starts_and_preserves_exact_cleanup() {
     let (state, _dir, path, _, _, _) = portal_state();
     let earlier = start_controlled(&state, &path, 4);

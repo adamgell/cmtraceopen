@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 /// predicate.
 #[cfg(all(feature = "event-log", any(target_os = "windows", test)))]
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(feature = "esp-diagnostics", feature = "event-log"))]
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -25,6 +26,8 @@ use crate::parser::ResolvedParser;
 use crate::sccm::collector::SccmAdvancedCapabilityStore;
 use crate::timeline::store::Timeline;
 use crate::watcher::tail::{InitialLogicalRecord, TailSession};
+
+pub(crate) const MAX_SAFE_WATCH_EPOCH: u64 = 9_007_199_254_740_991;
 
 #[allow(dead_code)]
 /// Represents a currently open log file.
@@ -81,6 +84,7 @@ pub struct AppState {
     pub open_files: Mutex<HashMap<PathBuf, OpenFile>>,
     /// Workers and ordinary lease watermarks keyed by file path.
     pub(crate) tail_sessions: Mutex<HashMap<PathBuf, TailSessionSlot>>,
+    ordinary_watch_epoch: AtomicU64,
     /// File paths passed as CLI arguments at startup via OS file association.
     /// Consumed (cleared) on first retrieval so they are only processed once.
     pub initial_file_paths: Mutex<Vec<String>>,
@@ -139,6 +143,15 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn allocate_ordinary_watch_epoch(&self) -> Result<u64, crate::error::AppError> {
+        self.ordinary_watch_epoch
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                (last < MAX_SAFE_WATCH_EPOCH).then_some(last + 1)
+            })
+            .map(|last| last + 1)
+            .map_err(|_| crate::error::AppError::State("Ordinary watcher epoch exhausted".into()))
+    }
+
     pub fn new(initial_file_paths: Vec<String>) -> Self {
         Self::with_initial_launch(initial_file_paths, None, None)
     }
@@ -151,6 +164,7 @@ impl AppState {
         Self {
             open_files: Mutex::new(HashMap::new()),
             tail_sessions: Mutex::new(HashMap::new()),
+            ordinary_watch_epoch: AtomicU64::new(0),
             initial_file_paths: Mutex::new(initial_file_paths),
             initial_workspace: Mutex::new(initial_workspace),
             initial_elevation_restore: Mutex::new(initial_elevation_restore),
