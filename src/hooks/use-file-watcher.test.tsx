@@ -79,13 +79,16 @@ function multilineEntry(): LogEntry {
 function emptyTailPayload(overrides: Partial<TailPayload> = {}): TailPayload {
   return {
     ordinaryWatchEpoch: ordinaryTailEpoch(overrides.filePath ?? "/logs/Log_1.log"),
-    entries: [],
     amendments: [],
     filePath: "/logs/Log_1.log",
     parseErrors: 0,
     observedThroughLine: null,
     reset: false,
     ...overrides,
+    entries: (overrides.entries ?? []).map(entry => ({
+      sourceRecordId: entry.id,
+      ...entry,
+    })),
   };
 }
 
@@ -1048,14 +1051,22 @@ describe("merged tab live tailing", () => {
     expect(messages()).toEqual(["ime start", "agent start", "agent finished", "agent next", "ime later"]);
   });
 
-  it("accepts low line numbers again after a source resets", async () => {
+  it("keeps replacement source ordinals separate from merged display IDs", async () => {
     await mountMerged();
     emit({ filePath: AGENT, entries: [tailed(AGENT, 2, 3_000, "agent finished")] });
 
-    emit({ filePath: AGENT, reset: true, entries: [tailed(AGENT, 1, 5_000, "agent rotated")] });
-    emit({ filePath: AGENT, entries: [tailed(AGENT, 2, 6_000, "agent after rotation")] });
+    emit({
+      filePath: AGENT, reset: true,
+      entries: [{ ...tailed(AGENT, 1, 5_000, "agent rotated"), id: 8, sourceRecordId: 0 }],
+    });
+    emit({
+      filePath: AGENT,
+      entries: [{ ...tailed(AGENT, 2, 6_000, "agent after rotation"), id: 9, sourceRecordId: 1 }],
+    });
 
     expect(messages()).toEqual(["ime start", "ime later", "agent rotated", "agent after rotation"]);
+    expect(entryWithMessage("agent rotated")).toMatchObject({ sourceRecordId: 0 });
+    expect(entryWithMessage("agent after rotation")).toMatchObject({ sourceRecordId: 1 });
   });
 
   it("does not start a single-file tail when the merged tab closes", async () => {

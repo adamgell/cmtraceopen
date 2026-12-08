@@ -186,6 +186,7 @@ function isLogEntry(value: unknown): value is LogEntry {
   if (
     (value.firewall === undefined || value.firewall === null || isFirewallRecord(value.firewall)) &&
     isSafeInteger(value.id, 0) &&
+    (value.sourceRecordId === undefined || isSafeInteger(value.sourceRecordId, 0)) &&
     isSafeInteger(value.lineNumber, 1, 4_294_967_295) &&
     isNullableString(value.component) &&
     (value.timestamp === null ||
