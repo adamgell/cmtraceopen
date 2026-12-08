@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cmtraceopen_parser::diagnosis::{
-    CorrelationEdge, CoverageGap, CoverageState, DiagnosisFinding, DiagnosisSummary,
-    EventDiagnosis, EventDiagnosisAccumulator, EventDiagnosisProjection, EvidenceRef, FindingClass,
+    diagnosis_display_text_prefix, CorrelationEdge, CoverageGap, CoverageState, DiagnosisFinding,
+    DiagnosisSummary, EventDiagnosis, EventDiagnosisAccumulator, EventDiagnosisProjection,
+    EvidenceRef, FindingClass,
 };
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
@@ -967,11 +968,8 @@ fn compact_display_text(value: &mut String, stats: &mut DiagnosisDisplayProjecti
         value.len(),
         display_text_digest(value)
     );
-    let mut end = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES.saturating_sub(suffix.len());
-    end = end.min(value.len());
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
+    let max_prefix = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES.saturating_sub(suffix.len());
+    let end = diagnosis_display_text_prefix(value, max_prefix).len();
     value.truncate(end);
     value.push_str(&suffix);
     stats.compacted_text_fields += 1;
@@ -990,6 +988,42 @@ fn truncate_nested<T>(rows: &mut Vec<T>, stats: &mut DiagnosisDisplayProjectionS
     if rows.len() > MAX_DIAGNOSIS_NESTED_ROWS {
         stats.omitted_nested_rows += rows.len() - MAX_DIAGNOSIS_NESTED_ROWS;
         rows.truncate(MAX_DIAGNOSIS_NESTED_ROWS);
+    }
+}
+
+fn truncate_finding_details(
+    finding: &mut DiagnosisFinding,
+    stats: &mut DiagnosisDisplayProjectionStats,
+) {
+    truncate_nested(&mut finding.recommended_checks, stats);
+    truncate_nested(&mut finding.evidence, stats);
+    truncate_nested(&mut finding.coverage_gaps, stats);
+    for gap in &mut finding.coverage_gaps {
+        truncate_nested(&mut gap.evidence, stats);
+    }
+}
+
+fn truncate_diagnosis_detail_rows(
+    summary: &mut DiagnosisSummary,
+    stats: &mut DiagnosisDisplayProjectionStats,
+) {
+    for finding in &mut summary.findings {
+        truncate_finding_details(finding, stats);
+    }
+    for gap in &mut summary.coverage_gaps {
+        truncate_nested(&mut gap.evidence, stats);
+    }
+    for edge in &mut summary.correlations {
+        truncate_nested(&mut edge.candidate_ids, stats);
+        truncate_nested(&mut edge.evidence, stats);
+    }
+    for event in &mut summary.events {
+        truncate_nested(&mut event.evidence, stats);
+        truncate_nested(&mut event.findings, stats);
+        truncate_nested(&mut event.error_tokens, stats);
+        for finding in &mut event.findings {
+            truncate_finding_details(finding, stats);
+        }
     }
 }
 
@@ -1016,7 +1050,6 @@ fn compact_coverage_gap(gap: &mut CoverageGap, stats: &mut DiagnosisDisplayProje
     compact_display_text(&mut gap.id, stats);
     compact_display_text(&mut gap.source, stats);
     compact_display_text(&mut gap.detail, stats);
-    truncate_nested(&mut gap.evidence, stats);
     for evidence in &mut gap.evidence {
         compact_evidence(evidence, stats);
     }
@@ -1026,15 +1059,12 @@ fn compact_finding(finding: &mut DiagnosisFinding, stats: &mut DiagnosisDisplayP
     compact_display_text(&mut finding.finding_id, stats);
     compact_display_text(&mut finding.title, stats);
     compact_display_text(&mut finding.summary, stats);
-    truncate_nested(&mut finding.recommended_checks, stats);
     for check in &mut finding.recommended_checks {
         compact_display_text(check, stats);
     }
-    truncate_nested(&mut finding.evidence, stats);
     for evidence in &mut finding.evidence {
         compact_evidence(evidence, stats);
     }
-    truncate_nested(&mut finding.coverage_gaps, stats);
     for gap in &mut finding.coverage_gaps {
         compact_coverage_gap(gap, stats);
     }
@@ -1043,11 +1073,9 @@ fn compact_finding(finding: &mut DiagnosisFinding, stats: &mut DiagnosisDisplayP
 fn compact_correlation(edge: &mut CorrelationEdge, stats: &mut DiagnosisDisplayProjectionStats) {
     compact_display_text(&mut edge.left, stats);
     compact_optional_display_text(&mut edge.right, stats);
-    truncate_nested(&mut edge.candidate_ids, stats);
     for candidate in &mut edge.candidate_ids {
         compact_display_text(candidate, stats);
     }
-    truncate_nested(&mut edge.evidence, stats);
     for evidence in &mut edge.evidence {
         compact_display_text(&mut evidence.origin_id, stats);
         compact_display_text(&mut evidence.field, stats);
@@ -1056,15 +1084,12 @@ fn compact_correlation(edge: &mut CorrelationEdge, stats: &mut DiagnosisDisplayP
 }
 
 fn compact_event(event: &mut EventDiagnosis, stats: &mut DiagnosisDisplayProjectionStats) {
-    truncate_nested(&mut event.evidence, stats);
     for evidence in &mut event.evidence {
         compact_evidence(evidence, stats);
     }
-    truncate_nested(&mut event.findings, stats);
     for finding in &mut event.findings {
         compact_finding(finding, stats);
     }
-    truncate_nested(&mut event.error_tokens, stats);
     for token in &mut event.error_tokens {
         compact_display_text(&mut token.raw, stats);
         compact_optional_display_text(&mut token.hex, stats);
@@ -1073,26 +1098,27 @@ fn compact_event(event: &mut EventDiagnosis, stats: &mut DiagnosisDisplayProject
     }
 }
 
-fn compact_diagnosis_details(summary: &mut DiagnosisSummary) -> DiagnosisDisplayProjectionStats {
-    let mut stats = DiagnosisDisplayProjectionStats::default();
-    compact_display_text(&mut summary.overview.outcome, &mut stats);
-    compact_display_text(&mut summary.overview.headline, &mut stats);
+fn compact_diagnosis_details(
+    summary: &mut DiagnosisSummary,
+    stats: &mut DiagnosisDisplayProjectionStats,
+) {
+    compact_display_text(&mut summary.overview.outcome, stats);
+    compact_display_text(&mut summary.overview.headline, stats);
     for finding in &mut summary.findings {
-        compact_finding(finding, &mut stats);
+        compact_finding(finding, stats);
     }
     for evidence in &mut summary.evidence {
-        compact_evidence(evidence, &mut stats);
+        compact_evidence(evidence, stats);
     }
     for gap in &mut summary.coverage_gaps {
-        compact_coverage_gap(gap, &mut stats);
+        compact_coverage_gap(gap, stats);
     }
     for correlation in &mut summary.correlations {
-        compact_correlation(correlation, &mut stats);
+        compact_correlation(correlation, stats);
     }
     for event in &mut summary.events {
-        compact_event(event, &mut stats);
+        compact_event(event, stats);
     }
-    stats
 }
 
 fn projection_detail(
@@ -1216,8 +1242,11 @@ fn bound_diagnosis_response(mut summary: DiagnosisSummary) -> DiagnosisSummary {
     summary.coverage_gaps.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
     summary.correlations.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
     summary.events.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
-    let display_stats = compact_diagnosis_details(&mut summary);
+    let mut display_stats = DiagnosisDisplayProjectionStats::default();
+    // Limit the rows we project while retaining their complete text for redaction.
+    truncate_diagnosis_detail_rows(&mut summary, &mut display_stats);
     summary = cmtraceopen_parser::diagnosis::redacted_display_projection(summary);
+    compact_diagnosis_details(&mut summary, &mut display_stats);
     let row_projection = original_totals
         .into_iter()
         .any(|count| count > MAX_DIAGNOSIS_RESPONSE_ROWS);
@@ -2001,6 +2030,68 @@ mod tests {
         assert!(!serialized.contains("DESKTOP-JANE"));
         assert!(!serialized.contains("hunter2"));
         assert!(serialized.contains("Enrollment failed"));
+    }
+
+    #[test]
+    fn session_response_redacts_identifiers_before_compacting_display_text() {
+        let mut session = EventLogAnalysisSession::new("test-session".to_string());
+        let identifiers = [
+            "jane.doe@long-identity.fixture.redaction-boundary.example.invalid",
+            "S-1-5-21-397955417-626881126-188441444-1010",
+        ];
+        let start = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES - 41;
+        let lead = "Enrollment failed for ";
+        let events = identifiers
+            .iter()
+            .enumerate()
+            .map(|(index, identifier)| {
+                let mut event = mdm_success_record((index + 1) as u64);
+                event.message =
+                    format!("{lead}{} {identifier}", "x".repeat(start - lead.len() - 1));
+                event.event_data[0].value = "Failure".into();
+                assert_eq!(event.message.find(identifier), Some(start));
+                assert!(event.message.len() > MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES);
+                event
+            })
+            .collect();
+        session.append(events, Vec::new()).unwrap();
+        session.finalize().unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+        let serialized = serde_json::to_string(&summary).unwrap();
+
+        assert_eq!(
+            serialized.matches(lead).count(),
+            4,
+            "both findings must be present"
+        );
+        let exposed = ["jane.doe", "S-1-5-21"].map(|prefix| serialized.contains(prefix));
+        assert_eq!(exposed, [false, false], "UPN or SID fragments remained");
+        assert!(serialized.len() <= MAX_DIAGNOSIS_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn diagnosis_display_compaction_keeps_or_drops_a_whole_redaction_token() {
+        let input_len = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES + 128;
+        let suffix_len = format!("...[{input_len} bytes; digest=01234567]").len();
+        let cut = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES - suffix_len;
+        for (token, shift) in [
+            ("[upn:0123456789abcdef]", 0),
+            ("[upn:0123456789abcdef]", 1),
+            ("[redacted]", 0),
+            ("[redacted]", 1),
+        ] {
+            let start = cut - token.len() + shift;
+            let mut value = format!(
+                "{}{}{}",
+                "x".repeat(start),
+                token,
+                "y".repeat(input_len - start - token.len())
+            );
+            compact_display_text(&mut value, &mut DiagnosisDisplayProjectionStats::default());
+            let kept = if shift == 0 { token } else { "" };
+            assert!(value.starts_with(&format!("{}{kept}...[", "x".repeat(start))));
+            assert!(value.len() <= MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES);
+        }
     }
 
     #[test]

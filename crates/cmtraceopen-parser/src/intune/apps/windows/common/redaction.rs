@@ -455,7 +455,7 @@ fn redact_entity_encoded_fields(value: &str) -> String {
     output
 }
 
-fn is_redaction_token(value: &str) -> bool {
+pub(crate) fn is_redaction_token(value: &str) -> bool {
     let value = value.trim_matches(|character| character == '"' || character == '\'');
     value
         .strip_prefix('[')
