@@ -167,6 +167,7 @@ fn leap_second_survives_the_unified_log_date_time_separator() {
     for raw in [
         "2016-12-31 23:59:60.120000+0000",
         "2016-12-31  23:59:60.120000+0000",
+        "2016-12-3123:59:60.120000+0000",
     ] {
         let input = SUPPORTED_NDJSON.replacen(
             r#""timestamp":"2026-07-15 07:00:00.100000-0500""#,
