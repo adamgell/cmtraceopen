@@ -38,6 +38,9 @@ fn numeric_correlation_fields_do_not_supply_error_tokens() {
     let tokens = enrich_error_tokens(message);
     assert_access_denied_only(&tokens);
     assert!(enrich_error_tokens("SessionId=0x80070005; ActivityID=-2147024891").is_empty());
+    assert_access_denied_only(&enrich_error_tokens(
+        "🛠 SessionId=0x80070490; HRESULT 0x80070005",
+    ));
 }
 
 #[test]
@@ -50,6 +53,14 @@ fn correlation_fields_leave_adjacent_fields_and_sentence_boundaries() {
     ] {
         assert_access_denied_only(&enrich_error_tokens(message));
     }
+}
+
+#[test]
+fn session_label_does_not_swallow_error_context() {
+    let tokens = enrich_error_tokens("Session: error 2147942405");
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].raw, "2147942405");
+    assert!(tokens[0].found);
 }
 
 #[test]

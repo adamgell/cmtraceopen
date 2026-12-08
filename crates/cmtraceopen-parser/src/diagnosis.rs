@@ -398,7 +398,8 @@ fn correlation_id_field_re() -> &'static Regex {
     &CELL
 }
 
-fn utf16_slice(value: &str, start: usize, end: usize) -> Option<&str> {
+/// Return the byte offset and raw slice of a span reported in UTF-16 units.
+fn utf16_slice(value: &str, start: usize, end: usize) -> Option<(usize, &str)> {
     if start >= end {
         return None;
     }
@@ -410,7 +411,7 @@ fn utf16_slice(value: &str, start: usize, end: usize) -> Option<&str> {
         }
         units += character.len_utf16();
         if units == end {
-            return start_byte.map(|begin| &value[begin..byte + character.len_utf8()]);
+            return start_byte.map(|begin| (begin, &value[begin..byte + character.len_utf8()]));
         }
     }
     None
@@ -436,27 +437,28 @@ fn has_error_context(message: &str, start: usize, end: usize) -> bool {
 /// Enrich every plausible error token in a message. Known spans are consulted first through the
 /// shared detector; the wider token scan then keeps unknown and malformed forms lossless too.
 pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
-    let token_text = correlation_id_field_re().replace_all(message, " ");
-    let message = token_text.as_ref();
+    let identifiers = [guid_re(), correlation_id_field_re()].map(|pattern| {
+        pattern
+            .find_iter(message)
+            .map(|matched| matched.range())
+            .collect::<Vec<_>>()
+    });
+    let overlaps_identifier = |start, end| {
+        identifiers.iter().any(|ranges| {
+            let index = ranges.partition_point(|range| range.end <= start);
+            ranges.get(index).is_some_and(|range| range.start < end)
+        })
+    };
     let mut candidates = detect_error_code_spans(message)
         .into_iter()
         .filter_map(|span| {
-            utf16_slice(message, span.start, span.end).map(|raw| (span.start, raw.to_string()))
+            let (start, raw) = utf16_slice(message, span.start, span.end)?;
+            (!overlaps_identifier(start, start + raw.len())).then(|| (start, raw.to_string()))
         })
         .collect::<Vec<_>>();
-    let mut guids = guid_re().find_iter(message).peekable();
     candidates.extend(error_token_re().find_iter(message).filter_map(|matched| {
-        while guids
-            .peek()
-            .is_some_and(|guid| guid.end() <= matched.start())
-        {
-            guids.next();
-        }
         // The token regex can include a sign just before a GUID's first group.
-        if guids
-            .peek()
-            .is_some_and(|guid| guid.start() < matched.end())
-        {
+        if overlaps_identifier(matched.start(), matched.end()) {
             return None;
         }
         let raw = matched.as_str();
