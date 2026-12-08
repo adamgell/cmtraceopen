@@ -423,6 +423,9 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     getScrollElement: () => parentRef.current,
     estimateSize: () => listMetrics.rowHeight,
     getItemKey: wrapsLogText ? getRowKey : undefined,
+    anchorTo: wrapsLogText && !isPaused ? "end" : "start",
+    scrollEndThreshold: 50,
+    useAnimationFrameWithResizeObserver: wrapsLogText,
     overscan: 20,
   });
 

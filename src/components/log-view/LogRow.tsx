@@ -569,7 +569,7 @@ export const LogRow = memo(function LogRow({
                   display: "-webkit-box",
                   WebkitBoxOrient: "vertical",
                   WebkitLineClamp: logTextLineLimit,
-                  whiteSpace: "pre-wrap",
+                  whiteSpace: "normal",
                   overflowWrap: "anywhere",
                   overflow: "hidden",
                 }}>
