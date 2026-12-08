@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep generic ISO timestamped logs with a lone stack frame in line-by-line parsing, so live tail can display an appended record without waiting for the next timestamped header.
+
 ## [1.6.3] - 2026-10-20
 
 ### Removed

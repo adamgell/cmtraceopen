@@ -755,3 +755,28 @@ fn dispatcher_keeps_partial_rotation_phrases_out_of_device_inventory() {
         }
     }
 }
+
+#[test]
+fn dispatcher_keeps_a_lone_stack_frame_in_a_generic_iso_log() {
+    let content = concat!(
+        "2026-07-30T13:05:01.1234567-04:00 Completed an unrelated service operation.\n",
+        "   at Synthetic.Inventory.Rotate()\n",
+        "2026-07-30T13:05:02.1234567-04:00 Completed another unrelated service operation.\n",
+        "2026-07-30T13:05:03.1234567-04:00 Ready",
+    );
+
+    let (result, selection) = parse_with_dispatcher(content, "unrelated.log", content.len() as u64);
+
+    assert_eq!(selection.parser, ParserKind::Timestamped);
+    assert_eq!(
+        selection.implementation,
+        ParserImplementation::GenericTimestamped
+    );
+    assert_eq!(selection.specialization, None);
+    assert_eq!(selection.record_framing, RecordFraming::PhysicalLine);
+    assert_eq!(result.entries.len(), 4);
+    let continuation = &result.entries[1];
+    assert_eq!(continuation.line_number, 2);
+    assert_eq!(continuation.message, "at Synthetic.Inventory.Rotate()");
+    assert_eq!(continuation.timestamp, None);
+}
