@@ -228,6 +228,30 @@ describe("switchToTab", () => {
     });
     commands.stopTail.mockResolvedValue(undefined);
   });
+  it("keeps the retained tail when a sidebar file fails to open during comparison", async () => {
+    const snapshot = snapshotFor(fileA, "AppEnforce line");
+    setCachedTabSnapshot(fileA, snapshot);
+    setCachedTabSnapshot(fileB, snapshotFor(fileB, "CIAgent line"));
+    useLogStore.setState({ ...snapshot, openFilePath: fileA, activeSource: folderSource });
+    useLogStore.getState().createDiff(
+      { filePath: fileA, label: "AppEnforce.log" },
+      { filePath: fileB, label: "CIAgent.log" },
+    );
+    const comparison = useLogStore.getState().diffState;
+    expect(comparison).not.toBeNull();
+
+    const failedPath = "C:/Windows/CCM/Logs/Start.log";
+    const error = new Error("selected file failed");
+    commands.openLogFile.mockRejectedValueOnce(error);
+
+    await expect(loadSelectedLogFile(failedPath, folderSource)).rejects.toBe(error);
+
+    expect(commands.openLogFile).toHaveBeenCalledWith(failedPath);
+    expect(useLogStore.getState().diffState).toBe(comparison);
+    expect(useLogStore.getState().openFilePath).toBe(fileA);
+    expect(commands.stopTail).not.toHaveBeenCalled();
+  });
+
   it("propagates registry parse failures from selected-file loads", async () => {
     const source: LogSource = { kind: "file", path: fileB };
     const registryResult: ParseResult = {

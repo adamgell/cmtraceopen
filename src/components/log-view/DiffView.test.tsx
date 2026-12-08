@@ -1,11 +1,13 @@
 import { firewallEntry } from "../../test-utils/firewall";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { tokens } from "@fluentui/react-components";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { classifyEntries } from "../../lib/diff-entries";
 import { useLogStore } from "../../stores/log-store";
 import type { LogEntry } from "../../types/log";
 import { createTestVirtualizer } from "../../test-utils/virtualizer";
 import { DiffView } from "./DiffView";
+import { InfoPane } from "./InfoPane";
 
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: (options: { count: number }) => createTestVirtualizer(options),
@@ -54,6 +56,7 @@ describe("DiffView (LOG-017)", () => {
         sourceA: { filePath: "C:/logs/a.log", label: "a.log" },
         sourceB: { filePath: "C:/logs/b.log", label: "b.log" },
         displayMode: "side-by-side",
+        selectedEntry: null,
         entriesA,
         entriesB,
         ...classified,
@@ -74,11 +77,74 @@ describe("DiffView (LOG-017)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close diff" }));
     expect(useLogStore.getState().diffState).toBeNull();
   });
+
+  function seedComparisonWithCollidingOrdinaryId() {
+    const comparisonRow = entry(1, "only in A", "C:/logs/a.log");
+    const entriesA = [comparisonRow];
+    const entriesB = [entry(10, "only in B", "C:/logs/b.log")];
+    const ordinaryRow = entry(comparisonRow.id, "shared line", "C:/logs/b.log");
+    useLogStore.setState({
+      entries: [ordinaryRow],
+      sourceOpenMode: "diff",
+      activeColumns: ["message"],
+      diffState: {
+        mode: "two-file",
+        sourceA: { filePath: comparisonRow.filePath, label: "a.log" },
+        sourceB: { filePath: ordinaryRow.filePath, label: "b.log" },
+        displayMode: "side-by-side",
+        selectedEntry: null,
+        entriesA,
+        entriesB,
+        ...classifyEntries(entriesA, entriesB),
+      },
+    });
+    return { comparisonRow, ordinaryRow };
+  }
+
+  it("keeps the clicked comparison row highlighted through ordinary reset and Find", () => {
+    const { comparisonRow, ordinaryRow } = seedComparisonWithCollidingOrdinaryId();
+    render(<DiffView />);
+    const selectedBackground = "background-color: " + tokens.colorBrandBackground;
+    const row = () => screen.getByText(comparisonRow.message);
+
+    fireEvent.click(row());
+    expect(row().parentElement).toHaveAttribute("style", expect.stringContaining(selectedBackground));
+
+    const resetRow = { ...ordinaryRow, id: 20 };
+    act(() => useLogStore.getState().resetEntries([resetRow]));
+    expect(row().parentElement).toHaveAttribute("style", expect.stringContaining(selectedBackground));
+
+    act(() => {
+      const state = useLogStore.getState();
+      state.setFindQuery(resetRow.message);
+      state.recomputeFindMatches();
+      state.findNext("toolbar");
+    });
+    expect(useLogStore.getState().selectedId).toBe(resetRow.id);
+    expect(row().parentElement).toHaveAttribute("style", expect.stringContaining(selectedBackground));
+
+    fireEvent.click(screen.getByRole("button", { name: "Unified" }));
+    expect(row().parentElement).toHaveAttribute("style", expect.stringContaining(selectedBackground));
+    fireEvent.click(row());
+    expect(row().parentElement).not.toHaveAttribute("style", expect.stringContaining(selectedBackground));
+    expect(useLogStore.getState().selectedId).toBe(resetRow.id);
+  });
+
+  it("shows the clicked comparison snapshot message in Information Details", () => {
+    const { comparisonRow, ordinaryRow } = seedComparisonWithCollidingOrdinaryId();
+    const comparison = within(render(<DiffView />).container);
+    const details = within(render(<InfoPane />).container);
+
+    fireEvent.click(comparison.getByText(comparisonRow.message));
+
+    expect(details.getByText(comparisonRow.message)).toBeVisible();
+    expect(details.queryByText(ordinaryRow.message)).not.toBeInTheDocument();
+  });
 });
 
 it("preserves literal firewall time in diff rows", () => {
   const entriesA = [firewallEntry({ timestampDisplay: "2042-03-09 02:30:00" })];
-  useLogStore.setState({ diffState: { mode: "two-file", sourceA: { filePath: "a.log", label: "a" }, sourceB: { filePath: "b.log", label: "b" }, displayMode: "side-by-side", entriesA, entriesB: [], ...classifyEntries(entriesA, []) } });
+  useLogStore.setState({ diffState: { mode: "two-file", sourceA: { filePath: "a.log", label: "a" }, sourceB: { filePath: "b.log", label: "b" }, displayMode: "side-by-side", selectedEntry: null, entriesA, entriesB: [], ...classifyEntries(entriesA, []) } });
   render(<DiffView />);
   expect(screen.getByText("2042-03-09 02:30:00")).toBeVisible();
 });

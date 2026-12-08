@@ -132,7 +132,7 @@ export function StatusBar() {
   const aggregateFiles = useLogStore((s) => s.aggregateFiles);
   const activeSource = useLogStore((s) => s.activeSource);
   const knownSources = useLogStore((s) => s.knownSources);
-  const selectedId = useLogStore((s) => s.selectedId);
+  const selectedId = useLogStore((s) => s.sourceOpenMode === "diff" ? null : s.selectedId);
   const isLoading = useLogStore((s) => s.isLoading);
   const isPaused = useLogStore((s) => s.isPaused);
   const sourceStatus = useLogStore((s) => s.sourceStatus);
