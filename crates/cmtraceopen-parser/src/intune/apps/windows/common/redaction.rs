@@ -11,14 +11,11 @@
 //! visibly mention the same user. The projection is idempotent: replacement
 //! tokens cannot themselves match a rule.
 //!
-//! A parenthesized placeholder is never a value. Every analyzer in this crate
-//! renders an absent value as a parenthesized word -- `(missing)`, `(unknown)`,
-//! `(none)`, `(no UPN)` -- and those renders are prose about the absence, not
-//! text the capture contained. The labelled-field rules therefore do not let a
-//! value begin with `(`: masking `TenantId: (missing)` mints an identity the
-//! capture never held, and the dsregcmd export printed `TenantId: [tenant:...]`
-//! as the evidence *for* its "TenantId is missing" diagnostic. No Windows
-//! identifier begins with `(`, so the guard costs no real value.
+//! Diagnostic renderers use parenthesized words such as `(missing)` for absent
+//! data. Rules for those diagnostic fields exclude the placeholders so the
+//! projection cannot assign an identity to an absent value. Raw Security logon
+//! names can start with a parenthesis, so the Security rule masks those names.
+//! It preserves exact absence markers for the source IP address field.
 //!
 //! A value branch's first character class excludes whitespace for the same
 //! reason: the `\s*` before it is optional, so a class that allowed whitespace
@@ -514,7 +511,7 @@ fn security_event_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r"(?im)^(?P<label>[ \t]*(?:(?P<account>(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain))|Workstation[ \t]+Name|Source[ \t]+Network[ \t]+Address)[ \t]*:[ \t]*)(?P<value>[^\r\n]*)",
+            r"(?im)^(?P<label>[ \t]*(?:(?P<account>(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain))|Workstation[ \t]+Name|(?P<address>Source[ \t]+Network[ \t]+Address))[ \t]*:[ \t]*)(?P<value>[^\r\n]*)",
         )
         .expect("rendered Security event field regex must compile")
     })
@@ -895,7 +892,9 @@ pub fn redact_text(value: &str) -> String {
     let masked = security_event_field_re().replace_all(value, |caps: &regex::Captures<'_>| {
         let field_value = &caps["value"];
         let inner = field_value.trim_end();
-        if inner.is_empty() || inner == "-" || inner.starts_with('(') || already_masked(inner) {
+        let absent_address =
+            caps.name("address").is_some() && matches!(inner, "(missing)" | "(unknown)" | "(none)");
+        if inner.is_empty() || inner == "-" || absent_address || already_masked(inner) {
             return caps[0].to_owned();
         }
         let kind = if caps.name("account").is_some() {
@@ -1207,16 +1206,26 @@ mod tests {
     }
 
     #[test]
-    fn preserves_rendered_security_logon_absence_placeholders() {
+    fn distinguishes_security_address_placeholders_from_parenthesized_names() {
         let message = concat!(
             "Account Name:\t(missing)\r\n",
             "Workstation Name:\t(unknown)\r\n",
-            "Account Name:\tAdministrator\r\n",
+            "Source Network Address:\t(missing)\r\n",
+            "Source Network Address:\t(unknown)\r\n",
+            "Account Name:\t(Administrator\r\n",
         );
         let masked = super::redact_text(message);
-        assert!(masked.starts_with("Account Name:\t(missing)\r\nWorkstation Name:\t(unknown)\r\n"));
-        assert!(masked.contains("Account Name:\t[account:"));
+        let lines = masked.lines().collect::<Vec<_>>();
+        assert!(lines[0].starts_with("Account Name:\t[account:"), "{masked}");
+        assert!(
+            lines[1].starts_with("Workstation Name:\t[host:"),
+            "{masked}"
+        );
+        assert_eq!(lines[2], "Source Network Address:\t(missing)");
+        assert_eq!(lines[3], "Source Network Address:\t(unknown)");
+        assert!(lines[4].starts_with("Account Name:\t[account:"), "{masked}");
         assert!(!masked.contains("Administrator"));
+        assert_eq!(super::redact_text(&masked), masked);
     }
 
     use super::{
