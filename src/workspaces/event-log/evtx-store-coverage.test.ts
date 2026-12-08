@@ -8,6 +8,7 @@
  * The Tauri bridge is mocked because the store imports it at module scope.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../../test-utils/deferred";
 import type { EventLogSourceManifest } from "./types";
 import type { EvtxChannelInfo, EvtxChannelEnabledState, EvtxRecord } from "./types";
 
@@ -72,7 +73,7 @@ function streamedRecord(channel: string, id = 0): EvtxRecord {
 
 function result(channel: string, gaps: string[], eventCount = 0) {
   const response = {
-    records: [],
+    records: [] as EvtxRecord[],
     channels: [{ name: channel, eventCount, sourceType: "live" as const }],
     totalRecords: 0,
     parseErrors: gaps.length,
@@ -202,6 +203,37 @@ describe("coverage gaps through the store", () => {
     const state = useEvtxStore.getState();
     expect(state.coverageGaps).toEqual([]);
     expect(state.coverageDetails).toEqual([]);
+  });
+
+  it("waits for a pending clear before automatically reopening the same machine", async () => {
+    const held = deferred<{ channel: string; result: { status: "cleared" } }>();
+    const channel = { name: "Application", eventCount: 1, sourceType: "live" as const };
+    let cleared = false;
+    useEvtxStore.setState({ sourceMode: "live", remoteMachine: null, isLoading: false });
+    invoke.mockImplementation((name: string) => {
+      if (name === "evtx_clear_channel") return held.promise;
+      if (name === "evtx_enumerate_channels") {
+        return Promise.resolve([{ ...channel, eventCount: cleared ? 0 : 1 }]);
+      }
+      if (name === "evtx_query_channels") {
+        const reply = result(channel.name, [], cleared ? 0 : 1);
+        if (!cleared) reply.records.push(streamedRecord(channel.name, 42));
+        return reply;
+      }
+      return undefined;
+    });
+
+    const clearing = useEvtxStore.getState().clearChannel(channel.name, true);
+    const reopening = useEvtxStore.getState().enumerateChannels();
+    const enumeratedBeforeClear = invoke.mock.calls.some(([name]) => name === "evtx_enumerate_channels");
+    cleared = true;
+    held.resolve({ channel: channel.name, result: { status: "cleared" } });
+    await Promise.all([clearing, reopening]);
+
+    expect(enumeratedBeforeClear).toBe(false);
+    expect(invoke).toHaveBeenCalledWith("evtx_enumerate_channels");
+    expect(useEvtxStore.getState().records).toEqual([]);
+    expect(useEvtxStore.getState().channels[0]?.eventCount).toBe(0);
   });
 
   it("accumulates gaps as channels load one at a time", async () => {

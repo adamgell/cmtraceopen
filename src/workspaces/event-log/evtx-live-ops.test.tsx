@@ -375,6 +375,35 @@ describe("event-log live operations", () => {
 
     expect(result).toEqual({ status: "cleared" });
     expect(useEvtxStore.getState().tailCoverageGaps).toEqual(["System: keep gap"]);
+    expect(useEvtxStore.getState().tailMode).toBe("polling");
+  });
+
+  it("uses the restored watch's mode after a denied clear", async () => {
+    useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
+    const defaultInvoke = invoke.getMockImplementation()!;
+    let restore = false;
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_clear_channel") {
+        restore = true;
+        return { channel: args.channel, result: { status: "denied", detail: "Clear denied" } };
+      }
+      if (name === "evtx_start_tail" && restore) {
+        return {
+          requestId: args.requestId,
+          channel: args.channel,
+          mode: "polling",
+          active: true,
+          nextSequence: 0,
+          coverageGaps: [],
+        };
+      }
+      return defaultInvoke(name, args);
+    });
+    await useEvtxStore.getState().startLiveTail();
+    await useEvtxStore.getState().clearChannel("Application", true);
+    const mode = useEvtxStore.getState().tailMode;
+    await useEvtxStore.getState().stopLiveTail();
+    expect(mode).toBe("polling");
   });
 
 
