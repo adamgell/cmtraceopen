@@ -8,6 +8,7 @@
 use crate::error_db::lookup::{detect_error_code_spans, lookup_error_code, ErrorLookupResult};
 use crate::intune::apps::windows::common::redact_text;
 use crate::intune::apps::windows::ime::models::{EventLogChannel, EventLogEntry, EventLogSeverity};
+use crate::intune::common::identity::guid_re;
 use crate::intune::enrollment::windows::esp::{
     EspDiagnosticFinding, EspEvidenceRef, EspFindingConfidence, EspFindingSeverity,
 };
@@ -380,6 +381,21 @@ fn error_token_re() -> &'static Regex {
     &CELL
 }
 
+fn correlation_id_field_re() -> &'static Regex {
+    const FIELDS: &str = "(?:ActivityId|RelatedActivityId|SessionId)";
+    static CELL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?ix)
+                <(?:Data|Field)\s+[^>]*\bName\s*=\s*["']{FIELDS}["'][^>]*>[^<]*
+                | <{FIELDS}\b[^>]*>[^<]*
+                | \b{FIELDS}\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s<>,;]+)
+            "#
+        ))
+        .expect("diagnosis correlation identifier field regex")
+    });
+    &CELL
+}
+
 fn utf16_slice(value: &str, start: usize, end: usize) -> Option<&str> {
     if start >= end {
         return None;
@@ -418,13 +434,29 @@ fn has_error_context(message: &str, start: usize, end: usize) -> bool {
 /// Enrich every plausible error token in a message. Known spans are consulted first through the
 /// shared detector; the wider token scan then keeps unknown and malformed forms lossless too.
 pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
+    let token_text = correlation_id_field_re().replace_all(message, " ");
+    let message = token_text.as_ref();
     let mut candidates = detect_error_code_spans(message)
         .into_iter()
         .filter_map(|span| {
             utf16_slice(message, span.start, span.end).map(|raw| (span.start, raw.to_string()))
         })
         .collect::<Vec<_>>();
+    let mut guids = guid_re().find_iter(message).peekable();
     candidates.extend(error_token_re().find_iter(message).filter_map(|matched| {
+        while guids
+            .peek()
+            .is_some_and(|guid| guid.end() <= matched.start())
+        {
+            guids.next();
+        }
+        // The token regex can include a sign just before a GUID's first group.
+        if guids
+            .peek()
+            .is_some_and(|guid| guid.start() < matched.end())
+        {
+            return None;
+        }
         let raw = matched.as_str();
         let explicit = raw.starts_with("0x")
             || raw.starts_with("0X")

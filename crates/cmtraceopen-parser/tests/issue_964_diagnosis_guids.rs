@@ -1,0 +1,64 @@
+use cmtraceopen_parser::diagnosis::{
+    adapt_event_entry_with_data_and_raw_xml, enrich_error_tokens, ErrorToken,
+};
+use cmtraceopen_parser::intune::apps::windows::ime::models::{
+    EventLogChannel, EventLogEntry, EventLogSeverity,
+};
+use cmtraceopen_parser::parser::parse_content;
+
+fn assert_access_denied_only(tokens: &[ErrorToken]) {
+    let actual: Vec<_> = tokens
+        .iter()
+        .map(|token| (token.raw.as_str(), token.found))
+        .collect();
+    assert_eq!(actual, [("0x80070005", true)]);
+}
+
+#[test]
+fn guid_in_log_message_does_not_supply_error_tokens() {
+    let fixture = include_str!(
+        "fixtures/intune/apps/windows/win32/enforcement-command-failed/evidence/app-workload-current/current/AppWorkload.log"
+    );
+    let (parsed, _) = parse_content(fixture, "AppWorkload.log", fixture.len() as u64);
+    let entry = parsed
+        .entries
+        .iter()
+        .find(|entry| entry.message.contains("Failed to create process"))
+        .expect("checked corpus contains an enforcement failure");
+
+    assert_access_denied_only(&enrich_error_tokens(&entry.message));
+    assert_access_denied_only(&enrich_error_tokens(
+        "request-12345678-1234-1234-1234-123456789abc; HRESULT 0x80070005",
+    ));
+}
+
+#[test]
+fn numeric_correlation_fields_do_not_supply_error_tokens() {
+    let message = r#"SessionId=0x80070005; RelatedActivityID="-2147024891"; HRESULT 0x80070005"#;
+    let tokens = enrich_error_tokens(message);
+    assert_access_denied_only(&tokens);
+    assert!(enrich_error_tokens("SessionId=0x80070005; ActivityID=-2147024891").is_empty());
+}
+
+#[test]
+fn guid_in_event_xml_does_not_supply_error_tokens() {
+    // ActivityID from the EvtRender exemplar in src-tauri/src/event_log/event_node.rs.
+    let xml = r#"<Event><System><Correlation ActivityID="{2f8b0c1e-0000-0000-0000-000000000000}" /></System><EventData><Data Name="SessionId">-2147024891</Data><Data Name="ErrorCode">0x80070005</Data></EventData></Event>"#;
+    let entry = EventLogEntry {
+        id: 12,
+        channel: EventLogChannel::DeviceManagementOperational,
+        channel_display:
+            "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Operational".into(),
+        provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider".into(),
+        event_id: 813,
+        severity: EventLogSeverity::Error,
+        timestamp: "2026-03-12T16:01:23.456Z".into(),
+        computer: None,
+        message: "Enrollment failed & needs attention".into(),
+        correlation_activity_id: Some("2f8b0c1e-0000-0000-0000-000000000000".into()),
+        source_file: "MDM.evtx".into(),
+    };
+
+    let diagnosis = adapt_event_entry_with_data_and_raw_xml(entry, &[], xml);
+    assert_access_denied_only(&diagnosis.error_tokens);
+}
