@@ -137,7 +137,7 @@ pub enum TimelineOrigin {
         /// Process start evidence paired with `process_id`, when present in event data.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         process_start_time: Option<String>,
-        /// Explicit identity aliases that disagreed in the source event.
+        /// Identity fields that conflict or cannot identify this occurrence uniquely.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         identity_conflicts: Vec<String>,
         /// Event ID, which identifies the event only in combination with the provider.
@@ -489,6 +489,30 @@ fn validated_process_start(value: Option<&str>) -> Option<String> {
         .map(|instant| instant.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
 }
 
+/// The native record number identifies multiple occurrences within the same source scope.
+pub const REUSED_EVENT_RECORD_ID: &str = "recordId";
+
+/// The event origin key before its decimal occurrence suffix.
+pub fn event_origin_base_id(stable_id: &str) -> &str {
+    stable_id
+        .rsplit_once('-')
+        .filter(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map_or(stable_id, |(base, _)| base)
+}
+
+fn event_origin_order_id<'a>(stable_id: &'a str, identity_conflicts: &[String]) -> &'a str {
+    if identity_conflicts
+        .iter()
+        .any(|field| field == REUSED_EVENT_RECORD_ID)
+    {
+        event_origin_base_id(stable_id)
+    } else {
+        stable_id
+    }
+}
+
 fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObservation {
     let (origin_id, machine, exact_keys, secondary_keys, coverage_gaps) = match origin {
         TimelineOrigin::Log { .. } => {
@@ -517,6 +541,7 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
             let mut exact_keys = Vec::new();
             let mut coverage_gaps = identity_conflicts
                 .iter()
+                .filter(|field| field.as_str() != REUSED_EVENT_RECORD_ID)
                 .map(|field| TimelineCoverageGap {
                     source: stable_id.clone(),
                     reason: format!("conflicting explicit identity aliases for {field}"),
@@ -564,8 +589,12 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
                 user_id.as_deref(),
                 "userId",
             );
-            let record = usable_record_text(record_id_text.as_deref())
-                .or_else(|| (*record_id != 0).then(|| record_id.to_string()));
+            let record = if is_conflicted(REUSED_EVENT_RECORD_ID) {
+                None
+            } else {
+                usable_record_text(record_id_text.as_deref())
+                    .or_else(|| (*record_id != 0).then(|| record_id.to_string()))
+            };
             if let (Some(source), Some(provider), Some(channel), Some(record)) = (
                 source_identity(source),
                 normalized_identity(provider),
@@ -1338,7 +1367,7 @@ fn write_origin_sort_key(
             record_id_text,
         } => {
             output.write_str("event|")?;
-            write_key_part(output, stable_id)?;
+            write_key_part(output, event_origin_order_id(stable_id, identity_conflicts))?;
             output.write_char('|')?;
             write_key_part(output, source)?;
             output.write_char('|')?;
@@ -1512,44 +1541,45 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
                 record_id: right_record_id,
                 record_id_text: right_record_id_text,
             },
-        ) => compare_key_part(left_stable_id, right_stable_id)
-            .then_with(|| compare_key_part(left_source, right_source))
-            .then_with(|| compare_optional_text(left_machine.as_deref(), right_machine.as_deref()))
-            .then_with(|| compare_optional_text(left_bundle.as_deref(), right_bundle.as_deref()))
-            .then_with(|| compare_key_part(left_channel, right_channel))
-            .then_with(|| compare_key_part(left_provider, right_provider))
-            .then_with(|| compare_optional_number(*left_process_id, *right_process_id))
-            .then_with(|| {
-                compare_optional_text(left_activity_id.as_deref(), right_activity_id.as_deref())
-            })
-            .then_with(|| {
-                compare_optional_text(
-                    left_related_activity_id.as_deref(),
-                    right_related_activity_id.as_deref(),
-                )
-            })
-            .then_with(|| {
-                compare_optional_text(left_session_id.as_deref(), right_session_id.as_deref())
-            })
-            .then_with(|| {
-                compare_optional_text(left_device_id.as_deref(), right_device_id.as_deref())
-            })
-            .then_with(|| compare_optional_text(left_user_id.as_deref(), right_user_id.as_deref()))
-            .then_with(|| {
-                compare_optional_text(
-                    left_process_start_time.as_deref(),
-                    right_process_start_time.as_deref(),
-                )
-            })
-            .then_with(|| compare_conflicts(left_identity_conflicts, right_identity_conflicts))
-            .then_with(|| left_event_id.cmp(right_event_id))
-            .then_with(|| left_record_id.cmp(right_record_id))
-            .then_with(|| {
-                compare_optional_text(
-                    left_record_id_text.as_deref(),
-                    right_record_id_text.as_deref(),
-                )
-            }),
+        ) => compare_key_part(
+            event_origin_order_id(left_stable_id, left_identity_conflicts),
+            event_origin_order_id(right_stable_id, right_identity_conflicts),
+        )
+        .then_with(|| compare_key_part(left_source, right_source))
+        .then_with(|| compare_optional_text(left_machine.as_deref(), right_machine.as_deref()))
+        .then_with(|| compare_optional_text(left_bundle.as_deref(), right_bundle.as_deref()))
+        .then_with(|| compare_key_part(left_channel, right_channel))
+        .then_with(|| compare_key_part(left_provider, right_provider))
+        .then_with(|| compare_optional_number(*left_process_id, *right_process_id))
+        .then_with(|| {
+            compare_optional_text(left_activity_id.as_deref(), right_activity_id.as_deref())
+        })
+        .then_with(|| {
+            compare_optional_text(
+                left_related_activity_id.as_deref(),
+                right_related_activity_id.as_deref(),
+            )
+        })
+        .then_with(|| {
+            compare_optional_text(left_session_id.as_deref(), right_session_id.as_deref())
+        })
+        .then_with(|| compare_optional_text(left_device_id.as_deref(), right_device_id.as_deref()))
+        .then_with(|| compare_optional_text(left_user_id.as_deref(), right_user_id.as_deref()))
+        .then_with(|| {
+            compare_optional_text(
+                left_process_start_time.as_deref(),
+                right_process_start_time.as_deref(),
+            )
+        })
+        .then_with(|| compare_conflicts(left_identity_conflicts, right_identity_conflicts))
+        .then_with(|| left_event_id.cmp(right_event_id))
+        .then_with(|| left_record_id.cmp(right_record_id))
+        .then_with(|| {
+            compare_optional_text(
+                left_record_id_text.as_deref(),
+                right_record_id_text.as_deref(),
+            )
+        }),
         (TimelineOrigin::Event { .. }, TimelineOrigin::Log { .. }) => Ordering::Less,
         (TimelineOrigin::Log { .. }, TimelineOrigin::Event { .. }) => Ordering::Greater,
     }

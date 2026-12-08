@@ -1666,13 +1666,16 @@ describe("records that arrive in batches while the query runs", () => {
     expect(useEvtxStore.getState().coverageGaps).toEqual([]);
   });
 
-  it("remaps selection when a query merge reorders records", async () => {
-    const selected = { ...record("Selection", 100), id: 1 } as unknown as EvtxRecord;
+  it.each([1, 100])("remaps selection when a query merge inserts producer ID %i", async (recordId) => {
+    const selected: EvtxRecord = {
+      ...record("Selection", 100), id: 1, message: "Selected event",
+      level: "Information", mapped: undefined,
+    };
     useEvtxStore.setState({ records: [selected], selectedRecordId: 1 });
     invoke.mockImplementationOnce(async () => {
       emitTerminal("Selection", 0, 2);
       return {
-        records: [{ ...record("Selection", 1), id: 0 }],
+        records: [{ ...record("Selection", recordId), id: 0, timestampEpoch: 1 }],
         channels: [{ name: "Selection", eventCount: 2, sourceType: "live" as const }],
         totalRecords: 2,
         parseErrors: 0,
@@ -1683,8 +1686,8 @@ describe("records that arrive in batches while the query runs", () => {
     await useEvtxStore.getState().queryChannels(["Selection"]);
 
     const state = useEvtxStore.getState();
-    expect(state.records.map((item) => item.eventRecordId)).toEqual([1, 100]);
-    expect(state.records[state.selectedRecordId ?? -1]?.eventRecordId).toBe(100);
+    expect(state.records.map((item) => item.eventRecordId)).toEqual([recordId, 100]);
+    expect(state.records[state.selectedRecordId ?? -1]?.message).toBe("Selected event");
   });
 
   it("remaps selection when enumerate merges a refreshed channel", async () => {
@@ -1847,6 +1850,33 @@ describe("records that arrive in batches while the query runs", () => {
     const state = useEvtxStore.getState();
     expect(state.records).toHaveLength(1);
     expect(state.records[0].eventRecordId).toBe(42);
+    expect(state.coverageGaps).toEqual([]);
+  });
+
+  it("keeps distinct events with the same producer ID while reconciling a transport copy", async () => {
+    const later = { ...record("Application", 42), timestampEpoch: 2000, message: "Later event" };
+    const earlier = { ...later, timestampEpoch: 1000, message: "Earlier event" };
+    const sameInstant = { ...later, message: "Second event at the same instant" };
+    invoke.mockImplementationOnce(async () => {
+      emitBatch("Application", 0, [later, sameInstant]);
+      emitTerminal("Application", 1, 4);
+      return {
+        records: [earlier, { ...later, id: 99, eventRecordIdText: "00042" }],
+        channels: [{ name: "Application", eventCount: 4, sourceType: "live" as const }],
+        totalRecords: 4,
+        parseErrors: 0,
+        errorMessages: [],
+      };
+    });
+
+    await useEvtxStore.getState().queryChannels(["Application"]);
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map((item) => item.message)).toEqual([
+      "Earlier event",
+      "Later event",
+      "Second event at the same instant",
+    ]);
     expect(state.coverageGaps).toEqual([]);
   });
 });
