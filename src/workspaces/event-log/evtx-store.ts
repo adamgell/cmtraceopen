@@ -419,7 +419,7 @@ let activeTailRequestId: string | null = null;
 let activeTailSourceRequestId: string | null = null;
 let activeTailChannels = new Set<string>();
 const pendingTailStarts = new Map<string, Set<string>>();
-const pendingChannelClears = new Map<string, string>();
+const pendingChannelClears = new Map<string, Set<string>>();
 
 function resolveTailStart(requestId: string, channel: string): void {
   const channels = pendingTailStarts.get(requestId);
@@ -1703,10 +1703,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
   startLiveTail: async () => {
     const state = get();
-    if (state.sourceMode !== "live") return [];
-    const channels = [...state.loadedChannels].filter(
-      (channel) => pendingChannelClears.get(channel) !== activeRequestId,
-    );
+    if (state.sourceMode !== "live" || pendingChannelClears.has(activeRequestId)) return [];
+    const channels = [...state.loadedChannels];
     if (channels.length === 0) return [];
     tailStopGapOwners.clear();
     set({ tailCoverageGaps: [] });
@@ -1971,25 +1969,32 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         detail: `${channel}: clear cancelled because the event-log source or live tail changed`,
       };
     }
-    if (pendingChannelClears.get(channel) === sourceRequestId) {
+    const clearingChannels = pendingChannelClears.get(sourceRequestId) ?? new Set<string>();
+    if (clearingChannels.has(channel)) {
       return { status: "unavailable", detail: `${channel}: a clear is already in progress` };
     }
-    pendingChannelClears.set(channel, sourceRequestId);
-    let result: EvtxClearStatusResult;
-    try {
-      const response = await clearEventLogChannel(channel, confirmed, currentAfterStop.remoteMachine);
-      result = response.result;
-    } finally {
-      if (pendingChannelClears.get(channel) === sourceRequestId) pendingChannelClears.delete(channel);
-    }
-    const currentAfterClear = get();
-    const canMutateCurrentTail =
-      sourceRequestId === activeRequestId &&
-      requestId === currentAfterClear.tailRequestId &&
+    clearingChannels.add(channel);
+    pendingChannelClears.set(sourceRequestId, clearingChannels);
+    const ownsClearTail = () =>
+      isCurrentRequest(sourceRequestId) &&
+      requestId === get().tailRequestId &&
       (requestId === null
         ? activeTailRequestId === null
-        : activeTailRequestId === requestId &&
-          activeTailSourceRequestId === sourceRequestId);
+        : activeTailRequestId === requestId && activeTailSourceRequestId === sourceRequestId);
+    let result: EvtxClearStatusResult;
+    try {
+      const response = await clearEventLogChannel(channel, confirmed, currentAfterStop.remoteMachine)
+        .finally(() => {
+          clearingChannels.delete(channel);
+          if (clearingChannels.size === 0) pendingChannelClears.delete(sourceRequestId);
+        });
+      result = response.result;
+    } catch (error) {
+      if (wasTailing && ownsClearTail()) await get().startLiveTail();
+      throw error;
+    }
+    const currentAfterClear = get();
+    const canMutateCurrentTail = ownsClearTail();
     if (result.status === "cleared" && isCurrentRequest(sourceRequestId)) {
       const remainingTailChannels = new Set(
         [...currentAfterClear.tailChannels].filter((name) => name !== channel)
