@@ -621,10 +621,17 @@ function cachedParseResult(
   } as ParseResult;
 }
 
+function getActiveComparisonIdentity(
+  state: ReturnType<typeof useLogStore.getState>,
+): readonly LogEntry[] | null {
+  return state.sourceOpenMode === "diff" ? state.diffState?.entriesA ?? null : null;
+}
+
 export async function loadSelectedLogFile(
   filePath: string,
   source: LogSource,
   switchGeneration?: number,
+  originatingComparison = getActiveComparisonIdentity(useLogStore.getState()),
 ): Promise<ParseResult | null> {
   const loadGeneration = switchGeneration ?? ++tabSwitchGeneration;
   if (switchGeneration !== undefined && !isCurrentTabSwitch(switchGeneration)) return null;
@@ -684,7 +691,9 @@ export async function loadSelectedLogFile(
       cached.sourceOpenMode === "single-file"
     ) {
       // The mounted watch can append while the folder listing is in flight.
-      if (live.sourceOpenMode === "diff") live.closeDiff();
+      if (originatingComparison !== null && getActiveComparisonIdentity(live) === originatingComparison) {
+        live.closeDiff();
+      }
       state.setSourceStatus(loadedStatus);
       useUiStore.getState().openTab(filePath, fileName, tabSourceContext);
       return cachedParseResult(filePath, cached, {
@@ -1189,6 +1198,7 @@ export async function loadLogSource(
   // take its documented folder fallback.
   const loadGeneration = existingGeneration ?? ++tabSwitchGeneration;
   const state = useLogStore.getState();
+  const originatingComparison = getActiveComparisonIdentity(state);
   state.setFolderLoadProgress(null);
 
   console.info("[log-source] loading source container", {
@@ -1274,6 +1284,7 @@ export async function loadLogSource(
         listing.entries,
         requestedFilePath,
         loadGeneration,
+        originatingComparison,
       );
     }
 
@@ -1359,6 +1370,7 @@ export async function loadLogSource(
       listing.entries,
       requestedFilePath,
       loadGeneration,
+      originatingComparison,
     );
   } catch (error) {
     if (!isCurrentTabSwitch(loadGeneration)) {
@@ -1411,12 +1423,14 @@ async function recoverOrLoadSelectedFolderFile(
   entries: FolderEntry[],
   requestedFilePath: string,
   loadGeneration: number,
+  originatingComparison: readonly LogEntry[] | null,
 ): Promise<LoadLogSourceResult | null> {
   try {
     const result = await loadSelectedLogFile(
       requestedFilePath,
       source,
       loadGeneration,
+      originatingComparison,
     );
     if (!result || !isCurrentTabSwitch(loadGeneration)) {
       return null;
