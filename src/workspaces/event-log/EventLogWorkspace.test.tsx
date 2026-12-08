@@ -159,7 +159,7 @@ import { defaultColumnConfig, visibleColumns } from "./evtx-columns";
 import { EventLogWorkspace } from "./EventLogWorkspace";
 import { ChannelPicker } from "./ChannelPicker";
 import { EvtxDetailPane } from "./EvtxDetailPane";
-import { EvtxFilterBar } from "./EvtxFilterBar";
+import { EvtxFilterBar, eventLogTimeWindowSnapshotLabel } from "./EvtxFilterBar";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { SourcePicker } from "./SourcePicker";
 import {
@@ -1041,6 +1041,99 @@ describe("EventLogWorkspace fixtures", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each([
+    "column order",
+    "display time zone",
+    "event text search",
+    "quick filter",
+    "selected channels",
+    "loading status",
+  ] as const)(
+    "keeps the relative time snapshot when %s changes",
+    (presentation) => {
+      vi.useFakeTimers();
+      const snapshotTime = Date.parse("2026-08-18T13:00:00.000Z");
+      const laterTime = snapshotTime + 30_000;
+      vi.setSystemTime(snapshotTime);
+      try {
+        seedFixtureEvents();
+        useEvtxStore.setState({
+          records: [
+            {
+              ...RECORD,
+              timestamp: "2026-08-18T12:00:00.001Z",
+              timestampEpoch: snapshotTime - 60 * 60 * 1000 + 1,
+            },
+          ],
+          timeWindow: "1h",
+        });
+        render(<EventLogWorkspace />);
+
+        const snapshotLabel = eventLogTimeWindowSnapshotLabel("1h", snapshotTime);
+        expect(screen.getByText(snapshotLabel)).toBeVisible();
+        expect(recordGridRows(document.body)).toHaveLength(1);
+
+        vi.setSystemTime(laterTime);
+        switch (presentation) {
+          case "column order":
+            act(() => useEvtxStore.getState().moveColumnBy("level", 1));
+            expect(useEvtxStore.getState().columnConfig.order.slice(0, 2)).toEqual([
+              "timestamp",
+              "level",
+            ]);
+            break;
+          case "display time zone":
+            fireEvent.click(screen.getByTitle(/Click for UTC/));
+            expect(useEvtxStore.getState().timeZoneMode).toBe("utc");
+            break;
+          case "event text search":
+            fireEvent.change(screen.getByRole("textbox", { name: "Search events" }), {
+              target: { value: "Example" },
+            });
+            expect(useEvtxStore.getState().filterSearch).toBe("Example");
+            break;
+          case "quick filter":
+            fireEvent.change(screen.getByRole("textbox", { name: "Quick filter query" }), {
+              target: { value: "Example" },
+            });
+            expect(useEvtxStore.getState().quickFilter.query).toBe("Example");
+            break;
+          case "selected channels":
+            act(() => useEvtxStore.getState().toggleChannel("System"));
+            expect(useEvtxStore.getState().selectedChannels.has("System")).toBe(false);
+            break;
+          case "loading status":
+            act(() => useEvtxStore.setState({ isLoading: true }));
+            expect(useEvtxStore.getState().isLoading).toBe(true);
+            expect(screen.getByText(snapshotLabel)).toBeVisible();
+            act(() => useEvtxStore.setState({ isLoading: false }));
+            break;
+        }
+
+        expect(recordGridRows(document.body)).toHaveLength(1);
+        expect(screen.getByText(snapshotLabel)).toBeVisible();
+
+        act(() =>
+          useEvtxStore.setState((state) => ({ records: [...state.records] })),
+        );
+        expect(recordGridRows(document.body)).toHaveLength(0);
+        expect(
+          screen.getByText(eventLogTimeWindowSnapshotLabel("1h", laterTime)),
+        ).toBeVisible();
+
+        const windowChangeTime = laterTime + 30_000;
+        vi.setSystemTime(windowChangeTime);
+        act(() => useEvtxStore.setState({ timeWindow: "24h" }));
+        expect(recordGridRows(document.body)).toHaveLength(1);
+        expect(
+          screen.getByText(eventLogTimeWindowSnapshotLabel("24h", windowChangeTime)),
+        ).toBeVisible();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("gives level filters descriptive state to keyboard and screen-reader users", () => {
     seedFixtureEvents();
