@@ -508,6 +508,18 @@ fn account_field_re() -> &'static Regex {
     })
 }
 
+/// Rendered Security event labels take one physical line each. Horizontal
+/// whitespace keeps an empty field from capturing the next line's label.
+fn security_event_field_re() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    CELL.get_or_init(|| {
+        Regex::new(
+            r"(?im)^(?P<label>[ \t]*(?:(?P<account>(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain))|Workstation[ \t]+Name|Source[ \t]+Network[ \t]+Address)[ \t]*:[ \t]*)(?P<value>[^\r\n]*)",
+        )
+        .expect("rendered Security event field regex must compile")
+    })
+}
+
 /// The nested form of an explicitly bracketed account field.
 fn nested_account_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
@@ -880,7 +892,22 @@ pub fn redact_text(value: &str) -> String {
     if value.len() > MAX_REDACTION_INPUT_BYTES {
         return REMOVED_OVERSIZE.to_owned();
     }
-    let masked = secret_token_re().replace_all(value, |caps: &regex::Captures<'_>| {
+    let masked = security_event_field_re().replace_all(value, |caps: &regex::Captures<'_>| {
+        let field_value = &caps["value"];
+        let inner = field_value.trim_end();
+        if inner.is_empty() || inner == "-" || already_masked(inner) {
+            return caps[0].to_owned();
+        }
+        let kind = if caps.name("account").is_some() {
+            "account"
+        } else {
+            "host"
+        };
+        let token =
+            preserve_token_mask_tail(inner, kind).unwrap_or_else(|| stable_token(kind, inner));
+        format!("{}{token}{}", &caps["label"], &field_value[inner.len()..])
+    });
+    let masked = secret_token_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
         let token = caps
             .get(0)
             .expect("secret token lookalike capture must include the full match")
@@ -1139,6 +1166,45 @@ pub fn redact_text(value: &str) -> String {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn masks_rendered_security_logon_identity_fields() {
+        // Rendered event 4624 field names from Microsoft Learn. Values are
+        // drawn from its public event XML example, with an adjacent boundary.
+        let message = concat!(
+            "New Logon:\r\n",
+            "\tAccount Name:\tAdministrator\r\n",
+            "\tAccount Domain:\tWORKGROUP\r\n",
+            "\tLogon Type:\t2\r\n",
+            "Network Information:\r\n",
+            "\tWorkstation Name:\tWIN-GG82ULGC9GO\r\n",
+            "\tSource Network Address:\t127.0.0.1\r\n",
+            "\tSource Port:\t0\r\n",
+            "\tNetwork Account Name:\t-\r\n",
+            "\tNetwork Account Domain:\t\r\n",
+            "\tAuthentication Package:\tNegotiate\r\n",
+        );
+        let masked = super::redact_text(message);
+        for (label, kind) in [
+            ("Account Name", "account"),
+            ("Account Domain", "account"),
+            ("Workstation Name", "host"),
+            ("Source Network Address", "host"),
+        ] {
+            assert!(
+                masked.contains(&format!("\t{label}:\t[{kind}:")),
+                "{masked}"
+            );
+        }
+        for value in ["Administrator", "WORKGROUP", "WIN-GG82ULGC9GO", "127.0.0.1"] {
+            assert!(!masked.contains(value), "{masked}");
+        }
+        assert!(masked.contains("\tLogon Type:\t2\r\n"));
+        assert!(masked.contains("\tSource Port:\t0\r\n"));
+        assert!(masked.contains("\tNetwork Account Name:\t-\r\n"));
+        assert!(masked
+            .contains("\tNetwork Account Domain:\t\r\n\tAuthentication Package:\tNegotiate\r\n"));
+        assert_eq!(super::redact_text(&masked), masked);
+    }
     use super::{
         caseless_equal, caseless_key, decode_entity_value, find_ignore_case, fold_with_offsets,
         preserve_token_mask_tail, redact_field_value, redact_text, sid_occurrences,
