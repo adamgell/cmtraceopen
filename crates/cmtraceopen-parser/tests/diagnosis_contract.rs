@@ -328,6 +328,37 @@ fn error_tokens_are_lossless_for_known_unknown_malformed_signed_and_hex_inputs()
 }
 
 #[test]
+fn empty_correlation_assignment_does_not_consume_the_next_line() {
+    let tokens = enrich_error_tokens("ActivityID=\nSession ID=-2147024891; ErrorCode=0x80070005");
+    assert_eq!(
+        tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect::<Vec<_>>(),
+        ["0x80070005"]
+    );
+}
+
+#[test]
+fn colon_delimited_event_data_keeps_correlation_ids_out_of_error_tokens() {
+    let event = adapt_event_entry_with_data(
+        event_entry("Enrollment completed"),
+        &[
+            "Session ID: -2147024891".into(),
+            "ErrorCode: 0x80070005".into(),
+        ],
+    );
+    assert_eq!(
+        event
+            .error_tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect::<Vec<_>>(),
+        ["0x80070005"]
+    );
+}
+
+#[test]
 fn bare_numeric_tokens_require_local_error_context() {
     let tokens =
         enrich_error_tokens("No error was reported. Policy version 20260818 applied deadbeef");

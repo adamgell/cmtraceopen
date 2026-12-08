@@ -421,7 +421,7 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
                     (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
                 | (?:^|[;\r\n])[\t\x20]*(?P<summary>[^=:;<>"'\r\n]+):
                 | (?:^|[;\r\n])[\t\x20]*(?P<equals_field>{spaced_names})[\t\x20]*=
-                | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>[a-z_][a-z0-9_.-]*))\s*[:=]
+                | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>[a-z_][a-z0-9_.-]*))[\t\x20]*[:=]
             "#,
         ))
         .expect("diagnosis field boundary regex")
@@ -433,8 +433,10 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
         .expect("diagnosis XML attribute regex")
     });
     static ASSIGNMENT_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?ix)\A\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|\{[+-]?[a-z0-9_-]+\}|[+-]?[a-z0-9_-]+)"#)
-            .expect("diagnosis identifier assignment value regex")
+        Regex::new(
+            r#"(?ix)\A[\t\x20]*(?:"[^"\r\n]*"|'[^'\r\n]*'|\{[+-]?[a-z0-9_-]+\}|[+-]?[a-z0-9_-]+)"#,
+        )
+        .expect("diagnosis identifier assignment value regex")
     });
     static XML_ELEMENT_TEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\A(?P<value>(?:[^<]|<!\[CDATA\[(?s:.*?)\]\]>)+)</(?P<close>[A-Za-z_][A-Za-z0-9_.:-]*)\s*>")
@@ -995,12 +997,16 @@ fn event_fallback_identity(entry: &EventLogEntry, event_data: &[String], raw_xml
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+fn split_event_data_field(field: &str) -> Option<(&str, &str)> {
+    field.split_once('=').or_else(|| field.split_once(':'))
+}
+
 fn event_data_pairs(event_data: &[String], raw_xml: &str) -> Vec<(String, String)> {
     let mut pairs = event_data
         .iter()
         .filter_map(|field| {
             let field = field.trim();
-            let (name, value) = field.split_once('=').or_else(|| field.split_once(':'))?;
+            let (name, value) = split_event_data_field(field)?;
             let name = name.trim();
             let value = value.trim();
             (!name.is_empty()).then(|| (name.to_string(), value.to_string()))
@@ -1640,10 +1646,7 @@ fn adapt_event_entry_for_family(
     for value in event_data {
         diagnostic_text.push(' ');
         diagnostic_text.push_str(value);
-        if !value
-            .split_once('=')
-            .is_some_and(|(name, _)| is_correlation_id_name(name))
-        {
+        if !split_event_data_field(value).is_some_and(|(name, _)| is_correlation_id_name(name)) {
             token_text.push(' ');
             token_text.push_str(value);
         }
