@@ -447,8 +447,7 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
         }
 
         let tag = captures.name("tag").expect("XML tag match").as_str();
-        let named_field = tag.eq_ignore_ascii_case("data") || tag.eq_ignore_ascii_case("field");
-        let mut identity_element = is_correlation_id_name(tag);
+        let mut named_identity = None;
         if let Some(attributes) = captures.name("attributes") {
             for attribute in ATTRIBUTE_RE.captures_iter(attributes.as_str()) {
                 let name = &attribute[1];
@@ -456,14 +455,15 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
                     .get(2)
                     .or_else(|| attribute.get(3))
                     .expect("attribute value");
-                if named_field && name.eq_ignore_ascii_case("name") {
-                    identity_element |= is_correlation_id_name(value.as_str());
+                if name.eq_ignore_ascii_case("name") {
+                    named_identity.get_or_insert_with(|| is_correlation_id_name(value.as_str()));
                 } else if is_correlation_id_name(name) && !value.is_empty() {
                     ranges
                         .push(attributes.start() + value.start()..attributes.start() + value.end());
                 }
             }
         }
+        let identity_element = named_identity.unwrap_or_else(|| is_correlation_id_name(tag));
         if identity_element && !field.as_str().ends_with("/>") {
             if let Some(element_text) = XML_ELEMENT_TEXT_RE.captures(&message[value_start..]) {
                 if element_text["close"] == captures["element"] {

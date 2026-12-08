@@ -83,6 +83,13 @@ fn identity_values_in_cdata_do_not_supply_error_tokens() {
 }
 
 #[test]
+fn explicit_provider_field_name_takes_precedence_over_element_name() {
+    assert_access_denied_only(&enrich_error_tokens(
+        r#"<Event><UserData><Provider><Property Name="Session_Id">-2147024891</Property><SessionId Name="ErrorCode">0x80070005</SessionId></Provider></UserData></Event>"#,
+    ));
+}
+
+#[test]
 fn correlation_fields_leave_adjacent_fields_and_sentence_boundaries() {
     for message in [
         "ErrorCode=0x80070005 SessionId=1234. 2026 records scanned",
