@@ -1,5 +1,7 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as tauriCore from "@tauri-apps/api/core";
+import type { FilterClause } from "../dialogs/FilterDialog";
 
 const logRenderer = vi.hoisted(() => ({ throws: false }));
 const diffRenderer = vi.hoisted(() => ({ throws: false }));
@@ -49,6 +51,7 @@ vi.mock("@tauri-apps/api/webviewWindow", () => ({
 
 import { AppShell } from "./AppShell";
 import { useLogStore } from "../../stores/log-store";
+import { useFilterStore } from "../../stores/filter-store";
 import { useUiStore } from "../../stores/ui-store";
 import * as logSource from "../../lib/log-source";
 import { useRegistryStore } from "../../stores/registry-store";
@@ -79,9 +82,43 @@ describe("AppShell workspace routing", () => {
       disconnect() {}
     });
     useLogStore.getState().clear();
+    useFilterStore.getState().clearFilter();
     useRegistryStore.getState().clear();
     useUiStore.setState(useUiStore.getInitialState(), true);
     useUiStore.setState({ currentPlatform: "macos" });
+  });
+
+  it("applies an identical set of fresh clauses to the current navigation snapshot", async () => {
+    const invoke = vi.spyOn(tauriCore, "invoke").mockImplementation(async (command) =>
+      command === "apply_filter" ? [7] : undefined
+    );
+    const clauses: FilterClause[] = [{ field: "Message", op: "Contains", value: "Policy" }];
+    useFilterStore.getState().setClauses(clauses);
+    await act(async () => { render(<AppShell />); });
+    expect(useFilterStore.getState().filteredInput?.clauses).toBe(clauses);
+
+    const reapplied = clauses.map((clause) => ({ ...clause }));
+    await act(async () => useFilterStore.getState().setClauses(reapplied));
+
+    expect(useFilterStore.getState().filteredInput?.clauses).toBe(reapplied);
+    expect(invoke.mock.calls.filter(([command]) => command === "apply_filter")).toHaveLength(2);
+  });
+
+  it("does not restore a filter from an IPC response that settles after Clear", async () => {
+    let finishFilter: (ids: number[]) => void = () => {};
+    const pending = new Promise<number[]>((resolve) => { finishFilter = resolve; });
+    vi.spyOn(tauriCore, "invoke").mockImplementation((command) =>
+      command === "apply_filter" ? pending : Promise.resolve(undefined)
+    );
+    useFilterStore.getState().setClauses([{ field: "Message", op: "Contains", value: "Policy" }]);
+    await act(async () => { render(<AppShell />); });
+    expect(useFilterStore.getState().isFiltering).toBe(true);
+
+    await act(async () => useFilterStore.getState().clearFilter());
+    await act(async () => finishFilter([7]));
+
+    expect(useFilterStore.getState().filteredIds).toBeNull();
+    expect(useFilterStore.getState().filteredInput).toBeNull();
   });
 
   afterEach(() => {
