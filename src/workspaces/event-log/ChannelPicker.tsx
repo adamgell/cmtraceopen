@@ -358,7 +358,7 @@ export function ChannelPicker() {
                 <Button
                   size="small"
                   appearance={tailMode ? "secondary" : "subtle"}
-                  disabled={isLoading}
+                  disabled={isLoading || clearingChannel !== null}
                   onClick={() => {
                     void (tailMode ? stopLiveTail() : startLiveTail());
                   }}
