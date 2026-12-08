@@ -1433,10 +1433,12 @@ export const useLogStore = create<LogState>((set, get) => ({
         // path, which does not know about merged tabs, so they stay a
         // snapshot here rather than being tailed.
         if (firewallSources[fp]) continue;
+        const lastEntry = snapshot.entries[snapshot.entries.length - 1];
         sourceTails[fp] = {
           formatDetected: snapshot.formatDetected ?? "Plain",
           byteOffset: snapshot.byteOffset,
           totalLines: snapshot.totalLines,
+          nextRecordId: lastEntry ? lastEntry.id + 1 : 0,
         };
         tailCursors[fp] = snapshot.totalLines;
       }
@@ -1495,6 +1497,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       const added = fresh.map((entry, index) => ({
         ...entry,
         filePath,
+        sourceRecordId: entry.id,
         id: nextId + index,
       }));
       const fileEntries = [
