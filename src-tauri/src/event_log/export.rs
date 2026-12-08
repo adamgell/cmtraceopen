@@ -12,7 +12,7 @@ use cmtraceopen_parser::intune::apps::windows::common::{redact_text, split_leadi
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use super::models::{canonical_event_record_id_text, EvtxRecord};
@@ -154,8 +154,73 @@ fn is_export_value_boundary(character: char) -> bool {
     character.is_ascii_whitespace() || matches!(character, ',' | ';' | ')' | ']' | '}')
 }
 
+fn export_value_marker_len(value: &str) -> usize {
+    let quote = value.chars().next().filter(|ch| matches!(ch, '"' | '\''));
+    let mut rest = quote
+        .and_then(|quote| value.strip_prefix(quote))
+        .unwrap_or(value);
+    let original = rest;
+    while let Some((_, tail)) = split_export_marker(rest) {
+        rest = tail;
+    }
+    if rest.len() == original.len() {
+        return 0;
+    }
+    if let Some(quote) = quote {
+        return rest
+            .strip_prefix(quote)
+            .map_or(0, |tail| value.len() - tail.len());
+    }
+    value.len() - rest.len()
+}
+
+fn redact_shared_export_text(value: &str) -> String {
+    if !value.contains("[sensitive:") {
+        return redact_text(value);
+    }
+    static MARKERS: OnceLock<Regex> = OnceLock::new();
+    let markers = MARKERS.get_or_init(|| {
+        Regex::new(r"\[sensitive:[A-Za-z]+\]|\[exportmarker:[a-fA-F0-9]{16}\]")
+            .expect("export marker pattern")
+    });
+    let mut originals = HashMap::new();
+    let mut next_id = 0usize;
+    let mut used = HashSet::new();
+    for token in markers.find_iter(value) {
+        if token.as_str().starts_with("[exportmarker:") {
+            used.insert(token.as_str());
+        }
+    }
+    // The shared redactor recognizes stable tokens. Protect native label markers with that
+    // spelling during the shared pass so its field rules still see the entire field and any tail.
+    let protected = markers.replace_all(value, |captures: &regex::Captures<'_>| {
+        let token = &value[captures.get(0).expect("whole marker match").range()];
+        if !token.starts_with("[sensitive:") || split_export_marker(token).is_none() {
+            return token.to_owned();
+        }
+        loop {
+            let placeholder = format!("[exportmarker:{next_id:016x}]");
+            next_id += 1;
+            if !used.contains(placeholder.as_str()) {
+                originals.insert(placeholder.clone(), token);
+                return placeholder;
+            }
+        }
+    });
+    let redacted = redact_text(&protected);
+    if originals.is_empty() {
+        return redacted;
+    }
+    markers
+        .replace_all(&redacted, |captures: &regex::Captures<'_>| {
+            let token = &captures[0];
+            originals.get(token).copied().unwrap_or(token).to_owned()
+        })
+        .into_owned()
+}
+
 fn redact_export_text(value: &str) -> String {
-    let mut redacted = redact_text(value);
+    let mut redacted = redact_shared_export_text(value);
     let mut cursor = 0;
     while cursor < redacted.len() {
         let Some((relative_index, delimiter)) = redacted[cursor..]
@@ -191,8 +256,7 @@ fn redact_export_text(value: &str) -> String {
             break;
         };
         let value_start = value_start + value_offset;
-        let marker_end = split_export_marker(&redacted[value_start..])
-            .map_or(value_start, |(token, _)| value_start + token.len());
+        let marker_end = value_start + export_value_marker_len(&redacted[value_start..]);
         let value_end = redacted[marker_end..]
             .find(is_export_value_boundary)
             .map_or(redacted.len(), |offset| marker_end + offset);
@@ -1067,6 +1131,32 @@ mod tests {
             redact_export_text("CredentialCustom=[sensitive:SensitiveXmlValue]ABC123456"),
             "CredentialCustom=[sensitive:SensitiveXmlValue]"
         );
+    }
+
+    #[test]
+    fn export_text_preserves_quoted_and_adjacent_markers_for_shared_fields() {
+        let native_marker = "SerialNumber=[sensitive:SerialNumber]";
+        assert_eq!(redact_export_text(native_marker), native_marker);
+        let quoted_native_marker = r#"SerialNumber="[sensitive:SerialNumber]""#;
+        assert_eq!(
+            redact_export_text(quoted_native_marker),
+            quoted_native_marker
+        );
+        let with_existing_placeholder = format!("[exportmarker:0000000000000000] {native_marker}");
+        assert_eq!(
+            redact_export_text(&with_existing_placeholder),
+            with_existing_placeholder
+        );
+
+        for value in [
+            r#"SerialNumber="ABC123456""#,
+            "SerialNumber=[sensitive:0123456789abcdef]ABC123456",
+        ] {
+            let projected = redact_text(value);
+            assert!(!projected.contains("ABC123456"));
+            assert_eq!(redact_export_text(value), projected);
+            assert_eq!(redact_export_text(&projected), projected);
+        }
     }
 
     fn record(message: &str) -> EvtxRecord {
