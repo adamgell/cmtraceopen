@@ -78,6 +78,22 @@ fn native_fallback_summary_excludes_spaced_identity_names() {
 }
 
 #[test]
+fn complete_spaced_assignment_names_exclude_only_identity_values() {
+    assert_access_denied_only(&enrich_error_tokens(
+        "Session ID=-2147024891; ErrorCode=0x80070005",
+    ));
+    assert_access_denied_only(&enrich_error_tokens("Error Session ID=0x80070005"));
+}
+
+#[test]
+fn incomplete_identity_element_excludes_only_its_value() {
+    assert!(enrich_error_tokens("<SessionId>-2147024891").is_empty());
+    assert_access_denied_only(&enrich_error_tokens(
+        "<SessionId>-2147024891 ErrorCode=0x80070005",
+    ));
+}
+
+#[test]
 fn prefixed_xml_field_names_and_other_attributes_can_report_errors() {
     for message in [
         "<Session-ErrorCode>0x80070005</Session-ErrorCode>",

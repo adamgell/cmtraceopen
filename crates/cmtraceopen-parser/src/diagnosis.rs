@@ -404,15 +404,26 @@ fn is_correlation_id_name(name: &str) -> bool {
 
 fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
     static FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        let spaced_names = CORRELATION_ID_NAMES
+            .iter()
+            .map(|name| {
+                name.chars()
+                    .map(|ch| ch.to_string())
+                    .collect::<Vec<_>>()
+                    .join(r"[\t\x20_.-]*")
+            })
+            .collect::<Vec<_>>()
+            .join("|");
         // The native fallback renderer writes complete labels in semicolon-delimited name: value pairs.
-        Regex::new(
+        Regex::new(&format!(
             r#"(?ix)
                 <(?P<element>(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*))
                     (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
                 | (?:^|[;\r\n])[\t\x20]*(?P<summary>[^=:;<>"'\r\n]+):
+                | (?:^|[;\r\n])[\t\x20]*(?P<equals_field>{spaced_names})[\t\x20]*=
                 | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>[a-z_][a-z0-9_.-]*))\s*[:=]
             "#,
-        )
+        ))
         .expect("diagnosis field boundary regex")
     });
     static ATTRIBUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -444,6 +455,7 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
             .name("assignment")
             .or_else(|| captures.name("quoted"))
             .or_else(|| captures.name("summary"))
+            .or_else(|| captures.name("equals_field"))
         {
             if is_correlation_id_name(assignment.as_str()) {
                 if let Some(value) = ASSIGNMENT_VALUE_RE.find(&message[value_start..]) {
@@ -472,11 +484,21 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
         }
         let identity_element = named_identity.unwrap_or_else(|| is_correlation_id_name(tag));
         if identity_element && !field.as_str().ends_with("/>") {
-            if let Some(element_text) = XML_ELEMENT_TEXT_RE.captures(&message[value_start..]) {
-                if element_text["close"] == captures["element"] {
-                    let length = element_text["value"].len();
-                    ranges.push(value_start..value_start + length);
-                }
+            let after_tag = &message[value_start..];
+            let value_length = XML_ELEMENT_TEXT_RE
+                .captures(after_tag)
+                .filter(|element_text| element_text["close"] == captures["element"])
+                .map(|element_text| element_text["value"].len())
+                .or_else(|| {
+                    // Truncated markup can only claim its first value, leaving neighboring fields searchable.
+                    let content = after_tag.trim_start();
+                    let value = content.strip_prefix("<![CDATA[").unwrap_or(content);
+                    ASSIGNMENT_VALUE_RE
+                        .find(value)
+                        .map(|matched| after_tag.len() - value.len() + matched.end())
+                });
+            if let Some(length) = value_length {
+                ranges.push(value_start..value_start + length);
             }
         }
     }
