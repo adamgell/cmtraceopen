@@ -157,11 +157,14 @@ async function stopCurrentTailIfNeeded(nextFilePath: string | null): Promise<voi
   await Promise.all(
     currentPaths.map((currentPath) => {
       const owner = state.firewallSources[currentPath];
-      const control = owner && owner.watchEpoch > 0
+      if (owner && !owner.active) return;
+      const control = owner
         ? { sourceSessionId: owner.sessionId, watchEpoch: owner.watchEpoch }
-        : undefined;
-      if (control) state.endFirewallWatch(currentPath, control);
-      return (control ? stopTail(currentPath, control) : stopTail(currentPath)).catch((error) => {
+        : state.ordinaryWatchEpochs.get(currentPath);
+      if (control === undefined) return;
+      if (typeof control === "number") state.endOrdinaryWatch(currentPath, control);
+      else state.endFirewallWatch(currentPath, control);
+      return stopTail(currentPath, control).catch((error) => {
         console.warn("[log-source] failed to stop current tail", {
           currentPath,
           error,

@@ -2490,7 +2490,7 @@ describe("event-log session id rules shared with the backend", () => {
   });
 });
 
-describe("firewall command tokens", () => {
+describe("tail watcher command tokens", () => {
   it("passes the same source token to all four controls", async () => {
     vi.mocked(invoke).mockResolvedValue(undefined);
     const token = { sourceSessionId: "synthetic-session", watchEpoch: 7 };
@@ -2500,6 +2500,22 @@ describe("firewall command tokens", () => {
     await stopTail("/synthetic/firewall.log", token);
     for (const command of ["start_tail", "pause_tail", "resume_tail", "stop_tail"]) {
       expect(invoke).toHaveBeenCalledWith(command, expect.objectContaining({ firewallControl: token }));
+    }
+  });
+
+  it("passes the captured ordinary epoch to all four controls", async () => {
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    const path = "/logs/ordinary.log";
+    const epoch = 7;
+    await startTail(path, "Timestamped", 0, 0, 1, epoch);
+    await pauseTail(path, epoch);
+    await resumeTail(path, epoch);
+    await stopTail(path, epoch);
+    expect(invoke).toHaveBeenCalledWith("start_tail", {
+      path, format: "Timestamped", byteOffset: 0, nextId: 0, nextLine: 1, ordinaryWatchEpoch: epoch,
+    });
+    for (const command of ["pause_tail", "resume_tail", "stop_tail"]) {
+      expect(invoke).toHaveBeenCalledWith(command, { path, ordinaryWatchEpoch: epoch });
     }
   });
 });

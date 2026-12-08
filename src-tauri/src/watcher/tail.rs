@@ -1509,6 +1509,11 @@ impl TailSession {
         self.paused.store(paused, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_paused_for_test(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
     }
