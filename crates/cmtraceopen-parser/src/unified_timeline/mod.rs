@@ -492,6 +492,15 @@ fn validated_process_start(value: Option<&str>) -> Option<String> {
 /// The native record number identifies multiple occurrences within the same source scope.
 pub const REUSED_EVENT_RECORD_ID: &str = "recordId";
 
+/// Coverage when a record number cannot identify one occurrence in the loaded data.
+pub fn event_record_reuse_gap() -> TimelineCoverageGap {
+    TimelineCoverageGap {
+        source: "timeline-record-id-collision".to_string(),
+        reason: "reused event record numbers were excluded as exact correlation evidence"
+            .to_string(),
+    }
+}
+
 /// The event origin key before its decimal occurrence suffix.
 pub fn event_origin_base_id(stable_id: &str) -> &str {
     stable_id
@@ -773,6 +782,13 @@ fn disambiguate_observation_ids(
 pub fn correlate_observations(
     observations: &[TimelineCorrelationObservation],
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
+    correlate_observations_inner(observations, false)
+}
+
+fn correlate_observations_inner(
+    observations: &[TimelineCorrelationObservation],
+    quarantine_reused_record_keys: bool,
+) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
     use std::collections::{BTreeMap, BTreeSet};
 
     let disambiguated = disambiguate_observation_ids(observations);
@@ -813,9 +829,18 @@ pub fn correlate_observations(
     let mut exact_candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut relation_keys: BTreeMap<Relation, BTreeSet<TimelineCorrelationKey>> = BTreeMap::new();
     let mut fanout_gaps = BTreeSet::new();
+    let mut reused_record_key = false;
     let mut relation_budget = MAX_CORRELATION_RELATIONS;
     for ((_, kind, value), ids) in &exact_groups {
         if ids.len() < 2 {
+            continue;
+        }
+        // Distinct observations can share this key after machine or source normalization.
+        // Such a record number cannot provide independent evidence for a relation.
+        if quarantine_reused_record_keys
+            && *kind == TimelineCorrelationKeyKind::ProviderChannelEventRecord
+        {
+            reused_record_key = true;
             continue;
         }
         if ids.len() > MAX_CORRELATION_GROUP_MEMBERS {
@@ -1119,6 +1144,10 @@ pub fn correlate_observations(
     }
 
     let mut gap_set = fanout_gaps;
+    if reused_record_key {
+        let gap = event_record_reuse_gap();
+        gap_set.insert((gap.source, gap.reason));
+    }
     for observation in ordered {
         gap_set.extend(
             observation
@@ -1188,6 +1217,7 @@ pub fn correlate_timeline(
 ///
 /// Native callers use this to project a very large timeline down to the origins that carry
 /// meaningful cross-record identity before correlation materializes its owned observations.
+/// Loaded timeline rows can reuse a native record number after source or machine normalization.
 pub fn correlate_origins<'a>(
     origins: impl IntoIterator<Item = &'a TimelineOrigin>,
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
@@ -1195,7 +1225,7 @@ pub fn correlate_origins<'a>(
         .into_iter()
         .map(observation_from_origin)
         .collect::<Vec<_>>();
-    correlate_observations(&observations)
+    correlate_observations_inner(&observations, true)
 }
 
 /// Validates the collector's generated bundle-directory identifier.

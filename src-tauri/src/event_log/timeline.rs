@@ -8,9 +8,9 @@
 
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
-    bundle_from_source, correlate_origins, event_origin_base_id, from_log_entry, merge,
-    origin_sort_cmp, TimelineItem, TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem,
-    UnplacedReason, REUSED_EVENT_RECORD_ID,
+    bundle_from_source, correlate_origins, event_origin_base_id, event_record_reuse_gap,
+    from_log_entry, merge, origin_sort_cmp, TimelineItem, TimelineOrigin, TimelineSeverity,
+    UnifiedTimeline, UnplacedItem, UnplacedReason, REUSED_EVENT_RECORD_ID,
 };
 use std::collections::HashMap;
 
@@ -19,7 +19,6 @@ use super::models::{EvtxLevel, EvtxOriginKind, EvtxRecord};
 
 const MAX_TIMELINE_CORRELATION_ORIGINS: usize = 25_000;
 const TIMELINE_CORRELATION_PROJECTION_SOURCE: &str = "timeline-correlation-projection";
-const TIMELINE_RECORD_ID_COLLISION_SOURCE: &str = "timeline-record-id-collision";
 pub(crate) const MAX_TIMELINE_MESSAGE_BYTES: usize = 8 * 1024;
 const MAX_TIMELINE_MESSAGE_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_SERIALIZED_TIMELINE_ITEM_BYTES: usize = 128 * 1024;
@@ -600,11 +599,10 @@ fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize)
             if identity_conflicts.iter().any(|field| field == REUSED_EVENT_RECORD_ID))
         })
     {
-        gaps.push(cmtraceopen_parser::unified_timeline::TimelineCoverageGap {
-            source: TIMELINE_RECORD_ID_COLLISION_SOURCE.to_string(),
-            reason: "reused event record numbers were excluded as exact correlation evidence"
-                .to_string(),
-        });
+        let gap = event_record_reuse_gap();
+        if !gaps.contains(&gap) {
+            gaps.push(gap);
+        }
     }
     if omitted_origin_count > 0 {
         gaps.push(cmtraceopen_parser::unified_timeline::TimelineCoverageGap {
@@ -1534,10 +1532,7 @@ mod tests {
         );
         assert_eq!(expected.edges[0].from_id, ids[0]);
         assert_eq!(expected.edges[0].to_id.as_deref(), Some(ids[2].as_str()));
-        assert!(expected
-            .coverage_gaps
-            .iter()
-            .any(|gap| gap.source == TIMELINE_RECORD_ID_COLLISION_SOURCE));
+        assert!(expected.coverage_gaps.contains(&event_record_reuse_gap()));
         assert!(
             matches!(&expected.items[1].origin, TimelineOrigin::Event { record_id_text, .. }
             if record_id_text.as_deref() == Some("0001234"))
@@ -1559,6 +1554,21 @@ mod tests {
         assert_eq!(origin_id(&earlier_appended.items[1].origin), retained_id);
         assert_ne!(origin_id(&earlier_appended.items[0].origin), retained_id);
         assert!(earlier_appended.edges.is_empty());
+    }
+
+    #[test]
+    fn normalized_machine_aliases_do_not_make_reused_record_numbers_exact_evidence() {
+        let mut first = record(1_000, "first record", EvtxLevel::Information);
+        first.activity_id = Some("{first-activity}".into());
+        let mut second = record(2_000, "second record", EvtxLevel::Information);
+        second.computer = first.computer.to_ascii_lowercase();
+        second.activity_id = Some("{second-activity}".into());
+
+        let timeline = build(&[], &[first, second]);
+
+        assert_eq!(timeline.items.len(), 2);
+        assert!(timeline.edges.is_empty(), "{:?}", timeline.edges);
+        assert!(timeline.coverage_gaps.contains(&event_record_reuse_gap()));
     }
 
     #[test]
