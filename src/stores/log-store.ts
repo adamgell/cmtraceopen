@@ -825,6 +825,11 @@ function recomputeAndSetMatches(): void {
   });
 }
 
+function carryPendingScrollTarget(state: LogState, entries: LogEntry[]): LogState["pendingScrollTarget"] {
+  const target = state.pendingScrollTarget;
+  return target?.entries === state.entries ? { ...target, entries } : null;
+}
+
 export const useLogStore = create<LogState>((set, get) => ({
   firewallSources: {},
   registerFirewallSource: (snapshot) => set(state => {
@@ -960,11 +965,15 @@ export const useLogStore = create<LogState>((set, get) => ({
     recomputeAndSetMatches();
   },
   appendEntries: (newEntries) => {
-    set((state) => ({
-      entries: [...state.entries, ...newEntries],
-      totalLines: state.totalLines + newEntries.length,
-      guidNameMap: mergeGuidNameMap(state.guidNameMap, newEntries),
-    }));
+    set((state) => {
+      const entries = [...state.entries, ...newEntries];
+      return {
+        entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries),
+        totalLines: state.totalLines + newEntries.length,
+        guidNameMap: mergeGuidNameMap(state.guidNameMap, newEntries),
+      };
+    });
     recomputeAndSetMatches();
   },
   amendEntry: (amendment) => {
@@ -984,6 +993,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       entries[entryIndex] = applyTailAmendment(entries[entryIndex], amendment);
       return {
         entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries),
         totalLines: Math.max(
           state.totalLines,
           amendment.continuationEndLine,
@@ -1045,6 +1055,7 @@ export const useLogStore = create<LogState>((set, get) => ({
 
       return {
         entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries),
         aggregateFiles,
         totalLines:
           aggregateFiles.length > 0
@@ -1092,6 +1103,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         : state.aggregateFiles;
       return {
         entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries),
         aggregateFiles,
         totalLines: isTrackedFile
           ? aggregateFiles.reduce((sum, file) => sum + file.totalLines, 0)

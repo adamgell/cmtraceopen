@@ -317,6 +317,26 @@ describe("LogListView selection and jump fixtures", () => {
     expect(useLogStore.getState().pendingScrollTarget).toBeNull();
   });
 
+  it("keeps a pending jump across a live append in the same source", () => {
+    const target = useLogStore.getState().entries[2];
+    useFilterStore.getState().setClauses([{ field: "Message", op: "Contains", value: "Policy" }]);
+    useFilterStore.getState().setIsFiltering(true);
+    render(<LogListView />);
+    act(() => {
+      useLogStore.getState().setPendingScrollTarget({ filePath: target.filePath, lineNumber: target.lineNumber });
+      useLogStore.getState().appendEntries([makeEntry(6)]);
+    });
+
+    expect(useLogStore.getState().pendingScrollTarget).toMatchObject({ filePath: target.filePath, lineNumber: 30 });
+    act(() => {
+      useFilterStore.getState().setFilteredIds(new Set([target.id, 6]));
+      useFilterStore.getState().setIsFiltering(false);
+    });
+
+    expect(useLogStore.getState().selectedId).toBe(target.id);
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+  });
+
   it("reports failure when the current filter cannot settle a pending jump", () => {
     const target = makeEntry(3);
     useFilterStore.getState().setClauses([{ field: "Message", op: "Contains", value: "Policy" }]);
