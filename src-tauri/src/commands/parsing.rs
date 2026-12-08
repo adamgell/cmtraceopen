@@ -1,6 +1,6 @@
 use crate::error::AppError;
 use crate::models::log_entry::{LogEntry, LogFormat, ParserKind};
-use crate::state::app_state::{AppState, TailSessionLease, MAX_SAFE_WATCH_EPOCH};
+use crate::state::app_state::{AppState, TailSessionLease};
 use crate::watcher::{
     firewall::{self, FirewallControlToken, FirewallDecodingStatus, StartAdmission},
     tail::{self, TailEntryAmendment},
@@ -55,12 +55,15 @@ impl TailPayload {
 }
 
 fn tail_lease(
+    state: &AppState,
     firewall_control: Option<FirewallControlToken>,
     ordinary_watch_epoch: Option<u64>,
 ) -> Result<TailSessionLease, AppError> {
     match (firewall_control, ordinary_watch_epoch) {
         (Some(control), None) => Ok(TailSessionLease::Firewall(control)),
-        (None, Some(epoch @ 1..=MAX_SAFE_WATCH_EPOCH)) => Ok(TailSessionLease::Ordinary(epoch)),
+        (None, Some(epoch)) if state.issued_ordinary_watch_epoch(epoch) => {
+            Ok(TailSessionLease::Ordinary(epoch))
+        }
         _ => Err(AppError::InvalidInput(
             "Expected exactly one valid tail watcher token".into(),
         )),
@@ -250,7 +253,7 @@ pub fn start_tail(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), crate::error::AppError> {
-    let lease = tail_lease(firewall_control, ordinary_watch_epoch)?;
+    let lease = tail_lease(&state, firewall_control, ordinary_watch_epoch)?;
     let path_buf = PathBuf::from(&path);
     admit_tail_start(
         &state,
@@ -293,7 +296,7 @@ pub fn stop_tail(
     ordinary_watch_epoch: Option<u64>,
     state: State<'_, AppState>,
 ) -> Result<(), crate::error::AppError> {
-    let lease = tail_lease(firewall_control, ordinary_watch_epoch)?;
+    let lease = tail_lease(&state, firewall_control, ordinary_watch_epoch)?;
     control_tail(&state, Path::new(&path), &lease, TailControl::Stop)
 }
 #[tauri::command]
@@ -303,7 +306,7 @@ pub fn pause_tail(
     ordinary_watch_epoch: Option<u64>,
     state: State<'_, AppState>,
 ) -> Result<(), crate::error::AppError> {
-    let lease = tail_lease(firewall_control, ordinary_watch_epoch)?;
+    let lease = tail_lease(&state, firewall_control, ordinary_watch_epoch)?;
     control_tail(&state, Path::new(&path), &lease, TailControl::Pause)
 }
 #[tauri::command]
@@ -313,7 +316,7 @@ pub fn resume_tail(
     ordinary_watch_epoch: Option<u64>,
     state: State<'_, AppState>,
 ) -> Result<(), crate::error::AppError> {
-    let lease = tail_lease(firewall_control, ordinary_watch_epoch)?;
+    let lease = tail_lease(&state, firewall_control, ordinary_watch_epoch)?;
     control_tail(&state, Path::new(&path), &lease, TailControl::Resume)
 }
 

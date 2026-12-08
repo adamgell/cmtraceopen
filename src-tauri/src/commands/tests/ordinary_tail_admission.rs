@@ -54,23 +54,24 @@ fn start_controlled(state: &AppState, path: &Path, epoch: u64) -> Arc<AtomicBool
 }
 
 #[test]
-fn ordinary_watch_epoch_is_positive_safe_and_exclusive() {
+fn ordinary_tail_controls_require_an_issued_epoch_and_an_exclusive_token() {
+    let state = AppState::new(vec![]);
+    assert!(tail_lease(&state, None, Some(1)).is_err());
+    let epoch = state.allocate_ordinary_watch_epoch().unwrap();
+    assert_eq!(epoch, 1);
     assert!(matches!(
-        tail_lease(None, Some(1)),
+        tail_lease(&state, None, Some(epoch)),
         Ok(TailSessionLease::Ordinary(1))
     ));
-    assert!(matches!(
-        tail_lease(None, Some(MAX_SAFE_WATCH_EPOCH)),
-        Ok(TailSessionLease::Ordinary(MAX_SAFE_WATCH_EPOCH))
-    ));
-    assert!(tail_lease(None, Some(0)).is_err());
-    assert!(tail_lease(None, Some(MAX_SAFE_WATCH_EPOCH + 1)).is_err());
-    assert!(tail_lease(None, None).is_err());
+    assert!(tail_lease(&state, None, Some(0)).is_err());
+    assert!(tail_lease(&state, None, Some(epoch + 1)).is_err());
+    assert!(tail_lease(&state, None, Some(9_007_199_254_740_991)).is_err());
+    assert!(tail_lease(&state, None, None).is_err());
     let firewall = FirewallControlToken {
         source_session_id: "firewall".into(),
         watch_epoch: 1,
     };
-    assert!(tail_lease(Some(firewall), Some(1)).is_err());
+    assert!(tail_lease(&state, Some(firewall), Some(epoch)).is_err());
 }
 
 #[test]

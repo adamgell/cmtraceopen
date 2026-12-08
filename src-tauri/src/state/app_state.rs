@@ -27,7 +27,7 @@ use crate::sccm::collector::SccmAdvancedCapabilityStore;
 use crate::timeline::store::Timeline;
 use crate::watcher::tail::{InitialLogicalRecord, TailSession};
 
-pub(crate) const MAX_SAFE_WATCH_EPOCH: u64 = 9_007_199_254_740_991;
+const MAX_SAFE_WATCH_EPOCH: u64 = 9_007_199_254_740_991;
 
 #[allow(dead_code)]
 /// Represents a currently open log file.
@@ -150,6 +150,10 @@ impl AppState {
             })
             .map(|last| last + 1)
             .map_err(|_| crate::error::AppError::State("Ordinary watcher epoch exhausted".into()))
+    }
+
+    pub(crate) fn issued_ordinary_watch_epoch(&self, epoch: u64) -> bool {
+        (1..=self.ordinary_watch_epoch.load(Ordering::Relaxed)).contains(&epoch)
     }
 
     pub fn new(initial_file_paths: Vec<String>) -> Self {
