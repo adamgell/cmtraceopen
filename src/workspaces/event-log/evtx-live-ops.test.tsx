@@ -131,6 +131,59 @@ describe("event-log live operations", () => {
     });
   });
 
+  it("removes cleared channel rows when another channel starts tailing during Clear", async () => {
+    const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
+      name === "evtx_clear_channel" ? pendingClear.promise : defaultInvoke(name, args)
+    );
+    useEvtxStore.setState({
+      records: [tailRecord(11), { ...tailRecord(12), channel: "System" }],
+    });
+
+    const clear = useEvtxStore.getState().clearChannel("Application", true);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "evtx_clear_channel", expect.objectContaining({ channel: "Application" }),
+    ));
+    const tails = await useEvtxStore.getState().startLiveTail();
+    const requestId = useEvtxStore.getState().tailRequestId;
+    pendingClear.resolve({ channel: "Application", result: { status: "cleared" } });
+    expect(await clear).toEqual({ status: "cleared" });
+    const after = useEvtxStore.getState();
+    await after.stopLiveTail();
+
+    expect(after.records.map((record) => record.channel)).toEqual(["System"]);
+    expect(after.loadedChannels).toEqual(new Set(["System"]));
+    expect(after.channels.find((info) => info.name === "Application")?.eventCount).toBe(0);
+    expect(tails.map((tail) => tail.channel)).toEqual(["System"]);
+    expect(after.tailRequestId).toBe(requestId);
+    expect(after.tailChannels).toEqual(new Set(["System"]));
+  });
+
+  it("does not start an invisible watch while the only loaded channel is being cleared", async () => {
+    const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
+      name === "evtx_clear_channel" ? pendingClear.promise : defaultInvoke(name, args)
+    );
+    useEvtxStore.setState({ loadedChannels: new Set(["Application"]), records: [tailRecord(11)] });
+
+    const clear = useEvtxStore.getState().clearChannel("Application", true);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "evtx_clear_channel", expect.objectContaining({ channel: "Application" }),
+    ));
+    const tails = await useEvtxStore.getState().startLiveTail();
+    pendingClear.resolve({ channel: "Application", result: { status: "cleared" } });
+    expect(await clear).toEqual({ status: "cleared" });
+    const after = useEvtxStore.getState();
+    await after.stopLiveTail();
+
+    expect(tails).toEqual([]);
+    expect(after.records).toEqual([]);
+    expect(after.loadedChannels.size).toBe(0);
+    expect(after.tailRequestId).toBeNull();
+  });
+
   it("removes cleared channel tail gaps without hiding other-channel gaps", async () => {
     await useEvtxStore.getState().startLiveTail();
     useEvtxStore.setState({

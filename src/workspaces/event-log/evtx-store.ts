@@ -419,6 +419,7 @@ let activeTailRequestId: string | null = null;
 let activeTailSourceRequestId: string | null = null;
 let activeTailChannels = new Set<string>();
 const pendingTailStarts = new Map<string, Set<string>>();
+const pendingChannelClears = new Map<string, string>();
 
 function resolveTailStart(requestId: string, channel: string): void {
   const channels = pendingTailStarts.get(requestId);
@@ -1703,7 +1704,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   startLiveTail: async () => {
     const state = get();
     if (state.sourceMode !== "live") return [];
-    const channels = [...state.loadedChannels];
+    const channels = [...state.loadedChannels].filter(
+      (channel) => pendingChannelClears.get(channel) !== activeRequestId,
+    );
     if (channels.length === 0) return [];
     tailStopGapOwners.clear();
     set({ tailCoverageGaps: [] });
@@ -1968,12 +1971,17 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         detail: `${channel}: clear cancelled because the event-log source or live tail changed`,
       };
     }
-    const response = await clearEventLogChannel(
-      channel,
-      confirmed,
-      get().remoteMachine
-    );
-    const result = response.result;
+    if (pendingChannelClears.get(channel) === sourceRequestId) {
+      return { status: "unavailable", detail: `${channel}: a clear is already in progress` };
+    }
+    pendingChannelClears.set(channel, sourceRequestId);
+    let result: EvtxClearStatusResult;
+    try {
+      const response = await clearEventLogChannel(channel, confirmed, currentAfterStop.remoteMachine);
+      result = response.result;
+    } finally {
+      if (pendingChannelClears.get(channel) === sourceRequestId) pendingChannelClears.delete(channel);
+    }
     const currentAfterClear = get();
     const canMutateCurrentTail =
       sourceRequestId === activeRequestId &&
@@ -1982,11 +1990,12 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         ? activeTailRequestId === null
         : activeTailRequestId === requestId &&
           activeTailSourceRequestId === sourceRequestId);
-    if (result.status === "cleared" && canMutateCurrentTail) {
+    if (result.status === "cleared" && isCurrentRequest(sourceRequestId)) {
       const remainingTailChannels = new Set(
         [...currentAfterClear.tailChannels].filter((name) => name !== channel)
       );
       if (
+        canMutateCurrentTail &&
         wasTailing &&
         remainingTailChannels.size === 0 &&
         activeTailRequestId === requestId &&
@@ -1996,31 +2005,28 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         activeTailSourceRequestId = null;
         activeTailChannels = new Set<string>();
       }
-      set((current) => {
-        const tailChannels = new Set(
-          [...current.tailChannels].filter((name) => name !== channel)
-        );
-        return {
-          records: current.records.filter((record) => record.channel !== channel),
-          loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
-          channels: current.channels.map((info) =>
-            info.name === channel ? { ...info, eventCount: 0 } : info
-          ),
-          sourceManifest: null,
-          coverageGaps: current.coverageGaps.filter(
-            (gap) => !coverageBelongsToChannel(gap, channel, current.remoteMachine)
-          ),
-          coverageDetails: current.coverageDetails.filter(
-            (detail) => !coverageBelongsToChannel(detail.source, channel, current.remoteMachine)
-          ),
-          tailCoverageGaps: current.tailCoverageGaps.filter(
-            (gap) => !gap.startsWith(`${channel}:`)
-          ),
-          tailMode: tailChannels.size > 0 ? current.tailMode : null,
-          tailRequestId: tailChannels.size > 0 ? current.tailRequestId : null,
-          tailChannels,
-        };
-      });
+      set((current) => ({
+        records: current.records.filter((record) => record.channel !== channel),
+        loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
+        channels: current.channels.map((info) =>
+          info.name === channel ? { ...info, eventCount: 0 } : info
+        ),
+        sourceManifest: null,
+        coverageGaps: current.coverageGaps.filter(
+          (gap) => !coverageBelongsToChannel(gap, channel, current.remoteMachine)
+        ),
+        coverageDetails: current.coverageDetails.filter(
+          (detail) => !coverageBelongsToChannel(detail.source, channel, current.remoteMachine)
+        ),
+        tailCoverageGaps: current.tailCoverageGaps.filter(
+          (gap) => !gap.startsWith(`${channel}:`)
+        ),
+        ...(canMutateCurrentTail ? {
+          tailMode: remainingTailChannels.size > 0 ? current.tailMode : null,
+          tailRequestId: remainingTailChannels.size > 0 ? current.tailRequestId : null,
+          tailChannels: remainingTailChannels,
+        } : {}),
+      }));
     } else if (
       result.status !== "cleared" &&
       wasTailing &&
