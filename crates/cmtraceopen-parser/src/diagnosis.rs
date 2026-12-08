@@ -21,6 +21,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 fn redact_labeled_value(label: &str, value: &str) -> String {
@@ -381,21 +382,91 @@ fn error_token_re() -> &'static Regex {
     &CELL
 }
 
-fn correlation_id_field_re() -> &'static Regex {
-    // Activity and session aliases recognized by the Event Log identity extractor.
-    const FIELDS: &str =
-        "(?:ActivityId|CorrelationId|TransactionId|RelatedActivityId|ParentActivityId|SessionId|Session)";
-    static CELL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(
+fn is_correlation_id_name(name: &str) -> bool {
+    // Match the native Event Log identity extractor's normalization and aliases.
+    let normalized: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "activityid"
+            | "correlationid"
+            | "transactionid"
+            | "relatedactivityid"
+            | "parentactivityid"
+            | "sessionid"
+            | "session"
+    )
+}
+
+fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
+    static FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
             r#"(?ix)
-                <(?:Data|Field)\s+[^>]*\bName\s*=\s*["']{FIELDS}["'][^>]*>[^<]*
-                | <{FIELDS}\b[^>]*>[^<]*
-                | \b{FIELDS}\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|\{{[+-]?[A-Z0-9_-]+\}}|[+-]?[A-Z0-9_-]+)
-            "#
-        ))
-        .expect("diagnosis correlation identifier field regex")
+                <(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*)
+                    (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
+                | \b(?P<assignment>[a-z_][a-z0-9_.-]*)\s*[:=]
+            "#,
+        )
+        .expect("diagnosis field boundary regex")
     });
-    &CELL
+    static ATTRIBUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?ix)\s+(?:[a-z_][a-z0-9_.-]*:)?([a-z_][a-z0-9_.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#,
+        )
+        .expect("diagnosis XML attribute regex")
+    });
+    static ASSIGNMENT_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?ix)\A\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|\{[+-]?[a-z0-9_-]+\}|[+-]?[a-z0-9_-]+)"#)
+            .expect("diagnosis identifier assignment value regex")
+    });
+
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for captures in FIELD_RE.captures_iter(message) {
+        let field = captures.get(0).expect("field match");
+        if ranges.last().is_some_and(|range| field.start() < range.end) {
+            continue;
+        }
+        let value_start = field.end();
+        if let Some(assignment) = captures.name("assignment") {
+            if is_correlation_id_name(assignment.as_str()) {
+                if let Some(value) = ASSIGNMENT_VALUE_RE.find(&message[value_start..]) {
+                    ranges.push(value_start..value_start + value.end());
+                }
+            }
+            continue;
+        }
+
+        let tag = captures.name("tag").expect("XML tag match").as_str();
+        let named_field = tag.eq_ignore_ascii_case("data") || tag.eq_ignore_ascii_case("field");
+        let mut identity_element = is_correlation_id_name(tag);
+        if let Some(attributes) = captures.name("attributes") {
+            for attribute in ATTRIBUTE_RE.captures_iter(attributes.as_str()) {
+                let name = &attribute[1];
+                let value = attribute
+                    .get(2)
+                    .or_else(|| attribute.get(3))
+                    .expect("attribute value");
+                if named_field && name.eq_ignore_ascii_case("name") {
+                    identity_element |= is_correlation_id_name(value.as_str());
+                } else if is_correlation_id_name(name) && !value.is_empty() {
+                    ranges
+                        .push(attributes.start() + value.start()..attributes.start() + value.end());
+                }
+            }
+        }
+        if identity_element && !field.as_str().ends_with("/>") {
+            let value_length = message[value_start..]
+                .find('<')
+                .unwrap_or(message.len() - value_start);
+            if value_length > 0 {
+                ranges.push(value_start..value_start + value_length);
+            }
+        }
+    }
+    ranges
 }
 
 /// Return the byte offset and raw slice of a span reported in UTF-16 units.
@@ -437,12 +508,11 @@ fn has_error_context(message: &str, start: usize, end: usize) -> bool {
 /// Enrich every plausible error token in a message. Known spans are consulted first through the
 /// shared detector; the wider token scan then keeps unknown and malformed forms lossless too.
 pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
-    let identifiers = [guid_re(), correlation_id_field_re()].map(|pattern| {
-        pattern
-            .find_iter(message)
-            .map(|matched| matched.range())
-            .collect::<Vec<_>>()
-    });
+    let guids = guid_re()
+        .find_iter(message)
+        .map(|matched| matched.range())
+        .collect::<Vec<_>>();
+    let identifiers = [guids, correlation_id_ranges(message)];
     let overlaps_identifier = |start, end| {
         identifiers.iter().any(|ranges| {
             let index = ranges.partition_point(|range| range.end <= start);
@@ -1530,11 +1600,19 @@ fn adapt_event_entry_for_family(
     });
     let evidence_id = evidence.stable_id();
     let mut diagnostic_text = entry.message.clone();
+    let mut token_text = entry.message.clone();
     for value in event_data {
         diagnostic_text.push(' ');
         diagnostic_text.push_str(value);
+        if !value
+            .split_once('=')
+            .is_some_and(|(name, _)| is_correlation_id_name(name))
+        {
+            token_text.push(' ');
+            token_text.push_str(value);
+        }
     }
-    let mut token_text = redact_text(&diagnostic_text);
+    let mut token_text = redact_text(&token_text);
     if !raw_xml.is_empty() {
         token_text.push(' ');
         token_text.push_str(&redact_diagnostic_xml(raw_xml));

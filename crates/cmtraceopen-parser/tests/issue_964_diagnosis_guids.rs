@@ -44,6 +44,31 @@ fn numeric_correlation_fields_do_not_supply_error_tokens() {
 }
 
 #[test]
+fn producer_identity_aliases_exclude_punctuated_field_values() {
+    for message in [
+        "Session_ID=-2147024891; HRESULT 0x80070005",
+        "Error: Parent-Activity_ID=-2147024891; HRESULT 0x80070005",
+        r#"<Session-ID Label="session">-2147024891</Session-ID><ErrorCode>0x80070005</ErrorCode>"#,
+        r#"<Event xmlns:p="urn:provider"><p:Data p:Name="Related.Activity_ID">-2147024891</p:Data><Data Name="ErrorCode">0x80070005</Data></Event>"#,
+    ] {
+        assert_access_denied_only(&enrich_error_tokens(message));
+    }
+}
+
+#[test]
+fn prefixed_xml_field_names_and_other_attributes_can_report_errors() {
+    for message in [
+        "<Session-ErrorCode>0x80070005</Session-ErrorCode>",
+        r#"<Event xmlns:Session="urn:session"><Session:ErrorCode>0x80070005</Session:ErrorCode></Event>"#,
+        r#"<Data Alternate-Name="SessionId">0x80070005</Data>"#,
+        r#"<Data Note="Name='SessionId' > text" Name="ErrorCode">0x80070005</Data>"#,
+        r#"<SessionId Result="0x80070005">-2147024891</SessionId>"#,
+    ] {
+        assert_access_denied_only(&enrich_error_tokens(message));
+    }
+}
+
+#[test]
 fn correlation_fields_leave_adjacent_fields_and_sentence_boundaries() {
     for message in [
         "ErrorCode=0x80070005 SessionId=1234. 2026 records scanned",
@@ -82,6 +107,7 @@ fn guid_in_event_xml_does_not_supply_error_tokens() {
         source_file: "MDM.evtx".into(),
     };
 
-    let diagnosis = adapt_event_entry_with_data_and_raw_xml(entry, &[], xml);
+    let diagnosis =
+        adapt_event_entry_with_data_and_raw_xml(entry, &["Session ID=-2147024891".into()], xml);
     assert_access_denied_only(&diagnosis.error_tokens);
 }
