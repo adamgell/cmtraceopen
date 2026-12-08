@@ -115,6 +115,7 @@ fn explicit_provider_field_name_takes_precedence_over_element_name() {
 fn correlation_fields_leave_adjacent_fields_and_sentence_boundaries() {
     for message in [
         "ErrorCode=0x80070005 SessionId=1234. 2026 records scanned",
+        "Enrollment failed for SessionId=-2147024891; ErrorCode=0x80070005",
         "SessionId=42|ErrorCode=0x80070005",
         "TransactionId=-2147024891; Session=-2147024891; HRESULT 0x80070005",
         "ParentActivityId={-2147024891}; HRESULT 0x80070005",

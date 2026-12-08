@@ -404,11 +404,12 @@ fn is_correlation_id_name(name: &str) -> bool {
 
 fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
     static FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        // The native fallback renderer writes complete labels in semicolon-delimited name: value pairs.
         Regex::new(
             r#"(?ix)
                 <(?P<element>(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*))
                     (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
-                | (?:^|[;\r\n])[\t\x20]*(?P<summary>[^=:;<>"'\r\n]+)[:=]
+                | (?:^|[;\r\n])[\t\x20]*(?P<summary>[^=:;<>"'\r\n]+):
                 | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>[a-z_][a-z0-9_.-]*))\s*[:=]
             "#,
         )
