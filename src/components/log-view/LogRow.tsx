@@ -16,6 +16,7 @@ interface LogRowProps {
   gridTemplateColumns: string;
   listFontSize: number;
   rowLineHeight: number;
+  logTextLineLimit: number;
   severityPalette: LogSeverityPalette;
   highlightText: string;
   highlightCaseSensitive: boolean;
@@ -247,6 +248,7 @@ export const LogRow = memo(function LogRow({
   gridTemplateColumns,
   listFontSize,
   rowLineHeight,
+  logTextLineLimit,
   severityPalette,
   highlightText,
   highlightCaseSensitive,
@@ -529,18 +531,8 @@ export const LogRow = memo(function LogRow({
 
         // Message column: rich rendering with highlights and error code spans
         if (col.id === "message") {
-          return (
-            <div
-              key="message"
-              className="col-message"
-              style={{
-                minWidth: 0,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                padding: "1px 4px",
-                ...(entry.whatif ? { fontStyle: "italic" } : {}),
-              }}
-            >
+          const message = (
+            <>
               {isUnparsedImeRecord && (
                 <span
                   title="Incomplete IME record. Raw text and source line are retained; metadata has not been inferred."
@@ -558,6 +550,32 @@ export const LogRow = memo(function LogRow({
                 isSelected,
                 onErrorCodeClick
               )}
+            </>
+          );
+          return (
+            <div
+              key="message"
+              className="col-message"
+              style={{
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                padding: "1px 4px",
+                ...(entry.whatif ? { fontStyle: "italic" } : {}),
+              }}
+            >
+              {logTextLineLimit > 1 ? (
+                <div style={{
+                  display: "-webkit-box",
+                  WebkitBoxOrient: "vertical",
+                  WebkitLineClamp: logTextLineLimit,
+                  whiteSpace: "pre-wrap",
+                  overflowWrap: "anywhere",
+                  overflow: "hidden",
+                }}>
+                  {message}
+                </div>
+              ) : message}
             </div>
           );
         }

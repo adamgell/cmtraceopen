@@ -10,6 +10,7 @@
  * technique the screenshot harness uses, where `await import("/src/...")`
  * resolves to the module instances the running app already holds.
  */
+import { readFileSync } from "node:fs";
 import { test, expect } from "./fixtures";
 
 /** Comfortably wider than MAX_AUTOFIT_WIDTH (1200px) once rendered. */
@@ -66,6 +67,108 @@ async function overflow(page: import("@playwright/test").Page) {
     };
   }, LIST);
 }
+
+test("caps wrapped Log Text and keeps neighboring rows readable", async ({ page }) => {
+  const log = readFileSync(new URL("./fixtures/demo/ConfigMgr_AppEnforce_demo.log", import.meta.url), "utf8");
+  const shortLog = readFileSync(new URL("../src-tauri/tests/corpus/ccm/clean/basic.log", import.meta.url), "utf8");
+  const messages = Array.from(log.matchAll(/<!\[LOG\[(.*?)\]LOG\]!>/g), ([, message]) => message);
+  const short = /<!\[LOG\[(.*?)\]LOG\]!>/.exec(shortLog)?.[1];
+  expect(short).toBe("Starting CcmExec service");
+  const command = messages.find((message) => message.startsWith("Executing Command line:"));
+  expect(command).toBeDefined();
+
+  await page.setViewportSize({ width: 1024, height: 520 });
+  await page.goto("/");
+  await page.waitForSelector("#splash", { state: "detached" });
+  await page.evaluate(async (rows) => {
+    const { useLogStore } = await import("/src/stores/log-store.ts");
+    const { useUiStore } = await import("/src/stores/ui-store.ts");
+    useUiStore.getState().setColumnWidths({ message: 164 });
+    useLogStore.getState().setActiveColumns(["message", "component"]);
+    useLogStore.getState().setEntries(rows.map((message, index) => ({
+      id: index + 1,
+      lineNumber: index + 1,
+      message,
+      component: "AppEnforce",
+      timestamp: null,
+      timestampDisplay: null,
+      severity: "Info",
+      thread: null,
+      threadDisplay: null,
+      sourceFile: null,
+      format: "Ccm",
+      filePath: "C:/Windows/CCM/Logs/AppEnforce.log",
+      timezoneOffset: null,
+    })));
+  }, [command!, short!, ...messages]);
+
+  const list = page.locator(LIST);
+  const longRow = list.locator("#log-list-row-1");
+  const shortRow = list.locator("#log-list-row-2");
+  await expect(longRow).toBeVisible();
+  const dimensions = () => longRow.evaluate((row) => ({
+    height: row.getBoundingClientRect().height,
+    bottom: row.getBoundingClientRect().bottom,
+    lineHeight: Number.parseFloat(getComputedStyle(row).lineHeight),
+  }));
+  const initial = await dimensions();
+  await expect.poll(async () => (await shortRow.boundingBox())?.height).toBe(initial.height);
+
+  const openWrapSettings = async () => {
+    await page.evaluate(async () => {
+      const { useUiStore } = await import("/src/stores/ui-store.ts");
+      window.__e2e_ipc_overrides__["list_system_fonts"] = () => ({ families: [] });
+      useUiStore.getState().setShowSettingsDialog(true);
+    });
+    return page.getByRole("combobox", { name: "Wrap Log Text" });
+  };
+  const wrap = await openWrapSettings();
+  await expect(wrap.locator("option:checked")).toHaveText("Off");
+  await wrap.selectOption({ label: "3 lines" });
+  await page.getByRole("button", { name: "Close settings" }).click();
+
+  await expect.poll(async () => (await dimensions()).height).toBe(initial.height + initial.lineHeight * 2);
+  await expect(longRow).toHaveAttribute("aria-selected", "false");
+  await expect.poll(async () => (await shortRow.boundingBox())?.height).toBe(initial.height);
+  const gapAfterCommand = async () => {
+    const following = await shortRow.boundingBox();
+    return following ? Math.round(following.y - (await dimensions()).bottom) : -1;
+  };
+  await expect.poll(gapAfterCommand).toBe(0);
+
+  await page.evaluate(async () => {
+    const { useUiStore } = await import("/src/stores/ui-store.ts");
+    useUiStore.getState().setColumnWidth("message", 600);
+  });
+  await expect.poll(async () => (await dimensions()).height).toBeLessThan(initial.height + initial.lineHeight * 2);
+  await expect.poll(gapAfterCommand).toBe(0);
+  expect(await longRow.locator(".col-message").evaluate((cell) => {
+    const text = cell.firstElementChild?.firstChild;
+    if (!(text instanceof Text)) return false;
+    const range = document.createRange();
+    range.setStart(text, text.length - 1);
+    range.setEnd(text, text.length);
+    const rect = range.getBoundingClientRect();
+    const bounds = cell.getBoundingClientRect();
+    return rect.width > 0 && rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+  })).toBe(true);
+
+  await list.focus();
+  await page.keyboard.press("End");
+  await expect(list).toHaveAttribute("aria-activedescendant", `log-list-row-${messages.length + 2}`);
+  await page.keyboard.press("Home");
+  await expect(list).toHaveAttribute("aria-activedescendant", "log-list-row-1");
+
+  await (await openWrapSettings()).selectOption({ label: "Off" });
+  await page.getByRole("button", { name: "Close settings" }).click();
+  await expect.poll(async () => (await dimensions()).height).toBe(initial.height);
+  await expect.poll(gapAfterCommand).toBe(0);
+
+  await (await openWrapSettings()).selectOption({ label: "2 lines" });
+  await page.reload();
+  await page.waitForSelector("#splash", { state: "detached" });
+  await expect((await openWrapSettings()).locator("option:checked")).toHaveText("2 lines");
+});
 
 test.describe("log view fit-to-window (#254)", () => {
   test("opening a log with very wide lines does not overflow horizontally", async ({
