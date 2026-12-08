@@ -14,7 +14,7 @@ import {
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useModalOwnership } from "../../hooks/use-modal-ownership";
 import { useUiStore } from "../../stores/ui-store";
-import { cancelActiveLoad, channelCanHoldEvents, useEvtxStore } from "./evtx-store";
+import { cancelActiveLoad, channelCanHoldEvents, isEventLogSourceClearing, useEvtxStore } from "./evtx-store";
 import type { EvtxChannelInfo } from "./types";
 
 // ── Tree data structure ─────────────────────────────────────────────────────
@@ -116,7 +116,7 @@ const DEFAULT_SIDEBAR_WIDTH = 300;
 
 export function ChannelPicker() {
   const tailMode = useEvtxStore((s) => s.tailMode);
-  const clearingSource = useEvtxStore((s) => s.clearingMachines.has(s.remoteMachine));
+  const clearingSource = useEvtxStore(isEventLogSourceClearing);
   const startLiveTail = useEvtxStore((s) => s.startLiveTail);
   const stopLiveTail = useEvtxStore((s) => s.stopLiveTail);
   const clearChannel = useEvtxStore((s) => s.clearChannel);

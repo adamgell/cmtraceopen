@@ -107,6 +107,7 @@ describe("coverage gaps through the store", () => {
   beforeEach(() => {
     invoke.mockReset();
     useEvtxStore.setState({
+      remoteMachine: null,
       records: [],
       channels: [],
       coverageGaps: [],
@@ -205,17 +206,20 @@ describe("coverage gaps through the store", () => {
     expect(state.coverageDetails).toEqual([]);
   });
 
-  it("waits for a pending clear before automatically reopening the same machine", async () => {
+  it.each([
+    { machine: null, reopened: null, enumeration: "evtx_enumerate_channels", query: "evtx_query_channels" },
+    { machine: "server01", reopened: "SERVER01", enumeration: "evtx_enumerate_remote_channels", query: "evtx_query_remote_channels" },
+  ])("waits for a pending clear before automatically reopening $reopened", async ({ machine, reopened, enumeration, query }) => {
     const held = deferred<{ channel: string; result: { status: "cleared" } }>();
     const channel = { name: "Application", eventCount: 1, sourceType: "live" as const };
     let cleared = false;
-    useEvtxStore.setState({ sourceMode: "live", remoteMachine: null, isLoading: false });
+    useEvtxStore.setState({ sourceMode: "live", remoteMachine: machine, isLoading: false });
     invoke.mockImplementation((name: string) => {
       if (name === "evtx_clear_channel") return held.promise;
-      if (name === "evtx_enumerate_channels") {
+      if (name === enumeration) {
         return Promise.resolve([{ ...channel, eventCount: cleared ? 0 : 1 }]);
       }
-      if (name === "evtx_query_channels") {
+      if (name === query) {
         const reply = result(channel.name, [], cleared ? 0 : 1);
         if (!cleared) reply.records.push(streamedRecord(channel.name, 42));
         return reply;
@@ -224,14 +228,16 @@ describe("coverage gaps through the store", () => {
     });
 
     const clearing = useEvtxStore.getState().clearChannel(channel.name, true);
-    const reopening = useEvtxStore.getState().enumerateChannels();
-    const enumeratedBeforeClear = invoke.mock.calls.some(([name]) => name === "evtx_enumerate_channels");
+    const reopening = reopened
+      ? useEvtxStore.getState().enumerateRemoteChannels(reopened)
+      : useEvtxStore.getState().enumerateChannels();
+    const enumeratedBeforeClear = invoke.mock.calls.some(([name]) => name === enumeration);
     cleared = true;
     held.resolve({ channel: channel.name, result: { status: "cleared" } });
     await Promise.all([clearing, reopening]);
 
     expect(enumeratedBeforeClear).toBe(false);
-    expect(invoke).toHaveBeenCalledWith("evtx_enumerate_channels");
+    expect(invoke.mock.calls.some(([name]) => name === enumeration)).toBe(true);
     expect(useEvtxStore.getState().records).toEqual([]);
     expect(useEvtxStore.getState().channels[0]?.eventCount).toBe(0);
   });

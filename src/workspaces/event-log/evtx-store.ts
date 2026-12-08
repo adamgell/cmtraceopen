@@ -884,6 +884,14 @@ function applyParseResult(
   };
 }
 
+function clearMachineKey(machine: string | null): string | null {
+  return machine?.toLowerCase() ?? null;
+}
+
+export function isEventLogSourceClearing(state: EvtxState): boolean {
+  return state.clearingMachines.has(clearMachineKey(state.remoteMachine));
+}
+
 export const useEvtxStore = create<EvtxState>()((set, get) => {
   let refreshScheduled = false;
   let refreshRequested = false;
@@ -894,7 +902,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     queueMicrotask(() => {
       refreshScheduled = false;
       const state = get();
-      if (state.isLoading || state.clearingMachines.has(state.remoteMachine)) return;
+      if (state.isLoading || isEventLogSourceClearing(state)) return;
       if (state.sourceMode === "live" && state.loadedChannels.size > 0) {
         refreshRequested = false;
         void state.refreshLoadedChannels();
@@ -1100,7 +1108,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       );
       try {
         const remoteMachine = get().remoteMachine;
-        const pendingClear = get().clearingMachines.get(remoteMachine);
+        const pendingClear = get().clearingMachines.get(clearMachineKey(remoteMachine));
         if (pendingClear) {
           await pendingClear;
           if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
@@ -1369,7 +1377,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       tailCoverageGaps: [],
     });
     const remoteMachine = get().remoteMachine;
-    const pendingClear = get().clearingMachines.get(remoteMachine);
+    const pendingClear = get().clearingMachines.get(clearMachineKey(remoteMachine));
     if (pendingClear) {
       await pendingClear;
       if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
@@ -1554,7 +1562,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
   refreshLoadedChannels: async () => {
     const state = get();
-    if (state.sourceMode === "live" && state.clearingMachines.has(state.remoteMachine)) return;
+    if (state.sourceMode === "live" && isEventLogSourceClearing(state)) return;
     const loaded = [...state.loadedChannels];
     if (loaded.length === 0) return;
     const requestId = beginRequest();
@@ -1719,7 +1727,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
   startLiveTail: async () => {
     const state = get();
-    if (state.sourceMode !== "live" || state.clearingMachines.has(state.remoteMachine)) return [];
+    if (state.sourceMode !== "live" || isEventLogSourceClearing(state)) return [];
     const channels = [...state.loadedChannels];
     if (channels.length === 0) return [];
     tailStopGapOwners.clear();
@@ -1798,7 +1806,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const state = get();
     const requestId = state.tailRequestId;
     const sourceRequestId = activeRequestId;
-    if (!requestId || state.clearingMachines.has(state.remoteMachine) || pendingTailStopsByRequest.has(requestId)) return;
+    if (!requestId || isEventLogSourceClearing(state) || pendingTailStopsByRequest.has(requestId)) return;
     const channels = [...state.tailChannels];
     const sequenceSnapshots = new Map(
       channels.map((channel) => {
@@ -1914,6 +1922,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   clearChannel: async (channel, confirmed) => {
     const state = get();
     const machine = state.remoteMachine;
+    const machineKey = clearMachineKey(machine);
     const requestId = state.tailRequestId;
     const sourceRequestId = activeRequestId;
     const wasTailing = requestId !== null && state.tailChannels.has(channel);
@@ -1926,7 +1935,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (requestId !== null && pendingTailStopsByRequest.has(requestId)) {
       return { status: "unavailable", detail: "Wait for Live Tail to finish stopping before clearing a channel." };
     }
-    if (state.clearingMachines.has(machine)) {
+    if (state.clearingMachines.has(machineKey)) {
       return { status: "unavailable", detail: `${channel}: a clear is already in progress` };
     }
     const ownsClearTail = () =>
@@ -1937,7 +1946,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         : activeTailRequestId === requestId && activeTailSourceRequestId === sourceRequestId);
     let finishClear: () => void = () => undefined;
     const clearDone = new Promise<void>((resolve) => { finishClear = resolve; });
-    set((current) => ({ clearingMachines: new Map(current.clearingMachines).set(machine, clearDone) }));
+    set((current) => ({ clearingMachines: new Map(current.clearingMachines).set(machineKey, clearDone) }));
     let completion: { result: EvtxClearStatusResult } | { error: unknown };
     try {
       if (wasTailing) {
@@ -2016,7 +2025,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       if (
         "result" in completion &&
         completion.result.status === "cleared" &&
-        currentAfterClear.remoteMachine === machine &&
+        clearMachineKey(currentAfterClear.remoteMachine) === machineKey &&
         (isCurrentRequest(sourceRequestId) || currentAfterClear.sourceMode === "live")
       ) {
         const remainingTailChannels = new Set(
@@ -2103,7 +2112,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     } finally {
       set((current) => {
         const clearingMachines = new Map(current.clearingMachines);
-        clearingMachines.delete(machine);
+        clearingMachines.delete(machineKey);
         return { clearingMachines };
       });
       finishClear();
