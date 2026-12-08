@@ -382,34 +382,45 @@ fn error_token_re() -> &'static Regex {
     &CELL
 }
 
+// Activity and session aliases recognized by the native Event Log identity extractor.
+const CORRELATION_ID_NAMES: &[&str] = &[
+    "activityid",
+    "correlationid",
+    "transactionid",
+    "relatedactivityid",
+    "parentactivityid",
+    "sessionid",
+    "session",
+];
+
 fn is_correlation_id_name(name: &str) -> bool {
-    // Match the native Event Log identity extractor's normalization and aliases.
     let normalized: String = name
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|character| character.to_ascii_lowercase())
         .collect();
-    matches!(
-        normalized.as_str(),
-        "activityid"
-            | "correlationid"
-            | "transactionid"
-            | "relatedactivityid"
-            | "parentactivityid"
-            | "sessionid"
-            | "session"
-    )
+    CORRELATION_ID_NAMES.contains(&normalized.as_str())
 }
 
 fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
     static FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
+        let spaced_names = CORRELATION_ID_NAMES
+            .iter()
+            .map(|name| {
+                name.chars()
+                    .map(|ch| ch.to_string())
+                    .collect::<Vec<_>>()
+                    .join(r"[\t\x20_.-]*")
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        Regex::new(&format!(
             r#"(?ix)
                 <(?P<element>(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*))
                     (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
-                | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>[a-z_][a-z0-9_.-]*))\s*[:=]
+                | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>{spaced_names}|[a-z_][a-z0-9_.-]*))\s*[:=]
             "#,
-        )
+        ))
         .expect("diagnosis field boundary regex")
     });
     static ATTRIBUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -434,6 +445,9 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
             continue;
         }
         let value_start = field.end();
+        if captures.name("assignment").is_some() && message[..field.start()].ends_with(['.', '-']) {
+            continue;
+        }
         if let Some(assignment) = captures
             .name("assignment")
             .or_else(|| captures.name("quoted"))

@@ -56,6 +56,24 @@ fn producer_identity_aliases_exclude_punctuated_field_values() {
 }
 
 #[test]
+fn native_fallback_summary_excludes_spaced_identity_names() {
+    for message in [
+        "Session ID: -2147024891; ErrorCode: 0x80070005",
+        "Status: Failed; Related Activity ID: -2147024891; ErrorCode: 0x80070005",
+    ] {
+        assert_access_denied_only(&enrich_error_tokens(message));
+    }
+    let tokens = enrich_error_tokens("Previous-Session ID: -2147024891; ErrorCode: 0x80070005");
+    assert_eq!(
+        tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect::<Vec<_>>(),
+        ["-2147024891", "0x80070005"]
+    );
+}
+
+#[test]
 fn prefixed_xml_field_names_and_other_attributes_can_report_errors() {
     for message in [
         "<Session-ErrorCode>0x80070005</Session-ErrorCode>",
