@@ -461,6 +461,17 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
 
   const pendingScrollTarget = useLogStore((s) => s.pendingScrollTarget);
   const [scrollTargetStatus, setScrollTargetStatus] = useState<string | null>(null);
+  const scrollTargetFilterStatus = useFilterStore((state) => {
+    if (dataSource) return "ready";
+    if (state.isFiltering) return "pending";
+    const isCurrent = (input: typeof state.filteredInput) =>
+      input?.entries === entries && input.clauses === state.clauses;
+    if (state.filterError && isCurrent(state.filterErrorInput)) return "error";
+    if ((state.filteredIds || state.clauses.length > 0) && !isCurrent(state.filteredInput)) {
+      return "pending";
+    }
+    return "ready";
+  });
 
   useEffect(() => {
     setScrollTargetStatus(null);
@@ -470,25 +481,27 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     if (dataSource || !pendingScrollTarget) return;
     const store = useLogStore.getState();
     if (store.pendingScrollTarget !== pendingScrollTarget) return;
-    store.setPendingScrollTarget(null);
 
     const { filePath, lineNumber } = pendingScrollTarget;
     const location = `Line ${lineNumber} in ${getBaseName(filePath)}`;
     if (pendingScrollTarget.entries !== store.entries || pendingScrollTarget.entries !== entries) {
+      store.setPendingScrollTarget(null);
       setScrollTargetStatus(`${location} was skipped because the source changed.`);
       return;
     }
     if (store.isLoading) {
+      store.setPendingScrollTarget(null);
       setScrollTargetStatus("The source is still loading. Try again when it finishes.");
       return;
     }
-    const { clauses, filteredInput, isFiltering, filterError } = useFilterStore.getState();
-    if (clauses.length > 0 && filterError) {
-      setScrollTargetStatus("The current filter could not be applied. Clear it or try again.");
+    if (scrollTargetFilterStatus === "pending") {
+      setScrollTargetStatus("Filters are applying before navigating to the requested line.");
       return;
     }
-    if (isFiltering || (clauses.length > 0 && (filteredInput?.entries !== entries || filteredInput.clauses !== clauses))) {
-      setScrollTargetStatus("Filters are applying. Try again when they finish.");
+
+    store.setPendingScrollTarget(null);
+    if (scrollTargetFilterStatus === "error") {
+      setScrollTargetStatus("The current filter could not be applied. Clear it or try again.");
       return;
     }
 
@@ -510,7 +523,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     } else {
       selectEntry(targetId);
     }
-  }, [dataSource, pendingScrollTarget, displayEntries, entries, sourceOpenMode, mergedTabState, selectedId, selectEntry, virtualizer]);
+  }, [dataSource, pendingScrollTarget, scrollTargetFilterStatus, displayEntries, entries, sourceOpenMode, mergedTabState, selectedId, selectEntry, virtualizer]);
 
   useLayoutEffect(() => {
     updateScrollbarWidth();

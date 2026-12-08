@@ -92,12 +92,13 @@ interface FilterState {
   isFiltering: boolean;
   /** Most recent filter application error */
   filterError: string | null;
+  filterErrorInput: FilterInput | null;
   hasActiveFilter: () => boolean;
   addQuickFilter: (field: FilterField, value: string, op: FilterOp) => void;
   setClauses: (clauses: FilterClause[]) => void;
   setFilteredIds: (ids: Set<number> | null, input?: FilterInput) => void;
   setIsFiltering: (filtering: boolean) => void;
-  setFilterError: (error: string | null) => void;
+  setFilterError: (error: string | null, input?: FilterInput) => void;
   clearFilter: () => void;
 }
 
@@ -107,6 +108,7 @@ export const useFilterStore = create<FilterState>((set, get) => ({
   filteredInput: null,
   isFiltering: false,
   filterError: null,
+  filterErrorInput: null,
 
   hasActiveFilter: () => get().clauses.length > 0,
   addQuickFilter: (field, value, op) =>
@@ -120,7 +122,10 @@ export const useFilterStore = create<FilterState>((set, get) => ({
     reconcileSelectionWithFilter(ids);
   },
   setIsFiltering: (filtering) => set({ isFiltering: filtering }),
-  setFilterError: (error) => set({ filterError: error }),
+  setFilterError: (error, input) => set({
+    filterError: error,
+    filterErrorInput: error ? input ?? { entries: useLogStore.getState().entries, clauses: get().clauses } : null,
+  }),
   clearFilter: () =>
     set({
       clauses: [],
@@ -128,5 +133,6 @@ export const useFilterStore = create<FilterState>((set, get) => ({
       filteredInput: null,
       isFiltering: false,
       filterError: null,
+      filterErrorInput: null,
     }),
 }));

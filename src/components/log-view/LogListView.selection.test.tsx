@@ -265,7 +265,7 @@ describe("LogListView selection and jump fixtures", () => {
     expect(screen.getByRole("status", { name: "Go to log line" })).toHaveTextContent("source changed");
   });
 
-  it("does not select using filters applied to a previous entry snapshot", () => {
+  it("waits for the active filter on the current snapshot before selecting", () => {
     const target = useLogStore.getState().entries[2];
     useFilterStore.getState().setClauses([{ field: "Message", op: "Contains", value: "Policy" }]);
     useFilterStore.getState().setFilteredIds(new Set([target.id]));
@@ -277,8 +277,50 @@ describe("LogListView selection and jump fixtures", () => {
     });
 
     expect(useLogStore.getState().selectedId).toBeNull();
-    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useLogStore.getState().pendingScrollTarget).toMatchObject({ filePath: target.filePath, lineNumber: 30 });
     expect(screen.getByRole("status", { name: "Go to log line" })).toHaveTextContent("Filters are applying");
+
+    act(() => useFilterStore.getState().setFilteredIds(new Set([target.id])));
+
+    expect(useLogStore.getState().selectedId).toBe(target.id);
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(screen.queryByRole("status", { name: "Go to log line" })).toBeNull();
+  });
+
+  it("waits for stale Quick Stats filter IDs to clear even without filter clauses", () => {
+    const target = makeEntry(3, "Reopened source");
+    useFilterStore.getState().setFilteredIds(new Set([2]));
+    useLogStore.getState().setEntries([target]);
+    render(<LogListView />);
+    act(() => {
+      useLogStore.getState().setPendingScrollTarget({ filePath: target.filePath, lineNumber: target.lineNumber });
+    });
+
+    expect(useLogStore.getState().selectedId).toBeNull();
+    expect(useLogStore.getState().pendingScrollTarget).toMatchObject({ filePath: target.filePath, lineNumber: 30 });
+    act(() => useFilterStore.getState().setFilteredIds(null));
+
+    expect(useLogStore.getState().selectedId).toBe(target.id);
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+  });
+
+  it("reports failure when the current filter cannot settle a pending jump", () => {
+    const target = makeEntry(3);
+    useFilterStore.getState().setClauses([{ field: "Message", op: "Contains", value: "Policy" }]);
+    useFilterStore.getState().setIsFiltering(true);
+    render(<LogListView />);
+    act(() => {
+      useLogStore.getState().setPendingScrollTarget({ filePath: target.filePath, lineNumber: target.lineNumber });
+    });
+
+    act(() => {
+      useFilterStore.getState().setFilterError("Test filter failed");
+      useFilterStore.getState().setIsFiltering(false);
+    });
+
+    expect(useLogStore.getState().selectedId).toBeNull();
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(screen.getByRole("status", { name: "Go to log line" })).toHaveTextContent("filter could not be applied");
   });
 
   it("follows live tail to the last row when not paused", () => {

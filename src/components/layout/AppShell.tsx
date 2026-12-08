@@ -270,7 +270,7 @@ export function AppShell() {
         const errorMessage =
           err instanceof Error ? err.message : "Unknown filter error";
 
-        setFilterError(errorMessage);
+        setFilterError(errorMessage, { entries: entriesSnapshot, clauses });
         console.error("[app-shell] failed to apply filter", {
           trigger,
           error: err,
