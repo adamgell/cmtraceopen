@@ -201,6 +201,8 @@ export interface FirewallRecord {
 export interface LogEntry {
   firewall?: FirewallRecord | null;
   id: number;
+  /** Parser record ID retained when a merged snapshot receives a display ID. */
+  sourceRecordId?: number;
   lineNumber: number;
   message: string;
   component: string | null;

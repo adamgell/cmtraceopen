@@ -111,7 +111,11 @@ export function mergeEntries(
   for (const fileEntries of Object.values(entriesByFile)) {
     const keys = effectiveTimestamps(fileEntries);
     fileEntries.forEach((entry, index) => {
-      allEntries.push({ ...entry, mergeTimestamp: keys[index] });
+      allEntries.push({
+        ...entry,
+        sourceRecordId: entry.sourceRecordId ?? entry.id,
+        mergeTimestamp: keys[index],
+      });
     });
   }
 
