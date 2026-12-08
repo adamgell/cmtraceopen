@@ -260,7 +260,7 @@ export function AppShell() {
           return;
         }
 
-        setFilteredIds(new Set(ids));
+        setFilteredIds(new Set(ids), { entries: entriesSnapshot, clauses });
         lastAppliedSignatureRef.current = signature;
       } catch (err) {
         if (filterRequestIdRef.current !== requestId) {

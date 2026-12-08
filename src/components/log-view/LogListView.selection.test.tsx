@@ -141,16 +141,144 @@ describe("LogListView selection and jump fixtures", () => {
     },
   );
 
-  it("consumes a matching pending scroll target and selects the first line at or after the target", () => {
+  it("consumes a matching pending scroll target and selects the exact line", () => {
     render(<LogListView />);
     act(() => {
       useLogStore.getState().setPendingScrollTarget({
         filePath: "C:/Windows/CCM/Logs/AppEnforce.log",
-        lineNumber: 25,
+        lineNumber: 30,
       });
     });
     expect(useLogStore.getState().selectedId).toBe(3);
     expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+  });
+
+  it("selects the requested file's exact line in an aggregate with repeated line numbers", () => {
+    const target = makeEntry(3);
+    const otherFile = { ...makeEntry(2), lineNumber: 30, filePath: "C:/Windows/CCM/Logs/AppDiscovery.log" };
+    useLogStore.setState({
+      activeSource: { kind: "folder", path: "C:/Windows/CCM/Logs" },
+      sourceOpenMode: "aggregate-folder",
+      openFilePath: null,
+      entries: [otherFile, target],
+    });
+    render(<LogListView />);
+    act(() => {
+      useLogStore.getState().setPendingScrollTarget({ filePath: target.filePath, lineNumber: 30 });
+    });
+    expect(useLogStore.getState().selectedId).toBe(target.id);
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+  });
+
+  it("honors the merged tab's file visibility for exact navigation", () => {
+    const target = makeEntry(3);
+    const otherFile = { ...makeEntry(2), lineNumber: 30, filePath: "C:/Windows/CCM/Logs/AppDiscovery.log" };
+    const rows = [otherFile, target];
+    const paths = [otherFile.filePath, target.filePath];
+    useLogStore.setState({
+      sourceOpenMode: "merged",
+      openFilePath: otherFile.filePath,
+      entries: rows,
+      mergedTabState: {
+        sourceFilePaths: paths,
+        colorAssignments: {},
+        fileVisibility: { [otherFile.filePath]: true, [target.filePath]: true },
+        mergedEntries: rows,
+        cacheKey: paths.join("|"),
+      },
+    });
+    render(<LogListView />);
+    const requestLine = () => useLogStore.getState().setPendingScrollTarget({
+      filePath: target.filePath,
+      lineNumber: target.lineNumber,
+    });
+
+    act(requestLine);
+    expect(useLogStore.getState().selectedId).toBe(target.id);
+
+    act(() => useLogStore.getState().setFileVisibility(target.filePath, false));
+    act(requestLine);
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useLogStore.getState().selectedId).toBeNull();
+    expect(screen.getByRole("status", { name: "Go to log line" })).toHaveTextContent("hidden by the current view");
+  });
+
+  it("leaves a Log Viewer target alone when showing a Timeline data source", () => {
+    const target = makeEntry(3);
+    const timelineRows = [target];
+    const selectEntry = vi.fn();
+    useLogStore.getState().setPendingScrollTarget({ filePath: target.filePath, lineNumber: target.lineNumber });
+
+    render(<LogListView dataSource={{
+      useEntries: () => timelineRows,
+      useSelectedId: () => null,
+      useHighlightText: () => "",
+      useHighlightCaseSensitive: () => false,
+      useIsPaused: () => false,
+      useFindMatchIds: () => null,
+      selectEntry,
+    }} />);
+
+    expect(selectEntry).not.toHaveBeenCalled();
+    expect(useLogStore.getState().pendingScrollTarget).toMatchObject({ filePath: target.filePath, lineNumber: 30 });
+  });
+
+  it("reports when a target is filtered and never jumps to a nearby visible line", () => {
+    useFilterStore.getState().setFilteredIds(new Set([4, 5]));
+    render(<LogListView />);
+    act(() => {
+      useLogStore.getState().setPendingScrollTarget({
+        filePath: "C:/Windows/CCM/Logs/AppEnforce.log",
+        lineNumber: 30,
+      });
+    });
+    expect(useLogStore.getState().selectedId).toBeNull();
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(screen.getByRole("status", { name: "Go to log line" })).toHaveTextContent("hidden by the current view");
+  });
+
+  it("clears an absent target before the requested source is opened later", () => {
+    const previousEntries = useLogStore.getState().entries;
+    const requestedPath = "C:/Windows/CCM/Logs/AppEnforce.log";
+    useLogStore.setState({ openFilePath: "C:/Windows/CCM/Logs/AppDiscovery.log", entries: [] });
+    render(<LogListView />);
+    act(() => {
+      useLogStore.getState().setPendingScrollTarget({ filePath: requestedPath, lineNumber: 30 });
+    });
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(screen.getByRole("status", { name: "Go to log line" })).toHaveTextContent("not in the current source");
+    act(() => {
+      useLogStore.setState({ openFilePath: requestedPath, entries: previousEntries });
+    });
+    expect(useLogStore.getState().selectedId).toBeNull();
+  });
+
+  it("does not use a target queued against a previous snapshot of the same file", () => {
+    const target = useLogStore.getState().entries[2];
+    useLogStore.getState().setPendingScrollTarget({ filePath: target.filePath, lineNumber: target.lineNumber });
+    useLogStore.getState().setEntries([makeEntry(3, "Reopened source")]);
+
+    render(<LogListView />);
+
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useLogStore.getState().selectedId).toBeNull();
+    expect(screen.getByRole("status", { name: "Go to log line" })).toHaveTextContent("source changed");
+  });
+
+  it("does not select using filters applied to a previous entry snapshot", () => {
+    const target = useLogStore.getState().entries[2];
+    useFilterStore.getState().setClauses([{ field: "Message", op: "Contains", value: "Policy" }]);
+    useFilterStore.getState().setFilteredIds(new Set([target.id]));
+    useLogStore.getState().setEntries([makeEntry(3, "Reopened source")]);
+
+    render(<LogListView />);
+    act(() => {
+      useLogStore.getState().setPendingScrollTarget({ filePath: target.filePath, lineNumber: target.lineNumber });
+    });
+
+    expect(useLogStore.getState().selectedId).toBeNull();
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(screen.getByRole("status", { name: "Go to log line" })).toHaveTextContent("Filters are applying");
   });
 
   it("follows live tail to the last row when not paused", () => {

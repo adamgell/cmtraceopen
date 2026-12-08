@@ -668,8 +668,8 @@ interface LogState {
   autoCorrelate: boolean;
   correlatedEntries: CorrelatedEntry[];
   diffState: DiffState | null;
-  /** Pending scroll target set by deployment workspace — consumed by LogListView after load. */
-  pendingScrollTarget: { filePath: string; lineNumber: number } | null;
+  /** One navigation request against the loaded entries at the time it was submitted. */
+  pendingScrollTarget: { filePath: string; lineNumber: number; entries: LogEntry[] } | null;
 
   firewallSources: Record<string, FirewallSourceState>;
   registerFirewallSource: (snapshot: ParseResult) => void;
@@ -1347,7 +1347,9 @@ export const useLogStore = create<LogState>((set, get) => ({
             folderLoadRequestId: null,
           }
     ),
-  setPendingScrollTarget: (target) => set({ pendingScrollTarget: target }),
+  setPendingScrollTarget: (target) => set((state) => ({
+    pendingScrollTarget: target ? { ...target, entries: state.entries } : null,
+  })),
 
   createMergedTab: (sourceFilePaths) => {
     const entriesByFile: Record<string, LogEntry[]> = {};
