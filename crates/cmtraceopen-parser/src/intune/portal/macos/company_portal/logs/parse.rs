@@ -467,9 +467,10 @@ fn display_timestamp(raw: &str) -> String {
 
 fn timestamp_millis(raw_timestamp: &str) -> Option<i64> {
     let canonical = canonical_timestamp(raw_timestamp);
-    chrono::NaiveDateTime::parse_from_str(&canonical, "%Y-%m-%d %H:%M:%S:%3f")
+    jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S:%3f", &canonical)
         .ok()
-        .map(|dt| dt.and_utc().timestamp_millis())
+        .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt).ok())
+        .map(crate::timestamp::epoch_millis)
 }
 
 fn empty_log_entry(id: u64, line_number: u32, file_path: &str) -> LogEntry {

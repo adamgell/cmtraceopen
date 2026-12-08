@@ -602,7 +602,7 @@ fn synthetic_timestamp(raw: &str) -> IntuneTimestamp {
     use crate::intune::evidence::IntuneTimestampKind;
 
     let trimmed = raw.trim();
-    let (kind, normalized) = match chrono::DateTime::parse_from_rfc3339(trimmed) {
+    let (kind, normalized) = match crate::timestamp::parse_rfc3339(trimmed) {
         Ok(value) => {
             let kind = if trimmed.ends_with('Z') || trimmed.ends_with('z') {
                 IntuneTimestampKind::Utc
@@ -611,11 +611,11 @@ fn synthetic_timestamp(raw: &str) -> IntuneTimestamp {
             };
             (
                 kind,
-                Some(
-                    value
-                        .with_timezone(&chrono::Utc)
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                ),
+                Some(crate::timestamp::utc_string_with_precision(
+                    value,
+                    trimmed.get(17..19) == Some("60"),
+                    0,
+                )),
             )
         }
         Err(_) => (IntuneTimestampKind::Invalid, None),

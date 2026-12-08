@@ -776,7 +776,7 @@ struct ProcessedIntuneFile {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TimestampCandidate {
-    pub(crate) parsed: chrono::NaiveDateTime,
+    pub(crate) parsed: jiff::civil::DateTime,
     pub(crate) raw: String,
 }
 
@@ -1316,7 +1316,8 @@ fn synthesize_downloads_from_events(events: &[IntuneEvent]) -> Vec<DownloadStat>
         let timestamp_epoch = timestamp
             .as_deref()
             .and_then(timeline::parse_timestamp)
-            .map(|dt| dt.and_utc().timestamp_millis());
+            .and_then(|dt| jiff::tz::TimeZone::UTC.to_timestamp(dt).ok())
+            .map(cmtraceopen_parser::timestamp::epoch_millis);
 
         downloads.push(DownloadStat {
             content_id: content_id.clone(),

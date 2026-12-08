@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Duration, FixedOffset, NaiveDate, SecondsFormat, TimeZone, Utc};
+use jiff::{civil::DateTime, tz::Offset, SignedDuration, Timestamp};
 
 use super::models::{
     EspCorrelationConfidence, EspDeploymentLogObservation, EspEvidenceRef, EspImeObservation,
@@ -15,11 +15,12 @@ use super::models::{
     EspTimestampKind, EspWorkload,
 };
 use super::normalize::extract_guid;
+use crate::intune::common::RecordedInstant;
 
-const TEMPORAL_SLOP: Duration = Duration::minutes(2);
+const TEMPORAL_SLOP: SignedDuration = SignedDuration::from_secs(120);
 const MAX_PARENT_CHAIN_DEPTH: usize = 16;
 
-type ProcessIdentity = (u32, DateTime<Utc>);
+type ProcessIdentity = (u32, RecordedInstant);
 type ProcessSamples<'a> = Vec<&'a EspProcessObservation>;
 
 /// Extracts an MSI-style `/L`, `/L*V`, or generic `/log` target without
@@ -440,7 +441,7 @@ fn group_process_observations(
         let Some(sampled) = process_sample_timestamp(process) else {
             continue;
         };
-        let Some(started) = process_start_instant(&process.process_start_time) else {
+        let Some(started) = process_start_time(&process.process_start_time) else {
             continue;
         };
         if sampled < started {
@@ -564,7 +565,7 @@ fn normalized_identifiers(value: &str) -> BTreeSet<String> {
     values
 }
 
-fn workload_contains_process(workload: &EspWorkload, process_time: DateTime<Utc>) -> bool {
+fn workload_contains_process(workload: &EspWorkload, process_time: RecordedInstant) -> bool {
     let Some(first) = timestamp_value(&workload.timestamps.first_observed) else {
         return false;
     };
@@ -581,25 +582,20 @@ fn workload_contains_process(workload: &EspWorkload, process_time: DateTime<Utc>
     process_time >= lower_slop_bound(first) && process_time <= upper_slop_bound(last)
 }
 
-fn timestamp_value(timestamp: &EspTimestamp) -> Option<DateTime<Utc>> {
+fn timestamp_value(timestamp: &EspTimestamp) -> Option<RecordedInstant> {
     timestamp
         .normalized_utc
         .as_deref()
         .or(Some(timestamp.raw_text.as_str()))
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.with_timezone(&Utc))
+        .and_then(RecordedInstant::parse)
 }
 
-fn context_timestamp(context: &EspObservationContext) -> Option<DateTime<Utc>> {
+fn context_timestamp(context: &EspObservationContext) -> Option<RecordedInstant> {
     context
         .source_timestamp
         .as_ref()
         .and_then(timestamp_value)
-        .or_else(|| {
-            DateTime::parse_from_rfc3339(&context.observed_at_utc)
-                .ok()
-                .map(|value| value.with_timezone(&Utc))
-        })
+        .or_else(|| RecordedInstant::parse(&context.observed_at_utc))
 }
 
 fn observation_within_process_window(
@@ -619,19 +615,33 @@ fn observation_within_process_window(
     observed >= started && observed <= sampled
 }
 
-fn lower_slop_bound(value: DateTime<Utc>) -> DateTime<Utc> {
-    value.checked_sub_signed(TEMPORAL_SLOP).unwrap_or(value)
+fn lower_slop_bound(value: RecordedInstant) -> RecordedInstant {
+    // Moving backward through a leap second consumes its extra second.
+    let duration = TEMPORAL_SLOP - SignedDuration::from_secs(i64::from(value.leap));
+    value
+        .instant
+        .checked_sub(duration)
+        .map(|instant| RecordedInstant {
+            instant,
+            leap: false,
+        })
+        .unwrap_or(value)
 }
 
-fn upper_slop_bound(value: DateTime<Utc>) -> DateTime<Utc> {
-    value.checked_add_signed(TEMPORAL_SLOP).unwrap_or(value)
+fn upper_slop_bound(value: RecordedInstant) -> RecordedInstant {
+    value
+        .instant
+        .checked_add(TEMPORAL_SLOP)
+        .map(|instant| RecordedInstant {
+            instant,
+            leap: false,
+        })
+        .unwrap_or(value)
 }
 
-fn process_sample_timestamp(process: &EspProcessObservation) -> Option<DateTime<Utc>> {
+fn process_sample_timestamp(process: &EspProcessObservation) -> Option<RecordedInstant> {
     [
-        DateTime::parse_from_rfc3339(&process.context.observed_at_utc)
-            .ok()
-            .map(|value| value.with_timezone(&Utc)),
+        RecordedInstant::parse(&process.context.observed_at_utc),
         process
             .context
             .source_timestamp
@@ -643,16 +653,20 @@ fn process_sample_timestamp(process: &EspProcessObservation) -> Option<DateTime<
     .max()
 }
 
-fn process_start_timestamp(samples: &[&EspProcessObservation]) -> Option<DateTime<Utc>> {
+fn process_start_timestamp(samples: &[&EspProcessObservation]) -> Option<RecordedInstant> {
     samples
         .iter()
-        .filter_map(|process| process_start_instant(&process.process_start_time))
+        .filter_map(|process| process_start_time(&process.process_start_time))
         .max()
 }
 
-/// Returns the lossless process-start instant only when the raw timestamp and
+/// Returns the POSIX process-start instant only when the raw timestamp and
 /// timestamp kind form a trustworthy process identity.
-pub fn process_start_instant(timestamp: &EspTimestamp) -> Option<DateTime<Utc>> {
+pub fn process_start_instant(timestamp: &EspTimestamp) -> Option<Timestamp> {
+    process_start_time(timestamp).map(|time| time.instant)
+}
+
+fn process_start_time(timestamp: &EspTimestamp) -> Option<RecordedInstant> {
     let raw = timestamp.raw_text.as_str();
     // Process identity requires the model's lossless raw representation. A
     // normalized value may already have discarded sub-second or leap carry.
@@ -662,7 +676,7 @@ pub fn process_start_instant(timestamp: &EspTimestamp) -> Option<DateTime<Utc>> 
 
     // Native process snapshots classify any concrete zero offset as Utc.
     // RFC 3339 -00:00 means the offset is unknown, so it cannot prove identity.
-    match &timestamp.kind {
+    let instant = match &timestamp.kind {
         EspTimestampKind::Utc if raw_uses_utc_designator(raw) || raw.ends_with("+00:00") => {
             parse_rfc3339_utc(raw)
         }
@@ -677,16 +691,23 @@ pub fn process_start_instant(timestamp: &EspTimestamp) -> Option<DateTime<Utc>> 
         | EspTimestampKind::Unspecified
         | EspTimestampKind::Utc
         | EspTimestampKind::Offset => None,
-    }
+    }?;
+    let seconds = if raw_looks_like_wmi_datetime(raw) {
+        raw.get(12..14)
+    } else {
+        raw.get(17..19)
+    };
+    Some(RecordedInstant {
+        instant,
+        leap: seconds == Some("60"),
+    })
 }
 
-fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
+fn parse_rfc3339_utc(raw: &str) -> Option<Timestamp> {
     if !rfc3339_fraction_is_representable(raw) {
         return None;
     }
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|value| value.with_timezone(&Utc))
+    crate::timestamp::parse_rfc3339(raw).ok()
 }
 
 fn rfc3339_fraction_is_representable(raw: &str) -> bool {
@@ -695,7 +716,7 @@ fn rfc3339_fraction_is_representable(raw: &str) -> bool {
         return true;
     }
 
-    // Chrono stores nanoseconds but accepts longer RFC 3339 fractions by
+    // RFC 3339 parsing stores nanoseconds and accepts longer fractions by
     // truncating them. Extra zeroes are exact; any other excess digit would
     // collapse a distinct process start into the same identity.
     bytes[20..]
@@ -715,7 +736,7 @@ fn raw_looks_like_wmi_datetime(raw: &str) -> bool {
     raw.len() == 25 && raw.as_bytes().get(14) == Some(&b'.')
 }
 
-fn parse_wmi_process_start(raw: &str) -> Option<DateTime<Utc>> {
+fn parse_wmi_process_start(raw: &str) -> Option<Timestamp> {
     if !raw_looks_like_wmi_datetime(raw) || !raw.is_ascii() {
         return None;
     }
@@ -737,17 +758,16 @@ fn parse_wmi_process_start(raw: &str) -> Option<DateTime<Utc>> {
     if second > 60 {
         return None;
     }
-    // Chrono represents a leap second as second 59 plus a nanosecond carry.
-    let leap_second_carry = if second == 60 { 1_000_000_000 } else { 0 };
-    let nanoseconds = microseconds
-        .checked_mul(1_000)?
-        .checked_add(leap_second_carry)?;
-    let naive = NaiveDate::from_ymd_opt(year, month, day)?.and_hms_nano_opt(
-        hour,
-        minute,
-        second.min(59),
-        nanoseconds,
-    )?;
+    let naive = DateTime::new(
+        year,
+        month.try_into().ok()?,
+        day.try_into().ok()?,
+        hour.try_into().ok()?,
+        minute.try_into().ok()?,
+        second.min(59).try_into().ok()?,
+        microseconds.checked_mul(1_000)?.try_into().ok()?,
+    )
+    .ok()?;
     let sign = match raw.as_bytes().get(21)? {
         b'+' => 1,
         b'-' => -1,
@@ -756,14 +776,11 @@ fn parse_wmi_process_start(raw: &str) -> Option<DateTime<Utc>> {
     let offset_minutes = i32::try_from(parse_component(22, 25)?)
         .ok()?
         .checked_mul(sign)?;
-    let offset = FixedOffset::east_opt(offset_minutes.checked_mul(60)?)?;
-    offset
-        .from_local_datetime(&naive)
-        .single()
-        .map(|value| value.with_timezone(&Utc))
+    let offset = Offset::from_seconds(offset_minutes.checked_mul(60)?).ok()?;
+    offset.to_timestamp(naive).ok()
 }
 
-fn latest_process_sample_timestamp(samples: &[&EspProcessObservation]) -> Option<DateTime<Utc>> {
+fn latest_process_sample_timestamp(samples: &[&EspProcessObservation]) -> Option<RecordedInstant> {
     let started = process_start_timestamp(samples)?;
     samples
         .iter()
@@ -926,7 +943,7 @@ fn merge_process_samples(samples: &[&EspProcessObservation]) -> Option<EspProces
     merged.app_id = merged_process_string(samples, |process| process.app_id.as_deref());
     merged.product_code = merged_process_string(samples, |process| process.product_code.as_deref());
     if let Some(sampled) = latest_process_sample_timestamp(samples) {
-        merged.context.observed_at_utc = sampled.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+        merged.context.observed_at_utc = sampled.utc_string();
     }
     Some(merged)
 }
@@ -966,7 +983,7 @@ fn merged_process_string<'a>(
 
 fn process_preference_key(
     process: &EspProcessObservation,
-) -> (u8, Option<DateTime<Utc>>, &str, &str) {
+) -> (u8, Option<RecordedInstant>, &str, &str) {
     let information = [
         process
             .app_id
@@ -1004,17 +1021,14 @@ fn process_group_identity(samples: &[&EspProcessObservation]) -> Option<ProcessI
 }
 
 fn process_identity_key(process: &EspProcessObservation) -> Option<ProcessIdentity> {
-    process_start_instant(&process.process_start_time).map(|started| (process.pid, started))
+    process_start_time(&process.process_start_time).map(|started| (process.pid, started))
 }
 
 fn correlation_id(process: &EspProcessObservation) -> String {
     let (pid, started) =
         process_identity_key(process).expect("correlated process has a validated identity");
-    format!(
-        "installer|{}|{}",
-        pid,
-        escape_component(&started.to_rfc3339_opts(SecondsFormat::AutoSi, true))
-    )
+    let text = started.utc_string();
+    format!("installer|{}|{}", pid, escape_component(&text))
 }
 
 fn message_mentions_pid(message: &str, pid: u32) -> bool {
@@ -1122,4 +1136,28 @@ fn nonempty_path(value: String) -> Option<String> {
 
 fn escape_component(value: &str) -> String {
     value.replace('%', "%25").replace('|', "%7C")
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::*;
+
+    #[test]
+    fn leap_second_follows_every_fraction_of_second_59() {
+        let before = RecordedInstant::parse("2016-12-31T23:59:59.999Z").unwrap();
+        let leap = RecordedInstant::parse("2016-12-31T23:59:60.001Z").unwrap();
+        let after = RecordedInstant::parse("2017-01-01T00:00:00Z").unwrap();
+        assert!(before < leap && leap < after);
+        assert_eq!(leap.duration_since(before).as_millis(), 2);
+        assert_eq!(after.duration_since(leap).as_millis(), 999);
+        assert_eq!(leap.utc_string(), "2016-12-31T23:59:60.001Z");
+        assert_eq!(
+            lower_slop_bound(leap).utc_string(),
+            "2016-12-31T23:58:00.001Z"
+        );
+        assert_eq!(
+            upper_slop_bound(leap).utc_string(),
+            "2017-01-01T00:01:59.001Z"
+        );
+    }
 }

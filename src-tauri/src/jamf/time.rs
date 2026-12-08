@@ -1,6 +1,10 @@
 //! Timestamp normalization for the JAMF log parsers.
 
-use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
+use jiff::{
+    civil::DateTime,
+    tz::{AmbiguousOffset, Offset, TimeZone},
+    Timestamp,
+};
 
 /// Resolves a naive local timestamp to a UTC instant.
 ///
@@ -17,44 +21,31 @@ use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
 /// * **Nonexistent** (the skipped hour when DST begins): the clock time never
 ///   occurred locally, so fall back to interpreting it as UTC rather than
 ///   inventing a nearby instant and silently misreporting it.
-pub fn local_naive_to_utc(naive: NaiveDateTime) -> DateTime<Utc> {
-    match chrono::Local.from_local_datetime(&naive) {
-        LocalResult::Single(dt) => dt.with_timezone(&Utc),
-        LocalResult::Ambiguous(earliest, _) => earliest.with_timezone(&Utc),
-        LocalResult::None => Utc.from_utc_datetime(&naive),
+pub fn local_naive_to_utc(naive: DateTime) -> Option<Timestamp> {
+    let local = TimeZone::system().to_ambiguous_timestamp(naive);
+    match local.offset() {
+        AmbiguousOffset::Gap { .. } => Offset::UTC.to_timestamp(naive).ok(),
+        _ => local.earlier().ok(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{NaiveDate, Offset};
+    use jiff::civil::date;
 
     #[test]
     fn converts_using_the_host_offset() {
-        let naive = NaiveDate::from_ymd_opt(2026, 4, 29)
-            .unwrap()
-            .and_hms_opt(13, 23, 4)
-            .unwrap();
-        let utc = local_naive_to_utc(naive);
-
-        // Whatever zone the test host is in, the result must differ from the
-        // naive value by exactly that zone's offset at that instant.
-        let offset = chrono::Local
-            .offset_from_local_datetime(&naive)
-            .earliest()
-            .expect("host offset")
-            .fix()
-            .local_minus_utc();
-        let expected = Utc.from_utc_datetime(&naive) - chrono::Duration::seconds(offset as i64);
-        assert_eq!(utc, expected);
+        let naive = date(2026, 4, 29).at(13, 23, 4, 0);
+        let expected = naive.to_zoned(TimeZone::system()).unwrap().timestamp();
+        assert_eq!(local_naive_to_utc(naive), Some(expected));
     }
 
     #[test]
     fn is_monotonic_across_ordered_input() {
-        let day = NaiveDate::from_ymd_opt(2026, 7, 30).unwrap();
-        let a = local_naive_to_utc(day.and_hms_opt(1, 0, 0).unwrap());
-        let b = local_naive_to_utc(day.and_hms_opt(2, 0, 0).unwrap());
+        let day = date(2026, 7, 30);
+        let a = local_naive_to_utc(day.at(1, 0, 0, 0)).unwrap();
+        let b = local_naive_to_utc(day.at(2, 0, 0, 0)).unwrap();
         assert!(a < b, "{a} should precede {b}");
     }
 }

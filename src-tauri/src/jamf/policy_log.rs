@@ -2,7 +2,12 @@ use std::fs;
 use std::io::BufReader;
 use std::path::Path;
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
+use cmtraceopen_parser::timestamp::EvidenceTimestamp;
+use jiff::{
+    civil::{Date, Time},
+    tz::Offset,
+    SignedDuration, Timestamp,
+};
 use regex::Regex;
 
 use crate::error::AppError;
@@ -61,26 +66,28 @@ pub fn parse_policy_log_impl(path: &Path) -> Result<JamfPolicyLogResult, AppErro
     })
 }
 
-fn reference_year_for(path: &Path) -> i32 {
+fn reference_year_for(path: &Path) -> i16 {
     fs::metadata(path)
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .and_then(|d| Utc.timestamp_opt(d.as_secs() as i64, 0).single())
-        .map(|dt| dt.year())
-        .unwrap_or_else(|| Utc::now().year())
+        .and_then(|d| Timestamp::from_second(d.as_secs().try_into().ok()?).ok())
+        .unwrap_or_else(Timestamp::now)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .year()
 }
 
 /// Returns the event plus the emitting `jamf` PID, which is not part of the
 /// wire type but identifies the invocation an event belongs to.
-fn parse_line(line: &str, offset: u64, year: i32) -> Option<(JamfPolicyEvent, u32)> {
+fn parse_line(line: &str, offset: u64, year: i16) -> Option<(JamfPolicyEvent, u32)> {
     let caps = line_regex().captures(line)?;
     let mon = month_to_num(caps.name("mon")?.as_str())?;
-    let day: u32 = caps.name("day")?.as_str().parse().ok()?;
-    let time = NaiveTime::parse_from_str(caps.name("time")?.as_str(), "%H:%M:%S").ok()?;
-    let date = NaiveDate::from_ymd_opt(year, mon, day)?;
-    let dt = NaiveDateTime::new(date, time);
-    let ts = local_naive_to_utc(dt);
+    let day: i8 = caps.name("day")?.as_str().parse().ok()?;
+    let clock = caps.name("time")?.as_str();
+    let time = Time::strptime("%H:%M:%S", clock).ok()?;
+    let date = Date::new(year, mon, day).ok()?;
+    let dt = date.to_datetime(time);
+    let ts = EvidenceTimestamp::new(local_naive_to_utc(dt)?, clock.get(6..8) == Some("60"));
     let pid: u32 = caps.name("pid")?.as_str().parse().ok()?;
 
     let msg = caps.name("msg")?.as_str();
@@ -134,7 +141,7 @@ fn compute_durations(events: &mut [JamfPolicyEvent], pids: &[u32]) {
             }
             // PIDs are recycled. Without a bound, a policy could be paired with
             // an unrelated invocation weeks later and report a duration of days.
-            if later.timestamp - start > MAX_INVOCATION {
+            if later.timestamp.duration_since(start) > MAX_INVOCATION {
                 break;
             }
             end = Some(later.timestamp);
@@ -144,7 +151,7 @@ fn compute_durations(events: &mut [JamfPolicyEvent], pids: &[u32]) {
             }
         }
 
-        durations[i] = end.and_then(|e| (e - start).num_milliseconds().try_into().ok());
+        durations[i] = end.and_then(|e| e.duration_since(start).as_millis().try_into().ok());
     }
 
     for (event, duration) in events.iter_mut().zip(durations) {
@@ -156,13 +163,13 @@ fn compute_durations(events: &mut [JamfPolicyEvent], pids: &[u32]) {
 /// run for a long time — an hour-plus inventory run appears in real logs — but
 /// beyond this a shared PID is far likelier to be a recycled one than a single
 /// process still working.
-const MAX_INVOCATION: chrono::TimeDelta = chrono::TimeDelta::hours(12);
+const MAX_INVOCATION: SignedDuration = SignedDuration::from_hours(12);
 
 fn is_policy_execution(event: &JamfPolicyEvent) -> bool {
     matches!(&event.trigger, JamfPolicyTrigger::Other(kind) if kind == "execute")
 }
 
-fn month_to_num(s: &str) -> Option<u32> {
+fn month_to_num(s: &str) -> Option<i8> {
     Some(match s {
         "Jan" => 1,
         "Feb" => 2,
@@ -318,18 +325,22 @@ fn fix_year_wrap(events: &mut [JamfPolicyEvent]) {
     for i in (0..events.len() - 1).rev() {
         if events[i].timestamp > events[i + 1].timestamp {
             let prior = events[i].timestamp;
-            let new_ts: DateTime<Utc> = Utc
-                .with_ymd_and_hms(
-                    prior.year() - 1,
-                    prior.month(),
-                    prior.day(),
-                    prior.hour(),
-                    prior.minute(),
-                    prior.second(),
-                )
-                .single()
-                .unwrap_or(prior);
-            events[i].timestamp = new_ts;
+            let civil = Offset::UTC.to_datetime(prior.instant());
+            if let Ok(date) = Date::new(civil.year() - 1, civil.month(), civil.day()) {
+                if let Ok(timestamp) = Offset::UTC.to_timestamp(date.to_datetime(civil.time())) {
+                    events[i].timestamp = EvidenceTimestamp::new(timestamp, prior.is_leap_second());
+                }
+            }
         }
     }
+}
+
+#[test]
+fn keeps_leap_marker_from_the_log_clock() {
+    let timestamp = parse_line("Sat Dec 31 23:59:60 TEST jamf[42]: example", 0, 2016)
+        .unwrap()
+        .0
+        .timestamp;
+    assert!(timestamp.is_leap_second());
+    assert!(timestamp.to_string().ends_with(":60Z"));
 }

@@ -1,4 +1,4 @@
-use chrono::{DateTime, FixedOffset, NaiveDateTime, SecondsFormat, TimeZone, Utc};
+use jiff::{civil::DateTime, tz::Offset};
 use thiserror::Error;
 
 use super::models::{
@@ -174,16 +174,19 @@ pub fn decode_oobe_config(raw_mask: u64) -> EspOobeConfig {
 }
 
 pub fn normalize_timestamp(raw: &str, explicit_local_offset: Option<&str>) -> EspTimestamp {
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(raw) {
+    if let Ok(parsed) = crate::timestamp::parse_rfc3339_zoned(raw) {
         let is_utc_text = raw.ends_with('Z') || raw.ends_with('z');
         return EspTimestamp {
             raw_text: raw.to_string(),
             original_offset: Some(if is_utc_text {
                 "Z".to_string()
             } else {
-                parsed.offset().to_string()
+                parsed.strftime("%:z").to_string()
             }),
-            normalized_utc: Some(format_utc(parsed.with_timezone(&Utc))),
+            normalized_utc: Some(crate::timestamp::utc_string_with_leap(
+                parsed.timestamp(),
+                raw.get(17..19) == Some("60"),
+            )),
             kind: if is_utc_text {
                 EspTimestampKind::Utc
             } else {
@@ -201,14 +204,21 @@ pub fn normalize_timestamp(raw: &str, explicit_local_offset: Option<&str>) -> Es
     let Some(offset) = parse_fixed_offset(offset_text) else {
         return unresolved_timestamp(raw, EspTimestampKind::Invalid, Some(offset_text));
     };
-    let Some(with_offset) = offset.from_local_datetime(&naive).single() else {
+    let Ok(with_offset) = offset.to_timestamp(naive) else {
         return unresolved_timestamp(raw, EspTimestampKind::Invalid, Some(offset_text));
     };
 
     EspTimestamp {
         raw_text: raw.to_string(),
-        original_offset: Some(offset.to_string()),
-        normalized_utc: Some(format_utc(with_offset.with_timezone(&Utc))),
+        original_offset: Some(if offset == Offset::UTC {
+            "+00:00".to_string()
+        } else {
+            offset_text.to_string()
+        }),
+        normalized_utc: Some(crate::timestamp::utc_string_with_leap(
+            with_offset,
+            raw.rsplit(':').next().and_then(|sec| sec.split('.').next()) == Some("60"),
+        )),
         kind: EspTimestampKind::Local,
     }
 }
@@ -300,19 +310,33 @@ fn is_guid_window(window: &[u8]) -> bool {
     })
 }
 
-fn parse_naive_timestamp(raw: &str) -> Option<NaiveDateTime> {
+fn parse_naive_timestamp(raw: &str) -> Option<DateTime> {
+    // Parse the fraction separately so source precision beyond nanoseconds is truncated.
+    let (clock, nanos) = if let Some((clock, fraction)) = raw.split_once('.') {
+        if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let digits = &fraction[..fraction.len().min(9)];
+        (
+            clock,
+            digits.parse::<i32>().ok()? * 10_i32.pow(9 - digits.len() as u32),
+        )
+    } else {
+        (raw, 0)
+    };
     [
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%m/%d/%Y %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%m/%d/%Y %H:%M:%S",
     ]
     .iter()
-    .find_map(|format| NaiveDateTime::parse_from_str(raw, format).ok())
+    .find_map(|format| DateTime::strptime(format, clock).ok())
+    .and_then(|dt| dt.with().subsec_nanosecond(nanos).build().ok())
 }
 
-fn parse_fixed_offset(raw: &str) -> Option<FixedOffset> {
+fn parse_fixed_offset(raw: &str) -> Option<Offset> {
     if raw == "Z" || raw == "z" {
-        return FixedOffset::east_opt(0);
+        return Some(Offset::UTC);
     }
     let bytes = raw.as_bytes();
     if bytes.len() != 6 || bytes[3] != b':' {
@@ -328,7 +352,7 @@ fn parse_fixed_offset(raw: &str) -> Option<FixedOffset> {
     if hours > 23 || minutes > 59 {
         return None;
     }
-    FixedOffset::east_opt(sign * (hours * 3600 + minutes * 60))
+    Offset::from_seconds(sign * (hours * 3600 + minutes * 60)).ok()
 }
 
 fn decimal_pair(first: u8, second: u8) -> Option<i32> {
@@ -336,13 +360,6 @@ fn decimal_pair(first: u8, second: u8) -> Option<i32> {
         return None;
     }
     Some(i32::from(first - b'0') * 10 + i32::from(second - b'0'))
-}
-
-fn format_utc(value: DateTime<Utc>) -> String {
-    // AutoSi is the single canonical `normalized_utc` serialization across the
-    // ESP pipeline (mirrored by reducer.rs and correlation.rs) so that equal
-    // instants always render to byte-identical RFC 3339 strings.
-    value.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 fn unresolved_timestamp(

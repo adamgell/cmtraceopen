@@ -76,6 +76,14 @@ fn security_lockfile_has_patched_rustls_for_any_platform() {
 }
 
 #[test]
+fn security_lockfile_has_no_chrono() {
+    assert!(
+        locked_versions("chrono").is_empty(),
+        "RUSTSEC-2026-0543: Chrono remains in the workspace lockfile"
+    );
+}
+
+#[test]
 fn linux_single_instance_uses_the_maintained_zbus_family() {
     let versions = locked_versions("zbus");
     assert!(!versions.is_empty(), "Linux single-instance requires D-Bus");
