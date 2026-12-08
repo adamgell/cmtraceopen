@@ -136,8 +136,10 @@ export function getLogSourcePath(source: LogSource): string {
   return source.path;
 }
 
-async function stopCurrentTailIfNeeded(nextFilePath: string | null): Promise<void> {
-  const state = useLogStore.getState();
+async function stopCurrentTailIfNeeded(
+  nextFilePath: string | null,
+  state = useLogStore.getState(),
+): Promise<void> {
   const mode = getTailSourceOpenMode(state);
   const currentWatches = mode === "aggregate-folder"
     ? state.aggregateFiles.map(file => ({
@@ -1244,10 +1246,6 @@ export async function loadLogSource(
       if (!isCurrentTabSwitch(loadGeneration)) {
         return null;
       }
-      if (!preserveViewer) await stopCurrentTailIfNeeded(source.path);
-      if (!isCurrentTabSwitch(loadGeneration)) {
-        return null;
-      }
       const result = await openLogSourceFile(source);
       if (!isCurrentTabSwitch(loadGeneration)) {
         return null;
@@ -1264,6 +1262,10 @@ export async function loadLogSource(
       }
       state.setSourceEntries([]);
       state.setBundleMetadata(null);
+      if (!preserveViewer) {
+        await stopCurrentTailIfNeeded(result.filePath, state);
+        if (!isCurrentTabSwitch(loadGeneration)) return null;
+      }
 
       return {
         source,
@@ -1333,26 +1335,24 @@ export async function loadLogSource(
       if (!isCurrentTabSwitch(loadGeneration)) {
         return null;
       }
-      await stopCurrentTailIfNeeded(source.defaultPath);
-      if (!isCurrentTabSwitch(loadGeneration)) {
-        return null;
-      }
       const result = await openLogSourceFile(source);
       if (!isCurrentTabSwitch(loadGeneration)) {
         return null;
       }
 
-      state.setSourceEntries([]);
-      state.setBundleMetadata(null);
       const applied = await applyParseResultToStore(
         source,
         result.filePath,
         result,
         loadGeneration,
       );
-      if (!applied) {
+      if (!applied || !isCurrentTabSwitch(loadGeneration)) {
         return null;
       }
+      state.setSourceEntries([]);
+      state.setBundleMetadata(null);
+      await stopCurrentTailIfNeeded(result.filePath, state);
+      if (!isCurrentTabSwitch(loadGeneration)) return null;
 
       return {
         source,
