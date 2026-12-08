@@ -18,7 +18,7 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
 use crate::intune::enrollment::windows::esp::{
-    process_start_instant, EspTimestamp, EspTimestampKind,
+    normalized_process_start, EspTimestamp, EspTimestampKind,
 };
 use crate::models::log_entry::{LogEntry, Severity};
 
@@ -486,13 +486,7 @@ fn validated_process_start(value: Option<&str>) -> Option<String> {
         normalized_utc: None,
         kind,
     };
-    let seconds = if is_wmi {
-        raw.get(12..14)
-    } else {
-        raw.get(17..19)
-    };
-    process_start_instant(&timestamp)
-        .map(|instant| crate::timestamp::utc_string_with_leap(instant, seconds == Some("60")))
+    normalized_process_start(&timestamp)
 }
 
 fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObservation {

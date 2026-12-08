@@ -14,11 +14,15 @@ pub struct EvidenceTimestamp {
 }
 
 impl EvidenceTimestamp {
-    pub fn new(instant: Timestamp, leap_second: bool) -> Self {
-        Self {
+    /// Construct an evidence instant when its leap marker matches the UTC second.
+    pub fn new(instant: Timestamp, leap_second: bool) -> Option<Self> {
+        if leap_second && epoch_seconds(instant).rem_euclid(60) != 59 {
+            return None;
+        }
+        Some(Self {
             instant,
             leap_second,
-        }
+        })
     }
 
     pub fn instant(self) -> Timestamp {
@@ -49,7 +53,10 @@ impl EvidenceTimestamp {
 
 impl From<Timestamp> for EvidenceTimestamp {
     fn from(instant: Timestamp) -> Self {
-        Self::new(instant, false)
+        Self {
+            instant,
+            leap_second: false,
+        }
     }
 }
 
@@ -83,7 +90,8 @@ impl<'de> Deserialize<'de> for EvidenceTimestamp {
         let text = String::deserialize(deserializer)?;
         let (instant, leap_second) =
             parse_legacy_json_timestamp(&text).map_err(serde::de::Error::custom)?;
-        Ok(Self::new(instant, leap_second))
+        Self::new(instant, leap_second)
+            .ok_or_else(|| serde::de::Error::custom("leap marker requires UTC second 59"))
     }
 }
 

@@ -87,3 +87,19 @@ fn leap_seconds_survive_public_capture_analysis_and_json_round_trip() {
         serde_json::from_value(json.clone()).unwrap();
     assert_eq!(serde_json::to_value(restored).unwrap(), json);
 }
+
+#[test]
+fn evidence_rejects_a_leap_marker_on_the_wrong_utc_second() {
+    use cmtraceopen_parser::timestamp::EvidenceTimestamp;
+
+    let midnight: Timestamp = "2017-01-01T00:00:00Z".parse().unwrap();
+    assert!(EvidenceTimestamp::new(midnight, true).is_none());
+    let second_59: Timestamp = "1969-12-31T23:59:59.120Z".parse().unwrap();
+    let leap = EvidenceTimestamp::new(second_59, true).unwrap();
+    let json = serde_json::to_string(&leap).unwrap();
+    assert_eq!(json, r#""1969-12-31T23:59:60.120Z""#);
+    assert_eq!(
+        serde_json::from_str::<EvidenceTimestamp>(&json).unwrap(),
+        leap
+    );
+}

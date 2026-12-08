@@ -3776,9 +3776,8 @@ fn normalize_embedded_timestamp(raw: &str) -> EspTimestamp {
                 return EspTimestamp {
                     raw_text: raw.to_string(),
                     original_offset: Some("Z".to_string()),
-                    // Standardize on AutoSi like every other `normalized_utc`
-                    // producer (see normalize.rs::format_utc) so equal instants
-                    // serialize to identical strings regardless of source.
+                    // Use the shared UTC format so equal source times have
+                    // identical normalized strings.
                     normalized_utc: Some(crate::timestamp::utc_string(timestamp)),
                     kind: EspTimestampKind::Utc,
                 };

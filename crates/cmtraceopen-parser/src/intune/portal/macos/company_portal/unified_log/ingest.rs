@@ -733,7 +733,12 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
     }
 
     for format in ["%Y-%m-%d %H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%.f%z"] {
-        if let Ok(parsed) = Zoned::strptime(format, trimmed) {
+        // Portal offsets have minute precision. Jiff also parses seconds,
+        // which the reported offset and UTC leap marker cannot represent.
+        if let Some(parsed) = Zoned::strptime(format, trimmed)
+            .ok()
+            .filter(|parsed| parsed.offset().seconds() % 60 == 0)
+        {
             return from_offset_datetime(raw, parsed);
         }
     }
@@ -762,6 +767,15 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
 }
 
 fn from_offset_datetime(raw: &str, parsed: Zoned) -> PortalTimestamp {
+    let leap_second = raw
+        .trim()
+        .split_once(|c: char| c.is_whitespace() || matches!(c, 'T' | 't'))
+        .and_then(|(_, time)| {
+            time.trim_start()
+                .split(['.', '+', '-', '\u{2212}', 'Z', 'z'])
+                .next()
+        })
+        .is_some_and(crate::timestamp::clock_has_leap_second);
     let offset_seconds = parsed.offset().seconds();
     let kind = if offset_seconds == 0 {
         PortalTimestampKind::Utc
@@ -773,7 +787,7 @@ fn from_offset_datetime(raw: &str, parsed: Zoned) -> PortalTimestamp {
         original_offset: Some(format_offset(offset_seconds)),
         normalized_utc: Some(crate::timestamp::utc_string_with_precision(
             parsed.timestamp(),
-            raw.trim().get(17..19) == Some("60"),
+            leap_second,
             6,
         )),
         kind,

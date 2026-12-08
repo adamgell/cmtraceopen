@@ -162,6 +162,45 @@ fn supported_records_parse_identically_from_ndjson_and_json() {
         .all(|e| e.confidence == PortalEvidenceConfidence::Exact));
 }
 
+#[test]
+fn leap_second_survives_the_unified_log_date_time_separator() {
+    for raw in [
+        "2016-12-31 23:59:60.120000+0000",
+        "2016-12-31  23:59:60.120000+0000",
+    ] {
+        let input = SUPPORTED_NDJSON.replacen(
+            r#""timestamp":"2026-07-15 07:00:00.100000-0500""#,
+            &format!(r#""timestamp":"{raw}""#),
+            1,
+        );
+        let capture = parse_capture(&input);
+        let timestamp = &capture.records[0].timestamp;
+        assert_eq!(timestamp.raw_text, raw);
+        assert_eq!(timestamp.kind, PortalTimestampKind::Utc);
+        assert_eq!(timestamp.original_offset.as_deref(), Some("Z"));
+        assert_eq!(
+            timestamp.normalized_utc.as_deref(),
+            Some("2016-12-31T23:59:60.120000Z"),
+            "source timestamp {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn offset_seconds_do_not_manufacture_a_normalized_leap_second() {
+    let raw = "2016-12-31  23:59:60.120000+000030";
+    let input = SUPPORTED_NDJSON.replacen(
+        r#""timestamp":"2026-07-15 07:00:00.100000-0500""#,
+        &format!(r#""timestamp":"{raw}""#),
+        1,
+    );
+    let capture = parse_capture(&input);
+    let timestamp = &capture.records[0].timestamp;
+    assert_eq!(timestamp.raw_text, raw);
+    assert_eq!(timestamp.kind, PortalTimestampKind::Invalid);
+    assert_eq!(timestamp.normalized_utc, None);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Information / warning / error / debug levels
 // ---------------------------------------------------------------------------

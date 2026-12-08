@@ -114,8 +114,8 @@ fn parse_line(line: &str) -> Option<TimelineEntry> {
     let naive = DateTime::strptime("%Y-%m-%d %H:%M:%S", timestamp_str).ok()?;
     let timestamp = EvidenceTimestamp::new(
         Offset::UTC.to_timestamp(naive).ok()?,
-        timestamp_str.get(17..19) == Some("60"),
-    );
+        cmtraceopen_parser::timestamp::clock_has_leap_second(timestamp_str),
+    )?;
 
     let source = parse_source(source_str);
     let level = parse_level(level_str);

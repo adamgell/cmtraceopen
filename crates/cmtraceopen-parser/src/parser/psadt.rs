@@ -70,8 +70,9 @@ fn parse_line(line: &str) -> Option<PsadtParsed> {
     let message = caps.get(5)?.as_str();
 
     let ndt = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S%.3f", ts_str).ok()?;
-    let leap_millis = i16::from(super::has_leap_second(ts_str)) * 1_000;
-    let timestamp = crate::parser::utc_millis(ndt) + i64::from(leap_millis);
+    let leap_second = super::has_leap_second(ts_str);
+    let timestamp = crate::parser::utc_millis(ndt) + i64::from(leap_second) * 1_000;
+    let display_second = if leap_second { 60 } else { ndt.second() };
 
     // Format display as MM-dd-yyyy HH:mm:ss.fff
     let timestamp_display = format!(
@@ -81,8 +82,8 @@ fn parse_line(line: &str) -> Option<PsadtParsed> {
         ndt.year(),
         ndt.hour(),
         ndt.minute(),
-        ndt.second(),
-        ndt.millisecond() + leap_millis
+        display_second,
+        ndt.millisecond()
     );
 
     Some(PsadtParsed {

@@ -26,11 +26,13 @@ impl PartialOrd for RecordedInstant {
 
 impl RecordedInstant {
     pub(crate) fn parse(raw: &str) -> Option<Self> {
-        let instant = crate::timestamp::parse_rfc3339(raw).ok()?;
-        Some(Self {
-            instant,
-            leap: raw.get(17..19) == Some("60"),
-        })
+        let (instant, leap) = crate::timestamp::parse_rfc3339_with_leap(raw).ok()?;
+        Some(Self { instant, leap })
+    }
+
+    pub(crate) fn parse_normalized_utc(raw: &str) -> Option<Self> {
+        let (instant, leap) = crate::timestamp::parse_normalized_utc_with_leap(raw).ok()?;
+        Some(Self { instant, leap })
     }
 
     pub(crate) fn duration_since(self, other: Self) -> SignedDuration {
