@@ -116,6 +116,7 @@ const DEFAULT_SIDEBAR_WIDTH = 300;
 
 export function ChannelPicker() {
   const tailMode = useEvtxStore((s) => s.tailMode);
+  const clearingSource = useEvtxStore((s) => s.clearingMachines.has(s.remoteMachine));
   const startLiveTail = useEvtxStore((s) => s.startLiveTail);
   const stopLiveTail = useEvtxStore((s) => s.stopLiveTail);
   const clearChannel = useEvtxStore((s) => s.clearChannel);
@@ -343,7 +344,7 @@ export function ChannelPicker() {
               <Button
                 size="small"
                 appearance="subtle"
-                disabled={isLoading}
+                disabled={isLoading || clearingSource}
                 onClick={refreshLoadedChannels}
                 title="Reload all loaded channels"
                 style={{ fontSize: `${metrics.fontSize}px` }}
@@ -358,7 +359,7 @@ export function ChannelPicker() {
                 <Button
                   size="small"
                   appearance={tailMode ? "secondary" : "subtle"}
-                  disabled={isLoading || clearingChannel !== null}
+                  disabled={isLoading || clearingSource}
                   onClick={() => {
                     void (tailMode ? stopLiveTail() : startLiveTail());
                   }}
@@ -380,7 +381,7 @@ export function ChannelPicker() {
                   ref={clearSelectRef}
                   aria-label="Channel to clear"
                   value={clearTarget ?? ""}
-                  disabled={clearingChannel !== null}
+                  disabled={clearingSource}
                   onChange={(_, data) => {
                     const channel = data.value || null;
                     clearTargetRef.current = channel;
@@ -397,7 +398,7 @@ export function ChannelPicker() {
                   ))}
                 </Select>
                 <Button
-                  disabled={!clearTarget || isLoading || clearingChannel !== null}
+                  disabled={!clearTarget || isLoading || clearingSource}
                   onClick={() => {
                     if (!clearTarget) return;
                     clearDialogSubmittedRef.current = false;

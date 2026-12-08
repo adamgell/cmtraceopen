@@ -419,7 +419,6 @@ let activeTailRequestId: string | null = null;
 let activeTailSourceRequestId: string | null = null;
 let activeTailChannels = new Set<string>();
 const pendingTailStarts = new Map<string, Set<string>>();
-const pendingChannelClears = new Set<string>();
 const pendingTailStopsByRequest = new Set<string>();
 
 function resolveTailStart(requestId: string, channel: string): void {
@@ -769,6 +768,7 @@ loadGeneration: number;
   tailMode: EvtxLiveMode | null;
   tailRequestId: string | null;
   tailChannels: Set<string>;
+  clearingMachines: Set<string | null>;
   tailCoverageGaps: string[];
   supersedePendingLoad: () => number;
   parseFiles: (paths: string[]) => Promise<void>;
@@ -779,7 +779,7 @@ loadGeneration: number;
   queryChannels: (channels: string[], maxEvents?: number) => Promise<void>;
   loadSelectedChannels: () => Promise<void>;
   refreshLoadedChannels: () => Promise<void>;
-  startLiveTail: (options?: { preserveCoverage?: boolean }) => Promise<EvtxTailStatus[]>;
+  startLiveTail: () => Promise<EvtxTailStatus[]>;
   stopLiveTail: () => Promise<void>;
   clearChannel: (channel: string, confirmed: boolean) => Promise<EvtxClearStatusResult>;
   setLoadError: (error: string | null) => void;
@@ -891,7 +891,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     queueMicrotask(() => {
       refreshScheduled = false;
       const state = get();
-      if (state.isLoading) return;
+      if (state.isLoading || state.clearingMachines.has(state.remoteMachine)) return;
       if (state.sourceMode === "live" && state.loadedChannels.size > 0) {
         refreshRequested = false;
         void state.refreshLoadedChannels();
@@ -904,6 +904,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   return ({
   records: [],
   remoteMachine: null,
+  clearingMachines: new Set<string | null>(),
   channels: [],
   sourceMode: null,
   sourcePaths: [],
@@ -1540,6 +1541,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
   refreshLoadedChannels: async () => {
     const state = get();
+    if (state.sourceMode === "live" && state.clearingMachines.has(state.remoteMachine)) return;
     const loaded = [...state.loadedChannels];
     if (loaded.length === 0) return;
     const requestId = beginRequest();
@@ -1702,13 +1704,13 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     });
     if (refreshRequested) refreshBeforeLoad();
   },
-  startLiveTail: async ({ preserveCoverage = false } = {}) => {
+  startLiveTail: async () => {
     const state = get();
-    if (state.sourceMode !== "live" || pendingChannelClears.has(activeRequestId)) return [];
+    if (state.sourceMode !== "live" || state.clearingMachines.has(state.remoteMachine)) return [];
     const channels = [...state.loadedChannels];
     if (channels.length === 0) return [];
     tailStopGapOwners.clear();
-    if (!preserveCoverage) set({ tailCoverageGaps: [] });
+    set({ tailCoverageGaps: [] });
 
     const sourceRequestId = activeRequestId;
     const filterSnapshot = snapshotFilterInputs(
@@ -1783,7 +1785,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const state = get();
     const requestId = state.tailRequestId;
     const sourceRequestId = activeRequestId;
-    if (!requestId || pendingChannelClears.has(sourceRequestId) || pendingTailStopsByRequest.has(requestId)) return;
+    if (!requestId || state.clearingMachines.has(state.remoteMachine) || pendingTailStopsByRequest.has(requestId)) return;
     const channels = [...state.tailChannels];
     const sequenceSnapshots = new Map(
       channels.map((channel) => {
@@ -1895,13 +1897,17 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
 
   clearChannel: async (channel, confirmed) => {
     const state = get();
+    const machine = state.remoteMachine;
     const requestId = state.tailRequestId;
     const sourceRequestId = activeRequestId;
     const wasTailing = requestId !== null && state.tailChannels.has(channel);
+    if (activeTailRequestId !== null && pendingTailStarts.has(activeTailRequestId)) {
+      return { status: "unavailable", detail: "Wait for Live Tail to finish starting before clearing a channel." };
+    }
     if (requestId !== null && pendingTailStopsByRequest.has(requestId)) {
       return { status: "unavailable", detail: "Wait for Live Tail to finish stopping before clearing a channel." };
     }
-    if (pendingChannelClears.has(sourceRequestId)) {
+    if (state.clearingMachines.has(machine)) {
       return { status: "unavailable", detail: `${channel}: a clear is already in progress` };
     }
     const ownsClearTail = () =>
@@ -1910,7 +1916,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       (requestId === null
         ? activeTailRequestId === null
         : activeTailRequestId === requestId && activeTailSourceRequestId === sourceRequestId);
-    pendingChannelClears.add(sourceRequestId);
+    set((current) => ({ clearingMachines: new Set([...current.clearingMachines, machine]) }));
     let completion: { result: EvtxClearStatusResult } | { error: unknown };
     try {
       if (wasTailing) {
@@ -1947,24 +1953,25 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             detail: `${channel}: live tail stop failed (${outcome.error})`,
           };
         }
-        if (outcome.status && isLatestTailStop(outcome)) {
+        const status = outcome.status;
+        if (status && isLatestTailStop(outcome)) {
           const missingSequences = Array.from(
-            { length: outcome.status.nextSequence },
+            { length: status.nextSequence },
             (_, sequence) =>
               received.has(sequence)
                 ? null
-                : `${outcome.status!.channel}: live tail batch ${sequence} was not received`
+                : `${status.channel}: live tail batch ${sequence} was not received`
           ).filter((gap): gap is string => gap !== null);
           if (
             isCurrentRequest(sourceRequestId) &&
             get().tailRequestId === requestId &&
             activeTailRequestId === requestId &&
             activeTailSourceRequestId === sourceRequestId &&
-            (outcome.status.coverageGaps.length > 0 || missingSequences.length > 0)
+            (status.coverageGaps.length > 0 || missingSequences.length > 0)
           ) {
             set((current) => ({
               tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, [
-                ...outcome.status!.coverageGaps,
+                ...status.coverageGaps,
                 ...missingSequences,
               ]),
             }));
@@ -1979,13 +1986,18 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           detail: `${channel}: clear cancelled because the event-log source or live tail changed`,
         };
       }
-      completion = await clearEventLogChannel(channel, confirmed, get().remoteMachine).then(
+      completion = await clearEventLogChannel(channel, confirmed, machine).then(
         ({ result }) => ({ result }),
         (error: unknown) => ({ error }),
       );
       const currentAfterClear = get();
       const canMutateCurrentTail = ownsClearTail();
-      if ("result" in completion && completion.result.status === "cleared" && isCurrentRequest(sourceRequestId)) {
+      if (
+        "result" in completion &&
+        completion.result.status === "cleared" &&
+        currentAfterClear.remoteMachine === machine &&
+        (isCurrentRequest(sourceRequestId) || currentAfterClear.sourceMode === "live")
+      ) {
         const remainingTailChannels = new Set(
           [...currentAfterClear.tailChannels].filter((name) => name !== channel)
         );
@@ -2022,13 +2034,52 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             tailChannels: remainingTailChannels,
           } : {}),
         }));
+      } else if (wasTailing && canMutateCurrentTail) {
+        pendingTailStarts.set(requestId, new Set([channel]));
+        activeTailChannels.add(channel);
+        let status: EvtxTailStatus | undefined;
+        let gaps: string[];
+        try {
+          status = await invoke<EvtxTailStatus>("evtx_start_tail", {
+            channel,
+            requestId,
+            filter: buildServerFilter(state.timeWindow, state.filterEventIds, state.filterLevels),
+            remoteMachine: state.remoteMachine,
+          });
+          gaps = status.coverageGaps;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          gaps = [`${channel}: live tail unavailable (${message})`];
+        } finally {
+          resolveTailStart(requestId, channel);
+        }
+        if (!ownsClearTail()) {
+          if (status?.active) cleanupStaleTailStart(requestId, sourceRequestId, [channel]);
+        } else if (status?.active) {
+          set((current) => ({
+            tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, gaps),
+          }));
+        } else {
+          activeTailChannels.delete(channel);
+          tailSequences.delete(tailSequenceKey(requestId, channel));
+          const remaining = new Set([...get().tailChannels].filter((name) => name !== channel));
+          if (remaining.size === 0) {
+            activeTailRequestId = null;
+            activeTailSourceRequestId = null;
+          }
+          set((current) => ({
+            tailChannels: remaining,
+            tailRequestId: remaining.size > 0 ? requestId : null,
+            tailMode: remaining.size > 0 ? current.tailMode : null,
+            tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, gaps),
+          }));
+        }
       }
     } finally {
-      pendingChannelClears.delete(sourceRequestId);
-    }
-    if (("error" in completion || completion.result.status !== "cleared") && wasTailing && ownsClearTail()) {
-      // Restore a watch stopped for this clear, retaining coverage from before the restart.
-      await get().startLiveTail({ preserveCoverage: true });
+      set((current) => ({
+        clearingMachines: new Set([...current.clearingMachines].filter((name) => name !== machine)),
+      }));
+      if (refreshRequested) refreshBeforeLoad();
     }
     if ("error" in completion) throw completion.error;
     return completion.result;
