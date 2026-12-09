@@ -187,10 +187,8 @@ jobs:
         run: cargo deny check
 
       - name: Security vulnerability audit
-        # cargo-audit reads Cargo.lock from the current directory (no
-        # workspace walk); run from the repo root where the lockfile now
-        # lives. Covers the full workspace: src-tauri + cmtraceopen-parser.
-        run: cargo audit
+        # Preserve registry advisory matching for the locally patched Tauri crate.
+        run: python3 .github/scripts/audit-cargo-lockfile.py
 
   msrv:
     name: Rust MSRV (1.89 / ${{ matrix.os }})
@@ -538,7 +536,7 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
-            libc6 libstdc++6 libfreetype6 \
+            libc6 libstdc++6 libexpat1 libfreetype6 \
             squashfs-tools python3-venv python3-apt
 
       - name: Install pinned AppImage inspection tools
