@@ -58,11 +58,19 @@ interface TimeBrushOptions<Plot> {
 const BRUSH_KEYS: readonly string[] = ["ArrowLeft", "ArrowRight", "Home", "End"];
 const RESIZE_EDGE_HIT_PX = 4;
 
-function resizeEdgeAt(event: PlotPointerEvent, range: RangeOnPlot | null): ResizeEdge | null {
-  if (range === null) return null;
+type PointerPosition = { x: number; width: number };
+
+function positionOnPlot(event: PlotPointerEvent): PointerPosition {
   const { left, width } = event.currentTarget.getBoundingClientRect();
-  if (width <= 0) return null;
-  const x = event.clientX - left;
+  return { x: event.clientX - left, width };
+}
+
+function resizeEdgeAt(
+  position: PointerPosition | null,
+  range: RangeOnPlot | null,
+): ResizeEdge | null {
+  if (position === null || position.width <= 0 || range === null) return null;
+  const { x, width } = position;
   const startDistance = range.clippedLeft ? Infinity : Math.abs(x - range.left * width);
   const endDistance = range.clippedRight ? Infinity : Math.abs(x - range.right * width);
   if (Math.min(startDistance, endDistance) > RESIZE_EDGE_HIT_PX) return null;
@@ -95,7 +103,7 @@ export function useTimeBrush<Plot>({
   const [keys, setKeys] = useState<BrushKeyState | null>(null);
   const [pointer, setPointer] = useState<PointerGesture | null>(null);
   const [frozen, setFrozen] = useState<Plot | null>(null);
-  const [hoverResizeEdge, setHoverResizeEdge] = useState(false);
+  const [hoverPosition, setHoverPosition] = useState<PointerPosition | null>(null);
   const pressRef = useRef(false);
   const captureRef = useRef<Capture | null>(null);
   const [previous, setPrevious] = useState({ busy, resetKey });
@@ -106,7 +114,7 @@ export function useTimeBrush<Plot>({
       setKeys(null);
       setPointer(null);
       setFrozen(null);
-      setHoverResizeEdge(false);
+      setHoverPosition(null);
     }
   }
 
@@ -159,7 +167,9 @@ export function useTimeBrush<Plot>({
     captureRef.current = { target, id: event.pointerId };
     setFrozen(view);
     const index = indexAt(event);
-    const edge = resizeAppliedRange ? resizeEdgeAt(event, appliedOnPlot) : null;
+    const position = resizeAppliedRange ? positionOnPlot(event) : null;
+    setHoverPosition(position);
+    const edge = resizeEdgeAt(position, appliedOnPlot);
     if (edge !== null && appliedOnPlot !== null && appliedSpan !== null && timeRange !== null) {
       setPointer({
         kind: "resize",
@@ -186,10 +196,9 @@ export function useTimeBrush<Plot>({
     if (!ready || (captureRef.current !== null && captureRef.current.id !== event.pointerId)) return;
     const index = indexAt(event);
     if (pointer === null || !click) onPointerHover(event, index);
-    if (pointer === null) {
-      if (resizeAppliedRange) setHoverResizeEdge(resizeEdgeAt(event, appliedOnPlot) !== null);
-      return;
-    }
+    if (resizeAppliedRange) setHoverPosition(positionOnPlot(event));
+    // Capture can be lost just before this event, while React still shows the previous draft.
+    if (pointer === null || captureRef.current === null) return;
     // A release outside the page may only be observable as a move with no buttons down.
     if (event.buttons === 0) {
       finishPointer(key?.anchor != null);
@@ -221,6 +230,7 @@ export function useTimeBrush<Plot>({
       click?.select(event, view);
       return;
     }
+    if (resizeAppliedRange) setHoverPosition(positionOnPlot(event));
     const index = indexAt(event);
     setKeys({ cursor: index, anchor: null });
     if (pointer.kind === "select") {
@@ -270,7 +280,7 @@ export function useTimeBrush<Plot>({
 
   return {
     timeRange, view, count, ready, cursor, focused, keyboardMode, dragging, resizing,
-    showResizeCursor: resizing || (!dragging && appliedOnPlot !== null && hoverResizeEdge),
+    showResizeCursor: resizing || (!dragging && resizeEdgeAt(hoverPosition, appliedOnPlot) !== null),
     appliedOnPlot, draftRange, draftOnPlot,
     // A draft replaces the applied wash so the two do not add together.
     shownRange: draftOnPlot ?? appliedOnPlot,
@@ -284,7 +294,7 @@ export function useTimeBrush<Plot>({
         if (captureRef.current !== null && captureRef.current.id !== event.pointerId) return;
         pressRef.current = false;
         clearHover();
-        setHoverResizeEdge(false);
+        setHoverPosition(null);
       },
       onKeyDown,
       onFocus() {
