@@ -179,7 +179,7 @@ pub(crate) fn parse_archive_batches<F>(
     providers: &RwLock<ProviderStore>,
     max_records: usize,
     mut emit: F,
-) -> Result<ArchiveParseResult, EvtxCoverageGap>
+) -> Result<ArchiveParseResult, Box<EvtxCoverageGap>>
 where
     F: FnMut(ArchiveMember) -> bool,
 {
@@ -200,7 +200,7 @@ where
     })?;
     if let Some(info) = directory_info {
         if info.member_count > MAX_ARCHIVE_MEMBERS as u64 {
-            return Err(EvtxCoverageGap::new(
+            return Err(Box::new(EvtxCoverageGap::new(
                 source.clone(),
                 EvtxCoverageGapKind::Limit,
                 format!(
@@ -208,7 +208,7 @@ where
                      archive was not opened",
                     info.member_count
                 ),
-            ));
+            )));
         }
         let file_len = file
             .metadata()
@@ -224,14 +224,14 @@ where
         if info.directory_size > MAX_ARCHIVE_CENTRAL_DIRECTORY_BYTES
             || directory_end.is_none_or(|end| end > file_len)
         {
-            return Err(EvtxCoverageGap::new(
+            return Err(Box::new(EvtxCoverageGap::new(
                 source.clone(),
                 EvtxCoverageGapKind::Limit,
                 format!(
                     "archive central directory exceeds {MAX_ARCHIVE_CENTRAL_DIRECTORY_BYTES} byte \
                      limit or lies outside the archive"
                 ),
-            ));
+            )));
         }
     }
     file.seek(SeekFrom::Start(0)).map_err(|error| {
@@ -690,7 +690,7 @@ where
                 );
                 gap.reason = format!("{} (sha256:{digest})", gap.reason);
                 result.parse_errors = result.parse_errors.saturating_add(1);
-                push_existing_gap(&mut result, gap);
+                push_existing_gap(&mut result, *gap);
             }
         }
     }
@@ -1153,7 +1153,7 @@ mod tests {
         maps: &RwLock<MapRegistry>,
         providers: &RwLock<super::super::provider_db::ProviderStore>,
         max_records: usize,
-    ) -> Result<(ArchiveParseResult, Vec<ArchiveMember>), EvtxCoverageGap> {
+    ) -> Result<(ArchiveParseResult, Vec<ArchiveMember>), Box<EvtxCoverageGap>> {
         let mut members = Vec::new();
         let parsed = parse_archive_batches(path, maps, providers, max_records, |member| {
             members.push(member);
