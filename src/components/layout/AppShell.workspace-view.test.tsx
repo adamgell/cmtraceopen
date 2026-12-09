@@ -1,7 +1,9 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as tauriCore from "@tauri-apps/api/core";
+import { StrictMode } from "react";
 import type { FilterClause } from "../dialogs/FilterDialog";
+import { deferred } from "../../test-utils/deferred";
 
 const logRenderer = vi.hoisted(() => ({ throws: false }));
 const diffRenderer = vi.hoisted(() => ({ throws: false }));
@@ -102,6 +104,53 @@ describe("AppShell workspace routing", () => {
 
     expect(useFilterStore.getState().filteredInput?.clauses).toBe(reapplied);
     expect(invoke.mock.calls.filter(([command]) => command === "apply_filter")).toHaveLength(2);
+  });
+
+  it("releases a pending filter when revisiting a completed source snapshot", async () => {
+    const firstFilter = deferred<number[]>();
+    const otherFilter = deferred<number[]>();
+    const refreshedOtherFilter = deferred<number[]>();
+    const responses = [firstFilter, otherFilter, refreshedOtherFilter];
+    let requests = 0;
+    vi.spyOn(tauriCore, "invoke").mockImplementation((command) => {
+      if (command !== "apply_filter") return Promise.resolve(undefined);
+      const response = responses[requests];
+      if (!response) throw new Error("Unexpected filter request");
+      requests += 1;
+      return response.promise;
+    });
+    const firstEntries = useLogStore.getState().entries;
+    const otherEntries: typeof firstEntries = [];
+    const clauses: FilterClause[] = [{ field: "Message", op: "Contains", value: "Policy" }];
+    useFilterStore.getState().setClauses(clauses);
+
+    await act(async () => { render(<StrictMode><AppShell /></StrictMode>); });
+    expect(requests).toBe(1);
+    await act(async () => firstFilter.resolve([]));
+    const completed = useFilterStore.getState();
+    expect(completed.filteredInput?.entries).toBe(firstEntries);
+
+    await act(async () => useLogStore.getState().setEntries(otherEntries));
+    expect(requests).toBe(2);
+    expect(useFilterStore.getState().isFiltering).toBe(true);
+
+    await act(async () => useLogStore.getState().setEntries(firstEntries));
+    expect(useFilterStore.getState().isFiltering).toBe(false);
+    expect(useFilterStore.getState().filteredInput).toBe(completed.filteredInput);
+    expect(useFilterStore.getState().filteredIds).toBe(completed.filteredIds);
+
+    await act(async () => useLogStore.getState().setEntries(otherEntries));
+    expect(requests).toBe(3);
+
+    await act(async () => otherFilter.resolve([8]));
+    expect(useFilterStore.getState().isFiltering).toBe(true);
+    expect(useFilterStore.getState().filteredInput).toBe(completed.filteredInput);
+    expect(useFilterStore.getState().filteredIds).toBe(completed.filteredIds);
+
+    await act(async () => refreshedOtherFilter.resolve([9]));
+    expect(useFilterStore.getState().isFiltering).toBe(false);
+    expect(useFilterStore.getState().filteredInput?.entries).toBe(otherEntries);
+    expect(useFilterStore.getState().filteredIds).toEqual(new Set([9]));
   });
 
   it("does not restore a filter from an IPC response that settles after Clear", async () => {
