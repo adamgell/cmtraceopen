@@ -105,6 +105,8 @@ export interface EvtxCoverageGap {
   source: string;
   kind: EvtxCoverageGapKind;
   reason: string;
+  /** Exact requested Windows channel when the native query could not read it. */
+  unreadChannel?: string;
   chunkId?: number;
   eventRecordId?: number;
   /** Exact decimal u64 identity when the JSON number is outside JavaScript's safe range. */

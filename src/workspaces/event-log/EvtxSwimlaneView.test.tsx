@@ -206,6 +206,41 @@ describe("EvtxSwimlaneView", () => {
     expect(container.querySelector("[data-evtx-swimlane-title]")).toHaveTextContent("Swimlanes by event ID");
   });
 
+  it("gives unread channels status rows with reasons and no event count", () => {
+    seed({
+      sourceMode: "live",
+      selectedChannels: new Set(["System", "Security", "Application"]),
+      coverageDetails: [
+        {
+          source: "Security",
+          kind: "accessDenied",
+          reason: "Access is denied.",
+          unreadChannel: "Security",
+        },
+        { source: "Application", kind: "file", reason: "Unrelated file error." },
+        { source: "Setup", kind: "file", reason: "Deselected channel.", unreadChannel: "Setup" },
+      ],
+    });
+    const records = [rec({ channel: "System", timestampEpoch: T0 })];
+    const { container, rerender } = render(<EvtxSwimlaneView records={records} loading={false} />);
+    expect(screen.queryByRole("list", { name: "Unread channels" })).toBeNull();
+    fireEvent.click(screen.getByRole("combobox", { name: "Lanes" }));
+    fireEvent.click(screen.getByRole("option", { name: "Channel" }));
+
+    const unread = screen.getByRole("list", { name: "Unread channels" });
+    expect(unread.children).toHaveLength(1);
+    expect(unread).toHaveTextContent("Security");
+    expect(unread).toHaveTextContent("Not read");
+    expect(unread).toHaveTextContent("Access is denied.");
+    expect(unread).not.toHaveTextContent("0 events");
+    expect(container.querySelectorAll("[data-evtx-lane-count]")).toHaveLength(1);
+
+    rerender(<EvtxSwimlaneView records={[]} loading={false} />);
+    expect(screen.getByRole("list", { name: "Unread channels" })).toHaveTextContent("Security");
+    rerender(<EvtxSwimlaneView records={[]} loading />);
+    expect(screen.queryByRole("list", { name: "Unread channels" })).toBeNull();
+  });
+
   it("starts on providers every time it is mounted: the choice is not remembered across views", () => {
     const first = render(<EvtxSwimlaneView records={sample()} loading={false} />);
     fireEvent.click(screen.getByRole("combobox", { name: "Lanes" }));

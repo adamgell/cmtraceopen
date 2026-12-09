@@ -184,6 +184,16 @@ const useStyles = makeStyles({
     overflow: "hidden",
   },
   text: { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" },
+  unreadLanes: { margin: 0, padding: 0, listStyleType: "none" },
+  unreadLane: {
+    display: "grid",
+    gridTemplateColumns: `${LABEL_WIDTH_PX}px minmax(0, 1fr)`,
+    alignItems: "center",
+    paddingBlock: "4px",
+    borderBottom: `1px solid ${tokens.colorNeutralStroke3}`,
+  },
+  unreadName: { overflowWrap: "anywhere", paddingRight: `${LABEL_PAD_PX}px` },
+  unreadReason: { overflowWrap: "anywhere", paddingInline: `${PLOT_INSET_PX}px` },
   plotArea: {
     flex: "1 1 auto",
     minWidth: 0,
@@ -416,6 +426,8 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   const structuredGaps = useEvtxStore((s) => s.coverageDetails);
   const tailGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const timeRange = useEvtxStore((s) => s.timeRange);
+  const sourceMode = useEvtxStore((s) => s.sourceMode);
+  const selectedChannels = useEvtxStore((s) => s.selectedChannels);
 
   // Component state, so it resets when the view is left (a view that is not kept alive unmounts):
   // spec 9 persists the view, panels, rail tab and sizes, and not this choice.
@@ -443,6 +455,18 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
     () => countCoverageGapMessages(legacyGaps, tailGaps, structuredGaps),
     [legacyGaps, tailGaps, structuredGaps],
   );
+
+  const unreadChannels = useMemo(() => {
+    const unread = new Map<string, Set<string>>();
+    if (field !== "channel" || sourceMode !== "live" || loading) return unread;
+    for (const { unreadChannel, reason } of structuredGaps) {
+      if (unreadChannel === undefined || !selectedChannels.has(unreadChannel)) continue;
+      const reasons = unread.get(unreadChannel) ?? new Set<string>();
+      reasons.add(reason);
+      unread.set(unreadChannel, reasons);
+    }
+    return unread;
+  }, [field, loading, selectedChannels, sourceMode, structuredGaps]);
 
   const fontSize = metrics.fontSize;
   const laneHeight = laneHeightFor(fontSize);
@@ -579,12 +603,15 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
     if (gapCount > 0) notes.push(describeCoverage(gapCount));
     if (ready && timeRange !== null && appliedOnPlot === null) notes.push(RANGE_OUTSIDE_NOTE);
   }
+  const emptyMessage = unreadChannels.size > 0
+    ? "No events available to chart."
+    : "No events to chart.";
   const message =
     loading || catchingUp
       ? "Loading events..."
       : scene.axis.domain === null
         ? shown.length === 0
-          ? "No events to chart."
+          ? emptyMessage
           : "No timestamped events to chart."
         : null;
 
@@ -1087,6 +1114,20 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
             </div>
           </div>
         </div>
+        {unreadChannels.size > 0 && (
+          <ul aria-label="Unread channels" className={styles.unreadLanes}>
+            {[...unreadChannels].map(([channel, reasons]) => (
+              <li key={channel} className={styles.unreadLane} style={{ minHeight: `${laneHeight}px` }}>
+                <span className={styles.unreadName} style={{ fontSize: `${namePx}px` }}>
+                  {channel}
+                </span>
+                <span className={styles.unreadReason} style={{ fontSize: `${countPx}px`, color: TEXT_COLOR }}>
+                  <strong>Not read</strong>{": "}{[...reasons].join(" ")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
 
       <div

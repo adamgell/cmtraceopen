@@ -111,6 +111,7 @@ describe("coverage gaps through the store", () => {
       coverageGaps: [],
       coverageDetails: [],
       sourceManifest: null,
+      remoteMachine: null,
       loadedChannels: new Set<string>(),
       selectedChannels: new Set<string>(),
     });
@@ -234,17 +235,69 @@ describe("coverage gaps through the store", () => {
     expect(useEvtxStore.getState().coverageGaps).toEqual([]);
   });
 
+  it.each(["accessDenied", "file"] as const)(
+    "identifies an unread channel only from its own zero-record %s gap",
+    async (kind) => {
+      const refusal = { source: "lab-host/Security", kind, reason: "Access is denied." };
+      const unrelated = { ...refusal, source: "another-host/Security" };
+      const deliveryError = { ...refusal, kind: "file", reason: "Batch delivery failed." };
+      useEvtxStore.setState({ remoteMachine: "lab-host" });
+      invoke.mockResolvedValueOnce({
+        ...result("Security", []),
+        coverageGaps: [
+          { ...refusal, unreadChannel: "Security" },
+          { ...unrelated, unreadChannel: "Security" },
+          deliveryError,
+        ],
+      });
+
+      await useEvtxStore.getState().queryChannels(["Security"]);
+
+      expect(useEvtxStore.getState().coverageDetails).toEqual([
+        { ...refusal, unreadChannel: "Security" },
+        unrelated,
+        deliveryError,
+      ]);
+
+      invoke.mockRejectedValueOnce(new Error("bridge disconnected"));
+      await useEvtxStore.getState().queryChannels(["Security"]);
+      expect(useEvtxStore.getState().coverageDetails).toContainEqual(refusal);
+      expect(useEvtxStore.getState().coverageDetails.every((gap) => !gap.unreadChannel)).toBe(true);
+
+      invoke.mockImplementationOnce(async () => {
+        emitBatch("Security", 0, [streamedRecord("Security")]);
+        emitTerminal("Security", 1, 1);
+        return {
+          records: [],
+          channels: [{ name: "Security", eventCount: 1, sourceType: "remote" }],
+          totalRecords: 1,
+          parseErrors: 1,
+          errorMessages: [],
+          coverageGaps: [{ ...refusal, unreadChannel: "Security" }],
+        };
+      });
+
+      await useEvtxStore.getState().queryChannels(["Security"]);
+
+      expect(useEvtxStore.getState().records).toHaveLength(1);
+      expect(useEvtxStore.getState().coverageDetails).toContainEqual(refusal);
+      expect(useEvtxStore.getState().coverageDetails.every((gap) => !gap.unreadChannel)).toBe(true);
+    },
+  );
+
   it("clears a failed channel gap after a clean retry", async () => {
     invoke.mockRejectedValueOnce(new Error("access denied"));
     await useEvtxStore.getState().queryChannels(["Application"]);
     expect(useEvtxStore.getState().coverageGaps).toContain(
       "Application: not read (access denied)"
     );
+    expect(useEvtxStore.getState().coverageDetails).toEqual([]);
 
     invoke.mockResolvedValueOnce(result("Application", []));
     await useEvtxStore.getState().queryChannels(["Application"]);
 
     expect(useEvtxStore.getState().coverageGaps).toEqual([]);
+    expect(useEvtxStore.getState().coverageDetails).toEqual([]);
   });
 
   it("matches structured coverage by exact case-insensitive basename boundaries", async () => {
@@ -314,6 +367,30 @@ describe("coverage gaps through the store", () => {
     expect(state.loadError).toContain("access denied");
     expect(state.isLoading).toBe(false);
   });
+  it("keeps a remote source visible when Windows reports its only channel unread", async () => {
+    useEvtxStore.setState({
+      sourceMode: "live",
+      remoteMachine: "lab-host",
+      channels: [{ name: "Security", eventCount: 1, sourceType: "live" }],
+      loadedChannels: new Set(["Security"]),
+      selectedChannels: new Set(["Security"]),
+    });
+    const refused = {
+      source: "lab-host/Security",
+      kind: "accessDenied",
+      reason: "Access is denied.",
+      unreadChannel: "Security",
+    };
+    invoke.mockResolvedValueOnce({ ...result("Security", []), coverageGaps: [refused] });
+
+    await useEvtxStore.getState().refreshLoadedChannels();
+
+    const state = useEvtxStore.getState();
+    expect(state.sourceMode).toBe("live");
+    expect(state.loadedChannels.size).toBe(0);
+    expect(state.coverageDetails).toEqual([refused]);
+  });
+
   it("exposes remote recovery after every refreshed channel is denied", async () => {
     useEvtxStore.setState({
       sourceMode: "live",

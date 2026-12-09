@@ -1272,7 +1272,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const remoteRefreshFailed =
       remoteMachine !== null &&
       loadedChannels.size === 0 &&
-      nextCoverageGaps.length > 0;
+      nextCoverageGaps.length > 0 &&
+      !reportedDetails.some((gap) => gap.unreadChannel !== undefined);
     clearVisibleRequestPublication(requestId);
     const endingSourceMode = remoteRefreshFailed ? null : finalState.sourceMode;
     set({
@@ -1646,7 +1647,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           remoteMachine !== null &&
           (availableCore.length === 0
             ? channels.length === 0
-            : finalState.loadedChannels.size === 0 && finalState.coverageGaps.length > 0);
+            : finalState.loadedChannels.size === 0 &&
+              finalState.coverageGaps.length > 0 &&
+              !finalState.coverageDetails.some((gap) => gap.unreadChannel !== undefined));
         const endingSourceMode = remoteQueryFailed ? null : "live";
         set({
           sourceMode: endingSourceMode,
@@ -1756,12 +1759,18 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
 
   queryChannels: async (channels, maxEvents, boundedChannels) => {
+    const retriedChannels = new Set(channels);
     const generation = get().loadGeneration + 1;
     const requestId = beginRequest();
     captureSelectedRecord(get().records, get().selectedRecordId);
     set({
       isLoading: true,
       loadError: null,
+      // Prior gaps remain evidence about the retained rows. Read status belongs to the new attempt.
+      coverageDetails: get().coverageDetails.map((gap) => {
+        const { unreadChannel, ...detail } = gap;
+        return unreadChannel !== undefined && retriedChannels.has(unreadChannel) ? detail : gap;
+      }),
       sourceManifest: null,
       archiveMembers: [],
       selectedRecordId: null,
@@ -2879,8 +2888,19 @@ function reconcileStreamedResult(
     // difference between a partial view and a view that claims to be whole.
     gaps.push(`${context}: newest ${cappedAt} events shown (the channel may hold more)`);
   }
+  const channelUnread =
+    records.length === 0 &&
+    streamed.missingSequences.length === 0 &&
+    !recordShortfall &&
+    result.channels.some((entry) => entry.name === channel && entry.eventCount === 0);
+  // Accept native unread status only for the requested source and a reconciled empty result.
+  const coverageGaps = checked.coverageGaps.map((gap) => {
+    const { unreadChannel, ...detail } = gap;
+    if (unreadChannel === undefined) return gap;
+    return channelUnread && unreadChannel === channel && gap.source === context ? gap : detail;
+  });
   return {
-    checked,
+    checked: { ...checked, coverageGaps },
     result,
     records,
     missingSequences: streamed.missingSequences,
