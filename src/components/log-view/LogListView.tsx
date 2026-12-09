@@ -1,3 +1,5 @@
+import { compareEntryTimes } from "../../lib/firewall-fields";
+import { FirewallCoverageNotice } from "./FirewallCoverageNotice";
 import {
   useRef,
   useEffect,
@@ -144,7 +146,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
       const sorted = [...result].sort((a, b) => {
         let cmp: number;
         if (sortColumn === "dateTime") {
-          cmp = (a.timestamp ?? 0) - (b.timestamp ?? 0);
+          cmp = compareEntryTimes(a, b);
         } else if (sortColumn === "lineNumber") {
           cmp = a.lineNumber - b.lineNumber;
         } else if (sortColumn === "severity") {
@@ -714,10 +716,19 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     [displayEntries, selectedId, selectEntry]
   );
 
-  const activeRowDomId =
-    selectedEntryIndex >= 0
-      ? `log-list-row-${displayEntries[selectedEntryIndex].id}`
-      : undefined;
+  // Only name a row that is actually mounted. Rows come from the virtualizer, so
+  // scrolling the selection out of the window unmounts its element - and
+  // aria-activedescendant pointing at a nonexistent id leaves a screen reader
+  // with no reliable indication of the active row. KeyTree guards the same way.
+  const activeRowMounted =
+    selectedEntryIndex >= 0 &&
+    virtualizer
+      .getVirtualItems()
+      .some((virtualRow) => virtualRow.index === selectedEntryIndex);
+
+  const activeRowDomId = activeRowMounted
+    ? `log-list-row-${displayEntries[selectedEntryIndex].id}`
+    : undefined;
 
   return (
     <div
@@ -791,6 +802,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
         </Button>
       </div>
 
+      <FirewallCoverageNotice />
       {/* Column header with resize handles and drag-to-reorder */}
       <div
         style={{

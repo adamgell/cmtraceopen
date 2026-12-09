@@ -10,6 +10,7 @@
 // `crate::parser::*` or `app_lib::parser::*` keep resolving unchanged.
 
 pub use cmtraceopen_parser::parser::*;
+pub mod firewall_source;
 
 #[cfg(feature = "event-log")]
 pub mod dns_audit;
@@ -43,6 +44,18 @@ pub fn parse_file_identified(
     ),
     String,
 > {
+    parse_file_with_artifacts(path).map(|a| (a.result, a.selection, a.identity))
+}
+
+pub struct NativeParseArtifacts {
+    pub result: ParseResult,
+    pub selection: ResolvedParser,
+    pub identity: Option<crate::fs_identity::FileIdentity>,
+    pub firewall: Option<firewall_source::FirewallSourceSnapshot>,
+}
+
+/// Parse once from a single opened handle and retain firewall continuation/index artifacts.
+pub fn parse_file_with_artifacts(path: &str) -> Result<NativeParseArtifacts, String> {
     let path_obj = Path::new(path);
 
     // Binary file detection by extension — intercept before text decoding
@@ -73,7 +86,12 @@ pub fn parse_file_identified(
                     let selection = ResolvedParser::dns_audit();
                     // The EVTX reader opens its own handle, so no identity is claimed
                     // for it rather than one that might describe a later file.
-                    return Ok((result, selection, None));
+                    return Ok(NativeParseArtifacts {
+                        result,
+                        selection,
+                        identity: None,
+                        firewall: None,
+                    });
                 }
                 return Err("This EVTX file does not contain DNS audit events. \
                      Try opening it in the Sysmon workspace instead."
@@ -86,18 +104,57 @@ pub fn parse_file_identified(
         }
     }
 
-    let (content, identity, file_size) = read_file_content_identified(path)?;
-    let (result, selection) = cmtraceopen_parser::parser::parse_content(&content, path, file_size);
-    Ok((result, selection, identity))
+    let file = std::fs::File::open(path).map_err(|e| format!("Failed to read file {path}: {e}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("Failed to read file {path}: {e}"))?;
+    parse_opened_file_with_artifacts(file, metadata, path)
+}
+
+fn parse_opened_file_with_artifacts(
+    mut file: std::fs::File,
+    metadata: std::fs::Metadata,
+    path: &str,
+) -> Result<NativeParseArtifacts, String> {
+    use std::io::Read;
+    let identity = crate::fs_identity::file_identity(&file, &metadata);
+    let modified_unix_ms = crate::commands::file_ops::metadata_modified_unix_ms(&metadata);
+    let mut bytes = Vec::with_capacity(metadata.len().min(8 * 1024 * 1024) as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read file {path}: {e}"))?;
+    // The existing decoder is used only for format selection here. Firewall
+    // publication uses the strict resumable decoder below; other formats retain
+    // their existing decoding behavior, including CRLF normalization.
+    let content = decode_bytes(&bytes, detect_encoding(&bytes))?;
+    let selection = detect::detect_parser(path, &content);
+    let (mut result, firewall) =
+        if selection.parser == crate::models::log_entry::ParserKind::WindowsFirewall {
+            drop(content);
+            let (result, snapshot) = firewall_source::snapshot_bytes(&bytes, path, 0, false)
+                .map_err(|e| e.to_string())?;
+            (result, Some(snapshot))
+        } else {
+            (
+                cmtraceopen_parser::parser::parse_content(&content, path, bytes.len() as u64).0,
+                None,
+            )
+        };
+    result.modified_unix_ms = modified_unix_ms;
+    Ok(NativeParseArtifacts {
+        result,
+        selection,
+        identity,
+        firewall,
+    })
 }
 
 /// Read file content, handling BOM and encoding fallback.
 pub fn read_file_content(path: &str) -> Result<String, String> {
-    read_file_content_identified(path).map(|(content, _, _)| content)
+    read_file_content_identified(path).map(|(content, _, _, _)| content)
 }
 
-/// Read file content together with its identity and the raw byte count consumed,
-/// all three taken from one handle.
+/// Read file content, identity, consumed byte count, and modification time
+/// from one opened handle.
 ///
 /// Tail reading needs the identity of the generation whose bytes produced
 /// `byte_offset`. Taking it from a later `metadata(path)` call would describe
@@ -105,7 +162,15 @@ pub fn read_file_content(path: &str) -> Result<String, String> {
 /// exists to notice.
 pub fn read_file_content_identified(
     path: &str,
-) -> Result<(String, Option<crate::fs_identity::FileIdentity>, u64), String> {
+) -> Result<
+    (
+        String,
+        Option<crate::fs_identity::FileIdentity>,
+        u64,
+        Option<u64>,
+    ),
+    String,
+> {
     let file =
         std::fs::File::open(path).map_err(|e| format!("Failed to read file {}: {}", path, e))?;
     let metadata = file
@@ -121,11 +186,20 @@ fn read_opened_file_content(
     mut file: std::fs::File,
     metadata: std::fs::Metadata,
     path: &str,
-) -> Result<(String, Option<crate::fs_identity::FileIdentity>, u64), String> {
+) -> Result<
+    (
+        String,
+        Option<crate::fs_identity::FileIdentity>,
+        u64,
+        Option<u64>,
+    ),
+    String,
+> {
     use std::io::Read;
 
     let identity = crate::fs_identity::file_identity(&file, &metadata);
     let file_size = metadata.len();
+    let modified_unix_ms = crate::commands::file_ops::metadata_modified_unix_ms(&metadata);
 
     let mut bytes = Vec::with_capacity(file_size.min(8 * 1024 * 1024) as usize);
     file.read_to_end(&mut bytes)
@@ -136,7 +210,12 @@ fn read_opened_file_content(
     // (which excludes the BOM and changes with UTF-16/Windows-1252 decoding).
     let bytes_read = bytes.len() as u64;
     let encoding = detect_encoding(&bytes);
-    Ok((decode_bytes(&bytes, encoding)?, identity, bytes_read))
+    Ok((
+        decode_bytes(&bytes, encoding)?,
+        identity,
+        bytes_read,
+        modified_unix_ms,
+    ))
 }
 
 #[cfg(test)]
@@ -200,7 +279,7 @@ mod handoff_tests {
 
             // Deterministic interleaving: metadata precedes the append; the
             // production read helper runs afterwards on the original handle.
-            let (content, identity, consumed) =
+            let (content, identity, consumed, _) =
                 read_opened_file_content(file, metadata, path.to_str().unwrap()).unwrap();
             let (parsed, selection) = parse_content(&content, path.to_str().unwrap(), consumed);
             assert_eq!(parsed.entries.len(), 2);
@@ -232,6 +311,45 @@ mod handoff_tests {
     }
 
     #[test]
+    fn modified_time_belongs_to_the_opened_file_after_path_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("basic.log");
+        std::fs::write(&path, CORPUS).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            ),
+        )
+        .unwrap();
+        let metadata = file.metadata().unwrap();
+        let expected_identity = crate::fs_identity::file_identity(&file, &metadata);
+        std::fs::rename(&path, temp.path().join("old.log")).unwrap();
+        std::fs::write(&path, CORPUS.repeat(2)).unwrap();
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000),
+            ))
+            .unwrap();
+
+        let (content, identity, consumed, modified_unix_ms) =
+            read_opened_file_content(file, metadata, path.to_str().unwrap()).unwrap();
+
+        assert_eq!(content, CORPUS);
+        assert_eq!(identity, expected_identity);
+        assert_eq!(consumed, CORPUS.len() as u64);
+        assert_eq!(modified_unix_ms, Some(1_700_000_000_000));
+    }
+
+    #[test]
     fn unchanged_public_read_preserves_raw_size_and_identity() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("basic.log");
@@ -256,7 +374,8 @@ mod handoff_tests {
         assert!(!had_errors);
         assert_ne!(bytes.len(), expected.len());
         std::fs::write(&path, &bytes).unwrap();
-        let (content, _, consumed) = read_file_content_identified(path.to_str().unwrap()).unwrap();
+        let (content, _, consumed, _) =
+            read_file_content_identified(path.to_str().unwrap()).unwrap();
         assert_eq!(content, expected);
         assert_eq!(consumed, bytes.len() as u64);
     }
@@ -275,9 +394,12 @@ mod handoff_tests {
             .unwrap()
             .set_len(first.len() as u64)
             .unwrap();
-        let (content, _, consumed) =
+        let (content, _, consumed, _) =
             read_opened_file_content(file, metadata, path.to_str().unwrap()).unwrap();
         assert_eq!(content, first);
         assert_eq!(consumed, first.len() as u64);
     }
 }
+
+#[cfg(test)]
+mod firewall_source_tests;

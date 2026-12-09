@@ -8,7 +8,9 @@ use serde_json::Value;
 use crate::constants::DEFAULT_BUNDLE_PRIMARY_ENTRY_POINTS;
 #[cfg(feature = "dsregcmd")]
 use crate::dsregcmd::registry::{inspect_registry_snapshot_file, RegistrySnapshotSummary};
-use crate::intune::models::{EvidenceBundleArtifactCounts, EvidenceBundleMetadata};
+use crate::intune::apps::windows::ime::models::{
+    EvidenceBundleArtifactCounts, EvidenceBundleMetadata,
+};
 use crate::models::log_entry::{
     ParseQuality, ParserKind, ParserSelectionInfo, ParserSpecialization, PathDiagnostic,
 };
@@ -1007,6 +1009,7 @@ fn describe_parser_selection(parser_selection: &ParserSelectionInfo) -> String {
             ParserKind::Simple => "Simple format log".to_string(),
             ParserKind::Timestamped => "Generic timestamped log".to_string(),
             ParserKind::Plain => "Plain text log".to_string(),
+            ParserKind::WindowsFirewall => "Windows Firewall log".to_string(),
             ParserKind::IisW3c => "IIS W3C Extended log".to_string(),
             ParserKind::Panther => "Windows Panther log".to_string(),
             ParserKind::Cbs => "CBS servicing log".to_string(),
