@@ -1,5 +1,4 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { tokens } from "@fluentui/react-components";
 import { contrastRatio } from "../../lib/color-contrast";
 import { getAllThemes } from "../../lib/themes";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -519,16 +518,25 @@ describe("EvtxDetailPane rail extras", () => {
     );
   });
 
-  it("draws the sparkline with a color that reaches 3:1 on the card surface in every theme", () => {
-    for (const theme of getAllThemes()) {
+  it.each(getAllThemes())("draws the Same ID bars at 3:1 on the $id card", (theme) => {
+    const previousTheme = useUiStore.getState().themeId;
+    useUiStore.setState({ themeId: theme.id });
+    const view = render(<EvtxDetailPane visibleRecords={records} />);
+    try {
       const visuals = buildEvtxVisualTokens(theme);
-      const surface = resolveToken(tokens.colorNeutralBackground1, theme);
+      const card = screen.getByRole("group", { name: "Same ID" });
+      const bar = card.querySelector("svg rect");
+      expect(bar).toHaveAttribute("fill", visuals.singleSeries);
       expect(
-        contrastRatio(resolveToken(visuals.singleSeries, theme), surface),
-        theme.id,
+        contrastRatio(
+          resolveToken(bar!.getAttribute("fill")!, theme),
+          resolveToken(card.style.backgroundColor, theme),
+        ),
       ).toBeGreaterThanOrEqual(3);
+    } finally {
+      view.unmount();
+      useUiStore.setState({ themeId: previousTheme });
     }
-    expect(getAllThemes()).toHaveLength(7);
   });
 
   const finding: DiagnosisFinding = {
