@@ -7,7 +7,7 @@
 
 use crate::error_db::lookup::{detect_error_code_spans, lookup_error_code, ErrorLookupResult};
 use crate::intune::apps::windows::common::{
-    blank_redaction_tokens, is_redaction_token, redact_text, redact_text_parts,
+    blank_redaction_tokens, is_redaction_token, redact_text, redact_text_parts, split_leading_token,
 };
 use crate::intune::apps::windows::ime::models::{EventLogChannel, EventLogEntry, EventLogSeverity};
 use crate::intune::common::identity::guid_re;
@@ -2232,9 +2232,23 @@ impl<'a> MachineReplacements<'a> {
 fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
     let mut redacted = redact_diagnostic_xml(value);
     for &(machine, replacement) in &machines.ordered {
-        if redacted.contains(machine) {
-            redacted = redacted.replace(machine, replacement);
+        if !redacted.contains(machine) {
+            continue;
         }
+
+        // Rescan after each replacement to protect tokens emitted earlier in this pass.
+        let mut projected = String::with_capacity(redacted.len());
+        let mut copied_until = 0;
+        for (start, _) in redacted.match_indices('[') {
+            let Some((token, _)) = split_leading_token(&redacted[start..]) else {
+                continue;
+            };
+            projected.push_str(&redacted[copied_until..start].replace(machine, replacement));
+            projected.push_str(token);
+            copied_until = start + token.len();
+        }
+        projected.push_str(&redacted[copied_until..].replace(machine, replacement));
+        redacted = projected;
     }
     redacted
 }
@@ -2839,6 +2853,33 @@ mod tests {
             format!("Enrollment failed on {token}.")
         );
         assert_eq!(redacted.overview.outcome, "noFindings");
+    }
+
+    #[test]
+    fn display_projection_preserves_host_tokens_when_omitted_machine_matches() {
+        let existing = super::redact_labeled_value("ComputerName", "FIXTURE-A");
+        let emitted = super::redact_labeled_value("ComputerName", "FIXTURE-B");
+        let labeled = super::redact_labeled_value("ComputerName", "FIXTURE-C");
+        let short = super::redact_labeled_value("ComputerName", "host");
+        let mut summary = super::DiagnosisSummary {
+            evidence: vec![
+                display_projection_machine_fixture("host"),
+                display_projection_machine_fixture("FIXTURE-B"),
+            ],
+            ..Default::default()
+        };
+        summary.overview.headline =
+            format!("Compare {existing} with FIXTURE-B on host.\nComputerName=FIXTURE-C");
+
+        let projected = super::redacted_display_projection_with(summary, |summary| {
+            summary.evidence.clear();
+        });
+
+        assert!(projected.evidence.is_empty());
+        assert_eq!(
+            projected.overview.headline,
+            format!("Compare {existing} with {emitted} on {short}.\nComputerName={labeled}")
+        );
     }
 
     #[test]

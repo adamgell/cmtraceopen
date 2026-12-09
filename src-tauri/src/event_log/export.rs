@@ -164,6 +164,20 @@ fn export_value_marker_len(value: &str) -> usize {
     value.len() - rest.len()
 }
 
+fn export_value_end(value: &str) -> usize {
+    let mut rest = value;
+    while let Some(character) = rest.chars().next() {
+        if let Some((_, tail)) = split_export_marker(rest) {
+            rest = tail;
+        } else if is_export_value_boundary(character) {
+            break;
+        } else {
+            rest = &rest[character.len_utf8()..];
+        }
+    }
+    value.len() - rest.len()
+}
+
 fn closing_export_quote(value: &str, quote: char) -> Option<usize> {
     let mut escaped = false;
     for (index, character) in value.char_indices() {
@@ -294,33 +308,36 @@ fn redact_export_text(value: &str) -> String {
         let content_start = value_start + usize::from(quote.is_some());
         let content = &redacted[content_start..];
         let marker_len = export_value_marker_len(content);
-        let (content_end, closing_quote_len) = if let Some(quote) = quote {
+        let (unquoted_start, quote_and_markers) = if let Some(quote) = quote {
             let line_end = content.find(['\r', '\n']).unwrap_or(content.len());
             match closing_export_quote(&content[..line_end], quote) {
-                Some(end) => (end, 1),
-                None => (line_end, 0),
+                Some(end) => {
+                    let suffix_start = end + 1;
+                    let unquoted_start =
+                        suffix_start + export_value_marker_len(&content[suffix_start..]);
+                    (unquoted_start, &content[end..unquoted_start])
+                }
+                None => (line_end, ""),
             }
         } else {
-            let end = content[marker_len..]
-                .find(is_export_value_boundary)
-                .map_or(content.len(), |offset| marker_len + offset);
-            (end, 0)
+            (marker_len, "")
         };
-        if marker_len == content_end {
-            cursor = content_start + marker_len + closing_quote_len;
+        // An adjacent bare suffix after a closing quote belongs to the same value.
+        let value_end = unquoted_start + export_value_end(&content[unquoted_start..]);
+        if marker_len + quote_and_markers.len() == value_end {
+            cursor = content_start + value_end;
             continue;
         }
-        let marker = format!("[sensitive:{sensitive}]");
-        let replacement = if content[..marker_len].ends_with(&marker) {
-            ""
-        } else {
-            &marker
-        };
+        let mut replacement = format!("[sensitive:{sensitive}]");
+        if content[..marker_len].ends_with(&replacement) {
+            replacement.clear();
+        }
+        replacement.push_str(quote_and_markers);
         redacted.replace_range(
-            content_start + marker_len..content_start + content_end,
-            replacement,
+            content_start + marker_len..content_start + value_end,
+            &replacement,
         );
-        cursor = content_start + marker_len + replacement.len() + closing_quote_len;
+        cursor = content_start + marker_len + replacement.len();
     }
     if export_text_fits_next_pass(&redacted) {
         redacted
