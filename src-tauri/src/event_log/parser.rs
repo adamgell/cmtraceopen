@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1872,28 +1872,18 @@ pub(crate) struct ParsedFile {
     pub(crate) messages: Vec<String>,
     pub(crate) coverage_gaps: Vec<EvtxCoverageGap>,
 }
-fn append_missing_chunk_gaps(
+fn append_chunk_gaps(
     gaps: &mut Vec<EvtxCoverageGap>,
     source: &str,
-    empty_chunks: impl IntoIterator<Item = usize>,
-    last_non_empty: Option<usize>,
+    chunk_gaps: impl IntoIterator<Item = (usize, &'static str)>,
 ) {
-    let Some(last_non_empty) = last_non_empty else {
-        return;
-    };
     let mut omitted = 0usize;
-    for chunk_id in empty_chunks
-        .into_iter()
-        .take_while(|chunk_id| *chunk_id < last_non_empty)
-    {
+    for (chunk_id, reason) in chunk_gaps {
         if gaps.len() < MAX_COVERAGE_GAPS_PER_FILE.saturating_sub(1) {
             let mut gap = EvtxCoverageGap::new(
                 source,
                 EvtxCoverageGapKind::Chunk,
-                format!(
-                    "chunk {chunk_id} is missing or zero-filled; readable records after \
-                     this region were retained"
-                ),
+                format!("chunk {chunk_id} {reason}"),
             );
             gap.chunk_id = Some(chunk_id as u64);
             gaps.push(gap);
@@ -1905,7 +1895,7 @@ fn append_missing_chunk_gaps(
         gaps.push(EvtxCoverageGap::new(
             source,
             EvtxCoverageGapKind::Limit,
-            format!("{omitted} additional missing chunks were coalesced"),
+            format!("{omitted} additional chunk coverage gaps were coalesced"),
         ));
     }
 }
@@ -1923,19 +1913,23 @@ struct ChunkIoFailure {
     detail: String,
 }
 
+#[derive(Debug, Default)]
+struct ChunkObservation {
+    prefix_len: usize,
+    nonzero: bool,
+}
+
 /// Coverage observed while the EVTX parser reads its source.
 ///
 /// The parser already reads each complete 64 KiB chunk in full. Inspecting those returned bytes
 /// here retains dirty-file coverage without opening and scanning the source a second time. A chunk
 /// is non-empty when any observed byte is nonzero, including bytes after its 512-byte header.
-/// This relies on evtx 0.12.2 calling `ReadSeek::stream_len` during `from_read_seek`, then seeking
-/// to each calculated chunk and reading up to all 65,536 bytes before rejecting a short read.
-/// Revalidate these observations before changing the pinned evtx dependency.
+/// evtx 0.16 first inspects the chunk headers to locate the oldest record. A header probe
+/// alone cannot establish whether the rest of a chunk is empty.
 #[derive(Debug, Default)]
 struct ChunkReadCoverage {
     stream_length: Option<u64>,
-    observed_chunks: BTreeSet<usize>,
-    nonzero_chunks: BTreeSet<usize>,
+    chunks: BTreeMap<usize, ChunkObservation>,
     failures: Vec<ChunkIoFailure>,
 }
 
@@ -1967,10 +1961,12 @@ impl ChunkReadCoverage {
             let available = EVTX_CHUNK_BYTES - within_chunk;
             let take = available.min(bytes.len() - offset);
             let observed = &bytes[offset..offset + take];
-            self.observed_chunks.insert(chunk_id);
-            if observed.iter().any(|byte| *byte != 0) {
-                self.nonzero_chunks.insert(chunk_id);
+            let chunk = self.chunks.entry(chunk_id).or_default();
+            // The header probe and sequential body read overlap. Count their shared prefix once.
+            if within_chunk <= chunk.prefix_len {
+                chunk.prefix_len = chunk.prefix_len.max(within_chunk + take);
             }
+            chunk.nonzero |= observed.iter().any(|byte| *byte != 0);
             offset += take;
             absolute = absolute.saturating_add(take as u64);
         }
@@ -2030,16 +2026,30 @@ impl ChunkReadCoverage {
             .filter(|chunk_id| *chunk_id < complete_chunks)
             .collect();
         let last_non_empty = self
-            .nonzero_chunks
-            .iter()
-            .copied()
-            .rfind(|chunk_id| *chunk_id < complete_chunks);
-        let empty_chunks = self.observed_chunks.iter().copied().filter(|chunk_id| {
-            *chunk_id < complete_chunks
-                && !self.nonzero_chunks.contains(chunk_id)
-                && !failed_chunks.contains(chunk_id)
-        });
-        append_missing_chunk_gaps(&mut gaps, source, empty_chunks, last_non_empty);
+            .chunks
+            .range(..complete_chunks)
+            .rev()
+            .find_map(|(&id, chunk)| {
+                (chunk.prefix_len == EVTX_CHUNK_BYTES && chunk.nonzero).then_some(id)
+            });
+        let chunk_gaps =
+            self.chunks
+                .range(..complete_chunks)
+                .filter_map(|(&id, chunk)| {
+                    if failed_chunks.contains(&id) {
+                        return None;
+                    }
+                    if chunk.prefix_len < EVTX_CHUNK_BYTES {
+                        return Some((
+                            id,
+                            "was incompletely read despite the reported source length",
+                        ));
+                    }
+                    (!chunk.nonzero && last_non_empty.is_some_and(|last| id < last)).then_some((
+                id, "is missing or zero-filled; readable records after this region were retained",
+            ))
+                });
+        append_chunk_gaps(&mut gaps, source, chunk_gaps);
 
         for failure in &self.failures {
             if failure
@@ -2569,20 +2579,25 @@ pub(crate) fn describe_event(
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Error, Read, Seek, SeekFrom, Write};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
     use super::*;
 
     struct CountingReader {
         inner: Cursor<Vec<u8>>,
-        bytes_read: Arc<AtomicU64>,
+        read_counts: Arc<Mutex<Vec<u8>>>,
     }
 
     impl Read for CountingReader {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let start = self.inner.position() as usize;
             let read = self.inner.read(buffer)?;
-            self.bytes_read.fetch_add(read as u64, Ordering::Relaxed);
+            if read == 0 {
+                return Ok(0);
+            }
+            for count in &mut self.read_counts.lock().unwrap()[start..start + read] {
+                *count += 1;
+            }
             Ok(read)
         }
     }
@@ -3278,17 +3293,16 @@ mod tests {
     }
 
     #[test]
-    fn parser_stream_observation_reads_source_bytes_only_once() {
+    fn parser_stream_reads_each_chunk_body_once_and_probes_only_headers() {
         let bytes = minimal_evtx([empty_evtx_chunk(), empty_evtx_chunk()], &[]);
-        let expected_bytes = bytes.len() as u64;
-        let bytes_read = Arc::new(AtomicU64::new(0));
+        let read_counts = Arc::new(Mutex::new(vec![0; bytes.len()]));
         let maps = RwLock::new(MapRegistry::new());
         let providers = RwLock::new(ProviderStore::default());
 
         parse_evtx_reader(
             CountingReader {
                 inner: Cursor::new(bytes),
-                bytes_read: Arc::clone(&bytes_read),
+                read_counts: Arc::clone(&read_counts),
             },
             "counting.evtx",
             "counting.evtx",
@@ -3298,7 +3312,76 @@ mod tests {
         )
         .expect("minimal source parses");
 
-        assert_eq!(bytes_read.load(Ordering::Relaxed), expected_bytes);
+        let counts = read_counts.lock().unwrap();
+        assert!(counts[..EVTX_FILE_HEADER_BYTES].iter().all(|&n| n == 1));
+        for chunk in counts[EVTX_FILE_HEADER_BYTES..].chunks(EVTX_CHUNK_BYTES) {
+            assert!(chunk[..512].iter().all(|&n| n == 2));
+            assert!(chunk[512..].iter().all(|&n| n == 1));
+        }
+    }
+
+    #[test]
+    fn whole_chunk_with_a_short_body_reports_incomplete_coverage() {
+        // Model a file that becomes shorter after the parser measures its length.
+        struct ShortSource(Cursor<Vec<u8>>);
+        impl Read for ShortSource {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buffer)
+            }
+        }
+        impl Seek for ShortSource {
+            fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+                if from == SeekFrom::End(0) {
+                    return self.0.seek(SeekFrom::Start(
+                        (EVTX_FILE_HEADER_BYTES + 2 * EVTX_CHUNK_BYTES) as u64,
+                    ));
+                }
+                self.0.seek(from)
+            }
+        }
+        for available in [512, 2048] {
+            let mut bytes = minimal_evtx([vec![0; EVTX_CHUNK_BYTES], empty_evtx_chunk()], &[]);
+            bytes.truncate(EVTX_FILE_HEADER_BYTES + EVTX_CHUNK_BYTES + available);
+            let parsed = parse_evtx_reader(
+                ShortSource(Cursor::new(bytes)),
+                "short.evtx",
+                "short.evtx",
+                "short source",
+                &RwLock::new(MapRegistry::new()),
+                &RwLock::new(ProviderStore::default()),
+            )
+            .unwrap();
+            let chunks: Vec<_> = parsed
+                .coverage_gaps
+                .iter()
+                .filter(|gap| gap.chunk_id.is_some())
+                .collect();
+            assert_eq!(chunks.len(), 1, "{chunks:?}");
+            assert_eq!(chunks[0].chunk_id, Some(1), "{chunks:?}");
+            assert_eq!(chunks[0].kind, EvtxCoverageGapKind::Chunk);
+            assert!(chunks[0].reason.contains("incompletely read"), "{chunks:?}");
+        }
+    }
+
+    #[test]
+    fn header_probe_alone_does_not_identify_a_zero_filled_chunk() {
+        let start = EVTX_FILE_HEADER_BYTES as u64;
+        let mut coverage = ChunkReadCoverage {
+            stream_length: Some(start + 2 * EVTX_CHUNK_BYTES as u64),
+            ..Default::default()
+        };
+        coverage.observe(start, &[0; 512]);
+        coverage.observe(start + EVTX_CHUNK_BYTES as u64, &empty_evtx_chunk());
+        let gaps = coverage.gaps("synthetic.evtx");
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].chunk_id, Some(0));
+        assert!(gaps[0].reason.contains("incompletely read"));
+
+        coverage.observe(start + 512, &vec![0; EVTX_CHUNK_BYTES - 512]);
+        assert!(coverage
+            .gaps("synthetic.evtx")
+            .iter()
+            .any(|gap| gap.chunk_id == Some(0) && gap.reason.contains("zero-filled")));
     }
 
     #[test]
@@ -3368,6 +3451,43 @@ mod tests {
             .coverage_gaps
             .iter()
             .filter(|gap| gap.chunk_id == Some(2))
+            .collect();
+        assert_eq!(failed_chunk_gaps.len(), 1);
+        assert_eq!(failed_chunk_gaps[0].kind, EvtxCoverageGapKind::File);
+        assert!(failed_chunk_gaps[0]
+            .reason
+            .contains("injected chunk read failure"));
+    }
+
+    #[test]
+    fn audit_review_recovered_chunk_preserves_earlier_zero_fill_gap() {
+        let maps = RwLock::new(MapRegistry::new());
+        let providers = RwLock::new(ProviderStore::default());
+        let bytes = minimal_evtx([vec![0; EVTX_CHUNK_BYTES], empty_evtx_chunk()], &[]);
+        let parsed = parse_evtx_reader(
+            FailOnceAtOffset {
+                inner: Cursor::new(bytes),
+                fail_at: (EVTX_FILE_HEADER_BYTES + EVTX_CHUNK_BYTES) as u64,
+                failed: false,
+            },
+            "synthetic.evtx",
+            "synthetic.evtx",
+            "failed to parse synthetic EVTX",
+            &maps,
+            &providers,
+        )
+        .expect("the full chunk read can recover after its probe fails");
+
+        let zero_fill_gaps = parsed.coverage_gaps.iter().filter(|gap| {
+            gap.kind == EvtxCoverageGapKind::Chunk
+                && gap.chunk_id == Some(0)
+                && gap.reason.contains("zero-filled")
+        });
+        assert_eq!(zero_fill_gaps.count(), 1);
+        let failed_chunk_gaps: Vec<_> = parsed
+            .coverage_gaps
+            .iter()
+            .filter(|gap| gap.chunk_id == Some(1))
             .collect();
         assert_eq!(failed_chunk_gaps.len(), 1);
         assert_eq!(failed_chunk_gaps[0].kind, EvtxCoverageGapKind::File);
