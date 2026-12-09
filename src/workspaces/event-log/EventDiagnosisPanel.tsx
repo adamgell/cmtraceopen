@@ -18,6 +18,7 @@ interface EventDiagnosisPanelProps {
 }
 
 interface GroupedCoverageGap {
+  key: string;
   gap: DiagnosisCoverageGap;
   occurrences: number;
 }
@@ -29,12 +30,12 @@ function actionableFindings(findings: DiagnosisFinding[]): DiagnosisFinding[] {
 function groupCoverageGaps(gaps: DiagnosisCoverageGap[]): GroupedCoverageGap[] {
   const grouped = new Map<string, GroupedCoverageGap>();
   for (const gap of gaps) {
-    const key = JSON.stringify([gap.source, gap.state, gap.detail]);
+    const key = JSON.stringify([gap.sourceIsPattern === true, gap.source, gap.state, gap.detail]);
     const existing = grouped.get(key);
     if (existing) {
       existing.occurrences += 1;
     } else {
-      grouped.set(key, { gap, occurrences: 1 });
+      grouped.set(key, { key, gap, occurrences: 1 });
     }
   }
   return [...grouped.values()];
@@ -148,7 +149,8 @@ function CoverageGapRow({
         size={200}
         style={{ color: tokens.colorPaletteDarkOrangeForeground1 }}
       >
-        Coverage: {gap.source} ({gap.state}): {gap.detail} (
+        Coverage: {gap.source}
+        {gap.sourceIsPattern === true && " (selection pattern)"} ({gap.state}): {gap.detail} (
         {countLabel(occurrences, "occurrence")})
       </Text>
       {gap.evidence.length > 0 && (
@@ -334,9 +336,9 @@ export function EventDiagnosisPanel({ summary }: EventDiagnosisPanelProps) {
           {coverageGaps.items.length > 0 && (
             <Text weight="semibold">Source coverage</Text>
           )}
-          {coverageGaps.items.map(({ gap, occurrences }) => (
+          {coverageGaps.items.map(({ key, gap, occurrences }) => (
             <CoverageGapRow
-              key={`${gap.source}-${gap.state}-${gap.detail}`}
+              key={key}
               gap={gap}
               occurrences={occurrences}
             />

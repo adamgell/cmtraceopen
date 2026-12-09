@@ -1351,11 +1351,20 @@ pub(crate) fn diagnosis_finding_for_gap(
         }
         (None, None) => gap.reason,
     };
-    cmtraceopen_parser::diagnosis::finding_for_coverage(
+    let mut finding = cmtraceopen_parser::diagnosis::finding_for_coverage(
         gap.source,
         diagnosis_coverage_state(gap.kind),
         detail,
-    )
+    );
+    if gap.source_is_pattern {
+        const PATTERN_PREFIX: &str = "pattern:";
+        finding.finding_id.insert_str(0, PATTERN_PREFIX);
+        for coverage in &mut finding.coverage_gaps {
+            coverage.id.insert_str(0, PATTERN_PREFIX);
+            coverage.source_is_pattern = true;
+        }
+    }
+    finding
 }
 
 pub(crate) fn evtx_log_entry(
@@ -1646,6 +1655,41 @@ mod tests {
             cmtraceopen_parser::diagnosis::CoverageState::Capped
         );
     }
+    #[test]
+    fn diagnosis_distinguishes_concrete_and_pattern_coverage_for_the_same_path() {
+        use cmtraceopen_parser::diagnosis::{summarize_cross_source, CoverageState};
+
+        let source = r"C:\Archive\Security[1].evtx";
+        let reason = "Access is denied.";
+        let concrete = super::super::models::EvtxCoverageGap::new(
+            source,
+            super::super::models::EvtxCoverageGapKind::AccessDenied,
+            reason,
+        );
+        let mut pattern = concrete.clone();
+        pattern.source_is_pattern = true;
+
+        let concrete = super::diagnosis_finding_for_gap(concrete);
+        let pattern = super::diagnosis_finding_for_gap(pattern);
+        let concrete_gap = &concrete.coverage_gaps[0];
+        let pattern_gap = &pattern.coverage_gaps[0];
+
+        assert_ne!(concrete.finding_id, pattern.finding_id);
+        assert_ne!(concrete_gap.id, pattern_gap.id);
+        for gap in [concrete_gap, pattern_gap] {
+            assert_eq!(gap.source, source);
+            assert_eq!(gap.state, CoverageState::AccessDenied);
+            assert_eq!(gap.detail, reason);
+        }
+        assert!(!concrete_gap.source_is_pattern);
+        assert!(pattern_gap.source_is_pattern);
+        let pattern_wire = serde_json::to_value(pattern_gap).unwrap();
+        assert_eq!(pattern_wire["sourceIsPattern"], true);
+
+        let summary = summarize_cross_source(vec![], vec![concrete, pattern], vec![]);
+        assert_eq!(summary.coverage_gaps.len(), 2);
+    }
+
     #[test]
     fn diagnosis_rejects_empty_and_whitespace_coverage_identity_fields() {
         for (source, reason, field) in [

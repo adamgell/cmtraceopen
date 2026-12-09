@@ -73,15 +73,25 @@ pub struct EventLogSource {
     pub kind: EventLogSourceKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceCoverageKind {
+    Unsupported,
+    AccessDenied,
+    Missing,
+    Empty,
+    InvalidPattern,
+    LimitReached,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
-pub enum SourceCoverage {
-    Unsupported { path: String, reason: String },
-    AccessDenied { path: String, reason: String },
-    Missing { path: String, reason: String },
-    Empty { path: String, reason: String },
-    InvalidPattern { path: String, reason: String },
-    LimitReached { path: String, reason: String },
+#[serde(rename_all = "camelCase")]
+pub struct SourceCoverage {
+    pub kind: SourceCoverageKind,
+    pub path: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_is_pattern: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +124,9 @@ pub fn build_source_manifest(paths: &[String]) -> Result<EventLogSourceManifest,
     }
     let mut manifest = build_source_manifest_for_selections(&selections)?;
     if paths.len() > MAX_SOURCE_INPUTS {
-        manifest.coverage.push(SourceCoverage::LimitReached {
+        manifest.coverage.push(SourceCoverage {
+            kind: SourceCoverageKind::LimitReached,
+            source_is_pattern: false,
             path: "<source inputs>".to_string(),
             reason: format!("source input count exceeds {MAX_SOURCE_INPUTS}"),
         });
@@ -133,7 +145,9 @@ pub fn build_source_manifest_for_selections(
     let mut source_indices = HashMap::<String, usize>::new();
     'selections: for (index, selection) in sources.iter().enumerate() {
         if index >= MAX_SOURCE_INPUTS {
-            manifest.coverage.push(SourceCoverage::LimitReached {
+            manifest.coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::LimitReached,
+                source_is_pattern: false,
                 path: "<source inputs>".to_string(),
                 reason: format!("source input count exceeds {MAX_SOURCE_INPUTS}"),
             });
@@ -145,14 +159,15 @@ pub fn build_source_manifest_for_selections(
         let is_directory = source_metadata.as_ref().map(|metadata| metadata.is_dir());
         let effective_kind =
             classify_source_kind_with_directory(source, requested_kind, is_directory);
-        if let Some(gap) = gated_source(source, effective_kind, is_directory) {
-            manifest.coverage.push(gap);
-            continue;
-        }
         let is_wildcard = is_wildcard_source(source)
             && !source_metadata
                 .as_ref()
                 .is_some_and(|metadata| metadata.is_file() || metadata.is_dir());
+        if let Some(mut gap) = gated_source(source, effective_kind, is_directory) {
+            gap.source_is_pattern = is_wildcard;
+            manifest.coverage.push(gap);
+            continue;
+        }
         let coverage_start = manifest.coverage.len();
         let paths = if is_wildcard {
             expand_wildcard(source, &mut manifest.coverage, &mut inspected_work)
@@ -160,24 +175,20 @@ pub fn build_source_manifest_for_selections(
             vec![PathBuf::from(source)]
         };
 
-        if is_wildcard
-            && paths.is_empty()
-            && !manifest.coverage[coverage_start..].iter().any(|coverage| {
-                matches!(
-                    coverage,
-                    SourceCoverage::Unsupported { .. }
-                        | SourceCoverage::AccessDenied { .. }
-                        | SourceCoverage::Missing { .. }
-                        | SourceCoverage::Empty { .. }
-                        | SourceCoverage::InvalidPattern { .. }
-                        | SourceCoverage::LimitReached { .. }
-                )
-            })
-        {
-            manifest.coverage.push(SourceCoverage::Missing {
+        if is_wildcard && paths.is_empty() && manifest.coverage.len() == coverage_start {
+            manifest.coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::Missing,
+                source_is_pattern: false,
                 path: source.clone(),
                 reason: "wildcard did not match any filesystem path".to_string(),
             });
+        }
+        if is_wildcard {
+            for gap in &mut manifest.coverage[coverage_start..] {
+                // Discovery failures belong to the selection even when they name
+                // a directory or path encountered while looking for matches.
+                gap.source_is_pattern = true;
+            }
         }
         for path in paths {
             expand_path(
@@ -217,11 +228,12 @@ pub fn build_source_manifest_for_selections(
     });
     deduplicate_coverage(&mut manifest.coverage);
     manifest.coverage.sort_by(|left, right| {
-        coverage_path(left)
+        left.path
+            .as_str()
             .to_ascii_lowercase()
-            .cmp(&coverage_path(right).to_ascii_lowercase())
-            .then_with(|| coverage_path(left).cmp(coverage_path(right)))
-            .then_with(|| coverage_reason(left).cmp(coverage_reason(right)))
+            .cmp(&right.path.as_str().to_ascii_lowercase())
+            .then_with(|| left.path.as_str().cmp(right.path.as_str()))
+            .then_with(|| left.reason.cmp(&right.reason))
     });
     if manifest.coverage.len() > MAX_SOURCE_MANIFEST_ENTRIES {
         manifest.coverage.truncate(MAX_SOURCE_MANIFEST_ENTRIES - 1);
@@ -238,8 +250,9 @@ fn deduplicate_coverage(coverage: &mut Vec<SourceCoverage>) {
     let mut seen = std::collections::HashSet::new();
     coverage.retain(|item| {
         let key = (
-            coverage_kind(item),
-            coverage_identity_path(coverage_path(item)),
+            item.kind,
+            coverage_identity_path(&item.path),
+            item.source_is_pattern,
         );
         seen.insert(key)
     });
@@ -257,35 +270,15 @@ fn coverage_identity_path(path: &str) -> String {
     }
 }
 
-fn coverage_kind(coverage: &SourceCoverage) -> u8 {
-    match coverage {
-        SourceCoverage::Unsupported { .. } => 0,
-        SourceCoverage::AccessDenied { .. } => 1,
-        SourceCoverage::Missing { .. } => 2,
-        SourceCoverage::Empty { .. } => 3,
-        SourceCoverage::InvalidPattern { .. } => 3,
-        SourceCoverage::LimitReached { .. } => 4,
-    }
-}
-
-fn coverage_reason(coverage: &SourceCoverage) -> &str {
-    match coverage {
-        SourceCoverage::Unsupported { reason, .. }
-        | SourceCoverage::AccessDenied { reason, .. }
-        | SourceCoverage::Empty { reason, .. }
-        | SourceCoverage::Missing { reason, .. }
-        | SourceCoverage::InvalidPattern { reason, .. }
-        | SourceCoverage::LimitReached { reason, .. } => reason,
-    }
-}
-
 fn expand_wildcard(
     pattern: &str,
     coverage: &mut Vec<SourceCoverage>,
     inspected_work: &mut usize,
 ) -> Vec<PathBuf> {
     if pattern.matches('[').count() != pattern.matches(']').count() {
-        coverage.push(SourceCoverage::InvalidPattern {
+        coverage.push(SourceCoverage {
+            kind: SourceCoverageKind::InvalidPattern,
+            source_is_pattern: false,
             path: pattern.to_string(),
             reason: "wildcard character class is not balanced".to_string(),
         });
@@ -305,7 +298,9 @@ fn expand_wildcard(
             || component.contains('?')
             || component.contains('[')
     }) else {
-        coverage.push(SourceCoverage::InvalidPattern {
+        coverage.push(SourceCoverage {
+            kind: SourceCoverageKind::InvalidPattern,
+            source_is_pattern: false,
             path: pattern.to_string(),
             reason: "pattern does not contain a wildcard".to_string(),
         });
@@ -314,7 +309,9 @@ fn expand_wildcard(
     for component in &components {
         if component != "**" {
             if let Err(error) = glob::Pattern::new(&component.to_ascii_lowercase()) {
-                coverage.push(SourceCoverage::InvalidPattern {
+                coverage.push(SourceCoverage {
+                    kind: SourceCoverageKind::InvalidPattern,
+                    source_is_pattern: false,
                     path: pattern.to_string(),
                     reason: format!("invalid wildcard pattern: {error}"),
                 });
@@ -335,7 +332,9 @@ fn expand_wildcard(
     }
     match first_reparse_component(&root) {
         Ok(Some(component)) => {
-            coverage.push(SourceCoverage::Unsupported {
+            coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::Unsupported,
+                source_is_pattern: false,
                 path: component.to_string_lossy().to_string(),
                 reason: "symbolic link or reparse-point ancestor is not followed during wildcard expansion"
                     .to_string(),
@@ -387,7 +386,9 @@ fn collect_wildcard_dir(
     paths: &mut Vec<PathBuf>,
 ) {
     if depth >= MAX_SOURCE_MANIFEST_DEPTH {
-        coverage.push(SourceCoverage::LimitReached {
+        coverage.push(SourceCoverage {
+            kind: SourceCoverageKind::LimitReached,
+            source_is_pattern: false,
             path: directory.to_string_lossy().to_string(),
             reason: format!("wildcard nesting exceeds {MAX_SOURCE_MANIFEST_DEPTH} levels"),
         });
@@ -425,7 +426,9 @@ fn collect_wildcard_dir(
             if component_index + 1 == components.len() {
                 if !trailing_directory || metadata.is_dir() {
                     if paths.len() >= MAX_SOURCE_MANIFEST_ENTRIES {
-                        coverage.push(SourceCoverage::LimitReached {
+                        coverage.push(SourceCoverage {
+                            kind: SourceCoverageKind::LimitReached,
+                            source_is_pattern: false,
                             path: directory.to_string_lossy().to_string(),
                             reason: format!(
                                 "wildcard matches exceed the {} file manifest limit",
@@ -456,7 +459,9 @@ fn collect_wildcard_dir(
     let matcher = match glob::Pattern::new(&component.to_ascii_lowercase()) {
         Ok(matcher) => matcher,
         Err(error) => {
-            coverage.push(SourceCoverage::InvalidPattern {
+            coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::InvalidPattern,
+                source_is_pattern: false,
                 path: pattern.to_string(),
                 reason: format!("invalid wildcard pattern: {error}"),
             });
@@ -477,7 +482,9 @@ fn collect_wildcard_dir(
         if component_index + 1 == components.len() {
             if !trailing_directory || metadata.is_dir() {
                 if paths.len() >= MAX_SOURCE_MANIFEST_ENTRIES {
-                    coverage.push(SourceCoverage::LimitReached {
+                    coverage.push(SourceCoverage {
+                        kind: SourceCoverageKind::LimitReached,
+                        source_is_pattern: false,
                         path: directory.to_string_lossy().to_string(),
                         reason: format!(
                             "wildcard matches exceed the {} file manifest limit",
@@ -512,7 +519,9 @@ fn read_wildcard_children(
 ) -> Option<Vec<PathBuf>> {
     match first_reparse_component(directory) {
         Ok(Some(component)) => {
-            coverage.push(SourceCoverage::Unsupported {
+            coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::Unsupported,
+                source_is_pattern: false,
                 path: component.to_string_lossy().to_string(),
                 reason: "symbolic link or reparse-point ancestor is not followed during wildcard expansion"
                     .to_string(),
@@ -527,7 +536,9 @@ fn read_wildcard_children(
     }
     *inspected_work = inspected_work.saturating_add(1);
     if *inspected_work > MAX_SOURCE_MANIFEST_WORK {
-        coverage.push(SourceCoverage::LimitReached {
+        coverage.push(SourceCoverage {
+            kind: SourceCoverageKind::LimitReached,
+            source_is_pattern: false,
             path: directory.to_string_lossy().to_string(),
             reason: format!("source expansion work exceeds {MAX_SOURCE_MANIFEST_WORK}"),
         });
@@ -578,7 +589,9 @@ fn read_wildcard_children(
         entries.truncate(MAX_SOURCE_MANIFEST_ENTRIES);
     }
     if entry_limit_reached {
-        coverage.push(SourceCoverage::LimitReached {
+        coverage.push(SourceCoverage {
+            kind: SourceCoverageKind::LimitReached,
+            source_is_pattern: false,
             path: directory.to_string_lossy().to_string(),
             reason: format!(
                 "wildcard directory exceeds the {} entry limit",
@@ -587,7 +600,9 @@ fn read_wildcard_children(
         });
     }
     if work_exhausted {
-        coverage.push(SourceCoverage::LimitReached {
+        coverage.push(SourceCoverage {
+            kind: SourceCoverageKind::LimitReached,
+            source_is_pattern: false,
             path: directory.to_string_lossy().to_string(),
             reason: format!("source expansion work exceeds {MAX_SOURCE_MANIFEST_WORK}"),
         });
@@ -601,7 +616,9 @@ fn wildcard_entry_metadata(
 ) -> Option<fs::Metadata> {
     match first_reparse_component(path) {
         Ok(Some(component)) => {
-            coverage.push(SourceCoverage::Unsupported {
+            coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::Unsupported,
+                source_is_pattern: false,
                 path: component.to_string_lossy().to_string(),
                 reason: "symbolic link or reparse point is not followed during wildcard expansion"
                     .to_string(),
@@ -616,7 +633,9 @@ fn wildcard_entry_metadata(
     }
     match fs::symlink_metadata(path) {
         Ok(metadata) if is_reparse_or_symlink(&metadata) => {
-            coverage.push(SourceCoverage::Unsupported {
+            coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::Unsupported,
+                source_is_pattern: false,
                 path: path.to_string_lossy().to_string(),
                 reason: "symbolic link or reparse point is not followed during wildcard expansion"
                     .to_string(),
@@ -639,9 +658,24 @@ fn push_wildcard_io_coverage(
     let path = path.to_string_lossy().to_string();
     let reason = error.to_string();
     coverage.push(match error.kind() {
-        std::io::ErrorKind::PermissionDenied => SourceCoverage::AccessDenied { path, reason },
-        std::io::ErrorKind::NotFound => SourceCoverage::Missing { path, reason },
-        _ => SourceCoverage::Unsupported { path, reason },
+        std::io::ErrorKind::PermissionDenied => SourceCoverage {
+            kind: SourceCoverageKind::AccessDenied,
+            path,
+            reason,
+            source_is_pattern: false,
+        },
+        std::io::ErrorKind::NotFound => SourceCoverage {
+            kind: SourceCoverageKind::Missing,
+            path,
+            reason,
+            source_is_pattern: false,
+        },
+        _ => SourceCoverage {
+            kind: SourceCoverageKind::Unsupported,
+            path,
+            reason,
+            source_is_pattern: false,
+        },
     });
 }
 fn expand_path(
@@ -674,7 +708,9 @@ fn expand_path(
     if !matches!(initial_kind, EventLogSourceKind::Vss) {
         match first_reparse_component(path) {
             Ok(Some(component)) => {
-                manifest.coverage.push(SourceCoverage::Unsupported {
+                manifest.coverage.push(SourceCoverage {
+                    kind: SourceCoverageKind::Unsupported,
+                    source_is_pattern: false,
                     path: path_string.clone(),
                     reason: format!(
                         "symbolic link or reparse-point ancestor is not followed: {}",
@@ -685,7 +721,9 @@ fn expand_path(
             }
             Ok(None) => {}
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                manifest.coverage.push(SourceCoverage::AccessDenied {
+                manifest.coverage.push(SourceCoverage {
+                    kind: SourceCoverageKind::AccessDenied,
+                    source_is_pattern: false,
                     path: path_string.clone(),
                     reason: "source ancestor metadata access was denied".to_string(),
                 });
@@ -706,7 +744,9 @@ fn expand_path(
                 manifest.coverage.push(gap);
                 return Ok(());
             }
-            manifest.coverage.push(SourceCoverage::Missing {
+            manifest.coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::Missing,
+                source_is_pattern: false,
                 path: path_string,
                 reason: "source path does not exist".to_string(),
             });
@@ -717,7 +757,9 @@ fn expand_path(
                 manifest.coverage.push(gap);
                 return Ok(());
             }
-            manifest.coverage.push(SourceCoverage::AccessDenied {
+            manifest.coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::AccessDenied,
+                source_is_pattern: false,
                 path: path_string,
                 reason: "source metadata access was denied".to_string(),
             });
@@ -740,7 +782,9 @@ fn expand_path(
         && !is_archive_candidate(path)
         && !is_archived_event_log_filename(&path_string)
     {
-        manifest.coverage.push(SourceCoverage::Unsupported {
+        manifest.coverage.push(SourceCoverage {
+            kind: SourceCoverageKind::Unsupported,
+            source_is_pattern: false,
             path: path_string.clone(),
             reason: "archive sources must name an archive container, not an EVTX file".to_string(),
         });
@@ -754,7 +798,9 @@ fn expand_path(
     }
 
     if is_reparse_or_symlink(&metadata) {
-        manifest.coverage.push(SourceCoverage::Unsupported {
+        manifest.coverage.push(SourceCoverage {
+            kind: SourceCoverageKind::Unsupported,
+            source_is_pattern: false,
             path: path_string,
             reason: "symbolic links and reparse points are not followed during source expansion"
                 .to_string(),
@@ -764,7 +810,9 @@ fn expand_path(
 
     if metadata.is_dir() {
         if depth >= MAX_SOURCE_MANIFEST_DEPTH {
-            manifest.coverage.push(SourceCoverage::LimitReached {
+            manifest.coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::LimitReached,
+                source_is_pattern: false,
                 path: path_string,
                 reason: format!("folder nesting exceeds {MAX_SOURCE_MANIFEST_DEPTH} levels"),
             });
@@ -773,7 +821,9 @@ fn expand_path(
         let listing = match crate::commands::file_ops::list_log_folder(path_string.clone()) {
             Ok(listing) => listing,
             Err(crate::error::AppError::AccessDenied { .. }) => {
-                manifest.coverage.push(SourceCoverage::AccessDenied {
+                manifest.coverage.push(SourceCoverage {
+                    kind: SourceCoverageKind::AccessDenied,
+                    source_is_pattern: false,
                     path: path_string,
                     reason: "folder listing access was denied".to_string(),
                 });
@@ -781,7 +831,9 @@ fn expand_path(
             }
             Err(crate::error::AppError::InvalidInput(reason))
             | Err(crate::error::AppError::PlatformUnsupported(reason)) => {
-                manifest.coverage.push(SourceCoverage::Unsupported {
+                manifest.coverage.push(SourceCoverage {
+                    kind: SourceCoverageKind::Unsupported,
+                    source_is_pattern: false,
                     path: path_string,
                     reason,
                 });
@@ -789,15 +841,21 @@ fn expand_path(
             }
             Err(crate::error::AppError::Io(error)) => {
                 let coverage = match error.kind() {
-                    std::io::ErrorKind::NotFound => SourceCoverage::Missing {
+                    std::io::ErrorKind::NotFound => SourceCoverage {
+                        kind: SourceCoverageKind::Missing,
+                        source_is_pattern: false,
                         path: path_string,
                         reason: error.to_string(),
                     },
-                    std::io::ErrorKind::PermissionDenied => SourceCoverage::AccessDenied {
+                    std::io::ErrorKind::PermissionDenied => SourceCoverage {
+                        kind: SourceCoverageKind::AccessDenied,
+                        source_is_pattern: false,
                         path: path_string,
                         reason: error.to_string(),
                     },
-                    _ => SourceCoverage::Unsupported {
+                    _ => SourceCoverage {
+                        kind: SourceCoverageKind::Unsupported,
+                        source_is_pattern: false,
                         path: path_string,
                         reason: error.to_string(),
                     },
@@ -806,7 +864,9 @@ fn expand_path(
                 return Ok(());
             }
             Err(error) => {
-                manifest.coverage.push(SourceCoverage::Unsupported {
+                manifest.coverage.push(SourceCoverage {
+                    kind: SourceCoverageKind::Unsupported,
+                    source_is_pattern: false,
                     path: path_string,
                     reason: error.to_string(),
                 });
@@ -814,7 +874,9 @@ fn expand_path(
             }
         };
         if listing.entries.is_empty() && listing.child_errors.is_empty() {
-            manifest.coverage.push(SourceCoverage::Empty {
+            manifest.coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::Empty,
+                source_is_pattern: false,
                 path: path_string.clone(),
                 reason: "folder contains no EVTX files".to_string(),
             });
@@ -823,7 +885,9 @@ fn expand_path(
             let coverage = if child_error.reason.contains("limit")
                 || child_error.reason.contains("truncated")
             {
-                SourceCoverage::LimitReached {
+                SourceCoverage {
+                    kind: SourceCoverageKind::LimitReached,
+                    source_is_pattern: false,
                     path: child_error.path.clone(),
                     reason: child_error.reason.clone(),
                 }
@@ -831,19 +895,25 @@ fn expand_path(
                 || child_error.reason.contains("symbolic link")
                 || child_error.reason.contains("reparse point")
             {
-                SourceCoverage::Unsupported {
+                SourceCoverage {
+                    kind: SourceCoverageKind::Unsupported,
+                    source_is_pattern: false,
                     path: child_error.path.clone(),
                     reason: child_error.reason.clone(),
                 }
             } else if child_error.reason.contains("denied")
                 || child_error.reason.contains("Permission denied")
             {
-                SourceCoverage::AccessDenied {
+                SourceCoverage {
+                    kind: SourceCoverageKind::AccessDenied,
+                    source_is_pattern: false,
                     path: child_error.path.clone(),
                     reason: child_error.reason.clone(),
                 }
             } else {
-                SourceCoverage::Missing {
+                SourceCoverage {
+                    kind: SourceCoverageKind::Missing,
+                    source_is_pattern: false,
                     path: child_error.path.clone(),
                     reason: child_error.reason.clone(),
                 }
@@ -853,7 +923,9 @@ fn expand_path(
 
         for entry in listing.entries {
             if manifest.entries.len() >= MAX_SOURCE_MANIFEST_ENTRIES {
-                manifest.coverage.push(SourceCoverage::LimitReached {
+                manifest.coverage.push(SourceCoverage {
+                    kind: SourceCoverageKind::LimitReached,
+                    source_is_pattern: false,
                     path: path_string.clone(),
                     reason: format!(
                         "source selection exceeds the {} file manifest limit",
@@ -892,7 +964,9 @@ fn expand_path(
     if !(is_evtx_candidate(path)
         || matches!(kind, EventLogSourceKind::Archive) && is_archive_candidate(path))
     {
-        manifest.coverage.push(SourceCoverage::Unsupported {
+        manifest.coverage.push(SourceCoverage {
+            kind: SourceCoverageKind::Unsupported,
+            source_is_pattern: false,
             path: path_string,
             reason: "source path is not an EVTX file or supported diagnostic ZIP".to_string(),
         });
@@ -919,14 +993,20 @@ fn expand_path(
 }
 
 fn record_manifest_limit(manifest: &mut EventLogSourceManifest, path: &Path, reason: &str) {
-    if manifest
-        .coverage
-        .iter()
-        .any(|coverage| matches!(coverage, SourceCoverage::LimitReached { .. }))
-    {
+    if manifest.coverage.iter().any(|coverage| {
+        matches!(
+            coverage,
+            SourceCoverage {
+                kind: SourceCoverageKind::LimitReached,
+                ..
+            }
+        )
+    }) {
         return;
     }
-    manifest.coverage.push(SourceCoverage::LimitReached {
+    manifest.coverage.push(SourceCoverage {
+        kind: SourceCoverageKind::LimitReached,
+        source_is_pattern: false,
         path: path.to_string_lossy().to_string(),
         reason: reason.to_string(),
     });
@@ -1047,7 +1127,9 @@ fn gated_source(
         } else {
             "VSS event-log sources are only available on Windows"
         };
-        Some(SourceCoverage::Unsupported {
+        Some(SourceCoverage {
+            kind: SourceCoverageKind::Unsupported,
+            source_is_pattern: false,
             path: path.to_string(),
             reason: reason.to_string(),
         })
@@ -1061,7 +1143,9 @@ fn gated_source(
             } else {
                 "VSS event-log sources require an elevated process"
             };
-            Some(SourceCoverage::AccessDenied {
+            Some(SourceCoverage {
+                kind: SourceCoverageKind::AccessDenied,
+                source_is_pattern: false,
                 path: path.to_string(),
                 reason: reason.to_string(),
             })
@@ -1242,7 +1326,9 @@ fn validate_source_manifest(input: &EventLogSourceManifest) -> EventLogSourceMan
         .cloned()
         .collect();
     if input.coverage.len() > MAX_SOURCE_MANIFEST_ENTRIES {
-        coverage.push(SourceCoverage::LimitReached {
+        coverage.push(SourceCoverage {
+            kind: SourceCoverageKind::LimitReached,
+            source_is_pattern: false,
             path: "<manifest coverage>".to_string(),
             reason: "source manifest coverage exceeds the file manifest limit".to_string(),
         });
@@ -1282,7 +1368,9 @@ fn validate_source_manifest(input: &EventLogSourceManifest) -> EventLogSourceMan
             && !is_archive_candidate(path)
             && !is_archived_event_log_filename(&source.path)
         {
-            validated.coverage.push(SourceCoverage::Unsupported {
+            validated.coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::Unsupported,
+                source_is_pattern: false,
                 path: source.path.clone(),
                 reason: "archive sources must name an archive container, not an EVTX file"
                     .to_string(),
@@ -1296,7 +1384,9 @@ fn validate_source_manifest(input: &EventLogSourceManifest) -> EventLogSourceMan
         if !matches!(kind, EventLogSourceKind::Vss) {
             match first_reparse_component(path) {
                 Ok(Some(component)) => {
-                    validated.coverage.push(SourceCoverage::Unsupported {
+                    validated.coverage.push(SourceCoverage {
+                        kind: SourceCoverageKind::Unsupported,
+                        source_is_pattern: false,
                         path: source.path.clone(),
                         reason: format!(
                             "symbolic link or reparse-point ancestor is not followed: {}",
@@ -1307,14 +1397,18 @@ fn validate_source_manifest(input: &EventLogSourceManifest) -> EventLogSourceMan
                 }
                 Ok(None) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    validated.coverage.push(SourceCoverage::AccessDenied {
+                    validated.coverage.push(SourceCoverage {
+                        kind: SourceCoverageKind::AccessDenied,
+                        source_is_pattern: false,
                         path: source.path.clone(),
                         reason: "source ancestor metadata access was denied".to_string(),
                     });
                     continue;
                 }
                 Err(_) => {
-                    validated.coverage.push(SourceCoverage::Missing {
+                    validated.coverage.push(SourceCoverage {
+                        kind: SourceCoverageKind::Missing,
+                        source_is_pattern: false,
                         path: source.path.clone(),
                         reason: "source ancestor metadata could not be read".to_string(),
                     });
@@ -1325,7 +1419,9 @@ fn validate_source_manifest(input: &EventLogSourceManifest) -> EventLogSourceMan
         if !(is_evtx_candidate(path)
             || matches!(kind, EventLogSourceKind::Archive) && is_archive_candidate(path))
         {
-            validated.coverage.push(SourceCoverage::Unsupported {
+            validated.coverage.push(SourceCoverage {
+                kind: SourceCoverageKind::Unsupported,
+                source_is_pattern: false,
                 path: source.path.clone(),
                 reason: "manifest entry is not an EVTX filename or supported diagnostic ZIP"
                     .to_string(),
@@ -1349,7 +1445,9 @@ fn validate_source_manifest(input: &EventLogSourceManifest) -> EventLogSourceMan
     }
     if validated.coverage.len() > MAX_SOURCE_MANIFEST_ENTRIES {
         validated.coverage.truncate(MAX_SOURCE_MANIFEST_ENTRIES - 1);
-        validated.coverage.push(SourceCoverage::LimitReached {
+        validated.coverage.push(SourceCoverage {
+            kind: SourceCoverageKind::LimitReached,
+            source_is_pattern: false,
             path: "<manifest coverage>".to_string(),
             reason: "source manifest diagnostics exceed the file manifest limit".to_string(),
         });
@@ -1357,34 +1455,18 @@ fn validate_source_manifest(input: &EventLogSourceManifest) -> EventLogSourceMan
     validated
 }
 
-fn coverage_path(coverage: &SourceCoverage) -> &str {
-    match coverage {
-        SourceCoverage::Unsupported { path, .. }
-        | SourceCoverage::AccessDenied { path, .. }
-        | SourceCoverage::Missing { path, .. }
-        | SourceCoverage::Empty { path, .. }
-        | SourceCoverage::InvalidPattern { path, .. }
-        | SourceCoverage::LimitReached { path, .. } => path,
-    }
-}
 fn coverage_gap_from_source_coverage(coverage: &SourceCoverage) -> EvtxCoverageGap {
-    let (path, kind, reason) = match coverage {
-        SourceCoverage::Unsupported { path, reason } => {
-            (path, EvtxCoverageGapKind::Unsupported, reason)
-        }
-        SourceCoverage::AccessDenied { path, reason } => {
-            (path, EvtxCoverageGapKind::AccessDenied, reason)
-        }
-        SourceCoverage::Missing { path, reason } => (path, EvtxCoverageGapKind::Missing, reason),
-        SourceCoverage::Empty { path, reason } => (path, EvtxCoverageGapKind::Empty, reason),
-        SourceCoverage::InvalidPattern { path, reason } => {
-            (path, EvtxCoverageGapKind::InvalidPattern, reason)
-        }
-        SourceCoverage::LimitReached { path, reason } => {
-            (path, EvtxCoverageGapKind::LimitReached, reason)
-        }
+    let kind = match coverage.kind {
+        SourceCoverageKind::Unsupported => EvtxCoverageGapKind::Unsupported,
+        SourceCoverageKind::AccessDenied => EvtxCoverageGapKind::AccessDenied,
+        SourceCoverageKind::Missing => EvtxCoverageGapKind::Missing,
+        SourceCoverageKind::Empty => EvtxCoverageGapKind::Empty,
+        SourceCoverageKind::InvalidPattern => EvtxCoverageGapKind::InvalidPattern,
+        SourceCoverageKind::LimitReached => EvtxCoverageGapKind::LimitReached,
     };
-    EvtxCoverageGap::new(path.clone(), kind, reason.clone())
+    let mut gap = EvtxCoverageGap::new(coverage.path.clone(), kind, coverage.reason.clone());
+    gap.source_is_pattern = coverage.source_is_pattern;
+    gap
 }
 
 fn coverage_gap_from_evtx_error(source: &str, error: &evtx::err::EvtxError) -> EvtxCoverageGap {
@@ -1432,7 +1514,7 @@ fn source_record_budget_gap(source: &str) -> EvtxCoverageGap {
         EvtxCoverageGapKind::Limit,
         format!(
             "source manifest record budget of {MAX_SOURCE_RECORDS} records was exhausted; \
-             later records/files were omitted"
+             records from this source were omitted"
         ),
     )
 }
@@ -1444,18 +1526,32 @@ fn aggregate_budget_gap_reason(total_source_records: usize, total_source_bytes: 
     ) {
         (true, true) => format!(
             "source manifest aggregate record budget of {MAX_SOURCE_RECORDS} records and byte \
-             budget of {MAX_SOURCE_BYTES} bytes were exhausted; later records/files were omitted"
+             budget of {MAX_SOURCE_BYTES} bytes were exhausted"
         ),
         (true, false) => format!(
             "source manifest aggregate record budget of {MAX_SOURCE_RECORDS} records was \
-             exhausted; later records/files were omitted"
+             exhausted"
         ),
         (false, true) => format!(
-            "source manifest aggregate byte budget of {MAX_SOURCE_BYTES} bytes was exhausted; \
-             later records/files were omitted"
+            "source manifest aggregate byte budget of {MAX_SOURCE_BYTES} bytes was exhausted"
         ),
         (false, false) => unreachable!("aggregate budget gap requires an exhausted budget"),
     }
+}
+
+fn skipped_source_coverage(
+    sources: &[EventLogSource],
+    reason: &str,
+) -> (Vec<EvtxCoverageGap>, String) {
+    let gaps = sources
+        .iter()
+        .map(|source| EvtxCoverageGap::new(&source.path, EvtxCoverageGapKind::Limit, reason))
+        .collect();
+    let summary = format!(
+        "<source manifest>: {reason}. {} sources were not read",
+        sources.len()
+    );
+    (gaps, summary)
 }
 
 fn format_coverage_gap(gap: &EvtxCoverageGap) -> String {
@@ -1494,10 +1590,17 @@ fn bound_coverage_gaps(gaps: &mut Vec<EvtxCoverageGap>, source: &str) {
         format!("{omitted} additional recovery gaps were coalesced"),
     ));
 }
-fn bound_result_coverage(gaps: &mut Vec<EvtxCoverageGap>, messages: &mut Vec<String>) {
+fn bound_result_coverage(
+    gaps: &mut Vec<EvtxCoverageGap>,
+    messages: &mut Vec<String>,
+    protected_budget_gaps: usize,
+) {
     if gaps.len() > MAX_COVERAGE_GAPS_RESULT {
-        let omitted = gaps.len() - (MAX_COVERAGE_GAPS_RESULT - 1);
-        let omitted_sources: BTreeSet<&str> = gaps[MAX_COVERAGE_GAPS_RESULT - 1..]
+        // Exact budget gaps are bounded by the number of validated sources.
+        // If they fill the result, retain the coalescing summary as an operator message.
+        let retained = (MAX_COVERAGE_GAPS_RESULT - 1).max(protected_budget_gaps);
+        let omitted = gaps.len() - retained;
+        let omitted_sources: BTreeSet<&str> = gaps[retained..]
             .iter()
             .map(|gap| gap.source.as_str())
             .collect();
@@ -1511,12 +1614,14 @@ fn bound_result_coverage(gaps: &mut Vec<EvtxCoverageGap>, messages: &mut Vec<Str
             "{omitted} additional recovery gaps across {} sources were coalesced; affected sources include {preview}",
             omitted_sources.len()
         );
-        gaps.truncate(MAX_COVERAGE_GAPS_RESULT - 1);
-        gaps.push(EvtxCoverageGap::new(
-            "<coverage>",
-            EvtxCoverageGapKind::Limit,
-            reason.clone(),
-        ));
+        gaps.truncate(retained);
+        if retained < MAX_COVERAGE_GAPS_RESULT {
+            gaps.push(EvtxCoverageGap::new(
+                "<coverage>",
+                EvtxCoverageGapKind::Limit,
+                reason.clone(),
+            ));
+        }
         messages.truncate(MAX_COVERAGE_GAPS_RESULT - 1);
         messages.push(format!("<coverage>: {reason}"));
     } else if messages.len() > MAX_COVERAGE_GAPS_RESULT {
@@ -1603,9 +1708,11 @@ where
     let mut total_source_records = 0usize;
     let mut archive_members = Vec::new();
     let mut omitted_archive_members = 0usize;
+    let mut cutoff_gaps = Vec::new();
+    let mut cutoff_message = None;
+    let mut record_budget_gap_index = None;
 
     for (source_index, source) in manifest.entries.iter().enumerate() {
-        let mut record_budget_gap_added = false;
         let path = Path::new(&source.path);
         let source_metadata = fs::metadata(path).ok();
         let source_bytes = source_metadata
@@ -1616,19 +1723,13 @@ where
             .is_some_and(|metadata| metadata.is_dir());
         if total_source_bytes.saturating_add(source_bytes) > MAX_SOURCE_BYTES {
             parse_errors = parse_errors.saturating_add(1);
-            error_messages.push(format!(
-                "{}: source manifest byte budget of {} bytes was exhausted; later files were not parsed",
-                source.path, MAX_SOURCE_BYTES
-            ));
-            coverage_gaps.push(EvtxCoverageGap::new(
-                &source.path,
-                EvtxCoverageGapKind::Limit,
-                format!(
-                    "source manifest byte budget of {} bytes was exhausted; \
-                     later records/files were omitted",
-                    MAX_SOURCE_BYTES
-                ),
-            ));
+            let reason = format!(
+                "source manifest aggregate byte budget of {MAX_SOURCE_BYTES} bytes cannot accommodate the next source"
+            );
+            let (gaps, message) =
+                skipped_source_coverage(&manifest.entries[source_index..], &reason);
+            cutoff_gaps = gaps;
+            cutoff_message = Some(message);
             break;
         }
         total_source_bytes = total_source_bytes.saturating_add(source_bytes);
@@ -1647,7 +1748,7 @@ where
                     &mut coverage_gaps,
                     &mut error_messages,
                     &mut total_source_records,
-                    &mut record_budget_gap_added,
+                    &mut record_budget_gap_index,
                     &mut emit,
                 ) {
                     Ok(()) => true,
@@ -1695,7 +1796,7 @@ where
                     &mut coverage_gaps,
                     &mut error_messages,
                     &mut total_source_records,
-                    &mut record_budget_gap_added,
+                    &mut record_budget_gap_index,
                     &mut emit,
                 )?,
                 Err(gap) => {
@@ -1715,17 +1816,11 @@ where
                 || total_source_bytes >= MAX_SOURCE_BYTES)
         {
             parse_errors = parse_errors.saturating_add(1);
-            error_messages.push(format!(
-                "{}: source manifest aggregate budget was exhausted; later files were not parsed",
-                source.path
-            ));
-            if !(record_budget_gap_added && total_source_records >= MAX_SOURCE_RECORDS) {
-                coverage_gaps.push(EvtxCoverageGap::new(
-                    &source.path,
-                    EvtxCoverageGapKind::Limit,
-                    aggregate_budget_gap_reason(total_source_records, total_source_bytes),
-                ));
-            }
+            let reason = aggregate_budget_gap_reason(total_source_records, total_source_bytes);
+            let (gaps, message) =
+                skipped_source_coverage(&manifest.entries[source_index + 1..], &reason);
+            cutoff_gaps = gaps;
+            cutoff_message = Some(message);
             break;
         }
     }
@@ -1752,7 +1847,20 @@ where
         error_messages.push(format_coverage_gap(&gap));
         coverage_gaps.push(gap);
     }
-    bound_result_coverage(&mut coverage_gaps, &mut error_messages);
+    if let Some(index) = record_budget_gap_index {
+        cutoff_gaps.insert(0, coverage_gaps.remove(index));
+    }
+    if let Some(message) = cutoff_message {
+        error_messages.insert(0, message);
+    }
+    let protected_budget_gaps = cutoff_gaps.len();
+    cutoff_gaps.append(&mut coverage_gaps);
+    let mut coverage_gaps = cutoff_gaps;
+    bound_result_coverage(
+        &mut coverage_gaps,
+        &mut error_messages,
+        protected_budget_gaps,
+    );
 
     Ok(EvtxParseResult {
         total_records: total_source_records as u64,
@@ -1775,7 +1883,7 @@ fn append_parsed_file<F>(
     coverage_gaps: &mut Vec<EvtxCoverageGap>,
     error_messages: &mut Vec<String>,
     total_source_records: &mut usize,
-    record_budget_gap_added: &mut bool,
+    record_budget_gap_index: &mut Option<usize>,
     emit: &mut F,
 ) -> Result<(), String>
 where
@@ -1785,17 +1893,21 @@ where
     for record in &mut records {
         record.source_label = source_path.to_string();
     }
-    if records.len() > MAX_SOURCE_RECORDS.saturating_sub(*total_source_records) {
-        let remaining = MAX_SOURCE_RECORDS.saturating_sub(*total_source_records);
+    let remaining = MAX_SOURCE_RECORDS.saturating_sub(*total_source_records);
+    if records.len() > remaining {
         records.truncate(remaining);
         *parse_errors = (*parse_errors).saturating_add(1);
-        error_messages.push(format!(
-            "{source_path}: source manifest record budget of {MAX_SOURCE_RECORDS} records was exhausted; later files were not parsed"
-        ));
-        if !*record_budget_gap_added {
-            coverage_gaps.push(source_record_budget_gap(source_path));
-            *record_budget_gap_added = true;
+        let gap = source_record_budget_gap(source_path);
+        error_messages.push(format_coverage_gap(&gap));
+        if record_budget_gap_index.is_none() {
+            *record_budget_gap_index = Some(coverage_gaps.len());
+            coverage_gaps.push(gap);
         }
+    } else if records.len() == remaining && record_budget_gap_index.is_none() {
+        // Archive readers may truncate the limiting member before it reaches the manifest.
+        *record_budget_gap_index = file
+            .record_budget_gap_index
+            .map(|index| coverage_gaps.len() + index);
     }
     *total_source_records = (*total_source_records).saturating_add(records.len());
     *parse_errors = (*parse_errors).saturating_add(file.parse_errors);
@@ -1882,6 +1994,7 @@ pub(crate) struct ParsedFile {
     /// Operator-facing explanations, already summarised.
     pub(crate) messages: Vec<String>,
     pub(crate) coverage_gaps: Vec<EvtxCoverageGap>,
+    pub(crate) record_budget_gap_index: Option<usize>,
 }
 fn append_chunk_gaps(
     gaps: &mut Vec<EvtxCoverageGap>,
@@ -2484,6 +2597,7 @@ where
         parse_errors,
         messages,
         coverage_gaps,
+        record_budget_gap_index: None,
     })
 }
 
@@ -2671,11 +2785,15 @@ mod tests {
     #[test]
     fn coverage_deduplication_preserves_case_sensitive_paths() {
         let mut coverage = vec![
-            SourceCoverage::Missing {
+            SourceCoverage {
+                kind: SourceCoverageKind::Missing,
+                source_is_pattern: false,
                 path: "Logs/App.evtx".to_string(),
                 reason: "missing".to_string(),
             },
-            SourceCoverage::Missing {
+            SourceCoverage {
+                kind: SourceCoverageKind::Missing,
+                source_is_pattern: false,
                 path: "logs/App.evtx".to_string(),
                 reason: "missing".to_string(),
             },
@@ -2799,7 +2917,7 @@ mod tests {
         let mut coverage_gaps = Vec::new();
         let mut error_messages = Vec::new();
         let mut total_source_records = 0;
-        let mut record_budget_gap_added = false;
+        let mut record_budget_gap_index = None;
         let mut emit = |batch| {
             records.extend(batch);
             Ok(())
@@ -2812,13 +2930,14 @@ mod tests {
                 parse_errors: 1,
                 messages: vec![format!("{source}: text member is empty")],
                 coverage_gaps: Vec::new(),
+                record_budget_gap_index: None,
             },
             &mut channels,
             &mut parse_errors,
             &mut coverage_gaps,
             &mut error_messages,
             &mut total_source_records,
-            &mut record_budget_gap_added,
+            &mut record_budget_gap_index,
             &mut emit,
         )
         .expect("batch emits");
@@ -2843,7 +2962,7 @@ mod tests {
         let mut coverage_gaps = Vec::new();
         let mut error_messages = Vec::new();
         let mut total_source_records = 0;
-        let mut record_budget_gap_added = false;
+        let mut record_budget_gap_index = None;
         let mut emit = |batch| {
             records.extend(batch);
             Ok(())
@@ -2856,13 +2975,14 @@ mod tests {
                 parse_errors: 2,
                 messages: vec![format_coverage_gap(&first_gap)],
                 coverage_gaps: vec![first_gap.clone(), second_gap.clone()],
+                record_budget_gap_index: None,
             },
             &mut channels,
             &mut parse_errors,
             &mut coverage_gaps,
             &mut error_messages,
             &mut total_source_records,
-            &mut record_budget_gap_added,
+            &mut record_budget_gap_index,
             &mut emit,
         )
         .expect("batch emits");
@@ -2876,6 +2996,67 @@ mod tests {
         );
     }
     #[test]
+    fn exact_budget_gaps_keep_every_source_when_the_result_is_full() {
+        let sources: Vec<_> = (0..MAX_COVERAGE_GAPS_RESULT - 1)
+            .map(|id| EventLogSource {
+                source_id: id.to_string(),
+                path: format!("source-{id}.evtx"),
+                kind: EventLogSourceKind::File,
+            })
+            .collect();
+        let (mut gaps, summary) = skipped_source_coverage(&sources, "record budget exhausted");
+        let mut recovery = vec![EvtxCoverageGap::new(
+            "recovery.evtx",
+            EvtxCoverageGapKind::File,
+            "unreadable",
+        )];
+        let mut messages = vec![summary.clone()];
+        let mut limiting_gap = None;
+        let member = "capture.zip::System.evtx";
+        append_parsed_file(
+            member,
+            ParsedFile {
+                records: vec![budget_test_record()],
+                parse_errors: 0,
+                messages: Vec::new(),
+                coverage_gaps: vec![EvtxCoverageGap::new(
+                    member,
+                    EvtxCoverageGapKind::Limit,
+                    "archive record budget omitted parsed records",
+                )],
+                record_budget_gap_index: Some(0),
+            },
+            &mut Vec::new(),
+            &mut 0,
+            &mut recovery,
+            &mut messages,
+            &mut (MAX_SOURCE_RECORDS - 1),
+            &mut limiting_gap,
+            &mut |_| Ok(()),
+        )
+        .expect("append the limiting archive member");
+        gaps.insert(
+            0,
+            recovery.remove(limiting_gap.expect("protect the partial member")),
+        );
+        let protected = gaps.len();
+        gaps.append(&mut recovery);
+
+        bound_result_coverage(&mut gaps, &mut messages, protected);
+
+        assert_eq!(gaps[0].source, member);
+        assert!(gaps[1..]
+            .iter()
+            .map(|gap| &gap.source)
+            .eq(sources.iter().map(|source| &source.path)));
+        assert_eq!(messages[0], summary);
+        assert!(messages
+            .last()
+            .unwrap()
+            .contains("additional recovery gaps"));
+    }
+
+    #[test]
     fn append_record_budget_adds_one_structured_gap_and_keeps_legacy_messages() {
         let source = "first.evtx";
         let mut records = Vec::new();
@@ -2884,7 +3065,7 @@ mod tests {
         let mut coverage_gaps = Vec::new();
         let mut error_messages = Vec::new();
         let mut total_source_records = MAX_SOURCE_RECORDS - 1;
-        let mut record_budget_gap_added = false;
+        let mut record_budget_gap_index = None;
         let mut emit = |batch| {
             records.extend(batch);
             Ok(())
@@ -2897,13 +3078,14 @@ mod tests {
                 parse_errors: 0,
                 messages: Vec::new(),
                 coverage_gaps: Vec::new(),
+                record_budget_gap_index: None,
             },
             &mut channels,
             &mut parse_errors,
             &mut coverage_gaps,
             &mut error_messages,
             &mut total_source_records,
-            &mut record_budget_gap_added,
+            &mut record_budget_gap_index,
             &mut emit,
         )
         .expect("first batch emits");
@@ -2914,13 +3096,14 @@ mod tests {
                 parse_errors: 0,
                 messages: Vec::new(),
                 coverage_gaps: Vec::new(),
+                record_budget_gap_index: None,
             },
             &mut channels,
             &mut parse_errors,
             &mut coverage_gaps,
             &mut error_messages,
             &mut total_source_records,
-            &mut record_budget_gap_added,
+            &mut record_budget_gap_index,
             &mut emit,
         )
         .expect("second batch emits");
@@ -2938,7 +3121,7 @@ mod tests {
             .expect("record budget gap");
         assert_eq!(gap.source, source);
         assert!(gap.reason.contains("record budget"));
-        assert!(gap.reason.contains("later records/files"));
+        assert!(gap.reason.contains("records from this source were omitted"));
         assert_eq!(error_messages.len(), 2);
         assert!(error_messages[0].contains("record budget"));
         assert!(error_messages[1].contains("record budget"));
@@ -3029,22 +3212,23 @@ mod tests {
     }
     #[test]
     fn byte_budget_before_a_source_has_a_structured_limit_gap() {
-        let first = std::env::temp_dir().join(format!(
-            "cmtrace-event-budget-before-first-{}.evtx",
-            std::process::id()
-        ));
-        let later = std::env::temp_dir().join(format!(
-            "cmtrace-event-budget-before-later-{}.evtx",
-            std::process::id()
-        ));
+        let temp = tempfile::tempdir().expect("create source directory");
+        let first = temp.path().join("first.evtx");
+        let later = temp.path().join("later.evtx");
+        let last = temp.path().join("last.evtx");
         std::fs::write(&first, b"").expect("write first source");
+        std::fs::write(&last, b"").expect("write last source");
         std::fs::File::create(&later)
             .and_then(|file| file.set_len(MAX_SOURCE_BYTES + 1))
             .expect("create oversized later source");
         let (maps, providers) = empty_state();
         let result = parse_evtx_manifest(
             &EventLogSourceManifest {
-                entries: vec![budget_test_source(&first), budget_test_source(&later)],
+                entries: vec![
+                    budget_test_source(&first),
+                    budget_test_source(&later),
+                    budget_test_source(&last),
+                ],
                 coverage: Vec::new(),
             },
             &maps,
@@ -3052,41 +3236,42 @@ mod tests {
         )
         .expect("budget exhaustion is a parse result");
 
-        let later_path = later.to_string_lossy().into_owned();
-        let gap = result
+        let affected: Vec<_> = result
             .coverage_gaps
             .iter()
-            .find(|gap| gap.source == later_path.as_str() && gap.kind == EvtxCoverageGapKind::Limit)
-            .expect("byte budget gap before later source");
-        assert!(gap.reason.contains("byte budget"));
-        assert!(gap.reason.contains("later records/files"));
-        assert!(result
-            .error_messages
-            .iter()
-            .any(|message| message.contains("byte budget") && message.contains(&later_path)));
-
-        std::fs::remove_file(first).expect("remove first source");
-        std::fs::remove_file(later).expect("remove later source");
+            .filter(|gap| {
+                gap.kind == EvtxCoverageGapKind::Limit && gap.reason.contains("byte budget")
+            })
+            .map(|gap| gap.source.as_str())
+            .collect();
+        assert_eq!(
+            affected,
+            [
+                budget_test_source(&later).path,
+                budget_test_source(&last).path
+            ]
+        );
     }
 
     #[test]
     fn byte_budget_after_a_source_has_a_structured_limit_gap() {
-        let first = std::env::temp_dir().join(format!(
-            "cmtrace-event-budget-after-first-{}.evtx",
-            std::process::id()
-        ));
-        let later = std::env::temp_dir().join(format!(
-            "cmtrace-event-budget-after-later-{}.evtx",
-            std::process::id()
-        ));
+        let temp = tempfile::tempdir().expect("create source directory");
+        let first = temp.path().join("first.evtx");
+        let later = temp.path().join("later.evtx");
+        let last = temp.path().join("last.evtx");
         std::fs::File::create(&first)
             .and_then(|file| file.set_len(MAX_SOURCE_BYTES))
             .expect("create first source at byte budget");
         std::fs::write(&later, b"").expect("write later source");
+        std::fs::write(&last, b"").expect("write last source");
         let (maps, providers) = empty_state();
         let result = parse_evtx_manifest(
             &EventLogSourceManifest {
-                entries: vec![budget_test_source(&first), budget_test_source(&later)],
+                entries: vec![
+                    budget_test_source(&first),
+                    budget_test_source(&later),
+                    budget_test_source(&last),
+                ],
                 coverage: Vec::new(),
             },
             &maps,
@@ -3094,21 +3279,21 @@ mod tests {
         )
         .expect("budget exhaustion is a parse result");
 
-        let first_path = first.to_string_lossy().into_owned();
-        let gap = result
+        let affected: Vec<_> = result
             .coverage_gaps
             .iter()
-            .find(|gap| gap.source == first_path.as_str() && gap.kind == EvtxCoverageGapKind::Limit)
-            .expect("byte budget gap after first source");
-        assert!(gap.reason.contains("byte budget"));
-        assert!(gap.reason.contains("later records/files"));
-        assert!(result
-            .error_messages
-            .iter()
-            .any(|message| message.contains("aggregate budget") && message.contains(&first_path)));
-
-        std::fs::remove_file(first).expect("remove first source");
-        std::fs::remove_file(later).expect("remove later source");
+            .filter(|gap| {
+                gap.kind == EvtxCoverageGapKind::Limit && gap.reason.contains("byte budget")
+            })
+            .map(|gap| gap.source.as_str())
+            .collect();
+        assert_eq!(
+            affected,
+            [
+                budget_test_source(&later).path,
+                budget_test_source(&last).path
+            ]
+        );
     }
 
     #[test]
@@ -3287,7 +3472,7 @@ mod tests {
             .collect();
         let mut messages: Vec<_> = gaps.iter().map(format_coverage_gap).collect();
 
-        bound_result_coverage(&mut gaps, &mut messages);
+        bound_result_coverage(&mut gaps, &mut messages, 0);
 
         assert_eq!(gaps.len(), MAX_COVERAGE_GAPS_RESULT);
         assert_eq!(messages.len(), MAX_COVERAGE_GAPS_RESULT);
@@ -3597,6 +3782,7 @@ mod tests {
             parse_errors: 0,
             messages: Vec::new(),
             coverage_gaps: Vec::new(),
+            record_budget_gap_index: None,
         };
         let mut gap = EvtxCoverageGap::new(
             "dirty.evtx",
@@ -3625,6 +3811,7 @@ mod tests {
             parse_errors: 0,
             messages: Vec::new(),
             coverage_gaps: Vec::new(),
+            record_budget_gap_index: None,
         };
         let gaps = (0..=MAX_COVERAGE_GAPS_PER_FILE)
             .map(|chunk_id| {
@@ -3900,7 +4087,7 @@ mod tests {
         assert!(manifest.entries.is_empty());
         assert!(manifest.coverage.iter().any(|coverage| matches!(
             coverage,
-            SourceCoverage::Unsupported { path: covered, reason }
+            SourceCoverage { kind: SourceCoverageKind::Unsupported, path: covered, reason, .. }
                 if covered == path && reason.contains("archived event-log")
         )));
     }
@@ -3917,7 +4104,7 @@ mod tests {
         assert!(manifest.entries.is_empty());
         assert!(manifest.coverage.iter().any(|coverage| matches!(
             coverage,
-            SourceCoverage::Unsupported { path: covered, reason }
+            SourceCoverage { kind: SourceCoverageKind::Unsupported, path: covered, reason, .. }
                 if covered == path && reason.contains("archived event-log")
         )));
 
@@ -3932,7 +4119,7 @@ mod tests {
         assert!(validated.entries.is_empty());
         assert!(validated.coverage.iter().any(|coverage| matches!(
             coverage,
-            SourceCoverage::Unsupported { path: covered, reason }
+            SourceCoverage { kind: SourceCoverageKind::Unsupported, path: covered, reason, .. }
                 if covered == path && reason.contains("archived event-log")
         )));
     }
@@ -4018,7 +4205,7 @@ mod tests {
         assert!(manifest.entries.is_empty());
         assert!(manifest.coverage.iter().any(|coverage| matches!(
             coverage,
-            SourceCoverage::Missing { path, .. } if path == &pattern
+            SourceCoverage { kind: SourceCoverageKind::Missing, path, .. } if path == &pattern
         )));
         std::fs::remove_dir_all(root).expect("remove archive wildcard root");
     }
@@ -4110,7 +4297,10 @@ mod tests {
         assert!(manifest.entries.is_empty());
         assert!(matches!(
             manifest.coverage.as_slice(),
-            [SourceCoverage::Unsupported { .. }]
+            [SourceCoverage {
+                kind: SourceCoverageKind::Unsupported,
+                ..
+            }]
         ));
         let wildcard = build_source_manifest(&[root
             .join("link")
@@ -4119,10 +4309,13 @@ mod tests {
             .to_string()])
         .expect("build wildcard manifest");
         assert!(wildcard.entries.is_empty());
-        assert!(wildcard
-            .coverage
-            .iter()
-            .any(|coverage| matches!(coverage, SourceCoverage::Unsupported { .. })));
+        assert!(wildcard.coverage.iter().any(|coverage| matches!(
+            coverage,
+            SourceCoverage {
+                kind: SourceCoverageKind::Unsupported,
+                ..
+            }
+        )));
         std::fs::remove_dir_all(&root).expect("remove root");
         std::fs::remove_dir_all(&outside).expect("remove outside");
     }
@@ -4141,10 +4334,13 @@ mod tests {
             coverage: Vec::new(),
         });
         assert_eq!(manifest.entries.len(), MAX_SOURCE_MANIFEST_ENTRIES);
-        assert!(manifest
-            .coverage
-            .iter()
-            .any(|coverage| matches!(coverage, SourceCoverage::LimitReached { .. })));
+        assert!(manifest.coverage.iter().any(|coverage| matches!(
+            coverage,
+            SourceCoverage {
+                kind: SourceCoverageKind::LimitReached,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -4162,10 +4358,13 @@ mod tests {
         });
         assert!(manifest.entries.is_empty());
         assert!(manifest.coverage.len() <= MAX_SOURCE_MANIFEST_ENTRIES);
-        assert!(manifest
-            .coverage
-            .iter()
-            .any(|coverage| matches!(coverage, SourceCoverage::LimitReached { .. })));
+        assert!(manifest.coverage.iter().any(|coverage| matches!(
+            coverage,
+            SourceCoverage {
+                kind: SourceCoverageKind::LimitReached,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -4209,10 +4408,13 @@ mod tests {
         let pattern = root.join("*.evtx").to_string_lossy().to_string();
         let manifest = build_source_manifest(&[pattern]).expect("build wildcard manifest");
         assert_eq!(manifest.entries.len(), MAX_SOURCE_MANIFEST_ENTRIES);
-        assert!(manifest
-            .coverage
-            .iter()
-            .any(|coverage| matches!(coverage, SourceCoverage::LimitReached { .. })));
+        assert!(manifest.coverage.iter().any(|coverage| matches!(
+            coverage,
+            SourceCoverage {
+                kind: SourceCoverageKind::LimitReached,
+                ..
+            }
+        )));
         std::fs::remove_dir_all(root).expect("remove wildcard root");
     }
 
@@ -4268,7 +4470,7 @@ mod tests {
         assert!(
             manifest.coverage.iter().any(|coverage| matches!(
                 coverage,
-                SourceCoverage::LimitReached { reason, .. }
+                SourceCoverage { kind: SourceCoverageKind::LimitReached, reason, .. }
                     if reason.contains("source expansion work")
             )),
             "coverage={:?}",
@@ -4283,8 +4485,103 @@ mod tests {
         assert_eq!(manifest.coverage.len(), 1);
         assert!(matches!(
             manifest.coverage[0],
-            SourceCoverage::InvalidPattern { .. }
+            SourceCoverage {
+                kind: SourceCoverageKind::InvalidPattern,
+                source_is_pattern: true,
+                ..
+            }
         ));
+    }
+
+    #[test]
+    fn a_wildcard_root_failure_does_not_name_another_selection_as_incomplete() {
+        let root = tempfile::tempdir().expect("create source directory");
+        let file = root.path().join("report.evtx");
+        std::fs::write(&file, b"fixture").expect("write concrete source");
+        let pattern = file.join("*.evtx").to_string_lossy().into_owned();
+        let manifest = build_source_manifest(&[file.to_string_lossy().into_owned(), pattern])
+            .expect("build manifest");
+
+        assert_eq!(manifest.entries.len(), 1);
+        let [gap] = manifest.coverage.as_slice() else {
+            panic!(
+                "expected one wildcard traversal gap, got {:?}",
+                manifest.coverage
+            );
+        };
+        assert_eq!(
+            normalize_source_path(Path::new(&gap.path)),
+            manifest.entries[0].path
+        );
+        assert!(gap.source_is_pattern);
+    }
+
+    #[test]
+    fn unmatched_wildcard_keeps_pattern_scope_in_the_parse_reply() {
+        let root = tempfile::tempdir().expect("create source directory");
+        let pattern = root.path().join("Sys*.evtx").to_string_lossy().into_owned();
+        let manifest =
+            build_source_manifest(std::slice::from_ref(&pattern)).expect("build manifest");
+        let [coverage] = manifest.coverage.as_slice() else {
+            panic!("expected one pattern gap, got {:?}", manifest.coverage);
+        };
+        assert_eq!(coverage.path, pattern);
+        assert_eq!(coverage.kind, SourceCoverageKind::Missing);
+        assert!(coverage.source_is_pattern);
+        assert_eq!(
+            serde_json::to_value(coverage).unwrap()["sourceIsPattern"],
+            true
+        );
+        let manifest = serde_json::from_value(serde_json::to_value(manifest).unwrap()).unwrap();
+        let result = parse_evtx_manifest(
+            &manifest,
+            &RwLock::new(MapRegistry::new()),
+            &RwLock::new(ProviderStore::default()),
+        )
+        .expect("parse manifest");
+        let [gap] = result.coverage_gaps.as_slice() else {
+            panic!(
+                "expected one parsed pattern gap, got {:?}",
+                result.coverage_gaps
+            );
+        };
+        assert_eq!(gap.source, pattern);
+        assert_eq!(gap.kind, EvtxCoverageGapKind::Missing);
+        assert_eq!(serde_json::to_value(gap).unwrap()["sourceIsPattern"], true);
+    }
+
+    #[test]
+    fn gated_archive_wildcard_keeps_the_underlying_failure_kind() {
+        let root = tempfile::tempdir().expect("create source directory");
+        let pattern = root
+            .path()
+            .join("Archive-*.evtx")
+            .to_string_lossy()
+            .into_owned();
+        let manifest = build_source_manifest_for_selections(&[EventLogSourceSelection {
+            path: pattern.clone(),
+            kind: EventLogSourceKind::Archive,
+        }])
+        .expect("build manifest");
+        let [gap] = manifest.coverage.as_slice() else {
+            panic!(
+                "expected one archive pattern gap, got {:?}",
+                manifest.coverage
+            );
+        };
+        assert_eq!(gap.path, pattern);
+        assert!(gap.source_is_pattern);
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(gap.kind, SourceCoverageKind::Unsupported);
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            gap.kind,
+            if crate::elevation::current_elevation_state().is_elevated {
+                SourceCoverageKind::Missing
+            } else {
+                SourceCoverageKind::AccessDenied
+            }
+        );
     }
 
     #[test]
@@ -4310,7 +4607,7 @@ mod tests {
             assert!(
                 manifest.entries.iter().any(|entry| entry.path.contains("Archive-"))
                     || manifest.coverage.iter().any(|coverage| {
-                        matches!(coverage, SourceCoverage::AccessDenied { path, .. } if path.contains("Archive-"))
+                        matches!(coverage, SourceCoverage { kind: SourceCoverageKind::AccessDenied, path, .. } if path.contains("Archive-"))
                     })
             );
         }
@@ -4323,7 +4620,7 @@ mod tests {
                 .all(|entry| entry.kind == EventLogSourceKind::Wildcard));
             assert!(manifest.coverage.iter().any(|coverage| matches!(
                 coverage,
-                SourceCoverage::Unsupported { path, reason }
+                SourceCoverage { kind: SourceCoverageKind::Unsupported, path, reason, .. }
                     if path.contains("Archive-") && reason.contains("archived event-log")
             )));
         }
@@ -4346,7 +4643,10 @@ mod tests {
             assert_eq!(manifest.coverage.len(), 1);
             assert!(matches!(
                 manifest.coverage[0],
-                SourceCoverage::Unsupported { .. }
+                SourceCoverage {
+                    kind: SourceCoverageKind::Unsupported,
+                    ..
+                }
             ));
         }
     }
@@ -4371,7 +4671,7 @@ mod tests {
             assert!(validated.entries.is_empty());
             assert!(matches!(
                 validated.coverage.as_slice(),
-                [SourceCoverage::AccessDenied { path: covered, .. }] if covered == path
+                [SourceCoverage { kind: SourceCoverageKind::AccessDenied, path: covered, .. }] if covered == path
             ));
         }
     }
@@ -4387,7 +4687,7 @@ mod tests {
 
         assert!(manifest.entries.is_empty());
         assert!(manifest.coverage.iter().any(|coverage| {
-            matches!(coverage, SourceCoverage::Unsupported { path, .. }
+            matches!(coverage, SourceCoverage { kind: SourceCoverageKind::Unsupported, path, .. }
                 if path.contains("HarddiskVolumeShadowCopy1"))
         }));
     }
@@ -4401,7 +4701,7 @@ mod tests {
         assert!(manifest.entries.is_empty());
         assert!(manifest.coverage.iter().any(|coverage| matches!(
             coverage,
-            SourceCoverage::Unsupported { path: covered, reason }
+            SourceCoverage { kind: SourceCoverageKind::Unsupported, path: covered, reason, .. }
                 if covered == path
                     && reason.contains("VSS event-log")
                     && !reason.contains("archived event-log")

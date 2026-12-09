@@ -513,6 +513,15 @@ describe("diagnosis coverage gaps", () => {
     ]);
   });
 
+  it("preserves selection scope alongside a concrete gap with the same path and reason", () => {
+    const gap = { source: "System[copy].evtx", kind: "accessDenied" as const, reason: "denied" };
+    const pattern = { path: gap.source, kind: gap.kind, reason: gap.reason, sourceIsPattern: true };
+
+    expect(
+      mergeDiagnosisCoverageGaps([gap, { ...gap, sourceIsPattern: true }], [pattern], ["System[copy].evtx: denied"], [])
+    ).toEqual([gap, { ...gap, sourceIsPattern: true }]);
+  });
+
   it.each([
     "Application: reader stopped at 100 events; the source may contain more",
     "Application: stopped after 100 events, the channel could not be read further (EvtNext failed)",

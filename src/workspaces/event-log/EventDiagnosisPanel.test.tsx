@@ -281,6 +281,20 @@ describe("EventDiagnosisPanel", () => {
     ).toBeTruthy();
   });
 
+  it("displays a wildcard and a file gap separately when the path and detail match", () => {
+    const file = {
+      ...coverageGap,
+      source: "Security[copy].evtx",
+      detail: "The source could not be read.",
+    };
+    const pattern = { ...file, id: "pattern-gap", sourceIsPattern: true };
+    render(<EventDiagnosisPanel summary={{ ...summary, coverageGaps: [file, pattern] }} />);
+    expandDiagnosis();
+
+    expect(screen.getByText("Coverage: Security[copy].evtx (absent): The source could not be read. (1 occurrence)")).toBeTruthy();
+    expect(screen.getByText("Coverage: Security[copy].evtx (selection pattern) (absent): The source could not be read. (1 occurrence)")).toBeTruthy();
+  });
+
   it("reports omitted rows when an expanded detailed section reaches its cap", () => {
     const cappedSummary: DiagnosisSummary = {
       ...summary,

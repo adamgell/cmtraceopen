@@ -168,17 +168,10 @@ impl Cli {
         {
             return Err("source manifest entries must include sourceId and path".to_owned());
         }
-        if coverage.iter().any(|item| {
-            source_coverage_path(item).trim().is_empty()
-                || match item {
-                    SourceCoverage::Unsupported { reason, .. }
-                    | SourceCoverage::AccessDenied { reason, .. }
-                    | SourceCoverage::Missing { reason, .. }
-                    | SourceCoverage::Empty { reason, .. }
-                    | SourceCoverage::InvalidPattern { reason, .. }
-                    | SourceCoverage::LimitReached { reason, .. } => reason.trim().is_empty(),
-                }
-        }) {
+        if coverage
+            .iter()
+            .any(|item| item.path.trim().is_empty() || item.reason.trim().is_empty())
+        {
             return Err("source manifest coverage entries must include path and reason".to_owned());
         }
         let has_source_manifest =
@@ -764,30 +757,8 @@ fn displayed_timestamp(record: &EvtxRecord) -> String {
     displayed
 }
 
-fn source_coverage_path(coverage: &SourceCoverage) -> &str {
-    match coverage {
-        SourceCoverage::Unsupported { path, .. }
-        | SourceCoverage::AccessDenied { path, .. }
-        | SourceCoverage::Missing { path, .. }
-        | SourceCoverage::Empty { path, .. }
-        | SourceCoverage::InvalidPattern { path, .. }
-        | SourceCoverage::LimitReached { path, .. } => path,
-    }
-}
-
 fn source_coverage_message(coverage: &SourceCoverage) -> String {
-    format!(
-        "{}: {}",
-        source_coverage_path(coverage),
-        match coverage {
-            SourceCoverage::Unsupported { reason, .. }
-            | SourceCoverage::AccessDenied { reason, .. }
-            | SourceCoverage::Missing { reason, .. }
-            | SourceCoverage::Empty { reason, .. }
-            | SourceCoverage::InvalidPattern { reason, .. }
-            | SourceCoverage::LimitReached { reason, .. } => reason,
-        }
-    )
+    format!("{}: {}", coverage.path, coverage.reason)
 }
 
 fn append_unique_messages<I>(target: &mut Vec<String>, messages: I)
@@ -1436,7 +1407,7 @@ where
             source_manifest
                 .coverage
                 .iter()
-                .map(source_coverage_path)
+                .map(|coverage| coverage.path.as_str())
                 .filter(|path| !path.is_empty())
                 .map(str::to_owned),
         );
