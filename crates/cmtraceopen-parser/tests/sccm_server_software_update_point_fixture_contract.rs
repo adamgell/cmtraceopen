@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, NaiveDateTime};
 use cmtraceopen_parser::sccm::{
     normalize_ccm_artifact, SccmArtifact, SccmCoverageState, SccmEvidence, SccmRole, SccmRotation,
     SccmTimeOrderingState,
@@ -318,8 +317,8 @@ fn rotation_from_manifest(rotation: &Value) -> Result<SccmRotation, String> {
         "timestamped" => {
             let value = required_string(rotation, "value", "rotation")?;
             if value.len() == "YYYYMMDD-HHMMSS".len()
-                && NaiveDateTime::parse_from_str(value, "%Y%m%d-%H%M%S")
-                    .is_ok_and(|timestamp| timestamp.format("%Y%m%d-%H%M%S").to_string() == value)
+                && jiff::civil::DateTime::strptime("%Y%m%d-%H%M%S", value)
+                    .is_ok_and(|timestamp| timestamp.strftime("%Y%m%d-%H%M%S").to_string() == value)
             {
                 Ok(SccmRotation::Timestamped(value.to_owned()))
             } else {
@@ -601,8 +600,7 @@ fn validate_manifest(
 
     let captured_utc =
         match required_string(&manifest["bundle"], "capturedUtc", "bundle").and_then(|value| {
-            DateTime::parse_from_rfc3339(value)
-                .map(|parsed| parsed.timestamp_millis())
+            cmtraceopen_parser::timestamp::rfc3339_millis(value)
                 .map_err(|error| format!("bundle.capturedUtc is RFC3339: {error}"))
         }) {
             Ok(value) => value,
@@ -789,8 +787,7 @@ fn validate_manifest(
 
         let artifact_collected_utc = match required_string(artifact, "collectedUtc", &context)
             .and_then(|value| {
-                DateTime::parse_from_rfc3339(value)
-                    .map(|parsed| parsed.timestamp_millis())
+                cmtraceopen_parser::timestamp::rfc3339_millis(value)
                     .map_err(|error| format!("{context}.collectedUtc is RFC3339: {error}"))
             }) {
             Ok(value) if value <= captured_utc => Some(value),
