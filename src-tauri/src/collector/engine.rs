@@ -188,7 +188,7 @@ fn sanitize_bundle_hostname(hostname: &str) -> String {
 }
 
 fn generate_bundle_id() -> String {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let hostname = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "unknown".to_string());
@@ -196,7 +196,7 @@ fn generate_bundle_id() -> String {
     let nonce = uuid::Uuid::new_v4().simple();
     format!(
         "CMTRACE-{}-{}-{nonce}",
-        now.format("%Y%m%d-%H%M%S"),
+        now.strftime("%Y%m%d-%H%M%S"),
         hostname
     )
 }

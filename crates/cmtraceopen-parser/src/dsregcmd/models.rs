@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::timestamp::EvidenceTimestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::intune::apps::windows::ime::models::{EventLogAnalysis, IntuneDiagnosticSeverity};
@@ -242,12 +242,12 @@ pub struct DsregcmdDerived {
     pub missing_compliance_url: Option<bool>,
     pub azure_ad_prt_present: Option<bool>,
     pub stale_prt: Option<bool>,
-    pub prt_last_update: Option<DateTime<Utc>>,
-    pub prt_reference_time: Option<DateTime<Utc>>,
+    pub prt_last_update: Option<EvidenceTimestamp>,
+    pub prt_reference_time: Option<EvidenceTimestamp>,
     pub prt_age_hours: Option<f64>,
     pub tpm_protected: Option<bool>,
-    pub certificate_valid_from: Option<DateTime<Utc>>,
-    pub certificate_valid_to: Option<DateTime<Utc>>,
+    pub certificate_valid_from: Option<EvidenceTimestamp>,
+    pub certificate_valid_to: Option<EvidenceTimestamp>,
     pub certificate_expiring_soon: Option<bool>,
     pub certificate_days_remaining: Option<i64>,
     pub network_error_code: Option<String>,
