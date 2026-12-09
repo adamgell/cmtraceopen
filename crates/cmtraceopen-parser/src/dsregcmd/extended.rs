@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use crate::dsregcmd::models::{
     DsregcmdAnalysisResult, DsregcmdDiagnosticInsight, DsregcmdJoinType,
 };
@@ -5,28 +7,86 @@ use crate::intune::apps::windows::ime::models::IntuneDiagnosticSeverity;
 
 use super::derive::issue;
 
-/// Cross-reference enrollment registry entries with scheduled task GUIDs
-/// to upgrade `mdm_enrolled` when dsregcmd output lacks MDM URLs.
-pub fn apply_enrollment_cross_reference(result: &mut DsregcmdAnalysisResult) {
-    if result.derived.mdm_enrolled.is_some() {
-        return;
-    }
-    if let (Some(enrollment), Some(tasks)) =
-        (&result.enrollment_evidence, &result.scheduled_task_evidence)
-    {
-        let confirmed = enrollment.enrollments.iter().any(|e| {
-            e.enrollment_state == Some(1)
-                && e.guid.as_ref().is_some_and(|g| {
-                    tasks
-                        .enterprise_mgmt_guids
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(g))
-                })
-        });
-        if confirmed {
-            result.derived.mdm_enrolled = Some(true);
+/// The bare `8-4-4-4-12` hex form of an enrollment GUID, accepting at most one
+/// pair of surrounding braces; `None` when the value is not GUID-shaped.
+///
+/// Windows names the Enrollments subkeys and the EnterpriseMgmt task folders
+/// with the unbraced GUID (the ESP corpus,
+/// `tests/fixtures/esp/edge-cases.json`, has the same shape), while older
+/// fixtures and hand-made bundles use braces, so both forms have to meet.
+pub fn unbraced_guid(value: &str) -> Option<&str> {
+    let bare = match value.strip_prefix('{') {
+        Some(inner) => inner.strip_suffix('}')?,
+        None => value,
+    };
+    let mut groups = bare.split('-');
+    let shaped = [8, 4, 4, 4, 12].iter().all(|&len| {
+        groups.next().is_some_and(|group| {
+            group.len() == len && group.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    }) && groups.next().is_none();
+    shaped.then_some(bare)
+}
+
+/// The case-folded identity of a valid enrollment GUID for matching.
+fn enrollment_guid_key(value: &str) -> Option<String> {
+    unbraced_guid(value).map(str::to_ascii_lowercase)
+}
+
+/// GUIDs confirmed by an exact task match and a reconciled state of 1.
+fn confirmed_enrollment_guids(result: &DsregcmdAnalysisResult) -> Option<HashSet<String>> {
+    let enrollment = result.enrollment_evidence.as_ref()?;
+    let tasks = result.scheduled_task_evidence.as_ref()?;
+    let task_guids: HashSet<_> = tasks
+        .enterprise_mgmt_guids
+        .iter()
+        .filter_map(|guid| enrollment_guid_key(guid))
+        .collect();
+    let mut states = HashMap::<String, bool>::new();
+    for entry in &enrollment.enrollments {
+        let (Some(guid), Some(state)) = (
+            entry.guid.as_deref().and_then(enrollment_guid_key),
+            entry.enrollment_state,
+        ) else {
+            continue;
+        };
+        if task_guids.contains(&guid) {
+            let active = state == 1;
+            states
+                .entry(guid)
+                .and_modify(|consistent| *consistent &= active)
+                .or_insert(active);
         }
     }
+    Some(
+        states
+            .into_iter()
+            .filter_map(|(guid, active)| active.then_some(guid))
+            .collect(),
+    )
+}
+
+/// Derive the positive count and the MDM verdict from the captured evidence.
+pub fn apply_enrollment_cross_reference(result: &mut DsregcmdAnalysisResult) {
+    let confirmed_count = confirmed_enrollment_guids(result)
+        .map(|guids| u32::try_from(guids.len()).unwrap_or(u32::MAX));
+    let registry_empty = result
+        .enrollment_evidence
+        .as_ref()
+        .is_some_and(|enrollment| {
+            enrollment.enrollment_count == 0 && enrollment.enrollments.is_empty()
+        });
+    let no_observed_task = result
+        .scheduled_task_evidence
+        .as_ref()
+        .is_none_or(|tasks| tasks.enterprise_mgmt_guids.is_empty());
+
+    result.derived.confirmed_enrollment_count = confirmed_count;
+    result.derived.mdm_enrolled = if confirmed_count.is_some_and(|count| count > 0) {
+        Some(true)
+    } else {
+        (registry_empty && no_observed_task).then_some(false)
+    };
 }
 
 /// Extended diagnostics based on registry evidence collected in Phase 2.
@@ -128,10 +188,10 @@ pub fn build_extended_diagnostics(
     if let Some(enrollment) = result.enrollment_evidence.as_ref() {
         let is_joined = result.facts.join_state.azure_ad_joined == Some(true);
 
-        if enrollment.enrollment_count == 0
-            && is_joined
-            && result.derived.mdm_enrolled != Some(true)
-        {
+        // The warning is exactly the negative `mdm_enrolled` on a joined device:
+        // no other input (URL presence, the count alone) enables or suppresses
+        // it. Join state gates the warning only, never the negative itself.
+        if result.derived.mdm_enrolled == Some(false) && is_joined {
             diagnostics.push(issue(
                 "enrollment-missing-on-joined",
                 IntuneDiagnosticSeverity::Warning,
@@ -147,15 +207,22 @@ pub fn build_extended_diagnostics(
             ));
         }
 
-        if enrollment.enrollment_count > 1 {
+        if let Some(confirmed) = result
+            .derived
+            .confirmed_enrollment_count
+            .filter(|count| *count > 1)
+        {
             diagnostics.push(issue(
                 "multiple-enrollments",
                 IntuneDiagnosticSeverity::Info,
                 "configuration",
-                "Multiple MDM enrollment entries detected",
-                "The device has more than one enrollment entry in the registry, which can indicate dual management or stale enrollment records.",
-                vec![format!("EnrollmentCount: {}", enrollment.enrollment_count)],
-                vec!["Review enrollment entries and confirm only the expected MDM enrollment is active.".to_string()],
+                "Multiple MDM enrollments confirmed in the capture",
+                "The capture corroborates more than one MDM enrollment through matching registry and EnterpriseMgmt task GUIDs.",
+                vec![
+                    format!("Confirmed enrollments in this capture: {confirmed}"),
+                    format!("Distinct enrollment registry GUIDs: {}", enrollment.enrollment_count),
+                ],
+                vec!["Review the matching registry and task evidence to confirm that the enrollments are expected.".to_string()],
                 Vec::new(),
             ));
         }
@@ -166,18 +233,19 @@ pub fn build_extended_diagnostics(
         && result.facts.management_details.mdm_compliance_url.is_none();
     if result.derived.mdm_enrolled == Some(true) && mdm_urls_absent {
         let mut evidence_lines = Vec::new();
-        if let (Some(ref enrollment), Some(ref tasks)) =
-            (&result.enrollment_evidence, &result.scheduled_task_evidence)
-        {
+        if let (Some(enrollment), Some(tasks), Some(mut confirmed)) = (
+            &result.enrollment_evidence,
+            &result.scheduled_task_evidence,
+            confirmed_enrollment_guids(result),
+        ) {
             for entry in &enrollment.enrollments {
-                let guid_matched = entry.enrollment_state == Some(1)
-                    && entry.guid.as_ref().is_some_and(|g| {
-                        tasks
-                            .enterprise_mgmt_guids
-                            .iter()
-                            .any(|t| t.eq_ignore_ascii_case(g))
-                    });
-                if guid_matched {
+                let matches = entry.enrollment_state == Some(1)
+                    && entry
+                        .guid
+                        .as_deref()
+                        .and_then(enrollment_guid_key)
+                        .is_some_and(|guid| confirmed.remove(&guid));
+                if matches {
                     let guid_display = entry.guid.as_deref().unwrap_or("(unknown)");
                     let upn_display = entry.upn.as_deref().unwrap_or("(no UPN)");
                     evidence_lines.push(format!(
@@ -486,4 +554,56 @@ pub fn build_event_log_diagnostics(
     }
 
     diagnostics
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{enrollment_guid_key, unbraced_guid};
+
+    #[test]
+    fn unbraced_guid_accepts_both_forms_and_rejects_other_shapes() {
+        let bare = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+        assert_eq!(unbraced_guid(bare), Some(bare));
+        assert_eq!(unbraced_guid(&format!("{{{bare}}}")), Some(bare));
+        assert_eq!(
+            unbraced_guid("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        );
+
+        for not_a_guid in [
+            "",
+            "Context",
+            "Status",
+            "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+            "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
+            "{{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}}",
+            "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEE",
+            "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEEE",
+            "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE-0000",
+            "GAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+            "AAAAAAAABBBBCCCCDDDDEEEEEEEEEEEE",
+        ] {
+            assert_eq!(unbraced_guid(not_a_guid), None, "{not_a_guid:?}");
+        }
+    }
+
+    #[test]
+    fn enrollment_guid_key_ignores_braces_and_case_only() {
+        let key = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        for guid in [
+            "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+            "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+        ] {
+            assert_eq!(enrollment_guid_key(guid).as_deref(), Some(key));
+        }
+        assert_ne!(
+            enrollment_guid_key("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEF").as_deref(),
+            Some(key)
+        );
+        assert_eq!(enrollment_guid_key("Context"), None);
+        assert_eq!(
+            enrollment_guid_key("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"),
+            None
+        );
+    }
 }

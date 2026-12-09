@@ -12,6 +12,13 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - Migrated first-party Rust timestamps to Jiff. Parser consumers using typed timestamps should update their imports and constructors.
+- **DsRegCmd splits MDM URL presence from registry-confirmed enrollment (#869)**: `DsregcmdDerived` gains `mdm_urls_present` (public field; struct literals need `mdm_urls_present: None`), and `mdm_enrolled` now means registry-confirmed enrollment: `Some(true)` on an enrollment confirmed by an EnterpriseMgmt task GUID, `Some(false)` only when the Enrollments export was read, holds no enrollment, and no EnterpriseMgmt task is listed, and `None` when the evidence is missing, unreadable or conflicting. `enrollment-missing-on-joined` fires exactly when `mdm_enrolled` is `Some(false)` on an Entra-joined device. See the [migration notes](crates/cmtraceopen-parser/README.md#versioning). In the DsRegCmd workspace:
+  - The verdict summary uses `mdmEnrolled` from the registry and task evidence.
+  - The MDM Signals card reads URL presence from `mdmUrlsPresent`. Pending the owner's decision, `mdmEnrolled === false` reads "Not enrolled" (a warning on Entra-joined devices), and a registry-confirmed enrollment without URLs reads "Registry only".
+
+### Fixed
+
+- **DsRegCmd enrollment evidence (#869, #883)**: Recognize braced and unbraced registry GUIDs and collect matching task GUIDs from the Windows Task Scheduler. Failed collections remain missing evidence. The Facts panel shows distinct registry GUIDs and confirmed enrollments separately. The multiple-enrollments finding requires two distinct registry entries with reconciled state 1 and matching task GUIDs.
 
 ## [1.6.3] - 2026-10-20
 

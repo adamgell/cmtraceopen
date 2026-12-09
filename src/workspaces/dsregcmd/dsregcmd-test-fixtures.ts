@@ -5,20 +5,24 @@ import type {
   DsregcmdSourceContext,
   DsregcmdWhfbPolicyEvidence,
 } from "./types";
-import type { EventLogAnalysis, EventLogEntry } from "../../types/event-log";
+import type { EventLogAnalysis, EventLogEntry, EventLogLiveQueryChannelResult } from "../../types/event-log";
+import { buildPolicyEvidence } from "./dsregcmd-test-builders";
 
 /** Synthetic dsregcmd fixtures shared by the workspace and sidebar tests. */
+const MDM_URL = "https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc";
+const MDM_COMPLIANCE_URL = "https://portal.manage.microsoft.com/?portalAction=Compliance";
+const ENROLLMENT_GUID = "11111111-1111-1111-1111-111111111111";
+const CAPTURED_AT = "2026-01-15T12:00:00.000Z";
+const PRT_UPDATED_AT = "2026-01-15T06:00:00Z";
+const BUNDLE_PATH = "C:\\temp\\dsregcmd-capture";
 
-function policyValue(
-  overrides: Partial<DsregcmdPolicyEvidenceValue> = {},
-): DsregcmdPolicyEvidenceValue {
+function machinePolicyValue(displayValue: boolean): DsregcmdPolicyEvidenceValue {
   return {
-    displayValue: true,
-    currentValue: true,
-    providerValue: true,
+    displayValue,
+    currentValue: null,
+    providerValue: null,
     source: "windows_policy_machine",
-    note: null,
-    ...overrides,
+    note: "Derived from the exported Windows machine policy hive.",
   };
 }
 
@@ -33,7 +37,7 @@ function fixtureFacts(): DsregcmdFacts {
     deviceDetails: {
       deviceId: null,
       thumbprint: null,
-      deviceCertificateValidity: null,
+      deviceCertificateValidity: "[ 2025-04-15 12:00:00.000 UTC -- 2026-04-15 12:00:00.000 UTC ]",
       keyContainerId: null,
       keyProvider: null,
       tpmProtected: null,
@@ -46,8 +50,8 @@ function fixtureFacts(): DsregcmdFacts {
       idp: null,
     },
     managementDetails: {
-      mdmUrl: null,
-      mdmComplianceUrl: null,
+      mdmUrl: MDM_URL,
+      mdmComplianceUrl: MDM_COMPLIANCE_URL,
       mdmTouUrl: null,
       settingsUrl: null,
       deviceManagementSrvVer: null,
@@ -80,12 +84,12 @@ function fixtureFacts(): DsregcmdFacts {
       policyEnabled: null,
       postLogonEnabled: null,
       deviceEligible: null,
-      sessionIsNotRemote: null,
+      sessionIsNotRemote: true,
     },
     ssoState: {
       azureAdPrt: true,
       azureAdPrtAuthority: null,
-      azureAdPrtUpdateTime: null,
+      azureAdPrtUpdateTime: PRT_UPDATED_AT,
       acquirePrtDiagnostics: null,
       enterprisePrt: null,
       enterprisePrtUpdateTime: null,
@@ -109,8 +113,8 @@ function fixtureFacts(): DsregcmdFacts {
       httpStatus: null,
       requestId: null,
       diagnosticsReference: null,
-      userContext: null,
-      clientTime: null,
+      userContext: "UN-ELEVATED User",
+      clientTime: CAPTURED_AT,
     },
     preJoinTests: {
       adConnectivityTest: null,
@@ -140,32 +144,66 @@ function fixtureFacts(): DsregcmdFacts {
 
 function policyEvidence(): DsregcmdWhfbPolicyEvidence {
   return {
-    policyEnabled: policyValue(),
-    postLogonEnabled: policyValue(),
-    pinRecoveryEnabled: policyValue({ displayValue: false }),
-    requireSecurityDevice: policyValue(),
-    useCertificateForOnPremAuth: policyValue({ displayValue: false }),
-    useCloudTrustForOnPremAuth: policyValue(),
-    artifactPaths: ["HKLM\\SOFTWARE\\Policies\\Microsoft\\PassportForWork"],
+    policyEnabled: machinePolicyValue(true),
+    postLogonEnabled: machinePolicyValue(true),
+    pinRecoveryEnabled: machinePolicyValue(false),
+    requireSecurityDevice: machinePolicyValue(true),
+    useCertificateForOnPremAuth: machinePolicyValue(false),
+    useCloudTrustForOnPremAuth: machinePolicyValue(true),
+    artifactPaths: [`${BUNDLE_PATH}\\evidence\\registry\\hklm-policies.reg`],
   };
 }
 
 export function eventLogAnalysis(): EventLogAnalysis {
   const entry: EventLogEntry = {
-    id: 1,
+    id: 0,
     channel: "AadOperational",
     channelDisplay: "AAD Operational",
     provider: "Microsoft-Windows-AAD",
     eventId: 1098,
     severity: "Error",
-    timestamp: "2026-01-15T12:00:00.000Z",
+    timestamp: CAPTURED_AT,
     computer: "PC01",
     message: "PRT refresh failed",
     correlationActivityId: null,
-    sourceFile: "AAD.evtx",
+    sourceFile: "live-event-log/Microsoft-Windows-AAD-Operational.evtx",
   };
+  const channels: EventLogLiveQueryChannelResult[] = [
+    {
+      channel: entry.channel,
+      channelDisplay: entry.channelDisplay,
+      channelPath: "Microsoft-Windows-AAD/Operational",
+      sourceFile: entry.sourceFile,
+      status: "Success",
+      entryCount: 1,
+      errorMessage: null,
+    },
+    {
+      channel: "UserDeviceRegistrationAdmin",
+      channelDisplay: "User Device Reg",
+      channelPath: "Microsoft-Windows-User Device Registration/Admin",
+      sourceFile: "",
+      status: "Failed",
+      entryCount: 0,
+      errorMessage: "Access denied",
+    },
+    ...([
+      ["CryptoDpapiOperational", "Crypto DPAPI", "Microsoft-Windows-Crypto-DPAPI/Operational"],
+      ["KerberosOperational", "Kerberos", "Microsoft-Windows-Kerberos/Operational"],
+      ["SystemLog", "System", "System"],
+    ] as const).map(([channel, channelDisplay, channelPath]) => ({
+      channel,
+      channelDisplay,
+      channelPath,
+      sourceFile: `live-event-log/${channelPath.replace("/", "-")}.evtx`,
+      status: "Empty" as const,
+      entryCount: 0,
+      errorMessage: null,
+    })),
+  ];
+  const timestampBounds = { firstTimestamp: entry.timestamp, lastTimestamp: entry.timestamp };
   return {
-    sourceKind: "Bundle",
+    sourceKind: "Live",
     entries: [entry],
     channelSummaries: [
       {
@@ -174,49 +212,51 @@ export function eventLogAnalysis(): EventLogAnalysis {
         entryCount: 1,
         errorCount: 1,
         warningCount: 0,
-        timestampBounds: null,
-        sourceFile: "AAD.evtx",
+        timestampBounds,
+        sourceFile: entry.sourceFile,
       },
     ],
     correlationLinks: [],
-    parsedFileCount: 1,
+    parsedFileCount: channels.length,
     totalEntryCount: 1,
     errorEntryCount: 1,
     warningEntryCount: 0,
-    timestampBounds: null,
+    timestampBounds,
     liveQuery: {
-      attemptedChannelCount: 2,
-      successfulChannelCount: 1,
+      attemptedChannelCount: channels.length,
+      successfulChannelCount: 4,
       channelsWithResultsCount: 1,
       failedChannelCount: 1,
-      perChannelEntryLimit: 500,
-      channels: [],
+      perChannelEntryLimit: 200,
+      channels,
     },
   };
 }
 
-export function analysisResult(): DsregcmdAnalysisResult {
-  return {
+export function analysisResult(withBundleEvidence = true): DsregcmdAnalysisResult {
+  const result: DsregcmdAnalysisResult = {
     facts: fixtureFacts(),
     derived: {
       joinType: "HybridEntraIdJoined",
       joinTypeLabel: "Hybrid Entra ID joined",
-      dominantPhase: "auth",
-      phaseSummary: "Authentication is the current problem phase.",
+      dominantPhase: "post_join",
+      phaseSummary: "Current evidence points to a post-join token, session, or refresh problem.",
       captureConfidence: "high",
-      captureConfidenceReason: "Live capture includes dsregcmd and registry evidence.",
+      captureConfidenceReason: "Capture looks recent and interactive, so user-scoped evidence should be trustworthy.",
       mdmEnrolled: true,
+      confirmedEnrollmentCount: 1,
+      mdmUrlsPresent: true,
       missingMdm: false,
       complianceUrlPresent: true,
       missingComplianceUrl: false,
       azureAdPrtPresent: true,
-      stalePrt: false,
-      prtLastUpdate: null,
-      prtReferenceTime: null,
-      prtAgeHours: 1,
+      stalePrt: true,
+      prtLastUpdate: PRT_UPDATED_AT,
+      prtReferenceTime: CAPTURED_AT,
+      prtAgeHours: 6,
       tpmProtected: null,
-      certificateValidFrom: null,
-      certificateValidTo: null,
+      certificateValidFrom: "2025-04-15T12:00:00Z",
+      certificateValidTo: "2026-04-15T12:00:00Z",
       certificateExpiringSoon: false,
       certificateDaysRemaining: 90,
       networkErrorCode: null,
@@ -225,12 +265,12 @@ export function analysisResult(): DsregcmdAnalysisResult {
     },
     diagnostics: [
       {
-        id: "prt-stale",
+        id: "stale-prt",
         severity: "Warning",
-        category: "SSO",
-        title: "PRT may need a refresh",
-        summary: "Primary Refresh Token age is approaching the stale threshold.",
-        evidence: ["azureAdPrt=YES"],
+        category: "dynamic",
+        title: "Azure AD PRT appears stale",
+        summary: "AzureAdPrtUpdateTime is older than the 4-hour threshold (6.0 hours).",
+        evidence: [`AzureAdPrtUpdateTime: ${PRT_UPDATED_AT}`, `Client Time: ${CAPTURED_AT}`],
         nextChecks: ["dsregcmd /status"],
         suggestedFixes: ["Sign out and sign in again"],
         relatedErrorCodes: [],
@@ -255,7 +295,7 @@ export function analysisResult(): DsregcmdAnalysisResult {
       enrollmentCount: 1,
       enrollments: [
         {
-          guid: "11111111-1111-1111-1111-111111111111",
+          guid: ENROLLMENT_GUID,
           upn: "user@contoso.com",
           providerId: "MS DM Server",
           enrollmentState: 1,
@@ -282,21 +322,49 @@ export function analysisResult(): DsregcmdAnalysisResult {
         error: null,
       },
     },
-    scheduledTaskEvidence: { enterpriseMgmtGuids: [] },
+    scheduledTaskEvidence: { enterpriseMgmtGuids: [`{${ENROLLMENT_GUID}}`] },
     eventLogAnalysis: eventLogAnalysis(),
   };
+  if (!withBundleEvidence) {
+    result.derived.mdmEnrolled = null;
+    result.derived.confirmedEnrollmentCount = null;
+    result.policyEvidence = buildPolicyEvidence();
+    result.osVersion = null;
+    result.proxyEvidence = null;
+    result.enrollmentEvidence = null;
+    result.activeEvidence = null;
+    result.scheduledTaskEvidence = null;
+    result.eventLogAnalysis = null;
+  }
+  return result;
 }
 
-export function sourceContext(): DsregcmdSourceContext {
+export function sourceContext(kind: "capture" | "file" = "capture"): DsregcmdSourceContext {
+  if (kind === "file") {
+    const path = "C:\\temp\\dsregcmd.txt";
+    return {
+      source: { kind: "file", path },
+      requestedPath: path,
+      resolvedPath: path,
+      bundlePath: null,
+      displayLabel: "dsregcmd.txt",
+      evidenceFilePath: path,
+      rawLineCount: 40,
+      rawCharCount: 800,
+      capturedAt: null,
+    };
+  }
+  const bundlePath = BUNDLE_PATH;
+  const evidenceFilePath = `${bundlePath}\\dsregcmd.txt`;
   return {
-    source: { kind: "file", path: "C:\\temp\\dsregcmd.txt" },
-    requestedPath: "C:\\temp\\dsregcmd.txt",
-    resolvedPath: "C:\\temp\\dsregcmd.txt",
-    bundlePath: null,
-    displayLabel: "dsregcmd.txt",
-    evidenceFilePath: "C:\\temp\\dsregcmd.txt",
+    source: { kind: "capture" },
+    requestedPath: null,
+    resolvedPath: evidenceFilePath,
+    bundlePath,
+    displayLabel: "Live capture",
+    evidenceFilePath,
     rawLineCount: 40,
     rawCharCount: 800,
-    capturedAt: null,
+    capturedAt: CAPTURED_AT,
   };
 }
