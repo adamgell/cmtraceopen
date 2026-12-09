@@ -32,8 +32,8 @@ fn normalize(path: &Path) -> PathBuf {
   let mut dest = PathBuf::new();
   for component in path.components() {
     match component {
-      Component::Prefix(_) => {}
-      Component::RootDir => dest.push("/"),
+      Component::Prefix(prefix) => dest.push(prefix.as_os_str()),
+      Component::RootDir => dest.push(std::path::MAIN_SEPARATOR_STR),
       Component::CurDir => {}
       Component::ParentDir => dest.push(".."),
       Component::Normal(string) => dest.push(string),
@@ -169,20 +169,13 @@ impl Iterator for ResourcePathsInnerIter {
 
 impl ResourcePathsIter<'_> {
   fn next_current_iter(&mut self) -> Option<crate::Result<Resource>> {
-    let current_iter = self.current_iter.as_mut().unwrap();
-    let entry = current_iter.next()?;
-
-    Some(match entry {
-      Ok(entry) => {
-        // Skip directories
-        if entry.is_dir() {
-          self.next_current_iter()?
-        } else {
-          self.resource_from_path(normalize(&entry))
-        }
+    loop {
+      match self.current_iter.as_mut()?.next()? {
+        Ok(entry) if entry.is_dir() => continue,
+        Ok(entry) => return Some(self.resource_from_path(normalize(&entry))),
+        Err(error) => return Some(Err(error)),
       }
-      Err(error) => Err(error),
-    })
+    }
   }
 
   fn resource_from_path(&self, path: PathBuf) -> crate::Result<Resource> {
@@ -234,49 +227,54 @@ impl ResourcePathsIter<'_> {
   }
 
   fn next_pattern(&mut self) -> Option<crate::Result<Resource>> {
-    self.current_dest = None;
-    self.current_iter = None;
+    loop {
+      self.current_dest = None;
+      self.current_iter = None;
 
-    let pattern = match &mut self.pattern_iter {
-      PatternIter::Slice(iter) => iter.next()?,
-      PatternIter::Map(iter) => {
-        let (pattern, dest) = iter.next()?;
-        self.current_dest = Some(resource_relpath(Path::new(dest)));
-        pattern
-      }
-    };
-
-    if pattern.contains('*') {
-      self.current_iter = match glob::glob(pattern) {
-        Ok(glob) => Some(ResourcePathsInnerIter::Glob { iter: glob }),
-        Err(error) => return Some(Err(error.into())),
+      let pattern = match &mut self.pattern_iter {
+        PatternIter::Slice(iter) => iter.next()?,
+        PatternIter::Map(iter) => {
+          let (pattern, dest) = iter.next()?;
+          self.current_dest = Some(resource_relpath(Path::new(dest)));
+          pattern
+        }
       };
-      match self.next_current_iter() {
-        Some(r) => Some(r),
-        None => {
-          self.current_iter = None;
-          Some(Err(crate::Error::GlobPathNotFound(pattern.clone())))
+
+      return if pattern.contains(['*', '?', '[']) && !Path::new(pattern).exists() {
+        self.current_iter = match glob::glob(pattern) {
+          Ok(glob) => Some(ResourcePathsInnerIter::Glob { iter: glob }),
+          Err(error) => return Some(Err(error.into())),
+        };
+        match self.next_current_iter() {
+          Some(r) => Some(r),
+          None => {
+            self.current_iter = None;
+            Some(Err(crate::Error::GlobPathNotFound(pattern.clone())))
+          }
         }
-      }
-    } else {
-      let path = normalize(Path::new(pattern));
-      if path.is_dir() {
-        if !self.allow_walk {
-          return Some(Err(crate::Error::NotAllowedToWalkDir(path)));
-        }
-        self.current_iter = Some(ResourcePathsInnerIter::Walk {
-          iter: WalkDir::new(&path).into_iter(),
-          current_pattern: if matches!(self.pattern_iter, PatternIter::Map(_)) {
-            Some(path)
-          } else {
-            None
-          },
-        });
-        // If the directory is empty, skip and continue to the next pattern
-        self.next_current_iter().or_else(|| self.next_pattern())
       } else {
-        Some(self.resource_from_path(path))
-      }
+        let path = normalize(Path::new(pattern));
+        if path.is_dir() {
+          if !self.allow_walk {
+            return Some(Err(crate::Error::NotAllowedToWalkDir(path)));
+          }
+          self.current_iter = Some(ResourcePathsInnerIter::Walk {
+            iter: WalkDir::new(&path).into_iter(),
+            current_pattern: if matches!(self.pattern_iter, PatternIter::Map(_)) {
+              Some(path)
+            } else {
+              None
+            },
+          });
+          // If the directory is empty, skip and continue to the next pattern
+          match self.next_current_iter() {
+            Some(resource) => Some(resource),
+            None => continue,
+          }
+        } else {
+          Some(self.resource_from_path(path))
+        }
+      };
     }
   }
 }
@@ -651,5 +649,41 @@ mod tests {
         .count(),
       2
     );
+  }
+}
+
+#[cfg(test)]
+mod review_regressions {
+  use super::*;
+
+  #[cfg(windows)]
+  #[test]
+  fn source_normalization_preserves_windows_prefixes() {
+    for raw in [r"D:\assets\logo.png", r"\\server\share\logo.png"] {
+      let path = Path::new(raw);
+      assert_eq!(normalize(path), path);
+      assert!(resource_relpath(path).is_relative());
+    }
+  }
+
+  #[test]
+  fn question_and_bracket_globs_match_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("icon1.png");
+    std::fs::write(&file, "").unwrap();
+    for glob in ["icon?.png", "icon[12].png"] {
+      let patterns = [dir.path().join(glob).to_string_lossy().into_owned()];
+      let paths = ResourcePaths::new(&patterns, true)
+        .collect::<crate::Result<Vec<_>>>()
+        .unwrap();
+      assert_eq!(paths, vec![file.clone()]);
+    }
+  }
+
+  #[test]
+  fn skips_many_empty_directory_patterns() {
+    let dir = tempfile::tempdir().unwrap();
+    let patterns = vec![dir.path().to_string_lossy().into_owned(); 10_000];
+    assert!(ResourcePaths::new(&patterns, true).next().is_none());
   }
 }

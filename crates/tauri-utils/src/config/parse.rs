@@ -210,7 +210,7 @@ pub fn read_platform(
 pub fn does_supported_file_name_exist(target: Target, path: impl Into<PathBuf>) -> bool {
   let path = path.into();
   let source_file_name = path.file_name().unwrap();
-  let lookup_platform_config = ENABLED_FORMATS
+  let lookup_platform_config = SUPPORTED_FORMATS
     .iter()
     .any(|format| source_file_name == format.into_platform_file_name(target));
   ENABLED_FORMATS.iter().any(|format| {
@@ -226,18 +226,13 @@ pub fn does_supported_file_name_exist(target: Target, path: impl Into<PathBuf>) 
 
 /// Parse the config from path, including alternative formats.
 ///
-/// Hierarchy:
-/// 1. Check if `tauri.conf.json` exists
-///    a. Parse it with `serde_json`
-///    b. Parse it with `json5` if `serde_json` fails
-///    c. Return original `serde_json` error if all above steps failed
-/// 2. Check if `tauri.conf.json5` exists
-///    a. Parse it with `json5`
-///    b. Return error if all above steps failed
-/// 3. Check if `Tauri.json` exists
-///    a. Parse it with `toml`
-///    b. Return error if all above steps failed
-/// 4. Return error if all above steps failed
+/// An existing path is parsed according to its extension. JSON files fall back to
+/// JSON5 when that feature is enabled and JSON parsing fails.
+///
+/// If the path is missing, look for enabled JSON5 and TOML alternatives in
+/// that order, using the platform-specific names when the requested path is
+/// platform-specific. An existing alternative whose format is disabled is
+/// reported if no enabled alternative exists.
 pub fn parse(target: Target, path: impl Into<PathBuf>) -> Result<(Config, PathBuf), ConfigError> {
   do_parse(target, path.into())
 }
@@ -258,7 +253,7 @@ fn do_parse<D: DeserializeOwned>(
     .file_name()
     .map(OsStr::to_string_lossy)
     .unwrap_or_default();
-  let lookup_platform_config = ENABLED_FORMATS
+  let lookup_platform_config = SUPPORTED_FORMATS
     .iter()
     .any(|format| file_name == format.into_platform_file_name(target));
 
@@ -279,52 +274,24 @@ fn do_parse<D: DeserializeOwned>(
     .unwrap_or_default();
 
   if path.exists() {
-    let raw = read_to_string(&path)?;
+    return parse_existing(path);
+  }
 
-    // to allow us to easily use the compile-time #[cfg], we always bind
-    #[allow(clippy::let_and_return)]
-    let json = do_parse_json(&raw, &path);
-
-    // we also want to support **valid** json5 in the .json extension if the feature is enabled.
-    // if the json5 is not valid the serde_json error for regular json will be returned.
-    // this could be a bit confusing, so we may want to encourage users using json5 to use the
-    // .json5 extension instead of .json
-    #[cfg(feature = "config-json5")]
-    let json = {
-      match do_parse_json5(&raw, &path) {
-        json5 @ Ok(_) => json5,
-
-        // assume any errors from json5 in a .json file is because it's not json5
-        Err(_) => json,
-      }
-    };
-
-    json.map(|j| (j, path))
-  } else if json5.exists() {
-    #[cfg(feature = "config-json5")]
-    {
-      let raw = read_to_string(&json5)?;
-      do_parse_json5(&raw, &json5).map(|config| (config, json5))
+  for (candidate, enabled) in [
+    (&json5, cfg!(feature = "config-json5")),
+    (&toml, cfg!(feature = "config-toml")),
+  ] {
+    if enabled && candidate.exists() {
+      return parse_existing(candidate.to_path_buf());
     }
-
-    #[cfg(not(feature = "config-json5"))]
-    Err(ConfigError::DisabledFormat {
-      extension: ".json5".into(),
-      feature: "config-json5".into(),
-    })
-  } else if toml.exists() {
-    #[cfg(feature = "config-toml")]
-    {
-      let raw = read_to_string(&toml)?;
-      do_parse_toml(&raw, &toml).map(|config| (config, toml))
+  }
+  for candidate in [json5, toml] {
+    if candidate.exists() {
+      return parse_existing(candidate);
     }
+  }
 
-    #[cfg(not(feature = "config-toml"))]
-    Err(ConfigError::DisabledFormat {
-      extension: ".toml".into(),
-      feature: "config-toml".into(),
-    })
-  } else if !EXTENSIONS_SUPPORTED.contains(&path_ext.as_ref()) {
+  if !EXTENSIONS_SUPPORTED.contains(&path_ext.as_ref()) {
     Err(ConfigError::UnsupportedFormat(path_ext.to_string()))
   } else {
     Err(ConfigError::Io {
@@ -332,6 +299,39 @@ fn do_parse<D: DeserializeOwned>(
       error: std::io::ErrorKind::NotFound.into(),
     })
   }
+}
+
+fn parse_existing<D: DeserializeOwned>(path: PathBuf) -> Result<(D, PathBuf), ConfigError> {
+  let extension = path.extension().and_then(OsStr::to_str).unwrap_or_default();
+  let raw = read_to_string(&path)?;
+  let parsed = match extension {
+    "json" => {
+      let json = do_parse_json(&raw, &path);
+      #[cfg(feature = "config-json5")]
+      let json = json.or_else(|error| do_parse_json5(&raw, &path).map_err(|_| error));
+      json
+    }
+    #[cfg(feature = "config-json5")]
+    "json5" => do_parse_json5(&raw, &path),
+    #[cfg(feature = "config-toml")]
+    "toml" => do_parse_toml(&raw, &path),
+    #[cfg(not(feature = "config-json5"))]
+    "json5" => {
+      return Err(ConfigError::DisabledFormat {
+        extension: ".json5".into(),
+        feature: "config-json5".into(),
+      })
+    }
+    #[cfg(not(feature = "config-toml"))]
+    "toml" => {
+      return Err(ConfigError::DisabledFormat {
+        extension: ".toml".into(),
+        feature: "config-toml".into(),
+      })
+    }
+    _ => return Err(ConfigError::UnsupportedFormat(extension.into())),
+  };
+  parsed.map(|config| (config, path))
 }
 
 /// "Low-level" helper to parse JSON into a [`Config`].
@@ -395,4 +395,30 @@ fn read_to_string(path: &Path) -> Result<String, ConfigError> {
     path: path.into(),
     error,
   })
+}
+
+#[cfg(all(test, feature = "config-toml"))]
+mod format_selection_tests {
+  use super::*;
+
+  #[test]
+  fn explicit_custom_toml_path_is_parsed_as_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("custom.toml");
+    std::fs::write(&path, "productName = \"Example\"").unwrap();
+    let (value, used) = parse_value(Target::Windows, &path).unwrap();
+    assert_eq!(value["productName"], "Example");
+    assert_eq!(used, path);
+  }
+
+  #[cfg(not(feature = "config-json5"))]
+  #[test]
+  fn disabled_json5_does_not_hide_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tauri.conf.json5"), "{}").unwrap();
+    std::fs::write(dir.path().join("Tauri.toml"), "productName = \"Example\"").unwrap();
+    let (value, paths) = read_from(Target::Windows, dir.path()).unwrap();
+    assert_eq!(value["productName"], "Example");
+    assert_eq!(paths, vec![dir.path().join("Tauri.toml")]);
+  }
 }
