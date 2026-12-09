@@ -8,6 +8,8 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
+import { createUuidV4 } from "../../lib/uuid";
+
 import {
   mergeFilters,
   orderFilters,
@@ -64,7 +66,7 @@ export const useSavedFilterStore = create<SavedFilterState>()(
         // Saving under an existing name updates it rather than creating a second entry, which is
         // what "save" means when the name already exists in the list the operator is looking at.
         const filter: EvtxSavedFilter = {
-          id: existing?.id ?? crypto.randomUUID(),
+          id: existing?.id ?? createUuidV4(),
           name: trimmed,
           favorite: existing?.favorite ?? false,
           tags: existing?.tags ?? [],

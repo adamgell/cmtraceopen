@@ -153,7 +153,19 @@ describe("the view library", () => {
       expect(JSON.stringify(state().views)).not.toMatch(/builtIn/);
     });
 
-    it("makes ids anew from storage unless they have the shape the library makes", async () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    function useGetRandomValuesOnly() {
+      let calls = 0;
+      vi.stubGlobal("crypto", {
+        getRandomValues: (bytes: Uint8Array) => bytes.fill(++calls),
+      });
+    }
+
+    it("regenerates malformed stored IDs with getRandomValues and preserves valid IDs", async () => {
+      useGetRandomValuesOnly();
       const uuid = "0b3d3a58-6a34-4c8e-9f0b-2c1d7e5a9b01";
       const view = { name: "Fine", criteria: CRITERIA, layout: null };
       await rehydrateFrom({
@@ -165,19 +177,27 @@ describe("the view library", () => {
       });
       expect(state().views.map((v) => v.name)).toEqual(["Fine", "Space", "Huge"]);
       expect(state().views[0].id).toBe(uuid);
-      for (const view of state().views.slice(1)) expect(view.id).toMatch(UUID);
+      expect(state().views.slice(1).map((view) => view.id)).toEqual([
+        "01010101-0101-4101-8101-010101010101",
+        "02020202-0202-4202-8202-020202020202",
+      ]);
       // The next write does not carry the megabyte.
       state().create("Another", CRITERIA, null);
       expect(localStorage.getItem(EVTX_VIEWS_STORAGE_KEY)!.length).toBeLessThan(20_000);
     });
 
-    it("gives every view the library makes a UUID", () => {
+    it("generates distinct UUIDs with getRandomValues for new, copied, and imported views", () => {
+      useGetRandomValuesOnly();
       const made = state().create("One", CRITERIA, null);
       const copy = state().duplicate(state().views[0]);
       const merged = state().importViews([{ name: "Two", criteria: CRITERIA, layout: null }]);
       expect(made.ok && made.view.id).toMatch(UUID);
       expect(copy.ok && copy.view.id).toMatch(UUID);
-      expect(merged.views.every((v) => UUID.test(v.id))).toBe(true);
+      expect(merged.views.map((view) => view.id)).toEqual([
+        "01010101-0101-4101-8101-010101010101",
+        "02020202-0202-4202-8202-020202020202",
+        "03030303-0303-4303-8303-030303030303",
+      ]);
     });
 
     it("keeps at most the limit from storage", async () => {

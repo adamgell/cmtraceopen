@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { useUiStore, getAvailableWorkspaces, isIntuneWorkspace } from "./ui-store";
 import { DEFAULT_THEME_ID, getAllThemes } from "../lib/themes";
 
@@ -185,6 +185,22 @@ describe("ui-store", () => {
   });
 
   describe("tab management", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("opens a tab when Web Crypto only exposes getRandomValues", () => {
+      vi.stubGlobal("crypto", {
+        getRandomValues: (bytes: Uint8Array) => bytes.fill(0xff),
+      });
+
+      useUiStore.getState().openTab("/test.log", "test.log");
+
+      expect(useUiStore.getState().openTabs[0].id).toBe(
+        "ffffffff-ffff-4fff-bfff-ffffffffffff"
+      );
+    });
+
     it("opens a tab", () => {
       useUiStore.getState().openTab("/test.log", "test.log");
 

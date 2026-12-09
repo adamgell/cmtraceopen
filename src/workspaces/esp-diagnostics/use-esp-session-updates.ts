@@ -5,6 +5,7 @@ import {
   graphCancelEspDiagnostics,
   graphFetchEspDiagnostics,
 } from "../../lib/commands";
+import { createUuidV4 } from "../../lib/uuid";
 import { useUiStore } from "../../stores/ui-store";
 import {
   createEspGraphOwnershipLease,
@@ -402,7 +403,7 @@ export function createEspGraphCoordinator(
 ): EspGraphCoordinator {
   const fetchGraph = dependencies.fetchGraph ?? graphFetchEspDiagnostics;
   const cancelGraph = dependencies.cancelGraph ?? graphCancelEspDiagnostics;
-  const nextRequestId = dependencies.createRequestId ?? (() => crypto.randomUUID());
+  const nextRequestId = dependencies.createRequestId ?? createUuidV4;
   let disposed = false;
   let started = false;
   let operationGeneration = 0;
