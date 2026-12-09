@@ -113,9 +113,10 @@ export interface EvtxCoverageGap {
   providerMessage?: ProviderMessageCoverage;
 }
 
-export type EvtxArchiveMemberKind = "evtx" | "text" | "registry" | "binary";
+export type EvtxArchiveMemberKind = "evtx" | "text" | "registry" | "binary" | "directory";
 export type EvtxArchiveMemberOutcome =
   | "parsed"
+  | "inventory"
   | "unsupported"
   | "malformed"
   | "duplicate"
@@ -266,6 +267,8 @@ export interface DiagnosisTextLogEvidence {
   filePath: string;
   lineNumber: number;
   entryId: number;
+  /** ID of the archive row in the input snapshot of this analysis session. */
+  archiveRecordId?: number;
 }
 
 export interface DiagnosisEventEvidence {
