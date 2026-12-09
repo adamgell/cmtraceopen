@@ -1166,6 +1166,40 @@ describe("source loading progress ownership", () => {
     pendingBatch.resolve([]);
     await expect(staleLoad).resolves.toBe(false);
   });
+
+  it("keeps the live watch when tab switches supersede a pending direct open", async () => {
+    const currentPath = "C:/Windows/CCM/Logs/Current.log";
+    const pendingPath = "C:/Windows/CCM/Logs/Pending.log";
+    const uncachedPath = "C:/Windows/CCM/Logs/Uncached.log";
+    commands.openLogSourceFile.mockResolvedValueOnce({
+      ...parseResult, filePath: currentPath, ordinaryTailSeed: "accepted-current",
+    });
+    await loadLogSource({ kind: "file", path: currentPath });
+    useLogStore.getState().beginOrdinaryWatches(new Map([[currentPath, 1]]));
+    useLogStore.getState().appendEntries([makeEntry(1, currentPath, "live row")]);
+    commands.stopTail.mockClear();
+
+    const pendingOpen = deferred<ParseResult>();
+    commands.openLogSourceFile.mockClear().mockReturnValueOnce(pendingOpen.promise);
+    const opening = loadLogSource({ kind: "file", path: pendingPath });
+    await vi.waitFor(() => expect(commands.openLogSourceFile).toHaveBeenCalled());
+
+    const pendingTab = deferred<ParseResult>();
+    commands.openLogFile.mockReturnValueOnce(pendingTab.promise);
+    const switching = switchToTab(uncachedPath, null);
+    await vi.waitFor(() => expect(commands.openLogFile).toHaveBeenCalledWith(uncachedPath));
+    await switchToTab(currentPath, null);
+    pendingOpen.resolve({ ...parseResult, filePath: pendingPath });
+    pendingTab.resolve({ ...parseResult, filePath: uncachedPath });
+    await expect(opening).resolves.toBeNull();
+    await switching;
+
+    expect(useLogStore.getState().openFilePath).toBe(currentPath);
+    const entries = useLogStore.getState().entries;
+    expect(entries[entries.length - 1]?.message).toBe("live row");
+    expect(useLogStore.getState().ordinaryWatchEpochs.get(currentPath)).toBe(1);
+    expect(commands.stopTail).not.toHaveBeenCalled();
+  });
 });
 
 describe("firewall source ownership ingestion", () => {
