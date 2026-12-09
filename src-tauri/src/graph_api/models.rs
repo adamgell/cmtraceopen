@@ -103,6 +103,7 @@ pub struct GraphAuthStatus {
     /// during a consent upgrade.
     pub object_id: Option<String>,
     pub tenant_id: Option<String>,
+    pub app_registration_client_id: Option<String>,
     pub granted_scopes: Vec<String>,
     pub missing_scopes: Vec<String>,
     pub expires_at: Option<u64>,
@@ -265,6 +266,7 @@ impl GraphAuthStatus {
             user_principal_name: None,
             object_id: None,
             tenant_id: None,
+            app_registration_client_id: None,
             granted_scopes: Vec::new(),
             missing_scopes: GRAPH_DELEGATED_SCOPES
                 .iter()
@@ -409,6 +411,7 @@ pub fn project_graph_auth_status(
         user_principal_name: user_principal_name.map(str::to_string),
         object_id,
         tenant_id: Some(token_tenant_id.to_string()),
+        app_registration_client_id: None,
         granted_scopes,
         missing_scopes,
         expires_at: Some(expires_at),
