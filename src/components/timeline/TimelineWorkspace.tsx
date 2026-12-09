@@ -111,7 +111,7 @@ export function TimelineWorkspace() {
       laneVisibility[s.idx] !== false,
   ).length;
   const laneAreaHeight = Math.max(LANE_HEIGHT, visibleCount * LANE_HEIGHT);
-  const excludedSources = bundle.sources.filter(source => (source.firewallExcluded ?? 0) > 0);
+  const excludedSources = bundle.sources.filter(source => (source.timestampExcluded ?? 0) > 0);
   const hasLoadAlerts = Boolean(loadError || queryError || staleSource) || bundle.errors.length > 0 || excludedSources.length > 0;
 
   return (
@@ -151,7 +151,7 @@ export function TimelineWorkspace() {
             void buildTimelineFromSources(bundle.sources.map(source => ({ path: source.path, displayName: source.displayName }))).catch(() => {});
           }}>{building ? "Rebuilding…" : "Rebuild timeline"}</button>}
           {excludedSources.map(source => <div role="status" key={source.idx}>
-            {source.displayName}: {source.firewallExcluded} firewall records were excluded from the timeline because they have no valid UTC timestamp. They remain available in Log Explorer.
+            Excluded {source.timestampExcluded} records from {source.displayName} because they have no absolute timestamp. They remain available in Log Explorer.
           </div>)}
           {bundle.errors.length > 0 && (
             <div role="alert" aria-label="Timeline source errors">
@@ -183,7 +183,9 @@ export function TimelineWorkspace() {
           padding: "0 0 2px 0",
         }}
       >
-        <TimelineRuler timeRangeMs={bundle.timeRangeMs} width={laneWidth} />
+        {bundle.totalEntries > 0 && (
+          <TimelineRuler timeRangeMs={bundle.timeRangeMs} width={laneWidth} />
+        )}
         <SwimLaneCanvas
           sources={bundle.sources}
           buckets={buckets}
@@ -198,11 +200,13 @@ export function TimelineWorkspace() {
             )
           }
         />
-        <BrushOverlay
-          timeRangeMs={bundle.timeRangeMs}
-          width={laneWidth}
-          height={20 + laneAreaHeight}
-        />
+        {bundle.totalEntries > 0 && (
+          <BrushOverlay
+            timeRangeMs={bundle.timeRangeMs}
+            width={laneWidth}
+            height={20 + laneAreaHeight}
+          />
+        )}
         {hover && (
           <div
             style={{

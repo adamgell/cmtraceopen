@@ -23,6 +23,31 @@ fn fixture_multi(rel: &str) -> String {
 }
 
 #[test]
+fn timeline_indexes_only_absolute_times_from_mixed_syslog() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/timestamped/clean/mixed.log");
+    let (timeline, _) = build_timeline(
+        &[SourceRequest {
+            path: path.to_string_lossy().into_owned(),
+            display_name: None,
+        }],
+        DEFAULT_ENTRY_LIMIT,
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(timeline.bundle.total_entries, 2);
+    assert_eq!(timeline.bundle.sources[0].timestamp_excluded, Some(2));
+    assert!(timeline.bundle.time_range_ms.0 > 0);
+    assert_eq!(
+        timeline.indexes[&0]
+            .iter()
+            .map(|entry| entry.line_number)
+            .collect::<Vec<_>>(),
+        vec![1, 2],
+    );
+}
+
+#[test]
 fn win32app_failure_yields_multi_source_incident() {
     let requests = vec![
         SourceRequest {

@@ -13,6 +13,10 @@ All notable changes to this project will be documented in this file.
 
 - Migrated first-party Rust timestamps to Jiff. Parser consumers using typed timestamps should update their imports and constructors.
 
+### Fixed
+
+- **Yearless Syslog timestamps (#738)** Preserve the original month, day, and time in Log Explorer. Absolute-time filters and the Timeline require a known instant.
+
 ## [1.6.3] - 2026-10-20
 
 ### Removed

@@ -14,7 +14,7 @@ import { openTimelineSource, openTimelineFiles, replaceTimelineSource } from "..
 import { TimelineWorkspace } from "./TimelineWorkspace";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("./SwimLaneCanvas", () => ({ SwimLaneCanvas: () => null }));
-vi.mock("./TimelineRuler", () => ({ TimelineRuler: () => null }));
+vi.mock("./TimelineRuler", () => ({ TimelineRuler: () => <div data-testid="timeline-ruler" /> }));
 vi.mock("./BrushOverlay", () => ({ BrushOverlay: () => null }));
 vi.mock("../log-view/LogListView", () => ({ LogListView: () => null }));
 const rows: TimelineEntry[] = [{ kind: "log", sourceIdx: 0, entry: firewallEntry() }];
@@ -104,11 +104,17 @@ describe("real invoke build and UI paths", () => {
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("/synthetic/firewall.log"));
     expect(screen.getByRole("alert")).toHaveTextContent("cannot be verified");
   });
-  it.each([0, 2])("shows excluded firewall records for %s indexed rows without dropping Explorer data", total => {
+  it.each([0, 2])("shows excluded records for %s indexed rows without dropping Explorer data", async total => {
     const bundle = syntheticTimeline(); bundle.totalEntries = total; bundle.sources[0].entryCount = total;
+    bundle.timeRangeMs = [0, 0];
     useTimelineStore.getState().setBundle(bundle); useLogStore.getState().setEntries([firewallEntry()]);
     render(<TimelineWorkspace />);
-    expect(screen.getByText(/3 firewall records.*excluded/)).toBeVisible();
+    expect(await screen.findByText(/Excluded 3 records.*no absolute timestamp/)).toBeVisible();
+    if (total === 0) {
+      expect(screen.queryByTestId("timeline-ruler")).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByTestId("timeline-ruler")).toBeVisible();
+    }
     expect(useLogStore.getState().entries).toHaveLength(1);
   });
   it("successful rebuild clears stale state and installs the new snapshot", async () => {
