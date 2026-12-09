@@ -554,6 +554,7 @@ describe("the Not placed card", () => {
   const unplaced = (n: number): UnplacedItem => ({
     reason: "missingTimestamp",
     origin: logItem(n, 0).origin,
+    message: null,
   });
 
   it("is absent when there is no run, and when the engine counted none", () => {

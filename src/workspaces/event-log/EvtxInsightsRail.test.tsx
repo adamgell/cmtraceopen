@@ -114,6 +114,33 @@ describe("EvtxInsightsRail", () => {
     expect(tab("Details")).toHaveAttribute("aria-selected", "false");
   });
 
+  it("selects the archive row cited by a finding even when its display path was redacted", () => {
+    const archive: EvtxRecord = {
+      ...RECORD, id: 42, originKind: "log", sourceLabel: "C:\\Logs\\report.zip::logs/Client.log",
+      eventRecordId: 7,
+    };
+    const evidence = {
+      kind: "textLog" as const,
+      value: { source: "[projected]", filePath: "[projected]", entryId: 7, lineNumber: 7, archiveRecordId: 42 },
+    };
+    const summary = { ...SUMMARY, findings: [{ ...SUMMARY.findings[0]!, evidence: [evidence] }] };
+    useEvtxLayoutStore.setState({ activeView: "correlation" });
+    useEvtxStore.setState({ records: [{ ...archive, message: "Replacement archive contents" }] });
+    render(<EvtxInsightsRail summary={summary} records={[archive]} archiveEvidenceRecords={[archive]} />);
+
+    const action = screen.getByRole("button", { name: /Show in table/ });
+    expect(action).toHaveAccessibleDescription("No loaded log record matches this entry, so no record is selected.");
+    fireEvent.click(action);
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+
+    act(() => useEvtxStore.setState({ records: [archive] }));
+    expect(screen.queryByText(/archiveRecordId/)).toBeNull();
+    fireEvent.click(action);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(42);
+    expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+  });
+
   it("counts actionable findings from the authoritative total on the Insights tab", () => {
     render(
       <EvtxInsightsRail
@@ -688,9 +715,16 @@ describe("EvtxInsightsRail filter actions", () => {
       expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
     });
 
-    it("counts a narrowing by a time range or a record scope as well as by a filter", () => {
-      render(<EvtxInsightsRail summary={SUMMARY} records={[loaded[1]]} scope={scopeOf(1, 4, 1)} />);
-      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+    it("uses the session's text log scope when a time range was applied", () => {
+      render(
+        <EvtxInsightsRail
+          summary={SUMMARY}
+          records={[loaded[1]]}
+          scope={{ ...scopeOf(1, 4, 1), textLogsTimeScoped: true }}
+        />,
+      );
+      expect(panelText()).toHaveTextContent("Scoped to 1 visible event");
+      expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
     });
 
     it("states no scope at all when it is given none, rather than counting the records it was handed", () => {

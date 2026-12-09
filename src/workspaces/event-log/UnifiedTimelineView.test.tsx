@@ -87,7 +87,7 @@ const timeline: UnifiedTimeline = {
         eventId: 4624,
         recordId: 1234,
       },
-      reason: "missingTimestamp",
+      message: "", reason: "missingTimestamp",
     },
   ],
   edges: [],

@@ -7,8 +7,11 @@
  * user closed; and clicking the row that is already selected changes no id, yet must still bring
  * the Details tab back. Every view calls this from its click and Enter/Space handlers.
  */
-import { useEvtxLayoutStore } from "./evtx-layout-store";
+import { resolveMarkerClick } from "./evtx-correlation-dock-model";
+import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
+import type { EvtxRecord } from "./types";
+import type { TimelineOrigin } from "./unified-timeline";
 
 /**
  * A row click or Enter/Space on a row. Arrow, Home and End are selection moves and call
@@ -20,4 +23,14 @@ export function selectRecordAndShowDetails(id: number): void {
   const layout = useEvtxLayoutStore.getState();
   layout.setRailTab("details");
   layout.setPanel("insights", true);
+}
+
+export function showArchiveRecord(origin: Extract<TimelineOrigin, { kind: "log" }>, citedRecord?: EvtxRecord): void {
+  const { records } = useEvtxStore.getState();
+  if (citedRecord !== undefined && !records.includes(citedRecord)) return;
+  const match = resolveMarkerClick(origin, records);
+  if (match.kind !== "select") return;
+  useEvtxLayoutStore.getState().setActiveView("table");
+  selectRecordAndShowDetails(match.recordId);
+  document.getElementById(evtxViewTabId("table"))?.focus();
 }

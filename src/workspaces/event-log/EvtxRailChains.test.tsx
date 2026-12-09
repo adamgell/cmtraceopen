@@ -14,7 +14,9 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { tokens } from "@fluentui/react-components";
+import { contrastRatio } from "../../lib/color-contrast";
 import { MAX_LOG_LIST_FONT_SIZE, MIN_LOG_LIST_FONT_SIZE } from "../../lib/log-accessibility";
+import { getAllThemes } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
 import EvtxCorrelationView from "./EvtxCorrelationView";
 import EvtxRailChains from "./EvtxRailChains";
@@ -48,11 +50,12 @@ import {
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
 import { WAIT_FOR_UPDATE_REASON } from "./evtx-unplaced";
+import { resolveToken } from "./evtx-visual-tokens";
 import type { EvtxRecord } from "./types";
 import { timelineOriginId, type TimelineItem, type UnplacedItem } from "./unified-timeline";
 import { EvtxCorrelationProvider, UNAVAILABLE_CORRELATION, type EvtxCorrelationData } from "./useEvtxCorrelation";
 
-const { logListFontSize: INITIAL_FONT_SIZE } = useUiStore.getState();
+const { logListFontSize: INITIAL_FONT_SIZE, themeId: INITIAL_THEME_ID } = useUiStore.getState();
 
 function show(data: EvtxCorrelationData, nearby?: readonly TimelineItem[]) {
   const tree = (value: EvtxCorrelationData) => (
@@ -128,7 +131,7 @@ afterEach(() => {
   cleanup();
   document.body.innerHTML = "";
   vi.useRealTimers();
-  useUiStore.setState({ logListFontSize: INITIAL_FONT_SIZE });
+  useUiStore.setState({ logListFontSize: INITIAL_FONT_SIZE, themeId: INITIAL_THEME_ID });
 });
 
 describe("without a model", () => {
@@ -568,7 +571,11 @@ describe("Open in correlation view", () => {
 });
 
 describe("the Not placed card", () => {
-  const unplaced = (n: number): UnplacedItem => ({ reason: "missingTimestamp", origin: logItem(n, 0).origin });
+  const unplaced = (n: number): UnplacedItem => ({
+    reason: "missingTimestamp",
+    origin: logItem(n, 0).origin,
+    message: null,
+  });
   const notPlaced = () => screen.queryByTestId("rail-chains-not-placed");
 
   it("is absent with no run or a counted zero", () => {
@@ -619,6 +626,23 @@ describe("the chain of the selected event", () => {
     expect(card().style.backgroundColor).toBe(tokens.colorPaletteBlueBackground2);
     expect(card().style.boxShadow).toContain(tokens.colorPaletteBlueBorderActive);
     expect(card().querySelector("[data-strength-badge]")).not.toBeNull();
+  });
+
+  it.each(getAllThemes())("draws a 3:1 EVT chip boundary on the selected card in $id", (theme) => {
+    useUiStore.setState({ themeId: theme.id });
+    seedStore([recordFor(1), recordFor(2)]);
+    useEvtxStore.setState({ selectedRecordId: 1 });
+    show(pair());
+
+    const selected = card();
+    expect(selected).toHaveAttribute("aria-current", "true");
+    const chip = within(selected).getAllByRole("img", { name: "Windows event" })[0]!;
+    expect(chip.style.outlineStyle).toBe("solid");
+    expect(chip.style.outlineWidth).toBe("1px");
+    expect(contrastRatio(
+      resolveToken(chip.style.outlineColor, theme),
+      resolveToken(selected.style.backgroundColor, theme),
+    )).toBeGreaterThanOrEqual(3);
   });
 
   it("marks none for a record no chain holds, and follows a selection that changes", () => {

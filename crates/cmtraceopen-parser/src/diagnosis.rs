@@ -130,6 +130,9 @@ pub struct TextLogEvidenceRef {
     pub file_path: String,
     pub line_number: u32,
     pub entry_id: u64,
+    /// Input grid row in the analysis session for a text record loaded from an archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_record_id: Option<u64>,
 }
 
 impl TextLogEvidenceRef {
@@ -1595,6 +1598,7 @@ pub fn adapt_log_entry(entry: LogEntry) -> Option<DiagnosisFinding> {
         file_path: entry.file_path.clone(),
         line_number: entry.line_number,
         entry_id: entry.id,
+        archive_record_id: None,
     });
     let mut diagnostic_text = entry.message.clone();
     for value in [entry.result_code.as_deref(), entry.gle_code.as_deref()]

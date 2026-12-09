@@ -77,6 +77,8 @@ export interface ScopeDisclosureInput {
   loadedCount: number;
   /** Text-log entries in the session. */
   textLogCount: number;
+  /** Present when the session applied a time range to the text log input. */
+  textLogsTimeScoped?: true;
 }
 
 export interface ScopeDisclosure {
@@ -105,7 +107,7 @@ export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclo
   if (!(input.visibleCount < input.loadedCount)) return null;
   return {
     strengthNote: `Links and strengths are computed over the ${events(input.visibleCount)} visible. Events outside the view can make an Exact link ambiguous.`,
-    textLogNote: input.textLogCount > 0 ? "Text logs are not scoped." : null,
+    textLogNote: input.textLogCount > 0 && !input.textLogsTimeScoped ? "Text logs are not scoped." : null,
   };
 }
 
@@ -667,7 +669,11 @@ export function windowNotice(
     "complete" | "windowItems" | "omittedItems" | "items" | "halfWidthMs" | "stoppedBy" | "error"
   >,
 ): string | null {
-  if (window.complete) return null;
+  if (window.complete) {
+    return window.stoppedBy === "budget"
+      ? `The search stopped at ${windowWidthLabel(window.halfWidthMs)} because the next read could exceed its memory limit.`
+      : null;
+  }
   if (window.windowItems === null) return windowFailureText(window.error);
   const why =
     window.stoppedBy === "callLimit"

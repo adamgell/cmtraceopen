@@ -58,7 +58,7 @@ import {
   selectVisibleRecords,
   type VisibleRecordsInput,
 } from "./evtx-filter";
-import { scopeLogEntries } from "./unified-timeline";
+import { clipLogEntriesToTimeRange, scopeLogEntries } from "./unified-timeline";
 import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 import type {
   DiagnosisSummary,
@@ -226,6 +226,7 @@ interface EventLogAnalysisSnapshot {
   records: EvtxRecord[];
   entries: LogEntry[];
   coverageGaps: EvtxCoverageGap[];
+  textLogsTimeScoped: boolean;
 }
 
 interface EventLogAnalysisPump {
@@ -322,6 +323,11 @@ export function EventLogWorkspace() {
   const filterSearch = useEvtxStore((s) => s.filterSearch);
   const quickFilter = useEvtxStore((s) => s.quickFilter);
   const timeRange = useEvtxStore((s) => s.timeRange);
+  const { entries: analysisLogEntries, untimedCount: untimedTextLogCount } = useMemo(
+    () => clipLogEntriesToTimeRange(scopedLogEntries, timeRange),
+    [scopedLogEntries, timeRange],
+  );
+  const textLogsTimeScoped = timeRange !== null && scopedLogEntries.length > 0;
   const recordScope = useEvtxStore((s) => s.recordScope);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
@@ -392,15 +398,18 @@ export function EventLogWorkspace() {
       isLoading ? NO_EVENTS : timeRange === null ? contextRecords : selectVisibleRecords(visibleInput),
     [isLoading, timeRange, contextRecords, visibleInput],
   );
-  // Events a time range hides only because they carry no usable timestamp (spec 8.4 chip tooltip).
   const untimedHiddenCount = useMemo(
-    () => (isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput)),
-    [isLoading, visibleInput],
+    () => ({
+      events: isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput),
+      textLogLines: untimedTextLogCount,
+    }),
+    [isLoading, visibleInput, untimedTextLogCount],
   );
   const analysisRecords = useStableRecordMembership(visibleRecords);
   const channels = useEvtxStore((s) => s.channels);
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const coverageDetails = useEvtxStore((s) => s.coverageDetails);
+  const archiveMemberCount = useEvtxStore((s) => s.archiveMembers.length);
   const sourceManifest = useEvtxStore((s) => s.sourceManifest);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const diagnosisCoverageGaps = useMemo(
@@ -414,7 +423,10 @@ export function EventLogWorkspace() {
     [coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps],
   );
 
-  const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
+  const [diagnosis, setDiagnosis] = useState<{
+    summary: DiagnosisSummary;
+    records: readonly EvtxRecord[];
+  } | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
   const [analysisStatus, setAnalysisStatus] =
     useState<EventLogAnalysisSessionStatus | null>(null);
@@ -534,7 +546,7 @@ export function EventLogWorkspace() {
 
     if (
       analysisRecords.length === 0 &&
-      scopedLogEntries.length === 0 &&
+      analysisLogEntries.length === 0 &&
       diagnosisCoverageGaps.length === 0
     ) {
       setTimelinePending(false);
@@ -546,8 +558,9 @@ export function EventLogWorkspace() {
       revision,
       readyAt: Date.now() + DIAGNOSIS_DEBOUNCE_MS,
       records: analysisRecords,
-      entries: scopedLogEntries,
+      entries: analysisLogEntries,
       coverageGaps: diagnosisCoverageGaps,
+      textLogsTimeScoped,
     };
 
     function schedule(): void {
@@ -595,8 +608,9 @@ export function EventLogWorkspace() {
             visibleCount: snapshot.records.length,
             loadedCount: useEvtxStore.getState().records.length,
             textLogCount: snapshot.entries.length,
+            ...(snapshot.textLogsTimeScoped ? { textLogsTimeScoped: true } : {}),
           });
-          setDiagnosis(result.diagnosis);
+          setDiagnosis({ summary: result.diagnosis, records: snapshot.records });
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -626,7 +640,8 @@ export function EventLogWorkspace() {
   }, [
     analysisRecords,
     diagnosisCoverageGaps,
-    scopedLogEntries,
+    analysisLogEntries,
+    textLogsTimeScoped,
     isLoading,
   ]);
 
@@ -680,6 +695,7 @@ export function EventLogWorkspace() {
     (sourceMode !== null &&
       (records.length > 0 ||
         channels.length > 0 ||
+        archiveMemberCount > 0 ||
         coverageGaps.length > 0 ||
         diagnosisCoverageGaps.length > 0));
 
@@ -930,8 +946,9 @@ export function EventLogWorkspace() {
               {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
               <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
                 <EvtxInsightsRail
-                  summary={diagnosis}
+                  summary={diagnosis?.summary ?? null}
                   records={analysisRecords}
+                  archiveEvidenceRecords={diagnosis?.records}
                   pending={timelinePending}
                   error={diagnosisError}
                   scope={analysisScope}

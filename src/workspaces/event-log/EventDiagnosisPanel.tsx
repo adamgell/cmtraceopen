@@ -39,9 +39,11 @@ import { LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 import { Disclosure, RailCard, useRailSizes, type RailSizes } from "./EvtxRailParts";
 import { useRailTextColors } from "./evtx-rail-text";
+import { EvtxArchiveRecordAction, type ArchiveRecordNavigation } from "./EvtxArchiveRecordAction";
 import { chainCountForGaps, correlationChainCount } from "./evtx-correlation-chains";
 import { coverageGapNotice, edgeInputNotice, uncorrelatedOriginsNotice } from "./evtx-correlation-copy";
 import { openChainInCorrelationView, openUnplacedInCorrelationView } from "./evtx-correlation-actions";
+import { archiveLogOrigin } from "./evtx-correlation-origin-index";
 import { describeUnplaced, unplacedCardLine } from "./evtx-unplaced";
 import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import {
@@ -101,6 +103,7 @@ const CLASS_LABELS: Record<DiagnosisFindingClass, string> = {
 };
 
 interface EventDiagnosisPanelProps {
+  archiveNavigation?: ArchiveRecordNavigation & { inputRecords: readonly EvtxRecord[] };
   summary: DiagnosisSummary | null;
   /**
    * The records the summary was built from (the visible set). Feeds the level mix and the top
@@ -117,10 +120,7 @@ interface EventDiagnosisPanelProps {
    * Defaults to `records.length`.
    */
   scopeCount?: number | null;
-  /**
-   * How many text-log entries the diagnosis session was given. Text logs are never narrowed by the
-   * event criteria, so once the events ARE narrowed (see `loadedCount`) the scope line says so.
-   */
+  /** How many text log lines the diagnosis received without a time range. */
   textLogCount?: number;
   /**
    * How many events were loaded when the shown summary was built. The scope line says text logs are
@@ -219,7 +219,7 @@ function evidenceLabel(evidence: DiagnosisEvidence, includeOrigin = false): stri
   if (value && typeof value === "object") {
     const details = Object.entries(value)
       .filter(
-        ([, field]) => typeof field === "string" || typeof field === "number",
+        ([key, field]) => key !== "archiveRecordId" && (typeof field === "string" || typeof field === "number"),
       )
       .map(([field, fieldValue]) => `${field}=${String(fieldValue)}`)
       .join(", ");
@@ -279,6 +279,8 @@ function FindingCard({
   visuals,
   scope,
   onFilter,
+  archiveRecordById,
+  archiveNavigation,
 }: {
   finding: DiagnosisFinding;
   includeOrigin: boolean;
@@ -288,6 +290,8 @@ function FindingCard({
   /** What the finding's event evidence resolves to; null when the panel has no way to filter. */
   scope: FindingScope | null;
   onFilter?: (finding: DiagnosisFinding, scope: FindingScope) => void;
+  archiveRecordById: ReadonlyMap<number, EvtxRecord>;
+  archiveNavigation?: ArchiveRecordNavigation;
 }) {
   const [checksExpanded, setChecksExpanded] = useState(false);
   const { cardSecondary } = useRailTextColors();
@@ -377,9 +381,26 @@ function FindingCard({
             wordBreak: "break-word",
           }}
         >
-          {shownEvidence.map((item, index) => (
-            <div key={index}>{evidenceLabel(item, includeOrigin)}</div>
-          ))}
+          {shownEvidence.map((item, index) => {
+            const archiveId = item.kind === "textLog" ? item.value.archiveRecordId : undefined;
+            const record = archiveId === undefined ? undefined : archiveRecordById.get(archiveId);
+            const label = evidenceLabel(item, includeOrigin);
+            return (
+              <div key={index}>
+                {label}
+                {archiveId !== undefined && archiveNavigation !== undefined && (
+                  <EvtxArchiveRecordAction
+                    origin={archiveLogOrigin(record)}
+                    label={label}
+                    updating={stale}
+                    fontSize={sizes.small}
+                    navigation={archiveNavigation}
+                    citedRecord={record}
+                  />
+                )}
+              </div>
+            );
+          })}
           {evidenceExpanded && hiddenEvidence > 0 && (
             <div style={{ color: cardSecondary }}>
               {omittedLabel(hiddenEvidence, "evidence reference")}
@@ -555,9 +576,7 @@ function OverviewBlock({
           textLogCount > 0 &&
           loadedCount !== undefined &&
           scopeCount < loadedCount && (
-          // The event criteria (levels, search, a time range, a record scope) never narrow the text
-          // logs the session was given, so a narrowed diagnosis mixes a scoped set of events with
-          // all of them. With nothing narrowed there is nothing they were left out of.
+          // Event-only criteria leave text log lines unchanged when there is no time range.
           <div style={{ fontSize: `${sizes.caption}px`, color: railText.secondary }}>
             Text logs are not scoped.
           </div>
@@ -904,6 +923,7 @@ function OmittedRows({
 export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   summary,
   records,
+  archiveNavigation,
   updating = false,
   error = null,
   scopeCount,
@@ -918,6 +938,13 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   const visuals = useEvtxVisualTokens();
   const [coverageOpen, setCoverageOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const archiveRecordById = useMemo(() => {
+    const byId = new Map<number, EvtxRecord>();
+    for (const record of archiveNavigation?.inputRecords ?? []) {
+      if (record.originKind === "log") byId.set(record.id, record);
+    }
+    return byId;
+  }, [archiveNavigation?.inputRecords]);
   const recordSummary = useMemo(
     () => (records && records.length > 0 ? summarizeRecords(records) : null),
     [records],
@@ -1039,6 +1066,8 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
                 evidenceIndex ? scopeForFinding(finding, evidenceIndex, engineBounded) : null
               }
               onFilter={onFilterToFinding}
+              archiveRecordById={archiveRecordById}
+              archiveNavigation={archiveNavigation}
             />
           ))}
           <OmittedRows

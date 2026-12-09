@@ -30,9 +30,10 @@ const COVERAGE_GAP_KINDS: Record<EvtxCoverageGapKind, true> = {
   limit: true,
   cancelled: true,
 };
-const ARCHIVE_MEMBER_KINDS = ["evtx", "text", "registry", "binary"] as const;
+const ARCHIVE_MEMBER_KINDS = ["evtx", "text", "registry", "binary", "directory"] as const;
 const ARCHIVE_MEMBER_OUTCOMES = [
   "parsed",
+  "inventory",
   "unsupported",
   "malformed",
   "duplicate",

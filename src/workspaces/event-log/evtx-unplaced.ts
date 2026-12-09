@@ -16,8 +16,8 @@
  *   preview's length.
  * - The spec's row caption names text-log lines. Events with no parseable timestamp are on the same
  *   list, so that sentence is used only when the list is complete and every item is a log line.
- * - The engine's item carries an origin and a reason and nothing else. There is no message
- *   column because there is no message to show (recorded deviation from 8.11a).
+ * - The engine sends bounded message previews. The display counts the previews omitted by the
+ *   memory or response budget separately from omitted entries.
  */
 import { getBaseName } from "../../lib/file-paths";
 import type { SourceOpenMode } from "../../lib/tab-snapshot-cache";
@@ -31,6 +31,7 @@ import {
   originLabel,
   timelineOriginId,
   unplacedSummary,
+  type TimelineOrigin,
   type UnplacedItem,
 } from "./unified-timeline";
 
@@ -45,6 +46,8 @@ export interface UnplacedRow {
   /** Unique within the list, for React. */
   key: string;
   originId: string;
+  /** The original engine evidence used to resolve a loaded archive text row. */
+  logOrigin: Extract<TimelineOrigin, { kind: "log" }> | null;
   kind: "event" | "log";
   /** The kind chip the Chains tab uses (8.13): `EVT` or `LOG`. */
   chip: KindChip;
@@ -56,6 +59,7 @@ export interface UnplacedRow {
   detail: string;
   /** `line 7` for a log line, `record 88456` (or `no record ID`) for an event. Never a time. */
   position: string;
+  message: string | null;
   /** The log file, for a log line; null for an event. */
   file: string | null;
   /** The 1-based line, for a log line; null for an event. */
@@ -85,6 +89,7 @@ function toRow(item: UnplacedItem, index: number): UnplacedRow {
     label: originLabel(origin),
     context: originContext(origin),
     detail: originDetail(origin),
+    message: item.message,
   };
   if (isEventOrigin(origin)) {
     const record = engineRecordIdentity(origin.recordIdText, origin.recordId);
@@ -92,6 +97,7 @@ function toRow(item: UnplacedItem, index: number): UnplacedRow {
       ...base,
       kind: "event",
       chip: chipForOriginKind(origin.kind),
+      logOrigin: null,
       position: record === null ? "no record ID" : `record ${record}`,
       file: null,
       line: null,
@@ -101,6 +107,7 @@ function toRow(item: UnplacedItem, index: number): UnplacedRow {
     ...base,
     kind: "log",
     chip: chipForOriginKind(origin.kind),
+    logOrigin: origin,
     position: `line ${origin.line}`,
     file: origin.file,
     line: origin.line,
@@ -182,14 +189,21 @@ export function unplacedOmittedNotice(view: UnplacedView): string | null {
   return `Showing the first ${count(shown)} of ${count(view.total)}; ${count(view.omitted)} omitted. The engine returns a bounded preview, so the others cannot be listed here.`;
 }
 
+export function unplacedMessageNotice(view: UnplacedView): string | null {
+  const omitted = view.rows.filter((row) => row.message === null).length;
+  if (omitted === 0) return null;
+  return omitted === 1
+    ? "1 shown entry has a message preview omitted by the limit."
+    : `${count(omitted)} shown entries have message previews omitted by the limit.`;
+}
+
 /** One row as a line of text: kind, label, context, and where it is. No time. */
 function unplacedRowText(row: UnplacedRow): string {
   return `${row.chip}  ${row.label}  ${row.context}  (${row.position})`;
 }
 
 /**
- * "Copy as text": the header, the caption, one line per row, and the omitted line. The same words
- * as the pane, so a pasted copy cannot read as more complete than the list.
+ * "Copy as text" copies the entry labels and coverage counts. Message previews stay in the pane.
  */
 export function unplacedCopyText(view: UnplacedView): string {
   const lines = [unplacedHeader(view), notPlacedCaption(view), ""];

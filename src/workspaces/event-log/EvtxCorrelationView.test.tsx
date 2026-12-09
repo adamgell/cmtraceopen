@@ -1379,7 +1379,7 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
 /** Log lines with no timestamp, as the engine lists them. */
 function unplacedLog(n: number): UnplacedItem {
   return {
-    reason: "missingTimestamp",
+    message: "", reason: "missingTimestamp",
     origin: {
       kind: "log",
       file: "C:\\Logs\\IntuneManagementExtension.log",

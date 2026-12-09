@@ -44,11 +44,14 @@ import { useEvtxStore } from "./evtx-store";
 import { DERIVATION_THROTTLE_MS, useThrottledValue } from "./evtx-throttle";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
+import { showArchiveRecord } from "./evtx-select-record";
 
 interface EvtxInsightsRailProps {
   summary: DiagnosisSummary | null;
   /** The visible records the summary was built from. */
   records: readonly EvtxRecord[];
+  /** The input snapshot paired with the diagnosis's archive row references. */
+  archiveEvidenceRecords?: readonly EvtxRecord[];
   /** A diagnosis build is under way; `summary` is null meanwhile. */
   pending?: boolean;
   /** Why the last diagnosis build failed. */
@@ -137,6 +140,7 @@ function ChainsTabLabel({ size, color }: { size: number; color: string }) {
 export function EvtxInsightsRail({
   summary,
   records,
+  archiveEvidenceRecords,
   pending = false,
   error = null,
   scope = null,
@@ -188,7 +192,7 @@ export function EvtxInsightsRail({
     lastBuildRef.current = {
       summary,
       scopeCount: scope?.visibleCount ?? null,
-      textLogCount: scope?.textLogCount ?? 0,
+      textLogCount: scope?.textLogsTimeScoped ? 0 : (scope?.textLogCount ?? 0),
       loadedCount: scope?.loadedCount,
     };
   }
@@ -201,6 +205,15 @@ export function EvtxInsightsRail({
   const insightsActive = railVisible && activeTab === "insights";
   const debouncedRecords = useThrottledValue(records, DERIVATION_THROTTLE_MS);
   const cardRecords = insightsActive ? debouncedRecords : NO_RECORDS;
+  const hasArchiveEvidence = useMemo(() => shownSummary?.findings.some((finding) =>
+    finding.evidence.some((item) => item.kind === "textLog" && item.value.archiveRecordId !== undefined)
+  ) ?? false, [shownSummary]);
+  const archiveNavigation = useMemo(
+    () => insightsActive && hasArchiveEvidence
+      ? { inputRecords: archiveEvidenceRecords ?? NO_RECORDS, records: storeRecords, show: showArchiveRecord }
+      : undefined,
+    [insightsActive, hasArchiveEvidence, storeRecords, archiveEvidenceRecords],
+  );
 
   // A finding from the previous build is not evidence for the records now shown, so the Details
   // callout waits for the new build.
@@ -309,6 +322,7 @@ export function EvtxInsightsRail({
         <EventDiagnosisPanel
           summary={shownSummary}
           records={cardRecords.length > 0 ? cardRecords : undefined}
+          archiveNavigation={archiveNavigation}
           updating={pending}
           error={error}
           scopeCount={shown?.scopeCount ?? null}

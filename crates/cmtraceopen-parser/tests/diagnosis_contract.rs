@@ -60,6 +60,7 @@ fn evidence_identity_round_trips_without_flattening_native_refs() {
             file_path: "C:/evidence/PolicyAgent.log".into(),
             line_number: 42,
             entry_id: 7,
+            archive_record_id: None,
         }),
         EvidenceRef::from_event("MDM.evtx", "Microsoft-Windows-DeviceManagement", 75, 12),
     ];

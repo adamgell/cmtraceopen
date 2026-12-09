@@ -15,6 +15,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import type { ThemeId } from "../../lib/themes";
+import { EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT } from "../../lib/commands";
 import { useUiStore } from "../../stores/ui-store";
 import { EvtxAnalysisSessionProvider, type EvtxAnalysisSession } from "./evtx-analysis-session";
 import {
@@ -61,16 +62,17 @@ interface MountOptions {
   status?: EvtxAnalysisSession | null;
   data?: Partial<EvtxCorrelationData>;
   deps?: Partial<CorrelationWindowDeps>;
+  selectedRecord?: typeof record;
 }
 
-function tree({ status = STATUS, data = {}, deps }: MountOptions) {
+function tree({ status = STATUS, data = {}, deps, selectedRecord = record }: MountOptions) {
   const base = makeData({ items: [], edges: [synthetic("e", rid(20), rid(21))], builtFor: SESSION_KEY, hasItems: false });
   return (
     <div style={{ backgroundColor: "var(--colorNeutralBackground2)" }}>
       <EvtxAnalysisSessionProvider value={status}>
         <EvtxCorrelationProvider value={{ ...base, ...data }}>
           <EvtxDetailContextSection
-            record={record}
+            record={selectedRecord}
             timeZoneMode="utc"
             windowDeps={deps}
             selectionSettleMs={0}
@@ -102,11 +104,81 @@ afterEach(() => {
 });
 
 describe("when the section reads its window", () => {
-  it("reads ±5 min around the record's instant, once, and lists what came back", async () => {
+  it("proves the nearest 12 in a dense session without requesting the wide prefix", async () => {
+    const { deps, queryWindow, queryTimelinePage } = makeDeps();
+    const nearest = Array.from({ length: 12 }, (_, i) => eventItem(15 + i, t + (i - 5) * 100));
+    const wideSize = 7_000;
+    const earlyPage = (offset: number) =>
+      Array.from({ length: 1_000 }, (_, i) => eventItem(100 + offset + i, t - 250_000 + offset + i));
+    queryWindow.mockImplementation(async (sessionId, startMs, endMs) => {
+      const narrow = endMs - t === 5_000;
+      const reply = windowReplyFor(sessionId, STATUS.revision, startMs, endMs, narrow ? nearest : earlyPage(0));
+      return narrow ? reply : {
+        ...reply, totalItems: wideSize, windowItems: wideSize, omittedItems: wideSize - 1_000, nextOffset: 1_000,
+      };
+    });
+    queryTimelinePage.mockImplementation(async (sessionId, offset) => ({
+      sessionId, revision: STATUS.revision, offset, nextOffset: offset + 1_000,
+      totalItems: wideSize, eventItems: wideSize, logItems: 0, totalUnplaced: 0, totalEdges: 0, totalCoverageGaps: 0,
+      items: earlyPage(offset), serializedBytes: 1_000_000,
+      unplacedPreview: [], edgesPreview: [], coverageGapsPreview: [],
+    }));
+    render(tree({ deps }));
+    await waitFor(() => expect(section()).toHaveTextContent("12 entries within ±5 s"));
+    expect(within(section()).getAllByRole("listitem")).toHaveLength(12);
+    expect(section()).not.toHaveTextContent("entries read");
+    expect(queryWindow).toHaveBeenCalledExactlyOnceWith(STATUS.sessionId, t - 5_000, t + 5_000, 1_000);
+    expect(queryTimelinePage).not.toHaveBeenCalled();
+  });
+
+  it.each([30_000, 120_000, 300_000])("widens until the nearest 12 fit within ±%i ms", async (enoughAt) => {
+    const { deps, queryWindow, queryTimelinePage } = makeDeps();
+    const items = Array.from({ length: 12 }, (_, i) => eventItem(20 + i, t + (i === 0 ? 0 : enoughAt - 12 + i)));
+    queryWindow.mockImplementation(async (sessionId, startMs, endMs) =>
+      windowReplyFor(sessionId, STATUS.revision, startMs, endMs, items.filter((item) => item.timestampMs <= endMs)),
+    );
+    render(tree({ deps }));
+    await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(12));
+    const widths = [5_000, 30_000, 120_000, 300_000].filter((width) => width <= enoughAt);
+    expect(queryWindow.mock.calls).toEqual(widths.map((width) => [STATUS.sessionId, t - width, t + width, 1_000]));
+    expect(section()).not.toHaveTextContent("entries read");
+    expect(queryTimelinePage).not.toHaveBeenCalled();
+  });
+
+  it("withdraws a narrow result while another record at the same instant is loading", async () => {
+    const { deps, queryWindow } = makeDeps();
+    const items = Array.from({ length: 12 }, (_, i) => eventItem(20 + i, t));
+    queryWindow.mockImplementationOnce(async (sessionId, startMs, endMs) =>
+      windowReplyFor(sessionId, STATUS.revision, startMs, endMs, items),
+    );
+    queryWindow.mockImplementation(() => new Promise(() => {}));
+    const view = render(tree({ deps }));
+    await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(12));
+
+    view.rerender(tree({ deps, selectedRecord: { ...recordFor(21), timestampEpoch: t } }));
+    await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(2));
+    expect(within(section()).queryAllByRole("listitem")).toEqual([]);
+    expect(section()).toHaveTextContent(READING_WINDOW_TEXT);
+  });
+
+  it("explains a budget stop after a complete narrow result", async () => {
+    const { deps, queryWindow } = makeDeps();
+    queryWindow.mockImplementation(async (sessionId, startMs, endMs) => ({
+      ...windowReplyFor(sessionId, STATUS.revision, startMs, endMs, around()),
+      serializedBytes: EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
+    }));
+    render(tree({ deps }));
+
+    await waitFor(() => expect(section()).toHaveTextContent("4 entries within ±2 min"));
+    expect(queryWindow).toHaveBeenCalledTimes(3);
+    expect(section()).toHaveTextContent("The search stopped at ±2 min because the next read could exceed its memory limit.");
+  });
+
+  it("reads the whole ±5 min when the narrower windows hold fewer than 12 entries", async () => {
     const { deps, queryWindow } = makeDeps();
     render(tree({ deps }));
     await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(4));
-    expect(queryWindow).toHaveBeenCalledTimes(1);
+    expect(queryWindow).toHaveBeenCalledTimes(4);
     expect(queryWindow).toHaveBeenCalledWith(STATUS.sessionId, t - DETAIL_CONTEXT_HALF_WIDTH_MS, t + DETAIL_CONTEXT_HALF_WIDTH_MS, 1_000);
     expect(DETAIL_CONTEXT_HALF_WIDTH_MS).toBe(300_000);
     expect(within(section()).getByRole("img", { name: /^Exact link to this event/ })).toBeInTheDocument();
@@ -119,7 +191,7 @@ describe("when the section reads its window", () => {
     await settle();
     expect(queryWindow).not.toHaveBeenCalled();
     act(() => useEvtxLayoutStore.setState({ panels: { channels: true, insights: true, dock: false } }));
-    await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(4));
   });
 
   it("reads nothing while the rail is on another tab, and reads when it is on Details", async () => {
@@ -129,16 +201,16 @@ describe("when the section reads its window", () => {
     await settle();
     expect(queryWindow).not.toHaveBeenCalled();
     act(() => useEvtxLayoutStore.setState({ railTab: "details" }));
-    await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(4));
   });
 
   it("does not read the same request twice when only the counts object changes", async () => {
     const { deps, queryWindow } = makeDeps();
     const view = render(tree({ deps }));
-    await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(4));
     view.rerender(tree({ deps, data: { counts: countsFor([synthetic("e", rid(20), rid(21))]) } }));
     await settle();
-    expect(queryWindow).toHaveBeenCalledTimes(1);
+    expect(queryWindow).toHaveBeenCalledTimes(4);
   });
 
   it("reads nothing for a record that has no usable instant", async () => {

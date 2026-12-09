@@ -13,6 +13,7 @@ import type {
   EventLogAnalysisTimelineWindow,
 } from "../../lib/commands";
 import {
+  EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
   queryEventLogAnalysisTimeline,
   queryEventLogAnalysisTimelineWindow,
 } from "../../lib/commands";
@@ -172,6 +173,35 @@ function everySecond(count: number, before = 0): number[] {
 }
 
 describe("what it asks for", () => {
+  it("reserves the widest window's continuation budget across all narrower probes", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(500, 200), replyCap: 100 });
+    engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    for (const index of [0, 1, 2]) {
+      engine.tamperWindow.set(index, (reply) => ({ ...reply, serializedBytes: 1_000_000 }));
+    }
+    const window = await engine.load({
+      halfWidthMs: 300_000,
+      widening: { narrowHalfWidthsMs: [5_000, 30_000, 120_000], hasEnough: () => false },
+    });
+
+    expect(engine.windowCalls.map(({ endMs }) => endMs - CENTER)).toEqual([5_000, 30_000, 120_000, 300_000]);
+    expect(engine.pageCalls).toEqual([{ offset: 100, limit: 400 }]);
+    expect(window).toMatchObject({ halfWidthMs: 300_000, complete: false, stoppedBy: "budget", omittedItems: 300 });
+  });
+
+  it("stops widening when the next reply could exceed the shared byte budget", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(500, 200), replyCap: 1 });
+    engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    const window = await engine.load({
+      halfWidthMs: 300_000,
+      widening: { narrowHalfWidthsMs: [5_000, 30_000, 120_000], hasEnough: () => true },
+    });
+
+    expect(engine.windowCalls.map(({ endMs }) => endMs - CENTER)).toEqual([5_000, 30_000, 120_000]);
+    expect(engine.pageCalls).toEqual([]);
+    expect(window).toMatchObject({ halfWidthMs: 120_000, complete: false, stoppedBy: "budget" });
+  });
+
   it("asks the closed interval around the center, with the most rows one call can return", async () => {
     const engine = new FakeEngine({ timestamps: everySecond(10) });
     await engine.load({ halfWidthMs: 30_000 });
