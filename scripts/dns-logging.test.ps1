@@ -65,8 +65,22 @@ function Read-CmtDnsAcl($key) {
     $owner = if ($script:unsafeKey -eq $key.Level) { 'S-1-5-21-1-2-3-1001' } else { 'S-1-5-32-544' }
     [pscustomobject]@{ Owner = $owner; Rules = @(); HasDacl = $true }
 }
+function Invoke-CmtDnsRegistryFlush($handle) {
+    Assert ($handle -ceq 'fixture-leaf') 'flush used the wrong recovery key'
+    $script:flushes++
+    if ($script:fault -eq 'store-flush') { throw 'flush failed' }
+    if ($script:fault -eq 'cleanup-replaced') {
+        Assert (-not (Test-Path $script:recordPath)) 'competing creation must follow deletion'
+        $script:valueKind = [Microsoft.Win32.RegistryValueKind]::Unknown
+        [IO.File]::WriteAllText($script:recordPath, 'another value appeared during cleanup')
+        return 5 # ERROR_ACCESS_DENIED
+    }
+    if ($script:fault -eq 'silent-flush' -or
+        ($script:fault -eq 'cleanup-transient-flush' -and $script:flushes -eq 2)) { return 5 } # ERROR_ACCESS_DENIED
+    return 0
+}
 function New-FixtureKey([string]$level) {
-    $key = [pscustomobject]@{ Level = $level }
+    $key = [pscustomobject]@{ Level = $level; Handle = "fixture-$level" }
     $key | Add-Member ScriptMethod OpenSubKey {
         param($path, $write)
         if ($this.Level -eq 'machine') {
@@ -101,14 +115,13 @@ function New-FixtureKey([string]$level) {
         $script:valueKind = $kind
         [IO.File]::WriteAllText($script:recordPath, $value)
     }
-    $key | Add-Member ScriptMethod Flush {
-        $script:flushes++
-        if ($script:fault -eq 'store-flush') { throw 'flush failed' }
-    }
+    # The .NET Framework method discards the native status.
+    $key | Add-Member ScriptMethod Flush { [void](Invoke-CmtDnsRegistryFlush $this.Handle) }
     $key | Add-Member ScriptMethod DeleteValue {
         param($name, $throwOnMissing)
         Assert ($name -ceq 'PriorConfiguration') 'wrong deleted value'
         if ($script:fault -eq 'delete') { throw 'delete failed' }
+        if ($script:fault -eq 'silent-delete') { return }
         Remove-Item $script:recordPath
     }
     $key | Add-Member ScriptMethod Dispose {}
@@ -201,6 +214,9 @@ try {
         $result = Invoke-CmtDnsAction Enable
         Assert ($null -ne $result.errorCode -and $script:writes.Count -eq 0) "capture failure wrote DNS: $faultCase"
     }
+    Reset-Fixture; $script:fault = 'silent-flush'
+    Expect-Error Enable DNS_STORE_FAILED
+    Assert ($script:flushes -eq 1 -and $script:writes.Count -eq 0) 'native flush failure wrote DNS'
     Write-Output 'PASS: capture/store failures make zero DNS writes'
 
     foreach ($faultCase in @('apply-before', 'apply-after')) {
@@ -228,11 +244,44 @@ try {
     }
     Reset-Fixture; Enable-Fixture; $script:fault = 'post-drift'; Expect-Error Disable DNS_VERIFY_FAILED
     Assert (Test-Path $script:recordPath) 'post-restore drift deleted recovery'
-    Reset-Fixture; Enable-Fixture; $script:fault = 'delete'; Expect-Error Disable DNS_STORE_FAILED
-    $script:fault = ''; $count = $script:writes.Count
-    Assert ($null -eq (Invoke-CmtDnsAction Disable).errorCode) 'baseline cleanup failed'
-    Assert ($script:writes.Count -eq $count) 'baseline cleanup rewrote DNS'
-    Write-Output 'PASS: external drift and cleanup failures preserve recovery'
+    foreach ($faultCase in @('delete', 'silent-delete')) {
+        Reset-Fixture
+        $baseline = $script:config | ConvertTo-Json -Depth 5 -Compress
+        Enable-Fixture
+        $saved = [IO.File]::ReadAllText($script:recordPath)
+        $script:fault = $faultCase
+        Expect-Error Disable DNS_STORE_FAILED
+        Assert (($script:config | ConvertTo-Json -Depth 5 -Compress) -ceq $baseline) "restore did not finish: $faultCase"
+        Assert ([IO.File]::ReadAllText($script:recordPath) -ceq $saved) "cleanup lost its saved value: $faultCase"
+        $script:fault = ''; $count = $script:writes.Count
+        Assert ($null -eq (Invoke-CmtDnsAction Disable).errorCode) "baseline cleanup failed: $faultCase"
+        Assert ($script:writes.Count -eq $count) "baseline cleanup rewrote DNS: $faultCase"
+        Assert (-not (Test-Path $script:recordPath)) "baseline cleanup retained recovery: $faultCase"
+    }
+    foreach ($faultCase in @('silent-flush', 'cleanup-transient-flush')) {
+        Reset-Fixture; $baseline = $script:config | ConvertTo-Json -Depth 5 -Compress
+        Enable-Fixture
+        $savedBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($script:recordPath))
+        $script:fault = $faultCase
+        Expect-Error Disable DNS_STORE_FAILED
+        Assert (($script:config | ConvertTo-Json -Depth 5 -Compress) -ceq $baseline) 'cleanup flush test did not restore DNS'
+        Assert ($script:flushes -eq 3) 'cleanup did not attempt to flush the reinstated record'
+        Assert (Test-Path $script:recordPath) 'failed cleanup flush lost the recovery record'
+        Assert ([Convert]::ToBase64String([IO.File]::ReadAllBytes($script:recordPath)) -ceq $savedBytes) 'cleanup reinstated different bytes'
+        Assert ($script:valueKind -eq [Microsoft.Win32.RegistryValueKind]::String) 'cleanup reinstated a non-REG_SZ value'
+        Assert ((Invoke-CmtDnsAction Status).canRestoreLogging) 'failed cleanup flush could not be retried'
+        $script:fault = ''; $writesBeforeRetry = $script:writes.Count; $flushesBeforeRetry = $script:flushes
+        Assert ($null -eq (Invoke-CmtDnsAction Disable).errorCode) 'cleanup flush retry failed'
+        Assert ($script:writes.Count -eq $writesBeforeRetry) 'cleanup flush retry rewrote DNS'
+        Assert ($script:flushes -eq ($flushesBeforeRetry + 1)) 'cleanup retry did not confirm removal'
+        Assert (-not (Test-Path $script:recordPath)) 'cleanup retry retained the recovery record'
+    }
+
+    Reset-Fixture; Enable-Fixture; $script:fault = 'cleanup-replaced'
+    Expect-Error Disable DNS_STORE_FAILED
+    Assert ([IO.File]::ReadAllText($script:recordPath) -ceq 'another value appeared during cleanup') 'cleanup replaced a competing value'
+    Assert ($script:storeWrites -eq 1) 'cleanup wrote into an occupied slot'
+    Write-Output 'PASS: failed cleanup remains retryable and preserves competing values'
 
     foreach ($kind in @('Unknown', 'None', 'ExpandString', 'DWord', 'Binary', 'MultiString', 'QWord')) {
         Reset-Fixture

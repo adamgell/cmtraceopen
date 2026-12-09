@@ -156,6 +156,31 @@ function Read-CmtDnsRecord {
     } finally { if ($null -ne $key) { $key.Dispose() } }
 }
 
+function Invoke-CmtDnsRegistryFlush([Microsoft.Win32.SafeHandles.SafeRegistryHandle]$handle) {
+    if (-not ('CMTraceOpen.DnsLogging.RegistryNative' -as [type])) {
+        $declaration = @'
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace CMTraceOpen.DnsLogging
+{
+    public static class RegistryNative
+    {
+        [DllImport("advapi32.dll", ExactSpelling = true)]
+        public static extern int RegFlushKey(SafeRegistryHandle key);
+    }
+}
+'@
+        Add-Type -TypeDefinition $declaration -ErrorAction Stop
+    }
+    [CMTraceOpen.DnsLogging.RegistryNative]::RegFlushKey($handle)
+}
+
+function Sync-CmtDnsStore($key) {
+    # .NET Framework's RegistryKey.Flush discards the native return code.
+    if ((Invoke-CmtDnsRegistryFlush $key.Handle) -ne 0) { throw 'DNS_STORE_FAILED' }
+}
+
 function Save-CmtDnsRecord($record) {
     $key = $null
     try {
@@ -163,7 +188,7 @@ function Save-CmtDnsRecord($record) {
         if ($key.GetValueNames() -contains 'PriorConfiguration') { throw 'DNS_ALREADY_OWNED' }
         $text = $record | ConvertTo-Json -Depth 4 -Compress
         $key.SetValue('PriorConfiguration', $text, [Microsoft.Win32.RegistryValueKind]::String)
-        $key.Flush()
+        Sync-CmtDnsStore $key
         if ($key.GetValueKind('PriorConfiguration') -ne [Microsoft.Win32.RegistryValueKind]::String -or
             $key.GetValue('PriorConfiguration', $null) -cne $text) { throw 'DNS_STORE_FAILED' }
     } finally { if ($null -ne $key) { $key.Dispose() } }
@@ -173,13 +198,26 @@ function Remove-CmtDnsRecord($record) {
     $key = $null
     try {
         $key = Open-CmtDnsStore $true
+        $text = $record | ConvertTo-Json -Depth 4 -Compress
         if ($key.GetValueKind('PriorConfiguration') -ne [Microsoft.Win32.RegistryValueKind]::String -or
-            $key.GetValue('PriorConfiguration', $null) -cne ($record | ConvertTo-Json -Depth 4 -Compress)) {
+            $key.GetValue('PriorConfiguration', $null) -cne $text) {
             throw 'DNS_RECORD_INVALID'
         }
         # Never delete this key, its parent, or any other operator-owned value.
         $key.DeleteValue('PriorConfiguration', $true)
-        $key.Flush()
+        try { Sync-CmtDnsStore $key }
+        catch {
+            $flushFailure = $_
+            try {
+                # Deletion can be visible even when persistence fails. Keep the
+                # validated record available for a cleanup-only retry if still absent.
+                if ($key.GetValueNames() -notcontains 'PriorConfiguration') {
+                    $key.SetValue('PriorConfiguration', $text, [Microsoft.Win32.RegistryValueKind]::String)
+                    Sync-CmtDnsStore $key
+                }
+            } finally { throw $flushFailure }
+        }
+        if ($key.GetValueNames() -contains 'PriorConfiguration') { throw 'DNS_STORE_FAILED' }
     } finally { if ($null -ne $key) { $key.Dispose() } }
 }
 
