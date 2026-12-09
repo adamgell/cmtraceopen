@@ -1514,7 +1514,8 @@ function isDiagnosisEvidence(value: unknown): value is DiagnosisEvidence {
         isDiagnosisIdentityString(evidence.filePath) &&
         isDiagnosisInteger(evidence.lineNumber) &&
         evidence.lineNumber > 0 &&
-        isDiagnosisInteger(evidence.entryId)
+        isDiagnosisInteger(evidence.entryId) &&
+        (evidence.archiveRecordId === undefined || isDiagnosisInteger(evidence.archiveRecordId))
       );
     case "event": {
       if (
@@ -1967,7 +1968,7 @@ export interface EventLogAnalysisEdgePage {
   serializedBytes: number;
 }
 
-const EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT = 8 * 1024 * 1024;
+export const EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT = 8 * 1024 * 1024;
 
 function analysisCount(value: unknown, path: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {

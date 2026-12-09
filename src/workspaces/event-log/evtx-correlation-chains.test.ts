@@ -3,6 +3,7 @@ import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import {
   CORRELATION_CHAIN_RENDER_LIMIT,
   buildCorrelationChains,
+  derivedTitle,
   type CorrelationChain,
   type CorrelationChainInput,
   type CorrelationChainModel,
@@ -889,13 +890,45 @@ describe("D19 titles", () => {
     expect(model.chains[0]?.title).toBe("1 · earlier failure");
   });
 
-  it("uses source and line for a log-line member", () => {
+  it("names a log-line member by the basename of its file and its line", () => {
     const item = logItem("ime", 1000, 42, "critical");
     const model = build({
       items: [item, eventItem("evt", 2000, "info")],
       timelineEdges: [tEdge("e1", timelineOriginId(item.origin), "evt", "exact")],
     });
-    expect(model.chains[0]?.title).toBe("ime · line 42 · log line 42");
+    // logItem's file is "ime.log" and its source is "ime": the title must carry the FILE.
+    expect(model.chains[0]?.title).toBe("ime.log · line 42 · log line 42");
+  });
+
+  it("never names a log line by its source, which for a CCM line is the writing code file", () => {
+    const base = logItem("client", 1000, 7, "critical");
+    if (base.origin.kind !== "log") throw new Error("expected a log origin");
+    const item: TimelineItem = {
+      ...base,
+      origin: {
+        ...base.origin,
+        file: "C:\\Windows\\CCM\\Logs\\AppEnforce.log",
+        source: "ccmutillib.cpp",
+      },
+    };
+    const model = build({
+      items: [item, eventItem("evt", 2000, "info")],
+      timelineEdges: [tEdge("e1", timelineOriginId(item.origin), "evt", "exact")],
+    });
+    const title = model.chains[0]?.title ?? "";
+    expect(title).toBe("AppEnforce.log · line 7 · log line 7");
+    expect(title).not.toContain("ccmutillib");
+  });
+
+  it("falls back to the whole file text when a log path ends in a separator", () => {
+    const base = logItem("odd", 1000, 3, "critical");
+    if (base.origin.kind !== "log") throw new Error("expected a log origin");
+    const item: TimelineItem = { ...base, origin: { ...base.origin, file: "C:\\Logs\\" } };
+    const model = build({
+      items: [item, eventItem("evt", 2000, "info")],
+      timelineEdges: [tEdge("e1", timelineOriginId(item.origin), "evt", "exact")],
+    });
+    expect(model.chains[0]?.title).toBe("C:\\Logs\\ · line 3 · log line 3");
   });
 
   it("uses a finding title only when its evidence covers the whole chain", () => {
@@ -1496,5 +1529,202 @@ describe("properties over every real backend fixture", () => {
           model.counts.coverageBlocked,
       );
     }
+  });
+});
+
+describe("linkedPairs, the uncapped reduced pair list the links index counts from", () => {
+  const pairsOf = (model: CorrelationChainModel) =>
+    model.linkedPairs.map((pair) => `${pair.left}+${pair.right}:${pair.strength}`);
+
+  it("lists every exact and candidate pair once, with the reduced label", () => {
+    const model = build({
+      timelineEdges: [
+        tEdge("e1", "a", "b", "exact"),
+        tEdge("e2", "b", "a", "exact"),
+        tEdge("e3", "c", "d", "candidate"),
+        tEdge("e4", "b", "c", "exact"),
+      ],
+    });
+    expect(pairsOf(model)).toEqual(["a+b:exact", "b+c:exact", "c+d:candidate"]);
+  });
+
+  it("is not trimmed by the 100 row render cap, which trims chains only", () => {
+    const pairs = CORRELATION_CHAIN_RENDER_LIMIT + 50;
+    const edges = Array.from({ length: pairs }, (_, i) =>
+      tEdge(`e${i}`, `l${String(i).padStart(4, "0")}`, `r${String(i).padStart(4, "0")}`, "exact"),
+    );
+    const model = build({ timelineEdges: edges });
+    expect(model.chains).toHaveLength(CORRELATION_CHAIN_RENDER_LIMIT);
+    expect(model.linkedPairs).toHaveLength(pairs);
+  });
+
+  it("leaves out a pair that any observation labelled ambiguous or coverage blocked", () => {
+    const model = build({
+      timelineEdges: [
+        tEdge("e1", "a", "b", "exact"),
+        tEdge("e2", "a", "b", "ambiguous", {
+          coverage: { state: "gap", gap: gapOf("two candidates") },
+        }),
+        gappedExact("e3", "c", "d"),
+        tEdge("e4", "e", "f", "exact"),
+      ],
+    });
+    expect(pairsOf(model)).toEqual(["e+f:exact"]);
+  });
+
+  it("never lists a pair from an ambiguous group", () => {
+    const model = build({ timelineEdges: ambiguousGroup("g", ["a", "b", "c", "d"]) });
+    expect(model.linkedPairs).toEqual([]);
+    expect(model.counts.ambiguous).toBe(1);
+  });
+
+  it("lists an exact edge on a secondary key as a candidate pair", () => {
+    const model = build({
+      timelineEdges: [
+        tEdge("e1", "a", "b", "exact", { key: { kind: "secondary", value: "s" } }),
+      ],
+    });
+    expect(pairsOf(model)).toEqual(["a+b:candidate"]);
+  });
+
+  it("does not list a relation that cannot link two entries", () => {
+    const model = build({
+      timelineEdges: [tEdge("e1", "a", null, "exact"), tEdge("e2", "b", "b", "candidate")],
+    });
+    expect(model.linkedPairs).toEqual([]);
+  });
+
+  it("orders each pair's endpoints and is identical for any input order", () => {
+    const edges = [
+      tEdge("e1", "z", "a", "exact"),
+      tEdge("e2", "m", "n", "candidate"),
+      tEdge("e3", "k", "b", "exact"),
+    ];
+    const forward = build({ timelineEdges: edges });
+    const reversed = build({ timelineEdges: [...edges].reverse() });
+    expect(forward.linkedPairs).toEqual(reversed.linkedPairs);
+    for (const pair of forward.linkedPairs) expect(pair.left < pair.right).toBe(true);
+  });
+
+  it("agrees with the chains that are shown, pair for pair", () => {
+    const model = build({
+      timelineEdges: [
+        tEdge("e1", "a", "b", "exact"),
+        tEdge("e2", "b", "c", "candidate"),
+        tEdge("e3", "x", "y", "exact"),
+      ],
+    });
+    const fromChains = model.chains
+      .flatMap((chain) => chain.edges)
+      .filter((edge) => edge.strength === "exact" || edge.strength === "candidate")
+      .map((edge) => `${edge.left}+${edge.right}:${edge.strength}`)
+      .sort();
+    expect(pairsOf(model).sort()).toEqual(fromChains);
+  });
+});
+
+describe("the uncapped member index (#842 ruling 3)", () => {
+  const manyPairs = (count: number) =>
+    Array.from({ length: count }, (_, i) => tEdge(`e${i}`, `l${i}`, `r${i}`, "exact"));
+
+  it("finds the row of a member whose row the 100-row render cap dropped", () => {
+    const model = build({ timelineEdges: manyPairs(130) });
+    expect(model.chains).toHaveLength(100);
+    const shown = new Set(model.chains.flatMap((chain) => [...chain.memberIds, ...chain.unresolvedMemberIds]));
+    const past = Array.from({ length: 130 }, (_, i) => `l${i}`).find((id) => !shown.has(id));
+    expect(past).toBeDefined();
+    const rows = model.rowsByMember.get(past as string);
+    expect(rows).toHaveLength(1);
+    expect(rows?.[0]?.strength).toBe("exact");
+    expect(model.chains).not.toContain(rows?.[0]);
+    expect(rows?.[0]?.memberCount).toBe(2);
+  });
+
+  it("indexes every member of every row, shown or not", () => {
+    const model = build({ timelineEdges: manyPairs(130) });
+    expect(model.rowsByMember.size).toBe(260);
+    for (let i = 0; i < 130; i += 1) {
+      expect(model.rowsByMember.get(`l${i}`)).toHaveLength(1);
+      expect(model.rowsByMember.get(`r${i}`)).toHaveLength(1);
+    }
+  });
+
+  it("holds the same row object `chains` holds when the cap keeps it", () => {
+    const model = build({ timelineEdges: manyPairs(10) });
+    for (const chain of model.chains) {
+      for (const id of [...chain.memberIds, ...chain.unresolvedMemberIds]) {
+        expect(model.rowsByMember.get(id)?.[0]).toBe(chain);
+      }
+    }
+  });
+
+  it("finds a member in a counts-only model (every member unresolved) and in a full one alike", () => {
+    const edges = [tEdge("e1", "a", "b", "exact")];
+    const countsOnly = build({ timelineEdges: edges });
+    const full = build({
+      timelineEdges: edges,
+      items: [eventItem("a", 1000), eventItem("b", 2000)],
+    });
+    expect(countsOnly.chains[0]?.memberIds).toEqual([]);
+    expect(countsOnly.rowsByMember.get("a")?.[0]?.id).toBe(full.rowsByMember.get("a")?.[0]?.id);
+    expect(countsOnly.rowsByMember.get("b")?.[0]?.id).toBe(full.rowsByMember.get("b")?.[0]?.id);
+  });
+
+  it("lists every row a member is in, strongest first", () => {
+    const model = build({
+      timelineEdges: [
+        tEdge("e1", "a", "b", "exact"),
+        ...ambiguousGroup("g", ["a", "x", "y"]),
+      ],
+    });
+    const strengths = model.rowsByMember.get("a")?.map((row) => row.strength);
+    expect(strengths).toEqual(["exact", "ambiguous"]);
+    expect(model.rowsByMember.get("b")?.map((row) => row.strength)).toEqual(["exact"]);
+    expect(model.rowsByMember.get("x")?.map((row) => row.strength)).toEqual(["ambiguous"]);
+  });
+
+  it("lists the members an ambiguous relation names only as candidates", () => {
+    const model = build({
+      timelineEdges: [tEdge("e1", "a", "b", "ambiguous", { candidateIds: ["c", "d"] })],
+    });
+    for (const id of ["a", "b", "c", "d"]) {
+      expect(model.rowsByMember.get(id)).toHaveLength(1);
+    }
+  });
+
+  it("has no entry, never an empty list, for an id no row names", () => {
+    const model = build({ timelineEdges: [tEdge("e1", "a", "b", "exact")] });
+    expect(model.rowsByMember.has("zzz")).toBe(false);
+    expect(build({}).rowsByMember.size).toBe(0);
+  });
+
+  it("is the same for any input order", () => {
+    const edges = [
+      tEdge("e1", "z", "a", "exact"),
+      tEdge("e2", "m", "n", "candidate"),
+      tEdge("e3", "k", "b", "exact"),
+    ];
+    const ids = (model: CorrelationChainModel) =>
+      [...model.rowsByMember].map(([id, rows]) => `${id}:${rows.map((row) => row.id).join(",")}`);
+    expect(ids(build({ timelineEdges: edges }))).toEqual(
+      ids(build({ timelineEdges: [...edges].reverse() })),
+    );
+  });
+});
+
+describe("the exported D19 title (#842)", () => {
+  it("is the title the model gives a row with no covering finding", () => {
+    const items = [
+      eventItem("a", 1000, "warning", "slow", 5),
+      eventItem("b", 2000, "error", "boom", 7),
+    ];
+    const model = build({ items, timelineEdges: [tEdge("e1", "a", "b", "exact")] });
+    const byId = new Map(items.map((item) => [timelineOriginId(item.origin), item]));
+    expect(derivedTitle(["a", "b"], byId)).toBe("7 · boom");
+    expect(derivedTitle(["a", "b"], byId)).toBe(model.chains[0]?.title);
+  });
+
+  it("is null when no member has an item", () => {
+    expect(derivedTitle(["a", "b"], new Map())).toBeNull();
   });
 });
