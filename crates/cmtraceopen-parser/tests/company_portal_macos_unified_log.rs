@@ -40,6 +40,26 @@ fn compact_offset_and_local_timestamps_retain_long_fractions_as_evidence() {
     assert_eq!(local.normalized_utc, None);
 }
 
+#[test]
+fn compact_offsets_require_whole_minutes_within_the_offset_range() {
+    for raw in ["2026-07-15 07:00:00+2359", "2026-07-15T07:00:00-23:59"] {
+        assert_eq!(
+            normalize_timestamp(raw).kind,
+            PortalTimestampKind::Offset,
+            "{raw}"
+        );
+    }
+    for raw in [
+        "2026-07-15 07:00:00+2400",
+        "2026-07-15 07:00:00-2500",
+        "2026-07-15 07:00:00+010000",
+    ] {
+        let timestamp = normalize_timestamp(raw);
+        assert_eq!(timestamp.kind, PortalTimestampKind::Invalid, "{raw}");
+        assert_eq!(timestamp.normalized_utc, None, "{raw}");
+    }
+}
+
 const LEVELS: &str =
     include_str!("fixtures/intune/portal/macos/unified_log/v1/levels/capture.ndjson");
 const ACTIVITY: &str =

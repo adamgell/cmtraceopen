@@ -135,6 +135,17 @@ fn ime_timeline_span_retains_recorded_leap_endpoints() {
 }
 
 #[test]
+fn ime_local_timeline_accepts_more_than_nine_fractional_digits() {
+    let ordinary = "12-31-2016 23:59:59.1234567891";
+    let leap = "12-31-2016 23:59:60.1234567891";
+    let events = build_timeline(vec![timeline_event(1, leap), timeline_event(2, ordinary)]);
+    assert_eq!(events[0].start_time.as_deref(), Some(ordinary));
+    assert_eq!(events[0].start_time_epoch, Some(1_483_228_799_123));
+    assert_eq!(events[1].start_time.as_deref(), Some(leap));
+    assert_eq!(events[1].start_time_epoch, Some(1_483_228_800_123));
+}
+
+#[test]
 fn ime_download_retains_the_recorded_leap_epoch() {
     let messages = [
         "Starting content download for app id: a1b2c3d4-e5f6-7890-abcd-ef1234567890",
