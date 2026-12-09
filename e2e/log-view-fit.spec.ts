@@ -199,6 +199,82 @@ test("caps wrapped Log Text and keeps neighboring rows readable", async ({ page 
   await expect((await openWrapSettings()).locator("option:checked")).toHaveText("2 lines");
 });
 
+test("resizing wrapped Log Text preserves the first visible row and its offset", async ({ page }) => {
+  expect(appEnforceCommand).toBeDefined();
+  await page.setViewportSize({ width: 1024, height: 520 });
+  await page.goto("/");
+  await page.waitForSelector("#splash", { state: "detached" });
+  await seedWideLog(page, 200, appEnforceCommand!);
+  await page.evaluate(async () => {
+    const { useLogStore } = await import("/src/stores/log-store.ts");
+    const { useUiStore } = await import("/src/stores/ui-store.ts");
+    useLogStore.getState().setActiveColumns(["message", "component"]);
+    useUiStore.getState().setColumnWidth("message", 164);
+    useUiStore.getState().setLogTextLineLimit(3);
+  });
+
+  const list = page.locator(LIST);
+  const readingPosition = async (offset?: number) => list.evaluate(async (element, offset) => {
+    const paint = () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    const top = element.getBoundingClientRect().top;
+    const firstVisible = () => Array.from(element.querySelectorAll<HTMLElement>('[role="option"][id]'))
+      .find((row) => row.getBoundingClientRect().bottom > top + 1);
+
+    if (offset !== undefined) {
+      // Traverse the log so rows above the reading position are actually measured.
+      element.scrollTop = 0;
+      await paint();
+      for (let step = 0; step < 45; step += 1) {
+        element.scrollTop += Math.floor(element.clientHeight / 2);
+        await paint();
+      }
+      const row = firstVisible()!;
+      element.scrollTop += row.getBoundingClientRect().top - top + offset;
+      await paint();
+    }
+
+    const row = firstVisible()!;
+    const bounds = row.getBoundingClientRect();
+    return { id: row.id, offset: top - bounds.top, height: bounds.height };
+  }, offset);
+
+  const before = await readingPosition(8);
+  const firstLine = Number(before.id.split("-").at(-1));
+  expect(firstLine).toBeGreaterThan(25);
+  expect(firstLine).toBeLessThan(175);
+  expect(before.offset).toBeCloseTo(8, 0);
+
+  const header = page.getByTitle("Double-click to auto-fit this column").filter({ hasText: "Log Text" }).first();
+  const handle = header.locator('[style*="cursor: col-resize"]');
+  const dragLogText = async (from: number, to: number, steps = 1) => {
+    const { x, y, width, height } = (await handle.boundingBox())!;
+    const startX = x + width / 2;
+    const startY = y + height / 2;
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(startX + to - from, startY, { steps });
+    await page.mouse.up();
+    await expect.poll(async () => (await header.boundingBox())?.width).toBe(to);
+  };
+  const positionAfterResize = async () => {
+    const { id, offset, height } = await readingPosition();
+    return {
+      id,
+      offsetError: Math.round(Math.abs(offset - before.offset)),
+      heightChange: height - before.height,
+    };
+  };
+
+  await dragLogText(164, 600);
+  await expect.poll(async () => {
+    const { id, offsetError, heightChange } = await positionAfterResize();
+    return { id, offsetError, shrank: heightChange < 0 };
+  }).toEqual({ id: before.id, offsetError: 0, shrank: true });
+
+  await dragLogText(600, 164, 6);
+  await expect.poll(positionAfterResize).toEqual({ id: before.id, offsetError: 0, heightChange: 0 });
+});
+
 test("keeps following the newest log entry when wrapping changes row heights", async ({ page }) => {
   const resizeErrors: string[] = [];
   page.on("pageerror", (error) => {
@@ -208,9 +284,30 @@ test("keeps following the newest log entry when wrapping changes row heights", a
   await page.setViewportSize({ width: 1024, height: 520 });
   await page.goto("/");
   await page.waitForSelector("#splash", { state: "detached" });
+  await page.evaluate(async () => {
+    const { useLogStore } = await import("/src/stores/log-store.ts");
+    useLogStore.getState().togglePause();
+  });
   await seedWideLog(page, 200, appEnforceCommand!);
 
   const list = page.locator(LIST);
+  const firstRow = list.locator("#log-list-row-1");
+  const unwrappedHeight = (await firstRow.boundingBox())!.height;
+  await page.evaluate(async () => {
+    const { useLogStore } = await import("/src/stores/log-store.ts");
+    const { useUiStore } = await import("/src/stores/ui-store.ts");
+    useLogStore.getState().togglePause();
+    useUiStore.getState().setColumnWidth("message", 164);
+    useUiStore.getState().setLogTextLineLimit(3);
+  });
+  await expect.poll(async () => (await firstRow.boundingBox())?.height).toBeGreaterThan(unwrappedHeight);
+  await expect(firstRow).toBeInViewport();
+  await page.evaluate(async () => {
+    const { useUiStore } = await import("/src/stores/ui-store.ts");
+    useUiStore.getState().setLogTextLineLimit(1);
+  });
+  await expect.poll(async () => (await firstRow.boundingBox())?.height).toBe(unwrappedHeight);
+
   const distanceFromEnd = () => list.evaluate((element) =>
     element.scrollHeight - element.scrollTop - element.clientHeight
   );

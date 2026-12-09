@@ -9,7 +9,7 @@ import {
   useLayoutEffect,
 } from "react";
 import { Button, tokens } from "@fluentui/react-components";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
 import { getActiveSourcePath, useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import { useFilterStore } from "../../stores/filter-store";
@@ -418,10 +418,13 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     (index: number) => displayEntries[index]?.id ?? index,
     [displayEntries]
   );
+  const wrapRowEstimates = useRef(new Map<VirtualItem["key"], number>());
   const virtualizer = useVirtualizer({
     count: displayEntries.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => listMetrics.rowHeight,
+    estimateSize: (index) => wrapsLogText
+      ? wrapRowEstimates.current.get(getRowKey(index)) ?? listMetrics.rowHeight
+      : listMetrics.rowHeight,
     getItemKey: wrapsLogText ? getRowKey : undefined,
     anchorTo: wrapsLogText && !isPaused ? "end" : "start",
     scrollEndThreshold: 50,
@@ -429,18 +432,53 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     overscan: 20,
   });
 
-  const wasWrappingLogText = useRef(false);
   const firstEntry = entries[0];
+  const previousWrapLayout = useRef({ wrapsLogText: false, firstEntry });
+  const wrapScrollAnchor = useRef<(Pick<VirtualItem, "index" | "key"> & { offset: number }) | "end" | null>(null);
   useLayoutEffect(() => {
-    if (!wrapsLogText && !wasWrappingLogText.current) return;
-    wasWrappingLogText.current = wrapsLogText;
-    virtualizer.measure();
-    // Rows whose height stayed constant may not receive a resize notification.
-    if (wrapsLogText) {
-      parentRef.current?.querySelectorAll<HTMLElement>("[data-index]").forEach(
-        (row) => virtualizer.measureElement(row)
-      );
+    const anchor = wrapScrollAnchor.current;
+    wrapScrollAnchor.current = null;
+    if (anchor === "end") {
+      virtualizer.scrollToEnd();
+    } else if (anchor) {
+      // The new spacer height is committed now, so scrolling won't use the old limit.
+      const row = virtualizer.measurementsCache[anchor.index];
+      if (row?.key === anchor.key) {
+        const offset = Math.max(0, Math.min(anchor.offset, row.size - 1));
+        virtualizer.scrollToOffset(row.start + offset);
+      }
     }
+  });
+
+  useLayoutEffect(() => {
+    const previous = previousWrapLayout.current;
+    previousWrapLayout.current = { wrapsLogText, firstEntry };
+    if (!wrapsLogText && !previous.wrapsLogText) return;
+
+    const element = parentRef.current;
+    if (element && wrapsLogText && previous.firstEntry === firstEntry) {
+      const scrollTop = element.scrollTop;
+      // The current spacer still represents the layout before invalidation.
+      const spacerHeight = element.firstElementChild?.clientHeight ?? element.scrollHeight;
+      const distanceFromEnd = spacerHeight - scrollTop - element.clientHeight;
+      if (virtualizer.options.anchorTo === "end" && distanceFromEnd < virtualizer.options.scrollEndThreshold) {
+        wrapScrollAnchor.current = "end";
+      } else if (previous.wrapsLogText) {
+        const row = virtualizer.getVirtualItemForOffset(scrollTop);
+        if (row) wrapScrollAnchor.current = { index: row.index, key: row.key, offset: scrollTop - row.start };
+      }
+    }
+
+    // Give the rebuilt layout current sizes for mounted rows. ResizeObserver
+    // will measure rows as they mount and when their size changes.
+    wrapRowEstimates.current.clear();
+    if (wrapsLogText) {
+      element?.querySelectorAll<HTMLElement>("[data-index]").forEach((row) => {
+        const index = virtualizer.indexFromElement(row);
+        wrapRowEstimates.current.set(virtualizer.options.getItemKey(index), row.offsetHeight);
+      });
+    }
+    virtualizer.measure();
   }, [virtualizer, wrapsLogText, logTextLineLimit, columnWidths.message, logListFontSize, fontFamily, firstEntry]);
 
   const handleScroll = useCallback(() => {
@@ -912,6 +950,8 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
         style={{
           flex: 1,
           overflow: "auto",
+          // The virtualizer already adjusts scroll when wrapped row heights change.
+          overflowAnchor: wrapsLogText ? "none" : undefined,
           outline: "none",
           boxShadow: hasKeyboardFocus ? `inset 0 0 0 1px ${tokens.colorBrandStroke1}` : "none",
           scrollbarGutter: "stable",
