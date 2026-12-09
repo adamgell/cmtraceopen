@@ -8,7 +8,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from appimage_abi import elf_files, jammy_origins, package_record, read_elf, resolve_tree, select_artifact, squashfs_offset, validate_closure, validate_imports, validate_launchers
+from appimage_abi import elf_files, jammy_origins, package_record, read_elf, resolve_tree, select_artifact, squashfs_offset, tool_hashes, validate_closure, validate_imports, validate_launchers
 
 
 def fixture_elf(*, version="GLIBC_2.35", weak=False, machine=62, runpath=None):
@@ -239,6 +239,28 @@ class ClosureTests(unittest.TestCase):
             competing.unlink()
             competing.symlink_to(provider)
             self.assertEqual(resolve_tree(worker, paths)["libs"]["libc.so.6"]["realpath"], provider)
+
+
+class BundlerToolTests(unittest.TestCase):
+    def test_requires_the_versioned_linuxdeploy_cache_input(self):
+        versioned = "linuxdeploy-07333c6-x86_64.AppImage"
+        legacy = "linuxdeploy-x86_64.AppImage"
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"XDG_CACHE_HOME": root}):
+            cache = Path(root) / "tauri"
+            cache.mkdir()
+            for name in ("AppRun-x86_64", versioned, "linuxdeploy-plugin-gtk.sh", "linuxdeploy-plugin-gstreamer.sh", legacy):
+                (cache / name).write_bytes(name.encode())
+
+            files = tool_hashes()["files"]
+            self.assertEqual(files[versioned], {
+                "present": True,
+                "sha256": hashlib.sha256(versioned.encode()).hexdigest(),
+                "bytes": len(versioned),
+            })
+            self.assertNotIn(legacy, files)
+            (cache / versioned).unlink()
+            with self.assertRaisesRegex(ValueError, "missing bundler input provenance: linuxdeploy-07333c6"):
+                tool_hashes()
 
 
 class BuildContextTests(unittest.TestCase):
