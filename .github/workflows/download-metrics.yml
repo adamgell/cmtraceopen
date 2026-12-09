@@ -21,6 +21,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Use Node.js 22
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -38,6 +39,8 @@ jobs:
 
       - name: Open dedicated metrics worktree
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           # Kept OUTSIDE the repository: the collector owns its output directory
           # and replaces reports/ within it, so it rejects any path at or below
@@ -45,8 +48,8 @@ jobs:
           worktree="${RUNNER_TEMP}/metrics-worktree"
           git worktree prune
           rm -rf "${worktree}"
-          if git ls-remote --exit-code --heads origin refs/heads/download-metrics >/dev/null 2>&1; then
-            git fetch origin refs/heads/download-metrics:refs/remotes/origin/download-metrics
+          if git -c credential.helper= -c 'credential.helper=!gh auth git-credential' ls-remote --exit-code --heads origin refs/heads/download-metrics >/dev/null 2>&1; then
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch origin refs/heads/download-metrics:refs/remotes/origin/download-metrics
             git worktree add --detach "${worktree}" origin/download-metrics
           else
             git worktree add --detach "${worktree}" HEAD
@@ -69,6 +72,8 @@ jobs:
 
       - name: Commit and update only download-metrics
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           worktree="${RUNNER_TEMP}/metrics-worktree"
           git -C "${worktree}" config user.name "github-actions[bot]"
@@ -78,4 +83,4 @@ jobs:
             exit 0
           fi
           git -C "${worktree}" commit -m "chore: snapshot release download metrics"
-          git -C "${worktree}" push origin HEAD:download-metrics
+          git -C "${worktree}" -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:download-metrics

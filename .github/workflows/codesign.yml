@@ -29,6 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -103,17 +104,18 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ steps.resolve_version.outputs.tag_name }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch --tags --force
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --tags --force
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $tagExists = git rev-parse --verify --quiet "refs/tags/$env:TAG_NAME"
           if (-not $tagExists) {
             git tag $env:TAG_NAME
-            git push origin $env:TAG_NAME
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin $env:TAG_NAME
           }
 
       - name: Ensure GitHub release exists
@@ -187,6 +189,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
