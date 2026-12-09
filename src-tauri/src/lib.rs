@@ -453,6 +453,10 @@ pub fn run() {
             #[cfg(feature = "event-log")]
             event_log::commands::evtx_cancel_channel_query,
             #[cfg(feature = "event-log")]
+            event_log::commands::evtx_register_channel_query,
+            #[cfg(feature = "event-log")]
+            event_log::commands::evtx_release_channel_query,
+            #[cfg(feature = "event-log")]
             event_log::commands::evtx_start_tail,
             #[cfg(feature = "event-log")]
             event_log::commands::evtx_stop_tail,

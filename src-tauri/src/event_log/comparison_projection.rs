@@ -1,0 +1,381 @@
+use serde::Deserialize;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ComparisonField {
+    Timestamp,
+    RecordId,
+    Computer,
+    Task,
+    Opcode,
+    ProcessId,
+    ThreadId,
+    Keywords,
+    Message,
+}
+
+/// Display values the frontend's current comparison criteria can examine.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComparisonProjection {
+    pub fields: HashSet<ComparisonField>,
+    pub mapped_properties: HashSet<String>,
+    pub all_mapped: bool,
+    pub event_data: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+use super::{
+    event_node::{extract_event_data, extract_system_fields, EventFields, SystemFields},
+    maps::MappedColumn,
+    models::{canonical_event_record_id_text, EvtxLevel, EvtxRecord},
+    rendered::take_record_header,
+};
+#[cfg(any(target_os = "windows", test))]
+use cmtraceopen_parser::eventmap::EventNode;
+#[cfg(any(target_os = "windows", test))]
+use serde::Serialize;
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Serialize)]
+struct ComparisonEventValue<'a> {
+    value: &'a str,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ComparisonRecord<'a> {
+    timestamp_epoch: i64,
+    provider: &'a str,
+    channel: &'a str,
+    event_id: u32,
+    level: EvtxLevel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_record_id_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    computer: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opcode: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keywords: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mapped: Vec<&'a MappedColumn>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    event_data: Vec<ComparisonEventValue<'a>>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ComparisonProjection {
+    pub(super) fn record<'a>(&self, record: &'a EvtxRecord) -> ComparisonRecord<'a> {
+        use ComparisonField as Field;
+
+        let has = |field| self.fields.contains(&field);
+        ComparisonRecord {
+            timestamp_epoch: record.timestamp_epoch,
+            provider: &record.provider,
+            channel: &record.channel,
+            event_id: record.event_id,
+            level: record.level,
+            timestamp: has(Field::Timestamp).then_some(record.timestamp.as_str()),
+            event_record_id_text: has(Field::RecordId)
+                .then(|| canonical_event_record_id_text(record)),
+            computer: has(Field::Computer).then_some(record.computer.as_str()),
+            task: record.task.filter(|_| has(Field::Task)),
+            opcode: record.opcode.filter(|_| has(Field::Opcode)),
+            process_id: record.process_id.filter(|_| has(Field::ProcessId)),
+            thread_id: record.thread_id.filter(|_| has(Field::ThreadId)),
+            keywords: record.keywords.as_deref().filter(|_| has(Field::Keywords)),
+            message: has(Field::Message).then_some(record.message.as_str()),
+            mapped: if self.all_mapped || !self.mapped_properties.is_empty() {
+                record
+                    .mapped
+                    .iter()
+                    .filter(|value| {
+                        self.all_mapped || self.mapped_properties.contains(&value.property)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            event_data: if self.event_data {
+                record
+                    .event_data
+                    .iter()
+                    .map(|field| ComparisonEventValue {
+                        value: &field.value,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ComparisonCountRecord {
+    timestamp_epoch: i64,
+    provider: String,
+    channel: String,
+    event_id: u32,
+    level: EvtxLevel,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default)]
+pub(super) struct QueryBatch {
+    pub records: Vec<EvtxRecord>,
+    pub counts: Vec<ComparisonCountRecord>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl QueryBatch {
+    pub(super) fn len(&self) -> usize {
+        self.records.len() + self.counts.len()
+    }
+
+    pub(super) fn push_event(
+        &mut self,
+        projection: Option<&ComparisonProjection>,
+        parsed: &EventNode,
+        channel: &str,
+        resolve: impl FnOnce(&SystemFields, &EventFields) -> Option<String>,
+        build: impl FnOnce(SystemFields, EventFields, Option<&str>) -> EvtxRecord,
+    ) {
+        let mut system = extract_system_fields(parsed);
+        if projection.is_some_and(|projection| {
+            projection.fields.is_empty()
+                && projection.mapped_properties.is_empty()
+                && !projection.all_mapped
+                && !projection.event_data
+        }) {
+            let header = take_record_header(&mut system);
+            self.counts.push(ComparisonCountRecord {
+                timestamp_epoch: header.timestamp_epoch,
+                provider: header.provider,
+                channel: channel.to_string(),
+                event_id: header.event_id,
+                level: header.level,
+            });
+            return;
+        }
+
+        let event_fields = extract_event_data(parsed);
+        let message = if projection
+            .is_none_or(|projection| projection.fields.contains(&ComparisonField::Message))
+        {
+            resolve(&system, &event_fields)
+        } else {
+            None
+        };
+        self.records
+            .push(build(system, event_fields, message.as_deref()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, to_value, to_vec};
+
+    fn record() -> EvtxRecord {
+        serde_json::from_value(json!({
+            "id": 1,
+            "eventRecordId": 9007199254740999u64,
+            "eventRecordIdText": "9007199254740999",
+            "timestamp": "2026-03-08T17:32:01.0012345Z",
+            "timestampEpoch": 1_772_991_121_001i64,
+            "provider": "Test Provider",
+            "channel": "System",
+            "eventId": 42,
+            "level": "Error",
+            "computer": "fixture-pc",
+            "message": "test description",
+            "eventData": [{"name":"unused field name", "value":"searchable value"}],
+            "rawXml": "unrequested raw XML payload".repeat(128),
+            "sourceLabel": "test source",
+            "userSid": "unrequested identity",
+            "mapped": [
+                {"property":"RemoteHost", "text":"selected value", "complete":true},
+                {"property":"remotehost", "text":"different column", "complete":true}
+            ]
+        }))
+        .expect("valid test record")
+    }
+
+    #[test]
+    fn default_live_comparison_skips_provider_resolution_and_record_build() {
+        use super::super::{event_node::parse_event_xml, rendered};
+        use cmtraceopen_parser::eventmap::MapRegistry;
+
+        let xml = "<Event><System><Provider Name='Fixture Provider'/><EventID>42</EventID>                   <Level>2</Level><TimeCreated SystemTime='2026-08-11T12:00:00.001Z'/>                   <Channel>Application</Channel></System>                   <EventData><Data Name='detail'>fixture text</Data></EventData></Event>";
+        let parsed = parse_event_xml(xml).expect("well-formed fixture");
+        let channel = "ForwardedEvents";
+        let maps = MapRegistry::new();
+        let projection = ComparisonProjection::default();
+        let expected = rendered::parse_xml_to_record(xml, channel, &maps, None)
+            .expect("ordinary parsed record");
+        let mut resolution_calls = 0;
+        let mut record_builds = 0;
+        let mut batch = QueryBatch::default();
+
+        batch.push_event(
+            Some(&projection),
+            &parsed,
+            channel,
+            |_, _| {
+                resolution_calls += 1;
+                None
+            },
+            |system, fields, message| {
+                record_builds += 1;
+                rendered::record_from_parts(&parsed, system, fields, xml, channel, &maps, message)
+            },
+        );
+
+        assert!(batch.records.is_empty());
+        assert_eq!(batch.len(), 1);
+        let payload = to_value(&batch.counts[0]).expect("comparison row");
+        assert_eq!(payload, to_value(projection.record(&expected)).unwrap());
+        assert_eq!(payload["channel"], "ForwardedEvents");
+        assert_eq!((resolution_calls, record_builds), (0, 0));
+    }
+
+    #[test]
+    fn only_message_comparisons_and_ordinary_rows_resolve_provider_text() {
+        use super::super::{event_node::parse_event_xml, rendered};
+        use cmtraceopen_parser::eventmap::MapRegistry;
+
+        let xml = "<Event><System><Provider Name='Fixture Provider'/></System>                   <EventData><Data Name='detail'>fixture text</Data></EventData></Event>";
+        let parsed = parse_event_xml(xml).expect("well-formed fixture");
+        let channel = "System";
+        let maps = MapRegistry::new();
+        let message = ComparisonProjection {
+            fields: HashSet::from([ComparisonField::Message]),
+            ..Default::default()
+        };
+        let computer = ComparisonProjection {
+            fields: HashSet::from([ComparisonField::Computer]),
+            ..Default::default()
+        };
+
+        for (projection, resolved, expected_calls, expected_message) in [
+            (None, Some("provider text"), 1, "provider text"),
+            (Some(&message), Some("provider text"), 1, "provider text"),
+            (Some(&message), None, 1, "detail: fixture text"),
+            (
+                Some(&computer),
+                Some("provider text"),
+                0,
+                "detail: fixture text",
+            ),
+        ] {
+            let mut resolution_calls = 0;
+            let mut batch = QueryBatch::default();
+            batch.push_event(
+                projection,
+                &parsed,
+                channel,
+                |_, _| {
+                    resolution_calls += 1;
+                    resolved.map(str::to_string)
+                },
+                |system, fields, text| {
+                    rendered::record_from_parts(&parsed, system, fields, xml, channel, &maps, text)
+                },
+            );
+            assert_eq!(resolution_calls, expected_calls);
+            assert!(batch.counts.is_empty());
+            assert_eq!(batch.records[0].message, expected_message);
+            if let Some(projection) = projection {
+                let payload = to_value(projection.record(&batch.records[0])).unwrap();
+                if projection.fields.contains(&ComparisonField::Message) {
+                    assert_eq!(payload["message"], expected_message);
+                } else {
+                    assert!(payload.get("message").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_count_only_batch_emits_the_five_count_fields() {
+        let sample = record();
+        let projection = ComparisonProjection::default();
+        let payload = to_value(projection.record(&sample)).expect("serializable projection");
+        assert_eq!(
+            payload,
+            json!({
+                "timestampEpoch": sample.timestamp_epoch,
+                "provider": "Test Provider",
+                "channel": "System",
+                "eventId": 42,
+                "level": "Error"
+            })
+        );
+
+        let full_batch = vec![&sample; 256];
+        let projected_batch: Vec<_> = full_batch
+            .iter()
+            .map(|record| projection.record(record))
+            .collect();
+        let ordinary_bytes = to_vec(&full_batch).expect("serializable full batch").len();
+        let comparison_bytes = to_vec(&projected_batch)
+            .expect("serializable count batch")
+            .len();
+        assert!(comparison_bytes < ordinary_bytes / 10);
+    }
+
+    #[test]
+    fn visible_filter_fields_keep_precision_and_selected_map_values() {
+        let sample = record();
+        let projection: ComparisonProjection = serde_json::from_value(json!({
+            "fields": ["timestamp", "recordId", "computer"],
+            "mappedProperties": ["RemoteHost"],
+            "allMapped": false,
+            "eventData": false,
+        }))
+        .expect("valid comparison request");
+        let payload = to_value(projection.record(&sample)).expect("serializable projection");
+        assert_eq!(payload["timestamp"], sample.timestamp);
+        assert_eq!(payload["eventRecordIdText"], "9007199254740999");
+        assert_eq!(payload["computer"], "fixture-pc");
+        assert_eq!(
+            payload["mapped"],
+            json!([{"property":"RemoteHost", "text":"selected value", "complete": true}])
+        );
+        for key in ["message", "eventData", "rawXml", "userSid"] {
+            assert!(payload.get(key).is_none(), "unexpected field: {key}");
+        }
+    }
+
+    #[test]
+    fn all_column_search_emits_values_without_event_data_names_or_xml() {
+        let sample = record();
+        let projection = ComparisonProjection {
+            fields: HashSet::from([ComparisonField::Message]),
+            all_mapped: true,
+            event_data: true,
+            ..Default::default()
+        };
+        let payload = to_value(projection.record(&sample)).expect("serializable projection");
+        assert_eq!(payload["message"], "test description");
+        assert_eq!(payload["mapped"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["eventData"], json!([{"value": "searchable value"}]));
+        assert!(payload.get("rawXml").is_none());
+    }
+}

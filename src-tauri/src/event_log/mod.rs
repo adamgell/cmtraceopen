@@ -2,6 +2,7 @@ pub mod analysis_session;
 pub mod archive;
 pub mod capture;
 pub mod commands;
+pub mod comparison_projection;
 pub mod event_node;
 pub mod export;
 pub mod export_session;
