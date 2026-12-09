@@ -71,6 +71,7 @@ pub struct FirewallCheckpoint {
     pub stream: FirewallStream,
     pub identity: Option<FileIdentity>,
 }
+#[derive(Clone)]
 pub struct FirewallOwner {
     pub session_id: String,
     pub checkpoint: FirewallCheckpoint,

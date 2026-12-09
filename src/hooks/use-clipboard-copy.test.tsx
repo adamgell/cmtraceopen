@@ -1,10 +1,17 @@
-import { cleanup, fireEvent, renderHook } from "@testing-library/react";
+import { cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DiffView } from "../components/log-view/DiffView";
+import { classifyEntries } from "../lib/diff-entries";
 import { useLogStore } from "../stores/log-store";
 import { useUiStore } from "../stores/ui-store";
+import { createTestVirtualizer } from "../test-utils/virtualizer";
 import type { LogEntry, WorkspaceId } from "../types/log";
 import { useKeyboard } from "./use-keyboard";
 import { useClipboardHistoryMirror } from "./use-clipboard-history-mirror";
+
+vi.mock("@tanstack/react-virtual", () => ({
+  useVirtualizer: (options: { count: number }) => createTestVirtualizer(options),
+}));
 
 const clipboardMocks = vi.hoisted(() => ({
   writeText: vi.fn(async () => undefined),
@@ -134,6 +141,52 @@ describe("useKeyboard Ctrl+C fallback (#520)", () => {
     expect(notPrevented).toBe(false);
     expect(clipboardMocks.writeText).toHaveBeenCalledWith(
       "alpha beta gamma\tCcmExec\t\t"
+    );
+  });
+
+  it.each([
+    { platform: "windows", modifier: { ctrlKey: true } },
+    { platform: "macos", modifier: { metaKey: true } },
+  ] as const)("copies a comparison snapshot on $platform when no text is selected", ({ platform, modifier }) => {
+    const comparisonRow = makeEntry({
+      id: 1,
+      filePath: "/comparison.log",
+      message: "part of the message",
+      component: "CcmExec",
+    });
+    const entriesA = [comparisonRow];
+    const entriesB: LogEntry[] = [];
+    useUiStore.setState({ currentPlatform: platform });
+    useLogStore.setState({
+      selectedId: null,
+      sourceOpenMode: "diff",
+      diffState: {
+        mode: "two-file",
+        sourceA: { filePath: comparisonRow.filePath, label: "comparison.log" },
+        sourceB: { filePath: "/test.log", label: "test.log" },
+        displayMode: "side-by-side",
+        selectedEntry: null,
+        entriesA,
+        entriesB,
+        ...classifyEntries(entriesA, entriesB),
+      },
+    });
+    render(<DiffView />);
+    renderHook(() => useKeyboard());
+    fireEvent.click(screen.getByText(comparisonRow.message));
+
+    stubSelection("part");
+    expect(fireEvent.keyDown(window, { key: "c", ...modifier })).toBe(true);
+    expect(clipboardMocks.writeText).not.toHaveBeenCalled();
+
+    stubSelection(" \t ");
+    expect(fireEvent.keyDown(window, { key: "c", ...modifier })).toBe(true);
+    expect(clipboardMocks.writeText).not.toHaveBeenCalled();
+
+    stubSelection("");
+    expect(fireEvent.keyDown(window, { key: "c", ...modifier })).toBe(false);
+    expect(clipboardMocks.writeText).toHaveBeenCalledExactlyOnceWith(
+      "part of the message\tCcmExec\t\t",
     );
   });
 

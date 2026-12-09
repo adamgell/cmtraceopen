@@ -30,6 +30,7 @@ const commands = vi.hoisted(() => ({
   openLogSourceFile: vi.fn(),
   parseFilesBatch: vi.fn(),
   parseRegistryFile: vi.fn(),
+  settleFirewallParses: vi.fn(async () => {}),
   stopTail: vi.fn(),
 }));
 
@@ -176,6 +177,7 @@ function makeEntry(id: number, filePath: string, message: string): LogEntry {
 
 function snapshotFor(filePath: string, message: string): TabEntrySnapshot {
   return {
+    ordinaryTailSeed: filePath,
     entries: [makeEntry(1, filePath, message)],
     formatDetected: "Ccm",
     parserSelection: {
@@ -243,6 +245,30 @@ describe("switchToTab", () => {
     });
     commands.stopTail.mockResolvedValue(undefined);
   });
+  it("keeps the retained tail when a sidebar file fails to open during comparison", async () => {
+    const snapshot = snapshotFor(fileA, "AppEnforce line");
+    setCachedTabSnapshot(fileA, snapshot);
+    setCachedTabSnapshot(fileB, snapshotFor(fileB, "CIAgent line"));
+    useLogStore.setState({ ...snapshot, openFilePath: fileA, activeSource: folderSource });
+    useLogStore.getState().createDiff(
+      { filePath: fileA, label: "AppEnforce.log" },
+      { filePath: fileB, label: "CIAgent.log" },
+    );
+    const comparison = useLogStore.getState().diffState;
+    expect(comparison).not.toBeNull();
+
+    const failedPath = "C:/Windows/CCM/Logs/Start.log";
+    const error = new Error("selected file failed");
+    commands.openLogFile.mockRejectedValueOnce(error);
+
+    await expect(loadSelectedLogFile(failedPath, folderSource)).rejects.toBe(error);
+
+    expect(commands.openLogFile).toHaveBeenCalledWith(failedPath, true);
+    expect(useLogStore.getState().diffState).toBe(comparison);
+    expect(useLogStore.getState().openFilePath).toBe(fileA);
+    expect(commands.stopTail).not.toHaveBeenCalled();
+  });
+
   it("propagates registry parse failures from selected-file loads", async () => {
     const source: LogSource = { kind: "file", path: fileB };
     const registryResult: ParseResult = {
@@ -392,6 +418,8 @@ describe("switchToTab", () => {
 
     const result = await loadSelectedLogFile(fileB, folderSource);
 
+    expect(result?.ordinaryTailSeed).toBe(fileB);
+    expect(useLogStore.getState().ordinaryTailSeed).toBe(fileB);
     expect(result?.modifiedUnixMs).toBeNull();
     expect(result?.entries).toEqual(snapshotFor(fileB, "CIAgent line").entries);
     expect(useLogStore.getState().sourceEntries).toEqual(listed);
@@ -475,10 +503,12 @@ describe("switchToTab", () => {
 
     await switchToTab(fileB, ctx);
     expect(useLogStore.getState().openFilePath).toBe(fileB);
+    expect(useLogStore.getState().ordinaryTailSeed).toBe(fileB);
     expect(useLogStore.getState().entries[0]?.message).toBe("CIAgent line");
 
     await switchToTab(fileA, ctx);
     expect(useLogStore.getState().openFilePath).toBe(fileA);
+    expect(useLogStore.getState().ordinaryTailSeed).toBe(fileA);
     expect(useLogStore.getState().entries[0]?.message).toBe("AppEnforce line");
   });
 
@@ -635,7 +665,7 @@ describe("switchToTab", () => {
       bundleMetadata: null,
     });
     await vi.waitFor(() => {
-      expect(commands.openLogFile).toHaveBeenCalledWith(fileA);
+      expect(commands.openLogFile).toHaveBeenCalledWith(fileA, true);
     });
 
     const standaloneSwitch = switchToTab(fileB, {
@@ -695,7 +725,7 @@ describe("switchToTab", () => {
 
     const pendingLoad = loadSelectedLogFile(fileA, fileSourceA);
     await vi.waitFor(() => {
-      expect(commands.openLogFile).toHaveBeenCalledWith(fileA);
+      expect(commands.openLogFile).toHaveBeenCalledWith(fileA, true);
     });
 
     await switchToTab(fileB, {
@@ -724,7 +754,7 @@ describe("switchToTab", () => {
 
     const pendingLoad = loadSelectedLogFile(fileA, fileSourceA);
     await vi.waitFor(() => {
-      expect(commands.openLogFile).toHaveBeenCalledWith(fileA);
+      expect(commands.openLogFile).toHaveBeenCalledWith(fileA, true);
     });
 
     await switchToTab(fileB, {
@@ -760,7 +790,7 @@ describe("switchToTab", () => {
       source: fileSourceB,
     });
     await vi.waitFor(() => {
-      expect(commands.openLogFile).toHaveBeenCalledWith(fileB);
+      expect(commands.openLogFile).toHaveBeenCalledWith(fileB, true);
     });
 
     await switchToTab(fileA, {
@@ -802,7 +832,7 @@ describe("switchToTab", () => {
       source: fileSourceB,
     });
     await vi.waitFor(() => {
-      expect(commands.openLogFile).toHaveBeenCalledWith(fileB);
+      expect(commands.openLogFile).toHaveBeenCalledWith(fileB, true);
     });
 
     await loadLogSource(fileSourceA);
@@ -897,7 +927,7 @@ describe("switchToTab", () => {
 
     const staleSwitch = switchToTab(fileB, null);
     await vi.waitFor(() => {
-      expect(commands.openLogFile).toHaveBeenCalledWith(fileB);
+      expect(commands.openLogFile).toHaveBeenCalledWith(fileB, true);
     });
 
     await switchToTab(fileC, null);
@@ -948,13 +978,18 @@ describe("source loading progress ownership", () => {
     });
   });
 
-  it("clears progress when a progressive source load fails", async () => {
+  it("shows the attempted source's error when a regular progressive open fails", async () => {
+    useLogStore.getState().setActiveSource({ kind: "file", path: sourceEntries[0].path });
     commands.parseFilesBatch.mockRejectedValueOnce(new Error("batch failed"));
 
     await expect(loadLogSource(folderSource)).rejects.toThrow("batch failed");
 
-    expect(useLogStore.getState().folderLoadProgress).toBeNull();
-    expect(useLogStore.getState().sourceStatus.kind).toBe("error");
+    expect(useLogStore.getState()).toMatchObject({
+      activeSource: folderSource,
+      sourceEntries: [],
+      folderLoadProgress: null,
+      sourceStatus: { kind: "error", detail: "batch failed" },
+    });
   });
   it("returns null when selected-file recovery becomes stale", async () => {
     const selectedPath = sourceEntries[0].path;
@@ -965,7 +1000,7 @@ describe("source loading progress ownership", () => {
       selectedFilePath: selectedPath,
     });
     await vi.waitFor(() => {
-      expect(commands.openLogFile).toHaveBeenCalledWith(selectedPath);
+      expect(commands.openLogFile).toHaveBeenCalledWith(selectedPath, true);
     });
 
     commands.openLogSourceFile.mockResolvedValueOnce({
@@ -1111,7 +1146,7 @@ describe("source loading progress ownership", () => {
     expect(useLogStore.getState().isLoading).toBe(false);
 
     pendingBatch.resolve([]);
-    await expect(staleLoad).resolves.toBe(false);
+    await expect(staleLoad).resolves.toBeNull();
     expect(useLogStore.getState().isLoading).toBe(false);
     expect(useLogStore.getState().entries[0]?.message).toBe("cached line");
   });
@@ -1125,6 +1160,36 @@ describe("source loading progress ownership", () => {
 
     expect(result?.source).toEqual(folderSource);
     expect(commands.listLogSourceFolder).toHaveBeenCalledWith(folderSource);
+  });
+
+  it.each(["folder", "multi-file"] as const)("keeps initial source ordinals in a %s view", async (mode) => {
+    const fileA = "C:/Windows/CCM/Logs/AppEnforce.log";
+    const fileB = "C:/Windows/CCM/Logs/CIAgent.log";
+    const paths = [fileA, fileB];
+    commands.parseFilesBatch.mockResolvedValueOnce(paths.map(filePath => ({
+      ...parseResult,
+      filePath,
+      ordinaryTailSeed: filePath,
+      entries: [{ ...makeEntry(0, filePath, "initial line"), lineNumber: 1 }],
+      totalLines: 1,
+    })));
+    commands.listLogSourceFolder.mockResolvedValueOnce({
+      sourceKind: "folder",
+      source: folderSource,
+      entries: paths.map(path => ({ ...folderEntries[0], path })),
+    });
+
+    if (mode === "folder") await loadLogSource(folderSource);
+    else await loadFilesAsLogSource(paths);
+    useLogStore.getState().appendAggregateEntries(fileB, [
+      { ...makeEntry(3, fileB, "tailed line"), lineNumber: 2, sourceRecordId: 1 },
+    ]);
+
+    expect(useLogStore.getState().entries).toMatchObject([
+      { filePath: fileA, id: 0, sourceRecordId: 0 },
+      { filePath: fileB, id: 1, sourceRecordId: 0 },
+      { filePath: fileB, id: 2, sourceRecordId: 1 },
+    ]);
   });
 
   it("carries each file's modified time into the source entries", async () => {
@@ -1156,10 +1221,13 @@ describe("source loading progress ownership", () => {
 
   it("clears prior progress before starting a multi-file load", async () => {
     const stopTailRequest = deferred<void>();
+    const currentPath = "C:/Windows/CCM/Logs/Current.log";
     useLogStore.setState({
-      openFilePath: "C:/Windows/CCM/Logs/Current.log",
+      openFilePath: currentPath,
       folderLoadProgress: 0.5,
     });
+    const epoch = 1;
+    useLogStore.getState().beginOrdinaryWatches(new Map([[currentPath, epoch]]));
     commands.stopTail.mockReturnValueOnce(stopTailRequest.promise);
     commands.parseFilesBatch.mockResolvedValueOnce([]);
 
@@ -1168,9 +1236,7 @@ describe("source loading progress ownership", () => {
       "C:/Windows/CCM/Logs/CIAgent.log",
     ]);
     await vi.waitFor(() => {
-      expect(commands.stopTail).toHaveBeenCalledWith(
-        "C:/Windows/CCM/Logs/Current.log",
-      );
+      expect(commands.stopTail).toHaveBeenCalledWith(currentPath, epoch);
     });
 
     expect(useLogStore.getState().folderLoadProgress).toBeNull();
@@ -1198,7 +1264,41 @@ describe("source loading progress ownership", () => {
     await loadLogSource({ kind: "file", path: currentPath });
 
     pendingBatch.resolve([]);
-    await expect(staleLoad).resolves.toBe(false);
+    await expect(staleLoad).resolves.toBeNull();
+  });
+
+  it("keeps the live watch when tab switches supersede a pending direct open", async () => {
+    const currentPath = "C:/Windows/CCM/Logs/Current.log";
+    const pendingPath = "C:/Windows/CCM/Logs/Pending.log";
+    const uncachedPath = "C:/Windows/CCM/Logs/Uncached.log";
+    commands.openLogSourceFile.mockResolvedValueOnce({
+      ...parseResult, filePath: currentPath, ordinaryTailSeed: "accepted-current",
+    });
+    await loadLogSource({ kind: "file", path: currentPath });
+    useLogStore.getState().beginOrdinaryWatches(new Map([[currentPath, 1]]));
+    useLogStore.getState().appendEntries([makeEntry(1, currentPath, "live row")]);
+    commands.stopTail.mockClear();
+
+    const pendingOpen = deferred<ParseResult>();
+    commands.openLogSourceFile.mockClear().mockReturnValueOnce(pendingOpen.promise);
+    const opening = loadLogSource({ kind: "file", path: pendingPath });
+    await vi.waitFor(() => expect(commands.openLogSourceFile).toHaveBeenCalled());
+
+    const pendingTab = deferred<ParseResult>();
+    commands.openLogFile.mockReturnValueOnce(pendingTab.promise);
+    const switching = switchToTab(uncachedPath, null);
+    await vi.waitFor(() => expect(commands.openLogFile).toHaveBeenCalledWith(uncachedPath, true));
+    await switchToTab(currentPath, null);
+    pendingOpen.resolve({ ...parseResult, filePath: pendingPath });
+    pendingTab.resolve({ ...parseResult, filePath: uncachedPath });
+    await expect(opening).resolves.toBeNull();
+    await switching;
+
+    expect(useLogStore.getState().openFilePath).toBe(currentPath);
+    const entries = useLogStore.getState().entries;
+    expect(entries[entries.length - 1]?.message).toBe("live row");
+    expect(useLogStore.getState().ordinaryWatchEpochs.get(currentPath)).toBe(1);
+    expect(commands.stopTail).not.toHaveBeenCalled();
   });
 });
 
@@ -1212,7 +1312,7 @@ describe("firewall source ownership ingestion", () => {
     commands.openLogSourceFile.mockResolvedValueOnce(snapshot);
     await loadLogSource({ kind: "file", path: snapshot.filePath });
     expect(useLogStore.getState().firewallSources[snapshot.filePath]?.sessionId).toBe(snapshot.firewallSessionId);
-    const token = useLogStore.getState().beginFirewallWatch(snapshot.filePath);
+    const token = useLogStore.getState().beginFirewallWatch(snapshot.filePath, 1);
     const next = "/synthetic/ordinary.log";
     commands.openLogSourceFile.mockResolvedValueOnce({ ...parseResult, filePath: next });
     await loadLogSource({ kind: "file", path: next });

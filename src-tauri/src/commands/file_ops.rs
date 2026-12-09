@@ -13,13 +13,17 @@ use super::bundle_ops::{
 };
 use super::known_sources::KnownSourcePathKind;
 use crate::intune::apps::windows::ime::models::EvidenceBundleMetadata;
-use crate::models::log_entry::{AggregateParsedFileResult, LogEntry, ParseResult, PathDiagnostic};
+use crate::models::log_entry::{
+    AggregateParsedFileResult, LogEntry, ParseResult, ParserKind, PathDiagnostic,
+};
 use crate::parser;
-use crate::state::app_state::{AppState, OpenFile};
-use crate::watcher::tail::InitialLogicalRecord;
+use crate::state::app_state::{AppState, OpenFile, PreparedFirewallSource};
+use crate::watcher::tail::{InitialLogicalRecord, OrdinaryTailSeed, TailStart};
 const MAX_FOLDER_LISTING_ENTRIES: usize = 4_096;
 const MAX_FOLDER_LISTING_WORK: usize = 16_384;
 const MAX_FOLDER_LISTING_ERRORS: usize = 4_096;
+// A stale whole-folder read can finish while its replacement is preparing.
+const MAX_UNRETAINED_FIREWALL_SOURCES: usize = 2 * MAX_FOLDER_LISTING_ENTRIES;
 // ── Types ───────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +160,8 @@ pub struct NativeParseResult {
     #[serde(flatten)]
     pub result: ParseResult,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordinary_tail_seed: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub firewall_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub firewall_decoding: Option<crate::watcher::firewall::FirewallDecodingStatus>,
@@ -171,6 +177,8 @@ impl std::ops::Deref for NativeParseResult {
 pub struct NativeAggregateFileResult {
     #[serde(flatten)]
     pub result: AggregateParsedFileResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordinary_tail_seed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub firewall_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -206,6 +214,7 @@ fn prepare_open_result(artifacts: parser::NativeParseArtifacts) -> (NativeParseR
     let firewall =
         firewall.map(|snapshot| crate::watcher::firewall::FirewallOwner::new(snapshot, identity));
     let response = NativeParseResult {
+        ordinary_tail_seed: None,
         firewall_session_id: firewall.as_ref().map(|owner| owner.session_id.clone()),
         firewall_decoding: firewall.as_ref().map(|owner| owner.decoding.clone()),
         result,
@@ -221,23 +230,152 @@ fn prepare_open_result(artifacts: parser::NativeParseArtifacts) -> (NativeParseR
     (response, opened)
 }
 
+fn next_record_id(entries: &[LogEntry]) -> u64 {
+    entries.last().map_or(0, |entry| entry.id.saturating_add(1))
+}
+
+fn ordinary_tail_seed(
+    opened: &OpenFile,
+    next_id: u64,
+    total_lines: u32,
+) -> Result<Option<String>, crate::error::AppError> {
+    if matches!(
+        opened.parser_selection.parser,
+        ParserKind::WindowsFirewall | ParserKind::Registry
+    ) {
+        return Ok(None);
+    }
+    OrdinaryTailSeed {
+        path: opened.path.clone(),
+        start: TailStart {
+            byte_offset: opened.byte_offset,
+            parser_selection: opened.parser_selection.clone(),
+            next_id,
+            next_line: total_lines.saturating_add(1),
+            initial_logical_record: opened.initial_logical_record.clone(),
+            file_identity: opened.file_identity,
+        },
+    }
+    .encode()
+    .map(Some)
+}
+
+fn prepare_firewall_sources(
+    state: &AppState,
+    files: impl IntoIterator<Item = OpenFile>,
+) -> Result<(), crate::error::AppError> {
+    let candidates: Vec<_> = files
+        .into_iter()
+        .filter_map(|file| {
+            let session_id = file.firewall.as_ref()?.session_id.clone();
+            Some((
+                session_id,
+                PreparedFirewallSource {
+                    file,
+                    retained: false,
+                    order: state
+                        .firewall_parse_order
+                        .fetch_add(1, AtomicOrdering::Relaxed),
+                },
+            ))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut pending = state
+        .prepared_firewall_sources
+        .lock()
+        .map_err(|e| crate::error::AppError::State(e.to_string()))?;
+    let unretained = pending.values().filter(|source| !source.retained).count();
+    if unretained.saturating_add(candidates.len()) > MAX_UNRETAINED_FIREWALL_SOURCES {
+        return Err(crate::error::AppError::State(
+            "There are too many Firewall parses awaiting source selection.".into(),
+        ));
+    }
+    pending.extend(candidates);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallParseRef {
+    path: PathBuf,
+    session_id: String,
+}
+
+#[tauri::command]
+pub fn settle_firewall_parses(
+    retained: Vec<FirewallParseRef>,
+    discarded: Vec<FirewallParseRef>,
+    state: State<'_, AppState>,
+) -> Result<(), crate::error::AppError> {
+    settle_prepared_firewall_sources(&state, retained, discarded)
+}
+
+fn settle_prepared_firewall_sources(
+    state: &AppState,
+    retained: Vec<FirewallParseRef>,
+    discarded: Vec<FirewallParseRef>,
+) -> Result<(), crate::error::AppError> {
+    let mut pending = state
+        .prepared_firewall_sources
+        .lock()
+        .map_err(|e| crate::error::AppError::State(e.to_string()))?;
+    for source in retained {
+        if let Some(staged) = pending.get_mut(&source.session_id) {
+            if staged.file.path == source.path {
+                staged.retained = true;
+            }
+        }
+    }
+    for source in discarded {
+        if pending
+            .get(&source.session_id)
+            .is_some_and(|staged| staged.file.path == source.path)
+        {
+            pending.remove(&source.session_id);
+        }
+    }
+    // A newer installed snapshot of the same path replaces its cached parse.
+    // Retention messages can arrive out of order, including across WebView reloads.
+    let mut newest_by_path = std::collections::HashMap::new();
+    for staged in pending.values().filter(|staged| staged.retained) {
+        let newest = newest_by_path.entry(staged.file.path.clone()).or_insert(0);
+        *newest = (*newest).max(staged.order);
+    }
+    pending.retain(|_, staged| {
+        !staged.retained || newest_by_path.get(&staged.file.path) == Some(&staged.order)
+    });
+    Ok(())
+}
+
 // ── Tauri Commands ──────────────────────────────────────────────────────
 
 /// Open and parse a log file, auto-detecting its format.
-/// Stores the backend parser selection in AppState for tail reading.
+/// Prepare the watcher checkpoint only for reads that can become a Log Viewer source.
 #[tauri::command]
 pub fn open_log_file(
     path: String,
+    watchable: bool,
     state: State<'_, AppState>,
 ) -> Result<NativeParseResult, crate::error::AppError> {
-    let artifacts = parser::parse_file_with_artifacts(&path)
-        .map_err(|reason| classify_open_failure(&path, reason))?;
-    let (result, opened) = prepare_open_result(artifacts);
-    state
-        .open_files
-        .lock()
-        .map_err(|e| crate::error::AppError::State(e.to_string()))?
-        .insert(opened.path.clone(), opened);
+    open_log_file_impl(&path, &state, watchable)
+}
+
+pub(super) fn open_log_file_impl(
+    path: &str,
+    state: &AppState,
+    watchable: bool,
+) -> Result<NativeParseResult, crate::error::AppError> {
+    let artifacts = parser::parse_file_with_artifacts(path)
+        .map_err(|reason| classify_open_failure(path, reason))?;
+    let (mut result, opened) = prepare_open_result(artifacts);
+    result.ordinary_tail_seed =
+        ordinary_tail_seed(&opened, next_record_id(&result.entries), result.total_lines)?;
+    if watchable {
+        prepare_firewall_sources(state, [opened])?;
+    }
     Ok(result)
 }
 
@@ -245,8 +383,7 @@ pub fn open_log_file(
 /// IPC response. This eliminates N-1 IPC round-trips compared to calling
 /// `open_log_file` N times individually from the frontend.
 ///
-/// Each file is parsed independently and its backend parser selection is stored
-/// in AppState for future tail reading.
+/// Each file has its own ordinary watch seed or firewall owner.
 /// Payload emitted as `"parse-progress"` for each file that finishes parsing.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -360,19 +497,21 @@ pub fn parse_files_batch(
         results.len()
     );
 
-    // Collect successes and store parser state (requires lock, done sequentially).
+    // Collect all successes before reserving their checkpoints together.
     let mut parse_results = Vec::with_capacity(results.len());
+    let mut open_file_states = Vec::new();
     let mut skipped = 0u32;
-    let mut open_files = state
-        .open_files
-        .lock()
-        .map_err(|e| crate::error::AppError::State(e.to_string()))?;
 
     for item in results {
         match item {
             Ok(artifacts) => {
-                let (result, opened) = prepare_open_result(artifacts);
-                open_files.insert(opened.path.clone(), opened);
+                let (mut result, opened) = prepare_open_result(artifacts);
+                result.ordinary_tail_seed = ordinary_tail_seed(
+                    &opened,
+                    next_record_id(&result.entries),
+                    result.total_lines,
+                )?;
+                open_file_states.push(opened);
                 parse_results.push(result);
             }
             Err(_) => {
@@ -380,6 +519,7 @@ pub fn parse_files_batch(
             }
         }
     }
+    prepare_firewall_sources(&state, open_file_states)?;
 
     let total_ms = batch_start.elapsed().as_millis();
     log::info!(
@@ -392,7 +532,7 @@ pub fn parse_files_batch(
 }
 
 /// Open and parse every file in a folder, returning one combined log stream.
-/// Stores backend parser selections in AppState so each included file can be tailed.
+/// Keep each child's watch seed or firewall ownership separate.
 #[tauri::command]
 pub fn open_log_folder_aggregate(
     path: String,
@@ -444,11 +584,13 @@ fn open_log_folder_aggregate_impl(
         };
         let (response, opened) = prepare_open_result(artifacts);
         let final_entry_line_number = response.entries.last().map(|entry| entry.line_number);
+        let next_id = next_record_id(&response.entries);
         let result = response.result;
         total_lines = total_lines.saturating_add(result.total_lines);
         parse_errors = parse_errors.saturating_add(result.parse_errors);
         aggregate_entries.extend(result.entries);
         aggregate_files.push(NativeAggregateFileResult {
+            ordinary_tail_seed: None,
             firewall_session_id: response.firewall_session_id,
             firewall_decoding: response.firewall_decoding,
             firewall_coverage: result.firewall_coverage,
@@ -460,7 +602,7 @@ fn open_log_folder_aggregate_impl(
                 byte_offset: result.byte_offset,
             },
         });
-        open_file_states.push((opened, result.total_lines, final_entry_line_number));
+        open_file_states.push((opened, next_id, final_entry_line_number));
     }
 
     let file_order: std::collections::HashMap<String, usize> = aggregate_files
@@ -481,11 +623,10 @@ fn open_log_folder_aggregate_impl(
     {
         let aggregate_entry_lookup = index_aggregate_entries(&aggregate_entries)?;
 
-        let mut open_files = state
-            .open_files
-            .lock()
-            .map_err(|e| crate::error::AppError::State(e.to_string()))?;
-        for (mut opened, file_total_lines, final_entry_line_number) in open_file_states {
+        let mut prepared = Vec::new();
+        for ((mut opened, next_id, final_entry_line_number), file) in
+            open_file_states.into_iter().zip(&mut aggregate_files)
+        {
             if InitialLogicalRecord::supports_parser(&opened.parser_selection) {
                 let file_path = opened.path.to_string_lossy();
                 opened.initial_logical_record = final_entry_line_number
@@ -497,13 +638,15 @@ fn open_log_folder_aggregate_impl(
                     .and_then(|entry| {
                         InitialLogicalRecord::from_entry(
                             entry,
-                            file_total_lines,
+                            file.total_lines,
                             &opened.parser_selection,
                         )
                     });
             }
-            open_files.insert(opened.path.clone(), opened);
+            file.ordinary_tail_seed = ordinary_tail_seed(&opened, next_id, file.total_lines)?;
+            prepared.push(opened);
         }
+        prepare_firewall_sources(state, prepared)?;
     }
 
     Ok(NativeAggregateParseResult {
@@ -952,8 +1095,9 @@ mod tests {
         open_log_folder_aggregate_impl, PathDiagnostic, MAX_FOLDER_LISTING_ERRORS,
     };
     use crate::state::app_state::AppState;
+    use crate::watcher::tail::OrdinaryTailSeed;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Proves the wiring, not just the classifier: an unreadable folder must
@@ -1072,14 +1216,18 @@ mod tests {
             .find(|entry| entry.file_path == later_path)
             .expect("later aggregate entry")
             .id;
-        let stored_seed_id = state
-            .open_files
-            .lock()
-            .expect("open files lock")
-            .get(PathBuf::from(later_path.as_ref()).as_path())
-            .and_then(|open_file| open_file.initial_logical_record.as_ref())
-            .expect("later aggregate tail seed")
-            .entry_id_for_test();
+        let file_seed = result
+            .files
+            .iter()
+            .find(|file| file.file_path == later_path)
+            .and_then(|file| file.ordinary_tail_seed.as_deref())
+            .expect("later aggregate tail seed");
+        let stored_seed_id =
+            OrdinaryTailSeed::decode_for_path(file_seed, Path::new(later_path.as_ref()))
+                .expect("seed belongs to the later file")
+                .initial_logical_record
+                .expect("later aggregate tail seed")
+                .entry_id_for_test();
 
         fs::remove_dir_all(&dir).expect("remove temp aggregate folder");
 
@@ -1500,7 +1648,7 @@ mod firewall_wire_tests {
     use super::*;
     const SYNTHETIC: &str = "#Software: Microsoft Windows Firewall\n#Time Format: Local\n#Fields: date time action protocol src-ip dst-ip src-port dst-port size tcpflags tcpsyn tcpack tcpwin icmptype icmpcode info path pid\n2042-04-05 06:07:09 ALLOW TCP 192.0.2.11 203.0.113.21 54001 443 60 S - - - - - - SEND 8801\n";
     #[test]
-    fn firewall_aggregate_open_owns_each_source_and_exposes_sessions() {
+    fn firewall_aggregate_open_prepares_each_source_without_admitting_it() {
         let dir = tempfile::tempdir().unwrap();
         for name in ["invented-a.log", "invented-b.log"] {
             std::fs::write(dir.path().join(name), SYNTHETIC).unwrap();
@@ -1517,16 +1665,75 @@ mod firewall_wire_tests {
             .map(|f| f["firewallSessionId"].as_str().expect("source session"))
             .collect::<Vec<_>>();
         assert_ne!(ids[0], ids[1]);
-        assert!(state
-            .open_files
-            .lock()
-            .unwrap()
-            .values()
-            .all(|f| f.firewall.is_some()));
+        assert!(state.open_files.lock().unwrap().is_empty());
+        let pending = state.prepared_firewall_sources.lock().unwrap();
+        assert_eq!(pending.len(), 2);
+        for id in ids {
+            assert_eq!(pending[id].file.firewall.as_ref().unwrap().session_id, id);
+        }
         assert_eq!(
             files[0]["firewallCoverage"]["unplacedTimestamps"]["count"],
             "1"
         );
+    }
+
+    #[test]
+    fn firewall_parse_retention_and_discard_are_exact_and_path_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invented.log");
+        std::fs::write(&path, SYNTHETIC).unwrap();
+        let state = AppState::new(vec![]);
+        let parse = |watchable| {
+            open_log_file_impl(path.to_str().unwrap(), &state, watchable)
+                .unwrap()
+                .firewall_session_id
+                .unwrap()
+        };
+        let read_only = parse(false);
+        let accepted = parse(true);
+        let rejected = parse(true);
+        let source = |session_id: &str, path: PathBuf| FirewallParseRef {
+            path,
+            session_id: session_id.to_owned(),
+        };
+        settle_prepared_firewall_sources(
+            &state,
+            vec![source(&accepted, path.clone())],
+            vec![
+                source(&accepted, dir.path().join("different.log")),
+                source(&rejected, path),
+            ],
+        )
+        .unwrap();
+        assert!(state.open_files.lock().unwrap().is_empty());
+        let pending = state.prepared_firewall_sources.lock().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[&accepted].retained);
+        assert!(!pending.contains_key(&read_only));
+        assert!(!pending.contains_key(&rejected));
+    }
+
+    #[test]
+    fn late_retention_does_not_replace_a_newer_cached_firewall_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invented.log");
+        std::fs::write(&path, SYNTHETIC).unwrap();
+        let state = AppState::new(vec![]);
+        let prepare = || FirewallParseRef {
+            path: path.clone(),
+            session_id: open_log_file_impl(path.to_str().unwrap(), &state, true)
+                .unwrap()
+                .firewall_session_id
+                .unwrap(),
+        };
+        let earlier = prepare();
+        let latest = prepare();
+        let latest_id = latest.session_id.clone();
+        settle_prepared_firewall_sources(&state, vec![latest], Vec::new()).unwrap();
+        settle_prepared_firewall_sources(&state, vec![earlier], Vec::new()).unwrap();
+        let pending = state.prepared_firewall_sources.lock().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[&latest_id].retained);
     }
     #[test]
     fn firewall_single_and_batch_preparation_share_the_native_envelope() {

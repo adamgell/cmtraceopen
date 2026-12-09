@@ -13,8 +13,26 @@ test("synthetic firewall open, raw fields, coverage, replacement and empty reset
     const { loadLogSource } = await import("/src/lib/log-source.ts");
     const snapshot = firewallSnapshot();
     snapshot.firewallCoverage = firewallCoverage({ padding: { count: "12", lines: [1] }, unplacedTimestamps: { count: "1", lines: [4] } });
-    const testWindow = window as typeof window & { firewallControl?: unknown; copiedRaw?: string };
-    window.__e2e_ipc_overrides__["open_log_file"] = () => snapshot;
+    const testWindow = window as typeof window & {
+      firewallControl?: unknown;
+      copiedRaw?: string;
+      firewallParseRetained?: boolean;
+    };
+    window.__e2e_ipc_overrides__["open_log_file"] = (args: { watchable: boolean }) => {
+      if (!args.watchable) throw new Error("Log Viewer must prepare a watchable source");
+      return snapshot;
+    };
+    window.__e2e_ipc_overrides__["settle_firewall_parses"] = (args: {
+      retained: { path: string; sessionId: string }[];
+      discarded: unknown[];
+    }) => {
+      testWindow.firewallParseRetained = args.discarded.length === 0 && args.retained.some(
+        ({ path, sessionId }) => path === snapshot.filePath && sessionId === snapshot.firewallSessionId,
+      );
+      return null;
+    };
+    let watchEpoch = 0;
+    window.__e2e_ipc_overrides__["allocate_tail_watch_epoch"] = () => ++watchEpoch;
     window.__e2e_ipc_overrides__["start_tail"] = (args: { firewallControl: unknown }) => { testWindow.firewallControl = args.firewallControl; };
     window.__e2e_ipc_overrides__["stop_tail"] = () => {};
     window.__e2e_ipc_overrides__["resume_tail"] = () => {};
@@ -31,6 +49,7 @@ test("synthetic firewall open, raw fields, coverage, replacement and empty reset
   await page.getByRole("button", { name: "Copy raw line", exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as typeof window & { copiedRaw?: string }).copiedRaw)).toBe("2042-04-05 06:07:09 ALLOW 192.0.2.11 203.0.113.21 8801");
   await expect(page.getByRole("status", { name: "Windows Firewall coverage" })).toContainText("12 NUL padding characters skipped");
+  await expect.poll(() => page.evaluate(() => (window as typeof window & { firewallParseRetained?: boolean }).firewallParseRetained)).toBe(true);
   await expect.poll(() => page.evaluate(() => Boolean((window as typeof window & { firewallControl?: unknown }).firewallControl))).toBe(true);
   await page.evaluate(async () => {
     const { firewallEntry, firewallPayload, firewallCoverage } = await import("/src/test-utils/firewall.ts");

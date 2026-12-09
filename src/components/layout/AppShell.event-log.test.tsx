@@ -155,6 +155,39 @@ describe("adding a text log from the Event Logs channel pane", () => {
     expect(useUiStore.getState().activeWorkspace).toBe("event-log");
   });
 
+  it("adds a detected registry export in the background while retaining the previous log", async () => {
+    const exportPath = "/var/log/policy.txt";
+    useUiStore.getState().setActiveWorkspace("event-log");
+    render(<AppShell />);
+    dialog.open.mockResolvedValueOnce([LOG_A]).mockResolvedValueOnce([exportPath]);
+    await act(async () => {
+      await addLogSource("file");
+    });
+    const registry = parsed(exportPath);
+    commands.overrides.openLogSourceFile.mockResolvedValueOnce({
+      ...registry,
+      entries: [],
+      parserSelection: { ...registry.parserSelection, parser: "registry" },
+    });
+    commands.overrides.parseRegistryFile.mockResolvedValueOnce({
+      filePath: exportPath, keys: [], fileSize: 1, totalKeys: 0, totalValues: 0, parseErrors: 0,
+    });
+
+    let outcome;
+    await act(async () => {
+      outcome = await addLogSource("file");
+    });
+
+    expect(useLogStore.getState().entries.map((entry) => entry.filePath)).toEqual([LOG_A, LOG_A]);
+    expect(useUiStore.getState().activeWorkspace).toBe("event-log");
+    const { openTabs, activeTabIndex } = useUiStore.getState();
+    expect(openTabs[activeTabIndex]?.filePath).toBe(LOG_A);
+    expect(openTabs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ filePath: exportPath, fileKind: "registry" }),
+    ]));
+    expect(outcome).toMatchObject({ status: "notAdded" });
+  });
+
   describe("controls: the same adds from a workspace that keeps no view", () => {
     // They show this harness really does eject, which is what gives the tests above their
     // meaning. Each asserts where it starts, so a workspace that stopped being available cannot

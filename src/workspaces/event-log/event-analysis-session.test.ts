@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mergeEntries } from "../../lib/merge-entries";
 
 const mocks = vi.hoisted(() => ({
   append: vi.fn(),
@@ -105,6 +106,44 @@ describe("buildEventLogAnalysisSession", () => {
         errorTokenEventCount: 0,
       },
     });
+  });
+
+  it("preserves source record IDs when sending merged rows to analysis", async () => {
+    const later = logEntry();
+    const earlier = logEntry({
+      id: 31,
+      lineNumber: 24,
+      filePath: "C:\\Logs\\earlier.log",
+      timestamp: 1_755_523_199_000,
+    });
+    const merged = mergeEntries({
+      [later.filePath]: [later],
+      [earlier.filePath]: [earlier],
+    });
+    expect(merged.map(({ id }) => id)).toEqual([0, 1]);
+
+    await buildEventLogAnalysisSession({
+      records: [],
+      entries: merged,
+      coverageGaps: [],
+    });
+
+    expect(mocks.append).toHaveBeenCalledTimes(1);
+    const outbound = mocks.append.mock.calls[0][2] as Array<{ entry: LogEntry }>;
+    const references = outbound.map(({ entry: { id, filePath, lineNumber } }) => ({
+      id,
+      filePath,
+      lineNumber,
+    }));
+    expect(references).toEqual([
+      { id: earlier.id, filePath: earlier.filePath, lineNumber: earlier.lineNumber },
+      { id: later.id, filePath: later.filePath, lineNumber: later.lineNumber },
+    ]);
+    for (const { entry } of outbound) {
+      expect(entry).not.toHaveProperty("sourceRecordId");
+      expect(entry).not.toHaveProperty("mergeTimestamp");
+    }
+    expect(merged.map(({ id }) => id)).toEqual([0, 1]);
   });
 
   it("projects one oversized ordinary event without mutating the source record", async () => {
