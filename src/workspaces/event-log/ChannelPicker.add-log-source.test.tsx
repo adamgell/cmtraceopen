@@ -170,17 +170,18 @@ describe("adding a text log from the channel pane", () => {
     ]);
   });
 
-  it("says no text log is correlated after a failed add, and lists none", async () => {
-    commands.overrides.openLogSourceFile.mockRejectedValueOnce(new Error("The file is locked."));
+  it("announces the failed add and still lists the earlier correlated log", async () => {
     render(<ChannelPicker />);
+    await add("Add log file\u2026", [IME]);
+    commands.overrides.openLogSourceFile.mockRejectedValueOnce(new Error("The file is locked."));
 
     await add("Add log file\u2026", [MSI]);
 
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "Could not add msi-verbose.log: The file is locked. No text log is now correlated.",
+      "Could not add msi-verbose.log: The file is locked. 1 text log is now correlated.",
     );
-    expect(within(section()).queryByText(/entr/)).not.toBeInTheDocument();
-    expect(within(section()).queryByText(/^Correlating:/)).not.toBeInTheDocument();
+    expect(within(section()).getByText("IntuneManagementExtension.log")).toBeInTheDocument();
+    expect(within(section()).getByText("3 entries")).toBeInTheDocument();
   });
 
   it("refuses a registry file before anything loads", async () => {
