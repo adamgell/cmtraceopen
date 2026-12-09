@@ -260,7 +260,11 @@ test.describe("repo screenshots", () => {
       timeout: 15_000,
     });
 
-    await expect(page.getByText("Top Findings", { exact: true })).toBeVisible();
+    const issues = page.locator('[data-dsregcmd-section="findings"]');
+    await expect(issues.getByText("Issues Overview", { exact: true })).toBeVisible();
+    await expect(
+      issues.getByRole("article").getByText("No on-premises SSO artifacts present", { exact: true }),
+    ).toBeVisible();
     await captureScreenshot(page, "dsregcmd.png");
   });
 
@@ -345,6 +349,9 @@ test.describe("repo screenshots", () => {
         ),
       ).toBe(true);
       await showEspCapture(page, devicePreparation, "collapsed");
+      await expect(
+        page.getByLabel("ESP session summary").getByText("Autopilot Device Preparation", { exact: true }),
+      ).toBeVisible();
       await captureScreenshot(
         page,
         `esp-diagnostics-${viewport.width}x${viewport.height}-device-preparation.png`,
