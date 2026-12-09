@@ -179,6 +179,10 @@ describe("useKeyboard Ctrl+C fallback (#520)", () => {
     expect(fireEvent.keyDown(window, { key: "c", ...modifier })).toBe(true);
     expect(clipboardMocks.writeText).not.toHaveBeenCalled();
 
+    stubSelection(" \t ");
+    expect(fireEvent.keyDown(window, { key: "c", ...modifier })).toBe(true);
+    expect(clipboardMocks.writeText).not.toHaveBeenCalled();
+
     stubSelection("");
     expect(fireEvent.keyDown(window, { key: "c", ...modifier })).toBe(false);
     expect(clipboardMocks.writeText).toHaveBeenCalledExactlyOnceWith(

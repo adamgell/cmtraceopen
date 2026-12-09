@@ -900,6 +900,12 @@ describe("merged tab live tailing", () => {
     const refresh = loadLogSource(folderSource, { selectedFilePath: IME });
     expect(listLogSourceFolder).toHaveBeenCalledWith(folderSource);
 
+    act(() => {
+      const state = useLogStore.getState();
+      state.selectDiffEntry(state.diffState!.entriesA[0]);
+      state.setDiffDisplayMode("unified");
+    });
+
     const parserSelection: ParserSelectionInfo = { ...PLAIN_SELECTION, dateOrder: "monthFirst" };
     emit({
       filePath: IME,
@@ -917,6 +923,8 @@ describe("merged tab live tailing", () => {
       entries: [{ name: "IntuneManagementExtension.log", path: IME, isDir: false, sizeBytes: 100, modifiedUnixMs: null }],
     });
     expect((await refresh)?.selectedFilePath).toBe(IME);
+    expect(useLogStore.getState().sourceOpenMode).toBe("single-file");
+    expect(useLogStore.getState().diffState).toBeNull();
 
     expect(messages()).toEqual(liveMessages);
     expect(useLogStore.getState()).toMatchObject({
@@ -925,6 +933,46 @@ describe("merged tab live tailing", () => {
       parserSelection,
       byteOffset: 100,
     });
+    expect(startTailMock).toHaveBeenCalledOnce();
+    expect(stopTailMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps a replacement comparison selected when an earlier folder refresh completes", async () => {
+    seedMergedTab();
+    const snapshot = getCachedTabSnapshot(IME)!;
+    const folderSource: LogSource = { kind: "folder", path: "/logs" };
+    useLogStore.setState({
+      ...snapshot,
+      activeSource: folderSource,
+      mergedTabState: null,
+    });
+    renderHook(() => useFileWatcher());
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledOnce());
+    act(compareSources);
+    const originalEntries = useLogStore.getState().diffState!.entriesA;
+
+    const listing = deferred<FolderListingResult>();
+    vi.mocked(listLogSourceFolder).mockReturnValueOnce(listing.promise);
+    const refresh = loadLogSource(folderSource, { selectedFilePath: IME });
+    expect(listLogSourceFolder).toHaveBeenCalledWith(folderSource);
+
+    act(compareSources);
+    const replacement = useLogStore.getState().diffState!;
+    expect(replacement.entriesA).not.toBe(originalEntries);
+    const selectedEntry = replacement.entriesA[0];
+    act(() => useLogStore.getState().selectDiffEntry(selectedEntry));
+
+    listing.resolve({
+      sourceKind: "folder",
+      source: folderSource,
+      entries: [{ name: "IntuneManagementExtension.log", path: IME, isDir: false, sizeBytes: 100, modifiedUnixMs: null }],
+    });
+    expect((await refresh)?.selectedFilePath).toBe(IME);
+
+    const current = useLogStore.getState();
+    expect(current.sourceOpenMode).toBe("diff");
+    expect(current.diffState?.entriesA).toBe(replacement.entriesA);
+    expect(current.diffState?.selectedEntry).toBe(selectedEntry);
     expect(startTailMock).toHaveBeenCalledOnce();
     expect(stopTailMock).not.toHaveBeenCalled();
   });
