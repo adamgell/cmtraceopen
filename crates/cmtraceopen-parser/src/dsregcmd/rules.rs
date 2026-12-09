@@ -1,13 +1,15 @@
 use crate::dsregcmd::models::{
     DsregcmdAnalysisResult, DsregcmdDiagnosticInsight, DsregcmdFacts, DsregcmdJoinType,
 };
-use crate::intune::models::IntuneDiagnosticSeverity;
+use crate::intune::apps::windows::ime::models::IntuneDiagnosticSeverity;
+use chrono::{DateTime, Utc};
 
 use super::derive::{
     aggregated_error_text, contains_aadsts_code, contains_text, contains_win32_code, derive_facts,
-    equals_text, has_code, is_failure, is_failure_text, is_missing, issue, push_test_failure,
-    render_bool, render_optional, render_phase_code_evidence,
+    equals_text, is_failure, is_failure_text, is_missing, issue, push_test_failure, render_bool,
+    render_optional, render_phase_code_evidence,
 };
+use super::derive::{coded, matched_has_code, matched_in};
 
 // Re-export public items that external callers depend on.
 pub use super::extended::{
@@ -23,8 +25,12 @@ pub use super::extended::{
 /// ([`analyze_text`](super::analyze_text) and
 /// [`analyze_text_with_evidence`](super::analyze_text_with_evidence)) call it and
 /// then project (ADR-004 revision 1, Ruling 1).
-pub(crate) fn analyze_facts(facts: DsregcmdFacts, raw_input: &str) -> DsregcmdAnalysisResult {
-    let derived = derive_facts(&facts, raw_input);
+pub(crate) fn analyze_facts(
+    facts: DsregcmdFacts,
+    raw_input: &str,
+    evaluated_at: DateTime<Utc>,
+) -> DsregcmdAnalysisResult {
+    let derived = derive_facts(&facts, raw_input, evaluated_at);
     let diagnostics = build_diagnostics(&facts, &derived);
 
     DsregcmdAnalysisResult {
@@ -103,11 +109,12 @@ fn build_diagnostics(
         ));
     }
 
-    if contains_text(&facts.registration.client_error_code, "0x801c03f2")
+    let codes = matched_in(&[(&facts.registration.client_error_code, "0x801c03f2")]);
+    if !codes.is_empty()
         || contains_text(&facts.registration.server_error_code, "directoryerror")
         || aggregated_errors.contains("directory sync pending")
     {
-        diagnostics.push(issue(
+        diagnostics.push(coded(issue(
             "entra-sync-pending",
             IntuneDiagnosticSeverity::Error,
             "sync",
@@ -124,7 +131,7 @@ fn build_diagnostics(
             vec![
                 "Wait for directory synchronization to complete, then retry registration.".to_string(),
             ],
-        ));
+        ), codes));
     }
 
     if aggregated_errors.contains("aadsts50155") {
@@ -219,8 +226,9 @@ fn build_diagnostics(
         vec!["Correct the AD hybrid join configuration and retry registration.".to_string()],
     );
 
-    if has_code(facts, "0xcaa90017") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0xcaa90017"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "adal-protocol-not-supported",
             IntuneDiagnosticSeverity::Error,
             "authentication",
@@ -232,11 +240,12 @@ fn build_diagnostics(
                 "Check whether the endpoint returned by federation metadata matches the protocol expected by Windows.".to_string(),
             ],
             vec!["Enable or repair the required WS-Trust support in the identity provider.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0xcaa9002c") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0xcaa9002c"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "adal-parse-xml-failed",
             IntuneDiagnosticSeverity::Error,
             "configuration",
@@ -248,11 +257,12 @@ fn build_diagnostics(
                 "Check whether a proxy is replacing the expected federation XML with an HTML or otherwise modified response.".to_string(),
             ],
             vec!["Repair the federation metadata response so it returns valid XML.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0xcaa90023") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0xcaa90023"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "adal-password-endpoint-missing",
             IntuneDiagnosticSeverity::Error,
             "configuration",
@@ -264,11 +274,12 @@ fn build_diagnostics(
                 "Confirm the identity provider publishes the correct endpoints for federated hybrid join.".to_string(),
             ],
             vec!["Fix the federation metadata so the required endpoints are advertised.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0xcaa82ee2") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0xcaa82ee2"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "adal-timeout",
             IntuneDiagnosticSeverity::Error,
             "network",
@@ -280,11 +291,12 @@ fn build_diagnostics(
                 "Check proxy behavior, network stability, and endpoint reachability.".to_string(),
             ],
             vec!["Resolve the network timeout path before retrying authentication.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0xcaa82efe") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0xcaa82efe"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "adal-connection-aborted",
             IntuneDiagnosticSeverity::Error,
             "network",
@@ -296,11 +308,12 @@ fn build_diagnostics(
                 "Retry from a more stable network path and compare results.".to_string(),
             ],
             vec!["Stabilize the network path or endpoint availability before retrying.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0xcaa82f8f") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0xcaa82f8f"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "adal-secure-failure",
             IntuneDiagnosticSeverity::Error,
             "network",
@@ -312,11 +325,12 @@ fn build_diagnostics(
                 "Review whether TLS inspection or certificate replacement is breaking trust.".to_string(),
             ],
             vec!["Fix certificate trust or time skew before retrying federated authentication.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0xcaa82efd") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0xcaa82efd"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "adal-cannot-connect",
             IntuneDiagnosticSeverity::Error,
             "network",
@@ -328,11 +342,12 @@ fn build_diagnostics(
                 "Validate DNS resolution and HTTPS connectivity for the authentication endpoint.".to_string(),
             ],
             vec!["Restore connectivity to the authentication endpoint and retry.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0xcaa20003") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0xcaa20003"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "adal-invalid-grant",
             IntuneDiagnosticSeverity::Error,
             "authentication",
@@ -344,11 +359,12 @@ fn build_diagnostics(
                 "Check claim issuance rules and token content from the identity provider.".to_string(),
             ],
             vec!["Repair the federation assertion flow before retrying sign-in.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0xcaa90014") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0xcaa90014"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "adal-wstrust-request-failed",
             IntuneDiagnosticSeverity::Error,
             "authentication",
@@ -360,11 +376,12 @@ fn build_diagnostics(
                 "Check whether metadata, claim rules, or certificate trust issues are causing the failure.".to_string(),
             ],
             vec!["Repair the WS-Trust issuance path before retrying authentication.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0xcaa90006") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0xcaa90006"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "adal-token-request-failed",
             IntuneDiagnosticSeverity::Error,
             "authentication",
@@ -376,11 +393,12 @@ fn build_diagnostics(
                 "Review WS-Trust endpoint health and metadata correctness.".to_string(),
             ],
             vec!["Resolve the WS-Trust token issuance failure and retry.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0xcaa1002d") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0xcaa1002d"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "adal-operation-pending",
             IntuneDiagnosticSeverity::Warning,
             "authentication",
@@ -392,13 +410,15 @@ fn build_diagnostics(
                 "Look for a more specific network, WS-Trust, or server-side error in the surrounding fields.".to_string(),
             ],
             Vec::new(),
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.registration.client_error_code, "0x801c001d")
-        || contains_text(&facts.pre_join_tests.ad_configuration_test, "0x801c001d")
-    {
-        diagnostics.push(issue(
+    let codes = matched_in(&[
+        (&facts.registration.client_error_code, "0x801c001d"),
+        (&facts.pre_join_tests.ad_configuration_test, "0x801c001d"),
+    ]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "scp-read-failed",
             IntuneDiagnosticSeverity::Error,
             "configuration",
@@ -415,13 +435,15 @@ fn build_diagnostics(
             vec![
                 "Correct the hybrid join SCP configuration before retrying registration.".to_string(),
             ],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.registration.client_error_code, "0x801c0021")
-        || contains_text(&facts.pre_join_tests.drs_discovery_test, "0x801c0021")
-    {
-        diagnostics.push(issue(
+    let codes = matched_in(&[
+        (&facts.registration.client_error_code, "0x801c0021"),
+        (&facts.pre_join_tests.drs_discovery_test, "0x801c0021"),
+    ]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "drs-discovery-code",
             IntuneDiagnosticSeverity::Error,
             "discovery",
@@ -436,13 +458,15 @@ fn build_diagnostics(
                 "Check proxy, DNS, and TLS inspection behavior around discovery endpoints.".to_string(),
             ],
             vec!["Restore discovery endpoint access and retry hybrid join.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.registration.client_error_code, "0x801c001f")
-        || contains_text(&facts.pre_join_tests.drs_discovery_test, "0x801c001f")
-    {
-        diagnostics.push(issue(
+    let codes = matched_in(&[
+        (&facts.registration.client_error_code, "0x801c001f"),
+        (&facts.pre_join_tests.drs_discovery_test, "0x801c001f"),
+    ]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "drs-discovery-timeout",
             IntuneDiagnosticSeverity::Error,
             "network",
@@ -457,11 +481,12 @@ fn build_diagnostics(
                 "Check WinHTTP proxy configuration and whether the computer account can authenticate through the proxy.".to_string(),
             ],
             vec!["Resolve the discovery timeout path before retrying join.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.registration.client_error_code, "0x801c003d") {
-        diagnostics.push(issue(
+    let codes = matched_in(&[(&facts.registration.client_error_code, "0x801c003d")]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "user-realm-discovery-failed",
             IntuneDiagnosticSeverity::Error,
             "authentication",
@@ -473,13 +498,15 @@ fn build_diagnostics(
                 "Check whether proxy requirements or tenant domain configuration are interfering with realm discovery.".to_string(),
             ],
             vec!["Restore user realm discovery before retrying hybrid join.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.registration.client_error_code, "0x8007000d")
-        || contains_text(&facts.diagnostics.http_error, "0x8007000d")
-    {
-        diagnostics.push(issue(
+    let codes = matched_in(&[
+        (&facts.registration.client_error_code, "0x8007000d"),
+        (&facts.diagnostics.http_error, "0x8007000d"),
+    ]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "invalid-discovery-response",
             IntuneDiagnosticSeverity::Error,
             "network",
@@ -495,11 +522,12 @@ fn build_diagnostics(
                 "Compare the endpoint behavior from the system context against a healthy device.".to_string(),
             ],
             vec!["Fix the proxy or response path so discovery returns the expected JSON.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.registration.client_error_code, "0x801c0002") {
-        diagnostics.push(issue(
+    let codes = matched_in(&[(&facts.registration.client_error_code, "0x801c0002")]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "join-device-authentication-error",
             IntuneDiagnosticSeverity::Error,
             "authentication",
@@ -515,11 +543,12 @@ fn build_diagnostics(
                 "Check whether the server error indicates an authentication mismatch or stale registration state.".to_string(),
             ],
             vec!["Repair device registration state before retrying join.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.registration.client_error_code, "0x801c0006") {
-        diagnostics.push(issue(
+    let codes = matched_in(&[(&facts.registration.client_error_code, "0x801c0006")]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "join-internal-service-error",
             IntuneDiagnosticSeverity::Error,
             "join",
@@ -535,7 +564,7 @@ fn build_diagnostics(
                 "Compare with another registration attempt after a short wait.".to_string(),
             ],
             vec!["Retry the join after confirming the service-side condition has cleared.".to_string()],
-        ));
+        ), codes));
     }
 
     if facts.sso_state.azure_ad_prt == Some(false) {
@@ -556,8 +585,9 @@ fn build_diagnostics(
         ));
     }
 
-    if contains_text(&facts.diagnostics.attempt_status, "0xc000006d") {
-        diagnostics.push(issue(
+    let codes = matched_in(&[(&facts.diagnostics.attempt_status, "0xc000006d")]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "invalid-credentials",
             IntuneDiagnosticSeverity::Error,
             "credentials",
@@ -571,11 +601,12 @@ fn build_diagnostics(
             vec![
                 "Retry authentication with the correct credentials or refreshed password.".to_string(),
             ],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.diagnostics.attempt_status, "0xc000006a") {
-        diagnostics.push(issue(
+    let codes = matched_in(&[(&facts.diagnostics.attempt_status, "0xc000006a")]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "wrong-password",
             IntuneDiagnosticSeverity::Error,
             "credentials",
@@ -590,11 +621,12 @@ fn build_diagnostics(
                 "Confirm the user is signing in with the intended UPN and password.".to_string(),
             ],
             vec!["Retry sign-in after password sync finishes or after correcting credentials.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.diagnostics.attempt_status, "0xc00000d0") {
-        diagnostics.push(issue(
+    let codes = matched_in(&[(&facts.diagnostics.attempt_status, "0xc00000d0")]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "request-not-accepted",
             IntuneDiagnosticSeverity::Error,
             "authentication",
@@ -610,14 +642,16 @@ fn build_diagnostics(
                 "Check for federation or proxy behavior that alters the request flow.".to_string(),
             ],
             vec!["Resolve the endpoint rejection cause before retrying PRT acquisition.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.diagnostics.attempt_status, "0xc000023c")
-        || contains_text(&facts.diagnostics.attempt_status, "0xc00000be")
-        || contains_text(&facts.diagnostics.attempt_status, "0xc00000c4")
-    {
-        diagnostics.push(issue(
+    let codes = matched_in(&[
+        (&facts.diagnostics.attempt_status, "0xc000023c"),
+        (&facts.diagnostics.attempt_status, "0xc00000be"),
+        (&facts.diagnostics.attempt_status, "0xc00000c4"),
+    ]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "prt-network-path-error",
             IntuneDiagnosticSeverity::Error,
             "network",
@@ -633,11 +667,12 @@ fn build_diagnostics(
                 "Review proxy requirements and intermittent network stability issues.".to_string(),
             ],
             vec!["Restore the endpoint network path and retry token acquisition.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.diagnostics.attempt_status, "0xc000005f") {
-        diagnostics.push(issue(
+    let codes = matched_in(&[(&facts.diagnostics.attempt_status, "0xc000005f")]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "prt-user-realm-not-found",
             IntuneDiagnosticSeverity::Error,
             "user",
@@ -652,11 +687,12 @@ fn build_diagnostics(
                 "If the on-premises domain is nonroutable, review Alternate Login ID configuration.".to_string(),
             ],
             vec!["Correct the user realm or UPN configuration before retrying sign-in.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.diagnostics.attempt_status, "0xc004844c") {
-        diagnostics.push(issue(
+    let codes = matched_in(&[(&facts.diagnostics.attempt_status, "0xc004844c")]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "malformed-upn",
             IntuneDiagnosticSeverity::Error,
             "user",
@@ -671,11 +707,12 @@ fn build_diagnostics(
                 "For hybrid join, compare with whoami /upn on the device and confirm the domain controller returns the expected value.".to_string(),
             ],
             vec!["Correct the user's UPN formatting or Alternate Login ID configuration.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.diagnostics.attempt_status, "0xc0048442") {
-        diagnostics.push(issue(
+    let codes = matched_in(&[(&facts.diagnostics.attempt_status, "0xc0048442")]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "missing-user-sid-in-token",
             IntuneDiagnosticSeverity::Error,
             "authentication",
@@ -690,11 +727,12 @@ fn build_diagnostics(
                 "Compare the behavior from another network path without TLS or proxy interception.".to_string(),
             ],
             vec!["Fix the token response path before retrying sign-in.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.diagnostics.attempt_status, "0xc00484c1") {
-        diagnostics.push(issue(
+    let codes = matched_in(&[(&facts.diagnostics.attempt_status, "0xc00484c1")]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "wstrust-empty-saml",
             IntuneDiagnosticSeverity::Error,
             "authentication",
@@ -709,13 +747,15 @@ fn build_diagnostics(
                 "Check federation logs for server-side faults during token issuance.".to_string(),
             ],
             vec!["Repair the WS-Trust response path before retrying authentication.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.diagnostics.attempt_status, "0xc004848b")
-        || contains_text(&facts.diagnostics.attempt_status, "0xc004848c")
-    {
-        diagnostics.push(issue(
+    let codes = matched_in(&[
+        (&facts.diagnostics.attempt_status, "0xc004848b"),
+        (&facts.diagnostics.attempt_status, "0xc004848c"),
+    ]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "mex-endpoint-misconfigured",
             IntuneDiagnosticSeverity::Error,
             "configuration",
@@ -730,11 +770,12 @@ fn build_diagnostics(
                 "Check whether a proxy is modifying the federation metadata response.".to_string(),
             ],
             vec!["Fix the MEX configuration to advertise the required endpoints.".to_string()],
-        ));
+        ), codes));
     }
 
-    if contains_text(&facts.diagnostics.attempt_status, "0xc00cee4f") {
-        diagnostics.push(issue(
+    let codes = matched_in(&[(&facts.diagnostics.attempt_status, "0xc00cee4f")]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "federation-xml-dtd-prohibited",
             IntuneDiagnosticSeverity::Error,
             "configuration",
@@ -749,7 +790,7 @@ fn build_diagnostics(
                 "Check whether the identity provider or proxy is modifying the XML document.".to_string(),
             ],
             vec!["Remove the DTD from the federation XML response and retry authentication.".to_string()],
-        ));
+        ), codes));
     }
 
     if contains_aadsts_code(&facts.registration.server_error_description, "aadsts50126")
@@ -778,8 +819,9 @@ fn build_diagnostics(
         ));
     }
 
-    if has_code(facts, "0x80090016") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0x80090016"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "tpm-bad-keyset",
             IntuneDiagnosticSeverity::Error,
             "configuration",
@@ -791,11 +833,12 @@ fn build_diagnostics(
                 "Compare with device registration history and account recovery behavior on the machine.".to_string(),
             ],
             vec!["Repair or re-register the device after correcting the TPM keyset issue.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0x80290407") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0x80290407"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "tpm-internal-error",
             IntuneDiagnosticSeverity::Error,
             "configuration",
@@ -807,11 +850,12 @@ fn build_diagnostics(
                 "Compare with a retry that uses a non-TPM path if the platform and Windows version support it.".to_string(),
             ],
             vec!["Resolve or bypass the unhealthy TPM path before retrying join.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0x80280036") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0x80280036"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "tpm-not-fips",
             IntuneDiagnosticSeverity::Error,
             "configuration",
@@ -823,11 +867,12 @@ fn build_diagnostics(
                 "Check whether the Windows version can fall back to a non-TPM registration path.".to_string(),
             ],
             vec!["Correct the TPM mode or use a supported fallback path before retrying.".to_string()],
-        ));
+        ), codes));
     }
 
-    if has_code(facts, "0x80090031") {
-        diagnostics.push(issue(
+    let codes = matched_has_code(facts, &["0x80090031"]);
+    if !codes.is_empty() {
+        diagnostics.push(coded(issue(
             "tpm-locked-out",
             IntuneDiagnosticSeverity::Warning,
             "configuration",
@@ -839,7 +884,7 @@ fn build_diagnostics(
                 "Check whether repeated recent authentication failures triggered TPM anti-hammering.".to_string(),
             ],
             Vec::new(),
-        ));
+        ), codes));
     }
 
     if aggregated_errors.contains("aadsts90002")
@@ -1424,7 +1469,7 @@ mod tests {
         DsregcmdCaptureConfidence, DsregcmdDiagnosticPhase, DsregcmdJoinType,
     };
     use crate::dsregcmd::parser::parse_dsregcmd;
-    use crate::intune::models::IntuneDiagnosticSeverity;
+    use crate::intune::apps::windows::ime::models::IntuneDiagnosticSeverity;
     use chrono::Utc;
 
     const HYBRID_SAMPLE: &str = r#"
@@ -1511,7 +1556,7 @@ mod tests {
     #[test]
     fn derives_join_type_and_high_value_flags() {
         let facts = parse_dsregcmd(HYBRID_SAMPLE).expect("parse hybrid sample");
-        let analysis = analyze_facts(facts, HYBRID_SAMPLE);
+        let analysis = analyze_facts(facts, HYBRID_SAMPLE, Utc::now());
 
         assert_eq!(
             analysis.derived.join_type,
@@ -1539,7 +1584,7 @@ mod tests {
     #[test]
     fn emits_expected_error_warning_and_info_rules() {
         let facts = parse_dsregcmd(HYBRID_SAMPLE).expect("parse hybrid sample");
-        let analysis = analyze_facts(facts, HYBRID_SAMPLE);
+        let analysis = analyze_facts(facts, HYBRID_SAMPLE, Utc::now());
         let ids: Vec<&str> = analysis
             .diagnostics
             .iter()
@@ -1576,7 +1621,7 @@ mod tests {
     #[test]
     fn emits_core_not_joined_rules() {
         let facts = parse_dsregcmd(NOT_JOINED_SAMPLE).expect("parse not joined sample");
-        let analysis = analyze_facts(facts, NOT_JOINED_SAMPLE);
+        let analysis = analyze_facts(facts, NOT_JOINED_SAMPLE, Utc::now());
         let ids: Vec<&str> = analysis
             .diagnostics
             .iter()
@@ -1597,7 +1642,7 @@ mod tests {
     #[test]
     fn missing_mdm_urls_do_not_create_warnings_by_default() {
         let facts = parse_dsregcmd(NOT_JOINED_SAMPLE).expect("parse not joined sample");
-        let analysis = analyze_facts(facts, NOT_JOINED_SAMPLE);
+        let analysis = analyze_facts(facts, NOT_JOINED_SAMPLE, Utc::now());
 
         assert_eq!(analysis.derived.mdm_enrolled, None);
         assert_eq!(analysis.derived.missing_mdm, None);
@@ -1633,7 +1678,7 @@ mod tests {
 "#;
 
         let facts = parse_dsregcmd(sample).expect("parse ngc sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
 
         assert!(analysis
             .diagnostics
@@ -1660,7 +1705,7 @@ mod tests {
 "#;
 
         let facts = parse_dsregcmd(sample).expect("parse ngc post join sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         let ids: Vec<&str> = analysis
             .diagnostics
             .iter()
@@ -1674,7 +1719,7 @@ mod tests {
     #[test]
     fn emits_phase_aware_discovery_and_prt_code_diagnostics() {
         let facts = parse_dsregcmd(PHASE_AWARE_SAMPLE).expect("parse phase aware sample");
-        let analysis = analyze_facts(facts, PHASE_AWARE_SAMPLE);
+        let analysis = analyze_facts(facts, PHASE_AWARE_SAMPLE, Utc::now());
         let ids: Vec<&str> = analysis
             .diagnostics
             .iter()
@@ -1700,7 +1745,7 @@ mod tests {
     #[test]
     fn emits_remaining_adal_and_tpm_mappings() {
         let facts = parse_dsregcmd(ADAL_AND_TPM_SAMPLE).expect("parse adal and tpm sample");
-        let analysis = analyze_facts(facts, ADAL_AND_TPM_SAMPLE);
+        let analysis = analyze_facts(facts, ADAL_AND_TPM_SAMPLE, Utc::now());
         let ids: Vec<&str> = analysis
             .diagnostics
             .iter()
@@ -1727,13 +1772,19 @@ mod tests {
 
     #[test]
     fn derives_high_capture_confidence_for_recent_interactive_capture() {
-        let now = Utc::now().format("%Y-%m-%d %H:%M:%S%.3f UTC").to_string();
+        // One instant for both the fixture and the evaluation. Reading the clock
+        // twice let a pause of 16 minutes cross the 15-minute High threshold and
+        // fail the assertion; a literal makes the test a function of its input.
+        let evaluated_at = chrono::DateTime::parse_from_rfc3339("2026-03-10T10:30:00.000Z")
+            .expect("valid instant")
+            .with_timezone(&Utc);
+        let now = evaluated_at.format("%Y-%m-%d %H:%M:%S%.3f UTC").to_string();
         let sample = format!(
             "\n AzureAdJoined : YES\n DomainJoined : YES\n AzureAdPrt : YES\n AzureAdPrtUpdateTime : {now}\n Client Time : {now}\n User Context : UN-ELEVATED User\n SessionIsNotRemote : YES\n"
         );
 
         let facts = parse_dsregcmd(&sample).expect("parse high confidence sample");
-        let analysis = analyze_facts(facts, &sample);
+        let analysis = analyze_facts(facts, &sample, evaluated_at);
 
         assert_eq!(
             analysis.derived.capture_confidence,
@@ -1754,7 +1805,7 @@ mod tests {
 "#;
 
         let facts = parse_dsregcmd(sample).expect("parse low confidence sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
 
         assert_eq!(
             analysis.derived.capture_confidence,
@@ -1772,7 +1823,7 @@ mod tests {
  User Identity : Administrator
 "#;
         let facts = parse_dsregcmd(sample).expect("parse admin sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         let ids: Vec<&str> = analysis.diagnostics.iter().map(|i| i.id.as_str()).collect();
 
         assert!(
@@ -1797,7 +1848,7 @@ mod tests {
  User Identity : S-1-5-21-3623811015-3361044348-30300820-500
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sid admin sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         let ids: Vec<&str> = analysis.diagnostics.iter().map(|i| i.id.as_str()).collect();
 
         assert!(
@@ -1816,7 +1867,7 @@ mod tests {
  User Identity : Administrator
 "#;
         let facts = parse_dsregcmd(sample).expect("parse joined admin sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         let ids: Vec<&str> = analysis.diagnostics.iter().map(|i| i.id.as_str()).collect();
 
         assert!(
@@ -1836,7 +1887,7 @@ mod tests {
  AD Configuration Test : PASSED
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sync pending sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         let ids: Vec<&str> = analysis.diagnostics.iter().map(|i| i.id.as_str()).collect();
 
         assert!(
@@ -1862,7 +1913,7 @@ mod tests {
  AD Configuration Test : PASSED
 "#;
         let facts = parse_dsregcmd(sample).expect("parse ad fail sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         let ids: Vec<&str> = analysis.diagnostics.iter().map(|i| i.id.as_str()).collect();
 
         assert!(
@@ -1881,7 +1932,7 @@ mod tests {
  Fallback to Sync-Join : ENABLED
 "#;
         let facts = parse_dsregcmd(sample).expect("parse fallback sync sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         let ids: Vec<&str> = analysis.diagnostics.iter().map(|i| i.id.as_str()).collect();
 
         assert!(
@@ -1906,7 +1957,7 @@ mod tests {
  DRS Discovery Test : FAIL [0x801c0021]
 "#;
         let facts = parse_dsregcmd(sample).expect("parse scp verify sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         let ids: Vec<&str> = analysis.diagnostics.iter().map(|i| i.id.as_str()).collect();
 
         assert!(
@@ -1931,7 +1982,7 @@ mod tests {
  DRS Discovery Test : FAIL [0x801c0021]
 "#;
         let facts = parse_dsregcmd(sample).expect("parse scp non-domain sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         let ids: Vec<&str> = analysis.diagnostics.iter().map(|i| i.id.as_str()).collect();
 
         assert!(
@@ -1948,7 +1999,7 @@ mod tests {
         };
 
         let facts = parse_dsregcmd(NOT_JOINED_SAMPLE).expect("parse sample");
-        let mut result = analyze_facts(facts, NOT_JOINED_SAMPLE);
+        let mut result = analyze_facts(facts, NOT_JOINED_SAMPLE, Utc::now());
 
         result.enrollment_evidence = Some(DsregcmdEnrollmentEvidence {
             enrollment_count: 1,
@@ -1984,7 +2035,7 @@ mod tests {
         };
 
         let facts = parse_dsregcmd(NOT_JOINED_SAMPLE).expect("parse sample");
-        let mut result = analyze_facts(facts, NOT_JOINED_SAMPLE);
+        let mut result = analyze_facts(facts, NOT_JOINED_SAMPLE, Utc::now());
 
         // Enrollment state=1 but GUID doesn't match any scheduled task
         result.enrollment_evidence = Some(DsregcmdEnrollmentEvidence {
@@ -2028,7 +2079,7 @@ mod tests {
         };
 
         let facts = parse_dsregcmd(JOINED_NO_MDM_URLS_SAMPLE).expect("parse sample");
-        let mut result = analyze_facts(facts, JOINED_NO_MDM_URLS_SAMPLE);
+        let mut result = analyze_facts(facts, JOINED_NO_MDM_URLS_SAMPLE, Utc::now());
 
         // enrollment_count is 0 in registry evidence, but scheduled tasks have matching GUIDs
         result.enrollment_evidence = Some(DsregcmdEnrollmentEvidence {
@@ -2071,7 +2122,7 @@ mod tests {
         use crate::dsregcmd::models::{DsregcmdActiveEvidence, DsregcmdScpQueryResult};
 
         let facts = parse_dsregcmd(NOT_JOINED_SAMPLE).expect("parse sample");
-        let mut result = analyze_facts(facts, NOT_JOINED_SAMPLE);
+        let mut result = analyze_facts(facts, NOT_JOINED_SAMPLE, Utc::now());
         result.facts.join_state.domain_joined = Some(true);
         result.active_evidence = Some(DsregcmdActiveEvidence {
             connectivity_tests: Vec::new(),
@@ -2097,7 +2148,7 @@ mod tests {
         use crate::dsregcmd::models::{DsregcmdActiveEvidence, DsregcmdScpQueryResult};
 
         let facts = parse_dsregcmd(NOT_JOINED_SAMPLE).expect("parse sample");
-        let mut result = analyze_facts(facts, NOT_JOINED_SAMPLE);
+        let mut result = analyze_facts(facts, NOT_JOINED_SAMPLE, Utc::now());
         result.facts.join_state.domain_joined = Some(true);
         result.active_evidence = Some(DsregcmdActiveEvidence {
             connectivity_tests: Vec::new(),
@@ -2127,7 +2178,7 @@ mod tests {
  AzureAdPrtUpdateTime : 2025-03-10 05:00:00.000 UTC
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
 
         assert_eq!(analysis.derived.prt_age_hours, None);
         assert_eq!(analysis.derived.stale_prt, None);
@@ -2143,7 +2194,7 @@ mod tests {
  Server ErrorCode : 0x80071312
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         assert!(
             !analysis
                 .diagnostics
@@ -2162,7 +2213,7 @@ mod tests {
  Server ErrorCode : 1312
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         assert!(
             analysis
                 .diagnostics
@@ -2186,7 +2237,7 @@ mod tests {
  Server ErrorCode : 1317
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         let issue = analysis
             .diagnostics
             .iter()
@@ -2215,7 +2266,7 @@ mod tests {
  Server ErrorCode : 1355
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         assert!(
             analysis
                 .diagnostics
@@ -2234,7 +2285,7 @@ mod tests {
  Server ErrorCode : [1312]
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         assert!(
             analysis
                 .diagnostics
@@ -2252,7 +2303,7 @@ mod tests {
  Server ErrorCode : 0x00000520
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         assert!(
             analysis
                 .diagnostics
@@ -2270,7 +2321,7 @@ mod tests {
  Server ErrorCode : 0x801c0021/1312
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         assert!(
             analysis
                 .diagnostics
@@ -2289,7 +2340,7 @@ mod tests {
  Server Message : ERROR_1312 occurred
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         assert!(
             !analysis
                 .diagnostics
@@ -2308,7 +2359,7 @@ mod tests {
  AD Connectivity Test : FAIL [0xcaa90017]
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         assert!(
             analysis
                 .diagnostics
@@ -2327,7 +2378,7 @@ mod tests {
  DeviceCertificateValidity : [ 2025-03-01 00:00:00.000 UTC -- ]
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         assert_eq!(analysis.derived.certificate_valid_from, None);
         assert_eq!(analysis.derived.certificate_valid_to, None);
     }
@@ -2341,7 +2392,7 @@ mod tests {
  Server Message : AADSTS50126 Invalid username or password
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         assert!(
             analysis
                 .diagnostics
@@ -2365,7 +2416,7 @@ mod tests {
  Server Error Description : AADSTS501260
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
 
         assert!(
             !analysis
@@ -2392,7 +2443,7 @@ mod tests {
  Server Error Description : Error(AADSTS50126): invalid username or password.
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
 
         assert!(
             analysis
@@ -2411,13 +2462,13 @@ mod tests {
     #[test]
     fn time_skew_rule_requires_time_specific_messages() {
         use super::build_event_log_diagnostics;
-        use crate::intune::models::{
+        use crate::intune::apps::windows::ime::models::{
             EventLogAnalysis, EventLogAnalysisSource, EventLogChannel, EventLogEntry,
             EventLogSeverity,
         };
 
         let facts = parse_dsregcmd(NOT_JOINED_SAMPLE).expect("parse sample");
-        let mut result = analyze_facts(facts, NOT_JOINED_SAMPLE);
+        let mut result = analyze_facts(facts, NOT_JOINED_SAMPLE, Utc::now());
         result.event_log_analysis = Some(EventLogAnalysis {
             source_kind: EventLogAnalysisSource::Bundle,
             entries: vec![EventLogEntry {
@@ -2460,7 +2511,7 @@ mod tests {
  Attempt Status : 0xc000006d
 "#;
         let facts = parse_dsregcmd(sample).expect("parse sample");
-        let analysis = analyze_facts(facts, sample);
+        let analysis = analyze_facts(facts, sample, Utc::now());
         assert_eq!(
             analysis.derived.dominant_phase,
             DsregcmdDiagnosticPhase::Discover

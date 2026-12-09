@@ -13,13 +13,12 @@ use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 
 use crate::error_db::lookup::{detect_error_code_spans, ErrorCodeSpan};
+use crate::fs_identity::{file_identity, identities_differ, FileIdentity};
 use crate::models::log_entry::{
     LogEntry, ParseResult, ParserKind, ParserSpecialization, RecordFraming,
 };
 use crate::parser::{self, FileEncoding, ResolvedParser};
 
-const IME_RECORD_START: &str = "<![LOG[";
-const IME_RECORD_ATTRS_START: &str = "]LOG]!><";
 const LOGICAL_RECORD_DEBOUNCE: Duration = Duration::from_millis(250);
 const MAX_PENDING_LOGICAL_RECORD_BYTES: usize = 1024 * 1024;
 
@@ -198,10 +197,32 @@ struct InitialContinuationResult {
     remaining_start: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingReset {
+    Truncated,
+    Replaced,
+}
+
+/// A successful decode candidate. Carries are installed only after the read
+/// succeeds, so an error cannot consume a generation transition or old input.
+#[derive(Default)]
+struct DecodedTailBytes {
+    text: String,
+    pending_byte: Option<u8>,
+    pending_utf8_bytes: Vec<u8>,
+    pending_utf8_selection: Option<ResolvedParser>,
+}
+
 /// Manages incremental reading of a log file from a tracked byte offset.
 pub struct TailReader {
     path: PathBuf,
     byte_offset: u64,
+    /// Identity of the file generation currently being tailed, so a replacement is
+    /// detected by what the file *is* rather than how large it is.
+    file_identity: Option<FileIdentity>,
+    /// An observed reset remains owed to the consumer until a read succeeds,
+    /// even if a truncated file regrows past the old offset before retry.
+    pending_reset: Option<PendingReset>,
     parser_selection: ResolvedParser,
     next_id: u64,
     next_line: u32,
@@ -286,6 +307,8 @@ impl TailReader {
         Self {
             path,
             byte_offset,
+            file_identity: None,
+            pending_reset: None,
             parser_selection,
             next_id,
             next_line,
@@ -305,6 +328,18 @@ impl TailReader {
         }
     }
 
+    /// Seed the identity of the generation this reader is about to follow.
+    ///
+    /// The caller holds the identity of the file whose parsed bytes produced
+    /// `byte_offset`. Without it the first read cannot tell a replacement from an
+    /// append: an unknown identity is deliberately not treated as a change, and a
+    /// replacement larger than the offset also passes the size test. Called before
+    /// the first read, not after, because the window between construction and that
+    /// read is where a rotation lands in production.
+    pub fn seed_file_identity(&mut self, identity: Option<FileIdentity>) {
+        self.file_identity = identity;
+    }
+
     /// Read new content from the file since last read, parse into entries.
     /// Returns the new entries plus a `reset` flag and updates internal byte_offset.
     pub fn read_new_entries(&mut self) -> Result<TailBatch, crate::error::AppError> {
@@ -313,16 +348,50 @@ impl TailReader {
         let metadata = file.metadata().map_err(crate::error::AppError::Io)?;
         let file_size = metadata.len();
 
-        // File was truncated (e.g. log rotation) — rewind to the beginning and
-        // signal a reset so the frontend replaces (not appends) its stale view.
-        // Line numbers restart at 1 to match the new file generation; ids stay
-        // monotonic so they remain unique across the reset.
+        // Observe the generation through this handle, but do not commit it or
+        // consume old pending input until both the read and decode succeed.
+        let current_identity = file_identity(&file, &metadata);
+        if identities_differ(self.file_identity, current_identity) {
+            self.pending_reset = Some(PendingReset::Replaced);
+        } else if file_size < self.byte_offset && self.pending_reset.is_none() {
+            self.pending_reset = Some(PendingReset::Truncated);
+        }
+        let reset = self.pending_reset.is_some();
+        let read_offset = if reset { 0 } else { self.byte_offset };
         let mut batch = TailBatch::empty(false);
-        let mut reset = false;
-        if file_size < self.byte_offset {
-            // Company Portal continuation state belongs to the replaced file
-            // generation; discard it instead of publishing stale amendments or
-            // stale-numbered records into the fresh view.
+
+        if !reset && self.pending_parser_selection_changed() {
+            batch.append(self.finalize_pending_input());
+            self.file_identity = current_identity;
+            return Ok(batch);
+        }
+
+        if !reset && self.company_portal_debounce_elapsed(now) {
+            batch.append(self.flush_pending_logical_record());
+        }
+
+        if !reset && file_size == read_offset {
+            self.file_identity = current_identity;
+            return Ok(batch);
+        }
+
+        file.seek(SeekFrom::Start(read_offset))
+            .map_err(crate::error::AppError::Io)?;
+        let mut buffer = vec![0u8; (file_size - read_offset) as usize];
+        file.read_exact(&mut buffer)
+            .map_err(crate::error::AppError::Io)?;
+        // The bytes belong to the opened generation. Reopening the path for
+        // its BOM could inspect a different replacement. Also probe after an
+        // empty reset, when its first bytes arrive on a later poll.
+        let encoding = if read_offset == 0 {
+            parser::detect_encoding(&buffer)
+        } else {
+            self.encoding
+        };
+        let decoded = self.decode_tail_bytes(buffer, encoding, reset)?;
+
+        if reset {
+            // Company Portal continuations are never finalized into a reset.
             self.pending_initial_logical_record = None;
             self.discarding_capped_initial_line = false;
             let company_portal_owner = self
@@ -340,44 +409,27 @@ impl TailReader {
                 self.pending_fragment.clear();
                 self.pending_fragment_selection = None;
             }
-            batch.append(self.finalize_pending_input());
-            self.byte_offset = 0;
+            // Keep the existing truncation finalization contract, but never
+            // mix records from a replaced generation into its replacement.
+            if self.pending_reset == Some(PendingReset::Truncated) {
+                batch.append(self.finalize_pending_input());
+            }
             self.pending_fragment.clear();
             self.pending_fragment_selection = None;
             self.inventory_line_continuation = false;
             self.pending_logical_record = None;
-            self.pending_byte = None;
-            self.pending_utf8_bytes.clear();
-            self.pending_utf8_selection = None;
             self.next_line = 1;
             batch.reset = true;
-            reset = true;
         }
 
-        if !reset && self.pending_parser_selection_changed() {
-            batch.append(self.finalize_pending_input());
-            return Ok(batch);
-        }
-
-        if !reset && self.company_portal_debounce_elapsed(now) {
-            batch.append(self.flush_pending_logical_record());
-        }
-
-        // No new data
-        if file_size == self.byte_offset {
-            return Ok(batch);
-        }
-
-        // Seek to our byte offset
-        file.seek(SeekFrom::Start(self.byte_offset))
-            .map_err(crate::error::AppError::Io)?;
-
-        let bytes_to_read = file_size - self.byte_offset;
-        let mut buffer = vec![0u8; bytes_to_read as usize];
-        file.read_exact(&mut buffer)
-            .map_err(crate::error::AppError::Io)?;
-
-        let new_text = self.decode_tail_bytes(buffer)?;
+        self.file_identity = current_identity;
+        self.pending_reset = None;
+        self.byte_offset = read_offset;
+        self.encoding = encoding;
+        self.pending_byte = decoded.pending_byte;
+        self.pending_utf8_bytes = decoded.pending_utf8_bytes;
+        self.pending_utf8_selection = decoded.pending_utf8_selection;
+        let new_text = decoded.text;
         let received_text = !new_text.is_empty();
 
         let inventory_dialect = inventory_logical_dialect(&self.parser_selection);
@@ -498,7 +550,18 @@ impl TailReader {
         let (mut entries, parse_errors) =
             parser::parse_lines_with_selection(&lines, &path_str, &self.parser_selection);
 
-        let physical_line_count = u32::try_from(lines.len()).unwrap_or(u32::MAX);
+        let physical_lines = if matches!(
+            self.parser_selection.specialization,
+            Some(ParserSpecialization::Ime)
+        ) {
+            full_text[..full_text.len() - self.pending_fragment.len()]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count()
+        } else {
+            lines.len()
+        };
+        let physical_line_count = u32::try_from(physical_lines).unwrap_or(u32::MAX);
         self.assign_physical_entry_identity(&mut entries, physical_line_count);
         batch.append(TailBatch {
             entries,
@@ -515,9 +578,15 @@ impl TailReader {
         Ok(batch)
     }
 
-    fn decode_tail_bytes(&mut self, buffer: Vec<u8>) -> Result<String, crate::error::AppError> {
-        if self.encoding != FileEncoding::Utf8 {
-            let decode_buffer = if let Some(previous_byte) = self.pending_byte.take() {
+    fn decode_tail_bytes(
+        &self,
+        buffer: Vec<u8>,
+        encoding: FileEncoding,
+        reset: bool,
+    ) -> Result<DecodedTailBytes, crate::error::AppError> {
+        if encoding != FileEncoding::Utf8 {
+            let previous_byte = if reset { None } else { self.pending_byte };
+            let decode_buffer = if let Some(previous_byte) = previous_byte {
                 let mut combined = Vec::with_capacity(buffer.len().saturating_add(1));
                 combined.push(previous_byte);
                 combined.extend_from_slice(&buffer);
@@ -525,30 +594,42 @@ impl TailReader {
             } else {
                 buffer
             };
-            let decode_len = if decode_buffer.len() % 2 == 0 {
-                decode_buffer.len()
-            } else {
-                let split = decode_buffer.len() - 1;
-                self.pending_byte = Some(decode_buffer[split]);
-                split
-            };
-            return crate::parser::decode_bytes(&decode_buffer[..decode_len], self.encoding)
-                .map_err(|error| {
+            let decode_len = decode_buffer.len() - decode_buffer.len() % 2;
+            let pending_byte = decode_buffer.get(decode_len).copied();
+            let text =
+                parser::decode_bytes(&decode_buffer[..decode_len], encoding).map_err(|error| {
                     crate::error::AppError::Internal(format!(
                         "Failed to decode tailed bytes: {error}"
                     ))
-                });
+                })?;
+            return Ok(DecodedTailBytes {
+                text,
+                pending_byte,
+                ..DecodedTailBytes::default()
+            });
         }
 
-        let previous_carry = std::mem::take(&mut self.pending_utf8_bytes);
-        let previous_carry_selection = self.pending_utf8_selection.take();
-        let decoded_start_offset = self.byte_offset.saturating_sub(previous_carry.len() as u64);
+        let previous_carry = if reset {
+            &[][..]
+        } else {
+            &self.pending_utf8_bytes
+        };
+        let previous_carry_selection = if reset {
+            None
+        } else {
+            self.pending_utf8_selection.clone()
+        };
+        let decoded_start_offset = if reset {
+            0
+        } else {
+            self.byte_offset.saturating_sub(previous_carry.len() as u64)
+        };
         let mut decode_buffer = if previous_carry.is_empty() {
             buffer
         } else {
             let mut combined =
                 Vec::with_capacity(previous_carry.len().saturating_add(buffer.len()));
-            combined.extend_from_slice(&previous_carry);
+            combined.extend_from_slice(previous_carry);
             combined.extend_from_slice(&buffer);
             combined
         };
@@ -558,12 +639,13 @@ impl TailReader {
         }
 
         match String::from_utf8(decode_buffer) {
-            Ok(text) => Ok(text),
+            Ok(text) => Ok(DecodedTailBytes {
+                text,
+                ..DecodedTailBytes::default()
+            }),
             Err(error) => {
                 let utf8_error = error.utf8_error();
                 if utf8_error.error_len().is_some() {
-                    self.pending_utf8_bytes = previous_carry;
-                    self.pending_utf8_selection = previous_carry_selection;
                     return Err(crate::error::AppError::Internal(
                         "Failed to decode tailed bytes: invalid UTF-8".to_string(),
                     ));
@@ -573,19 +655,21 @@ impl TailReader {
                 let mut bytes = error.into_bytes();
                 let incomplete = bytes.split_off(valid_up_to);
                 if incomplete.len() > 3 {
-                    self.pending_utf8_bytes = previous_carry;
-                    self.pending_utf8_selection = previous_carry_selection;
                     return Err(crate::error::AppError::Internal(
                         "Failed to decode tailed bytes: invalid UTF-8".to_string(),
                     ));
                 }
-                self.pending_utf8_bytes = incomplete;
-                self.pending_utf8_selection =
-                    previous_carry_selection.or_else(|| Some(self.parser_selection.clone()));
-                String::from_utf8(bytes).map_err(|_| {
+                let text = String::from_utf8(bytes).map_err(|_| {
                     crate::error::AppError::Internal(
                         "Failed to decode tailed bytes: invalid UTF-8".to_string(),
                     )
+                })?;
+                Ok(DecodedTailBytes {
+                    text,
+                    pending_utf8_bytes: incomplete,
+                    pending_utf8_selection: previous_carry_selection
+                        .or_else(|| Some(self.parser_selection.clone())),
+                    ..DecodedTailBytes::default()
                 })
             }
         }
@@ -1361,52 +1445,13 @@ fn utf8_prefix_at_most(text: &str, maximum: usize) -> usize {
 }
 
 fn collect_complete_ime_lines<'a>(text: &'a str, pending_fragment: &mut String) -> Vec<&'a str> {
-    let cutoff = find_complete_ime_cutoff(text);
+    let cutoff = parser::ccm::logical::complete_ime_prefix_len(text);
 
     if cutoff < text.len() {
         pending_fragment.push_str(&text[cutoff..]);
     }
 
     text[..cutoff].lines().collect()
-}
-
-fn find_complete_ime_cutoff(text: &str) -> usize {
-    let mut cursor = 0usize;
-
-    loop {
-        let Some(relative_start) = text[cursor..].find(IME_RECORD_START) else {
-            return cursor + complete_unmatched_tail_len(&text[cursor..]);
-        };
-
-        let record_start = cursor + relative_start;
-
-        let Some(record_end) = find_complete_ime_record_end(text, record_start) else {
-            return record_start;
-        };
-
-        cursor = record_end;
-    }
-}
-
-fn find_complete_ime_record_end(text: &str, record_start: usize) -> Option<usize> {
-    let message_start = record_start + IME_RECORD_START.len();
-    let attrs_relative_start = text[message_start..].find(IME_RECORD_ATTRS_START)?;
-    let attrs_start = message_start + attrs_relative_start + IME_RECORD_ATTRS_START.len();
-    let attrs_relative_end = text[attrs_start..].find('>')?;
-
-    Some(attrs_start + attrs_relative_end + 1)
-}
-
-fn complete_unmatched_tail_len(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-
-    if text.ends_with('\n') {
-        return text.len();
-    }
-
-    text.rfind('\n').map(|index| index + 1).unwrap_or(0)
 }
 
 fn emit_final_tail_batch<F>(tail_reader: &mut TailReader, on_new_entries: F)
@@ -1428,6 +1473,17 @@ pub struct TailSession {
 }
 
 impl TailSession {
+    pub(crate) fn controlled() -> (Self, Arc<AtomicBool>) {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                stop_flag: stop_flag.clone(),
+                paused: Arc::new(AtomicBool::new(false)),
+            },
+            stop_flag,
+        )
+    }
+
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
     }
@@ -1440,18 +1496,35 @@ impl TailSession {
 /// Start watching a file for changes.
 /// Spawns a background thread that monitors the file and calls `on_new_entries`
 /// whenever new log entries appear.
+/// Where a tail session starts.
+///
+/// These travel together: they all describe the state the initial parse reached,
+/// including the identity of the file whose bytes produced `byte_offset`.
+pub struct TailStart {
+    pub byte_offset: u64,
+    pub parser_selection: ResolvedParser,
+    pub next_id: u64,
+    pub next_line: u32,
+    pub initial_logical_record: Option<InitialLogicalRecord>,
+    pub file_identity: Option<FileIdentity>,
+}
+
 pub fn start_tail_session<F>(
     path: PathBuf,
-    byte_offset: u64,
-    parser_selection: ResolvedParser,
-    next_id: u64,
-    next_line: u32,
-    initial_logical_record: Option<InitialLogicalRecord>,
+    start: TailStart,
     on_new_entries: F,
 ) -> Result<TailSession, crate::error::AppError>
 where
     F: Fn(TailBatch) + Send + 'static,
 {
+    let TailStart {
+        byte_offset,
+        parser_selection,
+        next_id,
+        next_line,
+        initial_logical_record,
+        file_identity,
+    } = start;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
 
@@ -1471,6 +1544,9 @@ where
             ),
             None => TailReader::new(path, byte_offset, parser_selection, next_id, next_line),
         };
+        // Seed before the watcher starts: the first read is triggered by an event
+        // that can arrive long after construction.
+        tail_reader.seed_file_identity(file_identity);
 
         // Create a channel for notify events
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2435,6 +2511,111 @@ mod tests {
         assert!(repeat_entries.is_empty());
 
         fs::remove_dir_all(root).expect("should clean up temp IME fixture");
+    }
+
+    #[test]
+    fn ime_unterminated_record_is_bounded_without_losing_raw_bytes_or_next_record() {
+        for completion in ["", "\">"] {
+            let root = hinted_test_root("ime-pending-bound");
+            let path = hinted_test_path(
+                &root,
+                "ProgramData/Microsoft/IntuneManagementExtension/Logs/AgentExecutor.log",
+            );
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let initial = concat!(
+                "<![LOG[Initial]LOG]!><time=\"11:16:37.309\" date=\"3-12-2026\" ",
+                "component=\"AgentExecutor\" type=\"1\" thread=\"7\">\n"
+            );
+            fs::write(&path, initial).unwrap();
+            let (opened, selection) = parser::parse_file(&path.to_string_lossy()).unwrap();
+            let mut reader = TailReader::new(
+                path.clone(),
+                opened.byte_offset,
+                selection,
+                opened.entries.len() as u64,
+                opened.total_lines + 1,
+            );
+            let interrupted = format!(
+                "<![LOG[Interrupted]LOG]!><time=\"11:16:38.000\" date=\"3-12-2026\" component=\"{}{completion}",
+                "x".repeat(MAX_PENDING_LOGICAL_RECORD_BYTES + 31),
+            );
+            append_bytes(&path, interrupted.as_bytes());
+            let first = reader.read_new_entries().unwrap();
+            assert!(reader.pending_fragment.len() <= MAX_PENDING_LOGICAL_RECORD_BYTES);
+            assert!(!first.entries.is_empty());
+            assert!(first.parse_errors > 0);
+            assert!(first
+                .entries
+                .iter()
+                .all(|entry| entry.message.len() <= MAX_PENDING_LOGICAL_RECORD_BYTES));
+            let recovered = concat!(
+                "<![LOG[Recovered]LOG]!><time=\"11:16:39.000\" date=\"3-12-2026\" ",
+                "component=\"AgentExecutor\" type=\"1\" thread=\"8\">\n"
+            );
+            append_bytes(&path, recovered.as_bytes());
+            let second = reader.read_new_entries().unwrap();
+            let mut entries = first.entries;
+            entries.extend(second.entries);
+            assert!(reader.pending_fragment.is_empty());
+            let last = entries.last().unwrap();
+            assert_eq!(last.message, "Recovered");
+            assert_eq!(last.component.as_deref(), Some("AgentExecutor"));
+            assert_eq!(last.thread, Some(8));
+            assert_eq!(last.line_number, 2);
+            let raw: String = entries[..entries.len() - 1]
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect();
+            assert_eq!(raw, interrupted);
+            assert!(entries[..entries.len() - 1]
+                .iter()
+                .all(|entry| entry.tags.as_ref().is_some_and(|tags| tags
+                    .iter()
+                    .any(|tag| tag == "cmtrace:unparsed-ime-record"))));
+            let (full, _) = parser::parse_file(&path.to_string_lossy()).unwrap();
+            assert_eq!(full.entries.len(), entries.len() + 1);
+            for (actual, expected) in entries.iter().zip(&full.entries[1..]) {
+                assert_entries_match(actual, expected);
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_ime_attributes_wait_for_following_records_metadata() {
+        for partial in [
+            r#"<![LOG[Interrupted]LOG]!><time="23:42:01.2534753" date="4-7-2026" component="#,
+            r#"<![LOG[Interrupted]LOG]!><time="23:42:01.2534753" date="4-7-2026" component="unfinished"#,
+        ] {
+            let intact = r#"<![LOG[Recovered]LOG]!><time="23:42:01.2570860" date="4-7-2026" component="AgentExecutor" context="" type="1" thread="7" file="">"#;
+            let content = format!("{partial}{intact}\n");
+            let expected = parser::ccm::logical::parse_ime_entries(&content, "AgentExecutor.log");
+            assert_eq!(expected.0.len(), 2);
+            // Every possible byte boundary, including just after the next message
+            // closer, must produce the same records as opening the complete file.
+            for split in 0..=content.len() {
+                let mut pending = String::new();
+                let lines = collect_complete_ime_lines(&content[..split], &mut pending);
+                let mut actual =
+                    parser::ccm::logical::parse_ime_entries(&lines.join("\n"), "AgentExecutor.log");
+                let remainder = format!("{pending}{}", &content[split..]);
+                pending.clear();
+                let lines = collect_complete_ime_lines(&remainder, &mut pending);
+                let next =
+                    parser::ccm::logical::parse_ime_entries(&lines.join("\n"), "AgentExecutor.log");
+                actual.0.extend(next.0);
+                actual.1 += next.1;
+                assert!(pending.is_empty(), "split={split}");
+                assert_eq!(actual.1, expected.1, "split={split}");
+                assert_eq!(actual.0.len(), expected.0.len(), "split={split}");
+                for (actual, expected) in actual.0.iter().zip(&expected.0) {
+                    assert_eq!(actual.message, expected.message, "split={split}");
+                    assert_eq!(actual.component, expected.component, "split={split}");
+                    assert_eq!(actual.timestamp, expected.timestamp, "split={split}");
+                    assert_eq!(actual.thread, expected.thread, "split={split}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -3732,5 +3913,272 @@ mod tests {
         assert_eq!(batch.entries[0].id, 3);
 
         fs::remove_file(path).expect("should clean up temp file");
+    }
+
+    #[test]
+    fn test_tail_reader_detects_a_rotated_in_register_larger_than_the_previous_offset() {
+        let path = unique_test_path("tail-reader-rotation-larger");
+        let first_generation =
+            "15/01/2024 08:00:00 First entry\n15/01/2024 08:00:01 Second entry\n";
+        fs::write(&path, first_generation).expect("should write first generation");
+        let path_str = path.to_string_lossy().to_string();
+
+        // The production sequence, exactly: the parse captures the identity of the
+        // file whose bytes produced the offset, the reader is seeded with it, and
+        // only then does the watcher start. No read happens in between, because in
+        // production none does.
+        let (parsed, _selection, identity) = crate::parser::parse_file_identified(&path_str)
+            .expect("the initial parse must succeed");
+        let identity = identity.expect("the parse must report the identity it read");
+        let selection = ResolvedParser::generic_timestamped(DateOrder::DayFirst);
+        let mut reader = TailReader::new(path.clone(), parsed.byte_offset, selection, 2, 3);
+        reader.seed_file_identity(Some(identity));
+
+        // Rotate: the replacement arrives at a new inode and is already LARGER than
+        // the offset held for the old generation, so a size comparison cannot see it.
+        let replacement = concat!(
+            "16/01/2024 09:00:00 Rotated first\n",
+            "16/01/2024 09:00:01 Rotated second\n",
+            "16/01/2024 09:00:02 Rotated third\n",
+            "16/01/2024 09:00:03 Rotated fourth\n",
+            "16/01/2024 09:00:04 Rotated fifth\n",
+        );
+        assert!(
+            replacement.len() as u64 > parsed.byte_offset,
+            "the test needs the replacement to exceed the old offset"
+        );
+        let staging = unique_test_path("tail-reader-rotation-larger-staging");
+        fs::write(&staging, replacement).expect("should write replacement generation");
+        fs::rename(&staging, &path).expect("should rotate the replacement into place");
+
+        let batch = reader
+            .read_new_entries()
+            .expect("rotated tail read should succeed");
+        assert!(
+            batch.reset,
+            "a replacement file must signal a reset even when it is larger than the old offset"
+        );
+        // The head of the new generation must be read, not a slice from mid-file.
+        assert!(
+            !batch.entries.is_empty(),
+            "the replacement generation must be read from its start"
+        );
+        assert!(
+            batch.entries[0].message.contains("Rotated first"),
+            "the first entry must be the head of the new file, got {:?}",
+            batch.entries[0].message
+        );
+        assert_eq!(batch.entries[0].line_number, 1);
+
+        fs::remove_file(path).expect("should clean up temp file");
+    }
+}
+
+#[cfg(test)]
+mod replacement_regression_tests {
+    use super::*;
+    use std::fs;
+
+    const SIMPLE: &str = include_str!("../../tests/corpus/simple/clean/basic.log");
+    const INVENTORY: &str =
+        include_str!("../../tests/corpus/intune_device_inventory/clean/InventoryAdaptor.log_");
+
+    fn replace_file(path: &Path, bytes: &[u8]) {
+        let staging = path.with_extension("replacement");
+        fs::write(&staging, bytes).unwrap();
+        fs::rename(staging, path).unwrap();
+    }
+
+    fn encode(text: &str, encoding: FileEncoding) -> Vec<u8> {
+        match encoding {
+            FileEncoding::Utf8 => text.as_bytes().to_vec(),
+            FileEncoding::Utf16Le | FileEncoding::Utf16Be => {
+                let little = encoding == FileEncoding::Utf16Le;
+                let mut bytes = if little {
+                    vec![0xff, 0xfe]
+                } else {
+                    vec![0xfe, 0xff]
+                };
+                for unit in text.encode_utf16() {
+                    bytes.extend_from_slice(&if little {
+                        unit.to_le_bytes()
+                    } else {
+                        unit.to_be_bytes()
+                    });
+                }
+                bytes
+            }
+        }
+    }
+
+    fn reader_after_parse(path: &Path) -> TailReader {
+        let (parsed, selection, identity) =
+            parser::parse_file_identified(path.to_str().unwrap()).unwrap();
+        let mut reader = TailReader::new(
+            path.to_path_buf(),
+            parsed.byte_offset,
+            selection,
+            parsed.entries.len() as u64,
+            parsed.total_lines + 1,
+        );
+        reader.seed_file_identity(identity);
+        reader
+    }
+
+    #[test]
+    fn replacement_discards_old_pending_inventory_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("InventoryAdaptor.log_");
+        let old = INVENTORY.lines().take(2).collect::<Vec<_>>().join("\n") + "\n";
+        fs::write(&path, &old).unwrap();
+        let selection =
+            ResolvedParser::intune_device_inventory(DeviceInventoryLogDialect::InventoryAdaptor);
+        let mut reader = TailReader::new(path.clone(), 0, selection, 0, 1);
+        assert!(reader.read_new_entries().unwrap().entries.is_empty());
+        assert!(reader.pending_logical_record.is_some());
+
+        // Transform the existing corpus's message without inventing a format.
+        let replacement = INVENTORY.replace("Adapter result:", "Replacement adapter result:");
+        assert!(replacement.len() as u64 > reader.byte_offset);
+        replace_file(&path, replacement.as_bytes());
+        let batch = reader.read_new_entries().unwrap();
+        assert!(batch.reset);
+        assert_eq!(
+            batch.entries.len(),
+            1,
+            "old-generation pending content must not enter the reset batch"
+        );
+        assert!(batch.entries[0]
+            .message
+            .starts_with("Replacement adapter result:"));
+        assert_eq!(batch.entries[0].line_number, 1);
+    }
+
+    #[test]
+    fn replacement_refreshes_encoding_from_its_own_bytes() {
+        for (old_encoding, new_encoding) in [
+            (FileEncoding::Utf16Le, FileEncoding::Utf16Be),
+            (FileEncoding::Utf16Be, FileEncoding::Utf16Le),
+            (FileEncoding::Utf8, FileEncoding::Utf16Le),
+            (FileEncoding::Utf8, FileEncoding::Utf16Be),
+            (FileEncoding::Utf16Le, FileEncoding::Utf8),
+            (FileEncoding::Utf16Be, FileEncoding::Utf8),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("basic.log");
+            let initial = SIMPLE.split_inclusive('\n').next().unwrap();
+            fs::write(&path, encode(initial, old_encoding)).unwrap();
+            let mut reader = reader_after_parse(&path);
+            let replacement = encode(SIMPLE, new_encoding);
+            assert!(replacement.len() as u64 > reader.byte_offset);
+            replace_file(&path, &replacement);
+            let batch = reader.read_new_entries().unwrap();
+            assert!(batch.reset);
+            assert_eq!(
+                batch.entries.len(),
+                3,
+                "{old_encoding:?} -> {new_encoding:?}"
+            );
+            assert_eq!(
+                batch.entries[0].message, "Starting CcmExec service",
+                "{old_encoding:?} -> {new_encoding:?}"
+            );
+            assert_eq!(batch.entries[0].line_number, 1);
+        }
+    }
+
+    #[test]
+    fn replacement_retry_keeps_reset_after_decode_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("basic.log");
+        fs::write(&path, SIMPLE.split_inclusive('\n').next().unwrap()).unwrap();
+        let mut reader = reader_after_parse(&path);
+        let mut invalid = SIMPLE.as_bytes().to_vec();
+        invalid.push(0xff);
+        assert!(invalid.len() as u64 > reader.byte_offset);
+        replace_file(&path, &invalid);
+        assert!(reader.read_new_entries().is_err());
+
+        let replacement = fs::File::open(&path).unwrap();
+        let identity = file_identity(&replacement, &replacement.metadata().unwrap());
+        drop(replacement);
+        // Repair the SAME generation. Another rename would hide the lost reset.
+        fs::write(&path, SIMPLE).unwrap();
+        let repaired = fs::File::open(&path).unwrap();
+        assert_eq!(
+            identity,
+            file_identity(&repaired, &repaired.metadata().unwrap())
+        );
+        drop(repaired);
+        let batch = reader.read_new_entries().unwrap();
+        assert!(
+            batch.reset,
+            "a failed replacement read must not consume the reset signal"
+        );
+        assert_eq!(batch.entries.len(), 3);
+        assert_eq!(batch.entries[0].message, "Starting CcmExec service");
+        assert_eq!(batch.entries[0].line_number, 1);
+        assert!(!reader.read_new_entries().unwrap().reset);
+    }
+    #[test]
+    fn truncation_retry_keeps_pending_record_when_file_regrows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("InventoryAdaptor.log_");
+        let old = INVENTORY.replace("Completed action", "Old completed action");
+        fs::write(&path, &old).unwrap();
+        let selection =
+            ResolvedParser::intune_device_inventory(DeviceInventoryLogDialect::InventoryAdaptor);
+        let mut reader = TailReader::new(path.clone(), 0, selection, 0, 1);
+        assert_eq!(reader.read_new_entries().unwrap().entries.len(), 1);
+        let old_offset = reader.byte_offset;
+        assert!(reader.pending_logical_record.is_some());
+
+        fs::write(&path, [0xff]).unwrap();
+        assert!(reader.read_new_entries().is_err());
+        // Keep the same inode and grow beyond even the original offset. The
+        // already observed truncation must survive both the error and regrowth.
+        let repaired = INVENTORY
+            .replace("Adapter result:", "New adapter result:")
+            .repeat(2);
+        assert!(repaired.len() as u64 > old_offset);
+        fs::write(&path, &repaired).unwrap();
+        let batch = reader.read_new_entries().unwrap();
+        assert!(
+            batch.reset,
+            "the observed truncation must survive a failed read and regrowth"
+        );
+        assert!(
+            batch.entries[0].message.starts_with("Old completed action"),
+            "truncation must still finalize its old pending record exactly once"
+        );
+        assert_eq!(
+            batch
+                .entries
+                .iter()
+                .filter(|e| e.message.starts_with("Old completed action"))
+                .count(),
+            1
+        );
+        assert_eq!(batch.entries[1].line_number, 1);
+        let again = reader.read_new_entries().unwrap();
+        assert!(!again.reset);
+        assert!(again.entries.is_empty());
+    }
+    #[test]
+    fn replacement_empty_then_append_detects_its_encoding() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("basic.log");
+        fs::write(&path, SIMPLE).unwrap();
+        let mut reader = reader_after_parse(&path);
+        replace_file(&path, &[]);
+        let empty = reader.read_new_entries().unwrap();
+        assert!(empty.reset);
+        assert!(empty.entries.is_empty());
+        fs::write(&path, encode(SIMPLE, FileEncoding::Utf16Be)).unwrap();
+        let appended = reader.read_new_entries().unwrap();
+        assert!(!appended.reset, "the empty generation was already reported");
+        assert_eq!(appended.entries.len(), 3);
+        assert_eq!(appended.entries[0].message, "Starting CcmExec service");
+        assert_eq!(appended.entries[0].line_number, 1);
     }
 }

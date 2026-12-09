@@ -16,6 +16,7 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "windows")]
 use std::ptr::{null, null_mut};
+#[cfg(any(target_os = "windows", debug_assertions, test))]
 use std::time::Duration;
 #[cfg(target_os = "windows")]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -84,7 +85,7 @@ fn analyze_dsregcmd_blocking(
     // (issue #627).
     let evidence = bundle_path.map(load_bundle_evidence).unwrap_or_default();
 
-    let result = crate::dsregcmd::analyze_text_with_evidence(input, evidence)?;
+    let result = crate::dsregcmd::analyze_text_with_evidence(input, evidence, chrono::Utc::now())?;
 
     log::info!(
         "event=dsregcmd_analysis_complete diagnostics_count={} join_type={:?}",
@@ -143,7 +144,39 @@ pub fn redact_dsregcmd_status_text(input: String) -> String {
     crate::dsregcmd::redacted_status_text(&input)
 }
 
-#[cfg(debug_assertions)]
+/// How many simulated I/O stages have started.
+///
+/// A count is what makes a responsiveness assertion about *the moment*: a task
+/// created during one stage has to complete before the next begins, which a thread
+/// asleep inside a stage cannot allow.
+#[cfg(test)]
+static SIMULATED_BUNDLE_IO_STAGES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// A gate a test can hold the next simulated stage open with.
+///
+/// A sleep models slow storage but not *observable* slow storage: a test inside the
+/// same runtime cannot ask anything while the thread is asleep in it. A gate lets the
+/// assertion happen while the stage is still running.
+#[cfg(test)]
+static SIMULATED_BUNDLE_IO_GATE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Read by the responsiveness test, so they exist for tests only.
+#[cfg(test)]
+fn simulated_bundle_io_stages_entered() -> usize {
+    SIMULATED_BUNDLE_IO_STAGES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Hold the next simulated stage until the returned sender fires.
+#[cfg(test)]
+fn hold_next_simulated_bundle_io_stage() -> std::sync::mpsc::Sender<()> {
+    let (release, hold) = std::sync::mpsc::channel();
+    *SIMULATED_BUNDLE_IO_GATE.lock().expect("lock the gate") = Some(hold);
+    release
+}
+
+#[cfg(any(debug_assertions, test))]
 fn simulate_bundle_io_delay(stage: &str) {
     let delay_ms = std::env::var("CMTRACE_SIMULATE_BUNDLE_IO_MS")
         .ok()
@@ -154,6 +187,26 @@ fn simulate_bundle_io_delay(stage: &str) {
         return;
     }
 
+    // A test synchronization point: a stage being *in progress* is the moment the
+    // assertion about responsiveness is about, and a counter is the smallest way to
+    // observe it from outside.
+    #[cfg(test)]
+    {
+        SIMULATED_BUNDLE_IO_STAGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        // A held stage waits for the test rather than for the clock. Taken under the
+        // env guard, which every bundle analysis in this module holds, so the stage a
+        // test gates is the stage its own analysis entered.
+        let held = SIMULATED_BUNDLE_IO_GATE
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take());
+        if let Some(hold) = held {
+            hold.recv_timeout(Duration::from_secs(30))
+                .expect("release the simulated I/O stage within 30s");
+        }
+    }
+
     log::debug!(
         "event=dsregcmd_simulated_bundle_io stage={} delay_ms={}",
         stage,
@@ -162,8 +215,7 @@ fn simulate_bundle_io_delay(stage: &str) {
     std::thread::sleep(Duration::from_millis(delay_ms));
 }
 
-#[cfg(not(debug_assertions))]
-#[inline(always)]
+#[cfg(not(any(debug_assertions, test)))]
 fn simulate_bundle_io_delay(_stage: &str) {}
 
 fn load_active_evidence_from_bundle(
@@ -218,7 +270,7 @@ fn load_active_evidence_from_bundle(
 
 fn load_event_log_from_bundle(
     bundle_path: &Path,
-) -> Option<crate::intune::models::EventLogAnalysis> {
+) -> Option<crate::intune::apps::windows::ime::models::EventLogAnalysis> {
     let path = bundle_path
         .join("evidence")
         .join("event-logs")
@@ -553,17 +605,21 @@ fn stage_live_capture_bundle(stdout: &str) -> Result<LiveCaptureBundle, crate::e
 
     // Phase 3: Active diagnostics (connectivity + SCP)
     let evidence_connectivity = bundle_path.join("evidence").join("connectivity");
-    if fs::create_dir_all(&evidence_connectivity).is_ok() {
-        simulate_bundle_io_delay("capture-active-diagnostics");
-        let active_evidence = connectivity::run_active_diagnostics();
-        if let Ok(json) = serde_json::to_string_pretty(&active_evidence.connectivity_tests) {
-            let _ = fs::write(evidence_connectivity.join("endpoint-tests.json"), json);
-        }
-        if let Some(ref scp) = active_evidence.scp_query {
-            if let Ok(json) = serde_json::to_string_pretty(scp) {
-                let _ = fs::write(evidence_connectivity.join("scp-query.json"), json);
-            }
-        }
+    fs::create_dir_all(&evidence_connectivity).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to create the live capture's connectivity evidence directory '{}': {}",
+            evidence_connectivity.display(),
+            error
+        ))
+    })?;
+    simulate_bundle_io_delay("capture-active-diagnostics");
+    let active_evidence = connectivity::run_active_diagnostics();
+    write_evidence_json(
+        &evidence_connectivity.join("endpoint-tests.json"),
+        &active_evidence.connectivity_tests,
+    )?;
+    if let Some(ref scp) = active_evidence.scp_query {
+        write_evidence_json(&evidence_connectivity.join("scp-query.json"), scp)?;
     }
 
     // Phase 4: Event log collection
@@ -571,29 +627,59 @@ fn stage_live_capture_bundle(stdout: &str) -> Result<LiveCaptureBundle, crate::e
     let event_log_analysis = crate::dsregcmd::event_logs::collect_dsregcmd_event_logs();
     if let Some(ref analysis) = event_log_analysis {
         let evidence_event_logs = bundle_path.join("evidence").join("event-logs");
-        if fs::create_dir_all(&evidence_event_logs).is_ok() {
-            if let Ok(json) = serde_json::to_string_pretty(analysis) {
-                let _ = fs::write(evidence_event_logs.join("dsregcmd-events.json"), json);
-            }
-        }
+        fs::create_dir_all(&evidence_event_logs).map_err(|error| {
+            crate::error::AppError::Internal(format!(
+                "Failed to create the live capture's event-log evidence directory '{}': {}",
+                evidence_event_logs.display(),
+                error
+            ))
+        })?;
+        write_evidence_json(&evidence_event_logs.join("dsregcmd-events.json"), analysis)?;
     }
 
     // Phase 5: Scheduled task evidence (EnterpriseMgmt GUIDs)
     simulate_bundle_io_delay("capture-scheduled-task-evidence");
     let scheduled_task_evidence = collect_enterprise_mgmt_task_guids();
     let evidence_scheduled_tasks = bundle_path.join("evidence").join("scheduled-tasks");
-    if fs::create_dir_all(&evidence_scheduled_tasks).is_ok() {
-        if let Ok(json) = serde_json::to_string_pretty(&scheduled_task_evidence) {
-            let _ = fs::write(
-                evidence_scheduled_tasks.join("enterprise-mgmt-tasks.json"),
-                json,
-            );
-        }
-    }
+    fs::create_dir_all(&evidence_scheduled_tasks).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to create the live capture's scheduled-task evidence directory '{}': {}",
+            evidence_scheduled_tasks.display(),
+            error
+        ))
+    })?;
+    write_evidence_json(
+        &evidence_scheduled_tasks.join("enterprise-mgmt-tasks.json"),
+        &scheduled_task_evidence,
+    )?;
 
     Ok(LiveCaptureBundle {
         bundle_path,
         evidence_file_path,
+    })
+}
+
+/// Serialize and write one evidence value, propagating either failure so an
+/// incomplete capture is not reported as successful. The manifest write above
+/// already propagates its own failure.
+#[cfg(target_os = "windows")]
+fn write_evidence_json<T: serde::Serialize>(
+    path: &std::path::Path,
+    value: &T,
+) -> Result<(), crate::error::AppError> {
+    let json = serde_json::to_string_pretty(value).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to serialize the live capture evidence '{}': {}",
+            path.display(),
+            error
+        ))
+    })?;
+    fs::write(path, json).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to write the live capture evidence '{}': {}",
+            path.display(),
+            error
+        ))
     })
 }
 
@@ -1259,9 +1345,37 @@ extern "system" {
 
 #[cfg(test)]
 mod tests {
+    /// #760: a write that cannot succeed must report it, not return a bundle.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_evidence_write_that_fails_is_an_error_rather_than_a_quiet_bundle() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        // A directory where the file belongs: the write cannot succeed.
+        let occupied = directory.path().join("dsregcmd-events.json");
+        std::fs::create_dir(&occupied).expect("occupy the evidence path");
+
+        let error = write_evidence_json(&occupied, &serde_json::json!({ "a": 1 }))
+            .expect_err("writing over a directory must fail rather than be discarded");
+
+        let message = format!("{error}");
+        assert!(
+            message.contains("dsregcmd-events.json"),
+            "the error must name the file it could not write: {message}"
+        );
+        assert!(
+            message.contains("Failed to write the live capture evidence"),
+            "the error must say what failed: {message}"
+        );
+    }
+
     use super::analyze_dsregcmd;
     #[cfg(not(target_os = "windows"))]
     use super::capture_dsregcmd;
+    // The Windows-only test below drives this helper directly rather than
+    // through a capture, which is the point of it: the write has to fail
+    // without a live dsregcmd run to set one up.
+    #[cfg(target_os = "windows")]
+    use super::write_evidence_json;
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -1434,10 +1548,121 @@ mod tests {
         );
         write_bundle_json(
             &event_logs_dir.join("dsregcmd-events.json"),
-            &crate::intune::models::EventLogAnalysis::default(),
+            &crate::intune::apps::windows::ime::models::EventLogAnalysis::default(),
         );
 
         temp_dir
+    }
+
+    fn wait_for_test_condition(
+        timeout: Duration,
+        ready: impl Fn() -> bool,
+        worker_finished: impl Fn() -> bool,
+    ) -> Result<(), &'static str> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if ready() {
+                return Ok(());
+            }
+            if worker_finished() {
+                return Err("worker finished before the simulated I/O stage started");
+            }
+            if Instant::now() >= deadline {
+                return Err("test condition was not reached before the deadline");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn simulated_bundle_io_hook_signals_in_test_builds() {
+        let _env_guard = dsregcmd_test_env_lock()
+            .lock()
+            .expect("lock dsregcmd env guard");
+        let _simulated_io = SimulatedBundleIoEnvGuard::set(1);
+        super::SIMULATED_BUNDLE_IO_STAGES.store(0, std::sync::atomic::Ordering::SeqCst);
+        let release = super::hold_next_simulated_bundle_io_stage();
+        release.send(()).expect("release test stage");
+        super::simulate_bundle_io_delay("test-build");
+        assert_eq!(super::simulated_bundle_io_stages_entered(), 1);
+    }
+
+    /// #883: an unreadable Enrollments export is a coverage gap. It must not
+    /// surface as "zero enrollments" and trigger `enrollment-missing-on-joined`.
+    #[test]
+    fn an_unreadable_enrollments_export_does_not_raise_enrollment_missing_on_joined() {
+        let _env_guard = dsregcmd_test_env_lock()
+            .lock()
+            .expect("lock dsregcmd env guard");
+        let status = "\n AzureAdJoined : YES\n DomainJoined : NO\n TenantId : 11111111-2222-3333-4444-555555555555\n DeviceId : abcdefab-1111-2222-3333-abcdefabcdef\n";
+        let analyze = |export: &[u8]| {
+            let temp_dir = tempfile::tempdir().expect("create temp dir");
+            let registry_dir = temp_dir.path().join("evidence").join("registry");
+            std::fs::create_dir_all(&registry_dir).expect("create registry dir");
+            std::fs::write(registry_dir.join("enrollments.reg"), export).expect("write export");
+            let evidence =
+                super::load_bundle_evidence(temp_dir.path().to_str().expect("utf8 path"));
+            crate::dsregcmd::analyze_text_with_evidence(status, evidence, chrono::Utc::now())
+                .expect("analysis succeeds")
+        };
+        let missing = |result: &crate::dsregcmd::DsregcmdAnalysisResult| {
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "enrollment-missing-on-joined")
+        };
+
+        let unreadable = analyze(b"");
+        assert!(unreadable.enrollment_evidence.is_none());
+        assert!(!missing(&unreadable));
+
+        // A genuine header-only export with no enrollment subkeys is still
+        // negative evidence.
+        let genuine = analyze(
+            b"Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\r\n",
+        );
+        assert_eq!(
+            genuine
+                .enrollment_evidence
+                .as_ref()
+                .map(|e| e.enrollment_count),
+            Some(0)
+        );
+        assert!(missing(&genuine));
+    }
+
+    #[test]
+    fn simulated_stage_wait_fails_when_worker_exits_or_panics_before_entry() {
+        for panics in [false, true] {
+            let worker = std::thread::spawn(move || {
+                assert!(!panics, "simulated analysis failure before stage entry");
+            });
+            let observed =
+                wait_for_test_condition(Duration::from_secs(2), || false, || worker.is_finished());
+            assert_eq!(
+                observed,
+                Err("worker finished before the simulated I/O stage started")
+            );
+            assert_eq!(worker.join().is_err(), panics);
+        }
+    }
+
+    #[test]
+    fn simulated_stage_wait_times_out_and_releases_worker_before_join() {
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            hold.recv_timeout(Duration::from_secs(2))
+                .expect("release missing-stage worker");
+        });
+        let observed = wait_for_test_condition(Duration::ZERO, || false, || worker.is_finished());
+        let _ = release.send(());
+        wait_for_test_condition(Duration::from_secs(2), || worker.is_finished(), || false)
+            .expect("worker exits after release");
+        worker.join().expect("join missing-stage worker");
+        assert_eq!(
+            observed,
+            Err("test condition was not reached before the deadline")
+        );
     }
 
     #[test]
@@ -1445,59 +1670,161 @@ mod tests {
         let _env_guard = dsregcmd_test_env_lock()
             .lock()
             .expect("lock dsregcmd env guard");
-        let _simulated_io = SimulatedBundleIoEnvGuard::set(150);
+        let _simulated_io = SimulatedBundleIoEnvGuard::set(20);
         let bundle = build_dsregcmd_bundle_fixture();
 
-        // A current-thread runtime models Tauri's serialized command dispatch:
-        // one worker runs everything. Before the seam moved the analysis to
-        // the blocking pool, a synchronous command stalled every other queued
-        // task for the full analysis duration.
+        // The runtime runs on its own OS thread so that the assertions happen
+        // *outside* it. That is the whole point: a test inside a current-thread
+        // runtime cannot observe anything while a synchronous analysis blocks that
+        // thread, which is why three earlier versions of this assertion passed with
+        // the blocking-pool seam reverted.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("build current-thread runtime");
-        runtime.block_on(async move {
-            let spawned_at = Instant::now();
-            let unrelated_task = tokio::spawn(async move { spawned_at.elapsed() });
+        let handle = runtime.handle().clone();
+        let (unrelated_ran, unrelated_wait) = std::sync::mpsc::channel::<()>();
+        // The next simulated stage waits for this test rather than for the clock.
+        let release = super::hold_next_simulated_bundle_io_stage();
 
-            let analysis_started = Instant::now();
-            let result = analyze_dsregcmd(
-                DSREGCMD_SAMPLE.to_string(),
-                Some(bundle.path().to_string_lossy().to_string()),
-            )
-            .await
-            .expect("analyze dsregcmd bundle fixture");
-            let total_analysis_duration = analysis_started.elapsed();
-            let unrelated_latency = unrelated_task.await.expect("join unrelated latency task");
-
-            assert!(result.active_evidence.is_some(), "expected active evidence");
-            assert!(
-                result.scheduled_task_evidence.is_some(),
-                "expected scheduled task evidence"
-            );
-            assert!(
-                result.event_log_analysis.is_some(),
-                "expected event log analysis"
-            );
-
-            println!(
-                "bundle_analysis_no_longer_blocks_the_command_thread_on_slow_storage total_analysis_ms={} unrelated_task_latency_ms={}",
-                total_analysis_duration.as_millis(),
-                unrelated_latency.as_millis()
-            );
-
-            assert!(
-                total_analysis_duration >= Duration::from_millis(7 * 140),
-                "expected simulated bundle analysis to take at least 980ms, saw {:?}",
-                total_analysis_duration
-            );
-            assert!(
-                unrelated_latency < Duration::from_millis(100),
-                "expected the command thread to stay responsive while the analysis runs off-thread; total={:?} unrelated={:?}",
-                total_analysis_duration,
-                unrelated_latency
-            );
+        super::SIMULATED_BUNDLE_IO_STAGES.store(0, std::sync::atomic::Ordering::SeqCst);
+        let analysis_started = Instant::now();
+        let worker = std::thread::spawn(move || {
+            runtime.block_on(async move {
+                analyze_dsregcmd(
+                    DSREGCMD_SAMPLE.to_string(),
+                    Some(bundle.path().to_string_lossy().to_string()),
+                )
+                .await
+                .expect("analyze dsregcmd bundle fixture")
+            })
         });
+
+        // Wait until a stage is held, then ask whether the runtime scheduled the
+        // unrelated task while it was held. A runtime blocked *inside* the stage
+        // cannot; one whose slow work sits on the blocking pool can.
+        let stage_started = wait_for_test_condition(
+            Duration::from_secs(30),
+            || super::simulated_bundle_io_stages_entered() != 0,
+            || worker.is_finished(),
+        );
+        let observed = stage_started.and_then(|()| {
+            handle.spawn(async move {
+                let _ = unrelated_ran.send(());
+            });
+            unrelated_wait
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| {
+                    "the runtime did not schedule the unrelated task while the stage was held"
+                })
+        });
+        // Release on both success and failure, before waiting for worker completion.
+        let _ = release.send(());
+        wait_for_test_condition(Duration::from_secs(30), || worker.is_finished(), || false)
+            .expect("runtime thread exits after the simulated I/O stage is released");
+        let result = worker.join().expect("join the runtime thread");
+        let total_analysis_duration = analysis_started.elapsed();
+
+        println!(
+            "bundle_analysis_no_longer_blocks_the_command_thread_on_slow_storage total_analysis_ms={} stages={}",
+            total_analysis_duration.as_millis(),
+            super::simulated_bundle_io_stages_entered()
+        );
+
+        assert!(
+            observed.is_ok(),
+            "the runtime did not schedule the unrelated task while a simulated I/O stage \
+             was held: {observed:?}"
+        );
+        assert!(result.active_evidence.is_some(), "expected active evidence");
+        assert!(
+            result.scheduled_task_evidence.is_some(),
+            "expected scheduled task evidence"
+        );
+        assert!(
+            result.event_log_analysis.is_some(),
+            "expected event log analysis"
+        );
+    }
+
+    #[test]
+    fn bundle_analysis_links_event_log_entries_to_diagnostics_on_load() {
+        use crate::intune::apps::windows::ime::models::{
+            EventLogAnalysis, EventLogAnalysisSource, EventLogChannel, EventLogCorrelationKind,
+            EventLogEntry, EventLogSeverity,
+        };
+
+        let _env_guard = dsregcmd_test_env_lock()
+            .lock()
+            .expect("lock dsregcmd env guard");
+        let bundle = build_dsregcmd_bundle_fixture();
+
+        // The bundle file holds no links (no app path writes any); the analyzer builds them at load.
+        let entry = |id: u64, message: &str| EventLogEntry {
+            id,
+            channel: EventLogChannel::SystemLog,
+            channel_display: "System".to_string(),
+            provider: "Synthetic".to_string(),
+            event_id: 100,
+            severity: EventLogSeverity::Error,
+            timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            computer: None,
+            message: message.to_string(),
+            correlation_activity_id: None,
+            source_file: "System.evtx".to_string(),
+        };
+        let old_bundle_events = EventLogAnalysis {
+            source_kind: EventLogAnalysisSource::Bundle,
+            entries: vec![
+                entry(0, "Join pending, status 0x801c03f2."),
+                entry(1, "Longer code 0x801c03f21 must not match."),
+            ],
+            channel_summaries: Vec::new(),
+            correlation_links: Vec::new(),
+            parsed_file_count: 1,
+            total_entry_count: 2,
+            error_entry_count: 2,
+            warning_entry_count: 0,
+            timestamp_bounds: None,
+            live_query: None,
+        };
+        write_bundle_json(
+            &bundle
+                .path()
+                .join("evidence")
+                .join("event-logs")
+                .join("dsregcmd-events.json"),
+            &old_bundle_events,
+        );
+
+        let result = super::analyze_dsregcmd_blocking(
+            DSREGCMD_SAMPLE,
+            Some(bundle.path().to_string_lossy().as_ref()),
+        )
+        .expect("analyze dsregcmd bundle fixture");
+
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|d| d.id == "entra-sync-pending")
+            .expect("the sample's client error code fires entra-sync-pending");
+        assert_eq!(diagnostic.related_error_codes, vec!["0x801c03f2"]);
+
+        let links = &result
+            .event_log_analysis
+            .as_ref()
+            .expect("event log analysis loaded")
+            .correlation_links;
+        assert_eq!(links.len(), 1, "only the exact-code entry links: {links:?}");
+        assert_eq!(links[0].event_log_entry_id, 0);
+        assert_eq!(
+            links[0].linked_diagnostic_id.as_deref(),
+            Some("entra-sync-pending")
+        );
+        assert_eq!(
+            links[0].correlation_kind,
+            EventLogCorrelationKind::ErrorCodeMatch
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -1509,6 +1836,9 @@ mod tests {
     }
     #[test]
     fn network_issue_and_endpoint_unreachable_both_fire() {
+        let _env_guard = dsregcmd_test_env_lock()
+            .lock()
+            .expect("lock dsregcmd env guard");
         use super::analyze_dsregcmd;
 
         let temp_dir = tempfile::tempdir().expect("create temp dir");

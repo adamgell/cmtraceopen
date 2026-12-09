@@ -78,6 +78,8 @@ pub struct TimelineSourceMeta {
     pub display_name: String,
     pub color: String,
     pub entry_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall_excluded: Option<u32>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -146,24 +148,26 @@ pub enum TimelineEntry {
     #[serde(rename = "imeEvent", rename_all = "camelCase")]
     ImeEvent {
         source_idx: u16,
-        event: Box<crate::intune::models::IntuneEvent>,
+        event: Box<crate::intune::apps::windows::ime::models::IntuneEvent>,
     },
 }
 
-#[derive(thiserror::Error, Debug, serde::Serialize)]
+#[derive(thiserror::Error, Debug, Clone, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TimelineError {
+    #[error("{path}: {reason}")]
+    #[serde(rename_all = "camelCase")]
+    FirewallSource {
+        source_idx: u16,
+        path: String,
+        reason: super::firewall::FirewallMaterializationError,
+    },
     #[error("timeline not found: {id}")]
     NotFound { id: String },
     #[error("too large: estimated {estimated} entries exceeds limit of {limit}")]
     TooLarge { estimated: u64, limit: u64 },
     #[error("no sources")]
     NoSources,
-    /// Reserved for a future phase that surfaces per-source read errors as
-    /// distinct variants rather than embedding them in `errors` on the bundle.
-    #[allow(dead_code)]
-    #[error("source read error: {path}: {message}")]
-    SourceRead { path: String, message: String },
     #[error("internal: {message}")]
     Internal { message: String },
 }
@@ -245,6 +249,7 @@ mod tests {
                 dns_flags: None,
                 dns_event_id: None,
                 zone_name: None,
+                firewall: None,
                 entry_kind: None,
                 whatif: None,
                 section_name: None,
