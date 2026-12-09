@@ -224,7 +224,7 @@ describe("useFileAssociation launch intent routing", () => {
     async (workspace) => {
       useUiStore.setState({ currentPlatform: "windows" });
       getInitialElevationRestoreMock.mockResolvedValue(
-        ticket({ workspace, reason: "explicitMenu", retryAttempted: false }),
+        ticket({ workspace, reason: "explicitMenu" }),
       );
 
       renderHook(() => useFileAssociation());
