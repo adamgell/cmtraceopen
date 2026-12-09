@@ -594,6 +594,32 @@ describe("unreadSourcesFrom: the store's coverage state, merged as the diagnosis
     expect(unreadSourcesFrom(none)).toBe(false);
   });
 
+  it("keeps archive inventory in the decoded reply without reporting unread event sources", () => {
+    const archiveMembers = [
+      { path: "bundle.zip::inventory", kind: "directory", outcome: "inventory" },
+      { path: "bundle.zip::inventory/settings.reg", kind: "registry", outcome: "inventory", sha256: "a".repeat(64) },
+      { path: "bundle.zip::inventory/cache.bin", kind: "binary", outcome: "inventory", sha256: "b".repeat(64) },
+    ];
+    const result = assertParseResultShape({ records: [], channels: [], archiveMembers });
+    const state = {
+      ...none,
+      archiveMembers: result.archiveMembers,
+      coverageDetails: result.coverageGaps,
+      coverageGaps: result.errorMessages,
+      manifestCoverage: result.coverage,
+    };
+    expect(state.archiveMembers).toEqual(archiveMembers);
+    expect(unreadSourcesFrom(state)).toBe(false);
+    expect(unreadSourcesFrom({
+      ...state,
+      coverageDetails: [{
+        source: "bundle.zip::Security.evtx",
+        kind: "unsupported",
+        reason: "symbolic-link archive members are not followed",
+      }],
+    })).toBe(true);
+  });
+
   it("reads the structured gaps", () => {
     expect(
       unreadSourcesFrom({ ...none, coverageDetails: [{ source: "Security", kind: "accessDenied", reason: "needs elevation" }] }),
