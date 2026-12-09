@@ -460,8 +460,10 @@ fn looks_like_dotnet_exception(line: &str) -> bool {
 fn dotnet_exception_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*Exception\b")
-            .expect("Device Inventory .NET exception regex must compile")
+        Regex::new(
+            r"^(?:System\.Exception|(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*Exception)\b",
+        )
+        .expect("Device Inventory .NET exception regex must compile")
     })
 }
 
@@ -475,10 +477,8 @@ fn rotation_record_is_failure(message: &str) -> bool {
 
 /// Detect the rotation-failure dialect.
 ///
-/// Requires an ISO-8601 header plus compatible evidence: either a header that
-/// states a rotation failure, or a .NET exception continuation beneath one. A
-/// file of plain ISO-8601 records with neither is not this dialect and is left
-/// to the generic timestamped parser.
+/// Requires an ISO-8601 header that states a rotation failure or has a .NET
+/// exception type beneath it. Stack frames alone are insufficient for detection.
 fn has_rotation_failure_signature(content: &str) -> bool {
     let mut saw_header = false;
     let mut header_states_failure = false;
@@ -493,7 +493,7 @@ fn has_rotation_failure_signature(content: &str) -> bool {
             {
                 header_states_failure = true;
             }
-        } else if saw_header && looks_like_dotnet_exception(line) {
+        } else if saw_header && dotnet_exception_re().is_match(line.trim_start()) {
             exception_under_header = true;
         }
     }
