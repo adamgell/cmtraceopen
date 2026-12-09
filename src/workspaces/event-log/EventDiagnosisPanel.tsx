@@ -113,10 +113,7 @@ interface EventDiagnosisPanelProps {
    * Defaults to `records.length`.
    */
   scopeCount?: number | null;
-  /**
-   * How many text-log entries the diagnosis session was given. Text logs are never narrowed by the
-   * event criteria, so once the events ARE narrowed (see `loadedCount`) the scope line says so.
-   */
+  /** How many text log lines the diagnosis received without a time range. */
   textLogCount?: number;
   /**
    * How many events were loaded when the shown summary was built. The scope line says text logs are
@@ -566,9 +563,7 @@ function OverviewBlock({
           textLogCount > 0 &&
           loadedCount !== undefined &&
           scopeCount < loadedCount && (
-          // The event criteria (levels, search, a time range, a record scope) never narrow the text
-          // logs the session was given, so a narrowed diagnosis mixes a scoped set of events with
-          // all of them. With nothing narrowed there is nothing they were left out of.
+          // Event-only criteria leave text log lines unchanged when there is no time range.
           <div style={{ fontSize: `${sizes.caption}px`, color: railText.secondary }}>
             Text logs are not scoped.
           </div>

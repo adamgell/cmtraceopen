@@ -57,7 +57,7 @@ import {
   selectVisibleRecords,
   type VisibleRecordsInput,
 } from "./evtx-filter";
-import { scopeLogEntries } from "./unified-timeline";
+import { clipLogEntriesToTimeRange, scopeLogEntries } from "./unified-timeline";
 import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 import type {
   DiagnosisSummary,
@@ -225,6 +225,7 @@ interface EventLogAnalysisSnapshot {
   records: EvtxRecord[];
   entries: LogEntry[];
   coverageGaps: EvtxCoverageGap[];
+  textLogsTimeScoped: boolean;
 }
 
 interface EventLogAnalysisPump {
@@ -321,6 +322,11 @@ export function EventLogWorkspace() {
   const filterSearch = useEvtxStore((s) => s.filterSearch);
   const quickFilter = useEvtxStore((s) => s.quickFilter);
   const timeRange = useEvtxStore((s) => s.timeRange);
+  const { entries: analysisLogEntries, untimedCount: untimedTextLogCount } = useMemo(
+    () => clipLogEntriesToTimeRange(scopedLogEntries, timeRange),
+    [scopedLogEntries, timeRange],
+  );
+  const textLogsTimeScoped = timeRange !== null && scopedLogEntries.length > 0;
   const recordScope = useEvtxStore((s) => s.recordScope);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
@@ -391,10 +397,12 @@ export function EventLogWorkspace() {
       isLoading ? NO_EVENTS : timeRange === null ? contextRecords : selectVisibleRecords(visibleInput),
     [isLoading, timeRange, contextRecords, visibleInput],
   );
-  // Events a time range hides only because they carry no usable timestamp (spec 8.4 chip tooltip).
   const untimedHiddenCount = useMemo(
-    () => (isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput)),
-    [isLoading, visibleInput],
+    () => ({
+      events: isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput),
+      textLogLines: untimedTextLogCount,
+    }),
+    [isLoading, visibleInput, untimedTextLogCount],
   );
   const analysisRecords = useStableRecordMembership(visibleRecords);
   const channels = useEvtxStore((s) => s.channels);
@@ -532,7 +540,7 @@ export function EventLogWorkspace() {
 
     if (
       analysisRecords.length === 0 &&
-      scopedLogEntries.length === 0 &&
+      analysisLogEntries.length === 0 &&
       diagnosisCoverageGaps.length === 0
     ) {
       setTimelinePending(false);
@@ -544,8 +552,9 @@ export function EventLogWorkspace() {
       revision,
       readyAt: Date.now() + DIAGNOSIS_DEBOUNCE_MS,
       records: analysisRecords,
-      entries: scopedLogEntries,
+      entries: analysisLogEntries,
       coverageGaps: diagnosisCoverageGaps,
+      textLogsTimeScoped,
     };
 
     function schedule(): void {
@@ -593,6 +602,7 @@ export function EventLogWorkspace() {
             visibleCount: snapshot.records.length,
             loadedCount: useEvtxStore.getState().records.length,
             textLogCount: snapshot.entries.length,
+            ...(snapshot.textLogsTimeScoped ? { textLogsTimeScoped: true } : {}),
           });
           setDiagnosis(result.diagnosis);
           setTimelinePending(false);
@@ -624,7 +634,8 @@ export function EventLogWorkspace() {
   }, [
     analysisRecords,
     diagnosisCoverageGaps,
-    scopedLogEntries,
+    analysisLogEntries,
+    textLogsTimeScoped,
     isLoading,
   ]);
 

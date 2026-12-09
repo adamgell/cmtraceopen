@@ -71,6 +71,8 @@ export interface ScopeDisclosureInput {
   loadedCount: number;
   /** Text-log entries in the session. */
   textLogCount: number;
+  /** Present when the session applied a time range to the text log input. */
+  textLogsTimeScoped?: true;
 }
 
 export interface ScopeDisclosure {
@@ -99,7 +101,7 @@ export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclo
   if (!(input.visibleCount < input.loadedCount)) return null;
   return {
     strengthNote: `Links and strengths are computed over the ${events(input.visibleCount)} visible. Events outside the view can make an Exact link ambiguous.`,
-    textLogNote: input.textLogCount > 0 ? "Text logs are not scoped." : null,
+    textLogNote: input.textLogCount > 0 && !input.textLogsTimeScoped ? "Text logs are not scoped." : null,
   };
 }
 

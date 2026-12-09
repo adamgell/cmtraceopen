@@ -307,9 +307,9 @@ fn parse_dns_timestamp(s: &str, date_order: DateOrder) -> (Option<i64>, Option<S
         // Parse time: "3:29:17 PM" or "15:29:17"
         let (hour, minute, second) = parse_time_component(time_part);
 
-        let timestamp = chrono::NaiveDate::from_ymd_opt(year, month, day)
-            .and_then(|d| d.and_hms_opt(hour, minute, second))
-            .map(|dt| dt.and_utc().timestamp_millis());
+        let timestamp = crate::parser::civil_date(year, month, day)
+            .and_then(|d| crate::parser::civil_time(d, hour, minute, second, 0))
+            .map(crate::parser::utc_millis);
 
         let display = Some(format!(
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
@@ -343,9 +343,9 @@ fn parse_iso_timestamp(s: &str) -> (Option<i64>, Option<String>) {
     let minute: u32 = time_parts[1].parse().unwrap_or(0);
     let second: u32 = time_parts[2].parse().unwrap_or(0);
 
-    let timestamp = chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .and_then(|d| d.and_hms_opt(hour, minute, second))
-        .map(|dt| dt.and_utc().timestamp_millis());
+    let timestamp = crate::parser::civil_date(year, month, day)
+        .and_then(|d| crate::parser::civil_time(d, hour, minute, second, 0))
+        .map(crate::parser::utc_millis);
 
     let display = Some(format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
