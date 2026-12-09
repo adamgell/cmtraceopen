@@ -42,7 +42,7 @@ pub mod registry;
 pub fn analyze_text_with_evidence(
     input: &str,
     evidence: DsregcmdBundleEvidence,
-    evaluated_at: chrono::DateTime<chrono::Utc>,
+    evaluated_at: jiff::Timestamp,
 ) -> Result<DsregcmdAnalysisResult, crate::error::AppError> {
     cmtraceopen_parser::dsregcmd::analyze_text_with_evidence(input, evidence, evaluated_at)
         .map_err(crate::error::AppError::InvalidInput)

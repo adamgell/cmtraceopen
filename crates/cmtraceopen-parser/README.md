@@ -23,7 +23,7 @@ The crate is deliberately narrow, which is what makes it reusable:
 - **No platform lock-in.** No `windows`/`winreg` crates, no Tauri, no `rayon`. Windows *log formats* are parsed anywhere — you can analyze ConfigMgr logs on Linux or macOS.
 - **Compiles to `wasm32-unknown-unknown`** as well as native targets.
 
-Dependencies are limited to `serde`, `serde_json`, `regex`, `chrono`, `encoding_rs`, `log`, `thiserror`, and `base64`.
+Dependencies are limited to `serde`, `serde_json`, `regex`, `jiff`, `encoding_rs`, `log`, `thiserror`, `base64`, and `sha2`.
 
 ## Install
 
@@ -144,6 +144,8 @@ The crate also carries the pure-analysis layers the app builds on top of parsing
 `0.x` — the public API may change in minor releases while it settles. Pin an exact version if you need stability.
 
 ### 0.4.0 API migration (unreleased)
+
+Pass `jiff::Timestamp` to APIs that take an evaluation clock. DsRegCmd evidence fields use `cmtraceopen_parser::timestamp::EvidenceTimestamp` to retain a recorded leap second. Call `.instant()` for the underlying Jiff timestamp. Jiff supports a narrower range of calendar years than Chrono.
 
 Windows Firewall support (#814), DsRegCmd event-log linking (#870) and the DsRegCmd MDM split (#869) add public Rust fields and enum variants. Downstream source changes may be required even though older JSON payloads remain readable:
 

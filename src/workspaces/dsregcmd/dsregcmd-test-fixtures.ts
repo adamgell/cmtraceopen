@@ -1,0 +1,372 @@
+import type {
+  DsregcmdAnalysisResult,
+  DsregcmdFacts,
+  DsregcmdPolicyEvidenceValue,
+  DsregcmdSourceContext,
+  DsregcmdWhfbPolicyEvidence,
+} from "./types";
+import type { EventLogAnalysis, EventLogEntry, EventLogLiveQueryChannelResult } from "../../types/event-log";
+import { buildPolicyEvidence } from "./dsregcmd-test-builders";
+
+/** Synthetic dsregcmd fixtures shared by the workspace and sidebar tests. */
+const MDM_URL = "https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc";
+const MDM_COMPLIANCE_URL = "https://portal.manage.microsoft.com/?portalAction=Compliance";
+const ENROLLMENT_GUID = "11111111-1111-1111-1111-111111111111";
+const CAPTURED_AT = "2026-01-15T12:00:00.000Z";
+const PRT_UPDATED_AT = "2026-01-15T06:00:00Z";
+
+function policyValue(
+  overrides: Partial<DsregcmdPolicyEvidenceValue> = {},
+): DsregcmdPolicyEvidenceValue {
+  return {
+    displayValue: true,
+    currentValue: true,
+    providerValue: true,
+    source: "windows_policy_machine",
+    note: null,
+    ...overrides,
+  };
+}
+
+function fixtureFacts(): DsregcmdFacts {
+  return {
+    joinState: {
+      azureAdJoined: true,
+      domainJoined: true,
+      workplaceJoined: null,
+      enterpriseJoined: null,
+    },
+    deviceDetails: {
+      deviceId: null,
+      thumbprint: null,
+      deviceCertificateValidity: "[ 2025-04-15 12:00:00.000 UTC -- 2026-04-15 12:00:00.000 UTC ]",
+      keyContainerId: null,
+      keyProvider: null,
+      tpmProtected: null,
+      deviceAuthStatus: "SUCCESS",
+    },
+    tenantDetails: {
+      tenantId: null,
+      tenantName: null,
+      domainName: null,
+      idp: null,
+    },
+    managementDetails: {
+      mdmUrl: MDM_URL,
+      mdmComplianceUrl: MDM_COMPLIANCE_URL,
+      mdmTouUrl: null,
+      settingsUrl: null,
+      deviceManagementSrvVer: null,
+      deviceManagementSrvUrl: null,
+      deviceManagementSrvId: null,
+    },
+    serviceEndpoints: {
+      authCodeUrl: null,
+      accessTokenUrl: null,
+      joinSrvVersion: null,
+      joinSrvUrl: null,
+      joinSrvId: null,
+      keySrvVersion: null,
+      keySrvUrl: null,
+      keySrvId: null,
+      webAuthnSrvVersion: null,
+      webAuthnSrvUrl: null,
+      webAuthnSrvId: null,
+    },
+    userState: {
+      ngcSet: true,
+      ngcKeyId: null,
+      canReset: null,
+      wamDefaultSet: null,
+      wamDefaultAuthority: null,
+      wamDefaultId: null,
+      wamDefaultGuid: null,
+      isDeviceJoined: null,
+      isUserAzureAd: null,
+      policyEnabled: null,
+      postLogonEnabled: null,
+      deviceEligible: null,
+      sessionIsNotRemote: true,
+    },
+    ssoState: {
+      azureAdPrt: true,
+      azureAdPrtAuthority: null,
+      azureAdPrtUpdateTime: PRT_UPDATED_AT,
+      acquirePrtDiagnostics: null,
+      enterprisePrt: null,
+      enterprisePrtUpdateTime: null,
+      enterprisePrtExpiryTime: null,
+      enterprisePrtAuthority: null,
+      onPremTgt: null,
+      cloudTgt: null,
+      adfsRefreshToken: null,
+      adfsRaIsReady: null,
+      kerbTopLevelNames: null,
+    },
+    diagnostics: {
+      previousPrtAttempt: null,
+      attemptStatus: null,
+      userIdentity: null,
+      credentialType: null,
+      correlationId: null,
+      endpointUri: null,
+      httpMethod: null,
+      httpError: null,
+      httpStatus: null,
+      requestId: null,
+      diagnosticsReference: null,
+      userContext: "UN-ELEVATED User",
+      clientTime: CAPTURED_AT,
+    },
+    preJoinTests: {
+      adConnectivityTest: null,
+      adConfigurationTest: null,
+      drsDiscoveryTest: null,
+      drsConnectivityTest: null,
+      tokenAcquisitionTest: null,
+      fallbackToSyncJoin: null,
+    },
+    registration: {
+      previousRegistration: null,
+      errorPhase: null,
+      certEnrollment: null,
+      logonCertTemplateReady: null,
+      preReqResult: null,
+      clientErrorCode: null,
+      serverErrorCode: null,
+      serverMessage: null,
+      serverErrorDescription: null,
+    },
+    postJoinDiagnostics: {
+      aadRecoveryEnabled: null,
+      keySignTest: null,
+    },
+  };
+}
+
+function policyEvidence(): DsregcmdWhfbPolicyEvidence {
+  return {
+    policyEnabled: policyValue(),
+    postLogonEnabled: policyValue(),
+    pinRecoveryEnabled: policyValue({ displayValue: false }),
+    requireSecurityDevice: policyValue(),
+    useCertificateForOnPremAuth: policyValue({ displayValue: false }),
+    useCloudTrustForOnPremAuth: policyValue(),
+    artifactPaths: ["HKLM\\SOFTWARE\\Policies\\Microsoft\\PassportForWork"],
+  };
+}
+
+export function eventLogAnalysis(): EventLogAnalysis {
+  const entry: EventLogEntry = {
+    id: 0,
+    channel: "AadOperational",
+    channelDisplay: "AAD Operational",
+    provider: "Microsoft-Windows-AAD",
+    eventId: 1098,
+    severity: "Error",
+    timestamp: CAPTURED_AT,
+    computer: "PC01",
+    message: "PRT refresh failed",
+    correlationActivityId: null,
+    sourceFile: "live-event-log/Microsoft-Windows-AAD-Operational.evtx",
+  };
+  const channels: EventLogLiveQueryChannelResult[] = [
+    {
+      channel: entry.channel,
+      channelDisplay: entry.channelDisplay,
+      channelPath: "Microsoft-Windows-AAD/Operational",
+      sourceFile: entry.sourceFile,
+      status: "Success",
+      entryCount: 1,
+      errorMessage: null,
+    },
+    {
+      channel: "UserDeviceRegistrationAdmin",
+      channelDisplay: "User Device Reg",
+      channelPath: "Microsoft-Windows-User Device Registration/Admin",
+      sourceFile: "",
+      status: "Failed",
+      entryCount: 0,
+      errorMessage: "Access denied",
+    },
+    ...([
+      ["CryptoDpapiOperational", "Crypto DPAPI", "Microsoft-Windows-Crypto-DPAPI/Operational"],
+      ["KerberosOperational", "Kerberos", "Microsoft-Windows-Kerberos/Operational"],
+      ["SystemLog", "System", "System"],
+    ] as const).map(([channel, channelDisplay, channelPath]) => ({
+      channel,
+      channelDisplay,
+      channelPath,
+      sourceFile: `live-event-log/${channelPath.replace("/", "-")}.evtx`,
+      status: "Empty" as const,
+      entryCount: 0,
+      errorMessage: null,
+    })),
+  ];
+  const timestampBounds = { firstTimestamp: entry.timestamp, lastTimestamp: entry.timestamp };
+  return {
+    sourceKind: "Live",
+    entries: [entry],
+    channelSummaries: [
+      {
+        channel: "AadOperational",
+        channelDisplay: "AAD Operational",
+        entryCount: 1,
+        errorCount: 1,
+        warningCount: 0,
+        timestampBounds,
+        sourceFile: entry.sourceFile,
+      },
+    ],
+    correlationLinks: [],
+    parsedFileCount: channels.length,
+    totalEntryCount: 1,
+    errorEntryCount: 1,
+    warningEntryCount: 0,
+    timestampBounds,
+    liveQuery: {
+      attemptedChannelCount: channels.length,
+      successfulChannelCount: 4,
+      channelsWithResultsCount: 1,
+      failedChannelCount: 1,
+      perChannelEntryLimit: 200,
+      channels,
+    },
+  };
+}
+
+export function analysisResult(withBundleEvidence = true): DsregcmdAnalysisResult {
+  const result: DsregcmdAnalysisResult = {
+    facts: fixtureFacts(),
+    derived: {
+      joinType: "HybridEntraIdJoined",
+      joinTypeLabel: "Hybrid Entra ID joined",
+      dominantPhase: "post_join",
+      phaseSummary: "Current evidence points to a post-join token, session, or refresh problem.",
+      captureConfidence: "high",
+      captureConfidenceReason: "Capture looks recent and interactive, so user-scoped evidence should be trustworthy.",
+      mdmEnrolled: true,
+      confirmedEnrollmentCount: 1,
+      mdmUrlsPresent: true,
+      missingMdm: false,
+      complianceUrlPresent: true,
+      missingComplianceUrl: false,
+      azureAdPrtPresent: true,
+      stalePrt: true,
+      prtLastUpdate: PRT_UPDATED_AT,
+      prtReferenceTime: CAPTURED_AT,
+      prtAgeHours: 6,
+      tpmProtected: null,
+      certificateValidFrom: "2025-04-15T12:00:00Z",
+      certificateValidTo: "2026-04-15T12:00:00Z",
+      certificateExpiringSoon: false,
+      certificateDaysRemaining: 90,
+      networkErrorCode: null,
+      hasNetworkError: false,
+      remoteSessionSystem: false,
+    },
+    diagnostics: [
+      {
+        id: "stale-prt",
+        severity: "Warning",
+        category: "dynamic",
+        title: "Azure AD PRT appears stale",
+        summary: "AzureAdPrtUpdateTime is older than the 4-hour threshold (6.0 hours).",
+        evidence: [`AzureAdPrtUpdateTime: ${PRT_UPDATED_AT}`, `Client Time: ${CAPTURED_AT}`],
+        nextChecks: ["dsregcmd /status"],
+        suggestedFixes: ["Sign out and sign in again"],
+        relatedErrorCodes: [],
+      },
+    ],
+    policyEvidence: policyEvidence(),
+    osVersion: {
+      currentBuild: "26100",
+      displayVersion: "24H2",
+      productName: "Windows 11",
+      ubr: 1,
+      editionId: "Enterprise",
+    },
+    proxyEvidence: {
+      proxyEnabled: false,
+      proxyServer: null,
+      proxyOverride: null,
+      autoConfigUrl: null,
+      wpadDetected: false,
+    },
+    enrollmentEvidence: {
+      enrollmentCount: 1,
+      enrollments: [
+        {
+          guid: ENROLLMENT_GUID,
+          upn: "user@contoso.com",
+          providerId: "MS DM Server",
+          enrollmentState: 1,
+        },
+      ],
+    },
+    activeEvidence: {
+      connectivityTests: [
+        {
+          endpoint: "https://login.microsoftonline.com",
+          reachable: true,
+          statusCode: 200,
+          latencyMs: 40,
+          errorMessage: null,
+          timestamp: "2026-01-15T12:00:00.000Z",
+        },
+      ],
+      scpQuery: {
+        scpFound: true,
+        tenantDomain: "contoso.com",
+        azureadId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        keywords: ["aADDomainName"],
+        domainController: "dc01.contoso.com",
+        error: null,
+      },
+    },
+    scheduledTaskEvidence: { enterpriseMgmtGuids: [`{${ENROLLMENT_GUID}}`] },
+    eventLogAnalysis: eventLogAnalysis(),
+  };
+  if (!withBundleEvidence) {
+    result.derived.mdmEnrolled = null;
+    result.derived.confirmedEnrollmentCount = null;
+    result.policyEvidence = buildPolicyEvidence();
+    result.osVersion = null;
+    result.proxyEvidence = null;
+    result.enrollmentEvidence = null;
+    result.activeEvidence = null;
+    result.scheduledTaskEvidence = null;
+    result.eventLogAnalysis = null;
+  }
+  return result;
+}
+
+export function sourceContext(kind: "capture" | "file" = "capture"): DsregcmdSourceContext {
+  if (kind === "file") {
+    const path = "C:\\temp\\dsregcmd.txt";
+    return {
+      source: { kind: "file", path },
+      requestedPath: path,
+      resolvedPath: path,
+      bundlePath: null,
+      displayLabel: "dsregcmd.txt",
+      evidenceFilePath: path,
+      rawLineCount: 40,
+      rawCharCount: 800,
+      capturedAt: null,
+    };
+  }
+  const bundlePath = "C:\\temp\\dsregcmd-capture";
+  const evidenceFilePath = `${bundlePath}\\dsregcmd.txt`;
+  return {
+    source: { kind: "capture" },
+    requestedPath: null,
+    resolvedPath: evidenceFilePath,
+    bundlePath,
+    displayLabel: "Live capture",
+    evidenceFilePath,
+    rawLineCount: 40,
+    rawCharCount: 800,
+    capturedAt: CAPTURED_AT,
+  };
+}

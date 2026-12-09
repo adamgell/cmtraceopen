@@ -1,19 +1,19 @@
 //! Public API regression for caller-supplied capture-freshness evaluation.
 
-use chrono::{DateTime, Duration, Utc};
 use cmtraceopen_parser::dsregcmd::{
     analyze_text, analyze_text_with_evidence, models::DsregcmdCaptureConfidence,
     DsregcmdBundleEvidence,
 };
+use jiff::{SignedDuration, Timestamp};
 
 // The fixed recent-interactive sample from
 // dsregcmd/rules.rs::derives_high_capture_confidence_for_recent_interactive_capture.
 const INTERACTIVE_CAPTURE: &str = "\n AzureAdJoined : YES\n DomainJoined : YES\n AzureAdPrt : YES\n AzureAdPrtUpdateTime : 2026-03-10 10:30:00.000 UTC\n Client Time : 2026-03-10 10:30:00.000 UTC\n User Context : UN-ELEVATED User\n SessionIsNotRemote : YES\n";
 
-fn captured_at() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-03-10T10:30:00Z")
+fn captured_at() -> Timestamp {
+    "2026-03-10T10:30:00Z"
+        .parse()
         .expect("fixed fixture instant")
-        .with_timezone(&Utc)
 }
 
 #[test]
@@ -29,7 +29,7 @@ fn public_analysis_uses_the_supplied_instant_at_existing_freshness_boundaries() 
         (24 * 60 * 60 + 60, Low),
         (-16 * 60, Medium),
     ] {
-        let evaluated_at = captured_at() + Duration::seconds(elapsed_seconds);
+        let evaluated_at = captured_at() + SignedDuration::from_secs(elapsed_seconds);
         let plain = analyze_text(INTERACTIVE_CAPTURE, evaluated_at).expect("capture parses");
         let with_evidence = analyze_text_with_evidence(
             INTERACTIVE_CAPTURE,
@@ -60,5 +60,46 @@ fn explicit_time_preserves_parse_errors_at_both_public_entry_points() {
     assert!(analyze_text("", captured_at()).is_err());
     assert!(
         analyze_text_with_evidence("", DsregcmdBundleEvidence::default(), captured_at()).is_err()
+    );
+}
+
+#[test]
+fn published_derived_timestamps_preserve_utc_precision_and_nulls() {
+    let capture = INTERACTIVE_CAPTURE.replace("10:30:00.000 UTC", "10:30:00.120 UTC");
+    let analysis = analyze_text(&capture, captured_at()).expect("fixture parses");
+    let derived = serde_json::to_value(analysis.derived).expect("derived facts serialize");
+    assert_eq!(derived["prtLastUpdate"], "2026-03-10T10:30:00.120Z");
+    assert_eq!(derived["prtReferenceTime"], "2026-03-10T10:30:00.120Z");
+    for field in ["certificateValidFrom", "certificateValidTo"] {
+        assert_eq!(derived.get(field), Some(&serde_json::Value::Null));
+    }
+}
+
+#[test]
+fn leap_seconds_survive_public_capture_analysis_and_json_round_trip() {
+    let capture = INTERACTIVE_CAPTURE.replace("10:30:00.000 UTC", "10:29:60.120 UTC");
+    let analysis = analyze_text(&capture, captured_at()).expect("fixture parses");
+    let json = serde_json::to_value(&analysis.derived).unwrap();
+    for key in ["prtLastUpdate", "prtReferenceTime"] {
+        assert_eq!(json[key], "2026-03-10T10:29:60.120Z");
+    }
+    let restored: cmtraceopen_parser::dsregcmd::models::DsregcmdDerived =
+        serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap(), json);
+}
+
+#[test]
+fn evidence_rejects_a_leap_marker_on_the_wrong_utc_second() {
+    use cmtraceopen_parser::timestamp::EvidenceTimestamp;
+
+    let midnight: Timestamp = "2017-01-01T00:00:00Z".parse().unwrap();
+    assert!(EvidenceTimestamp::new(midnight, true).is_none());
+    let second_59: Timestamp = "1969-12-31T23:59:59.120Z".parse().unwrap();
+    let leap = EvidenceTimestamp::new(second_59, true).unwrap();
+    let json = serde_json::to_string(&leap).unwrap();
+    assert_eq!(json, r#""1969-12-31T23:59:60.120Z""#);
+    assert_eq!(
+        serde_json::from_str::<EvidenceTimestamp>(&json).unwrap(),
+        leap
     );
 }

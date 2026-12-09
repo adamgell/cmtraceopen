@@ -85,7 +85,8 @@ fn analyze_dsregcmd_blocking(
     // (issue #627).
     let evidence = bundle_path.map(load_bundle_evidence).unwrap_or_default();
 
-    let result = crate::dsregcmd::analyze_text_with_evidence(input, evidence, chrono::Utc::now())?;
+    let result =
+        crate::dsregcmd::analyze_text_with_evidence(input, evidence, jiff::Timestamp::now())?;
 
     log::info!(
         "event=dsregcmd_analysis_complete diagnostics_count={} join_type={:?}",
@@ -1681,7 +1682,7 @@ mod tests {
             std::fs::write(registry_dir.join("enrollments.reg"), export).expect("write export");
             let evidence =
                 super::load_bundle_evidence(temp_dir.path().to_str().expect("utf8 path"));
-            crate::dsregcmd::analyze_text_with_evidence(status, evidence, chrono::Utc::now())
+            crate::dsregcmd::analyze_text_with_evidence(status, evidence, jiff::Timestamp::now())
                 .expect("analysis succeeds")
         };
         let missing = |result: &crate::dsregcmd::DsregcmdAnalysisResult| {
@@ -1738,7 +1739,7 @@ mod tests {
             let _ = unreadable;
             let evidence =
                 super::load_bundle_evidence(temp_dir.path().to_str().expect("utf8 path"));
-            crate::dsregcmd::analyze_text_with_evidence(status, evidence, chrono::Utc::now())
+            crate::dsregcmd::analyze_text_with_evidence(status, evidence, jiff::Timestamp::now())
                 .expect("analysis succeeds")
         };
         let missing = |result: &crate::dsregcmd::DsregcmdAnalysisResult| {
