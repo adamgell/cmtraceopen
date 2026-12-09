@@ -889,6 +889,97 @@ describe("EventLogWorkspace fixtures", () => {
     expect(screen.getAllByText("Application").length).toBeGreaterThan(0);
   });
 
+  it("keeps a counted Security lane after a retained partial read and a failed retry", async () => {
+    seedFixtureEvents();
+    useEvtxStore.setState({
+      records: [],
+      channels: [{ name: "Security", eventCount: 1, sourceType: "live" }],
+      selectedChannels: new Set(["Security"]),
+      loadedChannels: new Set<string>(),
+    });
+    const record = {
+      ...fixtureRecord(),
+      channel: "Security",
+      provider: "Microsoft-Windows-Security-Auditing",
+      eventId: 4624,
+      level: "Information",
+      message: "Successful logon",
+      eventData: [],
+      rawXml: "",
+      sourceLabel: "Live",
+    };
+    const latestFailure = {
+      source: "Security",
+      kind: "accessDenied",
+      reason: "Access is denied.",
+      unreadChannel: "Security",
+    };
+    let attempt = 0;
+    invoke.mockImplementation(async (command: string, args: { requestId: string; channels: string[] }) => {
+      if (command === "load_markers") return null;
+      if (command !== "evtx_query_channels") return undefined;
+      expect(args.channels).toEqual(["Security"]);
+      const { requestId } = args;
+      const channel = "Security";
+      const firstRead = ++attempt === 1;
+      const count = firstRead ? 1 : 0;
+      if (firstRead) {
+        listeners.get("evtx-record-batch")?.({
+          payload: { requestId, channel, sequence: 0, records: [record] },
+        });
+      }
+      listeners.get("evtx-record-stream-complete")?.({
+        payload: { requestId, channel, sequenceCount: count, totalRecords: count },
+      });
+      return {
+        records: [],
+        channels: [{ name: channel, eventCount: count, sourceType: "live" }],
+        totalRecords: count,
+        parseErrors: firstRead ? 0 : 1,
+        errorMessages: [],
+        coverageGaps: firstRead
+          ? [{ source: channel, kind: "cancelled", reason: "operator stopped the load" }]
+          : [latestFailure],
+      };
+    });
+
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: "Load 1" }));
+    const retry = await screen.findByRole("button", { name: "Load 1" });
+    expect(useEvtxStore.getState().records).toEqual([expect.objectContaining(record)]);
+    expect(useEvtxStore.getState().loadedChannels.has("Security")).toBe(false);
+    const [retained] = useEvtxStore.getState().records;
+
+    fireEvent.click(retry);
+    await screen.findByText("Security: Access is denied.");
+    expect(attempt).toBe(2);
+    expect(useEvtxStore.getState().records).toHaveLength(1);
+    expect(useEvtxStore.getState().records[0]).toBe(retained);
+    expect(useEvtxStore.getState().coverageDetails).toContainEqual(latestFailure);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
+    const figure = await screen.findByRole("figure", { name: /^Events by provider / });
+    fireEvent.click(within(figure).getByRole("combobox", { name: "Lanes" }));
+    fireEvent.click(screen.getByRole("option", { name: "Channel" }));
+    const lanes = within(within(figure).getByRole("list", { name: "Lanes" })).getAllByRole("listitem");
+    expect(lanes).toHaveLength(1);
+    expect(lanes[0]).toHaveTextContent("Security");
+    expect(lanes[0]).toHaveTextContent("1 event");
+    expect(within(figure).queryByRole("list", { name: "Unread channels" })).not.toBeInTheDocument();
+    const retryNote = `The latest read of Security failed. Previously read events are still available. ${latestFailure.reason}`;
+    const readFailures = () => within(figure).getByRole("list", { name: "Channel read failures" });
+    const scroller = figure.querySelector("[data-evtx-swimlane-scroller]");
+    expect(scroller).toContainElement(readFailures());
+    expect(readFailures()).toHaveTextContent(retryNote);
+
+    act(() => useEvtxStore.getState().setFilterSearch("no-matching-security-record"));
+    await waitFor(() => expect(within(figure).queryByRole("list", { name: "Lanes" })).not.toBeInTheDocument());
+    expect(within(figure).queryByRole("list", { name: "Unread channels" })).not.toBeInTheDocument();
+    expect(scroller).toContainElement(readFailures());
+    expect(readFailures()).toBeVisible();
+    expect(readFailures()).toHaveTextContent(retryNote);
+  });
+
   it("keeps a later source load error visible while prior events remain loaded", () => {
     seedFixtureEvents();
     render(<EventLogWorkspace />);

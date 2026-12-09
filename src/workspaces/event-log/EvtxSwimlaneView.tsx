@@ -167,7 +167,7 @@ const useStyles = makeStyles({
     overflow: "hidden",
   },
   text: { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" },
-  unreadLanes: { margin: 0, padding: 0, listStyleType: "none" },
+  channelStatusList: { margin: 0, padding: 0, listStyleType: "none" },
   unreadLane: {
     display: "grid",
     gridTemplateColumns: `${LABEL_WIDTH_PX}px minmax(0, 1fr)`,
@@ -462,17 +462,30 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
     [legacyGaps, tailGaps, structuredGaps],
   );
 
-  const unreadChannels = useMemo(() => {
-    const unread = new Map<string, Set<string>>();
-    if (field !== "channel" || sourceMode !== "live" || loading) return unread;
+  const storeRecords = useEvtxStore((s) => s.records);
+  const { unreadChannels, failedChannelReads } = useMemo(() => {
+    const unreadChannels = new Map<string, Set<string>>();
+    const failedChannelReads = new Map<string, Set<string>>();
+    const channelReadStatus = { unreadChannels, failedChannelReads };
+    if (field !== "channel" || sourceMode !== "live" || loading) return channelReadStatus;
     for (const { unreadChannel, reason } of structuredGaps) {
       if (unreadChannel === undefined || !selectedChannels.has(unreadChannel)) continue;
-      const reasons = unread.get(unreadChannel) ?? new Set<string>();
+      const reasons = unreadChannels.get(unreadChannel) ?? new Set<string>();
       reasons.add(reason);
-      unread.set(unreadChannel, reasons);
+      unreadChannels.set(unreadChannel, reasons);
     }
-    return unread;
-  }, [field, loading, selectedChannels, sourceMode, structuredGaps]);
+    if (unreadChannels.size === 0) return channelReadStatus;
+
+    // Retained records still count as read when filters or the chart leave them out.
+    for (const { channel } of storeRecords) {
+      const reasons = unreadChannels.get(channel);
+      if (reasons === undefined) continue;
+      unreadChannels.delete(channel);
+      failedChannelReads.set(channel, reasons);
+      if (unreadChannels.size === 0) break;
+    }
+    return channelReadStatus;
+  }, [field, loading, selectedChannels, sourceMode, storeRecords, structuredGaps]);
 
   const fontSize = metrics.fontSize;
   const laneHeight = laneHeightFor(fontSize);
@@ -524,7 +537,6 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   }, [plan, colors, forced, schemeWhileForced]);
 
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
-  const storeRecords = useEvtxStore((s) => s.records);
   const descriptionId = useId();
   const laneCount = view.lanes.length;
   const laneIndex = (() => {
@@ -917,7 +929,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
           </div>
         </div>
         {unreadChannels.size > 0 && (
-          <ul aria-label="Unread channels" className={styles.unreadLanes}>
+          <ul aria-label="Unread channels" className={styles.channelStatusList}>
             {[...unreadChannels].map(([channel, reasons]) => (
               <li key={channel} className={styles.unreadLane} style={{ minHeight: `${laneHeight}px` }}>
                 <span className={styles.unreadName} style={{ fontSize: `${namePx}px` }}>
@@ -926,6 +938,25 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
                 <span className={styles.unreadReason} style={{ fontSize: `${countPx}px`, color: TEXT_COLOR }}>
                   <strong>Not read</strong>{": "}{[...reasons].join(" ")}
                 </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {failedChannelReads.size > 0 && (
+          <ul
+            role="list"
+            aria-label="Channel read failures"
+            className={styles.channelStatusList}
+            style={{
+              fontSize: `${smallPx}px`,
+              lineHeight: `${captionLine}px`,
+              color: TEXT_COLOR,
+              overflowWrap: "anywhere",
+            }}
+          >
+            {[...failedChannelReads].map(([channel, reasons]) => (
+              <li key={channel}>
+                {`The latest read of ${channel} failed. Previously read events are still available. ${[...reasons].join(" ")}`}
               </li>
             ))}
           </ul>
