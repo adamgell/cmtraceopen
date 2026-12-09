@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 /// predicate.
 #[cfg(all(feature = "event-log", any(target_os = "windows", test)))]
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(feature = "esp-diagnostics", feature = "event-log"))]
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -26,13 +27,15 @@ use crate::sccm::collector::SccmAdvancedCapabilityStore;
 use crate::timeline::store::Timeline;
 use crate::watcher::tail::{InitialLogicalRecord, TailSession};
 
+const MAX_SAFE_WATCH_EPOCH: u64 = 9_007_199_254_740_991;
+
 #[allow(dead_code)]
 /// Represents a currently open log file.
 pub struct OpenFile {
     pub firewall: Option<crate::watcher::firewall::FirewallOwner>,
     pub path: PathBuf,
     pub parser_selection: ResolvedParser,
-    /// One-shot, bounded handoff from initial parsing to the first tail session.
+    /// Bounded continuation metadata from this parse.
     pub initial_logical_record: Option<InitialLogicalRecord>,
     /// Current byte offset for tail tracking
     pub byte_offset: u64,
@@ -64,11 +67,34 @@ pub(crate) struct EventLogQueryCancel {
     pub in_flight: AtomicUsize,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum TailSessionLease {
+    Ordinary(u64),
+    Firewall(crate::watcher::firewall::FirewallControlToken),
+}
+
+impl TailSessionLease {
+    pub(crate) fn epoch(&self) -> u64 {
+        match self {
+            Self::Ordinary(epoch) => *epoch,
+            Self::Firewall(control) => control.watch_epoch,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TailSessionSlot {
+    pub(crate) watch_high_water: u64,
+    pub(crate) active: Option<(TailSessionLease, TailSession)>,
+}
+
 /// Application-wide managed state.
 pub struct AppState {
+    /// Stateful firewall sources. Ordinary parse seeds travel with their results.
     pub open_files: Mutex<HashMap<PathBuf, OpenFile>>,
-    /// Active tail-watching sessions keyed by file path
-    pub tail_sessions: Mutex<HashMap<PathBuf, TailSession>>,
+    /// Workers and watcher epoch watermarks keyed by file path.
+    pub(crate) tail_sessions: Mutex<HashMap<PathBuf, TailSessionSlot>>,
+    tail_watch_epoch: AtomicU64,
     /// File paths passed as CLI arguments at startup via OS file association.
     /// Consumed (cleared) on first retrieval so they are only processed once.
     pub initial_file_paths: Mutex<Vec<String>>,
@@ -127,6 +153,19 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn allocate_tail_watch_epoch(&self) -> Result<u64, crate::error::AppError> {
+        self.tail_watch_epoch
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                (last < MAX_SAFE_WATCH_EPOCH).then_some(last + 1)
+            })
+            .map(|last| last + 1)
+            .map_err(|_| crate::error::AppError::State("Tail watcher epoch exhausted".into()))
+    }
+
+    pub(crate) fn issued_tail_watch_epoch(&self, epoch: u64) -> bool {
+        (1..=self.tail_watch_epoch.load(Ordering::Relaxed)).contains(&epoch)
+    }
+
     pub fn new(initial_file_paths: Vec<String>) -> Self {
         Self::with_initial_launch(initial_file_paths, None, None)
     }
@@ -139,6 +178,7 @@ impl AppState {
         Self {
             open_files: Mutex::new(HashMap::new()),
             tail_sessions: Mutex::new(HashMap::new()),
+            tail_watch_epoch: AtomicU64::new(0),
             initial_file_paths: Mutex::new(initial_file_paths),
             initial_workspace: Mutex::new(initial_workspace),
             initial_elevation_restore: Mutex::new(initial_elevation_restore),

@@ -8,10 +8,19 @@ All notable changes to this project will be documented in this file.
 
 - Removed Chrono from the Rust lockfile by limiting Tauri's serde_with dependency to its macros.
 - Updated the EVTX reader, ZIP archive reader, bundled SQLite library, and dependencies for cookies, JSON, and URLs to address security advisories.
+- Updated Tokio to 1.54.1 for [RUSTSEC-2026-0384](https://rustsec.org/advisories/RUSTSEC-2026-0384).
 
 ### Changed
 
 - Migrated first-party Rust timestamps to Jiff. Parser consumers using typed timestamps should update their imports and constructors.
+
+### Fixed
+
+- **Tailing around comparisons**: The source keeps tailing while the comparison stays fixed. Closing the comparison shows the latest source rows and retains the source selection if the row is still present. Delayed updates from retired watchers are discarded.
+
+- **Merged tabs update live**: A tab made with Merge tabs now tails every one of its source files, starting where each file's tab had read to, and slots new lines into time order without re-sorting the whole timeline. Previously it was a snapshot of the moment it was created and kept tailing only the file that had been open. Pause, close, truncation/rotation and multi-line record amendments apply per source, and a source hidden in the merge legend keeps accumulating lines. Windows Firewall sources in a merged tab remain a snapshot.
+
+- **Untimestamped lines in merged tabs**: Lines with no timestamp of their own, such as stack-trace frames in timestamped text logs, now stay under the record above them in the same file instead of collecting at the end of the merged timeline. Their Date/Time column stays empty. Files with no timestamps at all are still placed after every timestamped entry, and correlated-entry lookup accounts for the new ordering.
 
 ## [1.6.3] - 2026-10-20
 

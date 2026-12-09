@@ -8,7 +8,6 @@ import type {
   FolderListingResult,
   KnownSourceMetadata,
   LogEntry,
-  LogFormat,
   LogSource,
   ParseResult,
   ParserKind,
@@ -636,6 +635,7 @@ function isParseResultResponse(value: unknown): value is ParseResult {
     isFiniteCommandNumber(value.fileSize) &&
     isNullableCommandNumber(value.modifiedUnixMs) &&
     isFiniteCommandNumber(value.byteOffset) &&
+    (value.ordinaryTailSeed === undefined || typeof value.ordinaryTailSeed === "string") &&
     isFirewallSourceMetadata(value)
   );
 }
@@ -1079,6 +1079,7 @@ function decodeAggregateParseResult(
           isFiniteCommandNumber(file.parseErrors) &&
           isFiniteCommandNumber(file.fileSize) &&
           isFiniteCommandNumber(file.byteOffset) &&
+          (file.ordinaryTailSeed === undefined || typeof file.ordinaryTailSeed === "string") &&
           isFirewallSourceMetadata(file),
       ),
   });
@@ -2465,34 +2466,38 @@ export async function openLogSourceFolderAggregate(
   );
 }
 
+export type TailWatchControl = FirewallControlToken | number;
+export type TailWatchStart =
+  | { firewallControl: FirewallControlToken }
+  | { ordinaryWatchEpoch: number; ordinaryTailSeed: string };
+
+export async function allocateTailWatchEpoch(): Promise<number> {
+  return invokeCommand("allocate_tail_watch_epoch");
+}
+
+function tailWatchArgs(control: TailWatchControl) {
+  return typeof control === "number"
+    ? { ordinaryWatchEpoch: control }
+    : { firewallControl: control };
+}
+
 export async function startTail(
   path: string,
-  format: LogFormat,
-  byteOffset: number,
-  nextId: number,
-  nextLine: number,
-  firewallControl?: FirewallControlToken,
+  start: TailWatchStart,
 ): Promise<void> {
-  return invokeCommand("start_tail", {
-    path,
-    format,
-    byteOffset,
-    nextId,
-    nextLine,
-    ...(firewallControl ? { firewallControl } : {}),
-  });
+  return invokeCommand("start_tail", { path, ...start });
 }
 
-export async function stopTail(path: string, firewallControl?: FirewallControlToken): Promise<void> {
-  return invokeCommand("stop_tail", { path, ...(firewallControl ? { firewallControl } : {}) });
+export async function stopTail(path: string, control: TailWatchControl): Promise<void> {
+  return invokeCommand("stop_tail", { path, ...tailWatchArgs(control) });
 }
 
-export async function pauseTail(path: string, firewallControl?: FirewallControlToken): Promise<void> {
-  return invokeCommand("pause_tail", { path, ...(firewallControl ? { firewallControl } : {}) });
+export async function pauseTail(path: string, control: TailWatchControl): Promise<void> {
+  return invokeCommand("pause_tail", { path, ...tailWatchArgs(control) });
 }
 
-export async function resumeTail(path: string, firewallControl?: FirewallControlToken): Promise<void> {
-  return invokeCommand("resume_tail", { path, ...(firewallControl ? { firewallControl } : {}) });
+export async function resumeTail(path: string, control: TailWatchControl): Promise<void> {
+  return invokeCommand("resume_tail", { path, ...tailWatchArgs(control) });
 }
 
 export async function analyzeIntuneLogs(
@@ -3302,6 +3307,10 @@ const COMMAND_DECODERS = {
       filePatterns: isStringArray,
     }),
   open_log_folder_aggregate: decodeAggregateParseResult,
+  allocate_tail_watch_epoch: (value: unknown, commandName: string) =>
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0
+      ? value
+      : invalidCommandResponse(commandName),
   start_tail: decodeUnitResponse,
   stop_tail: decodeUnitResponse,
   pause_tail: decodeUnitResponse,

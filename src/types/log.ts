@@ -201,10 +201,19 @@ export interface FirewallRecord {
 export interface LogEntry {
   firewall?: FirewallRecord | null;
   id: number;
+  /** Parser record number within the current generation of the source file. */
+  sourceRecordId?: number;
   lineNumber: number;
   message: string;
   component: string | null;
   timestamp: number | null;
+  /**
+   * Set only by `mergeEntries`: the time this entry sorts at in a merged view.
+   * Equals `timestamp`, or for an untimestamped line, the timestamp of the
+   * nearest timestamped line in the same file (so a stack-trace line stays
+   * with its record). Null when the whole file has no timestamps.
+   */
+  mergeTimestamp?: number | null;
   timestampDisplay: string | null;
   severity: Severity;
   thread: number | null;
@@ -274,6 +283,8 @@ export interface FirewallSourceMetadata {
 }
 
 export interface ParseResult extends FirewallSourceMetadata {
+  /** Native watch state from this parse. The viewer carries it unchanged. */
+  ordinaryTailSeed?: string;
   entries: LogEntry[];
   formatDetected: LogFormat;
   parserSelection: ParserSelectionInfo;
@@ -291,6 +302,7 @@ export interface ParseResult extends FirewallSourceMetadata {
 }
 
 export interface AggregateParsedFileResult extends FirewallSourceMetadata {
+  ordinaryTailSeed?: string;
   filePath: string;
   totalLines: number;
   parseErrors: number;
@@ -334,6 +346,7 @@ export interface TailEntryAmendment {
 
 /** Payload emitted by the Rust tail watcher */
 export interface TailPayload {
+  ordinaryWatchEpoch?: number;
   firewallControl?: FirewallControlToken;
   firewallReplacements?: FirewallRowReplacement[];
   firewallCoverage?: FirewallCoverage;
