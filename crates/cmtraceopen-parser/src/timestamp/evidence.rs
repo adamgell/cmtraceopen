@@ -36,6 +36,11 @@ impl EvidenceTimestamp {
         self.leap_second
     }
 
+    /// Project the recorded second onto the millisecond wire format.
+    pub fn epoch_millis(self) -> i64 {
+        super::epoch_millis(self.instant) + i64::from(self.leap_second) * 1_000
+    }
+
     /// Preserve the elapsed durations historically computed from UTC calendar
     /// dates and time-of-day values, including a leap at either endpoint.
     pub fn duration_since(self, start: Self) -> SignedDuration {

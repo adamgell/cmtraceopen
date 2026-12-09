@@ -51,6 +51,21 @@ pub fn parse_rfc3339_with_leap(input: &str) -> Result<(Timestamp, bool), &'stati
     parse_offset_timestamp(input, false)
 }
 
+/// Make a parsing copy when a recorded fraction exceeds nanosecond precision.
+pub(crate) fn truncate_fraction_to_nanoseconds(input: &str) -> std::borrow::Cow<'_, str> {
+    let mut normalized = std::borrow::Cow::Borrowed(input);
+    if let Some((whole, tail)) = input.split_once('.') {
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 9 {
+            let start = whole.len() + 1;
+            normalized
+                .to_mut()
+                .replace_range(start + 9..start + digits, "");
+        }
+    }
+    normalized
+}
+
 /// Read a normalized field, including a signed UTC year emitted by our formatter.
 pub(crate) fn parse_normalized_utc_with_leap(
     input: &str,
@@ -66,7 +81,7 @@ fn parse_offset_timestamp(
         Regex::new(concat!(
             r"\A(?P<negative_year>-)?(?P<year>[0-9]{4})-[0-9]{2}-[0-9]{2}",
             r"(?P<separator>[Tt ])[0-9]{2}:[0-9]{2}:(?P<second>[0-9]{2})",
-            r"(?:\.(?P<fraction>[0-9]+))?(?:[Zz]|[+\-\x{2212}](?:[01][0-9]|2[0-3]):[0-5][0-9])\z"
+            r"(?:\.[0-9]+)?(?:[Zz]|[+\-\x{2212}](?:[01][0-9]|2[0-3]):[0-5][0-9])\z"
         ))
         .expect("valid offset timestamp syntax")
     });
@@ -82,15 +97,7 @@ fn parse_offset_timestamp(
         return Err(INVALID);
     }
     let leap = &captures["second"] == "60";
-    let mut normalized = std::borrow::Cow::Borrowed(input);
-    if let Some(fraction) = captures
-        .name("fraction")
-        .filter(|fraction| fraction.len() > 9)
-    {
-        normalized
-            .to_mut()
-            .replace_range(fraction.start() + 9..fraction.end(), "");
-    }
+    let mut normalized = truncate_fraction_to_nanoseconds(input);
     if let Some(index) = normalized.find('\u{2212}') {
         normalized
             .to_mut()

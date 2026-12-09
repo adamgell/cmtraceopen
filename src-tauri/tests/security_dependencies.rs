@@ -84,6 +84,39 @@ fn security_lockfile_has_no_chrono() {
 }
 
 #[test]
+fn tauri_loads_a_capability_with_an_implicit_nested_toml_table() {
+    use tauri::utils::acl::capability::CapabilityFile;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("nested-capability.toml");
+    std::fs::write(
+        &path,
+        r#"identifier = "nested-capability"
+windows = ["main"]
+
+[[permissions]]
+identifier = "core:default"
+
+[[permissions.allow]]
+[permissions.allow.options.metadata.nested]
+label = "example"
+
+[permissions.allow.options]
+metadata.enabled = false
+"#,
+    )
+    .unwrap();
+
+    let CapabilityFile::Capability(capability) =
+        CapabilityFile::load(&path).expect("the implicit TOML table can be extended")
+    else {
+        panic!("expected one loaded capability");
+    };
+    assert_eq!(capability.identifier, "nested-capability");
+    assert_eq!(capability.permissions.len(), 1);
+}
+
+#[test]
 fn linux_single_instance_uses_the_maintained_zbus_family() {
     let versions = locked_versions("zbus");
     assert!(!versions.is_empty(), "Linux single-instance requires D-Bus");

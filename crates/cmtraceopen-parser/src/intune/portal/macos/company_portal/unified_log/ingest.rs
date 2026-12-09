@@ -732,14 +732,24 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
         return PortalTimestamp::unspecified();
     }
 
-    for format in ["%Y-%m-%d %H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%.f%z"] {
-        // Portal offsets have minute precision. Jiff also parses seconds,
-        // which the reported offset and UTC leap marker cannot represent.
-        if let Some(parsed) = Zoned::strptime(format, trimmed)
-            .ok()
-            .filter(|parsed| parsed.offset().seconds() % 60 == 0)
-        {
-            return from_offset_datetime(raw, parsed);
+    let parsing_text = crate::timestamp::truncate_fraction_to_nanoseconds(trimmed);
+    let has_minute_offset =
+        trimmed
+            .rsplit_once(['+', '-', '\u{2212}'])
+            .is_some_and(|(_, offset)| match offset.as_bytes() {
+                [h1, h2, m1, m2] | [h1, h2, b':', m1, m2] => {
+                    [h1, h2, m1, m2].into_iter().all(u8::is_ascii_digit)
+                }
+                _ => false,
+            });
+    if has_minute_offset {
+        for format in ["%Y-%m-%d %H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%.f%z"] {
+            if let Some(parsed) = Zoned::strptime(format, parsing_text.as_ref())
+                .ok()
+                .filter(|parsed| parsed.offset().seconds().unsigned_abs() < 24 * 60 * 60)
+            {
+                return from_offset_datetime(raw, parsed);
+            }
         }
     }
 
@@ -748,7 +758,7 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
     }
 
     for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
-        if DateTime::strptime(format, trimmed).is_ok() {
+        if DateTime::strptime(format, parsing_text.as_ref()).is_ok() {
             return PortalTimestamp {
                 raw_text: raw.to_string(),
                 original_offset: None,
