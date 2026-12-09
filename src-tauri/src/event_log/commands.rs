@@ -141,7 +141,16 @@ fn scan_enabled_state(scan: &super::live::ChannelScan) -> ChannelEnabledState {
 
 #[cfg(any(target_os = "windows", test))]
 impl QueryAggregation {
-    fn absorb_scan(&mut self, coverage_source: &str, scan: super::live::ChannelScan) {
+    fn absorb_scan(
+        &mut self,
+        channel: &str,
+        coverage_source: &str,
+        scan: super::live::ChannelScan,
+    ) {
+        // Record-conversion gaps also account for reads that produced no usable records.
+        let entirely_unread = scan.delivered == 0
+            && !scan.cancelled
+            && scan.gaps.iter().all(|gap| gap.read_failure_path.is_some());
         self.parse_errors = self.parse_errors.saturating_add(scan.gaps.len() as u32);
         self.error_messages
             .extend(scan.gaps.iter().map(|gap| gap.message.clone()));
@@ -151,7 +160,16 @@ impl QueryAggregation {
                 .strip_prefix(&format!("{coverage_source}: "))
                 .unwrap_or(&gap.message)
                 .to_string();
-            EvtxCoverageGap::new(coverage_source.to_string(), gap.kind, reason)
+            let mut coverage = EvtxCoverageGap::new(coverage_source, gap.kind, reason);
+            if entirely_unread
+                && gap
+                    .read_failure_path
+                    .as_deref()
+                    .is_some_and(|path| path.eq_ignore_ascii_case(coverage_source))
+            {
+                coverage.unread_channel = Some(channel.to_string());
+            }
+            coverage
         }));
         self.error_messages.extend(
             scan.provider_gaps
@@ -182,17 +200,18 @@ impl QueryAggregation {
     /// reports, so a channel the service refused reads as access denied rather than as broken.
     fn absorb_failure(
         &mut self,
+        channel: &str,
         coverage_source: &str,
         failure: super::query_failure::ChannelQueryError,
     ) {
         let kind = failure.coverage_kind();
         self.error_messages
             .push(format!("{coverage_source}: {}", failure.message));
-        self.coverage_gaps.push(EvtxCoverageGap::new(
-            coverage_source.to_string(),
-            kind,
-            failure.message,
-        ));
+        let mut coverage = EvtxCoverageGap::new(coverage_source, kind, failure.message);
+        if failure.code.is_some() {
+            coverage.unread_channel = Some(channel.to_string());
+        }
+        self.coverage_gaps.push(coverage);
         self.parse_errors = self.parse_errors.saturating_add(1);
     }
 }
@@ -453,7 +472,7 @@ async fn query_channels_impl(
                             enabled_state: scan_enabled_state(&scan),
                         });
                         streamed += scan.delivered;
-                        aggregation.absorb_scan(&coverage_source, scan);
+                        aggregation.absorb_scan(&channel, &coverage_source, scan);
                     }
                     Err(error) => {
                         log::warn!(
@@ -461,7 +480,7 @@ async fn query_channels_impl(
                             channel,
                             error
                         );
-                        aggregation.absorb_failure(&coverage_source, error);
+                        aggregation.absorb_failure(&channel, &coverage_source, error);
                         channel_infos.push(EvtxChannelInfo {
                             name: channel,
                             event_count: 0,
@@ -1543,6 +1562,7 @@ mod tests {
         let mut aggregation = super::QueryAggregation::default();
         aggregation.absorb_scan(
             "Security",
+            "Security",
             super::super::live::ChannelScan {
                 records: vec![record],
                 delivered: 42,
@@ -1583,6 +1603,7 @@ mod tests {
         );
         let mut aggregation = super::QueryAggregation::default();
         aggregation.absorb_scan(
+            "ForwardedEvents",
             "remote-host/ForwardedEvents",
             super::super::live::ChannelScan {
                 records: vec![record],
@@ -1606,6 +1627,7 @@ mod tests {
         );
 
         aggregation.absorb_scan(
+            "ForwardedEvents",
             "remote-host/ForwardedEvents",
             super::super::live::ChannelScan {
                 records: Vec::new(),
@@ -1657,7 +1679,7 @@ mod tests {
             ]),
         );
         let mut aggregation = super::QueryAggregation::default();
-        aggregation.absorb_scan(coverage_source, scan);
+        aggregation.absorb_scan(coverage_source, coverage_source, scan);
         aggregation
     }
 
@@ -1734,6 +1756,7 @@ mod tests {
             let mut aggregation = super::QueryAggregation::default();
             aggregation.absorb_failure(
                 "Security",
+                "Security",
                 super::super::query_failure::ChannelQueryError::win32(
                     code,
                     "EvtQuery(Security): Access is denied.".to_string(),
@@ -1769,16 +1792,13 @@ mod tests {
             ),
         ] {
             let mut aggregation = super::QueryAggregation::default();
-            aggregation.absorb_failure("Missing", failure.clone());
+            aggregation.absorb_failure("Missing", "Missing", failure.clone());
 
-            assert_eq!(
-                aggregation.coverage_gaps,
-                vec![super::super::models::EvtxCoverageGap::new(
-                    "Missing",
-                    super::super::models::EvtxCoverageGapKind::File,
-                    failure.message.clone(),
-                )]
-            );
+            let gap = &aggregation.coverage_gaps[0];
+            assert_eq!(gap.source, "Missing");
+            assert_eq!(gap.kind, super::super::models::EvtxCoverageGapKind::File);
+            assert_eq!(gap.reason, failure.message);
+            assert_eq!(gap.unread_channel.is_some(), failure.code.is_some());
             assert_eq!(
                 aggregation.error_messages,
                 vec![format!("Missing: {}", failure.message)]
@@ -1824,9 +1844,83 @@ mod tests {
     }
 
     #[test]
+    fn native_read_failure_names_only_the_unread_channel() {
+        use super::super::live::{decode_query_path_status_list, QueryStatusInspection, ScanGap};
+        use super::super::query_failure::ChannelQueryError;
+
+        let source = "HOST-A/Microsoft-Windows-Example/Operational";
+        let channel = "Microsoft-Windows-Example/Operational";
+        let mut unread = scan_with(0, Vec::new());
+        let statuses = decode_query_path_status_list(
+            vec![
+                "HOST-B/Microsoft-Windows-Example/Operational".to_string(),
+                channel.to_string(),
+            ],
+            vec![5, 15007],
+            source,
+            Some("HOST-A"),
+        )
+        .unwrap();
+        assert!(decode_query_path_status_list(
+            vec![String::new()],
+            vec![5],
+            source,
+            Some("HOST-A")
+        )
+        .is_err());
+        super::super::live::append_query_status_gaps(
+            &mut unread,
+            &QueryStatusInspection::Available(statuses),
+        );
+        let mut aggregation = super::QueryAggregation::default();
+        aggregation.absorb_scan(channel, source, unread);
+        assert_eq!(aggregation.coverage_gaps[0].unread_channel, None);
+        assert_eq!(
+            aggregation.coverage_gaps[1].unread_channel.as_deref(),
+            Some(channel)
+        );
+        assert_eq!(
+            serde_json::to_value(&aggregation.coverage_gaps[1]).unwrap()["unreadChannel"],
+            channel
+        );
+
+        let reason = format!("{source}: The Event Log service stopped reading");
+        let scan = scan_with(
+            1,
+            vec![ScanGap::read_stopped(
+                ChannelQueryError::win32(5, reason),
+                source,
+            )],
+        );
+        aggregation.absorb_scan(channel, source, scan);
+        assert_eq!(aggregation.coverage_gaps[2].unread_channel, None);
+
+        aggregation.absorb_failure(
+            channel,
+            source,
+            ChannelQueryError::win32(15007, "channel not found".to_string()),
+        );
+        assert_eq!(
+            aggregation.coverage_gaps[3].unread_channel.as_deref(),
+            Some(channel)
+        );
+        aggregation.absorb_failure(
+            channel,
+            source,
+            ChannelQueryError::from("batch emit failed".to_string()),
+        );
+        assert_eq!(aggregation.coverage_gaps[4].unread_channel, None);
+        assert!(serde_json::to_value(&aggregation.coverage_gaps[4])
+            .unwrap()
+            .get("unreadChannel")
+            .is_none());
+    }
+
+    #[test]
     fn a_channel_that_was_read_is_enabled() {
         let refused_partway = super::super::live::ScanGap {
             kind: super::super::models::EvtxCoverageGapKind::AccessDenied,
+            read_failure_path: Some("Security".to_string()),
             message: "Security: stopped after 3 events, the channel could not be read further"
                 .to_string(),
         };
@@ -1866,7 +1960,7 @@ mod tests {
             &super::super::live::QueryStatusInspection::Available(statuses),
         );
         let mut aggregation = super::QueryAggregation::default();
-        aggregation.absorb_scan("HOST-A/Security", scan);
+        aggregation.absorb_scan("Security", "HOST-A/Security", scan);
 
         assert_eq!(aggregation.coverage_gaps.len(), 1);
         let gap = &aggregation.coverage_gaps[0];
@@ -1914,17 +2008,19 @@ mod tests {
             );
             assert_eq!(failure.code, Some(code));
             let mut aggregation = super::QueryAggregation::default();
-            aggregation.absorb_failure("Security", failure);
+            aggregation.absorb_failure("Security", "Security", failure);
             assert_eq!(
                 aggregation.coverage_gaps[0].kind, unqueried_kind,
                 "code {code}"
             );
 
-            let stopped =
-                super::super::live::ScanGap::read_stopped(super::super::live::channel_query_error(
+            let stopped = super::super::live::ScanGap::read_stopped(
+                super::super::live::channel_query_error(
                     &error,
                     "Security: stopped after 3 events".to_string(),
-                ));
+                ),
+                "Security",
+            );
             assert_eq!(stopped.kind, stopped_kind, "code {code}");
         }
     }

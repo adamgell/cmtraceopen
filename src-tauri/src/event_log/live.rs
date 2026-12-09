@@ -116,6 +116,8 @@ pub struct ChannelScan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanGap {
     pub kind: EvtxCoverageGapKind,
+    /// Exact qualified path for a failure reported by the Windows Event Log service.
+    pub read_failure_path: Option<String>,
     /// Operator-facing explanation, prefixed with the channel path it describes.
     pub message: String,
 }
@@ -125,6 +127,7 @@ impl ScanGap {
     pub fn record(message: String) -> Self {
         Self {
             kind: EvtxCoverageGapKind::Record,
+            read_failure_path: None,
             message,
         }
     }
@@ -132,11 +135,12 @@ impl ScanGap {
     /// A read the service stopped partway. A refusal reports as one; any other failure, or one
     /// without a code, is a record gap.
     #[cfg(any(target_os = "windows", test))]
-    pub fn read_stopped(failure: ChannelQueryError) -> Self {
+    pub fn read_stopped(failure: ChannelQueryError, source: &str) -> Self {
         Self {
             kind: failure.code.map_or(EvtxCoverageGapKind::Record, |code| {
                 channel_failure_kind(code, EvtxCoverageGapKind::Record)
             }),
+            read_failure_path: failure.code.map(|_| source.to_string()),
             message: failure.message,
         }
     }
@@ -165,6 +169,7 @@ pub(super) fn append_query_status_gaps(scan: &mut ChannelScan, inspection: &Quer
                     &mut scan.gaps,
                     ScanGap {
                         kind: channel_failure_kind(status.status, EvtxCoverageGapKind::Record),
+                        read_failure_path: Some(status.path.clone()),
                         message: format!(
                             "{}: the Event Log service {}",
                             status.path,
@@ -315,9 +320,15 @@ pub(super) fn decode_query_path_status_list(
             statuses.len()
         ));
     }
-    if names.is_empty() && statuses.is_empty() {
+    if names.is_empty() {
         return Err(
             "EvtGetQueryInfo returned no query paths or statuses; channel completeness is unknown"
+                .to_string(),
+        );
+    }
+    if names.iter().any(|path| path.trim().is_empty()) {
+        return Err(
+            "EvtGetQueryInfo returned an empty query path; channel completeness is unknown"
                 .to_string(),
         );
     }
@@ -390,17 +401,17 @@ fn qualify_query_status_path(
     coverage_channel: &str,
     remote_machine: Option<&str>,
 ) -> String {
-    let trimmed = path.trim();
-    let local_path = if trimmed.is_empty() {
-        coverage_channel
-    } else {
-        trimmed
-    };
-    match remote_machine {
-        Some(machine) if local_path.starts_with(&format!("{machine}/")) => local_path.to_string(),
-        Some(machine) if !local_path.contains('/') => format!("{machine}/{local_path}"),
-        _ => local_path.to_string(),
+    let path = path.trim();
+    if let Some(machine) = remote_machine {
+        let prefix = format!("{machine}/");
+        let is_requested_path = coverage_channel
+            .strip_prefix(&prefix)
+            .is_some_and(|channel| path.eq_ignore_ascii_case(channel));
+        if is_requested_path || !path.contains('/') {
+            return format!("{prefix}{path}");
+        }
     }
+    path.to_string()
 }
 
 #[cfg(target_os = "windows")]
@@ -1176,14 +1187,17 @@ fn query_channel_inner(
                     // message keeps how much of the channel was read before it.
                     push_bounded_scan_gap(
                         &mut gaps,
-                        ScanGap::read_stopped(channel_query_error(
-                            &error,
-                            format!(
-                                "{coverage_channel}: stopped after {} events, the channel could not be read further ({})",
-                                produced,
-                                format_source_error("EvtNext", &error, remote),
+                        ScanGap::read_stopped(
+                            channel_query_error(
+                                &error,
+                                format!(
+                                    "{coverage_channel}: stopped after {} events, the channel could not be read further ({})",
+                                    produced,
+                                    format_source_error("EvtNext", &error, remote),
+                                ),
                             ),
-                        )),
+                            &coverage_channel,
+                        ),
                     );
                     break;
                 }
@@ -2755,7 +2769,7 @@ mod portable_tests {
     #[test]
     fn query_status_decoder_accepts_equally_sized_name_and_status_arrays() {
         let names = QueryNameArrayBuffer::new(
-            &["Security", "", "ForwardedEvents"],
+            &["Security", "Application", "ForwardedEvents"],
             query_name_array_variant_type(),
         );
         let statuses =
@@ -3367,10 +3381,12 @@ mod portable_tests {
             vec![
                 ScanGap {
                     kind: EvtxCoverageGapKind::AccessDenied,
+                    read_failure_path: Some("Security".to_string()),
                     message: "Security: the Event Log service refused the channel query (Windows error 5: Access is denied)".to_string(),
                 },
                 ScanGap {
                     kind: EvtxCoverageGapKind::AccessDenied,
+                    read_failure_path: Some("System".to_string()),
                     message: "System: the Event Log service refused the channel query (Windows error 1314: A required privilege is not held by the client)".to_string(),
                 },
             ]
@@ -3642,6 +3658,7 @@ mod portable_tests {
         };
         let mut gaps = vec![ScanGap {
             kind: EvtxCoverageGapKind::AccessDenied,
+            read_failure_path: Some("Security".to_string()),
             message: "Security: refused".to_string(),
         }];
         for index in 1..MAX_TAIL_COVERAGE_GAPS {
@@ -3656,6 +3673,7 @@ mod portable_tests {
             &mut gaps,
             ScanGap {
                 kind: EvtxCoverageGapKind::AccessDenied,
+                read_failure_path: Some("Security".to_string()),
                 message: "overflow".to_string(),
             },
         );
@@ -3711,10 +3729,10 @@ mod portable_tests {
     #[test]
     fn a_read_stopped_by_a_refusal_reports_access_denied() {
         for code in [5, 1314] {
-            let gap = ScanGap::read_stopped(ChannelQueryError::win32(
-                code,
-                "Security: stopped after 3 events".to_string(),
-            ));
+            let gap = ScanGap::read_stopped(
+                ChannelQueryError::win32(code, "Security: stopped after 3 events".to_string()),
+                "Security",
+            );
             assert_eq!(gap.kind, EvtxCoverageGapKind::AccessDenied, "code {code}");
             assert_eq!(gap.message, "Security: stopped after 3 events");
         }
@@ -3723,7 +3741,7 @@ mod portable_tests {
             ChannelQueryError::from("Security: stopped after 3 events".to_string()),
         ] {
             assert_eq!(
-                ScanGap::read_stopped(failure).kind,
+                ScanGap::read_stopped(failure, "Security").kind,
                 EvtxCoverageGapKind::Record
             );
         }

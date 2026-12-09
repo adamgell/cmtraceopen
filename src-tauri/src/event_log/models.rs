@@ -66,6 +66,9 @@ pub struct EvtxCoverageGap {
     pub source: String,
     pub kind: EvtxCoverageGapKind,
     pub reason: String,
+    /// Requested live channel that the Event Log service could not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_channel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +89,7 @@ impl EvtxCoverageGap {
             source: source.into(),
             kind,
             reason: reason.into(),
+            unread_channel: None,
             chunk_id: None,
             event_record_id: None,
             event_record_id_text: None,
