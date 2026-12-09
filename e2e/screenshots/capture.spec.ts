@@ -215,19 +215,22 @@ test.describe("repo screenshots", () => {
     await page.goto("/");
     await dismissSplash(page);
 
-    // Readiness is a parsed grid row. The sidebar file name or an error notice
-    // that mentions the file must not satisfy it.
-    await expect(
-      page.getByRole("option").filter({ hasText: "AppEnforce" }).first(),
-    ).toBeVisible({ timeout: 15_000 });
-
-    // Select the error row so the info pane shows entry details + the recognized
-    // Windows error code. Best-effort — never fail the capture over selection.
-    try {
-      await page.getByText("0x80070643").first().click({ timeout: 3_000 });
-    } catch {
-      // No selectable error row in this data set — capture the list as-is.
+    const errorCode = "0x80070643";
+    const errorEntry = MOCK_LOG_PARSE_RESULT.entries.find((entry) =>
+      entry.message.includes(errorCode),
+    );
+    if (!errorEntry) {
+      throw new Error(`Screenshot fixture is missing the ${errorCode} entry`);
     }
+
+    const errorRow = page.getByRole("option").filter({ hasText: errorCode });
+    await expect(errorRow).toBeVisible({ timeout: 15_000 });
+    // Click the component cell so the nested error-code button does not intercept selection.
+    await errorRow.getByText("AppEnforce", { exact: true }).click();
+    await expect(errorRow).toHaveAttribute("aria-selected", "true");
+    await expect(
+      page.getByText(new RegExp(`^Line ${errorEntry.lineNumber} \\| Error \\| AppEnforce`)),
+    ).toBeVisible();
 
     await settle(page);
     await assertNoHostPaths(page);
