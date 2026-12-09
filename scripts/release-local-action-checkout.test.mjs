@@ -102,7 +102,7 @@ test("the guard detects a job that names a local action without checking out", (
 for (const [name, program, script] of [
   ["complete updater coverage", process.execPath, "../.github/scripts/updater-coverage.test.mjs"],
   ["NSIS signing sequence", process.execPath, "./nsis-signing-sequence.test.mjs"],
-  ["published stable release guard", "python3", "../.github/scripts/stable-release-guard_test.py"],
+  ["published stable release guard", "python3", "../.github/scripts/stable_release_guard_test.py"],
   ["macOS trust boundary", "python3", "./verify-macos-release_test.py"],
 ]) {
   test(name, () => {

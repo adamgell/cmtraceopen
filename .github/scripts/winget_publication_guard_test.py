@@ -87,6 +87,12 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(output, "")
                 self.assertEqual(calls, [])
 
+    def test_publication_only_checks_supported_stable_tags(self):
+        for tag in ("V1.6.2", "v01.6.2", "v1.6.2-beta", "v1.6.2+build"):
+            with self.subTest(tag=tag):
+                status, output, _, calls = self.run_guard(MANIFEST, tag=tag)
+                self.assertEqual((status, output, calls), (1, "", []))
+
     def test_unprefixed_tag_preserves_existing_version_derivation(self):
         status, output, _, calls = self.run_guard(MANIFEST, tag="1.6.2")
         self.assertEqual((status, output), (0, "already_published=true\n"))
@@ -112,6 +118,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("if: github.event_name == 'release' || inputs.submit", guard)
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", guard)
         self.assertNotIn("secrets.WINGET_PAT", guard)
+        self.assertLess(publisher.index("Validate published stable release"), publisher.index("Check existing winget version"))
         self.assertLess(publisher.index("Check existing winget version"), publisher.index("Install komac"))
         names = ("Install komac", "Derive version and URLs", "Generate manifests",
                  "Apply locale metadata", "Show patched manifest", "Submit to winget-pkgs")

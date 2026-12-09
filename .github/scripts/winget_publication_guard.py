@@ -3,8 +3,9 @@
 import json
 import os
 from pathlib import Path
-import re
 from urllib import error, parse, request
+
+from stable_release_guard import validate_tag
 
 
 class GuardError(Exception):
@@ -17,9 +18,10 @@ class NoRedirect(request.HTTPRedirectHandler):
 
 
 def already_published(tag, token):
-    version = tag.removeprefix("v")
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version):
-        raise GuardError("Expected a release version tag")
+    try:
+        version = validate_tag(tag)
+    except ValueError as failure:
+        raise GuardError(str(failure)) from failure
     if not token:
         raise GuardError("Required read-only API credential is unavailable")
     path = f"manifests/a/AdamGell/CMTraceOpen/{version}/AdamGell.CMTraceOpen.yaml"
