@@ -159,13 +159,26 @@ function selectedContextExpectations(replies: ReturnType<typeof loadEngineReplie
   const entries = (count: number) => `${count.toLocaleString("en-US")} ${count === 1 ? "entry" : "entries"}`;
   const width = `\u00b1${captured.halfWidthMs / 60_000} min`;
   return {
-    query: { startMs: captured.startMs, endMs: captured.endMs, limit: captured.limit },
+    queries: contextWindowQueries(replies, "selectedContext"),
     title: `Context ${width}`,
     // A window read whole that fits the list: every entry is a row, said as a count of the window.
     caption: `${entries(read.windowItems)} within ${width}`,
     rows,
     linkedIds: linked,
   };
+}
+
+function requestOf({ startMs, endMs, limit }: ReturnType<typeof loadEngineReplies>["timelineWindows"][number]) {
+  return { startMs, endMs, limit };
+}
+
+function contextWindowQueries(replies: ReturnType<typeof loadEngineReplies>, name: string) {
+  return [5_000, 30_000, 120_000, 300_000].map((width) => {
+    const key = width === 300_000 ? name : `${name}-${width}`;
+    const captured = replies.timelineWindows.find((entry) => entry.name === key);
+    if (captured === undefined) throw new Error(`[event-logs fixture] the "${key}" window was not captured`);
+    return requestOf(captured);
+  });
 }
 
 /** The origin id of the record a named window is centered on, read from the window's own entries. */
@@ -586,11 +599,10 @@ test.describe("event-logs screenshots", () => {
       expected.rows.filter((row) => expected.linkedIds.has(row.id)).length,
     );
 
-    // One read, of the captured window and no other: the afterEach fails a window nobody captured,
-    // and this fails an extra request for the captured one.
+    // The sparse fixture widens to five minutes, making one request at each captured width.
     await expect
       .poll(() => page.evaluate(() => window.__evtxWindowQueries ?? []))
-      .toEqual([expected.query]);
+      .toEqual(expected.queries);
     await assertNoHostPaths(page);
     await page.screenshot({
       path: outPath("event-logs-selected.png"),
@@ -603,7 +615,7 @@ test.describe("event-logs screenshots", () => {
     const correlationTab = page.getByRole("tab", { name: "Correlation", exact: true });
     await expect(correlationTab).toHaveAttribute("aria-selected", "true");
     await expect(correlationTab).toBeFocused();
-    expect(await page.evaluate(() => window.__evtxWindowQueries ?? [])).toEqual([expected.query]);
+    expect(await page.evaluate(() => window.__evtxWindowQueries ?? [])).toEqual(expected.queries);
   });
 
   test("event-logs selected record reads nothing while the Insights panel is hidden", async ({ page }) => {
@@ -656,7 +668,7 @@ test.describe("event-logs screenshots", () => {
     await expect(section.locator('[data-evtx-ctx="caption"]')).toHaveText(expected.caption);
     await expect
       .poll(() => page.evaluate(() => window.__evtxWindowQueries ?? []))
-      .toEqual([expected.query]);
+      .toEqual(expected.queries);
   });
 
   test("event-logs selected record keeps the rail's cards whole at 1440 x 700 and the pane scrolls", async ({ page }, testInfo) => {
@@ -878,10 +890,8 @@ test.describe("event-logs screenshots", () => {
 
   test("event-logs correlation dock", async ({ page }) => {
     // The dock (spec 8.12) reads the analysis session for a window of timeline items around the
-    // selected record, and the Details section reads its own +/-5 min window around it. The replayed
-    // engine holds exactly three windows (`timelineWindows` of the engine capture), and the override
-    // answers no other: the dock's default width ("dock") and the Details window ("dockContext")
-    // around the dock record, and, for the other record, its +/-5 min window ("selectedContext").
+    // selected record. Details widens its own window up to five minutes. The replay only answers
+    // windows captured from the engine for the dock and both Details selections.
     const parseResult = buildParseResult();
     const replies = loadEngineReplies();
     const capturedWindow = (name: string) => {
@@ -907,24 +917,16 @@ test.describe("event-logs screenshots", () => {
       const lanes = laneCount(capture);
       return new RegExp(` \u00b7 ${lanes} ${lanes === 1 ? "source" : "sources"}$`);
     };
-    const requestOf = (capture: ReturnType<typeof capturedWindow>) => ({
-      startMs: capture.startMs,
-      endMs: capture.endMs,
-      limit: capture.limit,
-    });
-    // The reads, named by who makes them: the dock's default +/-75 s window around the dock record,
-    // the Details section's +/-5 min window around the dock record, and the same +/-5 min window
-    // around the other record, which the Details section reads and the dock reads at its widest.
+    // Neither fixture selection has 12 entries in a smaller window, so Details reaches all widths.
     const dockRead = requestOf(dockCapture);
-    const detailsOfDock = requestOf(dockContextCapture);
+    const detailsOfDock = contextWindowQueries(replies, "dockContext");
+    const detailsOfOther = contextWindowQueries(replies, "selectedContext");
     const fiveMinutesAround = requestOf(contextCapture);
 
     const queries = () => page.evaluate(() => window.__evtxWindowQueries ?? []);
     // What the real row click does with a record (select it, show Details). The dock record lies far
     // below the fold of a virtualized list, so it is selected through the action every view calls.
-    // Showing Details also starts the Context section's read of its own +/-5 min window around the
-    // record, so a selection with the Insights panel shown makes two reads: the Details one and,
-    // while the dock is open, the dock's.
+    // Showing Details starts its reads around the selection. The open dock makes its own read.
     const select = (record: { id: number; eventId: number; eventRecordId: number }) =>
       page.evaluate(async ({ id, eventId, eventRecordId }) => {
         const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
@@ -956,8 +958,8 @@ test.describe("event-logs screenshots", () => {
         .getByRole("group", { name: `Context \u00b1${dockContextCapture.halfWidthMs / 60_000} min` }),
     ).toBeVisible({ timeout: 15_000 });
     await quiet();
-    // The dock is not mounted, so the only read is the Details section's: its +/-5 min window.
-    expect(await queries()).toEqual([detailsOfDock]);
+    // The dock is not mounted, so only the Details section makes requests.
+    expect(await queries()).toEqual(detailsOfDock);
 
     // Open it. One read, of the window the capture holds, and its lanes and chain summary draw.
     await toggle.click();
@@ -967,8 +969,8 @@ test.describe("event-logs screenshots", () => {
     await expect(dock.getByTestId("correlation-dock-summary")).toBeVisible();
     await expect(dock.getByTestId("correlation-dock-updating")).toHaveCount(0);
     await expect(open).not.toHaveAttribute("aria-disabled", "true");
-    // The dock's +/-75 s window and the Details +/-5 min window, each once.
-    expect(await queries()).toEqual([detailsOfDock, dockRead]);
+    // Opening the dock adds one request at its own width.
+    expect(await queries()).toEqual([...detailsOfDock, dockRead]);
     await assertNoHostPaths(page);
     await page.screenshot({
       path: outPath("event-logs-correlation-dock.png"),
@@ -1238,12 +1240,12 @@ test.describe("event-logs screenshots", () => {
     await select(contextRecord);
     await quiet();
     // Only the Details section read, for the new record: the collapsed dock added none.
-    expect(await queries()).toEqual([detailsOfDock, dockRead, fiveMinutesAround]);
+    expect(await queries()).toEqual([...detailsOfDock, dockRead, ...detailsOfOther]);
     await select(dockRecord);
     await dock.getByRole("button", { name: "Expand correlation" }).click();
     await expect(plot).toBeVisible();
     await quiet();
-    expect(await queries()).toEqual([detailsOfDock, dockRead, fiveMinutesAround, detailsOfDock]);
+    expect(await queries()).toEqual([...detailsOfDock, dockRead, ...detailsOfOther, ...detailsOfDock]);
 
     // Close returns focus to the toggle that opened the dock and unmounts it; a hidden dock reads
     // nothing when the selection moves.
@@ -1260,7 +1262,7 @@ test.describe("event-logs screenshots", () => {
     await page.setViewportSize(tallWindow as { width: number; height: number });
     await select(contextRecord);
     await quiet();
-    expect(await queries()).toEqual([detailsOfDock, dockRead, fiveMinutesAround, detailsOfDock, fiveMinutesAround]);
+    expect(await queries()).toEqual([...detailsOfDock, dockRead, ...detailsOfOther, ...detailsOfDock, ...detailsOfOther]);
 
     // The dock at its widest setting around the other record: the "selectedContext" window, which is
     // the one the Details section read for it. The width is set first, because opening the dock reads
@@ -1276,11 +1278,11 @@ test.describe("event-logs screenshots", () => {
     await expect(subtitle).toHaveText(sourcesAt(contextCapture));
     await expect(plot.locator("button[data-marker]")).toHaveCount(contextCapture.window.items.length);
     expect(await queries()).toEqual([
-      detailsOfDock,
+      ...detailsOfDock,
       dockRead,
-      fiveMinutesAround,
-      detailsOfDock,
-      fiveMinutesAround,
+      ...detailsOfOther,
+      ...detailsOfDock,
+      ...detailsOfOther,
       fiveMinutesAround,
     ]);
   });

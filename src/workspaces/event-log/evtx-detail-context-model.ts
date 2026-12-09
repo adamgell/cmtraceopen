@@ -76,6 +76,7 @@ import { timelineOriginId, type TimelineItem } from "./unified-timeline";
 
 /** Spec 8.13 item 7: ±5 min around the selected record. */
 export const DETAIL_CONTEXT_HALF_WIDTH_MS = 300_000;
+export const DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS = [5_000, 30_000, 120_000] as const;
 /** Spec 8.13 item 7: the 12 nearest items. */
 const DETAIL_CONTEXT_ROW_CAP = 12;
 /** The eyebrow: "Context ±5 min". */
@@ -432,21 +433,26 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   };
 }
 
-/**
- * What the Details context list shows. A window of another width than ±5 min is no read of this
- * list's request, so it is treated as none (the caption and the title say ±5 min).
- */
+/** Whether this window contains enough displayable entries to stop widening. */
+export function detailContextHasEnough(record: DetailContextInput["record"], window: DetailContextInput["window"]): boolean {
+  const facts = readWindowFacts({ record, window, counts: null, unreadSources: false });
+  return facts.kind === "read" && facts.usable.length >= DETAIL_CONTEXT_ROW_CAP;
+}
+
+/** What the Details context list shows within the five-minute search radius. */
 export function buildDetailContext(input: DetailContextInput): DetailContextModel {
-  if (input.record === null) return { kind: "none" };
-  // Under no session nothing is listed; a window of another width is no read of this list's request.
+  const { record, window: candidate } = input;
+  if (record === null) return { kind: "none" };
+  // Accept only windows the Details reader requests. The caption uses the actual width.
   const window =
     input.session !== "none" &&
-    input.window !== null &&
-    input.window.halfWidthMs === DETAIL_CONTEXT_HALF_WIDTH_MS
-      ? input.window
+    candidate !== null &&
+    (candidate.halfWidthMs === DETAIL_CONTEXT_HALF_WIDTH_MS ||
+      DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS.some((width) => width === candidate.halfWidthMs))
+      ? candidate
       : null;
   const facts = readWindowFacts({
-    record: input.record,
+    record,
     window,
     counts: input.counts,
     unreadSources: input.unreadSources,

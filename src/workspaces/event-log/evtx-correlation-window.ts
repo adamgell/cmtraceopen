@@ -33,6 +33,7 @@
  *   of a failure: a call that fails because the caller itself closed the session is not reported.
  */
 import {
+  EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
   queryEventLogAnalysisTimeline,
   queryEventLogAnalysisTimelineWindow,
   type EventLogAnalysisSessionStatus,
@@ -96,7 +97,7 @@ export interface LoadedCorrelationWindow {
   windowItems: number | null;
   /** In-window items that were not read: exact when `windowItems` is known, else null. */
   omittedItems: number | null;
-  /** Every in-window item was read. False for an unknown count, a stop and a dropped read. */
+  /** Every item in the reported interval was read, even if widening stopped at that interval. */
   complete: boolean;
   stoppedBy: WindowStopReason | null;
   error: string | null;
@@ -104,6 +105,11 @@ export interface LoadedCorrelationWindow {
   retainedBytes: number;
   /** Calls made, the window call included. */
   calls: number;
+}
+
+export interface CorrelationWindowWidening {
+  narrowHalfWidthsMs: readonly number[];
+  hasEnough: (window: LoadedCorrelationWindow) => boolean;
 }
 
 interface LoadCorrelationWindowInput {
@@ -118,6 +124,7 @@ interface LoadCorrelationWindowInput {
   /** Most bytes (as the engine serialized them) to keep. Defaults to the timeline cache bound. */
   byteBudget?: number;
   deps?: Partial<CorrelationWindowDeps>;
+  widening?: CorrelationWindowWidening;
 }
 
 /**
@@ -125,6 +132,28 @@ interface LoadCorrelationWindowInput {
  * Throws only `CorrelationLoadCancelled`; every other outcome is a result.
  */
 export async function loadCorrelationWindow(
+  input: LoadCorrelationWindowInput,
+): Promise<LoadedCorrelationWindow> {
+  if (input.widening === undefined) return readCorrelationWindow(input);
+
+  let bytesRemaining = EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT;
+  for (const halfWidthMs of input.widening.narrowHalfWidthsMs) {
+    const window = await readCorrelationWindow({ ...input, halfWidthMs, maxCalls: 1 });
+    bytesRemaining -= window.retainedBytes;
+    if (window.error !== null || (window.complete && input.widening.hasEnough(window))) return window;
+    // The engine may use its whole reply envelope on the next read.
+    if (bytesRemaining < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) {
+      return { ...window, stoppedBy: "budget" };
+    }
+  }
+  return readCorrelationWindow({
+    ...input,
+    // The reader tests the accumulated size before paging. Reserve room for the next reply.
+    byteBudget: bytesRemaining - EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
+  });
+}
+
+async function readCorrelationWindow(
   input: LoadCorrelationWindowInput,
 ): Promise<LoadedCorrelationWindow> {
   const { status, centerMs, halfWidthMs, isCancelled } = input;

@@ -448,7 +448,11 @@ export function windowNotice(
     "complete" | "windowItems" | "omittedItems" | "items" | "halfWidthMs" | "stoppedBy" | "error"
   >,
 ): string | null {
-  if (window.complete) return null;
+  if (window.complete) {
+    return window.stoppedBy === "budget"
+      ? `The search stopped at ${windowWidthLabel(window.halfWidthMs)} because the next read could exceed its memory limit.`
+      : null;
+  }
   if (window.windowItems === null) return windowFailureText(window.error);
   const why =
     window.stoppedBy === "callLimit"

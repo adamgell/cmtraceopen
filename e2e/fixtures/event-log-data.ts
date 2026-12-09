@@ -553,16 +553,17 @@ export function timelineWindowRecord(parseResult: EvtxParseResult, windowName: s
 
 /** The window requests with their centers and bounds filled in from the dataset's own records. */
 export function timelineWindowRequests(parseResult: EvtxParseResult) {
-  return TIMELINE_WINDOW_REQUESTS.map(({ name, halfWidthMs }) => {
+  return TIMELINE_WINDOW_REQUESTS.flatMap(({ name, halfWidthMs }) => {
     const centerMs = timelineWindowRecord(parseResult, name).timestampEpoch;
-    return {
-      name,
+    const widths = name === "dock" ? [halfWidthMs] : [5_000, 30_000, 120_000, halfWidthMs];
+    return widths.map((width) => ({
+      name: width === halfWidthMs ? name : `${name}-${width}`,
       centerMs,
-      halfWidthMs,
-      startMs: centerMs - halfWidthMs,
-      endMs: centerMs + halfWidthMs,
+      halfWidthMs: width,
+      startMs: centerMs - width,
+      endMs: centerMs + width,
       limit: ENGINE_WINDOW_LIMIT,
-    };
+    }));
   });
 }
 

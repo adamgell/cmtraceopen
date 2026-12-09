@@ -144,6 +144,9 @@ const settleFor = (ms: number) =>
     await new Promise((resolve) => setTimeout(resolve, ms));
   });
 
+const contextQueries = (center: number) =>
+  [5_000, 30_000, 120_000, 300_000].map((width) => ["session-1", center - width, center + width, 1_000]);
+
 describe("the Context section in the real rail", () => {
   it("is drawn on the rail's own surface, bg2, where the eyebrow's contrast was measured", async () => {
     render(<EventLogWorkspace />);
@@ -161,14 +164,13 @@ describe("the Context section in the real rail", () => {
     expect(surfaceOf(row[0] as HTMLElement)).toBe(tokens.colorNeutralBackground1);
   });
 
-  it("reads the session's window at ±5 min around the selected record, and lists it", async () => {
+  it("widens the session window around the selected record, then lists the sparse result", async () => {
     render(<EventLogWorkspace />);
     await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalled());
     act(() => selectRecordAndShowDetails(2));
     const section = await screen.findByRole("group", { name: DETAIL_CONTEXT_TITLE });
     await waitFor(() => expect(within(section).getAllByRole("listitem")).toHaveLength(3));
-    expect(mocks.queryWindow).toHaveBeenCalledTimes(1);
-    expect(mocks.queryWindow.mock.calls[0]).toEqual(["session-1", CENTER - 300_000, CENTER + 300_000, 1000]);
+    expect(mocks.queryWindow.mock.calls).toEqual(contextQueries(CENTER));
     // The selected record is the highlighted row, and the exact pair of the session's edges is marked.
     expect(within(section).getAllByRole("listitem").filter((item) => item.getAttribute("aria-current") === "true")).toHaveLength(1);
   });
@@ -178,16 +180,18 @@ describe("the Context section in the real rail", () => {
     await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalled());
     act(() => selectRecordAndShowDetails(2));
     await screen.findByRole("group", { name: DETAIL_CONTEXT_TITLE });
-    await waitFor(() => expect(mocks.queryWindow).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.queryWindow.mock.calls).toEqual(contextQueries(CENTER)));
 
     act(() => useEvtxLayoutStore.getState().setPanel("insights", false));
     act(() => useEvtxStore.getState().setSelectedRecordId(3));
     await settleFor(400);
-    expect(mocks.queryWindow).toHaveBeenCalledTimes(1);
+    expect(mocks.queryWindow.mock.calls).toEqual(contextQueries(CENTER));
 
     act(() => useEvtxLayoutStore.getState().setPanel("insights", true));
-    await waitFor(() => expect(mocks.queryWindow).toHaveBeenCalledTimes(2));
-    expect(mocks.queryWindow.mock.calls[1]![1]).toBe(recordFor(3).timestampEpoch - 300_000);
+    await waitFor(() => expect(mocks.queryWindow.mock.calls).toEqual([
+      ...contextQueries(CENTER),
+      ...contextQueries(recordFor(3).timestampEpoch),
+    ]));
   });
 
   it("reads nothing while the rail is on the Insights tab", async () => {
