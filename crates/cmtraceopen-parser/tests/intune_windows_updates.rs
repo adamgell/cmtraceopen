@@ -30,8 +30,9 @@ use std::path::{Path, PathBuf};
 use cmtraceopen_parser::intune::device::windows::updates::{
     analyze_update_bundle, derive_findings, redacted_export_projection, PolicyChainState,
     PolicySignal, SupplementalLogKind, UpdateChainState, UpdateEvidenceBundle, UpdatePhase,
-    UpdateSnapshot, UpdateSource, UpdateSupplementalLog, UpdateWorkloadOwner,
-    EVIDENCE_FINDING_PREFIX, POLICY_FINDING_PREFIX, REDACTED, UPDATE_FINDING_PREFIX,
+    UpdateSnapshot, UpdateSource, UpdateSupplementalLog, UpdateTransactionState,
+    UpdateWorkloadOwner, EVIDENCE_FINDING_PREFIX, POLICY_FINDING_PREFIX, REDACTED,
+    UPDATE_FINDING_PREFIX,
 };
 use cmtraceopen_parser::intune::evidence::IntuneTimestampKind;
 use cmtraceopen_parser::intune::evidence::{
@@ -1092,6 +1093,47 @@ fn an_unplaceable_reading_never_states_the_verdict() {
         state, "inProgress",
         "the terminal placed reading states the verdict once the later one is unplaceable"
     );
+}
+
+#[test]
+fn an_install_failure_without_usable_time_does_not_decide_the_update() {
+    let scenario = "install-failure-with-servicing-corroboration";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle
+        .events
+        .retain(|event| event.context.evidence_ref.evidence_id == "wu-20");
+    let [event] = bundle.events.as_mut_slice() else {
+        panic!("the fixture supplies exactly one install failure");
+    };
+    event.context.source_timestamp = None;
+
+    let snapshot = analyze_update_bundle(&bundle);
+    let transaction = snapshot
+        .update_chain
+        .transactions
+        .iter()
+        .find(|transaction| {
+            transaction
+                .evidence
+                .iter()
+                .any(|evidence| evidence.evidence_id == "wu-20")
+        })
+        .expect("the observation remains visible as transaction evidence");
+    assert_eq!(
+        transaction.state,
+        UpdateTransactionState::InsufficientEvidence
+    );
+    assert_eq!(
+        snapshot.update_chain.state,
+        UpdateChainState::InsufficientEvidence
+    );
+    assert_eq!(transaction.confidence, IntuneFindingConfidence::Low);
+    assert!(transaction.error.is_none());
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|finding| finding.finding_id.contains("install-failed")));
 }
 
 /// The scan phase reports the same verdict as the applicability phase.

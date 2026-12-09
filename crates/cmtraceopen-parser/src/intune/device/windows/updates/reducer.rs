@@ -670,9 +670,12 @@ fn build_transaction(
     }
     sort_evidence(&mut service_evidence);
 
-    let confidence = if order_contradiction || evidence.is_empty() {
+    let confidence = if order_contradiction
+        || evidence.is_empty()
+        || state == UpdateTransactionState::InsufficientEvidence
+    {
         IntuneFindingConfidence::Low
-    } else if key.update_id.is_some() {
+    } else if readings_are_placed && key.update_id.is_some() {
         IntuneFindingConfidence::High
     } else {
         IntuneFindingConfidence::Medium
@@ -694,7 +697,7 @@ fn build_transaction(
     }
 }
 
-/// The terminal state is the *last* decisive update-client reading.
+/// Use placed update-client readings to establish the terminal state.
 ///
 /// Last rather than worst, because an update that failed to download and then
 /// downloaded and installed on retry did install, and reporting the earlier
@@ -707,6 +710,13 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
     let mut state = UpdateTransactionState::InsufficientEvidence;
     for observation in observations {
         if !observation.is_update_client_evidence() {
+            continue;
+        }
+        // A pending restart is also a direct safety signal. It still merits
+        // the existing lower-confidence finding if the read has no usable time.
+        let restart_pending = (observation.phase, observation.outcome)
+            == (UpdatePhase::Reboot, UpdateOutcome::Pending);
+        if !restart_pending && context_instant(&observation.context).is_none() {
             continue;
         }
         state = match (observation.phase, observation.outcome) {
@@ -746,6 +756,7 @@ fn terminal_error(
         .iter()
         .rfind(|observation| {
             observation.is_update_client_evidence()
+                && context_instant(&observation.context).is_some()
                 && observation.phase == wanted_phase
                 && observation.outcome == UpdateOutcome::Failed
         })
