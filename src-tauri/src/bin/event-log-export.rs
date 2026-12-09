@@ -22,7 +22,6 @@ use app_lib::event_log::parser::{
 use app_lib::event_log::provider_db::ProviderStore;
 use cmtraceopen_parser::eventmap::MapRegistry;
 
-use chrono::TimeZone;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Filter {
     channels: Option<Vec<String>>,
@@ -745,13 +744,10 @@ fn displayed_timestamp(record: &EvtxRecord) -> String {
     if record.timestamp_epoch == 0 {
         return String::new();
     }
-    let Some(timestamp) = chrono::Utc
-        .timestamp_millis_opt(record.timestamp_epoch)
-        .single()
-    else {
+    let Ok(timestamp) = jiff::Timestamp::from_millisecond(record.timestamp_epoch) else {
         return String::new();
     };
-    let mut displayed = timestamp.format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut displayed = timestamp.strftime("%Y-%m-%d %H:%M:%S").to_string();
     let fraction = record
         .timestamp
         .split_once('.')
@@ -763,7 +759,7 @@ fn displayed_timestamp(record: &EvtxRecord) -> String {
         displayed.push('.');
         displayed.push_str(fraction);
     } else {
-        displayed.push_str(&timestamp.format(".%3f").to_string());
+        displayed.push_str(&timestamp.strftime("%.3f").to_string());
     }
     displayed
 }
@@ -1303,7 +1299,7 @@ fn filtered_records(records: Vec<EvtxRecord>, filter: &Filter) -> Result<Vec<Evt
 }
 
 fn parse_time_window(value: &str) -> Result<Option<(i64, i64)>, String> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let milliseconds = match value {
         "1h" => 60 * 60 * 1000,
         "24h" => 24 * 60 * 60 * 1000,
@@ -2305,7 +2301,7 @@ mod tests {
 
     #[test]
     fn one_hour_window_uses_epoch_milliseconds_and_all_is_unbounded() {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let mut recent = make_record();
         recent.timestamp_epoch = now - 30 * 60 * 1000;
         let mut old = make_record();

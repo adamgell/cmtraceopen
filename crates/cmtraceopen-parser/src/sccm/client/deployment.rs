@@ -1515,12 +1515,8 @@ fn earliest_comparable_fact<'a>(facts: &[&'a DeploymentFact]) -> Option<&'a Depl
 }
 
 fn format_normalized_utc(millis: i64) -> Option<String> {
-    let timestamp = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis)?;
-    Some(if millis.rem_euclid(1_000) == 0 {
-        timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string()
-    } else {
-        timestamp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
-    })
+    let timestamp = jiff::Timestamp::from_millisecond(millis).ok()?;
+    Some(crate::timestamp::utc_string(timestamp))
 }
 
 fn resolve_outcome(facts: &[&DeploymentFact], coverage: &[SccmDeploymentCoverage]) -> Outcome {
