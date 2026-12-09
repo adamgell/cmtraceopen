@@ -1,7 +1,8 @@
 #[cfg(not(target_os = "windows"))]
 use super::models::EvtxLiveMode;
-// Named only by the Windows query path, which is where these channel entries are built.
-#[cfg(target_os = "windows")]
+// Named only by the Windows query path, which is where these channel entries are built, and by
+// the portable decision it calls.
+#[cfg(any(target_os = "windows", test))]
 use super::models::ChannelEnabledState;
 use super::models::{
     EvtxChannelInfo, EvtxClearResult, EvtxClearStatus, EvtxCoverageGap, EvtxCoverageGapKind,
@@ -121,21 +122,54 @@ struct QueryAggregation {
     coverage_gaps: Vec<EvtxCoverageGap>,
 }
 
+/// What a scan proves about its channel's configuration.
+///
+/// A delivered event proves the channel exists and is recording, and so does a read that finished
+/// with nothing missing, because the service refuses a channel that is switched off. A read that
+/// delivered nothing and reports a gap proves neither: the service refused or failed the channel,
+/// which says no more about its configuration than a query that failed outright. This underclaims
+/// one case, a channel whose every event failed to parse, but `Unknown` is still acquired, so no
+/// channel is hidden by it.
+#[cfg(any(target_os = "windows", test))]
+fn scan_enabled_state(scan: &super::live::ChannelScan) -> ChannelEnabledState {
+    if scan.delivered == 0 && !scan.gaps.is_empty() {
+        ChannelEnabledState::Unknown
+    } else {
+        ChannelEnabledState::Enabled
+    }
+}
+
 #[cfg(any(target_os = "windows", test))]
 impl QueryAggregation {
-    fn absorb_scan(&mut self, coverage_source: &str, scan: super::live::ChannelScan) {
+    fn absorb_scan(
+        &mut self,
+        channel: &str,
+        coverage_source: &str,
+        scan: super::live::ChannelScan,
+    ) {
+        // Record-conversion gaps also account for reads that produced no usable records.
+        let entirely_unread = scan.delivered == 0
+            && !scan.cancelled
+            && scan.gaps.iter().all(|gap| gap.read_failure_path.is_some());
         self.parse_errors = self.parse_errors.saturating_add(scan.gaps.len() as u32);
-        self.error_messages.extend(scan.gaps.iter().cloned());
+        self.error_messages
+            .extend(scan.gaps.iter().map(|gap| gap.message.clone()));
         self.coverage_gaps.extend(scan.gaps.into_iter().map(|gap| {
             let reason = gap
+                .message
                 .strip_prefix(&format!("{coverage_source}: "))
-                .unwrap_or(&gap)
+                .unwrap_or(&gap.message)
                 .to_string();
-            EvtxCoverageGap::new(
-                coverage_source.to_string(),
-                EvtxCoverageGapKind::Record,
-                reason,
-            )
+            let mut coverage = EvtxCoverageGap::new(coverage_source, gap.kind, reason);
+            if entirely_unread
+                && gap
+                    .read_failure_path
+                    .as_deref()
+                    .is_some_and(|path| path.eq_ignore_ascii_case(coverage_source))
+            {
+                coverage.unread_channel = Some(channel.to_string());
+            }
+            coverage
         }));
         self.error_messages.extend(
             scan.provider_gaps
@@ -160,6 +194,25 @@ impl QueryAggregation {
             ));
         }
         self.records.extend(scan.records);
+    }
+
+    /// Records a channel that could not be queried at all. Its gap takes the kind the failure
+    /// reports, so a channel the service refused reads as access denied rather than as broken.
+    fn absorb_failure(
+        &mut self,
+        channel: &str,
+        coverage_source: &str,
+        failure: super::query_failure::ChannelQueryError,
+    ) {
+        let kind = failure.coverage_kind();
+        self.error_messages
+            .push(format!("{coverage_source}: {}", failure.message));
+        let mut coverage = EvtxCoverageGap::new(coverage_source, kind, failure.message);
+        if failure.code.is_some() {
+            coverage.unread_channel = Some(channel.to_string());
+        }
+        self.coverage_gaps.push(coverage);
+        self.parse_errors = self.parse_errors.saturating_add(1);
     }
 }
 
@@ -242,7 +295,7 @@ fn query_source_channel(
     is_cancelled: &AtomicBool,
     on_progress: impl Fn(usize, Option<usize>),
     on_batch: impl FnMut(&mut Vec<super::models::EvtxRecord>) -> Result<(), String>,
-) -> Result<super::live::ChannelScan, String> {
+) -> Result<super::live::ChannelScan, super::query_failure::ChannelQueryError> {
     match remote_machine {
         Some(machine) => super::live::query_remote_channel_streamed(
             machine,
@@ -311,7 +364,10 @@ async fn query_channels_impl(
                 })
                 .unwrap_or(super::models::ChannelSourceType::Live);
 
-            let per_channel: Vec<(String, Result<super::live::ChannelScan, String>)> = channels
+            let per_channel: Vec<(
+                String,
+                Result<super::live::ChannelScan, super::query_failure::ChannelQueryError>,
+            )> = channels
                 .par_iter()
                 .map(|channel| {
                     let app_ref = &app;
@@ -383,10 +439,15 @@ async fn query_channels_impl(
                     let outcome = match terminal_emit {
                         Ok(()) => outcome,
                         Err(terminal_error) => match outcome {
-                            Ok(_) => Err(terminal_error),
-                            Err(query_error) => {
-                                Err(format!("{query_error}; {terminal_error}"))
-                            }
+                            Ok(_) => Err(super::query_failure::ChannelQueryError::from(
+                                terminal_error,
+                            )),
+                            // The query's own code is kept: the emit failure does not change
+                            // why the channel could not be read.
+                            Err(query_error) => Err(super::query_failure::ChannelQueryError {
+                                code: query_error.code,
+                                message: format!("{}; {terminal_error}", query_error.message),
+                            }),
                         },
                     };
                     (channel.clone(), outcome)
@@ -408,13 +469,10 @@ async fn query_channels_impl(
                             name: channel.clone(),
                             event_count: scan.delivered as u64,
                             source_type: source_type.clone(),
-                            // It was read, so it exists and is recording. A channel that is switched
-                            // off is refused by the service, which is why this is proof of the one
-                            // and not of the other.
-                            enabled_state: ChannelEnabledState::Enabled,
+                            enabled_state: scan_enabled_state(&scan),
                         });
                         streamed += scan.delivered;
-                        aggregation.absorb_scan(&coverage_source, scan);
+                        aggregation.absorb_scan(&channel, &coverage_source, scan);
                     }
                     Err(error) => {
                         log::warn!(
@@ -422,14 +480,7 @@ async fn query_channels_impl(
                             channel,
                             error
                         );
-                        aggregation
-                            .error_messages
-                            .push(format!("{coverage_source}: {error}"));
-                        aggregation.coverage_gaps.push(EvtxCoverageGap::new(
-                            coverage_source,
-                            EvtxCoverageGapKind::File,
-                            error,
-                        ));
+                        aggregation.absorb_failure(&channel, &coverage_source, error);
                         channel_infos.push(EvtxChannelInfo {
                             name: channel,
                             event_count: 0,
@@ -438,7 +489,6 @@ async fn query_channels_impl(
                             // reported as switched off. The refusal itself is the gap.
                             enabled_state: ChannelEnabledState::Unknown,
                         });
-                        aggregation.parse_errors = aggregation.parse_errors.saturating_add(1);
                     }
                 }
             }
@@ -1512,6 +1562,7 @@ mod tests {
         let mut aggregation = super::QueryAggregation::default();
         aggregation.absorb_scan(
             "Security",
+            "Security",
             super::super::live::ChannelScan {
                 records: vec![record],
                 delivered: 42,
@@ -1552,6 +1603,7 @@ mod tests {
         );
         let mut aggregation = super::QueryAggregation::default();
         aggregation.absorb_scan(
+            "ForwardedEvents",
             "remote-host/ForwardedEvents",
             super::super::live::ChannelScan {
                 records: vec![record],
@@ -1575,14 +1627,15 @@ mod tests {
         );
 
         aggregation.absorb_scan(
+            "ForwardedEvents",
             "remote-host/ForwardedEvents",
             super::super::live::ChannelScan {
                 records: Vec::new(),
                 delivered: 0,
-                gaps: vec![
+                gaps: vec![super::super::live::ScanGap::record(
                     "remote-host/ForwardedEvents: one event could not be read and is missing"
                         .to_string(),
-                ],
+                )],
                 provider_gaps: Vec::new(),
                 cancelled: false,
             },
@@ -1601,6 +1654,375 @@ mod tests {
             aggregation.coverage_gaps[1].kind,
             super::super::models::EvtxCoverageGapKind::Record
         );
+    }
+
+    /// Runs one channel query status through the scan and the aggregation, as a live load does.
+    fn absorb_query_status(
+        coverage_source: &str,
+        path: &str,
+        status: u32,
+    ) -> super::QueryAggregation {
+        let mut scan = super::super::live::ChannelScan {
+            records: Vec::new(),
+            delivered: 0,
+            gaps: Vec::new(),
+            provider_gaps: Vec::new(),
+            cancelled: false,
+        };
+        super::super::live::append_query_status_gaps(
+            &mut scan,
+            &super::super::live::QueryStatusInspection::Available(vec![
+                super::super::live::QueryPathStatus {
+                    path: path.to_string(),
+                    status,
+                },
+            ]),
+        );
+        let mut aggregation = super::QueryAggregation::default();
+        aggregation.absorb_scan(coverage_source, coverage_source, scan);
+        aggregation
+    }
+
+    #[test]
+    fn a_channel_the_service_refuses_is_reported_as_access_denied() {
+        // An unelevated live load of Security gets one of these two from the service. Filing it as
+        // a record gap hides the one fix the operator has: reading it elevated.
+        for (code, error_text) in [
+            (5, "Windows error 5: Access is denied"),
+            (
+                1314,
+                "Windows error 1314: A required privilege is not held by the client",
+            ),
+        ] {
+            let aggregation = absorb_query_status("Security", "Security", code);
+
+            assert_eq!(aggregation.coverage_gaps.len(), 1, "code {code}");
+            let gap = &aggregation.coverage_gaps[0];
+            assert_eq!(
+                gap.kind,
+                super::super::models::EvtxCoverageGapKind::AccessDenied,
+                "code {code}"
+            );
+            assert_eq!(gap.source, "Security");
+            assert!(
+                gap.reason.contains(error_text),
+                "the detail keeps the service's error text: {}",
+                gap.reason
+            );
+            // The frontend drops the legacy string only when it equals the formatted gap, so the
+            // two must stay identical or a regex-classified duplicate comes back.
+            assert_eq!(
+                aggregation.error_messages,
+                vec![format!("{}: {}", gap.source, gap.reason)]
+            );
+            assert_eq!(aggregation.parse_errors, 1);
+            assert_eq!(
+                super::diagnosis_coverage_state(gap.kind),
+                cmtraceopen_parser::diagnosis::CoverageState::AccessDenied
+            );
+        }
+    }
+
+    #[test]
+    fn a_remote_channel_the_service_refuses_is_reported_as_access_denied() {
+        let aggregation = absorb_query_status("HOST-A/Security", "HOST-A/Security", 5);
+
+        assert_eq!(aggregation.coverage_gaps.len(), 1);
+        assert_eq!(
+            aggregation.coverage_gaps[0].kind,
+            super::super::models::EvtxCoverageGapKind::AccessDenied
+        );
+        assert_eq!(aggregation.coverage_gaps[0].source, "HOST-A/Security");
+    }
+
+    #[test]
+    fn a_channel_query_failure_that_is_not_a_refusal_stays_a_record_gap() {
+        let aggregation = absorb_query_status("Application", "Application", 15007);
+
+        assert_eq!(aggregation.coverage_gaps.len(), 1);
+        let gap = &aggregation.coverage_gaps[0];
+        assert_eq!(gap.kind, super::super::models::EvtxCoverageGapKind::Record);
+        assert_eq!(
+            gap.reason,
+            "the Event Log service reported a channel query failure (Windows error 15007)"
+        );
+    }
+
+    #[test]
+    fn a_channel_the_service_will_not_open_is_reported_as_access_denied() {
+        // EvtQuery itself can refuse the channel, so no scan exists at all. The refusal is the
+        // channel's gap and must keep its kind and the service's text.
+        for code in [5, 1314] {
+            let mut aggregation = super::QueryAggregation::default();
+            aggregation.absorb_failure(
+                "Security",
+                "Security",
+                super::super::query_failure::ChannelQueryError::win32(
+                    code,
+                    "EvtQuery(Security): Access is denied.".to_string(),
+                ),
+            );
+
+            assert_eq!(aggregation.coverage_gaps.len(), 1, "code {code}");
+            let gap = &aggregation.coverage_gaps[0];
+            assert_eq!(
+                gap.kind,
+                super::super::models::EvtxCoverageGapKind::AccessDenied,
+                "code {code}"
+            );
+            assert_eq!(gap.source, "Security");
+            assert_eq!(gap.reason, "EvtQuery(Security): Access is denied.");
+            assert_eq!(
+                aggregation.error_messages,
+                vec![format!("{}: {}", gap.source, gap.reason)]
+            );
+            assert_eq!(aggregation.parse_errors, 1);
+        }
+    }
+
+    #[test]
+    fn a_channel_that_cannot_be_opened_for_another_reason_stays_a_file_gap() {
+        for failure in [
+            super::super::query_failure::ChannelQueryError::win32(
+                15007,
+                "EvtQuery(Missing): The specified channel could not be found.".to_string(),
+            ),
+            super::super::query_failure::ChannelQueryError::from(
+                "cannot compile event query for Missing: too many event IDs".to_string(),
+            ),
+        ] {
+            let mut aggregation = super::QueryAggregation::default();
+            aggregation.absorb_failure("Missing", "Missing", failure.clone());
+
+            let gap = &aggregation.coverage_gaps[0];
+            assert_eq!(gap.source, "Missing");
+            assert_eq!(gap.kind, super::super::models::EvtxCoverageGapKind::File);
+            assert_eq!(gap.reason, failure.message);
+            assert_eq!(gap.unread_channel.is_some(), failure.code.is_some());
+            assert_eq!(
+                aggregation.error_messages,
+                vec![format!("Missing: {}", failure.message)]
+            );
+        }
+    }
+
+    fn scan_with(
+        delivered: usize,
+        gaps: Vec<super::super::live::ScanGap>,
+    ) -> super::super::live::ChannelScan {
+        super::super::live::ChannelScan {
+            records: Vec::new(),
+            delivered,
+            gaps,
+            provider_gaps: Vec::new(),
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn a_channel_the_service_refused_outright_has_an_unknown_configuration() {
+        // Nothing was read, so nothing shows the channel is recording. A refusal says no more
+        // about the configuration than a query that failed outright, which is also unknown.
+        for status in [5, 1314, 15007] {
+            let mut scan = scan_with(0, Vec::new());
+            super::super::live::append_query_status_gaps(
+                &mut scan,
+                &super::super::live::QueryStatusInspection::Available(vec![
+                    super::super::live::QueryPathStatus {
+                        path: "Security".to_string(),
+                        status,
+                    },
+                ]),
+            );
+
+            assert_eq!(
+                super::scan_enabled_state(&scan),
+                super::super::models::ChannelEnabledState::Unknown,
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_read_failure_names_only_the_unread_channel() {
+        use super::super::live::{decode_query_path_status_list, QueryStatusInspection, ScanGap};
+        use super::super::query_failure::ChannelQueryError;
+
+        let source = "HOST-A/Microsoft-Windows-Example/Operational";
+        let channel = "Microsoft-Windows-Example/Operational";
+        let mut unread = scan_with(0, Vec::new());
+        let statuses = decode_query_path_status_list(
+            vec![
+                "HOST-B/Microsoft-Windows-Example/Operational".to_string(),
+                channel.to_string(),
+            ],
+            vec![5, 15007],
+            source,
+            Some("HOST-A"),
+        )
+        .unwrap();
+        assert!(decode_query_path_status_list(
+            vec![String::new()],
+            vec![5],
+            source,
+            Some("HOST-A")
+        )
+        .is_err());
+        super::super::live::append_query_status_gaps(
+            &mut unread,
+            &QueryStatusInspection::Available(statuses),
+        );
+        let mut aggregation = super::QueryAggregation::default();
+        aggregation.absorb_scan(channel, source, unread);
+        assert_eq!(aggregation.coverage_gaps[0].unread_channel, None);
+        assert_eq!(
+            aggregation.coverage_gaps[1].unread_channel.as_deref(),
+            Some(channel)
+        );
+        assert_eq!(
+            serde_json::to_value(&aggregation.coverage_gaps[1]).unwrap()["unreadChannel"],
+            channel
+        );
+
+        let reason = format!("{source}: The Event Log service stopped reading");
+        let scan = scan_with(
+            1,
+            vec![ScanGap::read_stopped(
+                ChannelQueryError::win32(5, reason),
+                source,
+            )],
+        );
+        aggregation.absorb_scan(channel, source, scan);
+        assert_eq!(aggregation.coverage_gaps[2].unread_channel, None);
+
+        aggregation.absorb_failure(
+            channel,
+            source,
+            ChannelQueryError::win32(15007, "channel not found".to_string()),
+        );
+        assert_eq!(
+            aggregation.coverage_gaps[3].unread_channel.as_deref(),
+            Some(channel)
+        );
+        aggregation.absorb_failure(
+            channel,
+            source,
+            ChannelQueryError::from("batch emit failed".to_string()),
+        );
+        assert_eq!(aggregation.coverage_gaps[4].unread_channel, None);
+        assert!(serde_json::to_value(&aggregation.coverage_gaps[4])
+            .unwrap()
+            .get("unreadChannel")
+            .is_none());
+    }
+
+    #[test]
+    fn a_channel_that_was_read_is_enabled() {
+        let refused_partway = super::super::live::ScanGap {
+            kind: super::super::models::EvtxCoverageGapKind::AccessDenied,
+            read_failure_path: Some("Security".to_string()),
+            message: "Security: stopped after 3 events, the channel could not be read further"
+                .to_string(),
+        };
+        let unparsable = super::super::live::ScanGap::record(
+            "Application: 1 events could not be read and are missing from this view".to_string(),
+        );
+        for (scan, case) in [
+            (scan_with(0, Vec::new()), "read whole and empty"),
+            (
+                scan_with(3, vec![refused_partway]),
+                "refused after events were read",
+            ),
+            (scan_with(2, vec![unparsable]), "read with a record gap"),
+        ] {
+            assert_eq!(
+                super::scan_enabled_state(&scan),
+                super::super::models::ChannelEnabledState::Enabled,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_remote_refusal_reaches_the_gap_with_its_machine_and_channel() {
+        // The service names the path without the machine. The decoder qualifies it, and the gap
+        // the aggregation files must carry both and keep the refusal's kind.
+        let statuses = super::super::live::decode_query_path_status_list(
+            vec!["Security".to_string()],
+            vec![5],
+            "HOST-A/Security",
+            Some("HOST-A"),
+        )
+        .expect("one path and one status decode");
+        let mut scan = scan_with(0, Vec::new());
+        super::super::live::append_query_status_gaps(
+            &mut scan,
+            &super::super::live::QueryStatusInspection::Available(statuses),
+        );
+        let mut aggregation = super::QueryAggregation::default();
+        aggregation.absorb_scan("Security", "HOST-A/Security", scan);
+
+        assert_eq!(aggregation.coverage_gaps.len(), 1);
+        let gap = &aggregation.coverage_gaps[0];
+        assert_eq!(gap.source, "HOST-A/Security");
+        assert_eq!(
+            gap.kind,
+            super::super::models::EvtxCoverageGapKind::AccessDenied
+        );
+        assert_eq!(
+            gap.reason,
+            "the Event Log service refused the channel query (Windows error 5: Access is denied)"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_real_windows_error_reports_its_refusal_through_both_paths() {
+        // Built from a real Error, as the live sites build theirs, so the Win32 code extraction
+        // that decides accessDenied runs in a test rather than only in code no test reaches.
+        use super::super::models::EvtxCoverageGapKind;
+        use windows::core::{Error, HRESULT};
+
+        for (code, unqueried_kind, stopped_kind) in [
+            (
+                5,
+                EvtxCoverageGapKind::AccessDenied,
+                EvtxCoverageGapKind::AccessDenied,
+            ),
+            (
+                1314,
+                EvtxCoverageGapKind::AccessDenied,
+                EvtxCoverageGapKind::AccessDenied,
+            ),
+            (
+                15007,
+                EvtxCoverageGapKind::File,
+                EvtxCoverageGapKind::Record,
+            ),
+        ] {
+            let error = Error::from_hresult(HRESULT::from_win32(code));
+
+            let failure = super::super::live::channel_query_error(
+                &error,
+                "EvtQuery(Security): refused".to_string(),
+            );
+            assert_eq!(failure.code, Some(code));
+            let mut aggregation = super::QueryAggregation::default();
+            aggregation.absorb_failure("Security", "Security", failure);
+            assert_eq!(
+                aggregation.coverage_gaps[0].kind, unqueried_kind,
+                "code {code}"
+            );
+
+            let stopped = super::super::live::ScanGap::read_stopped(
+                super::super::live::channel_query_error(
+                    &error,
+                    "Security: stopped after 3 events".to_string(),
+                ),
+                "Security",
+            );
+            assert_eq!(stopped.kind, stopped_kind, "code {code}");
+        }
     }
 
     fn diagnosis_record(
