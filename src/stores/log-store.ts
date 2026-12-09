@@ -877,6 +877,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       applied = true;
       acceptedSource = reconciled.source;
       return { entries, aggregateFiles,
+        pendingScrollTarget: payload.reset ? null : carryPendingScrollTarget(state, entries),
         firewallSources: { ...state.firewallSources, [payload.filePath]: reconciled.source },
         totalLines: aggregate ? aggregateFiles.reduce((sum, file) => sum + file.totalLines, 0) : payload.reset ? observed : Math.max(state.totalLines, observed),
         guidNameMap: buildGuidNameMap(entries),
@@ -886,13 +887,18 @@ export const useLogStore = create<LogState>((set, get) => ({
       const state = get();
       const cached = getCachedTabSnapshot(payload.filePath);
       const source = state.firewallSources[payload.filePath];
-      const ownsView = state.sourceOpenMode === "aggregate-folder"
+      const aggregate = state.sourceOpenMode === "aggregate-folder";
+      const ownsView = aggregate
         ? state.aggregateFiles.some(file => file.filePath === payload.filePath)
         : state.openFilePath === payload.filePath;
       // Subscribers can replace the source or active view during publication.
       if (cached && source && source === acceptedSource && ownsView) {
-        const entries = state.entries.filter(row => row.filePath === payload.filePath).map(row => ({ ...row, id: source.sourceIds[row.lineNumber] }));
-        const totalLines = state.sourceOpenMode === "aggregate-folder"
+        const entries = state.entries
+          .filter(row => row.filePath === payload.filePath)
+          .map(row => ({ ...row, id: source.sourceIds[row.lineNumber] }));
+        // The cached tab reopens as a single file, where rows follow their source lines.
+        if (aggregate) entries.sort((left, right) => left.lineNumber - right.lineNumber);
+        const totalLines = aggregate
           ? state.aggregateFiles.find(file => file.filePath === payload.filePath)?.totalLines ?? cached.totalLines
           : state.totalLines;
         setCachedTabSnapshot(payload.filePath, { ...cached, entries, totalLines });

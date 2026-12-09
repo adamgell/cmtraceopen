@@ -907,6 +907,34 @@ describe("Windows Firewall source state", () => {
     useLogStore.setState({ sourceOpenMode: "single-file", openFilePath: path, entries: snapshot.entries });
     return snapshot;
   }
+  it("carries a pending navigation through an aggregate tail append and clears it on reset", () => {
+    const snapshot = install();
+    useLogStore.setState({ sourceOpenMode: "aggregate-folder", aggregateFiles: [snapshot] });
+    const state = useLogStore.getState();
+    const control = state.beginFirewallWatch(snapshot.filePath);
+    const target = { filePath: snapshot.filePath, lineNumber: 4 };
+    state.setPendingScrollTarget(target);
+
+    state.applyFirewallTail(firewallPayload({
+      firewallControl: control,
+      entries: [firewallEntry({ id: 1, lineNumber: 5 })],
+      observedThroughLine: 5,
+    }));
+
+    const updated = useLogStore.getState();
+    expect(updated.entries).toHaveLength(2);
+    expect(updated.pendingScrollTarget).toMatchObject(target);
+    expect(updated.pendingScrollTarget?.entries).toBe(updated.entries);
+
+    state.applyFirewallTail(firewallPayload({
+      firewallControl: control,
+      reset: true,
+      entries: [firewallEntry({ message: "first row after rotation" })],
+    }));
+
+    expect(useLogStore.getState().entries).toMatchObject([{ message: "first row after rotation" }]);
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+  });
   it("keeps cached line coverage when a subscriber removes the aggregate file during publication", () => {
     const snapshot = install(); const state = useLogStore.getState();
     useLogStore.setState({ sourceOpenMode: "aggregate-folder", aggregateFiles: [snapshot] });
