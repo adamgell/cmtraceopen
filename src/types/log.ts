@@ -343,6 +343,7 @@ export interface TailEntryAmendment {
 
 /** Payload emitted by the Rust tail watcher */
 export interface TailPayload {
+  ordinaryWatchEpoch?: number;
   firewallControl?: FirewallControlToken;
   firewallReplacements?: FirewallRowReplacement[];
   firewallCoverage?: FirewallCoverage;

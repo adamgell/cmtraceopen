@@ -1,7 +1,7 @@
 import { firewallSnapshot, firewallPayload } from "../test-utils/firewall";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { listLogSourceFolder, startTail, stopTail, pauseTail, resumeTail } from "../lib/commands";
+import { listLogSourceFolder, parseFilesBatch, startTail, stopTail, pauseTail, resumeTail } from "../lib/commands";
 import { loadLogSource } from "../lib/log-source";
 import { deferred } from "../test-utils/deferred";
 import { useLogStore } from "../stores/log-store";
@@ -45,6 +45,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 vi.mock("../lib/commands", () => ({
   listLogSourceFolder: vi.fn(),
+  parseFilesBatch: vi.fn(),
   startTail: vi.fn(async () => undefined),
   stopTail: vi.fn(async () => undefined),
   pauseTail: vi.fn(async () => undefined),
@@ -74,6 +75,7 @@ function multilineEntry(): LogEntry {
 
 function emptyTailPayload(overrides: Partial<TailPayload> = {}): TailPayload {
   return {
+    ordinaryWatchEpoch: ordinaryTailEpoch(overrides.filePath ?? "/logs/Log_1.log"),
     entries: [],
     amendments: [],
     filePath: "/logs/Log_1.log",
@@ -82,6 +84,13 @@ function emptyTailPayload(overrides: Partial<TailPayload> = {}): TailPayload {
     reset: false,
     ...overrides,
   };
+}
+
+function ordinaryTailEpoch(filePath: string): number {
+  const starts = startTailMock.mock.calls.filter(([path]) => path === filePath);
+  const control = starts[starts.length - 1]?.[5];
+  // Untracked-path fixtures still need a valid wire value.
+  return typeof control === "number" ? control : 1;
 }
 
 describe("useFileWatcher tail start state", () => {
@@ -114,6 +123,7 @@ describe("useFileWatcher tail start state", () => {
         512,
         1,
         4,
+        expect.any(Number),
       ),
     );
   });
@@ -137,6 +147,7 @@ describe("useFileWatcher tail start state", () => {
     await waitFor(() => expect(eventMocks.tailListener).not.toBeNull());
 
     const payload: TailPayload = {
+      ordinaryWatchEpoch: ordinaryTailEpoch("/logs/Log_1.log"),
       entries: [],
       amendments: [
         {
@@ -288,6 +299,7 @@ describe("useFileWatcher tail start state", () => {
     await waitFor(() => expect(eventMocks.tailListener).not.toBeNull());
 
     const payload: TailPayload = {
+      ordinaryWatchEpoch: ordinaryTailEpoch("/logs/a.log"),
       entries: [
         {
           ...multilineEntry(),
@@ -424,7 +436,148 @@ describe("useFileWatcher tail start state", () => {
     act(() => useLogStore.getState().setAggregateFiles(structuredClone(aggregateFiles)));
 
     await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));
-    expect(stopTailMock).toHaveBeenCalledWith("/logs/a.log");
+    expect(stopTailMock).toHaveBeenCalledWith("/logs/a.log", expect.any(Number));
+  });
+
+  it.each([false, true])("rejects a retired same-path tail after reload (reset=%s)", async (reset) => {
+    const filePath = multilineEntry().filePath;
+    const source: LogSource = { kind: "folder", path: "/logs" };
+    const listing: FolderListingResult = {
+      sourceKind: "folder",
+      source,
+      entries: [{
+        name: "Log_1.log", path: filePath, isDir: false, sizeBytes: 512, modifiedUnixMs: null,
+      }],
+    };
+    const nativeParse = (message: string) => ({
+      filePath,
+      formatDetected: "Timestamped" as const,
+      parserSelection: PLAIN_SELECTION,
+      byteOffset: 512,
+      fileSize: 512,
+      modifiedUnixMs: null,
+      totalLines: 1,
+      parseErrors: 0,
+      entries: [{ ...multilineEntry(), message }],
+    });
+    vi.mocked(listLogSourceFolder).mockResolvedValueOnce(listing).mockResolvedValueOnce(listing);
+    vi.mocked(parseFilesBatch)
+      .mockResolvedValueOnce([nativeParse("[Sync] started")])
+      .mockResolvedValueOnce([nativeParse("[Sync] finished")]);
+
+    renderHook(() => useFileWatcher());
+    await act(async () => { expect(await loadLogSource(source)).not.toBeNull(); });
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(1));
+    await act(async () => { expect(await loadLogSource(source)).not.toBeNull(); });
+    await waitFor(() => {
+      expect(startTailMock.mock.calls.map(([path]) => path)).toEqual([filePath, filePath]);
+      expect(eventMocks.tailListener).not.toBeNull();
+    });
+
+    const retiredEpoch = startTailMock.mock.calls[0][5];
+    const currentEpoch = startTailMock.mock.calls[1][5];
+    if (typeof retiredEpoch !== "number" || typeof currentEpoch !== "number") {
+      throw new Error("Expected ordinary watch epochs for both accepted loads");
+    }
+    expect(currentEpoch).toBeGreaterThan(retiredEpoch);
+    expect(stopTailMock).toHaveBeenCalledWith(filePath, retiredEpoch);
+    const emit = (ordinaryWatchEpoch: number, payload: Partial<TailPayload>) => act(() => {
+      eventMocks.tailListener?.({
+        payload: emptyTailPayload({ ...payload, ordinaryWatchEpoch }),
+      });
+    });
+    const view = () => {
+      const { entries, totalLines, aggregateFiles } = useLogStore.getState();
+      return {
+        messages: entries.map((entry) => entry.message),
+        totalLines,
+        files: aggregateFiles.map((file) => [file.filePath, file.totalLines, file.parseErrors]),
+      };
+    };
+    emit(currentEpoch, {
+      entries: [{ ...multilineEntry(), id: 1, lineNumber: 2, message: "[Sync] started" }],
+      observedThroughLine: 2,
+      parseErrors: 1,
+    });
+    const checkpoint = {
+      messages: ["[Sync] finished", "[Sync] started"],
+      totalLines: 2,
+      files: [[filePath, 2, 1]],
+    };
+    expect(view()).toEqual(checkpoint);
+    emit(retiredEpoch, {
+      reset,
+      entries: reset ? [] : [{
+        ...multilineEntry(), id: 5, lineNumber: 6, message: "[Sync] started\ncontinuation one",
+      }],
+      observedThroughLine: 7,
+      parseErrors: 3,
+    });
+    expect(view()).toEqual(checkpoint);
+  });
+
+  it("fences a same-path replacement before the watcher effect restarts", async () => {
+    const entry = { ...multilineEntry(), message: "initial" };
+    const path = entry.filePath;
+    useLogStore.setState({
+      openFilePath: path,
+      sourceOpenMode: "single-file",
+      formatDetected: "Timestamped",
+      totalLines: 1,
+      entries: [entry],
+    });
+    renderHook(() => useFileWatcher());
+    const retiredEpoch = ordinaryTailEpoch(path);
+    const replacement = { ...entry, message: "replacement" };
+
+    act(() => {
+      useLogStore.getState().setEntries([replacement]);
+      // Deliver while the old effect is still mounted.
+      expect(startTailMock).toHaveBeenCalledTimes(1);
+      eventMocks.tailListener?.({
+        payload: emptyTailPayload({
+          filePath: path, reset: true, observedThroughLine: 7, ordinaryWatchEpoch: retiredEpoch,
+        }),
+      });
+    });
+
+    expect(useLogStore.getState().entries).toEqual([replacement]);
+    expect(useLogStore.getState().totalLines).toBe(1);
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));
+    expect(ordinaryTailEpoch(path)).toBeGreaterThan(retiredEpoch);
+  });
+
+  it("keeps the new cursor when row publication replaces the source", () => {
+    const entry = { ...multilineEntry(), message: "initial" };
+    const path = entry.filePath;
+    useLogStore.setState({
+      openFilePath: path,
+      sourceOpenMode: "single-file",
+      formatDetected: "Timestamped",
+      totalLines: 1,
+      entries: [entry],
+    });
+    renderHook(() => useFileWatcher());
+    const replacement = { ...entry, message: "replacement" };
+    const unsubscribe = useLogStore.subscribe((state) => {
+      if (state.entries[state.entries.length - 1]?.message === "late line") {
+        state.setEntries([replacement]);
+        state.setTotalLines(1);
+      }
+    });
+    try {
+      act(() => eventMocks.tailListener?.({
+        payload: emptyTailPayload({
+          filePath: path,
+          entries: [{ ...entry, id: 1, lineNumber: 6, message: "late line" }],
+          observedThroughLine: 7,
+        }),
+      }));
+    } finally {
+      unsubscribe();
+    }
+    expect(useLogStore.getState().entries).toEqual([replacement]);
+    expect(useLogStore.getState().totalLines).toBe(1);
   });
 
   it("retains aggregate parse gaps and empty-reset physical coverage", async () => {
@@ -515,12 +668,15 @@ describe("firewall watch epochs", () => {
   it("ignores same-path events from an old native session or watch epoch", async () => {
     const snapshot = install();
     renderHook(() => useFileWatcher());
-    const current = startTailMock.mock.calls[0][5]!;
+    const current = startTailMock.mock.calls[0][5];
+    if (typeof current === "number") throw new Error("Expected firewall watch control");
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     act(() => {
       eventMocks.tailListener?.({ payload: firewallPayload({ reset: true, firewallControl: { ...current, sourceSessionId: "old-session" } }) });
       eventMocks.tailListener?.({ payload: firewallPayload({ reset: true, firewallControl: { ...current, watchEpoch: current.watchEpoch + 1 } }) });
-      eventMocks.tailListener?.({ payload: emptyTailPayload({ reset: true, filePath: snapshot.filePath }) });
+      eventMocks.tailListener?.({
+        payload: emptyTailPayload({ reset: true, filePath: snapshot.filePath, ordinaryWatchEpoch: undefined }),
+      });
     });
     expect(useLogStore.getState().entries).toEqual(snapshot.entries);
     act(() => eventMocks.tailListener?.({ payload: firewallPayload({ reset: true, observedThroughLine: 0, firewallControl: current }) }));
@@ -659,9 +815,9 @@ describe("merged tab live tailing", () => {
 
     const agentStart = startTailMock.mock.calls.find(([path]) => path === AGENT);
     if (!agentStart) throw new Error("Agent watcher did not start");
-    expect.soft(agentStart).toEqual([AGENT, "Timestamped", 100, 1, 4]);
-    expect.soft(startTailMock).toHaveBeenCalledWith(IME, "Timestamped", 100, 2, 3);
-    expect(startTailMock).toHaveBeenCalledWith(emptyPath, "Timestamped", 100, 0, 3);
+    expect.soft(agentStart).toEqual([AGENT, "Timestamped", 100, 1, 4, expect.any(Number)]);
+    expect.soft(startTailMock).toHaveBeenCalledWith(IME, "Timestamped", 100, 2, 3, expect.any(Number));
+    expect(startTailMock).toHaveBeenCalledWith(emptyPath, "Timestamped", 100, 0, 3, expect.any(Number));
 
     emit({
       filePath: AGENT,
@@ -738,8 +894,8 @@ describe("merged tab live tailing", () => {
     act(() => useLogStore.getState().togglePause());
 
     await waitFor(() => {
-      expect(pauseTail).toHaveBeenCalledWith(IME);
-      expect(pauseTail).toHaveBeenCalledWith(AGENT);
+      expect(pauseTail).toHaveBeenCalledWith(IME, ordinaryTailEpoch(IME));
+      expect(pauseTail).toHaveBeenCalledWith(AGENT, ordinaryTailEpoch(AGENT));
     });
   });
 
@@ -779,7 +935,7 @@ describe("merged tab live tailing", () => {
   it("leaves firewall sources as a snapshot and ignores their tail events", async () => {
     seedMergedTab({ firewallPaths: [AGENT] });
     renderHook(() => useFileWatcher());
-    await waitFor(() => expect(startTailMock).toHaveBeenCalledWith(IME, "Timestamped", 100, 2, 3));
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledWith(IME, "Timestamped", 100, 2, 3, expect.any(Number)));
     await waitFor(() => expect(eventMocks.tailListener).not.toBeNull());
     expect(startTailMock.mock.calls.map((call) => call[0])).not.toContain(AGENT);
     const before = useLogStore.getState().entries;
@@ -836,8 +992,8 @@ describe("merged tab live tailing", () => {
     act(() => useLogStore.getState().closeMergedTab());
 
     await waitFor(() => {
-      expect(stopTailMock).toHaveBeenCalledWith(IME);
-      expect(stopTailMock).toHaveBeenCalledWith(AGENT);
+      expect(stopTailMock).toHaveBeenCalledWith(IME, expect.any(Number));
+      expect(stopTailMock).toHaveBeenCalledWith(AGENT, expect.any(Number));
     });
   });
 
@@ -1083,8 +1239,8 @@ describe("merged tab live tailing", () => {
     await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(3));
     expect(startTailMock.mock.calls[2][0]).toBe(replacement);
     expect(stopTailMock).toHaveBeenCalledTimes(2);
-    expect(stopTailMock).toHaveBeenCalledWith(IME);
-    expect(stopTailMock).toHaveBeenCalledWith(AGENT);
+    expect(stopTailMock).toHaveBeenCalledWith(IME, expect.any(Number));
+    expect(stopTailMock).toHaveBeenCalledWith(AGENT, expect.any(Number));
 
     act(() => useLogStore.getState().closeDiff());
     expect(useLogStore.getState().sourceOpenMode).toBe("single-file");

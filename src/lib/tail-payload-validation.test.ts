@@ -44,6 +44,7 @@ function amendment(
 
 function payload(overrides: Partial<TailPayload> = {}): TailPayload {
   return {
+    ordinaryWatchEpoch: 1,
     entries: [],
     amendments: [],
     filePath: "/logs/Log_1.log",
@@ -55,6 +56,17 @@ function payload(overrides: Partial<TailPayload> = {}): TailPayload {
 }
 
 describe("parseTailPayload", () => {
+  it.each([undefined, null, 0, -1, 1.5, "1", Number.MAX_SAFE_INTEGER + 1])(
+    "rejects an ordinary watcher epoch of %s",
+    (ordinaryWatchEpoch) => {
+      expect(parseTailPayload({ ...payload(), ordinaryWatchEpoch })).toBeNull();
+    },
+  );
+
+  it("rejects competing ordinary and firewall controls", () => {
+    expect(parseTailPayload({ ...firewallPayload(), ordinaryWatchEpoch: 1 })).toBeNull();
+  });
+
   it.each([
     {
       name: "entry start line",

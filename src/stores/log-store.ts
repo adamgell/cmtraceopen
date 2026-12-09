@@ -668,7 +668,7 @@ interface LogState {
   selectedSourceFilePath: string | null;
   /** Included files when the active source is loaded as an aggregate folder stream. */
   aggregateFiles: AggregateSourceFile[];
-  /** Changes only when an aggregate source is explicitly loaded or replaced. */
+  /** Changes when an accepted tail source or its initial rows are replaced. */
   aggregateTailGeneration: number;
   /** User-visible source loading/selection state. */
   sourceStatus: SourceStatus;
@@ -707,6 +707,9 @@ interface LogState {
   pendingScrollTarget: { filePath: string; lineNumber: number } | null;
 
   firewallSources: Record<string, FirewallSourceState>;
+  ordinaryWatchEpochs: ReadonlyMap<string, number>;
+  beginOrdinaryWatch: (filePath: string) => number;
+  endOrdinaryWatch: (filePath: string, epoch: number) => void;
   registerFirewallSource: (snapshot: ParseResult) => void;
   beginFirewallWatch: (filePath: string) => FirewallControlToken | undefined;
   endFirewallWatch: (filePath: string, token: FirewallControlToken) => void;
@@ -885,7 +888,53 @@ function recomputeAndSetMatches(): void {
   });
 }
 
+const ORDINARY_WATCH_EPOCH_KEY = "cmtraceopen:ordinary-watch-epoch";
+
+let ordinaryWatchEpoch = (() => {
+  try {
+    const stored = Number(globalThis.sessionStorage.getItem(ORDINARY_WATCH_EPOCH_KEY));
+    return Number.isSafeInteger(stored) && stored > 0 ? stored : 0;
+  } catch {
+    return 0;
+  }
+})();
+
+function allocateOrdinaryWatchEpoch(): number {
+  const next = ordinaryWatchEpoch + 1;
+  if (!Number.isSafeInteger(next)) {
+    throw new Error("Ordinary watcher epoch exhausted");
+  }
+  ordinaryWatchEpoch = next;
+  try {
+    globalThis.sessionStorage.setItem(ORDINARY_WATCH_EPOCH_KEY, String(next));
+  } catch {
+    // A WebView without storage still allocates in order during this runtime.
+  }
+  return next;
+}
+
+function retireOrdinaryWatches(state: LogState) {
+  return {
+    ordinaryWatchEpochs: new Map<string, number>(),
+    aggregateTailGeneration: state.aggregateTailGeneration + 1,
+  };
+}
+
 export const useLogStore = create<LogState>((set, get) => ({
+  ordinaryWatchEpochs: new Map(),
+  beginOrdinaryWatch: (filePath) => {
+    const epoch = allocateOrdinaryWatchEpoch();
+    set((state) => ({
+      ordinaryWatchEpochs: new Map(state.ordinaryWatchEpochs).set(filePath, epoch),
+    }));
+    return epoch;
+  },
+  endOrdinaryWatch: (filePath, epoch) => set((state) => {
+    if (state.ordinaryWatchEpochs.get(filePath) !== epoch) return state;
+    const ordinaryWatchEpochs = new Map(state.ordinaryWatchEpochs);
+    ordinaryWatchEpochs.delete(filePath);
+    return { ordinaryWatchEpochs };
+  }),
   firewallSources: {},
   registerFirewallSource: (snapshot) => set(state => {
     const sources = { ...state.firewallSources };
@@ -1016,6 +1065,7 @@ export const useLogStore = create<LogState>((set, get) => ({
   hasFindSession: () => get().findQuery.trim().length > 0 && get().findMatchIds.length > 0,
   setEntries: (entries) => {
     set((state) => ({
+      ...retireOrdinaryWatches(state),
       entries,
       guidNameMap: buildGuidNameMap(entries),
       selectedId:
@@ -1265,14 +1315,25 @@ export const useLogStore = create<LogState>((set, get) => ({
   setFormatDetected: (format) => set({ formatDetected: format }),
   setParserSelection: (selection) => set({ parserSelection: selection }),
   setTotalLines: (count) => set({ totalLines: count }),
-  setSourceOpenMode: (mode) => set({ sourceOpenMode: mode }),
+  setSourceOpenMode: (mode) => set((state) => ({
+    sourceOpenMode: mode,
+    ...(mode !== "diff" && mode !== getTailSourceOpenMode(state)
+      ? retireOrdinaryWatches(state)
+      : {}),
+  })),
   setAggregateFiles: (files) =>
     set((state) => ({
+      ...retireOrdinaryWatches(state),
       aggregateFiles: files,
-      aggregateTailGeneration: state.aggregateTailGeneration + 1,
     })),
   setOpenFilePath: (path) =>
-    set({ openFilePath: path, selectedSourceFilePath: path }),
+    set((state) => ({
+      ...(path !== state.openFilePath && getTailSourceOpenMode(state) === "single-file"
+        ? retireOrdinaryWatches(state)
+        : {}),
+      openFilePath: path,
+      selectedSourceFilePath: path,
+    })),
   setActiveSource: (source) => set({ activeSource: source }),
   setSourceEntries: (entries) => set({ sourceEntries: entries }),
   setBundleMetadata: (metadata) => set({ bundleMetadata: metadata }),
@@ -1282,7 +1343,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       knownSourceToolbarFamilies: buildToolbarKnownSourceFamilies(sources),
     }),
   setSelectedSourceFilePath: (path) =>
-    set({ selectedSourceFilePath: path, openFilePath: path }),
+    get().setOpenFilePath(path),
   setSourceStatus: (status) => set({ sourceStatus: status }),
   clearSourceStatus: () =>
     set({
@@ -1333,7 +1394,8 @@ export const useLogStore = create<LogState>((set, get) => ({
     findRegexError: null,
   }),
   clearActiveFile: () =>
-    set({
+    set((state) => ({
+      ...retireOrdinaryWatches(state),
       entries: [],
       selectedId: null,
       isPaused: false,
@@ -1344,7 +1406,6 @@ export const useLogStore = create<LogState>((set, get) => ({
       openFilePath: null,
       selectedSourceFilePath: null,
       aggregateFiles: [],
-      aggregateTailGeneration: 0,
       activeColumns: DEFAULT_COLUMNS,
       byteOffset: 0,
       guidNameMap: {},
@@ -1356,9 +1417,10 @@ export const useLogStore = create<LogState>((set, get) => ({
       findCurrentIndex: -1,
       findRegexError: null,
       pendingScrollTarget: null,
-    }),
+    })),
   clear: () =>
-    set({
+    set((state) => ({
+      ...retireOrdinaryWatches(state),
       firewallSources: {},
       entries: [],
       selectedId: null,
@@ -1375,7 +1437,6 @@ export const useLogStore = create<LogState>((set, get) => ({
       knownSourceToolbarFamilies: [],
       selectedSourceFilePath: null,
       aggregateFiles: [],
-      aggregateTailGeneration: 0,
       activeColumns: DEFAULT_COLUMNS,
       sourceStatus: {
         kind: "idle",
@@ -1396,7 +1457,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       findCurrentIndex: -1,
       findRegexError: null,
       pendingScrollTarget: null,
-    }),
+    })),
   setFolderLoadRequestId: (requestId) => set({ folderLoadRequestId: requestId }),
   setFolderLoadProgress: (progress) =>
     set(
@@ -1458,7 +1519,8 @@ export const useLogStore = create<LogState>((set, get) => ({
     const merged = mergeEntries(entriesByFile);
     const cacheKey = buildMergeCacheKey(validPaths, entryCounts);
 
-    set({
+    set((state) => ({
+      ...retireOrdinaryWatches(state),
       mergedTabState: {
         sourceFilePaths: validPaths,
         colorAssignments,
@@ -1472,7 +1534,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       sourceOpenMode: "merged" as SourceOpenMode,
       selectedId: null,
       correlatedEntries: [],
-    });
+    }));
   },
 
   appendMergedEntries: (filePath, newEntries, observedThroughLine = null) => {
@@ -1582,13 +1644,14 @@ export const useLogStore = create<LogState>((set, get) => ({
   },
 
   closeMergedTab: () => {
-    set({
+    set((state) => ({
+      ...retireOrdinaryWatches(state),
       mergedTabState: null,
       entries: [],
       sourceOpenMode: null,
       selectedId: null,
       correlatedEntries: [],
-    });
+    }));
   },
 
   setFileVisibility: (filePath, visible) => {

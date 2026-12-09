@@ -1086,10 +1086,12 @@ describe("source loading progress ownership", () => {
 
   it("clears prior progress before starting a multi-file load", async () => {
     const stopTailRequest = deferred<void>();
+    const currentPath = "C:/Windows/CCM/Logs/Current.log";
     useLogStore.setState({
-      openFilePath: "C:/Windows/CCM/Logs/Current.log",
+      openFilePath: currentPath,
       folderLoadProgress: 0.5,
     });
+    const epoch = useLogStore.getState().beginOrdinaryWatch(currentPath);
     commands.stopTail.mockReturnValueOnce(stopTailRequest.promise);
     commands.parseFilesBatch.mockResolvedValueOnce([]);
 
@@ -1098,9 +1100,7 @@ describe("source loading progress ownership", () => {
       "C:/Windows/CCM/Logs/CIAgent.log",
     ]);
     await vi.waitFor(() => {
-      expect(commands.stopTail).toHaveBeenCalledWith(
-        "C:/Windows/CCM/Logs/Current.log",
-      );
+      expect(commands.stopTail).toHaveBeenCalledWith(currentPath, epoch);
     });
 
     expect(useLogStore.getState().folderLoadProgress).toBeNull();

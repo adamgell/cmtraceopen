@@ -64,11 +64,23 @@ pub(crate) struct EventLogQueryCancel {
     pub in_flight: AtomicUsize,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum TailSessionLease {
+    Ordinary(u64),
+    Firewall(crate::watcher::firewall::FirewallControlToken),
+}
+
+#[derive(Default)]
+pub(crate) struct TailSessionSlot {
+    pub(crate) ordinary_high_water: u64,
+    pub(crate) active: Option<(TailSessionLease, TailSession)>,
+}
+
 /// Application-wide managed state.
 pub struct AppState {
     pub open_files: Mutex<HashMap<PathBuf, OpenFile>>,
-    /// Active tail-watching sessions keyed by file path
-    pub tail_sessions: Mutex<HashMap<PathBuf, TailSession>>,
+    /// Workers and ordinary lease watermarks keyed by file path.
+    pub(crate) tail_sessions: Mutex<HashMap<PathBuf, TailSessionSlot>>,
     /// File paths passed as CLI arguments at startup via OS file association.
     /// Consumed (cleared) on first retrieval so they are only processed once.
     pub initial_file_paths: Mutex<Vec<String>>,

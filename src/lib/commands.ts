@@ -2465,13 +2465,21 @@ export async function openLogSourceFolderAggregate(
   );
 }
 
+export type TailWatchControl = FirewallControlToken | number;
+
+function tailWatchArgs(control: TailWatchControl) {
+  return typeof control === "number"
+    ? { ordinaryWatchEpoch: control }
+    : { firewallControl: control };
+}
+
 export async function startTail(
   path: string,
   format: LogFormat,
   byteOffset: number,
   nextId: number,
   nextLine: number,
-  firewallControl?: FirewallControlToken,
+  control: TailWatchControl,
 ): Promise<void> {
   return invokeCommand("start_tail", {
     path,
@@ -2479,20 +2487,20 @@ export async function startTail(
     byteOffset,
     nextId,
     nextLine,
-    ...(firewallControl ? { firewallControl } : {}),
+    ...tailWatchArgs(control),
   });
 }
 
-export async function stopTail(path: string, firewallControl?: FirewallControlToken): Promise<void> {
-  return invokeCommand("stop_tail", { path, ...(firewallControl ? { firewallControl } : {}) });
+export async function stopTail(path: string, control: TailWatchControl): Promise<void> {
+  return invokeCommand("stop_tail", { path, ...tailWatchArgs(control) });
 }
 
-export async function pauseTail(path: string, firewallControl?: FirewallControlToken): Promise<void> {
-  return invokeCommand("pause_tail", { path, ...(firewallControl ? { firewallControl } : {}) });
+export async function pauseTail(path: string, control: TailWatchControl): Promise<void> {
+  return invokeCommand("pause_tail", { path, ...tailWatchArgs(control) });
 }
 
-export async function resumeTail(path: string, firewallControl?: FirewallControlToken): Promise<void> {
-  return invokeCommand("resume_tail", { path, ...(firewallControl ? { firewallControl } : {}) });
+export async function resumeTail(path: string, control: TailWatchControl): Promise<void> {
+  return invokeCommand("resume_tail", { path, ...tailWatchArgs(control) });
 }
 
 export async function analyzeIntuneLogs(

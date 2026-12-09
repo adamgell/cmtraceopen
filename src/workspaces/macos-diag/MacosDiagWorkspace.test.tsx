@@ -1,7 +1,9 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MacosDiagWorkspace } from "./MacosDiagWorkspace";
 import { useMacosDiagStore } from "./macos-diag-store";
+import { openLogSourceFile, stopTail } from "../../lib/commands";
+import { useLogStore } from "../../stores/log-store";
 import type {
   MacosDefenderResult,
   MacosDiagEnvironment,
@@ -21,7 +23,8 @@ vi.mock("../../lib/commands", () => ({
   macosGetPackageInfo: vi.fn(),
   macosGetPackageFiles: vi.fn(),
   macosQueryUnifiedLog: vi.fn(),
-  openLogFile: vi.fn(),
+  openLogSourceFile: vi.fn(),
+  stopTail: vi.fn(),
 }));
 
 vi.mock("@tanstack/react-virtual", () => ({
@@ -170,6 +173,47 @@ function seedReadyEnvironment() {
     activeTab: "intune-logs",
   });
 }
+
+it.each(["Intune Logs", "Defender"])("opens a %s file as the owned viewer source", async (tab) => {
+  seedReadyEnvironment();
+  const file = intuneLogs().files[0];
+  if (tab === "Defender") {
+    useMacosDiagStore.setState({ defenderResult: { ...defender(), logFiles: [file] } });
+  }
+  const previousPath = "/logs/retired.log";
+  useLogStore.setState({ openFilePath: previousPath, sourceOpenMode: "single-file" });
+  const previousEpoch = useLogStore.getState().beginOrdinaryWatch(previousPath);
+  vi.mocked(stopTail).mockResolvedValue(undefined);
+  vi.mocked(openLogSourceFile).mockResolvedValue({
+    filePath: file.path,
+    formatDetected: "Plain",
+    parserSelection: {
+      parser: "plain",
+      implementation: "plainText",
+      provenance: "fallback",
+      parseQuality: "textFallback",
+      recordFraming: "physicalLine",
+      dateOrder: null,
+    },
+    entries: [],
+    totalLines: 0,
+    parseErrors: 0,
+    fileSize: 0,
+    byteOffset: 0,
+    modifiedUnixMs: null,
+  });
+  try {
+    render(<MacosDiagWorkspace />);
+    if (tab === "Defender") fireEvent.click(screen.getByRole("tab", { name: /Defender/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Open( in log viewer)?$/ }));
+
+    await waitFor(() => expect(useLogStore.getState().openFilePath).toBe(file.path));
+    expect(stopTail).toHaveBeenCalledWith(previousPath, previousEpoch);
+    expect(useLogStore.getState().ordinaryWatchEpochs.has(previousPath)).toBe(false);
+  } finally {
+    useLogStore.getState().clear();
+  }
+});
 
 afterEach(() => {
   cleanup();
