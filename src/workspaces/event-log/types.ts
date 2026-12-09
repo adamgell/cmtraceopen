@@ -116,7 +116,7 @@ export interface EvtxCoverageGap {
 export type EvtxArchiveMemberKind = "evtx" | "text" | "registry" | "binary" | "directory";
 export type EvtxArchiveMemberOutcome =
   | "parsed"
-  | "inventory"
+  | "inventoryOnly"
   | "unsupported"
   | "malformed"
   | "duplicate"

@@ -297,7 +297,7 @@ pub enum EvtxArchiveMemberKind {
 pub enum EvtxArchiveMemberOutcome {
     Parsed,
     /// A directory or successfully inventoried file outside the event sources.
-    Inventory,
+    InventoryOnly,
     Unsupported,
     Malformed,
     Duplicate,
