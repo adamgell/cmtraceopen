@@ -130,6 +130,7 @@ function isCoverageGap(value: unknown): value is EvtxCoverageGap {
   return (
     typeof gap.source === "string" &&
     typeof gap.reason === "string" &&
+    (gap.sourceIsPattern === undefined || typeof gap.sourceIsPattern === "boolean") &&
     typeof gap.kind === "string" &&
     COVERAGE_GAP_KINDS[gap.kind as EvtxCoverageGapKind] === true &&
     (gap.chunkId === undefined ||
@@ -165,6 +166,7 @@ function coverageGapKey(gap: EvtxCoverageGap): string {
     gap.source,
     gap.kind,
     gap.reason,
+    gap.sourceIsPattern === true,
     gap.chunkId,
     recordIdentity,
     gap.providerMessage?.provider,
@@ -245,9 +247,10 @@ export function mergeDiagnosisCoverageGaps(
     source: gap.path,
     kind: gap.kind,
     reason: gap.reason,
+    ...(gap.sourceIsPattern === true ? { sourceIsPattern: true } : {}),
   }));
   const formattedCoverageGaps = new Set(
-    [...coverageDetails, ...typedManifestGaps].map(formatCoverageGap)
+    [...coverageDetails, ...typedManifestGaps].map((gap) => formatCoverageGap(gap).trim())
   );
   const legacyGaps = legacyCoverageGaps
     .filter((gap) => !formattedCoverageGaps.has(gap.trim()))
@@ -371,7 +374,7 @@ export function assertParseResultShape(value: unknown): {
   };
 }
 
-function isEventLogSourceCoverage(value: unknown): value is EventLogSourceCoverage {
+export function isEventLogSourceCoverage(value: unknown): value is EventLogSourceCoverage {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Record<string, unknown>;
   return (
@@ -382,6 +385,7 @@ function isEventLogSourceCoverage(value: unknown): value is EventLogSourceCovera
       candidate.kind === "invalidPattern" ||
       candidate.kind === "limitReached") &&
     typeof candidate.path === "string" &&
-    typeof candidate.reason === "string"
+    typeof candidate.reason === "string" &&
+    (candidate.sourceIsPattern === undefined || typeof candidate.sourceIsPattern === "boolean")
   );
 }

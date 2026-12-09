@@ -105,6 +105,7 @@ export interface EvtxCoverageGap {
   source: string;
   kind: EvtxCoverageGapKind;
   reason: string;
+  sourceIsPattern?: boolean;
   chunkId?: number;
   eventRecordId?: number;
   /** Exact decimal u64 identity when the JSON number is outside JavaScript's safe range. */
@@ -149,13 +150,12 @@ export interface EventLogSourceManifestEntry {
   kind: EventLogSourceKind;
 }
 
-export type EventLogSourceCoverage =
-  | { kind: "unsupported"; path: string; reason: string }
-  | { kind: "accessDenied"; path: string; reason: string }
-  | { kind: "missing"; path: string; reason: string }
-  | { kind: "empty"; path: string; reason: string }
-  | { kind: "invalidPattern"; path: string; reason: string }
-  | { kind: "limitReached"; path: string; reason: string };
+export interface EventLogSourceCoverage {
+  kind: "unsupported" | "accessDenied" | "missing" | "empty" | "invalidPattern" | "limitReached";
+  path: string;
+  reason: string;
+  sourceIsPattern?: boolean;
+}
 
 export interface EventLogSourceManifest {
   entries: EventLogSourceManifestEntry[];
