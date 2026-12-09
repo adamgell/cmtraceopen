@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  startTail, stopTail, pauseTail, resumeTail,
+  allocateTailWatchEpoch, startTail, stopTail, pauseTail, resumeTail,
   captureSccmDiagnostics,
   authorizeSccmAdvancedCapture,
   cancelSccmAdvancedCapture,
@@ -2490,17 +2490,41 @@ describe("event-log session id rules shared with the backend", () => {
   });
 });
 
-describe("firewall command tokens", () => {
+describe("tail watcher command tokens", () => {
   it("passes the same source token to all four controls", async () => {
     vi.mocked(invoke).mockResolvedValue(undefined);
     const token = { sourceSessionId: "synthetic-session", watchEpoch: 7 };
-    await startTail("/synthetic/firewall.log", "Timestamped", 0, 0, 1, token);
+    await startTail("/synthetic/firewall.log", { firewallControl: token });
     await pauseTail("/synthetic/firewall.log", token);
     await resumeTail("/synthetic/firewall.log", token);
     await stopTail("/synthetic/firewall.log", token);
     for (const command of ["start_tail", "pause_tail", "resume_tail", "stop_tail"]) {
       expect(invoke).toHaveBeenCalledWith(command, expect.objectContaining({ firewallControl: token }));
     }
+  });
+
+  it("passes the captured ordinary epoch to all four controls", async () => {
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    const path = "/logs/ordinary.log";
+    const epoch = 7;
+    const ordinaryTailSeed = "accepted-native-seed";
+    await startTail(path, { ordinaryWatchEpoch: epoch, ordinaryTailSeed });
+    await pauseTail(path, epoch);
+    await resumeTail(path, epoch);
+    await stopTail(path, epoch);
+    expect(invoke).toHaveBeenCalledWith("start_tail", {
+      path, ordinaryWatchEpoch: epoch, ordinaryTailSeed,
+    });
+    for (const command of ["pause_tail", "resume_tail", "stop_tail"]) {
+      expect(invoke).toHaveBeenCalledWith(command, { path, ordinaryWatchEpoch: epoch });
+    }
+  });
+
+  it("allocates watch epochs through native IPC and rejects invalid responses", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(7).mockResolvedValueOnce(0);
+    await expect(allocateTailWatchEpoch()).resolves.toBe(7);
+    expect(invoke).toHaveBeenCalledWith("allocate_tail_watch_epoch", undefined);
+    await expect(allocateTailWatchEpoch()).rejects.toThrow();
   });
 });
 

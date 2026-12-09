@@ -9,9 +9,9 @@ import {
 } from "@fluentui/react-components";
 import { useMacosDiagStore } from "./macos-diag-store";
 import { useUiStore } from "../../stores/ui-store";
-import { useLogStore } from "../../stores/log-store";
-import { macosInspectDefender, openLogFile } from "../../lib/commands";
+import { macosInspectDefender } from "../../lib/commands";
 import { getLogListMetrics } from "../../lib/log-accessibility";
+import { loadLogSource } from "../../lib/log-source";
 import type { MacosLogFileEntry } from "./types";
 
 const useStyles = makeStyles({
@@ -174,14 +174,9 @@ export function MacosDiagDefenderTab() {
 
   const handleOpenLogFile = async (file: MacosLogFileEntry) => {
     try {
-      const result = await openLogFile(file.path);
-      const logState = useLogStore.getState();
-      logState.setEntries(result.entries);
-      logState.setSourceStatus({
-        kind: "loaded",
-        message: `Loaded ${file.fileName}`,
-      });
-      setActiveView("log");
+      if (await loadLogSource({ kind: "file", path: file.path }, { preserveViewerOnFailure: true })) {
+        setActiveView("log");
+      }
     } catch (err) {
       console.error("[macos-diag] failed to open defender log", err);
     }

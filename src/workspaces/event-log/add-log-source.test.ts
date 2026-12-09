@@ -915,6 +915,7 @@ describe("a failed load", () => {
     const rejected = "C:\\logs\\locked.log";
     dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce([B]).mockResolvedValueOnce([rejected]);
     await addLogSource("file");
+    useLogStore.getState().beginOrdinaryWatches(new Map([[A, 1]]));
     const retirementStarted = deferred<void>();
     const retirementFinished = deferred<void>();
     commands.stopTail.mockImplementationOnce(() => {
@@ -931,7 +932,7 @@ describe("a failed load", () => {
     expect(laterOutcome.status).toBe("failed");
     expect((await replacement).status).toBe("added");
     expect(correlated().map((source) => source.path)).toEqual([B]);
-    expect(commands.stopTail.mock.calls).toEqual([[A]]);
+    expect(commands.stopTail.mock.calls).toEqual([[A, 1]]);
   });
 });
 
