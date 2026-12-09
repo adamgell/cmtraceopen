@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
-use chrono::{SecondsFormat, TimeZone, Utc};
 use cmtraceopen_parser::intune::enrollment::windows::esp::{
     extract_guid, normalize_timestamp, EspArtifactCoverage, EspArtifactStatus,
     EspDeploymentLogObservation, EspEvidenceProvenance, EspEvidenceRecord, EspEvidenceRef,
@@ -14,6 +13,7 @@ use cmtraceopen_parser::intune::enrollment::windows::esp::{
     EspRegistryObservation, EspRegistryProvenance, EspSensitivity, EspSourceAccessState,
     EspSourceKind, EspTimestamp, EspTimestampKind,
 };
+use jiff::Timestamp;
 #[cfg(any(target_os = "windows", test))]
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -708,10 +708,9 @@ fn log_context(
 
 fn log_timestamp(entry: &LogEntry) -> Option<EspTimestamp> {
     if let Some(timestamp) = entry.timestamp {
-        let normalized = Utc
-            .timestamp_millis_opt(timestamp)
-            .single()
-            .map(|value| value.to_rfc3339_opts(SecondsFormat::Millis, true));
+        let normalized = Timestamp::from_millisecond(timestamp)
+            .ok()
+            .map(|value| format!("{value:.3}"));
         return Some(EspTimestamp {
             raw_text: entry
                 .timestamp_display
