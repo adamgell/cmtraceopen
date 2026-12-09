@@ -36,16 +36,12 @@ impl RecordedInstant {
     }
 
     pub(crate) fn duration_since(self, other: Self) -> SignedDuration {
-        let left = crate::timestamp::epoch_seconds(self.instant);
-        let right = crate::timestamp::epoch_seconds(other.instant);
-        // Only the endpoints can supply evidence of a leap second. Count the
-        // extra second when the interval enters it, in either direction.
-        let extra = match left.cmp(&right) {
-            std::cmp::Ordering::Less => -i64::from(other.leap),
-            std::cmp::Ordering::Equal => i64::from(self.leap) - i64::from(other.leap),
-            std::cmp::Ordering::Greater => i64::from(self.leap),
-        };
-        self.instant.duration_since(other.instant) + SignedDuration::from_secs(extra)
+        crate::timestamp::evidence_duration_since(
+            self.instant,
+            self.leap,
+            other.instant,
+            other.leap,
+        )
     }
 
     pub(crate) fn utc_string(self) -> String {

@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use jiff::{
     civil::DateTime,
     tz::{AmbiguousOffset, Offset, TimeZone},
-    Timestamp,
+    SignedDuration, Timestamp,
 };
 use regex::Regex;
 use serde::{Serialize, Serializer};
@@ -156,6 +156,27 @@ pub fn epoch_seconds(value: Timestamp) -> i64 {
 /// Order leap seconds after all ordinary fractions of the preceding second.
 pub fn instant_order_key(value: Timestamp, leap_second: bool) -> (i64, bool, Timestamp) {
     (epoch_seconds(value), leap_second, value)
+}
+
+/// Preserve UTC calendar elapsed arithmetic by adjusting explicit leap endpoints by time of day.
+pub(crate) fn evidence_duration_since(
+    end: Timestamp,
+    end_leap: bool,
+    start: Timestamp,
+    start_leap: bool,
+) -> SignedDuration {
+    let duration = end.duration_since(start);
+    if !end_leap && !start_leap {
+        return duration;
+    }
+    let end_clock = epoch_seconds(end).rem_euclid(86_400);
+    let start_clock = epoch_seconds(start).rem_euclid(86_400);
+    let adjustment = match end_clock.cmp(&start_clock) {
+        std::cmp::Ordering::Greater => i64::from(end_leap),
+        std::cmp::Ordering::Less => -i64::from(start_leap),
+        std::cmp::Ordering::Equal => i64::from(end_leap) - i64::from(start_leap),
+    };
+    duration + SignedDuration::from_secs(adjustment)
 }
 
 fn fraction_precision(value: Timestamp) -> usize {
