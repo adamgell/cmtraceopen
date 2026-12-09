@@ -2,7 +2,6 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{
     de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor},
     ser::{Error as _, SerializeStruct},
@@ -1692,10 +1691,8 @@ fn validate_content_binding(
 
 fn normalized_collected_at(value: Option<&str>) -> Option<String> {
     value.map(|value| {
-        DateTime::parse_from_rfc3339(value)
+        crate::timestamp::rfc3339_utc_string(value)
             .expect("client intake validates collection timestamps before projection")
-            .with_timezone(&Utc)
-            .to_rfc3339_opts(SecondsFormat::AutoSi, true)
     })
 }
 
@@ -1935,7 +1932,7 @@ fn is_safe_collected_at(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_COLLECTED_AT_CHARS
         && value.is_ascii()
-        && DateTime::parse_from_rfc3339(value).is_ok()
+        && crate::timestamp::parse_rfc3339(value).is_ok()
 }
 
 fn is_safe_unknown_rotation(rotation: &SccmRotation) -> bool {

@@ -3,7 +3,6 @@
 //! This module accepts operator-supplied bytes only. It does not participate in
 //! server intake, source discovery, collection, or semantic analysis.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -257,13 +256,18 @@ fn validate_snapshot_contents(snapshot: &WireSnapshot) -> Result<(), SccmSiteDat
     Ok(())
 }
 
-fn validate_utc(value: &str) -> Result<DateTime<Utc>, SccmSiteDatabaseExportError> {
+fn validate_utc(value: &str) -> Result<(i64, bool, u32), SccmSiteDatabaseExportError> {
     if !value.ends_with('Z') {
         return Err(SccmSiteDatabaseExportError::InvalidTimestamp);
     }
-    DateTime::parse_from_rfc3339(value)
-        .map(|timestamp| timestamp.with_timezone(&Utc))
-        .map_err(|_| SccmSiteDatabaseExportError::InvalidTimestamp)
+    let instant = crate::timestamp::parse_rfc3339(value)
+        .map_err(|_| SccmSiteDatabaseExportError::InvalidTimestamp)?;
+    // A leap second sorts after all fractions of :59 and before the next minute.
+    Ok((
+        crate::timestamp::epoch_seconds(instant),
+        value.get(17..19) == Some("60"),
+        instant.as_nanosecond().rem_euclid(1_000_000_000) as u32,
+    ))
 }
 
 fn opaque_handle(value: &str, prefix: &str) -> bool {
