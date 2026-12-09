@@ -16,6 +16,8 @@ use std::thread;
 #[cfg(target_os = "windows")]
 use std::time::Duration;
 
+#[cfg(target_os = "windows")]
+use super::comparison_projection::{ComparisonProjection, QueryBatch};
 #[cfg(any(target_os = "windows", test))]
 use super::event_node::{extract_event_data, extract_system_fields, parse_event_xml};
 #[cfg(target_os = "windows")]
@@ -886,6 +888,7 @@ pub fn query_channel_filtered(
         None,
         "Live",
         &NEVER_CANCELLED,
+        None,
         |_, _| {},
         |_| Ok(()),
     )
@@ -909,6 +912,7 @@ pub fn query_channel_with_progress(
         None,
         "Live",
         &NEVER_CANCELLED,
+        None,
         on_progress,
         |_| Ok(()),
     )
@@ -933,6 +937,7 @@ pub fn query_channel_filtered_with_progress(
         None,
         "Live",
         &NEVER_CANCELLED,
+        None,
         on_progress,
         |_| Ok(()),
     )
@@ -940,21 +945,21 @@ pub fn query_channel_filtered_with_progress(
 
 /// Queries a channel, delivering each batch of records as it is read.
 ///
-/// `on_batch` is handed every batch and is expected to take the records from it. Whatever it leaves
-/// is returned in the [`ChannelScan`], so a caller that forgets to drain still gets correct results
-/// rather than losing them; it simply holds the channel in memory as before. A callback error
-/// aborts the query and is returned to the caller.
+/// The callback takes streamed rows from each batch. Ordinary rows it leaves behind are
+/// returned in the [`ChannelScan`]. Compact comparison rows are only streamed. A callback
+/// error aborts the query and is returned to the caller.
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
-pub fn query_channel_streamed(
+pub(super) fn query_channel_streamed(
     channel: &str,
     filter: &EventQueryFilter,
     maps: &MapRegistry,
     providers: &std::sync::RwLock<ProviderStore>,
     max_events: Option<u64>,
     is_cancelled: &AtomicBool,
+    comparison_projection: Option<&ComparisonProjection>,
     on_progress: impl Fn(usize, Option<usize>),
-    on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
+    on_batch: impl FnMut(&mut QueryBatch) -> Result<(), String>,
 ) -> Result<ChannelScan, String> {
     query_channel_inner(
         channel,
@@ -965,6 +970,7 @@ pub fn query_channel_streamed(
         None,
         "Live",
         is_cancelled,
+        comparison_projection,
         on_progress,
         on_batch,
     )
@@ -973,7 +979,7 @@ pub fn query_channel_streamed(
 /// Queries one channel from a remote computer using the current Windows credentials.
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
-pub fn query_remote_channel_streamed(
+pub(super) fn query_remote_channel_streamed(
     machine: &str,
     channel: &str,
     filter: &EventQueryFilter,
@@ -981,8 +987,9 @@ pub fn query_remote_channel_streamed(
     providers: &std::sync::RwLock<ProviderStore>,
     max_events: Option<u64>,
     is_cancelled: &AtomicBool,
+    comparison_projection: Option<&ComparisonProjection>,
     on_progress: impl Fn(usize, Option<usize>),
-    on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
+    on_batch: impl FnMut(&mut QueryBatch) -> Result<(), String>,
 ) -> Result<ChannelScan, String> {
     let (session, machine) = open_remote_session(machine)?;
     let source_label = format!("Remote: {machine}");
@@ -995,6 +1002,7 @@ pub fn query_remote_channel_streamed(
         Some(session.raw()),
         &source_label,
         is_cancelled,
+        comparison_projection,
         on_progress,
         on_batch,
     )
@@ -1002,10 +1010,8 @@ pub fn query_remote_channel_streamed(
 
 /// Reads a channel, handing each fetched batch to `on_batch` as it is built.
 ///
-/// `on_batch` receives the batch by mutable reference and may take the records out of it. Whatever
-/// it leaves behind is accumulated into the returned [`ChannelScan`]. That is the whole difference
-/// between streaming and collecting: a caller that drains never holds more than one batch, and a
-/// caller that ignores the argument gets the channel in one piece exactly as before. A callback
+/// Ordinary records left in the batch are accumulated into the returned [`ChannelScan`].
+/// The comparison command drains its compact rows through the same callback. A callback
 /// error aborts the query and is returned to the caller.
 ///
 /// The distinction matters because one channel dominates a scan. On a measured seven-day scan,
@@ -1022,8 +1028,9 @@ fn query_channel_inner(
     session: Option<EVT_HANDLE>,
     source_label: &str,
     is_cancelled: &AtomicBool,
+    comparison_projection: Option<&ComparisonProjection>,
     on_progress: impl Fn(usize, Option<usize>),
-    mut on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
+    mut on_batch: impl FnMut(&mut QueryBatch) -> Result<(), String>,
 ) -> Result<ChannelScan, String> {
     let remote = source_label.starts_with("Remote:");
     let coverage_channel = if let Some(machine) = source_label.strip_prefix("Remote: ") {
@@ -1144,7 +1151,7 @@ fn query_channel_inner(
         // batch as it is produced. A caller that takes them holds nothing here, which is what keeps
         // a channel the size of Security from occupying its whole result set before anything is
         // shown.
-        let mut batch_records: Vec<EvtxRecord> = Vec::new();
+        let mut batch_records = QueryBatch::default();
 
         for raw_handle in raw_handles.into_iter().take(returned as usize) {
             if produced + batch_records.len() >= limit {
@@ -1195,72 +1202,77 @@ fn query_channel_inner(
                     continue;
                 }
             };
-            let system = extract_system_fields(&parsed);
-            let event_fields = extract_event_data(&parsed);
-
-            // Only attempted when the event named a provider. Asking the service for the metadata
-            // of a publisher the event never named would fail once per event and cache the failure
-            // under a name no provider has.
-            let mut message_outcome = match system.provider.as_deref() {
-                Some(provider) => {
-                    let provider_channel =
-                        provider_database_channel(system.channel.as_deref(), channel);
-                    let described = providers
-                        .read()
-                        .map_err(|_| "provider store lock was poisoned".to_string())
-                        .and_then(|store| {
-                            super::parser::describe_event(
-                                &store,
-                                provider,
-                                provider_channel,
-                                system.event_id.unwrap_or(0),
-                                system.version,
-                                &event_fields.insertions,
-                            )
-                        });
-                    select_provider_message(described, &coverage_channel, provider, || {
-                        format_event_message(
-                            event_handle.raw(),
-                            provider,
-                            session,
-                            &mut publisher_metadata,
-                        )
-                    })
-                }
-                None => MessageRenderOutcome::default(),
-            };
-            recover_unregistered_provider_message(&mut message_outcome, &event_fields.fields);
-            for gap in message_outcome.provider_gaps.iter() {
-                message_failures += 1;
-                if provider_gap_dedup.keep(gap) {
-                    log::warn!(
-                        "event=evtx_provider_message_gap channel=\"{channel}\" diagnostic=\"{}\"",
-                        gap.reason
-                    );
-                    provider_gaps.push(gap.clone());
-                }
-            }
-
-            let mut record = super::rendered::record_from_parts(
+            batch_records.push_event(
+                comparison_projection,
                 &parsed,
-                system,
-                event_fields,
-                &xml,
                 channel,
-                maps,
-                message_outcome.message.as_deref(),
+                |system, event_fields| {
+                    // Only attempted when the event named a provider. Asking the service for the metadata
+                    // of a publisher the event never named would fail once per event and cache the failure
+                    // under a name no provider has.
+                    let mut message_outcome = match system.provider.as_deref() {
+                        Some(provider) => {
+                            let provider_channel =
+                                provider_database_channel(system.channel.as_deref(), channel);
+                            let described = providers
+                                .read()
+                                .map_err(|_| "provider store lock was poisoned".to_string())
+                                .and_then(|store| {
+                                    super::parser::describe_event(
+                                        &store,
+                                        provider,
+                                        provider_channel,
+                                        system.event_id.unwrap_or(0),
+                                        system.version,
+                                        &event_fields.insertions,
+                                    )
+                                });
+                            select_provider_message(described, &coverage_channel, provider, || {
+                                format_event_message(
+                                    event_handle.raw(),
+                                    provider,
+                                    session,
+                                    &mut publisher_metadata,
+                                )
+                            })
+                        }
+                        None => MessageRenderOutcome::default(),
+                    };
+                    recover_unregistered_provider_message(&mut message_outcome, &event_fields.fields);
+                    for gap in message_outcome.provider_gaps.iter() {
+                        message_failures += 1;
+                        if provider_gap_dedup.keep(gap) {
+                            log::warn!(
+                                "event=evtx_provider_message_gap channel=\"{channel}\" diagnostic=\"{}\"",
+                                gap.reason
+                            );
+                            provider_gaps.push(gap.clone());
+                        }
+                    }
+                    message_outcome.message
+                },
+                |system, event_fields, rendered_message| {
+                    let mut record = super::rendered::record_from_parts(
+                        &parsed,
+                        system,
+                        event_fields,
+                        &xml,
+                        channel,
+                        maps,
+                        rendered_message,
+                    );
+                    record.source_label = source_label.to_string();
+                    record
+                },
             );
-            record.source_label = source_label.to_string();
-            batch_records.push(record);
         }
 
         produced += batch_records.len();
         on_progress(produced, None);
 
-        // The caller sees the batch before anything else happens to it. Draining it here is what
-        // makes delivery incremental; leaving it collects the channel as before.
+        // Draining makes delivery incremental. Any ordinary rows left over are collected.
         on_batch(&mut batch_records)?;
-        records.append(&mut batch_records);
+        records.append(&mut batch_records.records);
     }
 
     if unparsable > 0 {
@@ -1849,6 +1861,7 @@ fn start_polling_tail(
                 worker_session,
                 &worker_source_label,
                 &NEVER_CANCELLED,
+                None,
                 |_, _| {},
                 |_| Ok(()),
             );
@@ -3942,9 +3955,10 @@ mod live_service_tests {
             &no_providers(),
             Some(10),
             &NEVER_CANCELLED,
+            None,
             |_, _| {},
             |batch| {
-                received.append(batch);
+                received.append(&mut batch.records);
                 Ok(())
             },
         )
@@ -3992,9 +4006,10 @@ mod live_service_tests {
                 &no_providers(),
                 Some(10),
                 &NEVER_CANCELLED,
+                None,
                 |_, _| {},
                 |batch| {
-                    received.append(batch);
+                    received.append(&mut batch.records);
                     Ok(())
                 },
             )

@@ -1,7 +1,9 @@
+use super::comparison_projection::ComparisonProjection;
+#[cfg(target_os = "windows")]
+use super::comparison_projection::QueryBatch;
 #[cfg(not(target_os = "windows"))]
 use super::models::EvtxLiveMode;
 // Named only by the Windows query path, which is where these channel entries are built.
-use super::comparison_projection::ComparisonProjection;
 #[cfg(target_os = "windows")]
 use super::models::ChannelEnabledState;
 use super::models::{
@@ -237,8 +239,9 @@ fn query_source_channel(
     providers: &std::sync::RwLock<super::provider_db::ProviderStore>,
     max_events: Option<u64>,
     is_cancelled: &AtomicBool,
+    comparison_projection: Option<&ComparisonProjection>,
     on_progress: impl Fn(usize, Option<usize>),
-    on_batch: impl FnMut(&mut Vec<super::models::EvtxRecord>) -> Result<(), String>,
+    on_batch: impl FnMut(&mut QueryBatch) -> Result<(), String>,
 ) -> Result<(ChannelEnabledState, super::live::ChannelScan), String> {
     if is_cancelled.load(Ordering::Relaxed) {
         return Ok((
@@ -262,6 +265,7 @@ fn query_source_channel(
             providers,
             max_events,
             is_cancelled,
+            comparison_projection,
             on_progress,
             on_batch,
         ),
@@ -272,6 +276,7 @@ fn query_source_channel(
             providers,
             max_events,
             is_cancelled,
+            comparison_projection,
             on_progress,
             on_batch,
         ),
@@ -337,6 +342,7 @@ async fn query_channels_impl(
                         &providers,
                         max_events,
                         &cancel.flag,
+                        comparison_projection.as_ref(),
                         |fetched, _| {
                             let _ = app_ref.emit(
                                 "evtx-query-progress",
@@ -348,11 +354,21 @@ async fn query_channels_impl(
                             );
                         },
                         |batch| {
-                            if batch.is_empty() {
+                            if batch.counts.is_empty() && batch.records.is_empty() {
                                 return Ok(());
                             }
-                            let records = std::mem::take(batch);
-                            let emitted = if let Some(projection) = &comparison_projection {
+                            let emitted = if !batch.counts.is_empty() {
+                                app_ref.emit(
+                                    "evtx-comparison-record-batch",
+                                    EvtxRecordBatch {
+                                        request_id: batch_request_id.clone(),
+                                        channel: batch_channel.clone(),
+                                        sequence,
+                                        records: std::mem::take(&mut batch.counts),
+                                    },
+                                )
+                            } else if let Some(projection) = &comparison_projection {
+                                let records = std::mem::take(&mut batch.records);
                                 app_ref.emit(
                                     "evtx-comparison-record-batch",
                                     EvtxRecordBatch {
@@ -369,7 +385,7 @@ async fn query_channels_impl(
                                         request_id: batch_request_id.clone(),
                                         channel: batch_channel.clone(),
                                         sequence,
-                                        records,
+                                        records: std::mem::take(&mut batch.records),
                                     },
                                 )
                             };
@@ -1642,6 +1658,7 @@ mod tests {
             &RwLock::new(ProviderStore::default()),
             None,
             &AtomicBool::new(true),
+            None,
             |_, _| panic!("cancelled scan reported progress"),
             |_| panic!("cancelled scan emitted a batch"),
         )
