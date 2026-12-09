@@ -86,7 +86,7 @@ use crate::intune::apps::windows::common::{
     caseless_equal, find_ignore_case, fold_with_offsets, redact_field_value, redact_text,
     FoldedChar,
 };
-use crate::intune::models::{
+use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
     EventLogLiveQueryChannelResult, EventLogLiveQueryMetadata, IntuneTimestampBounds,
 };
@@ -995,6 +995,8 @@ impl Projection {
                 evidence: self.texts(&diagnostic.evidence),
                 next_checks: self.texts(&diagnostic.next_checks),
                 suggested_fixes: self.texts(&diagnostic.suggested_fixes),
+                // Hex status codes are not identity values; nothing to mask.
+                related_error_codes: diagnostic.related_error_codes.clone(),
             })
             .collect()
     }
@@ -1355,7 +1357,7 @@ mod tests {
         redacted_bundle_artifacts, redacted_status_text, DsregcmdBundleArtifact, IdentityLiterals,
         LiteralOrigin, KIND_HOST, KIND_TENANT,
     };
-    use crate::intune::models::{
+    use crate::intune::apps::windows::ime::models::{
         EventLogAnalysis, EventLogAnalysisSource, EventLogChannel, EventLogEntry, EventLogSeverity,
     };
     use chrono::{DateTime, Duration, Utc};

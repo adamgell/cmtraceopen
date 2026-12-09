@@ -7,6 +7,7 @@ pub mod dhcp;
 pub mod dism;
 pub mod dns_debug;
 pub mod dns_types;
+pub mod firewall_stream;
 pub mod iis_w3c;
 pub mod intune_macos;
 pub mod msi;
@@ -20,6 +21,7 @@ pub mod secureboot_log;
 pub mod severity;
 pub mod simple;
 pub mod timestamped;
+pub mod windows_firewall;
 
 use crate::{
     intune::device::windows::inventory::{self, DeviceInventoryLogDialect},
@@ -66,6 +68,31 @@ pub(crate) fn local_wall_clock_millis(naive: NaiveDateTime) -> Option<i64> {
     }
 }
 
+/// The local offset at a zoneless wall clock, in minutes to add to UTC to
+/// obtain local time (negative west of Greenwich).
+///
+/// Native single mappings supply an offset; gaps and repeated clocks return
+/// `None`. The browser backend also returns `None` because it cannot report
+/// uniqueness, preserving the caller's existing fallback for every local clock.
+/// The gap-clamped epoch from [`local_wall_clock_millis`] cannot supply an offset.
+pub(crate) fn local_minus_utc_minutes_at(naive: NaiveDateTime) -> Option<i32> {
+    // This crate enables Chrono's default `wasmbind` feature. Match its browser
+    // backend, which reports Single even for gaps and folds. Other WASM targets
+    // use their native/UTC backend and retain its existing mapping behavior.
+    if cfg!(all(
+        target_arch = "wasm32",
+        not(any(
+            target_os = "emscripten",
+            target_os = "wasi",
+            target_os = "linux"
+        ))
+    )) {
+        return None;
+    }
+    let local = naive.and_local_timezone(Local).single()?;
+    Some(local.offset().local_minus_utc() / 60)
+}
+
 /// The first instant the local zone can represent at or after `naive`, for a
 /// wall clock that falls inside a DST gap.
 ///
@@ -100,6 +127,7 @@ pub use detect::ResolvedParser;
 
 /// Result of parsing a single batch of records with a preselected parser.
 pub struct ParsedChunk {
+    pub firewall_coverage: Option<crate::models::firewall::FirewallCoverage>,
     pub entries: Vec<LogEntry>,
     pub total_lines: u32,
     pub parse_errors: u32,
@@ -124,6 +152,7 @@ pub fn parse_content(
     let parsed_chunk = parse_content_with_selection(content, file_path, &selection);
 
     let result = ParseResult {
+        firewall_coverage: parsed_chunk.firewall_coverage,
         entries: parsed_chunk.entries,
         format_detected: selection.compatibility_format(),
         parser_selection: selection.to_info(),
@@ -131,6 +160,8 @@ pub fn parse_content(
         parse_errors: parsed_chunk.parse_errors,
         file_path: path_obj.to_string_lossy().to_string(),
         file_size,
+        // No file was read here, so there is no modified time to report.
+        modified_unix_ms: None,
         byte_offset: file_size,
     };
 
@@ -144,6 +175,10 @@ pub fn parse_lines_with_selection(
     selection: &ResolvedParser,
 ) -> (Vec<LogEntry>, u32) {
     let (mut entries, parse_errors) = match selection.implementation {
+        crate::models::log_entry::ParserImplementation::WindowsFirewall => {
+            let parsed = parse_content_with_selection(&lines.join("\n"), file_path, selection);
+            (parsed.entries, parsed.parse_errors)
+        }
         crate::models::log_entry::ParserImplementation::Ccm => {
             ccm::parse_lines_with_specialization(lines, file_path, selection.specialization)
         }
@@ -226,6 +261,21 @@ pub fn parse_content_with_selection(
     file_path: &str,
     selection: &ResolvedParser,
 ) -> ParsedChunk {
+    if selection.implementation == crate::models::log_entry::ParserImplementation::WindowsFirewall {
+        let mut stream = firewall_stream::FirewallStream::new(0, 1);
+        let mut entries = Vec::new();
+        firewall_stream::apply_delta(&mut entries, stream.push_text(content, file_path));
+        let end = stream.snapshot_eof(file_path);
+        let total_lines = end.observed_through_line;
+        let coverage = end.coverage.clone();
+        firewall_stream::apply_delta(&mut entries, end);
+        return ParsedChunk {
+            entries,
+            total_lines,
+            parse_errors: coverage.parse_errors(),
+            firewall_coverage: Some(coverage),
+        };
+    }
     let total_lines = content.lines().count() as u32;
     let (mut entries, parse_errors) = match selection.implementation {
         crate::models::log_entry::ParserImplementation::Ccm => {
@@ -266,6 +316,7 @@ pub fn parse_content_with_selection(
     }
 
     ParsedChunk {
+        firewall_coverage: None,
         entries,
         total_lines,
         parse_errors,
@@ -602,6 +653,53 @@ mod tests {
         assert_eq!(parsed.entries.len(), 1);
         assert!(!parsed.entries[0].error_code_spans.is_empty());
         assert_eq!(parsed.entries[0].error_code_spans[0].code_hex, "0x80070005");
+    }
+
+    #[cfg(all(
+        target_arch = "wasm32",
+        not(any(target_os = "emscripten", target_os = "wasi", target_os = "linux"))
+    ))]
+    #[test]
+    fn test_browser_offset_defers_every_clock_to_existing_fallback() {
+        for clock in [
+            "2026-01-15 12:34:56",
+            "2026-07-15 12:34:56",
+            "2026-03-29 01:30:00",
+            "2026-03-29 01:45:00",
+            "2026-10-25 01:30:00",
+        ] {
+            let naive = NaiveDateTime::parse_from_str(clock, "%Y-%m-%d %H:%M:%S").unwrap();
+            assert_eq!(local_minus_utc_minutes_at(naive), None, "{clock}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_local_offset_rejects_gap_and_fold() {
+        const CHILD: &str = "CMTRACE_LOCAL_OFFSET_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "parser::tests::test_local_offset_rejects_gap_and_fold",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("TZ", "Europe/London")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        for clock in [
+            "2026-03-29 01:30:00",
+            "2026-03-29 01:45:00",
+            "2026-10-25 01:30:00",
+        ] {
+            let naive = NaiveDateTime::parse_from_str(clock, "%Y-%m-%d %H:%M:%S").unwrap();
+            assert_eq!(local_minus_utc_minutes_at(naive), None, "{clock}");
+        }
     }
 
     #[test]

@@ -9,12 +9,14 @@ import { defineConfig, devices } from "@playwright/test";
  * committed PNGs into `screenshots/` and must not run as part of `npm run test:e2e`.
  * The main e2e config ignores this directory (see `testIgnore` there).
  *
- * Reuses an already-running dev server on :1420 when present, so running
- * `npm run app:dev` alongside this makes the shim forward to the real Rust
- * backend (IPC bridge on :1422) for full-fidelity captures.
+ * Captures are fully mocked: the specs block the IPC bridge on :1422, so a
+ * running `npm run app:dev` cannot change what is captured. Playwright reuses a
+ * dev server already listening on :1420, so the global setup fails fast if that
+ * server does not belong to this checkout.
  */
 export default defineConfig({
   testDir: "./e2e/screenshots",
+  globalSetup: "./e2e/assert-own-dev-server.ts",
   fullyParallel: false,
   workers: 1,
   retries: 0,

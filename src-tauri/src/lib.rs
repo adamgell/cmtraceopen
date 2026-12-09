@@ -5,6 +5,8 @@ mod constants;
 #[cfg(feature = "dsregcmd")]
 pub mod dsregcmd;
 pub mod elevation;
+#[cfg(any(feature = "collector", feature = "esp-diagnostics"))]
+mod env_expand;
 pub mod error;
 pub use cmtraceopen_parser::error_db;
 #[cfg(feature = "esp-diagnostics")]
@@ -36,6 +38,8 @@ mod state;
 pub mod sysmon;
 pub mod timeline;
 mod watcher;
+#[cfg(any(feature = "esp-diagnostics", feature = "event-log"))]
+mod zip_entry;
 
 use state::app_state::AppState;
 
@@ -350,8 +354,6 @@ pub fn run() {
             #[cfg(feature = "esp-diagnostics")]
             commands::esp_diagnostics::stop_esp_diagnostics_session,
             #[cfg(feature = "esp-diagnostics")]
-            commands::esp_diagnostics::restart_esp_as_administrator,
-            #[cfg(feature = "esp-diagnostics")]
             commands::esp_diagnostics::esp_flip_app_installed,
             #[cfg(feature = "esp-diagnostics")]
             commands::esp_diagnostics::esp_restore_app_state,
@@ -384,6 +386,7 @@ pub fn run() {
             commands::filter::apply_filter,
             commands::error_lookup::lookup_error_code,
             commands::error_lookup::search_error_codes,
+            commands::error_lookup::resolve_error_codes_in_text,
             #[cfg(feature = "intune-diagnostics")]
             commands::intune::analyze_intune_logs,
             #[cfg(feature = "deployment")]
@@ -489,6 +492,10 @@ pub fn run() {
             event_log::analysis_session::evtx_finalize_analysis_session,
             #[cfg(feature = "event-log")]
             event_log::analysis_session::evtx_query_analysis_timeline,
+            #[cfg(feature = "event-log")]
+            event_log::analysis_session::evtx_query_analysis_timeline_window,
+            #[cfg(feature = "event-log")]
+            event_log::analysis_session::evtx_query_analysis_edges,
             #[cfg(feature = "event-log")]
             event_log::analysis_session::evtx_diagnose_analysis_session,
             #[cfg(feature = "event-log")]
@@ -726,7 +733,7 @@ mod tests {
     }
 
     #[cfg(all(feature = "esp-diagnostics", not(target_os = "windows")))]
-    use cmtraceopen_parser::esp::EspIdentityEvidence;
+    use cmtraceopen_parser::intune::enrollment::windows::esp::EspIdentityEvidence;
     #[cfg(all(feature = "esp-diagnostics", not(target_os = "windows")))]
     use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
 
