@@ -22,7 +22,7 @@ import {
   LOG_MONOSPACE_FONT_FAMILY,
   LOG_UI_FONT_FAMILY,
 } from "../../lib/log-accessibility";
-import { createUuidRequestId } from "../../lib/uuid-request-id";
+import { createUuidV4 } from "../../lib/uuid";
 import { useUiStore } from "../../stores/ui-store";
 import { ActionCenter } from "./ActionCenter";
 import { EspActions } from "./EspActions";
@@ -316,7 +316,7 @@ export function EspDiagnosticsWorkspace() {
   }, []);
 
   const startLive = useCallback(async () => {
-    const requestId = createUuidRequestId();
+    const requestId = createUuidV4();
     const store = useEspDiagnosticsStore.getState();
     store.beginLiveStart(requestId);
 

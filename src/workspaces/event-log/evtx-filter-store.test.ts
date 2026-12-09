@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   migratePersistedSavedFilters,
   useSavedFilterStore,
@@ -21,11 +21,30 @@ beforeEach(() => {
 });
 
 describe("useSavedFilterStore", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("saves a filter when Web Crypto only exposes getRandomValues", () => {
+    vi.stubGlobal("crypto", {
+      getRandomValues: (bytes: Uint8Array) => bytes.fill(0xff),
+    });
+
+    expect(saveNamed("Boot errors").id).toBe("ffffffff-ffff-4fff-bfff-ffffffffffff");
+  });
+
   it("saves a filter and stamps it as used", () => {
     const saved = saveNamed("Boot errors");
     expect(saved.name).toBe("Boot errors");
     expect(saved.lastUsed).not.toBeNull();
     expect(useSavedFilterStore.getState().savedFilters).toHaveLength(1);
+  });
+
+  it("requires platform entropy before saving a new filter", () => {
+    vi.stubGlobal("crypto", {});
+
+    expect(() => saveNamed("Boot errors")).toThrow(TypeError);
+    expect(useSavedFilterStore.getState().savedFilters).toEqual([]);
   });
   it("rejects persisted v1 and unknown versions while accepting layered v2", () => {
     const layered = {

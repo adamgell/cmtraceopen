@@ -1,6 +1,6 @@
 import { lazy } from "react";
 import { analyzeEspEvidence, inspectPathKind } from "../../lib/commands";
-import { createUuidRequestId } from "../../lib/uuid-request-id";
+import { createUuidV4 } from "../../lib/uuid";
 import { useUiStore } from "../../stores/ui-store";
 import type { LogSource, PlatformKind } from "../../types/log";
 import type { WorkspaceDefinition } from "../types";
@@ -60,7 +60,7 @@ export async function analyzeEspEvidenceSource(
   }
 
   useUiStore.getState().ensureWorkspaceVisible("esp-diagnostics", trigger);
-  const requestId = createUuidRequestId();
+  const requestId = createUuidV4();
   const store = useEspDiagnosticsStore.getState();
   store.beginAnalysis(requestId);
 
