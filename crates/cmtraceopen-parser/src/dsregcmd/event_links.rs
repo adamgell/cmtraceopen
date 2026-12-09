@@ -689,4 +689,15 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn win32_replication_rule_rejects_url_ports_in_error_text() {
+        let sample = "\n AzureAdJoined : NO\n DomainJoined : YES\n \
+            Server Message : Connection failed at https://mdm.example:1355/\n";
+        let result = run(sample, None);
+        assert!(!result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.id == "ad-replication-issue"));
+    }
 }

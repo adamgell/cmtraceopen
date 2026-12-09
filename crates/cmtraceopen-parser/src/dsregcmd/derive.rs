@@ -504,19 +504,21 @@ pub(super) fn coded(
 pub(super) fn has_any_code(facts: &DsregcmdFacts, codes: &[&str]) -> bool {
     codes.iter().any(|code| has_code(facts, code))
 }
-/// Match a Win32 error by decimal value or lowercase hex form (`1312` or
-/// `0x520`) as a whole token, so codes embedded in larger numbers, hex
-/// HRESULTs, or names like `ERROR_1312` are excluded. Punctuation
-/// separates tokens, and underscores are part of the token.
+/// Match a standalone decimal or lowercase hex Win32 code. Whitespace, slashes,
+/// and commas separate candidates. Keep punctuation inside a candidate so a URL
+/// port or part of a larger number cannot become evidence.
 pub(super) fn contains_win32_code(aggregated: &str, decimal: u32) -> bool {
     let decimal_text = decimal.to_string();
-    aggregated.split(|c| !is_code_token_char(c)).any(|part| {
-        part == decimal_text
-            || part
-                .strip_prefix("0x")
-                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                .is_some_and(|value| value == decimal)
-    })
+    aggregated
+        .split(|c: char| c.is_whitespace() || matches!(c, '/' | ','))
+        .any(|part| {
+            let part = part.trim_matches(|c| !is_code_token_char(c));
+            part == decimal_text
+                || part
+                    .strip_prefix("0x")
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .is_some_and(|value| value == decimal)
+        })
 }
 
 pub(super) fn is_failure(field: &Option<String>) -> bool {
