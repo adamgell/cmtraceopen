@@ -3,7 +3,6 @@ use crate::models::{
     firewall::*,
     log_entry::{LogEntry, LogFormat, Severity},
 };
-use chrono::NaiveDateTime;
 use std::{collections::HashSet, net::IpAddr};
 
 /// Maximum retained decoded UTF-8 bytes per physical line, excluding NUL padding.
@@ -102,11 +101,11 @@ impl FirewallContext {
     }
 }
 
-fn stamp(date: &str, time: &str) -> Option<NaiveDateTime> {
+fn stamp(date: &str, time: &str) -> Option<i64> {
     if date.len() != 10 || time.len() != 8 {
         return None;
     }
-    NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S").ok()
+    crate::parser::parse_utc_millis("%Y-%m-%d %H:%M:%S", &format!("{date} {time}"))
 }
 fn number_or_hyphen(s: &str) -> bool {
     s == "-" || (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
@@ -317,7 +316,6 @@ pub fn parse_record(
             .field("date")
             .zip(record.field("time"))
             .and_then(|(d, t)| stamp(d, t))
-            .map(|t| t.and_utc().timestamp_millis())
     } else {
         None
     };
