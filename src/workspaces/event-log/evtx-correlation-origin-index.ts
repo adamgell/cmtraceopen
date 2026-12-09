@@ -67,6 +67,23 @@ export function itemsByOriginId(
   return byId;
 }
 
+/**
+ * The entries `itemsByOriginId` leaves out: each one whose origin id an earlier entry of `items`
+ * already has, in the order read. A surface that counts the entries read but shows each origin once
+ * uses it to say how many it left out, and where they are in time; the first of an origin is the
+ * one `itemsByOriginId` keeps, by position, so an entry that is the same object twice counts once.
+ */
+export function repeatedItems(items: readonly TimelineItem[]): TimelineItem[] {
+  const seen = new Set<string>();
+  const repeats: TimelineItem[] = [];
+  for (const item of items) {
+    const id = timelineOriginId(item.origin);
+    if (seen.has(id)) repeats.push(item);
+    else seen.add(id);
+  }
+  return repeats;
+}
+
 /** Timeline origins by the origin id the edges name them with. */
 export type OriginLookup = ReadonlyMap<string, TimelineOrigin>;
 
@@ -195,6 +212,21 @@ export function logOriginNamesRecord(origin: TimelineOrigin, record: EvtxRecord)
   if (!provenanceAgrees(origin.machine, record.computer)) return false;
   if (!provenanceAgrees(origin.component, record.provider)) return false;
   return bundleAgrees(origin, record.sourceLabel);
+}
+
+/** The log origin of the exact archive row sent to the diagnosis session. */
+export function archiveLogOrigin(record: EvtxRecord | undefined): Extract<TimelineOrigin, { kind: "log" }> | null {
+  if (record?.originKind !== "log" || !Number.isSafeInteger(record.eventRecordId) || record.eventRecordId < 0) return null;
+  return {
+    kind: "log",
+    file: record.sourceLabel,
+    source: record.sourceLabel,
+    component: normalizedProvenance(record.provider),
+    machine: normalizedProvenance(record.computer),
+    bundle: bundleOfSource(record.sourceLabel),
+    line: Math.min(record.eventRecordId, LOG_LINE_MAX),
+    recordId: record.eventRecordId,
+  };
 }
 
 /**

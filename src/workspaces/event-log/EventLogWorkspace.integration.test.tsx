@@ -153,6 +153,24 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     });
   });
 
+  it("pairs diagnosis with the archive IDs sent before live grid IDs change", async () => {
+    const archive: EvtxRecord = {
+      ...RECORD, id: 42, originKind: "log", sourceLabel: "sample.zip::Client.log",
+    };
+    const build = deferred<ReturnType<typeof analysisResult>>();
+    mocks.buildAnalysis.mockReturnValueOnce(build.promise);
+    seed([archive]);
+    render(<EventLogWorkspace />);
+
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+    archive.id = 43;
+    const options = mocks.buildAnalysis.mock.calls[0]?.[0] as { records: EvtxRecord[] };
+    expect(options.records[0]?.id).toBe(42);
+
+    await act(async () => build.resolve(analysisResult()));
+    expect(mocks.rail.mock.lastCall?.[0].archiveEvidenceRecords.get(42)).toBe(archive);
+  });
+
   it("sends only filtered records to timeline and diagnosis analysis", async () => {
     const hiddenRecord: EvtxRecord = {
       ...RECORD,

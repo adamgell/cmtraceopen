@@ -36,11 +36,14 @@ import { useEvtxStore } from "./evtx-store";
 import { DERIVATION_THROTTLE_MS, useThrottledValue } from "./evtx-throttle";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
+import { showArchiveRecord } from "./evtx-select-record";
 
 interface EvtxInsightsRailProps {
   summary: DiagnosisSummary | null;
   /** The visible records the summary was built from. */
   records: readonly EvtxRecord[];
+  /** Original grid rows keyed by the IDs sent in this diagnosis request. */
+  archiveEvidenceRecords?: ReadonlyMap<number, EvtxRecord>;
   /** A diagnosis build is under way; `summary` is null meanwhile. */
   pending?: boolean;
   /** Why the last diagnosis build failed. */
@@ -105,6 +108,7 @@ function Count({ value, size, color }: { value: number; size: number; color: str
 export function EvtxInsightsRail({
   summary,
   records,
+  archiveEvidenceRecords,
   pending = false,
   error = null,
   scope = null,
@@ -147,6 +151,7 @@ export function EvtxInsightsRail({
   // for that session, not the store's records now: the loaded count is read once, at the publish.
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
+    archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord> | undefined;
     scopeCount: number | null;
     textLogCount: number;
     loadedCount: number | undefined;
@@ -154,6 +159,7 @@ export function EvtxInsightsRail({
   if (summary && lastBuildRef.current?.summary !== summary) {
     lastBuildRef.current = {
       summary,
+      archiveEvidenceRecords,
       scopeCount: scope?.visibleCount ?? null,
       textLogCount: scope?.textLogsTimeScoped ? 0 : (scope?.textLogCount ?? 0),
       loadedCount: scope?.loadedCount,
@@ -162,12 +168,22 @@ export function EvtxInsightsRail({
   if (error || (!summary && !pending)) lastBuildRef.current = null;
   const shown = summary || (pending && !error) ? lastBuildRef.current : null;
   const shownSummary = shown?.summary ?? null;
+  const shownArchiveEvidenceRecords = shown?.archiveEvidenceRecords;
 
   // Record-derived cards are skipped while the rail cannot be seen. Everything derived from the
   // records (cards, Details order, Same ID series) follows the debounced set (spec section 11).
   const insightsActive = railVisible && activeTab === "insights";
   const debouncedRecords = useThrottledValue(records, DERIVATION_THROTTLE_MS);
   const cardRecords = insightsActive ? debouncedRecords : NO_RECORDS;
+  const hasArchiveEvidence = useMemo(() => shownSummary?.findings.some((finding) =>
+    finding.evidence.some((item) => item.kind === "textLog" && item.value.archiveRecordId !== undefined)
+  ) ?? false, [shownSummary]);
+  const archiveNavigation = useMemo(
+    () => insightsActive && hasArchiveEvidence
+      ? { inputRecordsById: shownArchiveEvidenceRecords, records: storeRecords, show: showArchiveRecord }
+      : undefined,
+    [insightsActive, hasArchiveEvidence, storeRecords, shownArchiveEvidenceRecords],
+  );
 
   // A finding from the previous build is not evidence for the records now shown, so the Details
   // callout waits for the new build.
@@ -276,6 +292,7 @@ export function EvtxInsightsRail({
         <EventDiagnosisPanel
           summary={shownSummary}
           records={cardRecords.length > 0 ? cardRecords : undefined}
+          archiveNavigation={archiveNavigation}
           updating={pending}
           error={error}
           scopeCount={shown?.scopeCount ?? null}

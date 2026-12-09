@@ -1,0 +1,577 @@
+{
+  "about": "Real EventLogAnalysisSession replies for the brushed capture. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
+  "provenance": {
+    "engineCommit": "5db2c090b11fa8cc807916e3999df52ffb7682b1",
+    "engineTreeDirty": false,
+    "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
+    "inputSha256": "68c87674b6474c6710df88dbf3fcc84c8ee024db06448c31cab3ab8c1c51d769",
+    "engineSourceSha256": "162328d6c0f2ae09e0b232f9cf2ea7034db73b4b69ca17ac7ef5778bef2aebfd"
+  },
+  "sessionId": "00000000-0000-4000-8000-000000000828",
+  "appendChunkRecordCounts": [
+    15,
+    0
+  ],
+  "appendChunkEntryCounts": [
+    0,
+    1
+  ],
+  "diagnoseCoverageGaps": [
+    {
+      "source": "C:\\Fixture\\EventLogs\\Security.evtx",
+      "kind": "accessDenied",
+      "reason": "source metadata access was denied"
+    }
+  ],
+  "create": {
+    "sessionId": "00000000-0000-4000-8000-000000000828",
+    "revision": 0,
+    "totalItems": 0,
+    "eventItems": 0,
+    "logItems": 0,
+    "totalUnplaced": 0,
+    "totalEdges": 0,
+    "totalCoverageGaps": 0,
+    "finalized": false
+  },
+  "append": [
+    {
+      "sessionId": "00000000-0000-4000-8000-000000000828",
+      "revision": 1,
+      "totalItems": 15,
+      "eventItems": 15,
+      "logItems": 0,
+      "totalUnplaced": 0,
+      "totalEdges": 0,
+      "totalCoverageGaps": 0,
+      "finalized": false
+    },
+    {
+      "sessionId": "00000000-0000-4000-8000-000000000828",
+      "revision": 2,
+      "totalItems": 16,
+      "eventItems": 15,
+      "logItems": 1,
+      "totalUnplaced": 0,
+      "totalEdges": 0,
+      "totalCoverageGaps": 0,
+      "finalized": false
+    }
+  ],
+  "finalize": {
+    "sessionId": "00000000-0000-4000-8000-000000000828",
+    "revision": 3,
+    "totalItems": 16,
+    "eventItems": 15,
+    "logItems": 1,
+    "totalUnplaced": 0,
+    "totalEdges": 0,
+    "totalCoverageGaps": 0,
+    "finalized": true
+  },
+  "timelinePages": [
+    {
+      "offset": 0,
+      "limit": 1000,
+      "page": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 3,
+        "offset": 0,
+        "nextOffset": null,
+        "totalItems": 16,
+        "eventItems": 15,
+        "logItems": 1,
+        "totalUnplaced": 0,
+        "totalEdges": 0,
+        "totalCoverageGaps": 0,
+        "items": [
+          {
+            "timestampMs": 1791297600000,
+            "severity": "info",
+            "message": "Event Logs text fixture line 2",
+            "origin": {
+              "kind": "log",
+              "file": "C:\\Fixture\\EventLogs\\Timeline.log",
+              "component": "Event Logs fixture",
+              "line": 2,
+              "source": "C:\\Fixture\\EventLogs\\Timeline.log",
+              "machine": null,
+              "bundle": null,
+              "recordId": 2
+            }
+          },
+          {
+            "timestampMs": 1791297601000,
+            "severity": "info",
+            "message": "The Intune Management Extension service entered the stopped state.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record88960",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Service Control Manager",
+              "processId": null,
+              "eventId": 7036,
+              "recordId": 88960,
+              "recordIdText": "88960"
+            }
+          },
+          {
+            "timestampMs": 1791297684000,
+            "severity": "info",
+            "message": "Successfully scheduled Software Protection service for re-start.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record88963",
+              "source": "C:\\Fixture\\EventLogs\\Application.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Application",
+              "provider": "Microsoft-Windows-Security-SPP",
+              "processId": null,
+              "eventId": 16384,
+              "recordId": 88963,
+              "recordIdText": "88963"
+            }
+          },
+          {
+            "timestampMs": 1791297684000,
+            "severity": "info",
+            "message": "The Windows Modules Installer service entered the running state.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record88966",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Service Control Manager",
+              "processId": null,
+              "eventId": 7036,
+              "recordId": 88966,
+              "recordIdText": "88966"
+            }
+          },
+          {
+            "timestampMs": 1791297979000,
+            "severity": "warning",
+            "message": "Windows detected your registry file is still in use by other applications or services.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record88969",
+              "source": "C:\\Fixture\\EventLogs\\Application.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Application",
+              "provider": "Microsoft-Windows-User Profiles Service",
+              "processId": null,
+              "eventId": 1530,
+              "recordId": 88969,
+              "recordIdText": "88969"
+            }
+          },
+          {
+            "timestampMs": 1791298001000,
+            "severity": "info",
+            "message": "The start type of the Background Intelligent Transfer Service service was changed from demand start to auto start.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record88972",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Service Control Manager",
+              "processId": null,
+              "eventId": 7040,
+              "recordId": 88972,
+              "recordIdText": "88972"
+            }
+          },
+          {
+            "timestampMs": 1791298023000,
+            "severity": "info",
+            "message": "AAD Cloud AP plugin call Plugin initialize returned success.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record88975",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1104,
+              "recordId": 88975,
+              "recordIdText": "88975"
+            }
+          },
+          {
+            "timestampMs": 1791298040000,
+            "severity": "info",
+            "message": "The Microsoft Edge Update service entered the stopped state.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record88978",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Service Control Manager",
+              "processId": null,
+              "eventId": 7036,
+              "recordId": 88978,
+              "recordIdText": "88978"
+            }
+          },
+          {
+            "timestampMs": 1791298096000,
+            "severity": "info",
+            "message": "Service started",
+            "origin": {
+              "kind": "event",
+              "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record88981",
+              "source": "C:\\Fixture\\EventLogs\\Application.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Application",
+              "provider": "edgeupdate",
+              "processId": null,
+              "eventId": 0,
+              "recordId": 88981,
+              "recordIdText": "88981"
+            }
+          },
+          {
+            "timestampMs": 1791298110000,
+            "severity": "info",
+            "message": "Successfully scheduled Software Protection service for re-start.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record88984",
+              "source": "C:\\Fixture\\EventLogs\\Application.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Application",
+              "provider": "Microsoft-Windows-Security-SPP",
+              "processId": null,
+              "eventId": 16384,
+              "recordId": 88984,
+              "recordIdText": "88984"
+            }
+          },
+          {
+            "timestampMs": 1791298125000,
+            "severity": "warning",
+            "message": "The application-specific permission settings do not grant Local Activation permission for the COM Server application.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record88987",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DistributedCOM",
+              "processId": null,
+              "eventId": 10016,
+              "recordId": 88987,
+              "recordIdText": "88987"
+            }
+          },
+          {
+            "timestampMs": 1791298279000,
+            "severity": "info",
+            "message": "The access history in hive \\??\\C:\\Users\\user01\\NTUSER.DAT was cleared.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record88990",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-Kernel-General",
+              "processId": null,
+              "eventId": 16,
+              "recordId": 88990,
+              "recordIdText": "88990"
+            }
+          },
+          {
+            "timestampMs": 1791298475000,
+            "severity": "info",
+            "message": "The WinHTTP Web Proxy Auto-Discovery service entered the stopped state.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record88993",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Service Control Manager",
+              "processId": null,
+              "eventId": 7036,
+              "recordId": 88993,
+              "recordIdText": "88993"
+            }
+          },
+          {
+            "timestampMs": 1791298523000,
+            "severity": "info",
+            "message": "MDM PolicyManager: Set policy int, Area: (DeviceLock).",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record88996",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "eventId": 813,
+              "recordId": 88996,
+              "recordIdText": "88996"
+            }
+          },
+          {
+            "timestampMs": 1791298638000,
+            "severity": "info",
+            "message": "Service started",
+            "origin": {
+              "kind": "event",
+              "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record88999",
+              "source": "C:\\Fixture\\EventLogs\\Application.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Application",
+              "provider": "edgeupdate",
+              "processId": null,
+              "eventId": 0,
+              "recordId": 88999,
+              "recordIdText": "88999"
+            }
+          },
+          {
+            "timestampMs": 1791298757000,
+            "severity": "info",
+            "message": "Successfully scheduled Software Protection service for re-start.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89002",
+              "source": "C:\\Fixture\\EventLogs\\Application.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Application",
+              "provider": "Microsoft-Windows-Security-SPP",
+              "processId": null,
+              "eventId": 16384,
+              "recordId": 89002,
+              "recordIdText": "89002"
+            }
+          }
+        ],
+        "unplacedPreview": [],
+        "edgesPreview": [],
+        "coverageGapsPreview": [],
+        "serializedBytes": 8158
+      }
+    }
+  ],
+  "timelineWindows": [],
+  "diagnosis": {
+    "findings": [
+      {
+        "findingId": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88996:mdm-enrollment-status",
+        "class": "coverageGap",
+        "severity": "info",
+        "confidence": "unknown",
+        "title": "MDM enrollment event evidence is incomplete",
+        "summary": "MDM enrollment event did not include a status.",
+        "evidence": [
+          {
+            "kind": "event",
+            "value": {
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "eventId": 813,
+              "recordId": 88996,
+              "recordIdText": "88996",
+              "machine": "[host:610d3f569955ca35]",
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+            }
+          }
+        ],
+        "coverageGaps": [
+          {
+            "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88996:mdm-enrollment-status",
+            "source": "MDM enrollment",
+            "state": "absent",
+            "detail": "MDM enrollment event did not include a status.",
+            "evidence": [
+              {
+                "kind": "event",
+                "value": {
+                  "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+                  "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+                  "eventId": 813,
+                  "recordId": 88996,
+                  "recordIdText": "88996",
+                  "machine": "[host:610d3f569955ca35]",
+                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+                }
+              }
+            ]
+          }
+        ],
+        "recommendedChecks": [
+          "Collect the provider EventData or a later terminal enrollment record."
+        ]
+      },
+      {
+        "findingId": "coverage-gap:C:\\Fixture\\EventLogs\\Security.evtx:source metadata access was denied",
+        "class": "coverageGap",
+        "severity": "info",
+        "confidence": "unknown",
+        "title": "C:\\Fixture\\EventLogs\\Security.evtx evidence coverage is incomplete",
+        "summary": "source metadata access was denied",
+        "evidence": [],
+        "coverageGaps": [
+          {
+            "id": "coverage:C:\\Fixture\\EventLogs\\Security.evtx:AccessDenied:source metadata access was denied",
+            "source": "C:\\Fixture\\EventLogs\\Security.evtx",
+            "state": "accessDenied",
+            "detail": "source metadata access was denied",
+            "evidence": []
+          }
+        ],
+        "recommendedChecks": [
+          "Collect or grant access to the C:\\Fixture\\EventLogs\\Security.evtx evidence source."
+        ]
+      }
+    ],
+    "evidence": [
+      {
+        "kind": "event",
+        "value": {
+          "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+          "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+          "eventId": 813,
+          "recordId": 88996,
+          "recordIdText": "88996",
+          "machine": "[host:610d3f569955ca35]",
+          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+        }
+      }
+    ],
+    "coverageGaps": [
+      {
+        "id": "coverage:C:\\Fixture\\EventLogs\\Security.evtx:AccessDenied:source metadata access was denied",
+        "source": "C:\\Fixture\\EventLogs\\Security.evtx",
+        "state": "accessDenied",
+        "detail": "source metadata access was denied",
+        "evidence": []
+      },
+      {
+        "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88996:mdm-enrollment-status",
+        "source": "MDM enrollment",
+        "state": "absent",
+        "detail": "MDM enrollment event did not include a status.",
+        "evidence": [
+          {
+            "kind": "event",
+            "value": {
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "eventId": 813,
+              "recordId": 88996,
+              "recordIdText": "88996",
+              "machine": "[host:610d3f569955ca35]",
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+            }
+          }
+        ]
+      }
+    ],
+    "correlations": [],
+    "events": [
+      {
+        "evidence": [
+          {
+            "kind": "event",
+            "value": {
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "eventId": 813,
+              "recordId": 88996,
+              "recordIdText": "88996",
+              "machine": "[host:610d3f569955ca35]",
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+            }
+          }
+        ],
+        "family": "mdmEnrollment",
+        "findings": [
+          {
+            "findingId": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88996:mdm-enrollment-status",
+            "class": "coverageGap",
+            "severity": "info",
+            "confidence": "unknown",
+            "title": "MDM enrollment event evidence is incomplete",
+            "summary": "MDM enrollment event did not include a status.",
+            "evidence": [
+              {
+                "kind": "event",
+                "value": {
+                  "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+                  "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+                  "eventId": 813,
+                  "recordId": 88996,
+                  "recordIdText": "88996",
+                  "machine": "[host:610d3f569955ca35]",
+                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+                }
+              }
+            ],
+            "coverageGaps": [
+              {
+                "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88996:mdm-enrollment-status",
+                "source": "MDM enrollment",
+                "state": "absent",
+                "detail": "MDM enrollment event did not include a status.",
+                "evidence": [
+                  {
+                    "kind": "event",
+                    "value": {
+                      "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+                      "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+                      "eventId": 813,
+                      "recordId": 88996,
+                      "recordIdText": "88996",
+                      "machine": "[host:610d3f569955ca35]",
+                      "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+                    }
+                  }
+                ]
+              }
+            ],
+            "recommendedChecks": [
+              "Collect the provider EventData or a later terminal enrollment record."
+            ]
+          }
+        ],
+        "errorTokens": []
+      }
+    ],
+    "overview": {
+      "outcome": "insufficientEvidence",
+      "headline": "Evidence is insufficient to determine whether issues are present.",
+      "findingCount": 2,
+      "actionableFindingCount": 0,
+      "coverageGapCount": 2,
+      "evidenceCount": 1,
+      "correlationCount": 0,
+      "errorTokenEventCount": 0
+    }
+  }
+}

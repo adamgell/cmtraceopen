@@ -267,6 +267,8 @@ export interface DiagnosisTextLogEvidence {
   filePath: string;
   lineNumber: number;
   entryId: number;
+  /** ID of the archive row in the input snapshot of this analysis session. */
+  archiveRecordId?: number;
 }
 
 export interface DiagnosisEventEvidence {

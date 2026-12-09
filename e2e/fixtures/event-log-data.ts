@@ -39,6 +39,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import type { LogEntry } from "../../src/types/log";
 import type {
   DiagnosisSummary,
   EventLogSourceManifest,
@@ -59,6 +60,12 @@ const COMPUTER = "CONTOSO-PC01";
 /** Mockup day starts 10:20:00 UTC on 2026-10-06; `s` is seconds after that. */
 const BASE_EPOCH_MS = Date.UTC(2026, 9, 6, 10, 20, 0);
 const END = 86400;
+export const BRUSHED_TIME_RANGE = {
+  startMs: BASE_EPOCH_MS + 13 * 20 * 60_000,
+  endMs: BASE_EPOCH_MS + 14 * 20 * 60_000,
+};
+/** The event used by the selected-record capture, with one actionable finding in the full session. */
+export const SCOPED_FINDING_RECORD_ID = 89131;
 
 type ChannelKey = "sys" | "app" | "aad" | "dm";
 
@@ -428,6 +435,27 @@ export function buildParseResult(): EvtxParseResult {
   };
 }
 
+/** Synthetic log lines that exercise both boundaries and the missing-time disclosure. */
+export function buildBrushTextLogs(): LogEntry[] {
+  const path = `${EVENT_LOG_FIXTURE_DIR}\\Timeline.log`;
+  const { startMs, endMs } = BRUSHED_TIME_RANGE;
+  return [startMs - 1, startMs, endMs, null].map((timestamp, index) => ({
+    id: index + 1,
+    lineNumber: index + 1,
+    message: `Event Logs text fixture line ${index + 1}`,
+    component: "Event Logs fixture",
+    timestamp,
+    timestampDisplay: timestamp === null ? null : new Date(timestamp).toISOString(),
+    severity: "Info",
+    thread: null,
+    threadDisplay: null,
+    sourceFile: path,
+    format: "Plain",
+    filePath: path,
+    timezoneOffset: 0,
+  }));
+}
+
 /**
  * Exactly what the capture feeds the engine, and what the spec expects the UI to send: the records
  * as appended, the diagnose coverage gaps, and the chunk and page sizes.
@@ -435,6 +463,7 @@ export function buildParseResult(): EvtxParseResult {
 export function engineInput(parseResult: EvtxParseResult) {
   return {
     records: parseResult.records,
+    entries: [] as LogEntry[],
     coverageGaps: parseResult.coverageGaps ?? [],
     chunkRecordLimit: ENGINE_CHUNK_RECORD_LIMIT,
     pageSize: ENGINE_PAGE_SIZE,
@@ -443,9 +472,35 @@ export function engineInput(parseResult: EvtxParseResult) {
   };
 }
 
+type EngineInput = ReturnType<typeof engineInput>;
+export type EngineCaptureName = "full" | "brushed" | "finding";
+
+export function engineCaptureInputs(parseResult: EvtxParseResult): Record<EngineCaptureName, EngineInput> {
+  const full = engineInput(parseResult);
+  const { startMs, endMs } = BRUSHED_TIME_RANGE;
+  const records = full.records.filter(({ timestampEpoch }) =>
+    timestampEpoch >= startMs && timestampEpoch < endMs
+  );
+  const entries = buildBrushTextLogs().filter(({ timestamp }) =>
+    timestamp !== null && timestamp >= startMs && timestamp < endMs
+  );
+  const findingRecords = full.records.filter(({ eventId, eventRecordId, channel }) =>
+    eventId === 404 && eventRecordId === SCOPED_FINDING_RECORD_ID && channel === CHANNELS.dm.name
+  );
+  if (records.length === 0 || records.length === full.records.length ||
+      entries.length !== 1 || findingRecords.length !== 1) {
+    throw new Error("The scoped Event Logs fixture inputs no longer match their intended cases.");
+  }
+  return {
+    full,
+    brushed: { ...full, records, entries, timelineWindows: [] },
+    finding: { ...full, records: findingRecords, timelineWindows: [] },
+  };
+}
+
 /** SHA-256 of the canonical (`JSON.stringify`, fixed key order) engine input. */
-export function engineInputSha256(parseResult: EvtxParseResult): string {
-  return createHash("sha256").update(JSON.stringify(engineInput(parseResult))).digest("hex");
+export function engineInputSha256(input: EngineInput): string {
+  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
 /** What the engine saw and answered for one capture; the file is written by the capture script. */
@@ -466,6 +521,7 @@ export interface EngineReplies {
   sessionId: string;
   /** Number of records in each `evtx_append_analysis_chunk` call, in call order. */
   appendChunkRecordCounts: number[];
+  appendChunkEntryCounts: number[];
   /** The gaps passed to `evtx_diagnose_analysis_session`. */
   diagnoseCoverageGaps: EvtxCoverageGap[];
   create: EventLogAnalysisSessionStatus;
@@ -506,8 +562,11 @@ interface FixtureRecordRef {
  *   record the "Correlation dock" capture selects: the "Auto MDM Enroll: Failed" (76) of the
  *   dataset's first Exact pair, whose 72 comes 6 s before it.
  * - `selectedContext`: +/-300 s (the Details context list, #843) around the record the "selected
- *   record" capture selects: the DeviceManagement 404 at record 89131. Nothing asks for it yet;
- *   it is captured here so the Details context's capture needs no second Rust change.
+ *   record" capture selects: the DeviceManagement 404 at record 89131. The Details tab reads it
+ *   when that record is selected, and the dock's widest setting reads it too.
+ * - `dockContext`: +/-300 s around the dock's record (DM 76, record 91915). Selecting that record
+ *   opens Details, whose Context section reads this window while the dock reads its own `dock`
+ *   window around the same record, so a dock user's selection asks for both.
  */
 const TIMELINE_WINDOW_REQUESTS: readonly {
   name: string;
@@ -520,6 +579,7 @@ const TIMELINE_WINDOW_REQUESTS: readonly {
     record: { channel: "dm", eventId: 404, eventRecordId: 89131 },
     halfWidthMs: 300_000,
   },
+  { name: "dockContext", record: { channel: "dm", eventId: 76, eventRecordId: 91915 }, halfWidthMs: 300_000 },
 ];
 
 /**
@@ -549,28 +609,29 @@ export function timelineWindowRecord(parseResult: EvtxParseResult, windowName: s
 
 /** The window requests with their centers and bounds filled in from the dataset's own records. */
 export function timelineWindowRequests(parseResult: EvtxParseResult) {
-  return TIMELINE_WINDOW_REQUESTS.map(({ name, halfWidthMs }) => {
+  return TIMELINE_WINDOW_REQUESTS.flatMap(({ name, halfWidthMs }) => {
     const centerMs = timelineWindowRecord(parseResult, name).timestampEpoch;
-    return {
-      name,
+    const widths = name === "dock" ? [halfWidthMs] : [5_000, 30_000, 120_000, halfWidthMs];
+    return widths.map((width) => ({
+      name: width === halfWidthMs ? name : `${name}-${width}`,
       centerMs,
-      halfWidthMs,
-      startMs: centerMs - halfWidthMs,
-      endMs: centerMs + halfWidthMs,
+      halfWidthMs: width,
+      startMs: centerMs - width,
+      endMs: centerMs + width,
       limit: ENGINE_WINDOW_LIMIT,
-    };
+    }));
   });
 }
 
-/** The exact engine input, committed so `cargo test` can replay it (see the capture script). */
-export const ENGINE_INPUT_PATH = fileURLToPath(
-  new URL("./event-log-engine-input.json", import.meta.url),
-);
+/** The committed input and output for an analysis session captured by the engine. */
+export function engineCapturePaths(name: EngineCaptureName) {
+  const suffix = name === "full" ? "" : `-${name}`;
+  return {
+    inputPath: fileURLToPath(new URL(`./event-log-engine-input${suffix}.json`, import.meta.url)),
+    repliesPath: fileURLToPath(new URL(`./event-log-engine-replies${suffix}.json`, import.meta.url)),
+  };
+}
 
-export const ENGINE_REPLIES_PATH = fileURLToPath(
-  new URL("./event-log-engine-replies.json", import.meta.url),
-);
-
-export function loadEngineReplies(): EngineReplies {
-  return JSON.parse(readFileSync(ENGINE_REPLIES_PATH, "utf8")) as EngineReplies;
+export function loadEngineReplies(name: EngineCaptureName = "full"): EngineReplies {
+  return JSON.parse(readFileSync(engineCapturePaths(name).repliesPath, "utf8")) as EngineReplies;
 }

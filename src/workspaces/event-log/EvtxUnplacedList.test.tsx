@@ -3,7 +3,7 @@
  * positioned; Copy as text through the view's action regions; and "Open in Log Viewer", which is
  * judged from the log store at render AND at click time.
  */
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +15,9 @@ import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import type { LogEntry } from "../../types/log";
 import { EvtxUnplacedList } from "./EvtxUnplacedList";
+import { recordFor } from "./evtx-correlation-test-fixtures";
+import { useEvtxLayoutStore } from "./evtx-layout-store";
+import { useEvtxStore } from "./evtx-store";
 import { correlationSizes } from "./evtx-correlation-sizes";
 import { EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT } from "./evtx-timeline-paging";
 import { unplacedCopyText, describeUnplaced } from "./evtx-unplaced";
@@ -22,11 +25,13 @@ import { resolveToken } from "./evtx-visual-tokens";
 import listSource from "./EvtxUnplacedList.tsx?raw";
 import type { UnplacedItem } from "./unified-timeline";
 
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => undefined) }));
+
 const FILE = "C:\\Logs\\IntuneManagementExtension.log";
 
 function logItem(n: number, file = FILE): UnplacedItem {
   return {
-    reason: "missingTimestamp",
+    message: "", reason: "missingTimestamp",
     origin: {
       kind: "log",
       file,
@@ -42,7 +47,7 @@ function logItem(n: number, file = FILE): UnplacedItem {
 
 function eventItem(n: number): UnplacedItem {
   return {
-    reason: "missingTimestamp",
+    message: "", reason: "missingTimestamp",
     origin: {
       kind: "event",
       stableId: `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`,
@@ -109,6 +114,7 @@ beforeEach(() => {
     enabledWorkspaces: null,
   });
   useLogStore.setState({ openFilePath: null, sourceOpenMode: null, entries: [], pendingScrollTarget: null });
+  useEvtxStore.getState().reset();
 });
 afterEach(() => {
   cleanup();
@@ -116,6 +122,63 @@ afterEach(() => {
 });
 
 describe("what it shows", () => {
+  it("shows available messages and counts message previews omitted by the limit", async () => {
+    const event = { ...eventItem(1), message: "The untimed event reported a recovery." };
+    const log = { ...logItem(7), message: "A log line with no timestamp." };
+    const omitted = { ...logItem(9), message: null };
+    mount({ list: { items: [event, log, omitted], total: 3 } });
+
+    expect(screen.getByText(event.message)).toBeVisible();
+    expect(screen.getByText(log.message)).toBeVisible();
+    expect(screen.getByText("1 shown entry has a message preview omitted by the limit.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await waitFor(() => expect(vi.mocked(writeText)).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(writeText).mock.calls[0]?.[0]).not.toContain(event.message);
+    expect(vi.mocked(writeText).mock.calls[0]?.[0]).not.toContain(log.message);
+  });
+
+  it("selects the single loaded archive log row with the same origin", () => {
+    const file = "C:\\Logs\\sample.zip::logs/Client.log";
+    const archive = {
+      ...recordFor(7), id: 42, originKind: "log" as const, eventRecordId: 7,
+      sourceLabel: file, computer: "TEST-PC", provider: "Client",
+    };
+    const item = logItem(7, file);
+    if (item.origin.kind !== "log") throw new Error("expected log origin");
+    item.origin = { ...item.origin, source: file, machine: "TEST-PC", component: "Client" };
+    useEvtxLayoutStore.setState({ activeView: "correlation" });
+    useEvtxStore.setState({ records: [archive, { ...archive, id: 43 }] });
+    mount({ list: { items: [item], total: 1 } });
+
+    const button = screen.getByRole("button", { name: /Show in table/ });
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAccessibleDescription("more than one loaded record matches, so activating it selects nothing");
+    fireEvent.click(button);
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+
+    act(() => useEvtxStore.setState({ records: [{ ...archive, id: 41, provider: "Other" }] }));
+    expect(button).toHaveAccessibleDescription("no loaded record matches, so activating it selects nothing");
+
+    act(() => useEvtxStore.setState({ records: [{ ...archive, id: 41, provider: "Other" }, archive] }));
+    fireEvent.click(button);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(42);
+    expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+  });
+
+  it("explains an absent row for a known archive member even when the grid is empty", () => {
+    const file = "C:\\Logs\\sample.zip::logs/Client.log";
+    const item = logItem(7, file);
+    useEvtxStore.setState({ archiveMembers: [{ path: file, kind: "text", outcome: "parsed" }] });
+    mount({ list: { items: [item], total: 1 } });
+
+    const button = screen.getByRole("button", { name: /Show in table/ });
+    expect(button).toHaveAccessibleDescription("no loaded record matches, so activating it selects nothing");
+    fireEvent.click(button);
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(screen.queryByRole("button", { name: /Open in Log Viewer/ })).toBeNull();
+  });
+
   it("states the header with the engine's count, the caption, and one row per item with its kind chip", () => {
     mount();
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(
@@ -130,6 +193,15 @@ describe("what it shows", () => {
     expect(rows[0]).toHaveTextContent("line 7");
     expect(rows[2]).toHaveTextContent("EVT");
     expect(rows[2]).toHaveTextContent("record 88001");
+  });
+
+  it("draws each row's kind with the shared chip, named in words, and keeps no chip style of its own", () => {
+    mount();
+    const rows = within(screen.getByRole("list", { name: "Unplaced entries" })).getAllByRole("listitem");
+    expect(within(rows[0] as HTMLElement).getByRole("img", { name: "Text log line" })).toHaveAttribute("data-chip", "LOG");
+    expect(within(rows[2] as HTMLElement).getByRole("img", { name: "Windows event" })).toHaveAttribute("data-chip", "EVT");
+    expect(listSource).toContain("EvtxKindChip");
+    expect(listSource).not.toMatch(/colorNeutralBackground3|visuals\.selection\.background|data-chip=/);
   });
 
   it("uses the spec's sentence for a complete list of log lines", () => {
