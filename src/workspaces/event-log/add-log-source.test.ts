@@ -839,10 +839,22 @@ describe("a failed load", () => {
     dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce([B]);
     await addLogSource("file");
     const previous = useLogStore.getState();
-    commands.openLogSourceFile.mockRejectedValueOnce(new Error("The file is locked."));
+    const openStarted = deferred<void>();
+    const openResult = deferred<ParseResult>();
+    commands.openLogSourceFile.mockImplementationOnce(() => {
+      openStarted.resolve();
+      return openResult.promise;
+    });
 
-    const outcome = await addLogSource("file");
+    const pending = addLogSource("file");
+    await openStarted.promise;
+    // Event Logs keeps the existing analysis session while the candidate is read.
+    const wasLoading = useLogStore.getState().isLoading;
+    expect(correlated().map((source) => source.path)).toEqual([A]);
+    openResult.reject(new Error("The file is locked."));
+    const outcome = await pending;
 
+    expect(wasLoading).toBe(false);
     expect(outcome).toEqual({
       status: "failed",
       message: "Could not add b.log: The file is locked.",
@@ -897,6 +909,29 @@ describe("a failed load", () => {
     });
     expect(correlated().map((source) => source.path)).toEqual([A]);
     expect(commands.stopTail).not.toHaveBeenCalled();
+  });
+
+  it("publishes a successful add before retiring the previous tail", async () => {
+    const rejected = "C:\\logs\\locked.log";
+    dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce([B]).mockResolvedValueOnce([rejected]);
+    await addLogSource("file");
+    const retirementStarted = deferred<void>();
+    const retirementFinished = deferred<void>();
+    commands.stopTail.mockImplementationOnce(() => {
+      retirementStarted.resolve();
+      return retirementFinished.promise;
+    });
+    const replacement = addLogSource("file");
+    await retirementStarted.promise;
+
+    commands.openLogSourceFile.mockRejectedValueOnce(new Error("The file is locked."));
+    const laterOutcome = await addLogSource("file");
+    retirementFinished.resolve();
+
+    expect(laterOutcome.status).toBe("failed");
+    expect((await replacement).status).toBe("added");
+    expect(correlated().map((source) => source.path)).toEqual([B]);
+    expect(commands.stopTail.mock.calls).toEqual([[A]]);
   });
 });
 

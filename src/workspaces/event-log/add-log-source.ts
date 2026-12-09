@@ -15,7 +15,7 @@
  *
  * Outcomes are decided from the store as it is AFTER the attempt, and the messages carry only what
  * happened; the pane appends how many text logs are correlated now, live
- * (`describeCorrelatedState`). A failed open keeps the previous log and tail. Batch parsers can
+ * (`describeCorrelatedState`). A failed open keeps the previous correlated log. Batch parsers can
  * skip unreadable files, so a partially read selection reports which files were skipped.
  *
  * The Log workspace's filter is cleared after the add correlates at least one new log.
