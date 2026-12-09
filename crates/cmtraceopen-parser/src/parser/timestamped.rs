@@ -172,6 +172,7 @@ pub fn parse_lines(lines: &[&str], file_path: &str, date_order: DateOrder) -> (V
                 dns_flags: None,
                 dns_event_id: None,
                 zone_name: None,
+                firewall: None,
                 entry_kind: None,
                 whatif: None,
                 section_name: None,
@@ -232,8 +233,8 @@ fn try_iso(line: &str) -> Option<LogEntry> {
         .map(|m| m.as_str().to_string())
         .unwrap_or_default();
 
-    let timestamp = chrono::NaiveDate::from_ymd_opt(yr, mon, day)
-        .and_then(|d| d.and_hms_milli_opt(h, m, s, ms))
+    let timestamp = crate::parser::civil_date(yr, mon, day)
+        .and_then(|d| crate::parser::civil_time(d, h, m, s, ms))
         .map(|naive| naive_to_utc_millis(naive, tz_offset));
 
     let timestamp_display = Some(format!(
@@ -286,6 +287,7 @@ fn try_iso(line: &str) -> Option<LogEntry> {
         dns_flags: None,
         dns_event_id: None,
         zone_name: None,
+        firewall: None,
         entry_kind: None,
         whatif: None,
         section_name: None,
@@ -328,9 +330,9 @@ fn try_slash_date(line: &str, date_order: DateOrder) -> Option<LogEntry> {
         .map(|m| m.as_str().to_string())
         .unwrap_or_default();
 
-    let timestamp = chrono::NaiveDate::from_ymd_opt(yr, mon, day)
-        .and_then(|d| d.and_hms_milli_opt(h, m, s, ms))
-        .map(|dt| dt.and_utc().timestamp_millis());
+    let timestamp = crate::parser::civil_date(yr, mon, day)
+        .and_then(|d| crate::parser::civil_time(d, h, m, s, ms))
+        .map(crate::parser::utc_millis);
 
     let timestamp_display = Some(format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
@@ -382,6 +384,7 @@ fn try_slash_date(line: &str, date_order: DateOrder) -> Option<LogEntry> {
         dns_flags: None,
         dns_event_id: None,
         zone_name: None,
+        firewall: None,
         entry_kind: None,
         whatif: None,
         section_name: None,
@@ -405,15 +408,11 @@ fn try_syslog(line: &str) -> Option<LogEntry> {
         .unwrap_or_default();
 
     let mon = month_name_to_number(month_str)?;
-    let yr = chrono::Local::now()
-        .format("%Y")
-        .to_string()
-        .parse::<i32>()
-        .unwrap_or(2024);
+    let yr = i32::from(jiff::Zoned::now().year());
 
-    let timestamp = chrono::NaiveDate::from_ymd_opt(yr, mon, day)
-        .and_then(|d| d.and_hms_opt(h, m, s))
-        .map(|dt| dt.and_utc().timestamp_millis());
+    let timestamp = crate::parser::civil_date(yr, mon, day)
+        .and_then(|d| crate::parser::civil_time(d, h, m, s, 0))
+        .map(crate::parser::utc_millis);
 
     let timestamp_display = Some(format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.000",
@@ -465,6 +464,7 @@ fn try_syslog(line: &str) -> Option<LogEntry> {
         dns_flags: None,
         dns_event_id: None,
         zone_name: None,
+        firewall: None,
         entry_kind: None,
         whatif: None,
         section_name: None,
@@ -538,6 +538,7 @@ fn try_time_only(line: &str) -> Option<LogEntry> {
         dns_flags: None,
         dns_event_id: None,
         zone_name: None,
+        firewall: None,
         entry_kind: None,
         whatif: None,
         section_name: None,
@@ -608,8 +609,6 @@ fn month_name_to_number(name: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::models::log_entry::Severity;
-    use chrono::FixedOffset;
-    use chrono::TimeZone;
 
     #[test]
     fn test_iso_with_z() {
@@ -637,17 +636,10 @@ mod tests {
         assert_eq!(entry.timezone_offset, Some(330));
         assert_eq!(entry.severity, Severity::Info);
         // Verify the epoch millis are correct: 14:30 at UTC+5:30 = 09:00 UTC
-        let expected_ts = FixedOffset::east_opt(330 * 60)
+        let expected_ts = "2024-01-15T09:00:00Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .from_local_datetime(
-                &chrono::NaiveDate::from_ymd_opt(2024, 1, 15)
-                    .unwrap()
-                    .and_hms_milli_opt(14, 30, 0, 0)
-                    .unwrap(),
-            )
-            .single()
-            .unwrap()
-            .timestamp_millis();
+            .as_millisecond();
         assert_eq!(entry.timestamp, Some(expected_ts));
     }
 

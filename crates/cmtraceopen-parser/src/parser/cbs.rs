@@ -132,8 +132,8 @@ fn build_entry_from_caps(caps: &regex::Captures<'_>, file_path: &str) -> Option<
 
     // The prefix is the servicing host's local clock with no offset; see
     // `local_wall_clock_millis` for why it must not be promoted to UTC.
-    let timestamp = chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .and_then(|date| date.and_hms_opt(hour, minute, second))
+    let timestamp = crate::parser::civil_date(year, month, day)
+        .and_then(|date| crate::parser::civil_time(date, hour, minute, second, 0))
         .and_then(super::local_wall_clock_millis);
 
     Some(LogEntry {
@@ -182,6 +182,7 @@ fn build_entry_from_caps(caps: &regex::Captures<'_>, file_path: &str) -> Option<
         dns_flags: None,
         dns_event_id: None,
         zone_name: None,
+        firewall: None,
         entry_kind: None,
         whatif: None,
         section_name: None,
@@ -257,6 +258,7 @@ fn fallback_entry(id: u64, line_number: u32, line: &str, file_path: &str) -> Log
         dns_flags: None,
         dns_event_id: None,
         zone_name: None,
+        firewall: None,
         entry_kind: None,
         whatif: None,
         section_name: None,
@@ -269,7 +271,6 @@ fn fallback_entry(id: u64, line_number: u32, line: &str, file_path: &str) -> Log
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn test_matches_cbs_record() {
@@ -364,22 +365,25 @@ mod tests {
         let (entries, _) = parse_lines(&lines, "C:/Windows/Logs/CBS/CBS.log");
         let timestamp = entries[0].timestamp.expect("timestamp");
 
-        let rendered = chrono::Local
-            .timestamp_millis_opt(timestamp)
-            .single()
-            .expect("local instant");
-        assert_eq!(rendered.naive_local().to_string(), "2024-01-15 08:00:00");
+        let rendered = jiff::Timestamp::from_millisecond(timestamp)
+            .expect("local instant")
+            .to_zoned(jiff::tz::TimeZone::system());
+        assert_eq!(
+            rendered
+                .datetime()
+                .strftime("%Y-%m-%d %H:%M:%S%.f")
+                .to_string(),
+            "2024-01-15 08:00:00"
+        );
 
         // The zone this instant actually sits in decides whether the two
         // readings can be told apart: a zone that happened to sit on UTC that
         // day cannot.
-        if rendered.offset().local_minus_utc() != 0 {
-            let as_utc = chrono::NaiveDate::from_ymd_opt(2024, 1, 15)
-                .expect("date")
-                .and_hms_opt(8, 0, 0)
-                .expect("time")
-                .and_utc()
-                .timestamp_millis();
+        if rendered.offset().seconds() != 0 {
+            let as_utc = "2024-01-15T08:00:00.000Z"
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+                .as_millisecond();
             assert_ne!(entries[0].timestamp, Some(as_utc));
         }
     }

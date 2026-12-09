@@ -38,6 +38,8 @@ mod state;
 pub mod sysmon;
 pub mod timeline;
 mod watcher;
+#[cfg(any(feature = "esp-diagnostics", feature = "event-log"))]
+mod zip_entry;
 
 use state::app_state::AppState;
 
@@ -489,6 +491,10 @@ pub fn run() {
             event_log::analysis_session::evtx_finalize_analysis_session,
             #[cfg(feature = "event-log")]
             event_log::analysis_session::evtx_query_analysis_timeline,
+            #[cfg(feature = "event-log")]
+            event_log::analysis_session::evtx_query_analysis_timeline_window,
+            #[cfg(feature = "event-log")]
+            event_log::analysis_session::evtx_query_analysis_edges,
             #[cfg(feature = "event-log")]
             event_log::analysis_session::evtx_diagnose_analysis_session,
             #[cfg(feature = "event-log")]

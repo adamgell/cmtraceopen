@@ -1,7 +1,7 @@
-use chrono::DateTime;
-use chrono::Utc;
+use jiff::Timestamp;
 
 pub mod derive;
+mod event_links;
 pub mod extended;
 pub mod models;
 pub mod parser;
@@ -36,7 +36,7 @@ pub use redaction::{redacted_analysis, redacted_status_text};
 /// into their own error type as needed.
 pub fn analyze_text(
     input: &str,
-    evaluated_at: DateTime<Utc>,
+    evaluated_at: Timestamp,
 ) -> Result<DsregcmdAnalysisResult, String> {
     analyze_text_with_evidence(input, DsregcmdBundleEvidence::default(), evaluated_at)
 }
@@ -54,7 +54,7 @@ pub fn analyze_text(
 pub fn analyze_text_with_evidence(
     input: &str,
     evidence: DsregcmdBundleEvidence,
-    evaluated_at: DateTime<Utc>,
+    evaluated_at: Timestamp,
 ) -> Result<DsregcmdAnalysisResult, String> {
     let mut result = analyze_text_preserving_local_values(input, evaluated_at)?;
 
@@ -65,6 +65,7 @@ pub fn analyze_text_with_evidence(
     extended.append(&mut rules::build_active_diagnostics_rules(&result));
     extended.append(&mut rules::build_event_log_diagnostics(&result));
     result.diagnostics.append(&mut extended);
+    event_links::link_event_log_entries(&mut result);
 
     Ok(redaction::redacted_analysis(&result))
 }
@@ -80,7 +81,7 @@ pub fn analyze_text_with_evidence(
 /// publishes calls [`analyze_text`] or [`analyze_text_with_evidence`].
 pub(crate) fn analyze_text_preserving_local_values(
     input: &str,
-    evaluated_at: DateTime<Utc>,
+    evaluated_at: Timestamp,
 ) -> Result<DsregcmdAnalysisResult, String> {
     let facts = parser::parse_dsregcmd(input)?;
     Ok(rules::analyze_facts(facts, input, evaluated_at))

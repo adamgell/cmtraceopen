@@ -1,4 +1,3 @@
-use chrono::{FixedOffset, TimeZone};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -165,6 +164,7 @@ fn parse_line(line: &str, file_path: &str) -> Option<LogEntry> {
         dns_flags: None,
         dns_event_id: None,
         zone_name: None,
+        firewall: None,
         entry_kind: None,
         whatif: None,
         section_name: None,
@@ -186,8 +186,8 @@ fn parse_timestamp(value: &str) -> Option<(i64, String, Option<i32>)> {
     let second: u32 = caps.get(6)?.as_str().parse().ok()?;
     let millis = parse_fractional_millis(caps.get(7).map(|m| m.as_str()));
 
-    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .and_then(|date| date.and_hms_milli_opt(hour, minute, second, millis))?;
+    let naive = crate::parser::civil_date(year, month, day)
+        .and_then(|date| crate::parser::civil_time(date, hour, minute, second, millis))?;
 
     let offset = match caps.get(8) {
         Some(value) => Some(parse_offset(value.as_str())?),
@@ -195,10 +195,7 @@ fn parse_timestamp(value: &str) -> Option<(i64, String, Option<i32>)> {
     };
 
     let timestamp = match offset {
-        Some(minutes) => FixedOffset::east_opt(minutes.checked_mul(60)?)?
-            .from_local_datetime(&naive)
-            .single()?
-            .timestamp_millis(),
+        Some(minutes) => super::ccm::normalized_utc_millis(naive, minutes)?,
         // A record without an offset is a zoneless wall clock; resolving it as
         // UTC is what put these rows hours away from their own text.
         None => super::local_wall_clock_millis(naive)?,
@@ -431,6 +428,7 @@ fn fallback_entry(id: u64, line_number: u32, line: &str, file_path: &str) -> Log
         dns_flags: None,
         dns_event_id: None,
         zone_name: None,
+        firewall: None,
         entry_kind: None,
         whatif: None,
         section_name: None,
@@ -499,9 +497,10 @@ mod tests {
             Some("2024-01-15 08:00:00.123")
         );
         assert_eq!(
-            chrono::DateTime::from_timestamp_millis(entry.timestamp.expect("timestamp"))
-                .expect("valid instant")
-                .to_rfc3339(),
+            crate::timestamp::offset_string(
+                jiff::Timestamp::from_millisecond(entry.timestamp.expect("timestamp"))
+                    .expect("valid instant")
+            ),
             "2024-01-15T13:00:00.123+00:00"
         );
     }
@@ -604,12 +603,14 @@ mod tests {
         );
         // The epoch renders back to the record's own text in local time, which
         // is what keeps the Date/Time column and the time range in agreement.
-        let rendered = chrono::Local
-            .timestamp_millis_opt(entries[0].timestamp.expect("timestamp"))
-            .single()
-            .expect("local instant");
+        let rendered = jiff::Timestamp::from_millisecond(entries[0].timestamp.expect("timestamp"))
+            .expect("local instant")
+            .to_zoned(jiff::tz::TimeZone::system());
         assert_eq!(
-            rendered.naive_local().to_string(),
+            rendered
+                .datetime()
+                .strftime("%Y-%m-%d %H:%M:%S%.f")
+                .to_string(),
             "2024-01-15 08:00:00.123"
         );
     }
