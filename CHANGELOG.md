@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Secure Boot elevation preserves literal file paths (#682)**: The wrapper and launcher use static scripts with path parameters instead of interpolating paths into PowerShell source. The launcher quotes each file argument for `Start-Process`, preserving spaces and apostrophes, and capture paths retain literal brackets and backticks. A harmless process test checks both argument boundaries, stdout/stderr capture, and a nonzero target exit code.
+
 ## [1.6.3] - 2026-10-20
 
 ### Removed
