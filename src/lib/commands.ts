@@ -3116,7 +3116,7 @@ export async function graphGetAuthStatus(): Promise<GraphAuthStatus> {
   return invokeCommand(commandName);
 }
 
-export async function graphSignOut(): Promise<void> {
+export async function graphSignOut(): Promise<GraphAuthStatus> {
   return invokeCommand("graph_sign_out");
 }
 
@@ -3536,7 +3536,7 @@ const COMMAND_DECODERS = {
   graph_cancel_authentication: decodeBooleanResponse,
   graph_request_missing_permissions: decodeGraphPermissionUpgradeResult,
   graph_get_auth_status: decodeGraphAuthStatus,
-  graph_sign_out: decodeUnitResponse,
+  graph_sign_out: decodeGraphAuthStatus,
   graph_resolve_guids: (value, commandName) =>
     decodeRecordResponse<GraphResolutionResult>(value, commandName, {
       resolved: isCommandRecord,

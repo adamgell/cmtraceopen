@@ -160,7 +160,7 @@ describe("GraphApiTab delegated capabilities", () => {
     vi.mocked(graphRequestMissingPermissions).mockResolvedValue(
       permissionResult("unchanged"),
     );
-    vi.mocked(graphSignOut).mockResolvedValue();
+    vi.mocked(graphSignOut).mockResolvedValue(disconnectedStatus());
   });
 
   it("connects an app registration while Windows sign-in is unavailable", async () => {
@@ -733,7 +733,7 @@ describe("GraphApiTab delegated capabilities", () => {
   });
 
   it("clears permission guidance only after sign-out succeeds", async () => {
-    const signOut = deferred<void>();
+    const signOut = deferred<GraphAuthStatus>();
     vi.mocked(graphGetAuthStatus).mockResolvedValue(partialStatus(true));
     vi.mocked(graphRequestMissingPermissions).mockResolvedValue(
       permissionResult("unchanged"),
@@ -755,7 +755,7 @@ describe("GraphApiTab delegated capabilities", () => {
     expect(guidance).toBeVisible();
 
     await act(async () => {
-      signOut.resolve();
+      signOut.resolve(disconnectedStatus());
       await signOut.promise;
     });
     expect(screen.getByText("Not connected")).toBeVisible();
@@ -876,7 +876,7 @@ describe("GraphApiTab delegated capabilities", () => {
   });
 
   it("publishes a pending sign-out globally after unmount and then hydrates the remounted tab", async () => {
-    const signOut = deferred<void>();
+    const signOut = deferred<GraphAuthStatus>();
     vi.mocked(graphGetAuthStatus)
       .mockResolvedValueOnce(partialStatus(true))
       .mockResolvedValueOnce(disconnectedStatus());
@@ -896,7 +896,7 @@ describe("GraphApiTab delegated capabilities", () => {
     expect(graphGetAuthStatus).toHaveBeenCalledOnce();
 
     await act(async () => {
-      signOut.resolve();
+      signOut.resolve(disconnectedStatus());
       await signOut.promise;
     });
 
@@ -949,7 +949,7 @@ describe("GraphApiTab delegated capabilities", () => {
   });
 
   it("does not let an invalidated sign-out completion overwrite a newer remounted sign-in", async () => {
-    const staleSignOut = deferred<void>();
+    const staleSignOut = deferred<GraphAuthStatus>();
     const currentAuthentication = deferred<GraphAuthAttemptResult>();
     vi.mocked(graphGetAuthStatus)
       .mockResolvedValueOnce(partialStatus(true))
@@ -972,7 +972,7 @@ describe("GraphApiTab delegated capabilities", () => {
     await waitFor(() => expect(graphAuthenticate).toHaveBeenCalledOnce());
 
     await act(async () => {
-      staleSignOut.resolve();
+      staleSignOut.resolve(disconnectedStatus());
       await staleSignOut.promise;
     });
 
@@ -1184,8 +1184,23 @@ describe("GraphApiTab delegated capabilities", () => {
     expect(useUiStore.getState().graphApiStatus).toBe("disconnected");
   });
 
+  it("allows app registration sign-in again after signing out in the same tab", async () => {
+    vi.mocked(graphGetAuthStatus).mockResolvedValue({
+      ...fullStatus(),
+      appRegistrationClientId: "22222222-2222-4222-8222-222222222222",
+    });
+
+    render(<GraphApiTab />);
+
+    expect(await screen.findByText("Connected using an app registration")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+
+    expect(await screen.findByText("Not connected")).toBeVisible();
+    expect(screen.getByText("Use an app registration")).toBeVisible();
+  });
+
   it("does not let cache hydration supersede an in-flight sign-out", async () => {
-    const signOut = deferred<void>();
+    const signOut = deferred<GraphAuthStatus>();
     useUiStore.setState({ graphApiStatus: "connected" });
     vi.mocked(graphGetAuthStatus).mockResolvedValue(partialStatus(true));
     vi.mocked(graphSignOut).mockReturnValue(signOut.promise);
@@ -1203,7 +1218,7 @@ describe("GraphApiTab delegated capabilities", () => {
     expect(graphFetchAllApps).not.toHaveBeenCalled();
 
     await act(async () => {
-      signOut.resolve();
+      signOut.resolve(disconnectedStatus());
       await signOut.promise;
     });
     expect(useUiStore.getState().graphApiStatus).toBe("disconnected");
@@ -1515,7 +1530,7 @@ describe("GraphApiTab delegated capabilities", () => {
     useUiStore.setState({ currentPlatform: "macos" });
     render(<GraphApiTab />);
     expect(
-      screen.getByText(/Graph API integration is only available on Windows/),
+      screen.getByText("Graph API integration is available on Windows."),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Sign in with Windows" }),

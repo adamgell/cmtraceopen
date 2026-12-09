@@ -187,8 +187,9 @@ pub fn graph_get_auth_status(state: tauri::State<'_, GraphAuthState>) -> GraphAu
 
 #[tauri::command]
 #[cfg(target_os = "windows")]
-pub fn graph_sign_out(state: tauri::State<'_, GraphAuthState>) {
+pub fn graph_sign_out(state: tauri::State<'_, GraphAuthState>) -> GraphAuthStatus {
     graph_api::sign_out(&state);
+    GraphAuthStatus::disconnected()
 }
 
 #[tauri::command]

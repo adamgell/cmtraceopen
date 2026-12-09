@@ -465,12 +465,12 @@ export function GraphApiTab() {
     const generation = beginGraphAction("signOut");
     if (generation === null) return;
     try {
-      await graphSignOut();
+      const disconnected = await graphSignOut();
       if (!isCurrentSharedGraphAction(generation)) return;
       useUiStore.getState().setGraphApiStatus("disconnected");
       useUiStore.getState().setGraphApiLastAttempt(null);
       if (isCurrentMountedGraphAction(generation)) {
-        setAuthStatus(null);
+        setAuthStatus(disconnected);
         setCachedAppCount(null);
         setPermissionNotice(null);
       }

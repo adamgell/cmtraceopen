@@ -14,6 +14,7 @@ import {
   graphCancelAuthentication,
   graphReserveInteractiveOperation,
   graphRequestMissingPermissions,
+  graphSignOut,
   appendEventLogAnalysisChunk,
   appendEventLogExportChunk,
   clearEventLogChannel,
@@ -809,6 +810,7 @@ describe("Graph authentication IPC boundary", () => {
       () => graphCancelAuthentication("auth-request-1"),
       "true",
     ],
+    ["graph_sign_out", () => graphSignOut(), undefined],
     [
       "graph_request_missing_permissions",
       () => graphRequestMissingPermissions("permission-request-1"),
