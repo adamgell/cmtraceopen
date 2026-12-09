@@ -4,9 +4,41 @@ pub use evidence::EvidenceTimestamp;
 
 use std::sync::LazyLock;
 
-use jiff::Timestamp;
+use jiff::{
+    civil::DateTime,
+    tz::{AmbiguousOffset, Offset, TimeZone},
+    Timestamp,
+};
 use regex::Regex;
 use serde::{Serialize, Serializer};
+
+/// Native Windows includes the transition endpoint in the preceding offset interval.
+pub(crate) fn local_clock_offset(zone: &TimeZone, wall: DateTime) -> AmbiguousOffset {
+    let current = zone.to_ambiguous_timestamp(wall).offset();
+    #[cfg(windows)]
+    if wall.subsec_nanosecond() == 0 {
+        if let Ok(previous) = wall.checked_sub(jiff::SignedDuration::from_nanos(1)) {
+            match (zone.to_ambiguous_timestamp(previous).offset(), current) {
+                (prior @ AmbiguousOffset::Unambiguous { .. }, AmbiguousOffset::Gap { .. })
+                | (prior @ AmbiguousOffset::Fold { .. }, AmbiguousOffset::Unambiguous { .. }) => {
+                    return prior
+                }
+                _ => {}
+            }
+        }
+    }
+    current
+}
+
+/// Choose the earlier offset for a repeated wall clock and return None for a gap.
+pub fn earlier_local_offset(zone: &TimeZone, wall: DateTime) -> Option<Offset> {
+    match local_clock_offset(zone, wall) {
+        AmbiguousOffset::Unambiguous { offset } | AmbiguousOffset::Fold { before: offset, .. } => {
+            Some(offset)
+        }
+        AmbiguousOffset::Gap { .. } => None,
+    }
+}
 
 /// Parse an RFC 3339 instant with an explicit offset. Evidence paths also accept
 /// a space between the date and time and truncate excess fractional digits.

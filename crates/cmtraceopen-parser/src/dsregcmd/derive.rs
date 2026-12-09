@@ -1,9 +1,5 @@
-use crate::timestamp::EvidenceTimestamp;
-use jiff::{
-    civil::DateTime,
-    tz::{AmbiguousOffset, TimeZone},
-    Timestamp,
-};
+use crate::timestamp::{earlier_local_offset, EvidenceTimestamp};
+use jiff::{civil::DateTime, tz::TimeZone, Timestamp};
 use regex::Regex;
 
 use crate::dsregcmd::models::{
@@ -371,11 +367,7 @@ pub(super) fn parse_dsregcmd_timestamp(value: &str) -> Option<EvidenceTimestamp>
 }
 
 fn local_timestamp(civil: DateTime, zone: &TimeZone) -> Option<Timestamp> {
-    let instant = zone.to_ambiguous_timestamp(civil);
-    match instant.offset() {
-        AmbiguousOffset::Gap { .. } => None,
-        _ => instant.earlier().ok(),
-    }
+    earlier_local_offset(zone, civil)?.to_timestamp(civil).ok()
 }
 
 fn parse_certificate_validity(
@@ -793,5 +785,20 @@ mod timestamp_tests {
         );
         let gap = "2025-03-09T02:30:00".parse().unwrap();
         assert_eq!(local_timestamp(gap, &zone), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_timestamp_retains_transition_endpoints() {
+        let zone = TimeZone::get("America/New_York").unwrap();
+        for (wall, utc) in [
+            ("2026-03-08T02:00:00", "2026-03-08T07:00:00Z"),
+            ("2026-11-01T02:00:00", "2026-11-01T06:00:00Z"),
+        ] {
+            assert_eq!(
+                local_timestamp(wall.parse().unwrap(), &zone),
+                Some(utc.parse().unwrap())
+            );
+        }
     }
 }

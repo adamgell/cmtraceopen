@@ -26,6 +26,7 @@ pub mod windows_firewall;
 use crate::{
     intune::device::windows::inventory::{self, DeviceInventoryLogDialect},
     models::log_entry::{LogEntry, ParseResult, ParserSpecialization},
+    timestamp::local_clock_offset,
 };
 use jiff::{
     civil::{Date, DateTime, Time},
@@ -90,24 +91,6 @@ pub fn annotate_error_code_spans(entries: &mut [LogEntry]) {
             entry.error_code_spans = spans;
         }
     }
-}
-
-/// Native Windows includes the transition endpoint in the preceding offset interval.
-fn local_clock_offset(zone: &TimeZone, wall: DateTime) -> AmbiguousOffset {
-    let current = zone.to_ambiguous_timestamp(wall).offset();
-    #[cfg(windows)]
-    if wall.subsec_nanosecond() == 0 {
-        if let Ok(previous) = wall.checked_sub(jiff::SignedDuration::from_nanos(1)) {
-            match (zone.to_ambiguous_timestamp(previous).offset(), current) {
-                (prior @ AmbiguousOffset::Unambiguous { .. }, AmbiguousOffset::Gap { .. })
-                | (prior @ AmbiguousOffset::Fold { .. }, AmbiguousOffset::Unambiguous { .. }) => {
-                    return prior
-                }
-                _ => {}
-            }
-        }
-    }
-    current
 }
 
 #[cfg(all(test, windows))]
