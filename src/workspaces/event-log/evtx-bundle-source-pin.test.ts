@@ -20,7 +20,7 @@
  * What it does not prove, as text-scan limits: it pins the text of those functions, not their
  * behavior (the parser crate's own tests pin the behavior, and origin-index.test.ts holds the
  * engine's accepted and rejected examples); a rule moved into a function it does not name, or a new
- * place that derives a bundle, is not seen; and a change to chrono's date rules is not seen.
+ * place that derives a bundle, is not seen; and a change to Jiff's date rules is not seen.
  */
 import { describe, expect, it } from "vitest";
 import parserTimelineSource from "../../../crates/cmtraceopen-parser/src/unified_timeline/mod.rs?raw";
@@ -47,16 +47,16 @@ fn is_collector_bundle_id(segment: &str) -> bool {
         return false;
     };
     let valid_date = date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()) && {
-        let year = date[..4].parse::<i32>().expect("validated year digits");
-        let month = date[4..6].parse::<u32>().expect("validated month digits");
-        let day = date[6..8].parse::<u32>().expect("validated day digits");
-        year >= 1 && chrono::NaiveDate::from_ymd_opt(year, month, day).is_some()
+        let year = date[..4].parse::<i16>().expect("validated year digits");
+        let month = date[4..6].parse::<i8>().expect("validated month digits");
+        let day = date[6..8].parse::<i8>().expect("validated day digits");
+        year >= 1 && jiff::civil::Date::new(year, month, day).is_ok()
     };
     let valid_time = time.len() == 6 && time.bytes().all(|byte| byte.is_ascii_digit()) && {
-        let hour = time[..2].parse::<u32>().expect("validated hour digits");
-        let minute = time[2..4].parse::<u32>().expect("validated minute digits");
-        let second = time[4..6].parse::<u32>().expect("validated second digits");
-        chrono::NaiveTime::from_hms_opt(hour, minute, second).is_some()
+        let hour = time[..2].parse::<i8>().expect("validated hour digits");
+        let minute = time[2..4].parse::<i8>().expect("validated minute digits");
+        let second = time[4..6].parse::<i8>().expect("validated second digits");
+        jiff::civil::Time::new(hour, minute, second, 0).is_ok()
     };
     valid_date
         && valid_time
@@ -125,8 +125,8 @@ describe("the bundle id rule the log matcher mirrors", () => {
     });
 
     it("the bounds: a year from 1, a real calendar date, a real time of day", () => {
-      expect(id).toContain("year>=1&&chrono::NaiveDate::from_ymd_opt(year,month,day).is_some()");
-      expect(id).toContain("chrono::NaiveTime::from_hms_opt(hour,minute,second).is_some()");
+      expect(id).toContain("year>=1&&jiff::civil::Date::new(year,month,day).is_ok()");
+      expect(id).toContain("jiff::civil::Time::new(hour,minute,second,0).is_ok()");
     });
 
     it("the host is not empty and the nonce is 32 hex digits", () => {
