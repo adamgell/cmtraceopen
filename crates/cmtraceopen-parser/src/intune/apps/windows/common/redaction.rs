@@ -11,14 +11,11 @@
 //! visibly mention the same user. The projection is idempotent: replacement
 //! tokens cannot themselves match a rule.
 //!
-//! A parenthesized placeholder is never a value. Every analyzer in this crate
-//! renders an absent value as a parenthesized word -- `(missing)`, `(unknown)`,
-//! `(none)`, `(no UPN)` -- and those renders are prose about the absence, not
-//! text the capture contained. The labelled-field rules therefore do not let a
-//! value begin with `(`: masking `TenantId: (missing)` mints an identity the
-//! capture never held, and the dsregcmd export printed `TenantId: [tenant:...]`
-//! as the evidence *for* its "TenantId is missing" diagnostic. No Windows
-//! identifier begins with `(`, so the guard costs no real value.
+//! Diagnostic renderers use parenthesized words such as `(missing)` for absent
+//! data. Rules for those diagnostic fields exclude the placeholders so the
+//! projection cannot assign an identity to an absent value. Raw Security logon
+//! names can start with a parenthesis, so the Security rule masks those names.
+//! It preserves exact absence markers for the source IP address field.
 //!
 //! A value branch's first character class excludes whitespace for the same
 //! reason: the `\s*` before it is optional, so a class that allowed whitespace
@@ -32,6 +29,7 @@ const MAX_REDACTION_INPUT_BYTES: usize = 256 * 1024;
 // `u32` value. Longer numeric prefixes cannot decode to a Unicode scalar and
 // must not make each `&#` scan an unbounded remainder for a distant semicolon.
 const MAX_NUMERIC_ENTITY_BODY_BYTES: usize = 10;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -463,6 +461,30 @@ fn is_redaction_token(value: &str) -> bool {
         .is_some_and(is_token_body)
 }
 
+/// Blank complete masking tokens without shifting byte or UTF-16 offsets.
+pub(crate) fn blank_redaction_tokens(value: &str) -> Cow<'_, str> {
+    let mut start = None;
+    let mut clean = String::new();
+    let mut copied_until = 0;
+    for (offset, bracket) in value.match_indices(['[', ']']) {
+        if bracket == "[" {
+            start = Some(offset);
+        } else if let Some(start) = start.take() {
+            let end = offset + 1;
+            if is_redaction_token(&value[start..end]) {
+                clean.push_str(&value[copied_until..start]);
+                clean.extend(std::iter::repeat_n(' ', end - start));
+                copied_until = end;
+            }
+        }
+    }
+    if copied_until == 0 {
+        return Cow::Borrowed(value);
+    }
+    clean.push_str(&value[copied_until..]);
+    Cow::Owned(clean)
+}
+
 fn redact_sensitive_field(value: &str) -> String {
     let quote = value
         .chars()
@@ -505,6 +527,18 @@ fn account_field_re() -> &'static Regex {
             r#"(?i)(?P<pre>^|[^\[])(?P<field>(?:\[(?:RunAsUser|RunAsAccount|TargetUserName|UserName|UserPrincipalName|LoggedOnUser|Account|UserId|Upn|SubjectUserName|SubjectDomainName)\s*["']?\s*=\s*|\b(?:RunAsUser|RunAsAccount|TargetUserName|UserName|UserPrincipalName|LoggedOnUser|Account|UserId|Upn|SubjectUserName|SubjectDomainName)\s*["']?\s*[:=]\s*))(?P<value>\[[A-Za-z]+:[0-9a-fA-F]+[^\r\n,;\x22<>]*|["'][^"\r\n]*["']|[^\s,;\r\n\x22\[(][^,;\r\n\x22<>]*)"#,
         )
         .expect("account field regex must compile")
+    })
+}
+
+/// Rendered Security event labels take one physical line each. Horizontal
+/// whitespace keeps an empty field from capturing the next line's label.
+fn security_event_field_re() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    CELL.get_or_init(|| {
+        Regex::new(
+            r"(?im)^(?P<label>[ \t]*(?:(?P<account>(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain))|Workstation[ \t]+Name|(?P<address>Source[ \t]+Network[ \t]+Address))[ \t]*:[ \t]*)(?P<value>[^\r\n]*)",
+        )
+        .expect("rendered Security event field regex must compile")
     })
 }
 
@@ -875,11 +909,32 @@ pub(crate) fn caseless_key(value: &str) -> String {
     key
 }
 
+/// Keep rendered Security labels within each part while retaining the shared text rules.
+pub(crate) fn redact_text_parts(message: &str, fields: &[&str]) -> String {
+    let bytes = fields.iter().fold(message.len(), |bytes, field| {
+        bytes.saturating_add(1).saturating_add(field.len())
+    });
+    if bytes > MAX_REDACTION_INPUT_BYTES {
+        return REMOVED_OVERSIZE.to_owned();
+    }
+
+    let mut masked = redact_security_event_fields(message).into_owned();
+    for field in fields {
+        masked.push(' ');
+        masked.push_str(&redact_security_event_fields(field));
+    }
+    redact_shared_text(&masked)
+}
+
 /// Mask the sensitive spans inside a free-text value.
 pub fn redact_text(value: &str) -> String {
     if value.len() > MAX_REDACTION_INPUT_BYTES {
         return REMOVED_OVERSIZE.to_owned();
     }
+    redact_shared_text(&redact_security_event_fields(value))
+}
+
+fn redact_secret_and_upn_tokens(value: &str) -> String {
     let masked = secret_token_re().replace_all(value, |caps: &regex::Captures<'_>| {
         let token = caps
             .get(0)
@@ -891,9 +946,40 @@ pub fn redact_text(value: &str) -> String {
             stable_token("secret", token)
         }
     });
-    let masked = upn_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        stable_token("upn", &caps[0])
-    });
+    upn_re()
+        .replace_all(&masked, |caps: &regex::Captures<'_>| {
+            stable_token("upn", &caps[0])
+        })
+        .into_owned()
+}
+
+fn redact_security_event_fields(value: &str) -> Cow<'_, str> {
+    security_event_field_re().replace_all(value, |caps: &regex::Captures<'_>| {
+        let field_value = &caps["value"];
+        let inner = field_value.trim_end();
+        let absent_address =
+            caps.name("address").is_some() && matches!(inner, "(missing)" | "(unknown)" | "(none)");
+        if inner.is_empty() || inner == "-" || absent_address || already_masked(inner) {
+            return caps[0].to_owned();
+        }
+        let kind = if caps.name("account").is_some() {
+            "account"
+        } else {
+            "host"
+        };
+        // Use the same token as other fields when the Security value contains a UPN.
+        let masked = redact_secret_and_upn_tokens(inner);
+        let token = if already_masked(&masked) {
+            masked
+        } else {
+            preserve_token_mask_tail(&masked, kind).unwrap_or_else(|| stable_token(kind, &masked))
+        };
+        format!("{}{token}{}", &caps["label"], &field_value[inner.len()..])
+    })
+}
+
+fn redact_shared_text(value: &str) -> String {
+    let masked = redact_secret_and_upn_tokens(value);
     let masked = user_path_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
         // Trailing whitespace is not part of the profile name; keeping it out
         // of the hashed value means `C:\Users\John Doe ` and `C:\Users\John Doe`
@@ -1139,6 +1225,95 @@ pub fn redact_text(value: &str) -> String {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn masks_rendered_security_logon_identity_fields() {
+        // Rendered event 4624 field names from Microsoft Learn. Values are
+        // drawn from its public event XML example, with an adjacent boundary.
+        let message = concat!(
+            "New Logon:\r\n",
+            "\tAccount Name:\tAdministrator\r\n",
+            "\tAccount Domain:\tWORKGROUP\r\n",
+            "\tLogon Type:\t2\r\n",
+            "Network Information:\r\n",
+            "\tWorkstation Name:\tWIN-GG82ULGC9GO\r\n",
+            "\tSource Network Address:\t127.0.0.1\r\n",
+            "\tSource Port:\t0\r\n",
+            "\tNetwork Account Name:\t-\r\n",
+            "\tNetwork Account Domain:\t\r\n",
+            "\tAuthentication Package:\tNegotiate\r\n",
+        );
+        let masked = super::redact_text(message);
+        for (label, kind) in [
+            ("Account Name", "account"),
+            ("Account Domain", "account"),
+            ("Workstation Name", "host"),
+            ("Source Network Address", "host"),
+        ] {
+            assert!(
+                masked.contains(&format!("\t{label}:\t[{kind}:")),
+                "{masked}"
+            );
+        }
+        for value in ["Administrator", "WORKGROUP", "WIN-GG82ULGC9GO", "127.0.0.1"] {
+            assert!(!masked.contains(value), "{masked}");
+        }
+        assert!(masked.contains("\tLogon Type:\t2\r\n"));
+        assert!(masked.contains("\tSource Port:\t0\r\n"));
+        assert!(masked.contains("\tNetwork Account Name:\t-\r\n"));
+        assert!(masked
+            .contains("\tNetwork Account Domain:\t\r\n\tAuthentication Package:\tNegotiate\r\n"));
+        assert_eq!(super::redact_text(&masked), masked);
+    }
+
+    #[test]
+    fn security_logon_labels_use_the_existing_upn_token() {
+        let upn = "jane.doe@example.invalid";
+        let ordinary = super::redact_text(&format!("UserName: {upn}"));
+        let token = ordinary.strip_prefix("UserName: ").unwrap();
+        assert!(token.starts_with("[upn:"));
+
+        let message = format!(
+            "Account Name:\t{upn} (aka CONTOSO\\jsmith.adm)\r\nLogon Type:\t9\r\nNetwork Account Name:\t{upn}\r\nAuthentication Package:\tNegotiate"
+        );
+        let masked = super::redact_text(&message);
+        assert!(
+            masked.contains(&format!("Account Name:\t{token} [account:")),
+            "{masked}"
+        );
+        assert!(
+            masked.contains(&format!("Network Account Name:\t{token}\r\n")),
+            "{masked}"
+        );
+        assert!(masked.contains("\r\nLogon Type:\t9\r\n"));
+        assert!(masked.ends_with("\r\nAuthentication Package:\tNegotiate"));
+        assert!(!masked.contains(upn));
+        assert!(!masked.contains("jsmith.adm"));
+        assert_eq!(super::redact_text(&masked), masked);
+    }
+
+    #[test]
+    fn distinguishes_security_address_placeholders_from_parenthesized_names() {
+        let message = concat!(
+            "Account Name:\t(missing)\r\n",
+            "Workstation Name:\t(unknown)\r\n",
+            "Source Network Address:\t(missing)\r\n",
+            "Source Network Address:\t(unknown)\r\n",
+            "Account Name:\t(Administrator\r\n",
+        );
+        let masked = super::redact_text(message);
+        let lines = masked.lines().collect::<Vec<_>>();
+        assert!(lines[0].starts_with("Account Name:\t[account:"), "{masked}");
+        assert!(
+            lines[1].starts_with("Workstation Name:\t[host:"),
+            "{masked}"
+        );
+        assert_eq!(lines[2], "Source Network Address:\t(missing)");
+        assert_eq!(lines[3], "Source Network Address:\t(unknown)");
+        assert!(lines[4].starts_with("Account Name:\t[account:"), "{masked}");
+        assert!(!masked.contains("Administrator"));
+        assert_eq!(super::redact_text(&masked), masked);
+    }
+
     use super::{
         caseless_equal, caseless_key, decode_entity_value, find_ignore_case, fold_with_offsets,
         preserve_token_mask_tail, redact_field_value, redact_text, sid_occurrences,
