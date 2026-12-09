@@ -209,23 +209,24 @@ function orderEndpoints(
     : { left, right };
 }
 
-function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
-  let strength: CorrelationChainStrength;
+export function timelineEdgeStrength(edge: TimelineCorrelationEdge): CorrelationChainStrength {
   if (edge.strength === "ambiguous") {
     // Ambiguous stays ambiguous even when the edge also carries a coverage gap.
-    strength = "ambiguous";
-  } else if (edge.coverage.state === "gap") {
-    strength = "coverageBlocked";
-  } else if (edge.strength === "exact" && edge.key.kind === "secondary") {
-    // A secondary key is a candidate identifier and can never be stronger than candidate.
-    strength = "candidate";
-  } else {
-    strength = edge.strength;
+    return "ambiguous";
   }
+  if (edge.coverage.state === "gap") return "coverageBlocked";
+  if (edge.strength === "exact" && edge.key.kind === "secondary") {
+    // A secondary key is a candidate identifier and can never be stronger than candidate.
+    return "candidate";
+  }
+  return edge.strength;
+}
+
+function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
   const gap = edge.coverage.gap;
   return {
     ...orderEndpoints(edge.fromId, edge.toId),
-    strength,
+    strength: timelineEdgeStrength(edge),
     candidateIds: [...edge.candidateIds],
     keys: [{ kind: edge.key.kind, value: edge.key.value }],
     evidence: edge.evidence.map(({ originId, field, value }) => ({
