@@ -18,6 +18,11 @@ import {
   type EvtxColumnId,
 } from "./evtx-columns";
 import { eventDateKey, type EvtxTimeZoneMode } from "./evtx-time";
+import {
+  parseFieldQuery,
+  type EvtxQueryError,
+  type EvtxQueryField,
+} from "./evtx-query-grammar";
 
 export type EvtxSortField = "time" | "eventId" | "level" | "provider" | "channel";
 export type EvtxSortDirection = "asc" | "desc";
@@ -25,13 +30,82 @@ export type EvtxSortDirection = "asc" | "desc";
 /** Delimiters accepted by the multi-string quick-filter grammar. */
 export const EVTX_STRING_QUERY_SEPARATOR = /[,;\r\n]+/;
 
-const LEVEL_ORDER: Record<EvtxLevel, number> = {
-  Critical: 0,
-  Error: 1,
-  Warning: 2,
-  Information: 3,
-  Verbose: 4,
+/** Every level, most severe first: the order the level toggles and the counts use. */
+export const EVTX_LEVELS: readonly EvtxLevel[] = [
+  "Critical",
+  "Error",
+  "Warning",
+  "Information",
+  "Verbose",
+];
+
+/**
+ * The Windows raw level number of each level, as the Event Log service filters on it. Stated
+ * outright rather than read from a level's position in `EVTX_LEVELS`: a reorder of that list for
+ * display would otherwise change the XPath the service is sent.
+ */
+export const EVTX_RAW_LEVEL: Readonly<Record<EvtxLevel, number>> = {
+  Critical: 1,
+  Error: 2,
+  Warning: 3,
+  Information: 4,
+  Verbose: 5,
 };
+
+/** How far down the severity order a level sits: 0 for Critical, 4 for Verbose. */
+export const EVTX_LEVEL_RANK = Object.fromEntries(
+  EVTX_LEVELS.map((level, index) => [level, index]),
+) as Readonly<Record<EvtxLevel, number>>;
+
+/**
+ * How many of `records` sit at each level, in one pass.
+ *
+ * The level toggles show these as the loaded totals, so callers pass the loaded records and not the
+ * visible ones: a toggle's count is what turning it on can show, not what the other filters leave.
+ * A level with no loaded records is zero here. Whether that zero means "none exist" or "none were
+ * requested" is the caller's to decide: see `levelsFilteredAtSource`.
+ */
+export function countByLevel(records: readonly EvtxRecord[]): Record<EvtxLevel, number> {
+  const counts: Record<EvtxLevel, number> = {
+    Critical: 0,
+    Error: 0,
+    Warning: 0,
+    Information: 0,
+    Verbose: 0,
+  };
+  for (const record of records) counts[record.level] += 1;
+  return counts;
+}
+
+/**
+ * True when a live query sends a level predicate to the event service, so records at a deselected
+ * level are never loaded.
+ *
+ * Information is a raw-level domain with no upper bound (6..254), and the XPath compiler caps its OR
+ * expressions, so any selection that includes Information is evaluated locally instead. Only a
+ * strict subset without Information is pushed down.
+ *
+ * `buildServerFilter` in `evtx-store.ts` calls this function, so the request the store sends and
+ * the filter row's unknown counts read one rule. `evtx-store-server-filter.test.ts` pins the level
+ * numbers it sends for every level subset.
+ */
+export function levelsFilteredAtSource(levels: ReadonlySet<EvtxLevel>): boolean {
+  return levels.size > 0 && levels.size < EVTX_LEVELS.length && !levels.has("Information");
+}
+
+/**
+ * The level selection after one toggle: the level flips, and emptying the selection selects every
+ * level again, since "no level" is never a view the operator wants.
+ */
+export function levelsAfterToggle(
+  levels: ReadonlySet<EvtxLevel>,
+  level: EvtxLevel,
+): Set<EvtxLevel> {
+  const next = new Set(levels);
+  if (next.has(level)) next.delete(level);
+  else next.add(level);
+  return next.size === 0 ? new Set(EVTX_LEVELS) : next;
+}
 
 export function sortRecords(
   records: readonly EvtxRecord[],
@@ -48,7 +122,7 @@ export function sortRecords(
         comparison = a.eventId - b.eventId;
         break;
       case "level":
-        comparison = LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level];
+        comparison = EVTX_LEVEL_RANK[a.level] - EVTX_LEVEL_RANK[b.level];
         break;
       case "provider":
         comparison = a.provider.localeCompare(b.provider);
@@ -61,14 +135,18 @@ export function sortRecords(
   });
 }
 
-/** The six quick-filter grammars supported by the event viewer. */
+/**
+ * The quick-filter grammars supported by the event viewer. `fieldQuery` is the field-scoped search
+ * grammar (`evtx-query-grammar.ts`), the same one the search box speaks.
+ */
 export type EvtxQuickFilterMode =
   | "oneString"
   | "multipleWords"
   | "multipleStrings"
   | "allWords"
   | "allStrings"
-  | "eventIds";
+  | "eventIds"
+  | "fieldQuery";
 
 /** Which rendered event columns a quick filter searches. */
 export type EvtxQuickFilterScope = "allColumns" | "visibleColumns";
@@ -83,6 +161,7 @@ export const EVTX_QUICK_FILTER_MODES: readonly EvtxQuickFilterMode[] = [
   "allWords",
   "allStrings",
   "eventIds",
+  "fieldQuery",
 ];
 export const EVTX_QUICK_FILTER_SCOPES: readonly EvtxQuickFilterScope[] = [
   "allColumns",
@@ -126,6 +205,103 @@ export interface EvtxFilterModel {
   beforeLoad: EvtxBeforeLoadCriteria;
   onLoad: EvtxOnLoadCriteria;
   afterLoad: EvtxAfterLoadCriteria;
+}
+
+/**
+ * A span of event time, half open: `startMs` is inside it and `endMs` is not, so the span of one
+ * histogram bucket and the span of the next never share an event. Both are epoch milliseconds.
+ */
+export interface EvtxTimeRange {
+  startMs: number;
+  endMs: number;
+}
+
+/** What a record scope was made from. */
+export type EvtxRecordScopeKind = "finding" | "chain";
+
+/**
+ * What did not make it into a record scope, kept apart so the interface can say each one. A scope
+ * never claims to be the whole of what it was built from. Every number counts REFERENCES (what the
+ * finding or chain cited), never records: two candidates of one reference are one reference, and
+ * the same event cited twice is one.
+ */
+export interface EvtxRecordScopeCounts {
+  /** References whose identity is usable but which now name no loaded record. */
+  notLoaded: number;
+  /** References with no usable identity (a fallback hash, or none), which can never match. */
+  noUsableIdentity: number;
+  /** References that name more than one loaded record. Every candidate is in the scope. */
+  ambiguous: number;
+  /** The source may have cited more events than it sent (the engine bounds a finding's evidence). */
+  bounded: boolean;
+}
+
+/**
+ * The counts a scope's references give: a reference with no candidate left is not loaded, and one
+ * with more than one is ambiguous. Used where a scope is built and where it is pruned, so the two
+ * cannot count differently.
+ */
+export function countScopeReferences(
+  references: readonly (readonly EvtxRecord[])[],
+  noUsableIdentity: number,
+  bounded: boolean,
+): EvtxRecordScopeCounts {
+  let notLoaded = 0;
+  let ambiguous = 0;
+  for (const candidates of references) {
+    if (candidates.length === 0) notLoaded += 1;
+    else if (candidates.length > 1) ambiguous += 1;
+  }
+  return { notLoaded, noUsableIdentity, ambiguous, bounded };
+}
+
+/**
+ * Records the operator narrowed the view to, from a finding (or, later, a chain).
+ *
+ * Held by record OBJECT: `EvtxRecord.id` is an index the store reassigns on every merge, so a set
+ * of ids would point at other events after one live-tail batch. A merge keeps the objects it
+ * already holds, so this set follows its events through a renumber.
+ */
+export interface EvtxRecordScope {
+  kind: EvtxRecordScopeKind;
+  /** The finding's or chain's title, captured when the scope was applied: a rebuilt diagnosis may drop it. */
+  title: string;
+  records: ReadonlySet<EvtxRecord>;
+  /**
+   * For each distinct cited reference with a usable identity, the loaded records it names: none
+   * (not loaded), one (a match) or several (ambiguous, all of them in `records`). Pruned with the
+   * records, and `counts` is recomputed from it, so a count never reads in records. Absent, each
+   * record is a reference of its own and a record that leaves is counted as not loaded.
+   */
+  references?: readonly (readonly EvtxRecord[])[];
+  counts: EvtxRecordScopeCounts;
+}
+
+/**
+ * Criteria that live only in the current view: not read from the service, never saved. They are
+ * deliberately NOT part of `EvtxFilterModel`, whose shape is what a saved filter stores; a field
+ * added there would be serialized. A load or a change of source clears them.
+ */
+export interface EvtxTransientCriteria {
+  timeRange: EvtxTimeRange | null;
+  recordScope: EvtxRecordScope | null;
+}
+
+/** A timestamp a time range can place: finite and after the epoch origin. */
+export function hasUsableTimestamp(record: EvtxRecord): boolean {
+  return Number.isFinite(record.timestampEpoch) && record.timestampEpoch > 0;
+}
+
+/**
+ * Whether a record lies inside the range. A record with no usable timestamp lies in no range: it
+ * cannot be shown to be inside one.
+ */
+export function isWithinTimeRange(record: EvtxRecord, range: EvtxTimeRange): boolean {
+  return (
+    hasUsableTimestamp(record) &&
+    record.timestampEpoch >= range.startMs &&
+    record.timestampEpoch < range.endMs
+  );
 }
 
 export const DEFAULT_QUICK_FILTER: EvtxQuickFilter = {
@@ -220,6 +396,7 @@ export interface VisibleRecordsInput {
   selectedChannels: Set<string>;
   filterLevels: Set<EvtxLevel>;
   filterEventIds: string;
+  /** The applied search, read as a field query (`compileFieldQuery`): the last text that parsed. */
   filterSearch: string;
   quickFilter?: EvtxQuickFilter;
   /** The ordered column ids currently shown by the grid. */
@@ -232,6 +409,16 @@ export interface VisibleRecordsInput {
   nowEpoch?: number;
   /** Parsed once by selectVisibleRecords for the whole visible-record pass. */
   eventIdSelectors?: EvtxEventIdSelectorParseResult;
+  /**
+   * The transient time range, or null for none. Required rather than optional: `tsc` then lists
+   * every caller of the selector, and a caller that left it out would show a set the others do not.
+   */
+  timeRange: EvtxTimeRange | null;
+  /**
+   * The records of the transient record scope, or null for none. Required for the same reason as
+   * `timeRange`. An empty set is a scope of nothing and shows nothing; it is not the same as null.
+   */
+  scopeRecords: ReadonlySet<EvtxRecord> | null;
 }
 
 function normalizeText(value: string, caseSensitive: boolean): string {
@@ -263,6 +450,211 @@ function searchableValues(
   return values.map((value) => normalizeText(value, caseSensitive)).filter(Boolean);
 }
 
+/** The fields whose term is a substring of one record property. */
+type EvtxQueryTextField = Exclude<EvtxQueryField, "id" | "level">;
+
+function queryFieldText(record: EvtxRecord, field: EvtxQueryTextField): string {
+  switch (field) {
+    case "provider":
+      return record.provider;
+    case "channel":
+      return record.channel;
+    case "computer":
+      return record.computer;
+    case "source":
+      // The label the backend gives the record: an EVTX file's path, an archive member's
+      // "<archive>::<member>" label (text members too), or "Live" / "Remote: <machine>". For a
+      // text-log line that is the file it came from, the analysis session's origin.file, never
+      // the code file a CCM line names. The grid filters these records only; the text logs
+      // correlated from the Log workspace are not grid records.
+      return record.sourceLabel;
+  }
+}
+
+/**
+ * One field-query term with its value checked. A free-text needle is normalized for the Case
+ * setting; a field value's needle is always lower case, because field values ignore Case.
+ */
+type EvtxCompiledTerm = { negated: boolean } & (
+  | { kind: "text"; needle: string }
+  | { kind: "id"; selectors: EvtxEventIdSelectorParseResult }
+  | { kind: "level"; levels: ReadonlySet<EvtxLevel> }
+  | { kind: "textField"; field: EvtxQueryTextField; needle: string }
+  /** `name` is lower case: EventData names match case-insensitively, like the field names. */
+  | { kind: "data"; name: string; needle: string }
+);
+
+/** A field query ready to test records with: every clause must match, any one term in a clause. */
+export interface EvtxCompiledFieldQuery {
+  clauses: EvtxCompiledTerm[][];
+}
+
+/**
+ * A field value or the record text it is tested against, in the one case rule field terms use:
+ * insensitive, whatever the Case setting (spec 8.3 says provider:, channel: and computer: match a
+ * case-insensitive substring; source: and data.<Name>: follow the same rule).
+ */
+function fieldValueText(value: string): string {
+  return value.toLocaleLowerCase();
+}
+
+export type EvtxFieldQueryResult =
+  | { ok: true; query: EvtxCompiledFieldQuery }
+  | { ok: false; error: EvtxQueryError };
+
+/** Each level by name, case-insensitively, and "info", the label the filter row's toggle shows. */
+function levelForQueryName(name: string): EvtxLevel | undefined {
+  const lower = name.toLowerCase();
+  if (lower === "info") return "Information";
+  return EVTX_LEVELS.find((level) => level.toLowerCase() === lower);
+}
+
+/**
+ * Gives each term of a field query its meaning and checks its value.
+ *
+ * - `id:` reads its value with the Event ID grammar (`parseEventIdSelectors`): a comma list of IDs
+ *   and inclusive ranges, matched exactly, as the Event IDs quick-filter mode does.
+ * - `level:` takes a comma list of level names, mapped through `EVTX_LEVELS`.
+ * - `provider:`, `channel:`, `computer:`, `source:` (the record's source label) and
+ *   `data.<Name>:` (the record's EventData field of that name) match a case-insensitive
+ *   substring. `caseSensitive` does not apply to them, and neither does a quick filter's scope.
+ * - Free text is a substring too, case-sensitive only when `caseSensitive`; which values it
+ *   searches is the caller's (`matchesFieldQuery`).
+ *
+ * The first malformed term fails the whole query: an invalid query never filters on what is left.
+ */
+export function compileFieldQuery(text: string, caseSensitive: boolean): EvtxFieldQueryResult {
+  const parsed = parseFieldQuery(text);
+  if (!parsed.ok) return parsed;
+  const clauses: EvtxCompiledTerm[][] = [];
+  for (const clause of parsed.query.clauses) {
+    const compiled: EvtxCompiledTerm[] = [];
+    for (const term of clause) {
+      const { negated, value } = term;
+      if (term.kind === "text") {
+        compiled.push({ kind: "text", negated, needle: normalizeText(value, caseSensitive) });
+      } else if (term.kind === "data") {
+        compiled.push({
+          kind: "data",
+          negated,
+          name: term.name.toLowerCase(),
+          needle: fieldValueText(value),
+        });
+      } else if (term.field === "id") {
+        const selectors = parseEventIdSelectors(value);
+        if (selectors.invalid || selectors.selectors.length === 0) {
+          return {
+            ok: false,
+            error: {
+              position: term.valuePosition,
+              message: `id: takes Event IDs and ranges from 0 to ${MAX_EVENT_ID}, as in id:4624,4625 or id:4624-4634, not "${value}".`,
+            },
+          };
+        }
+        compiled.push({ kind: "id", negated, selectors });
+      } else if (term.field === "level") {
+        const levels = new Set<EvtxLevel>();
+        let offset = 0;
+        for (const entry of value.split(",")) {
+          const name = entry.trim();
+          const entryPosition = term.valuePosition + offset + (entry.length - entry.trimStart().length);
+          offset += entry.length + 1;
+          if (!name) continue;
+          const level = levelForQueryName(name);
+          if (!level) {
+            return {
+              ok: false,
+              error: {
+                position: entryPosition,
+                message: `level: takes critical, error, warning, info, information or verbose, not "${name}".`,
+              },
+            };
+          }
+          levels.add(level);
+        }
+        if (levels.size === 0) {
+          return { ok: false, error: { position: term.position, message: "level: needs a value." } };
+        }
+        compiled.push({ kind: "level", negated, levels });
+      } else {
+        compiled.push({
+          kind: "textField",
+          negated,
+          field: term.field,
+          needle: fieldValueText(value),
+        });
+      }
+    }
+    clauses.push(compiled);
+  }
+  return { ok: true, query: { clauses } };
+}
+
+/** The first problem in a field query for the operator to read, or null when there is none. */
+export function fieldQueryError(text: string): EvtxQueryError | null {
+  if (!text.trim()) return null;
+  const result = compileFieldQuery(text, false);
+  return result.ok ? null : result.error;
+}
+
+/**
+ * Whether a quick filter can be applied as edited: every mode but a field query that does not
+ * parse. The Event IDs mode keeps its own rule for an invalid list (`recordMatchesVisibleFilter`).
+ */
+export function quickFilterApplies(filter: EvtxQuickFilter): boolean {
+  return filter.mode !== "fieldQuery" || fieldQueryError(filter.query) === null;
+}
+
+function termMatches(
+  record: EvtxRecord,
+  term: EvtxCompiledTerm,
+  matchesText: (needle: string) => boolean
+): boolean {
+  switch (term.kind) {
+    case "text":
+      return matchesText(term.needle);
+    case "id":
+      return eventIdMatchesSelectors(record.eventId, term.selectors);
+    case "level":
+      return term.levels.has(record.level);
+    case "textField":
+      return fieldValueText(queryFieldText(record, term.field)).includes(term.needle);
+    case "data":
+      // A record without the field does not match, so a negated term keeps it.
+      return record.eventData.some(
+        (field) =>
+          field.name.toLowerCase() === term.name &&
+          fieldValueText(field.value).includes(term.needle)
+      );
+  }
+}
+
+/** Tests a record against a compiled field query; `matchesText` decides what free text searches. */
+function matchesFieldQuery(
+  record: EvtxRecord,
+  query: EvtxCompiledFieldQuery,
+  matchesText: (needle: string) => boolean
+): boolean {
+  return query.clauses.every((clause) =>
+    clause.some((term) => {
+      const matched = termMatches(record, term, matchesText);
+      return term.negated ? !matched : matched;
+    })
+  );
+}
+
+/**
+ * The search box's free text: a case-insensitive substring of the message or the provider, the
+ * rule the box had before it spoke the field grammar. Lowered once per record, on first use.
+ */
+function searchBoxText(record: EvtxRecord): (needle: string) => boolean {
+  let message: string | undefined;
+  let provider: string | undefined;
+  return (needle) =>
+    (message ??= record.message.toLocaleLowerCase()).includes(needle) ||
+    (provider ??= record.provider.toLocaleLowerCase()).includes(needle);
+}
+
 /** True when a record's quick-filter grammar matches at least one searched value. */
 export function matchesQuickFilter(
   record: EvtxRecord,
@@ -270,7 +662,8 @@ export function matchesQuickFilter(
   visibleColumns?: readonly EvtxColumnId[],
   timeZoneMode: EvtxTimeZoneMode = "local",
   parsedEventIdSelectors?: EvtxEventIdSelectorParseResult,
-  discoveredColumns?: readonly EvtxColumnId[]
+  discoveredColumns?: readonly EvtxColumnId[],
+  compiledFieldQuery?: EvtxFieldQueryResult
 ): boolean {
   const query = quickFilter.query.trim();
   if (!query) return false;
@@ -280,6 +673,25 @@ export function matchesQuickFilter(
       record.eventId,
       parsedEventIdSelectors ?? parseEventIdSelectors(query)
     );
+  }
+
+  if (quickFilter.mode === "fieldQuery") {
+    const compiled = compiledFieldQuery ?? compileFieldQuery(query, quickFilter.caseSensitive);
+    if (!compiled.ok) return false;
+    // Free text searches what the other text modes search: the scoped columns, plus EventData
+    // for all columns. A field term names its field, so the scope does not apply to it.
+    let values: string[] | undefined;
+    return matchesFieldQuery(record, compiled.query, (needle) => {
+      values ??= searchableValues(
+        record,
+        quickFilter.scope,
+        visibleColumns,
+        quickFilter.caseSensitive,
+        timeZoneMode,
+        discoveredColumns
+      );
+      return values.some((value) => value.includes(needle));
+    });
   }
 
   const values = searchableValues(
@@ -328,19 +740,31 @@ export function recordMatchesVisibleFilter(
   record: EvtxRecord,
   input: Pick<
     VisibleRecordsInput,
-    "filterEventIds" | "filterSearch" | "filterLevels" | "selectedChannels"
+    | "filterEventIds"
+    | "filterSearch"
+    | "filterLevels"
+    | "selectedChannels"
+    | "timeRange"
+    | "scopeRecords"
   > & {
     quickFilter?: EvtxQuickFilter;
     visibleColumns?: readonly EvtxColumnId[];
     eventIdSelectors?: EvtxEventIdSelectorParseResult;
     quickEventIdSelectors?: EvtxEventIdSelectorParseResult;
     quickFilterColumns?: readonly EvtxColumnId[];
+    /** `filterSearch` compiled once by selectVisibleRecords for the whole pass. */
+    searchQuery?: EvtxFieldQueryResult;
+    /** A `fieldQuery` quick filter compiled once by selectVisibleRecords for the whole pass. */
+    quickFieldQuery?: EvtxFieldQueryResult;
     timeWindow?: EvtxTimeWindow;
     timeZoneMode?: EvtxTimeZoneMode;
     nowEpoch?: number;
   }
 ): boolean {
   if (!input.selectedChannels.has(record.channel)) return false;
+  // The transient criteria first: a set lookup and two comparisons, cheaper than any text match.
+  if (input.scopeRecords !== null && !input.scopeRecords.has(record)) return false;
+  if (input.timeRange !== null && !isWithinTimeRange(record, input.timeRange)) return false;
   if (
     input.timeWindow &&
     !isWithinTimeWindow(record.timestampEpoch, input.timeWindow, input.nowEpoch)
@@ -356,12 +780,12 @@ export function recordMatchesVisibleFilter(
   ) {
     return false;
   }
-  const search = input.filterSearch.trim().toLocaleLowerCase();
-  if (
-    search &&
-    !record.message.toLocaleLowerCase().includes(search) &&
-    !record.provider.toLocaleLowerCase().includes(search)
-  ) {
+  const search =
+    input.searchQuery ??
+    (input.filterSearch.trim() ? compileFieldQuery(input.filterSearch, false) : undefined);
+  // A search that does not parse is not applied at all (spec 8.3), never in part. The store keeps
+  // the last search that parsed as `filterSearch`, so one only reaches here from outside the store.
+  if (search?.ok && !matchesFieldQuery(record, search.query, searchBoxText(record))) {
     return false;
   }
   const quickFilter = input.quickFilter;
@@ -375,13 +799,21 @@ export function recordMatchesVisibleFilter(
   ) {
     return quickFilter.action === "hide";
   }
+  const quickFieldQuery =
+    quickFilter.mode === "fieldQuery"
+      ? input.quickFieldQuery ?? compileFieldQuery(quickFilter.query, quickFilter.caseSensitive)
+      : undefined;
+  // A field query that does not parse is not applied, whether it would show or hide (spec 8.3).
+  // The Event IDs mode above keeps its own rule.
+  if (quickFieldQuery && !quickFieldQuery.ok) return true;
   const matched = matchesQuickFilter(
     record,
     quickFilter,
     input.visibleColumns,
     input.timeZoneMode,
     input.quickEventIdSelectors,
-    input.quickFilterColumns
+    input.quickFilterColumns,
+    quickFieldQuery
   );
   return quickFilter.action === "hide" ? !matched : matched;
 }
@@ -411,8 +843,29 @@ export function selectVisibleRecords(input: VisibleRecordsInput): EvtxRecord[] {
         ? parseEventIdSelectors(input.quickFilter.query)
         : undefined,
     quickFilterColumns,
+    searchQuery: input.filterSearch.trim()
+      ? compileFieldQuery(input.filterSearch, false)
+      : undefined,
+    quickFieldQuery:
+      input.quickFilter?.mode === "fieldQuery" && input.quickFilter.query.trim()
+        ? compileFieldQuery(input.quickFilter.query, input.quickFilter.caseSensitive)
+        : undefined,
   };
   return input.records.filter((record) => recordMatchesVisibleFilter(record, predicateInput));
+}
+
+/**
+ * How many events a time range hides only because they have no usable timestamp: the events every
+ * other criterion shows, which the range cannot place. Zero without a range.
+ */
+export function countHiddenForWantOfTimestamp(input: VisibleRecordsInput): number {
+  if (input.timeRange === null) return 0;
+  // The records without a usable timestamp first, then every other criterion on only those: the
+  // criteria are per record, so this is the count of running them all and keeping the untimed, at
+  // the cost of a cheap pass over the loaded records and the full predicate over the few.
+  const untimed = input.records.filter((record) => !hasUsableTimestamp(record));
+  if (untimed.length === 0) return 0;
+  return selectVisibleRecords({ ...input, records: untimed, timeRange: null }).length;
 }
 
 /** A field the event list can group by. */

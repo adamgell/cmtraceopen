@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   migratePersistedSavedFilters,
   useSavedFilterStore,
@@ -26,6 +26,16 @@ describe("useSavedFilterStore", () => {
     expect(saved.name).toBe("Boot errors");
     expect(saved.lastUsed).not.toBeNull();
     expect(useSavedFilterStore.getState().savedFilters).toHaveLength(1);
+  });
+
+  it("requires the platform UUID generator before saving a new filter", () => {
+    vi.stubGlobal("crypto", {});
+    try {
+      expect(() => saveNamed("Boot errors")).toThrow(TypeError);
+      expect(useSavedFilterStore.getState().savedFilters).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
   it("rejects persisted v1 and unknown versions while accepting layered v2", () => {
     const layered = {

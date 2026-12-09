@@ -222,14 +222,26 @@ test.describe("event-logs screenshots", () => {
     });
     await expect(page.getByText("Loading timeline row")).toHaveCount(0);
 
-    // Newest first, through the filter bar's own sort control, so the table opens on the Warning
-    // rows instead of the early-morning run of Information rows. The first Error is row 39.
-    await page
+    // Newest first, through the sort control in the More filters popover, so the table opens on
+    // the Warning rows instead of the early-morning run of Information rows. The first Error is
+    // row 39. The popover is closed again before any capture.
+    await page.getByRole("button", { name: /^More filters/ }).click();
+    const moreFilters = page.getByRole("dialog", { name: "More filters" });
+    await moreFilters
       .getByRole("button", { name: "Change sort direction to descending" })
       .click();
     await expect(
-      page.getByRole("button", { name: "Change sort direction to ascending" }),
+      moreFilters.getByRole("button", { name: "Change sort direction to ascending" }),
     ).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(moreFilters).toHaveCount(0);
+    // Escape returns focus to the More filters button, and after a key press the browser paints
+    // its keyboard focus ring there. Wait for that, then drop it, so no capture shows a ring the
+    // operator did not ask for.
+    const moreFiltersButton = page.getByRole("button", { name: /^More filters/ });
+    await expect(moreFiltersButton).toBeFocused();
+    await moreFiltersButton.evaluate((element) => (element as HTMLElement).blur());
+    await expect(moreFiltersButton).not.toBeFocused();
   });
 
   test("event-logs table", async ({ page }) => {
@@ -242,24 +254,100 @@ test.describe("event-logs screenshots", () => {
   });
 
   test("event-logs selected record", async ({ page }) => {
+    // Select a record that IS finding evidence, so the Details callout shows: the DeviceManagement
+    // 404 at record 89131, the first piece of evidence of the top finding. The engine's evidence is
+    // the redacted display projection (machine as a [host:...] token, source as the file path), and
+    // the callout matches on event ID, provider, channel and record ID, so this record matches
+    // uniquely. A real row click drives it into Details: newest first, this record is row 1026 of
+    // 1331, below the fold of a virtualized list, so scroll it into the rendered window first (the
+    // way the Phase 2 capture did), then click it.
     const grid = page.getByRole("grid", { name: timelineGridName });
-    // Newest first, the first Error record (MsiInstaller 11708) is the 39th row, below the fold of
-    // a virtualized list, so scroll it into the rendered window before clicking.
     await grid.evaluate((el) => {
-      el.scrollTop = 36 * 36;
+      // Rows are not a fixed height (the level badge column varies), so scale by the list's own
+      // height: a few rows above row 1026 of 1331.
+      el.scrollTop = Math.floor((el.scrollHeight * 1022) / 1331);
     });
     const row = grid
       .getByRole("row")
-      .filter({ hasText: "Installation failed." })
+      .filter({ hasText: "15:43:23" })
+      .filter({ hasText: "MDM Configurati" })
       .first();
+    await expect(row).toBeVisible();
     await row.click();
-    await expect(
-      page.getByRole("region", { name: "Event log details" }),
-    ).toContainText("Installation failed.");
+    const detail = page.getByRole("region", { name: "Event log details" });
+    await expect(detail).toContainText("Command failure status");
+    await expect(detail.getByRole("button", { name: /Part of finding/ })).toBeVisible();
     await assertNoHostPaths(page);
     await page.screenshot({
       path: outPath("event-logs-selected.png"),
       animations: "disabled",
     });
+  });
+
+  test("event-logs insights lower cards", async ({ page }) => {
+    // The finding cards fill the top of the rail; scroll the panel to its end so the coverage
+    // disclosure, level mix and top event IDs are reviewable. The correlation summary card does
+    // not appear here: this fixture yields no correlation edges, so it waits for Phase 10's
+    // fixture edges (#839).
+    const panel = page.locator("#evtx-rail-panel-insights");
+    await expect(panel).toBeVisible();
+    await panel.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+    const rail = await page.locator('[data-evtx-region="rail"]').boundingBox();
+    // The rail is 340 px wide at its default (spec 5.2).
+    expect(Math.round(rail?.width ?? 0)).toBe(340);
+    // And the channel pane is 250 px including its 1 px border (spec 5.2).
+    // Measure the pane itself (the wrapper's child), not the wrapper around it.
+    const channels = await page.locator('[data-evtx-region="channels"] > *').first().boundingBox();
+    expect(Math.round(channels?.width ?? 0)).toBe(250);
+    await expect(page.getByRole("region", { name: "Level mix" })).toBeVisible();
+    await assertNoHostPaths(page);
+    await page.screenshot({
+      path: outPath("event-logs-insights.png"),
+      animations: "disabled",
+    });
+  });
+
+  test("event-logs views", async ({ page }) => {
+    // The view strip (spec 8.15) with the built-in Enrollment triage applied to the fixture: the
+    // DeviceManagement 76s (its 72s are not part of it, Q-12), the AAD warnings and DNS-Client
+    // 1014 in System, with the card active, the Channels and Search chips, and the source line.
+    const strip = page.locator('[data-evtx-region="view-strip"]');
+    await expect(strip).toBeVisible();
+    // Spec 5.1: about 30 px, which is 6 px of padding above a 24 px card.
+    const height = (await strip.boundingBox())?.height ?? 0;
+    expect(height).toBeGreaterThanOrEqual(28);
+    expect(height).toBeLessThanOrEqual(32);
+
+    const card = page.getByRole("button", { name: "Enrollment triage" });
+    await card.click();
+    await expect(card).toHaveAttribute("aria-pressed", "true");
+    // The strip sits above the view bar (spec 5.1).
+    const stripBox = await strip.boundingBox();
+    const barBox = await page.locator('[data-evtx-region="view-bar"]').boundingBox();
+    expect((stripBox?.y ?? 0) + (stripBox?.height ?? 0)).toBeLessThanOrEqual(barBox?.y ?? 0);
+    await expect(page.getByRole("list", { name: "Active filters" })).toContainText("Channels: 3 of 4");
+    // A click leaves the keyboard focus ring off; drop focus so no capture shows one.
+    await card.evaluate((element) => (element as HTMLElement).blur());
+    await assertNoHostPaths(page);
+    await page.screenshot({
+      path: outPath("event-logs-views.png"),
+      animations: "disabled",
+    });
+
+    // After the capture: a card's menu from the keyboard. Focus goes to the first item, the arrow
+    // keys move between items (Fluent's, which jsdom cannot show), and Escape gives the card back
+    // its focus. A built-in offers Duplicate and Export.
+    await card.focus();
+    await page.keyboard.press("Shift+F10");
+    const menu = page.getByRole("menu");
+    await expect(menu.getByRole("menuitem")).toHaveText(["Duplicate", "Export..."]);
+    await expect(menu.getByRole("menuitem", { name: "Duplicate" })).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(menu.getByRole("menuitem", { name: "Export..." })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    await expect(card).toBeFocused();
   });
 });
