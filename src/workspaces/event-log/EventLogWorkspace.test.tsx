@@ -831,6 +831,27 @@ describe("EventLogWorkspace fixtures", () => {
     expect(recordGridRows(document.body)).toHaveLength(1);
   });
 
+  it("shows a source open error beside the empty live refetch spinner", () => {
+    useEvtxStore.setState({
+      records: [],
+      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+      sourceMode: "live",
+      isLoading: true,
+    });
+    render(<EventLogWorkspace />);
+    expect(screen.getByText("Loading event logs...")).toBeVisible();
+
+    const message = "expansion unavailable";
+    act(() => {
+      useEvtxStore.setState({ loadError: message });
+    });
+
+    expect(screen.getByText("Loading event logs...")).toBeVisible();
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(message);
+    expect(alert).toBeVisible();
+  });
+
   it("offers CSV, TSV, JSON, and Event XML export of visible events", () => {
     seedFixtureEvents();
     render(<EventLogWorkspace />);
