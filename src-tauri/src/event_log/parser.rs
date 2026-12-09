@@ -2981,6 +2981,67 @@ mod tests {
         );
     }
     #[test]
+    fn exact_budget_gaps_keep_every_source_when_the_result_is_full() {
+        let sources: Vec<_> = (0..MAX_COVERAGE_GAPS_RESULT - 1)
+            .map(|id| EventLogSource {
+                source_id: id.to_string(),
+                path: format!("source-{id}.evtx"),
+                kind: EventLogSourceKind::File,
+            })
+            .collect();
+        let (mut gaps, summary) = skipped_source_coverage(&sources, "record budget exhausted");
+        let mut recovery = vec![EvtxCoverageGap::new(
+            "recovery.evtx",
+            EvtxCoverageGapKind::File,
+            "unreadable",
+        )];
+        let mut messages = vec![summary.clone()];
+        let mut limiting_gap = None;
+        let member = "capture.zip::System.evtx";
+        append_parsed_file(
+            member,
+            ParsedFile {
+                records: vec![budget_test_record()],
+                parse_errors: 0,
+                messages: Vec::new(),
+                coverage_gaps: vec![EvtxCoverageGap::new(
+                    member,
+                    EvtxCoverageGapKind::Limit,
+                    "archive record budget omitted parsed records",
+                )],
+                record_budget_gap_index: Some(0),
+            },
+            &mut Vec::new(),
+            &mut 0,
+            &mut recovery,
+            &mut messages,
+            &mut (MAX_SOURCE_RECORDS - 1),
+            &mut limiting_gap,
+            &mut |_| Ok(()),
+        )
+        .expect("append the limiting archive member");
+        gaps.insert(
+            0,
+            recovery.remove(limiting_gap.expect("protect the partial member")),
+        );
+        let protected = gaps.len();
+        gaps.append(&mut recovery);
+
+        bound_result_coverage(&mut gaps, &mut messages, protected);
+
+        assert_eq!(gaps[0].source, member);
+        assert!(gaps[1..]
+            .iter()
+            .map(|gap| &gap.source)
+            .eq(sources.iter().map(|source| &source.path)));
+        assert_eq!(messages[0], summary);
+        assert!(messages
+            .last()
+            .unwrap()
+            .contains("additional recovery gaps"));
+    }
+
+    #[test]
     fn append_record_budget_adds_one_structured_gap_and_keeps_legacy_messages() {
         let source = "first.evtx";
         let mut records = Vec::new();
@@ -3410,67 +3471,6 @@ mod tests {
         assert!(messages.last().is_some_and(|message| {
             message.contains("additional") && message.contains("/damaged/")
         }));
-    }
-
-    #[test]
-    fn exact_budget_gaps_keep_every_source_when_the_result_is_full() {
-        let sources: Vec<_> = (0..MAX_COVERAGE_GAPS_RESULT - 1)
-            .map(|id| EventLogSource {
-                source_id: id.to_string(),
-                path: format!("source-{id}.evtx"),
-                kind: EventLogSourceKind::File,
-            })
-            .collect();
-        let (mut gaps, summary) = skipped_source_coverage(&sources, "record budget exhausted");
-        let mut recovery = vec![EvtxCoverageGap::new(
-            "recovery.evtx",
-            EvtxCoverageGapKind::File,
-            "unreadable",
-        )];
-        let mut messages = vec![summary.clone()];
-        let mut limiting_gap = None;
-        let member = "capture.zip::System.evtx";
-        append_parsed_file(
-            member,
-            ParsedFile {
-                records: vec![budget_test_record()],
-                parse_errors: 0,
-                messages: Vec::new(),
-                coverage_gaps: vec![EvtxCoverageGap::new(
-                    member,
-                    EvtxCoverageGapKind::Limit,
-                    "archive record budget omitted parsed records",
-                )],
-                record_budget_gap_index: Some(0),
-            },
-            &mut Vec::new(),
-            &mut 0,
-            &mut recovery,
-            &mut messages,
-            &mut (MAX_SOURCE_RECORDS - 1),
-            &mut limiting_gap,
-            &mut |_| Ok(()),
-        )
-        .expect("append the limiting archive member");
-        gaps.insert(
-            0,
-            recovery.remove(limiting_gap.expect("protect the partial member")),
-        );
-        let protected = gaps.len();
-        gaps.append(&mut recovery);
-
-        bound_result_coverage(&mut gaps, &mut messages, protected);
-
-        assert_eq!(gaps[0].source, member);
-        assert!(gaps[1..]
-            .iter()
-            .map(|gap| &gap.source)
-            .eq(sources.iter().map(|source| &source.path)));
-        assert_eq!(messages[0], summary);
-        assert!(messages
-            .last()
-            .unwrap()
-            .contains("additional recovery gaps"));
     }
 
     #[test]
