@@ -708,8 +708,8 @@ interface LogState {
 
   firewallSources: Record<string, FirewallSourceState>;
   ordinaryWatchEpochs: ReadonlyMap<string, number>;
-  beginOrdinaryWatch: (filePath: string) => number;
-  endOrdinaryWatch: (filePath: string, epoch: number) => void;
+  beginOrdinaryWatches: (watches: ReadonlyMap<string, number>) => void;
+  endOrdinaryWatches: (watches: ReadonlyMap<string, number>) => void;
   registerFirewallSource: (snapshot: ParseResult) => void;
   beginFirewallWatch: (filePath: string) => FirewallControlToken | undefined;
   endFirewallWatch: (filePath: string, token: FirewallControlToken) => void;
@@ -888,31 +888,6 @@ function recomputeAndSetMatches(): void {
   });
 }
 
-const ORDINARY_WATCH_EPOCH_KEY = "cmtraceopen:ordinary-watch-epoch";
-
-let ordinaryWatchEpoch = (() => {
-  try {
-    const stored = Number(globalThis.sessionStorage.getItem(ORDINARY_WATCH_EPOCH_KEY));
-    return Number.isSafeInteger(stored) && stored > 0 ? stored : 0;
-  } catch {
-    return 0;
-  }
-})();
-
-function allocateOrdinaryWatchEpoch(): number {
-  const next = ordinaryWatchEpoch + 1;
-  if (!Number.isSafeInteger(next)) {
-    throw new Error("Ordinary watcher epoch exhausted");
-  }
-  ordinaryWatchEpoch = next;
-  try {
-    globalThis.sessionStorage.setItem(ORDINARY_WATCH_EPOCH_KEY, String(next));
-  } catch {
-    // A WebView without storage still allocates in order during this runtime.
-  }
-  return next;
-}
-
 function retireOrdinaryWatches(state: LogState) {
   return {
     ordinaryWatchEpochs: new Map<string, number>(),
@@ -922,18 +897,15 @@ function retireOrdinaryWatches(state: LogState) {
 
 export const useLogStore = create<LogState>((set, get) => ({
   ordinaryWatchEpochs: new Map(),
-  beginOrdinaryWatch: (filePath) => {
-    const epoch = allocateOrdinaryWatchEpoch();
-    set((state) => ({
-      ordinaryWatchEpochs: new Map(state.ordinaryWatchEpochs).set(filePath, epoch),
-    }));
-    return epoch;
-  },
-  endOrdinaryWatch: (filePath, epoch) => set((state) => {
-    if (state.ordinaryWatchEpochs.get(filePath) !== epoch) return state;
-    const ordinaryWatchEpochs = new Map(state.ordinaryWatchEpochs);
-    ordinaryWatchEpochs.delete(filePath);
-    return { ordinaryWatchEpochs };
+  beginOrdinaryWatches: (ordinaryWatchEpochs) => set({ ordinaryWatchEpochs }),
+  endOrdinaryWatches: (watches) => set((state) => {
+    let remaining: Map<string, number> | undefined;
+    for (const [path, epoch] of watches) {
+      if (state.ordinaryWatchEpochs.get(path) !== epoch) continue;
+      remaining ??= new Map(state.ordinaryWatchEpochs);
+      remaining.delete(path);
+    }
+    return remaining ? { ordinaryWatchEpochs: remaining } : state;
   }),
   firewallSources: {},
   registerFirewallSource: (snapshot) => set(state => {

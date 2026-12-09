@@ -1,7 +1,7 @@
 import { firewallSnapshot, firewallPayload } from "../test-utils/firewall";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { listLogSourceFolder, parseFilesBatch, startTail, stopTail, pauseTail, resumeTail } from "../lib/commands";
+import { allocateOrdinaryWatchEpoch, listLogSourceFolder, parseFilesBatch, startTail, stopTail, pauseTail, resumeTail } from "../lib/commands";
 import { loadLogSource } from "../lib/log-source";
 import { deferred } from "../test-utils/deferred";
 import { useLogStore } from "../stores/log-store";
@@ -43,7 +43,10 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: eventMocks.listen,
 }));
 
+let nextNativeEpoch = 0;
+
 vi.mock("../lib/commands", () => ({
+  allocateOrdinaryWatchEpoch: vi.fn(async () => ++nextNativeEpoch),
   listLogSourceFolder: vi.fn(),
   parseFilesBatch: vi.fn(),
   startTail: vi.fn(async () => undefined),
@@ -527,6 +530,7 @@ describe("useFileWatcher tail start state", () => {
       entries: [entry],
     });
     renderHook(() => useFileWatcher());
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledOnce());
     const retiredEpoch = ordinaryTailEpoch(path);
     const replacement = { ...entry, message: "replacement" };
 
@@ -547,7 +551,41 @@ describe("useFileWatcher tail start state", () => {
     expect(ordinaryTailEpoch(path)).toBeGreaterThan(retiredEpoch);
   });
 
-  it("keeps the new cursor when row publication replaces the source", () => {
+  it("discards an epoch that arrives after its source has been replaced", async () => {
+    const entry = multilineEntry();
+    const path = entry.filePath;
+    const retiredAllocation = deferred<number>();
+    const retiredEpoch = ++nextNativeEpoch;
+    vi.mocked(allocateOrdinaryWatchEpoch).mockReturnValueOnce(retiredAllocation.promise);
+    useLogStore.setState({
+      openFilePath: path,
+      sourceOpenMode: "single-file",
+      formatDetected: "Timestamped",
+      entries: [entry],
+    });
+    renderHook(() => useFileWatcher());
+    expect(startTailMock).not.toHaveBeenCalled();
+
+    act(() => useLogStore.getState().setEntries([{ ...entry, message: "replacement" }]));
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledOnce());
+    const currentEpoch = ordinaryTailEpoch(path);
+    expect(currentEpoch).toBeGreaterThan(retiredEpoch);
+
+    await act(async () => retiredAllocation.resolve(retiredEpoch));
+    expect(startTailMock).toHaveBeenCalledOnce();
+    expect(stopTailMock).not.toHaveBeenCalled();
+    expect(useLogStore.getState().ordinaryWatchEpochs.get(path)).toBe(currentEpoch);
+    act(() => eventMocks.tailListener?.({
+      payload: emptyTailPayload({
+        filePath: path,
+        entries: [{ ...entry, id: 1, lineNumber: 2, message: "current tail" }],
+        observedThroughLine: 2,
+      }),
+    }));
+    expect(useLogStore.getState().entries.map(({ message }) => message)).toEqual(["replacement", "current tail"]);
+  });
+
+  it("keeps the new cursor when row publication replaces the source", async () => {
     const entry = { ...multilineEntry(), message: "initial" };
     const path = entry.filePath;
     useLogStore.setState({
@@ -558,6 +596,7 @@ describe("useFileWatcher tail start state", () => {
       entries: [entry],
     });
     renderHook(() => useFileWatcher());
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledOnce());
     const replacement = { ...entry, message: "replacement" };
     const unsubscribe = useLogStore.subscribe((state) => {
       if (state.entries[state.entries.length - 1]?.message === "late line") {
@@ -742,6 +781,8 @@ describe("merged tab live tailing", () => {
       const watched = startTailMock.mock.calls.map((call) => call[0]);
       expect(watched).toEqual(expect.arrayContaining(["/logs/IntuneManagementExtension.log", "/logs/AgentExecutor.log"]));
     });
+    expect(allocateOrdinaryWatchEpoch).toHaveBeenCalledOnce();
+    expect(new Set(startTailMock.mock.calls.map((call) => call[5])).size).toBe(1);
   });
 
   it("inserts tailed lines into the merged timeline in timestamp order", async () => {

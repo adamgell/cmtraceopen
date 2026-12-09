@@ -174,7 +174,7 @@ export function MacosDiagDefenderTab() {
 
   const handleOpenLogFile = async (file: MacosLogFileEntry) => {
     try {
-      if (await loadLogSource({ kind: "file", path: file.path })) {
+      if (await loadLogSource({ kind: "file", path: file.path }, { preserveViewerOnFailure: true })) {
         setActiveView("log");
       }
     } catch (err) {

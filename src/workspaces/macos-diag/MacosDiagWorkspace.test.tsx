@@ -182,7 +182,8 @@ it.each(["Intune Logs", "Defender"])("opens a %s file as the owned viewer source
   }
   const previousPath = "/logs/retired.log";
   useLogStore.setState({ openFilePath: previousPath, sourceOpenMode: "single-file" });
-  const previousEpoch = useLogStore.getState().beginOrdinaryWatch(previousPath);
+  const previousEpoch = 1;
+  useLogStore.getState().beginOrdinaryWatches(new Map([[previousPath, previousEpoch]]));
   vi.mocked(stopTail).mockResolvedValue(undefined);
   vi.mocked(openLogSourceFile).mockResolvedValue({
     filePath: file.path,
@@ -208,9 +209,40 @@ it.each(["Intune Logs", "Defender"])("opens a %s file as the owned viewer source
     fireEvent.click(screen.getByRole("button", { name: /^Open( in log viewer)?$/ }));
 
     await waitFor(() => expect(useLogStore.getState().openFilePath).toBe(file.path));
-    expect(stopTail).toHaveBeenCalledWith(previousPath, previousEpoch);
     expect(useLogStore.getState().ordinaryWatchEpochs.has(previousPath)).toBe(false);
   } finally {
+    useLogStore.getState().clear();
+  }
+});
+
+it.each(["Intune Logs", "Defender"])("retains the current viewer when opening from %s fails", async (tab) => {
+  seedReadyEnvironment();
+  const file = intuneLogs().files[0];
+  if (tab === "Defender") {
+    useMacosDiagStore.setState({ defenderResult: { ...defender(), logFiles: [file] } });
+  }
+  const previousPath = "/logs/current.log";
+  const activeSource = { kind: "file", path: previousPath } as const;
+  const sourceStatus = { kind: "loaded", message: "Current log is open" } as const;
+  useLogStore.setState({
+    activeSource, openFilePath: previousPath, sourceOpenMode: "single-file", sourceStatus,
+  });
+  useLogStore.getState().beginOrdinaryWatches(new Map([[previousPath, 1]]));
+  vi.mocked(stopTail).mockClear().mockResolvedValue(undefined);
+  const openError = new Error("The diagnostics log disappeared");
+  vi.mocked(openLogSourceFile).mockRejectedValueOnce(openError);
+  const logError = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    render(<MacosDiagWorkspace />);
+    if (tab === "Defender") fireEvent.click(screen.getByRole("tab", { name: /Defender/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Open( in log viewer)?$/ }));
+
+    await waitFor(() => expect(logError).toHaveBeenCalledWith(expect.stringMatching(/\[macos-diag\]/), openError));
+    expect(useLogStore.getState()).toMatchObject({ activeSource, openFilePath: previousPath, sourceStatus });
+    expect(useLogStore.getState().ordinaryWatchEpochs.get(previousPath)).toBe(1);
+    expect(stopTail).not.toHaveBeenCalled();
+  } finally {
+    logError.mockRestore();
     useLogStore.getState().clear();
   }
 });

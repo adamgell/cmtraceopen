@@ -3,7 +3,10 @@ import { sameFirewallControl } from "../stores/firewall-state";
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getTailSourceOpenMode, useLogStore } from "../stores/log-store";
-import { startTail, stopTail, pauseTail, resumeTail, type TailWatchControl } from "../lib/commands";
+import {
+  allocateOrdinaryWatchEpoch,
+  startTail, stopTail, pauseTail, resumeTail, type TailWatchControl,
+} from "../lib/commands";
 import { parseTailPayload } from "../lib/tail-payload-validation";
 
 function currentWatchControl(path: string): TailWatchControl | undefined {
@@ -15,13 +18,15 @@ function currentWatchControl(path: string): TailWatchControl | undefined {
     : undefined;
 }
 
-function startSourceWatch(path: string, format: LogFormat, offset: number, nextId: number, nextLine: number): () => void {
-  const state = useLogStore.getState();
-  const control = state.firewallSources[path]
-    ? state.beginFirewallWatch(path)
-    : state.beginOrdinaryWatch(path);
-  if (control === undefined) return () => {};
+interface SourceWatch {
+  path: string;
+  format: LogFormat;
+  offset: number;
+  nextId: number;
+  nextLine: number;
+}
 
+function launchSourceWatch({ path, format, offset, nextId, nextLine }: SourceWatch, control: TailWatchControl) {
   startTail(path, format, offset, nextId, nextLine, control).then(async () => {
     const current = useLogStore.getState();
     const firewall = current.firewallSources[path];
@@ -32,12 +37,54 @@ function startSourceWatch(path: string, format: LogFormat, offset: number, nextI
     // The first pause may arrive before the native worker is ready.
     await (current.isPaused ? pauseTail : resumeTail)(path, control);
   }).catch(err => console.error("Failed to start tail:", err));
+}
+
+function startSourceWatches(watches: SourceWatch[], generation: number): () => void {
+  const firewallWatches = new Map<string, Exclude<TailWatchControl, number>>();
+  const ordinarySources: SourceWatch[] = [];
+  let ordinaryWatches: ReadonlyMap<string, number> = new Map();
+  let disposed = false;
+  const isCurrent = () =>
+    !disposed && useLogStore.getState().aggregateTailGeneration === generation;
+  const stopWatch = (path: string, control: TailWatchControl) => {
+    stopTail(path, control).catch(err => console.error("Failed to stop tail:", err));
+  };
+
+  for (const watch of watches) {
+    if (!isCurrent()) break;
+    const state = useLogStore.getState();
+    if (!state.firewallSources[watch.path]) {
+      ordinarySources.push(watch);
+      continue;
+    }
+    const control = state.beginFirewallWatch(watch.path);
+    if (control === undefined) continue;
+    firewallWatches.set(watch.path, control);
+    if (isCurrent()) launchSourceWatch(watch, control);
+  }
+
+  if (ordinarySources.length > 0 && isCurrent()) {
+    // Native IDs survive WebView reloads. Each source in this view shares
+    // an epoch and is still addressed by its own path.
+    allocateOrdinaryWatchEpoch().then(epoch => {
+      if (!isCurrent()) return;
+      ordinaryWatches = new Map(ordinarySources.map(({ path }) => [path, epoch]));
+      useLogStore.getState().beginOrdinaryWatches(ordinaryWatches);
+      for (const watch of ordinarySources) {
+        if (!isCurrent()) break;
+        if (currentWatchControl(watch.path) === epoch) launchSourceWatch(watch, epoch);
+      }
+    }).catch(err => console.error("Failed to allocate tail watcher epoch:", err));
+  }
 
   return () => {
-    const current = useLogStore.getState();
-    if (typeof control === "number") current.endOrdinaryWatch(path, control);
-    else current.endFirewallWatch(path, control);
-    stopTail(path, control).catch(err => console.error("Failed to stop tail:", err));
+    disposed = true;
+    useLogStore.getState().endOrdinaryWatches(ordinaryWatches);
+    ordinaryWatches.forEach((epoch, path) => stopWatch(path, epoch));
+    firewallWatches.forEach((control, path) => {
+      useLogStore.getState().endFirewallWatch(path, control);
+      stopWatch(path, control);
+    });
   };
 }
 
@@ -90,8 +137,13 @@ export function useFileWatcher() {
 
     if (sourceOpenMode === "aggregate-folder") {
       const tailFormat = live.formatDetected ?? "Plain";
-      const cleanups = live.aggregateFiles.map(file => startSourceWatch(file.filePath, tailFormat, file.byteOffset, 0, file.totalLines + 1));
-      return () => cleanups.forEach(cleanup => cleanup());
+      return startSourceWatches(live.aggregateFiles.map(file => ({
+        path: file.filePath,
+        format: tailFormat,
+        offset: file.byteOffset,
+        nextId: 0,
+        nextLine: file.totalLines + 1,
+      })), aggregateTailGeneration);
     }
 
     if (sourceOpenMode === "merged") {
@@ -99,16 +151,13 @@ export function useFileWatcher() {
       // off. `sourceTails` is fixed when the merged tab is created, so tail
       // batches do not restart these watches.
       if (!mergedSourceTails || live.mergedTabState?.sourceTails !== mergedSourceTails) return;
-      const cleanups = Object.entries(mergedSourceTails).map(([path, tail]) =>
-        startSourceWatch(
-          path,
-          tail.formatDetected,
-          tail.byteOffset,
-          tail.nextRecordId,
-          tail.totalLines + 1,
-        ),
-      );
-      return () => cleanups.forEach(cleanup => cleanup());
+      return startSourceWatches(Object.entries(mergedSourceTails).map(([path, tail]) => ({
+        path,
+        format: tail.formatDetected,
+        offset: tail.byteOffset,
+        nextId: tail.nextRecordId,
+        nextLine: tail.totalLines + 1,
+      })), aggregateTailGeneration);
     }
 
     // Only a single-file view owns `openFilePath`'s tail. Closing a merged
@@ -129,7 +178,9 @@ export function useFileWatcher() {
         : 0;
     const nextLine = totalLines + 1;
 
-    return startSourceWatch(openFilePath, formatDetected, byteOffset, nextId, nextLine);
+    return startSourceWatches([{
+      path: openFilePath, format: formatDetected, offset: byteOffset, nextId, nextLine,
+    }], aggregateTailGeneration);
   }, [aggregateTailGeneration, aggregateTailKey, firewallSessionKey, formatDetected, mergedSourceTails, openFilePath, sourceOpenMode]);
 
   // Handle pause/resume

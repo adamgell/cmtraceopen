@@ -1091,7 +1091,8 @@ describe("source loading progress ownership", () => {
       openFilePath: currentPath,
       folderLoadProgress: 0.5,
     });
-    const epoch = useLogStore.getState().beginOrdinaryWatch(currentPath);
+    const epoch = 1;
+    useLogStore.getState().beginOrdinaryWatches(new Map([[currentPath, epoch]]));
     commands.stopTail.mockReturnValueOnce(stopTailRequest.promise);
     commands.parseFilesBatch.mockResolvedValueOnce([]);
 

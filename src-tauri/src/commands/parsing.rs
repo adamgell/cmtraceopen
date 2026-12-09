@@ -1,6 +1,6 @@
 use crate::error::AppError;
 use crate::models::log_entry::{LogEntry, LogFormat, ParserKind};
-use crate::state::app_state::{AppState, TailSessionLease};
+use crate::state::app_state::{AppState, TailSessionLease, MAX_SAFE_WATCH_EPOCH};
 use crate::watcher::{
     firewall::{self, FirewallControlToken, FirewallDecodingStatus, StartAdmission},
     tail::{self, TailEntryAmendment},
@@ -11,8 +11,6 @@ use cmtraceopen_parser::{
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
-
-const MAX_SAFE_WATCH_EPOCH: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -230,6 +228,12 @@ fn control_tail(
         }
     }
     Ok(())
+}
+
+// The native process outlives a WebView reload, as can its tail workers.
+#[tauri::command]
+pub fn allocate_ordinary_watch_epoch(state: State<'_, AppState>) -> Result<u64, AppError> {
+    state.allocate_ordinary_watch_epoch()
 }
 
 // Tauri injects app/state; retain the ordinary IPC arguments alongside the firewall token.

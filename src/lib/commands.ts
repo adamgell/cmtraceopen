@@ -2467,6 +2467,10 @@ export async function openLogSourceFolderAggregate(
 
 export type TailWatchControl = FirewallControlToken | number;
 
+export async function allocateOrdinaryWatchEpoch(): Promise<number> {
+  return invokeCommand("allocate_ordinary_watch_epoch");
+}
+
 function tailWatchArgs(control: TailWatchControl) {
   return typeof control === "number"
     ? { ordinaryWatchEpoch: control }
@@ -3310,6 +3314,10 @@ const COMMAND_DECODERS = {
       filePatterns: isStringArray,
     }),
   open_log_folder_aggregate: decodeAggregateParseResult,
+  allocate_ordinary_watch_epoch: (value: unknown, commandName: string) =>
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0
+      ? value
+      : invalidCommandResponse(commandName),
   start_tail: decodeUnitResponse,
   stop_tail: decodeUnitResponse,
   pause_tail: decodeUnitResponse,
