@@ -79,7 +79,7 @@ describe("DnsDhcpWorkspace", () => {
     cleanup();
   });
 
-  it("does not offer Disable for logging configured outside this app", async () => {
+  it("offers Enable but not Disable for logging configured outside this app", async () => {
     checkDnsLoggingStatus.mockResolvedValue({
       dnsServerInstalled: true, dhcpServerInstalled: false,
       debugLoggingEnabled: true, logFilePath: null,
@@ -88,6 +88,8 @@ describe("DnsDhcpWorkspace", () => {
     render(<DnsDhcpWorkspace />);
     fireEvent.click(screen.getByRole("button", { name: "Scan this server" }));
     await screen.findByText("Server Status");
+    expect(screen.getByText("Logging is configured outside this app; there are no saved settings to restore.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Enable DNS debug logging" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "Disable DNS debug logging" })).toBeNull();
   });
 
@@ -141,6 +143,9 @@ describe("DnsDhcpWorkspace", () => {
     });
     expect(screen.getByText("DNS Server")).toBeVisible();
     expect(screen.getByRole("button", { name: "Enable DNS debug logging" })).toBeEnabled();
+    expect(screen.getByText(/Review the server's file size and rollover settings/)).toHaveTextContent(
+      "%windir%\\System32\\dns\\dns.log",
+    );
     expect(checkDnsLoggingStatus).toHaveBeenCalled();
   });
 

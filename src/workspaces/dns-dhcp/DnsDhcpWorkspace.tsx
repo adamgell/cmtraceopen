@@ -386,16 +386,19 @@ export function DnsDhcpWorkspace() {
             {enabling ? "Working..." : "Disable DNS debug logging"}
           </Button>
         </>}
-        {loggingStatus.dnsServerInstalled && !loggingStatus.canRestoreLogging && !loggingStatus.restoreError && (
-          loggingStatus.debugLoggingEnabled
-            ? <p>Logging is configured outside this app; there are no saved settings to restore.</p>
-            : <>
-              <p>Enabling writes DNS diagnostics to {loggingStatus.logFilePath ?? "the DNS log file"} and can increase disk usage with traffic. Review the server's file size and rollover settings before enabling.</p>
-              <Button size="small" appearance="primary" disabled={enabling || isLoading} onClick={() => void handleChangeDnsLogging(true)}>
-                {enabling ? "Enabling..." : "Enable DNS debug logging"}
-              </Button>
-            </>
-        )}
+        {loggingStatus.dnsServerInstalled && !loggingStatus.canRestoreLogging && !loggingStatus.restoreError && <>
+          {loggingStatus.debugLoggingEnabled && (
+            <p>Logging is configured outside this app; there are no saved settings to restore.</p>
+          )}
+          <p>
+            Enabling writes DNS diagnostics to{" "}
+            {loggingStatus.logFilePath || "the default path %windir%\\System32\\dns\\dns.log"}{" "}
+            and can increase disk usage with traffic. Review the server's file size and rollover settings before enabling.
+          </p>
+          <Button size="small" appearance="primary" disabled={enabling || isLoading} onClick={() => void handleChangeDnsLogging(true)}>
+            {enabling ? "Enabling..." : "Enable DNS debug logging"}
+          </Button>
+        </>}
         <StatusRow label="DHCP Server" installed={loggingStatus.dhcpServerInstalled} />
       </>}
       {enableResult && <div role="status" style={{ marginTop: 8 }}>{enableResult}</div>}
