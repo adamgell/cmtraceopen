@@ -555,13 +555,14 @@ describe("a lane drag and a histogram drag over the same x set one criterion", (
   // A drag over an applied range: the one place the commit differs from setting the dragged buckets.
   // A drag that covers exactly the one bucket that is the whole applied range clears it (the second
   // click on the sole active ID does the same); every other drag sets what it covers.
+  // Start selections clear of the Histogram's 4 px resize hit zone.
   type AppliedCase = [string, [number, number], number, number, [number, number] | null];
   const overApplied: AppliedCase[] = [
-    ["a single bucket applied, dragged within that bucket: clears it", [5, 5], x(5, 1), x(5, 8), null],
-    ["a single bucket applied, dragged within another bucket: sets that one", [5, 5], x(6, 1), x(6, 8), [6, 6]],
+    ["a single bucket applied, dragged within that bucket: clears it", [5, 5], x(5, 5), x(5, 8), null],
+    ["a single bucket applied, dragged within another bucket: sets that one", [5, 5], x(6, 5), x(6, 8), [6, 6]],
     ["a single bucket applied, dragged over several buckets: sets them", [5, 5], x(3), x(7), [3, 7]],
     ["a single bucket applied, dragged over it and its neighbours: sets them", [5, 5], x(4, 1), x(6, 8), [4, 6]],
-    ["several buckets applied, dragged over exactly them: keeps them", [10, 20], x(10, 1), x(20, 8), [10, 20]],
+    ["several buckets applied, dragged over exactly them: keeps them", [10, 20], x(10, 5), x(20, 8), [10, 20]],
     ["several buckets applied, dragged within one of them: sets that one", [10, 20], x(12, 1), x(12, 8), [12, 12]],
     ["several buckets applied, dragged elsewhere: sets the dragged buckets", [10, 20], x(3), x(7), [3, 7]],
   ];
@@ -581,6 +582,24 @@ describe("a lane drag and a histogram drag over the same x set one criterion", (
     const viaLanes = dragOn(laneSlider);
     expect(viaLanes).toEqual(viaHistogram);
     expect(viaLanes).toEqual(expected === null ? null : rangeOf(expected[0], expected[1]));
+  });
+
+  it("resizes at a Histogram handle and selects the bucket at the same point in Timeline", () => {
+    const { histogramSlider, laneSlider } = mount();
+    const from = x(6, 1);
+    const to = x(6, 8);
+
+    seedRange(rangeOf(5, 5));
+    down(histogramSlider, from);
+    move(histogramSlider, to);
+    up(histogramSlider, to);
+    expect(storeRange()).toEqual(rangeOf(5, 6));
+
+    seedRange(rangeOf(5, 5));
+    down(laneSlider, from);
+    move(laneSlider, to);
+    up(laneSlider, to);
+    expect(storeRange()).toEqual(rangeOf(6, 6));
   });
 
   it.each([
@@ -1268,5 +1287,90 @@ describe("the slider", () => {
     down(laneSlider, LEFT + target.fractions[2] * PLOT_W, height + height / 2);
     up(laneSlider, LEFT + target.fractions[2] * PLOT_W, height + height / 2);
     expect(useEvtxStore.getState().selectedRecordId).toBe(target.records[2].id);
+  });
+});
+
+function recordPointerCapture(target: HTMLElement) {
+  let owner: number | null = null;
+  const capture = vi.fn((pointerId: number) => { owner = pointerId; });
+  const release = vi.fn((pointerId: number) => {
+    if (owner === pointerId) owner = null;
+  });
+  Object.assign(target, {
+    setPointerCapture: capture,
+    hasPointerCapture: (pointerId: number) => owner === pointerId,
+    releasePointerCapture: release,
+  });
+  return { capture, release };
+}
+
+describe.each(subjects)("$name pointer capture regressions", ({ name, label }) => {
+  it.each([
+    { side: "left", clientX: LEFT - 50, expected: rangeOf(0, 5) },
+    { side: "right", clientX: LEFT + PLOT_W + 80, expected: rangeOf(5, 71) },
+  ])("keeps the owning pointer's draft and clamps its release at the $side bound", ({ clientX, expected }) => {
+    mount();
+    const slider = screen.getByRole("slider", { name: label });
+    const { capture, release } = recordPointerCapture(slider);
+    down(slider, x(5));
+    move(slider, x(8));
+    expect(capture).toHaveBeenCalledExactlyOnceWith(1);
+    const before = layer(name, "wash")?.style.cssText;
+    expect(before).toBeDefined();
+
+    fireEvent.pointerMove(slider, { pointerId: 2, clientX: x(20), buttons: 1 });
+    expect(layer(name, "wash")?.style.cssText).toBe(before);
+    fireEvent.pointerCancel(slider, { pointerId: 2 });
+    fireEvent.lostPointerCapture(slider, { pointerId: 2 });
+    fireEvent.pointerUp(slider, { pointerId: 2, clientX: x(20) });
+    expect(layer(name, "wash")?.style.cssText).toBe(before);
+    expect(release).not.toHaveBeenCalled();
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
+
+    up(slider, clientX);
+    expect(release).toHaveBeenCalledExactlyOnceWith(1);
+    expect(setTimeRangeSpy).toHaveBeenCalledExactlyOnceWith(expected);
+    expect(storeRange()).toEqual(expected);
+  });
+
+  it("releases the captured pointer when Escape cancels its draft", () => {
+    mount();
+    const slider = screen.getByRole("slider", { name: label });
+    const { release } = recordPointerCapture(slider);
+    seedRange(rangeOf(30, 33));
+    down(slider, x(5));
+    move(slider, x(8));
+
+    expect(key(slider, "Escape")).toBe(false);
+    expect(release).toHaveBeenCalledExactlyOnceWith(1);
+    up(slider, x(8));
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
+    expect(storeRange()).toEqual(rangeOf(30, 33));
+  });
+});
+
+describe("Timeline pointer capture regressions", () => {
+  it("ignores a release after a load interrupts a press below the drag threshold", () => {
+    vi.useFakeTimers({ now: PINNED_NOW });
+    const { laneSlider, rerender } = mount();
+    const target = dotPoint(records, 0, 3);
+    const { release } = recordPointerCapture(laneSlider);
+    down(laneSlider, target.x, target.y);
+    move(laneSlider, target.x + 1, target.y);
+
+    rerender(stack([], true));
+    expect(release).toHaveBeenCalledExactlyOnceWith(1);
+    rerender(stack(records));
+    act(() => {
+      vi.advanceTimersByTime(DERIVATION_THROTTLE_MS);
+    });
+    const loadedSlider = sliders().laneSlider;
+    expect(loadedSlider).not.toHaveAttribute("aria-disabled", "true");
+    up(loadedSlider, target.x, target.y);
+
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(release).toHaveBeenCalledExactlyOnceWith(1);
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
   });
 });

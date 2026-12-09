@@ -26,7 +26,6 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
 } from "react";
 import { Dropdown, Option, makeStyles, mergeClasses, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
@@ -40,24 +39,8 @@ import {
   buildAxisTicks,
   describeCoverage,
   describeUntimed,
-  rangeOnPlot,
 } from "./evtx-histogram";
-import {
-  brushPaletteFor,
-  bucketIndexFromFraction,
-  clampBrushState,
-  draftSpan,
-  initialBrushCursor,
-  rangeAfterActivate,
-  rangeOfSpan,
-  reduceBrushKey,
-  solveBrushOpacity,
-  spanOfIndices,
-  spanOfRange,
-  spanToApply,
-  type BrushKey,
-  type BrushKeyState,
-} from "./evtx-histogram-brush";
+import { brushPaletteFor, solveBrushOpacity } from "./evtx-histogram-brush";
 import {
   DOT_MARKS,
   PLOT_INSET_PX,
@@ -92,6 +75,7 @@ import { useEvtxStore } from "./evtx-store";
 import { DERIVATION_THROTTLE_MS, useThrottledValue } from "./evtx-throttle";
 import { formatTimeRange, timeZoneLabel } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
+import { useTimeBrush } from "./useTimeBrush";
 import type { EvtxLevel, EvtxRecord } from "./types";
 
 /** The legend lists the levels from the most severe down. */
@@ -118,7 +102,6 @@ export const LABEL_WIDTH_PX = LABEL_TEXT_WIDTH_PX + LABEL_PAD_PX;
  */
 export const DRAG_THRESHOLD_PX = 3;
 
-const BRUSH_KEYS: readonly string[] = ["ArrowLeft", "ArrowRight", "Home", "End"];
 
 /** The space a lane view without lanes (loading, empty) keeps, so the message has somewhere to be. */
 const MESSAGE_MIN_HEIGHT_PX = 56;
@@ -425,7 +408,6 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   const legacyGaps = useEvtxStore((s) => s.coverageGaps);
   const structuredGaps = useEvtxStore((s) => s.coverageDetails);
   const tailGaps = useEvtxStore((s) => s.tailCoverageGaps);
-  const timeRange = useEvtxStore((s) => s.timeRange);
   const sourceMode = useEvtxStore((s) => s.sourceMode);
   const selectedChannels = useEvtxStore((s) => s.selectedChannels);
 
@@ -438,12 +420,36 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   // Until the throttled set catches up with an arrival, an empty `shown` is not "no events".
   const catchingUp = shown !== records && shown.length === 0;
   const scene = useMemo(() => buildSwimlanes(shown, field, timeZoneMode), [shown, field, timeZoneMode]);
-  const ready = !loading && !catchingUp && scene.axis.domain !== null;
-  // The scene a gesture started on. A live tail can regrid the axis, and the top 12 lanes can
-  // reorder, under a pointer or a pending keyboard selection; the gesture keeps the whole scene it
-  // began with (axis, lanes and their order) and commits that axis's edges.
-  const [frozen, setFrozen] = useState<SwimlaneScene | null>(null);
-  const view = frozen ?? scene;
+  const plotRef = useRef<HTMLDivElement>(null);
+  const [hover, setHover] = useState<DotHit | null>(null);
+  // Hold lane identity across live-tail re-ranking. Use the index if its lane disappears.
+  const [cursorLane, setCursorLane] = useState<{ id: string | null; index: number }>({ id: null, index: 0 });
+  const [seenField, setSeenField] = useState(field);
+  if (field !== seenField) {
+    setSeenField(field);
+    setCursorLane({ id: null, index: 0 });
+  }
+
+  const busy = loading || catchingUp;
+  useLayoutEffect(() => setHover(null), [busy, field]);
+  const {
+    view, count, ready, cursor, focused, keyboardMode, dragging,
+    timeRange, appliedOnPlot, draftRange, draftOnPlot, shownRange, plotHandlers,
+  } = useTimeBrush({
+    source: scene,
+    axisOf: (plot) => plot.axis,
+    busy,
+    resetKey: field,
+    click: { dragThresholdPx: DRAG_THRESHOLD_PX, select: selectDot },
+    onPointerHover(event) {
+      const hit = hitAt(event, view);
+      setHover((previous) =>
+        previous?.lane === hit?.lane && previous?.dot === hit?.dot && previous?.more === hit?.more ? previous : hit,
+      );
+    },
+    clearHover: () => setHover(null),
+    onPlotKey: onLaneKey,
+  });
 
   const theme = useMemo(() => getThemeById(themeId), [themeId]);
   // Resolved again whenever the theme changes, with no reload and no remount: the canvas repaints.
@@ -478,7 +484,6 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   const captionLine = Math.round(smallPx * 1.4);
   const ticks = useMemo(() => buildAxisTicks(view.axis, timeZoneMode), [view, timeZoneMode]);
 
-  const plotRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [plotWidth, setPlotWidth] = useState(0);
   const dpr = useDevicePixelRatio();
@@ -518,57 +523,10 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
     paintSwimlanes(context, plan, colors, ring);
   }, [plan, colors, forced, schemeWhileForced]);
 
-  const setTimeRange = useEvtxStore((s) => s.setTimeRange);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
   const storeRecords = useEvtxStore((s) => s.records);
   const descriptionId = useId();
-  const [hover, setHover] = useState<DotHit | null>(null);
-  const [focused, setFocused] = useState(false);
-  // Whether the plot is being used from the keyboard: set by Tab focus or a key, cleared by a press.
-  // The cursor line in the caption is for the keyboard; a pointer press focuses the plot too, and
-  // must not show it.
-  const [keyboardMode, setKeyboardMode] = useState(false);
-  const pressRef = useRef(false);
-  // A press that is not yet known to be a click or a brush: where it started.
-  const gestureRef = useRef<{ startX: number } | null>(null);
-  const [keys, setKeys] = useState<BrushKeyState | null>(null);
-  const [drag, setDrag] = useState<{ anchor: number; current: number } | null>(null);
-  // The lane the keyboard cursor is on, held by its lane id: a live tail re-ranks the top 12, and a
-  // cursor held by position would slide onto whichever lane takes its row. `index` is where it was
-  // last seen, and is used only when its lane is gone.
-  const [cursorLane, setCursorLane] = useState<{ id: string | null; index: number }>({ id: null, index: 0 });
-
-  // When a load begins (or the first events of the next set are still arriving), whatever a gesture
-  // held belongs to the set that is going away: the scene it froze, the drag, the anchor, the
-  // cursor. They are dropped, and derived again from the new scene once it is ready. A new lane
-  // field starts over for the same reason. Done while rendering, so no frame draws the old scene
-  // under the new state.
-  const busy = loading || catchingUp;
-  const [wasBusy, setWasBusy] = useState(busy);
-  const [seenField, setSeenField] = useState(field);
-  if (busy !== wasBusy || field !== seenField) {
-    setWasBusy(busy);
-    setSeenField(field);
-    if (busy || field !== seenField) {
-      setDrag(null);
-      setFrozen(null);
-      setKeys(null);
-      setHover(null);
-      if (field !== seenField) setCursorLane({ id: null, index: 0 });
-    }
-  }
-
-  const count = view.axis.buckets.length;
   const laneCount = view.lanes.length;
-  const appliedSpan = ready && timeRange !== null ? spanOfRange(view.axis, timeRange) : null;
-  const appliedOnPlot = ready && timeRange !== null ? rangeOnPlot(view.axis, timeRange) : null;
-  const key = keys === null ? null : clampBrushState(keys, count);
-  const draft = drag !== null ? spanOfIndices(drag.anchor, drag.current) : key === null ? null : draftSpan(key);
-  const draftOnPlot = ready && draft !== null ? rangeOnPlot(view.axis, rangeOfSpan(view.axis, draft)) : null;
-  // A gesture in progress shows its draft alone: the wash over an applied range as well would be
-  // twice as opaque as the opacity that was solved.
-  const shownRange = draftOnPlot ?? appliedOnPlot;
-  const cursor = key?.cursor ?? initialBrushCursor(count, appliedSpan);
   const laneIndex = (() => {
     const held = cursorLane.id === null ? -1 : view.lanes.findIndex((candidate) => candidate.id === cursorLane.id);
     return held >= 0 ? held : Math.min(Math.max(0, laneCount - 1), cursorLane.index);
@@ -627,167 +585,49 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   const noun = SWIMLANE_FIELD_NOUNS[field];
   const stackHeight = ready ? view.lanes.length * laneHeight : MESSAGE_MIN_HEIGHT_PX;
 
-  /** The pointer on the plot, in the plot's own pixels, or null if the plot has no size. */
-  const plotPoint = (event: { clientX: number; clientY: number }) => {
+  function hitAt(point: { clientX: number; clientY: number }, plot: SwimlaneScene): DotHit | null {
     const rect = plotRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return null;
-    return { width: rect.width, x: event.clientX - rect.left, y: event.clientY - rect.top };
-  };
-  const indexAt = (event: { clientX: number; clientY: number }): number => {
-    const point = plotPoint(event);
-    return point === null ? 0 : bucketIndexFromFraction(point.x / point.width, count);
-  };
-  /** The dot a click here would select. */
-  const hitAt = (event: { clientX: number; clientY: number }): DotHit | null => {
-    const point = plotPoint(event);
-    if (point === null) return null;
-    // The width the canvas was drawn on (`plotWidth` is the rounded measure), not the sub-pixel one:
-    // on a fractional layout the two differ by up to half a pixel at the far end of the plot.
-    return hitTest(view, { plotWidth: Math.round(point.width), laneHeight }, point.x + PLOT_INSET_PX, point.y);
-  };
-  const endGesture = () => {
-    setDrag(null);
-    setFrozen(null);
-  };
-
-  const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    // Any press, ready or not: the focus it causes is the pointer's, not the keyboard's, and the
-    // browser focuses the plot itself while it is not ready (a disabled slider still has a tab stop).
-    // onFocus reads `pressRef`; a press, a cancel, leaving the plot or a blur ends it.
-    setKeyboardMode(false);
-    pressRef.current = true;
-    // Primary button only: a right-click opens the context menu and must not arm a gesture.
-    if (!ready || event.button !== 0 || !event.isPrimary) return;
-    event.preventDefault();
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-    // Not a brush yet: it becomes one when the pointer moves `DRAG_THRESHOLD_PX`, else it is a click.
-    // Either way it is aimed at the scene on screen now, so that scene is held until the release:
-    // a live tail can regrid the axis or reorder the lanes in between.
-    gestureRef.current = { startX: event.clientX };
-    setFrozen(view);
-    event.currentTarget.focus({ preventScroll: true });
-  };
-
-  const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!ready) return;
-    const press = gestureRef.current;
-    if (drag === null && press !== null) {
-      // The button was released outside the page or the capture was lost: no gesture.
-      if (event.buttons === 0) {
-        gestureRef.current = null;
-        if (key === null || key.anchor === null) setFrozen(null);
-        return;
-      }
-      if (Math.abs(event.clientX - press.startX) < DRAG_THRESHOLD_PX) return;
-      // The press became a brush, from the bucket it started on, in the scene it was aimed at.
-      gestureRef.current = null;
-      const anchor = indexAt({ clientX: press.startX, clientY: event.clientY });
-      const current = indexAt(event);
-      setHover(null);
-      setDrag({ anchor, current });
-      setKeys({ cursor: current, anchor: null });
-      return;
-    }
-    if (drag !== null) {
-      if (event.buttons === 0) {
-        endGesture();
-        return;
-      }
-      const index = indexAt(event);
-      if (index !== drag.current) setDrag({ ...drag, current: index });
-      return;
-    }
-    const hit = hitAt(event);
-    setHover((previous) =>
-      previous?.lane === hit?.lane && previous?.dot === hit?.dot && previous?.more === hit?.more ? previous : hit,
+    // Dot hit-testing uses the same rounded width as the canvas.
+    return hitTest(
+      plot,
+      { plotWidth: Math.round(rect.width), laneHeight },
+      point.clientX - rect.left + PLOT_INSET_PX,
+      point.clientY - rect.top,
     );
-  };
+  }
 
-  const onPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    pressRef.current = false;
-    const press = gestureRef.current;
-    gestureRef.current = null;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
-    if (drag !== null) {
-      const index = indexAt(event);
-      const span = spanOfIndices(drag.anchor, index);
-      const axis = view.axis;
-      endGesture();
-      setKeys({ cursor: index, anchor: null });
-      // Whole buckets of the axis the drag began on: the histogram's own commit.
-      setTimeRange(rangeAfterActivate(axis, timeRange, span));
-      return;
-    }
-    // The scene is held for a pending keyboard selection, which froze it first, and let go otherwise.
-    if (key === null || key.anchor === null) setFrozen(null);
-    if (press === null || !ready) return;
-    // A click: it selects the dot under it, if any, and never touches the time range. The id is
-    // read now, from the record the lane holds: the store renumbers ids in place on every merge.
-    const hit = hitAt(event);
-    if (hit === null) return;
-    // A stale scene (a reload finished inside the throttle window) selects nothing: its ids are the
-    // new set's indexes, so selecting by one would open an event the user did not click.
-    if (!isCurrentRecord(hit.record, useEvtxStore.getState().records)) return;
+  function selectDot(event: { clientX: number; clientY: number }, plot: SwimlaneScene) {
+    const hit = hitAt(event, plot);
+    // Read the current id from the record. A scene that survived a reload inside the throttle
+    // window can hold ids that now refer to different events.
+    if (hit === null || !isCurrentRecord(hit.record, useEvtxStore.getState().records)) return;
     selectRecordAndShowDetails(hit.record.id);
-    setCursorLane({ id: view.lanes[hit.lane].id, index: hit.lane });
-  };
+    setCursorLane({ id: plot.lanes[hit.lane].id, index: hit.lane });
+  }
 
-  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (!ready || event.ctrlKey || event.metaKey || event.altKey) return;
-    setKeyboardMode(true);
-    if (event.key === "Escape") {
-      // A pending selection is cancelled and the key is spent, so the workspace's Escape (which
-      // clears the applied range) steps aside. With nothing pending the key passes up to it.
-      if (drag !== null || (key !== null && key.anchor !== null)) {
-        event.preventDefault();
-        endGesture();
-        setKeys(key === null ? null : { cursor: key.cursor, anchor: null });
-      }
-      return;
-    }
-    if (drag !== null) return;
-    if (event.key === "Enter") {
-      event.preventDefault();
-      const state = key ?? { cursor, anchor: null };
-      const span = spanToApply(state);
-      const axis = view.axis;
-      endGesture();
-      setKeys({ cursor: state.cursor, anchor: null });
-      setTimeRange(rangeAfterActivate(axis, timeRange, span));
-      return;
-    }
+  function onLaneKey(event: ReactKeyboardEvent<HTMLDivElement>, bucketIndex: number) {
     if (event.key === "ArrowUp" || event.key === "ArrowDown") {
       event.preventDefault();
       const next = Math.min(Math.max(0, laneCount - 1), Math.max(0, laneIndex + (event.key === "ArrowDown" ? 1 : -1)));
       setCursorLane({ id: view.lanes[next]?.id ?? null, index: next });
-      return;
-    }
-    if (event.key === " ") {
+    } else if (event.key === " ") {
       // The keyboard's click: the most severe event in the cell under the cursor, in Details.
       event.preventDefault();
       const row = view.lanes[laneIndex];
-      const bucket = view.axis.buckets[cursor];
+      const bucket = view.axis.buckets[bucketIndex];
       const record = row && bucket ? topEventInCell(row, bucket.startMs, bucket.endMs) : null;
       if (record !== null && isCurrentRecord(record, useEvtxStore.getState().records)) {
         selectRecordAndShowDetails(record.id);
       }
-      return;
     }
-    if (BRUSH_KEYS.includes(event.key)) {
-      event.preventDefault();
-      const state = key ?? { cursor, anchor: null };
-      const next = reduceBrushKey(state, event.key as BrushKey, event.shiftKey, count, appliedSpan);
-      setKeys(next);
-      if (next.anchor !== null && state.anchor === null) setFrozen(scene);
-      if (next.anchor === null) setFrozen(null);
-    }
-  };
+  }
 
   // The floating tooltip is for the pointer only: at the keyboard cursor it would sit over the lanes
   // for as long as focus stays on the plot, and nothing dismisses it (Escape clears the range). The
   // cursor cell's text is shown inline in the caption line instead, which is persistent content, and
   // the slider's value text carries it for assistive technology.
-  const tip = ready && drag === null ? hover : null;
+  const tip = ready && !dragging ? hover : null;
   const cellLane = view.lanes[laneIndex] ?? null;
   const cellBucket = ready && cursor < count ? view.axis.buckets[cursor] : null;
   // Counted from the lane's dots, so it is kept while only the pointer moves.
@@ -801,9 +641,8 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   const cursorText = focused && keyboardMode ? cellText : null;
   const valueText = (() => {
     if (!ready || cellText === null) return undefined;
-    if (draft !== null) {
-      const range = rangeOfSpan(view.axis, draft);
-      return `${cellText}, selecting ${formatTimeRange(range.startMs, range.endMs, timeZoneMode, view.axis.showYear)}`;
+    if (draftRange !== null) {
+      return `${cellText}, selecting ${formatTimeRange(draftRange.startMs, draftRange.endMs, timeZoneMode, view.axis.showYear)}`;
     }
     if (timeRange !== null) {
       return `${cellText}, time range ${formatTimeRange(timeRange.startMs, timeRange.endMs, timeZoneMode, view.axis.showYear)} applied`;
@@ -961,44 +800,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
                         "aria-valuetext": "Loading events",
                       }
                     : {})}
-                onPointerDown={onPointerDown}
-                onPointerMove={onPointerMove}
-                onPointerUp={onPointerUp}
-                onPointerCancel={() => {
-                  pressRef.current = false;
-                  gestureRef.current = null;
-                  endGesture();
-                }}
-                onLostPointerCapture={() => {
-                  if (drag !== null) {
-                    endGesture();
-                    return;
-                  }
-                  // A press the capture was taken from before its release: no click, and the scene it
-                  // held is let go (unless a pending keyboard selection still needs it).
-                  if (gestureRef.current !== null) {
-                    gestureRef.current = null;
-                    if (key === null || key.anchor === null) setFrozen(null);
-                  }
-                }}
-                onPointerLeave={() => {
-                  pressRef.current = false;
-                  setHover(null);
-                }}
-                onKeyDown={onKeyDown}
-                // The cursor is not stored on focus: with no keys held it is derived from the scene, so
-                // focus that arrives during a load does not pin it to an empty chart's first bucket.
-                onFocus={() => {
-                  setFocused(true);
-                  if (!pressRef.current) setKeyboardMode(true);
-                }}
-                onBlur={() => {
-                  pressRef.current = false;
-                  setFocused(false);
-                  setKeyboardMode(false);
-                  setKeys(null);
-                  if (drag === null) setFrozen(null);
-                }}
+                {...plotHandlers}
               >
                 {ready && shownRange !== null && (
                   <div
