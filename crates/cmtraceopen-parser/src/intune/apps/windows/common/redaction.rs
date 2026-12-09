@@ -912,7 +912,7 @@ pub(crate) fn caseless_key(value: &str) -> String {
 }
 
 /// Keep rendered Security labels within each part while retaining the shared text rules.
-pub(crate) fn redact_text_parts(message: &str, fields: &[String]) -> String {
+pub(crate) fn redact_text_parts(message: &str, fields: &[&str]) -> String {
     let bytes = fields.iter().fold(message.len(), |bytes, field| {
         bytes.saturating_add(1).saturating_add(field.len())
     });
@@ -1904,7 +1904,7 @@ mod tests {
         let text = format!("{prefix}\n{field}");
 
         let whole = redact_text(&text);
-        let parts = super::redact_text_parts(&prefix, &[field.to_owned()]);
+        let parts = super::redact_text_parts(&prefix, &[field]);
 
         assert_eq!(
             [
