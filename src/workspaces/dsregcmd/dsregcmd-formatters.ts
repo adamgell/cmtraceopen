@@ -481,9 +481,8 @@ export function getDisplayConfidenceAssessment(
 
 /**
  * The parser's `enrollment-missing-on-joined` warning: the registry negative
- * (`mdmEnrolled === false`) on an Entra-joined device. The MDM chip
- * (`getMdmState`) and the MDM visibility tone both key on it, so the two
- * surfaces and the diagnostic can never disagree about a warning.
+ * (`mdmEnrolled === false`) on an Entra-joined device. The verdict summary
+ * (`getMdmState`) and the MDM Signals card share this warning.
  */
 export function hasEnrollmentMissingOnJoined(
   result: DsregcmdAnalysisResult,
