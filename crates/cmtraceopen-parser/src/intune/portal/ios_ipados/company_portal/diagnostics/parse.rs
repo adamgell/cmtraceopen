@@ -870,7 +870,7 @@ fn normalize_timestamp(
         Some(offset_text) => {
             let combined = format!("{naive_text}{offset_text}");
             match Zoned::strptime("%Y-%m-%d %H:%M:%S%.f%z", &combined) {
-                Ok(parsed) => {
+                Ok(parsed) if parsed.offset().seconds().unsigned_abs() < 24 * 60 * 60 => {
                     let kind = if parsed.offset().seconds() == 0 {
                         PortalTimestampKind::Utc
                     } else {
@@ -887,7 +887,7 @@ fn normalize_timestamp(
                         kind,
                     }
                 }
-                Err(_) => PortalTimestamp {
+                _ => PortalTimestamp {
                     raw_text: raw.to_string(),
                     original_offset: offset,
                     normalized_utc: None,
