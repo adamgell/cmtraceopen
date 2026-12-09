@@ -100,34 +100,32 @@ describe("DsregcmdToolbarAction", () => {
 
   const linkNames = ["Paste", "Open file...", "Open folder..."];
 
-  it("renders disabled inline links in the Fluent disabled color", () => {
-    commandState.canOpenSources = false;
+  function renderToolbarWithColorReference(color: string) {
     render(
       <FluentProvider theme={webLightTheme}>
         <DsregcmdToolbarAction />
+        <span data-testid="link-color-reference" style={{ color }} />
       </FluentProvider>,
     );
+    return getComputedStyle(screen.getByTestId("link-color-reference")).color;
+  }
+
+  it("renders disabled inline links in the Fluent disabled color", () => {
+    commandState.canOpenSources = false;
+    const expectedColor = renderToolbarWithColorReference(tokens.colorNeutralForegroundDisabled);
     for (const name of linkNames) {
       const link = screen.getByRole("button", { name });
       expect(link).toBeDisabled();
-      expect(getComputedStyle(link).color).toBe(
-        tokens.colorNeutralForegroundDisabled,
-      );
+      expect(getComputedStyle(link).color).toBe(expectedColor);
     }
   });
 
   it("renders enabled inline links in the fg3 color", () => {
-    render(
-      <FluentProvider theme={webLightTheme}>
-        <DsregcmdToolbarAction />
-      </FluentProvider>,
-    );
+    const expectedColor = renderToolbarWithColorReference(tokens.colorNeutralForeground3);
     for (const name of linkNames) {
       const link = screen.getByRole("button", { name });
       expect(link).toBeEnabled();
-      expect(getComputedStyle(link).color).toBe(
-        tokens.colorNeutralForeground3,
-      );
+      expect(getComputedStyle(link).color).toBe(expectedColor);
     }
   });
 });
