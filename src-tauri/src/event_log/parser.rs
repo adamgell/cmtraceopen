@@ -2041,10 +2041,7 @@ impl ChunkReadCoverage {
             .range(..complete_chunks)
             .rev()
             .find_map(|(&id, chunk)| {
-                (chunk.prefix_len == EVTX_CHUNK_BYTES
-                    && chunk.nonzero
-                    && !failed_chunks.contains(&id))
-                .then_some(id)
+                (chunk.prefix_len == EVTX_CHUNK_BYTES && chunk.nonzero).then_some(id)
             });
         let chunk_gaps =
             self.chunks
@@ -3465,6 +3462,43 @@ mod tests {
             .coverage_gaps
             .iter()
             .filter(|gap| gap.chunk_id == Some(2))
+            .collect();
+        assert_eq!(failed_chunk_gaps.len(), 1);
+        assert_eq!(failed_chunk_gaps[0].kind, EvtxCoverageGapKind::File);
+        assert!(failed_chunk_gaps[0]
+            .reason
+            .contains("injected chunk read failure"));
+    }
+
+    #[test]
+    fn audit_review_recovered_chunk_preserves_earlier_zero_fill_gap() {
+        let maps = RwLock::new(MapRegistry::new());
+        let providers = RwLock::new(ProviderStore::default());
+        let bytes = minimal_evtx([vec![0; EVTX_CHUNK_BYTES], empty_evtx_chunk()], &[]);
+        let parsed = parse_evtx_reader(
+            FailOnceAtOffset {
+                inner: Cursor::new(bytes),
+                fail_at: (EVTX_FILE_HEADER_BYTES + EVTX_CHUNK_BYTES) as u64,
+                failed: false,
+            },
+            "synthetic.evtx",
+            "synthetic.evtx",
+            "failed to parse synthetic EVTX",
+            &maps,
+            &providers,
+        )
+        .expect("the full chunk read can recover after its probe fails");
+
+        let zero_fill_gaps = parsed.coverage_gaps.iter().filter(|gap| {
+            gap.kind == EvtxCoverageGapKind::Chunk
+                && gap.chunk_id == Some(0)
+                && gap.reason.contains("zero-filled")
+        });
+        assert_eq!(zero_fill_gaps.count(), 1);
+        let failed_chunk_gaps: Vec<_> = parsed
+            .coverage_gaps
+            .iter()
+            .filter(|gap| gap.chunk_id == Some(1))
             .collect();
         assert_eq!(failed_chunk_gaps.len(), 1);
         assert_eq!(failed_chunk_gaps[0].kind, EvtxCoverageGapKind::File);

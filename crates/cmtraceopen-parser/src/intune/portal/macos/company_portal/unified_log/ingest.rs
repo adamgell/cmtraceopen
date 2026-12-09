@@ -743,7 +743,12 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
                 _ => false,
             });
     if has_minute_offset {
-        for format in ["%Y-%m-%d %H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%.f%z"] {
+        for format in [
+            "%Y-%m-%d %H:%M:%S%.f%z",
+            "%Y-%m-%dT%H:%M:%S%.f%z",
+            "%Y-%m-%d %H:%M:%S%.f%:z",
+            "%Y-%m-%dT%H:%M:%S%.f%:z",
+        ] {
             if let Some(parsed) = Zoned::strptime(format, parsing_text.as_ref())
                 .ok()
                 .filter(|parsed| parsed.offset().seconds().unsigned_abs() < 24 * 60 * 60)

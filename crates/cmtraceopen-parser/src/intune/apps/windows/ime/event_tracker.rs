@@ -1712,12 +1712,17 @@ fn estimate_duration(start: &str, end: &str) -> Option<f64> {
 }
 
 fn parse_event_timestamp(value: &str) -> Option<crate::timestamp::EvidenceTimestamp> {
-    use crate::timestamp::{clock_has_leap_second, parse_rfc3339_with_leap, EvidenceTimestamp};
+    use crate::timestamp::{
+        clock_has_leap_second, parse_rfc3339_with_leap, truncate_fraction_to_nanoseconds,
+        EvidenceTimestamp,
+    };
 
     if let Ok((instant, leap)) = parse_rfc3339_with_leap(value) {
         return EvidenceTimestamp::new(instant, leap);
     }
-    let wall = jiff::civil::DateTime::strptime("%m-%d-%Y %H:%M:%S%.f", value).ok()?;
+    let parsing_text = truncate_fraction_to_nanoseconds(value);
+    let wall =
+        jiff::civil::DateTime::strptime("%m-%d-%Y %H:%M:%S%.f", parsing_text.as_ref()).ok()?;
     let time = value.split_whitespace().last()?;
     let clock = time.split_once('.').map_or(time, |(clock, _)| clock);
     let instant = jiff::tz::Offset::UTC.to_timestamp(wall).ok()?;
@@ -1772,6 +1777,17 @@ mod tests {
         assert_eq!(
             estimate_duration("2026-03-12T11:16:42.332Z", "2026-03-12T11:16:47.332Z"),
             Some(5.0)
+        );
+    }
+
+    #[test]
+    fn audit_review_ime_duration_keeps_dates_with_long_display_fractions() {
+        assert_eq!(
+            estimate_duration(
+                "01-01-2024 23:59:59.1234567890",
+                "01-03-2024 00:00:00.1234567890",
+            ),
+            Some(86401.0),
         );
     }
 
