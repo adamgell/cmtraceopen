@@ -29,6 +29,7 @@ const MAX_REDACTION_INPUT_BYTES: usize = 256 * 1024;
 // `u32` value. Longer numeric prefixes cannot decode to a Unicode scalar and
 // must not make each `&#` scan an unbounded remainder for a distant semicolon.
 const MAX_NUMERIC_ENTITY_BODY_BYTES: usize = 10;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -884,11 +885,32 @@ pub(crate) fn caseless_key(value: &str) -> String {
     key
 }
 
+/// Keep rendered Security labels within each part while retaining the shared text rules.
+pub(crate) fn redact_text_parts(message: &str, fields: &[String]) -> String {
+    let bytes = fields.iter().fold(message.len(), |bytes, field| {
+        bytes.saturating_add(1).saturating_add(field.len())
+    });
+    if bytes > MAX_REDACTION_INPUT_BYTES {
+        return REMOVED_OVERSIZE.to_owned();
+    }
+
+    let mut masked = redact_security_event_fields(message).into_owned();
+    for field in fields {
+        masked.push(' ');
+        masked.push_str(&redact_security_event_fields(field));
+    }
+    redact_shared_text(&masked)
+}
+
 /// Mask the sensitive spans inside a free-text value.
 pub fn redact_text(value: &str) -> String {
     if value.len() > MAX_REDACTION_INPUT_BYTES {
         return REMOVED_OVERSIZE.to_owned();
     }
+    redact_shared_text(&redact_security_event_fields(value))
+}
+
+fn redact_secret_and_upn_tokens(value: &str) -> String {
     let masked = secret_token_re().replace_all(value, |caps: &regex::Captures<'_>| {
         let token = caps
             .get(0)
@@ -900,11 +922,15 @@ pub fn redact_text(value: &str) -> String {
             stable_token("secret", token)
         }
     });
-    let masked = upn_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        stable_token("upn", &caps[0])
-    });
-    // Keep UPNs comparable across rendered Security labels and existing account labels.
-    let masked = security_event_field_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
+    upn_re()
+        .replace_all(&masked, |caps: &regex::Captures<'_>| {
+            stable_token("upn", &caps[0])
+        })
+        .into_owned()
+}
+
+fn redact_security_event_fields(value: &str) -> Cow<'_, str> {
+    security_event_field_re().replace_all(value, |caps: &regex::Captures<'_>| {
         let field_value = &caps["value"];
         let inner = field_value.trim_end();
         let absent_address =
@@ -917,10 +943,19 @@ pub fn redact_text(value: &str) -> String {
         } else {
             "host"
         };
-        let token =
-            preserve_token_mask_tail(inner, kind).unwrap_or_else(|| stable_token(kind, inner));
+        // Use the same token as other fields when the Security value contains a UPN.
+        let masked = redact_secret_and_upn_tokens(inner);
+        let token = if already_masked(&masked) {
+            masked
+        } else {
+            preserve_token_mask_tail(&masked, kind).unwrap_or_else(|| stable_token(kind, &masked))
+        };
         format!("{}{token}{}", &caps["label"], &field_value[inner.len()..])
-    });
+    })
+}
+
+fn redact_shared_text(value: &str) -> String {
+    let masked = redact_secret_and_upn_tokens(value);
     let masked = user_path_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
         // Trailing whitespace is not part of the profile name; keeping it out
         // of the hashed value means `C:\Users\John Doe ` and `C:\Users\John Doe`

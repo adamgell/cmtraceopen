@@ -6,7 +6,7 @@
 //! source-specific evidence that produced a conclusion.
 
 use crate::error_db::lookup::{detect_error_code_spans, lookup_error_code, ErrorLookupResult};
-use crate::intune::apps::windows::common::redact_text;
+use crate::intune::apps::windows::common::{redact_text, redact_text_parts};
 use crate::intune::apps::windows::ime::models::{EventLogChannel, EventLogEntry, EventLogSeverity};
 use crate::intune::enrollment::windows::esp::{
     EspDiagnosticFinding, EspEvidenceRef, EspFindingConfidence, EspFindingSeverity,
@@ -1498,7 +1498,7 @@ fn adapt_event_entry_for_family(
         diagnostic_text.push(' ');
         diagnostic_text.push_str(value);
     }
-    let mut token_text = redact_text(&diagnostic_text);
+    let mut token_text = redact_text_parts(&entry.message, event_data);
     if !raw_xml.is_empty() {
         token_text.push(' ');
         token_text.push_str(&redact_diagnostic_xml(raw_xml));

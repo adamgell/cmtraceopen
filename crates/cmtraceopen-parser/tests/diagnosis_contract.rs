@@ -641,6 +641,50 @@ fn unsupported_event_family_with_failed_status_and_success_language_is_neutral()
 }
 
 #[test]
+fn security_message_preserves_status_from_separate_event_data() {
+    // Account and status from Microsoft's rendered event and XML example.
+    // https://learn.microsoft.com/windows/security/threat-protection/auditing/event-4625
+    let mut entry = event_entry("Account Name:\tAuditor");
+    entry.channel = EventLogChannel::Other("Security".into());
+    entry.channel_display = "Security".into();
+    entry.provider = "Microsoft-Windows-Security-Auditing".into();
+    entry.event_id = 4625;
+    let diagnosis = adapt_event_entry_with_data(entry, &["Status=0xc0000234".into()]);
+
+    assert!(
+        diagnosis
+            .error_tokens
+            .iter()
+            .any(|token| token.raw == "0xc0000234"),
+        "{:?}",
+        diagnosis.error_tokens
+    );
+}
+
+#[test]
+fn event_data_keeps_the_message_context_for_bare_error_codes() {
+    let diagnosis = adapt_event_entry_with_data(event_entry("Error status"), &["20260818".into()]);
+
+    assert!(diagnosis
+        .error_tokens
+        .iter()
+        .any(|token| token.raw == "20260818"));
+}
+
+#[test]
+fn event_data_keeps_sensitive_field_masking_across_the_message_boundary() {
+    let diagnosis = adapt_event_entry_with_data(
+        event_entry("CredentialData:"),
+        &["Payload=0xDEADBEEF".into()],
+    );
+
+    assert!(diagnosis
+        .error_tokens
+        .iter()
+        .all(|token| token.raw != "0xDEADBEEF"));
+}
+
+#[test]
 fn diagnosis_projection_masks_code_shaped_secrets_from_event_data_and_xml() {
     let mut entry = event_entry("Enrollment completed");
     entry.severity = EventLogSeverity::Information;
