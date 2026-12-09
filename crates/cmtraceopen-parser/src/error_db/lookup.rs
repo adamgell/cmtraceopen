@@ -5,6 +5,29 @@ use super::codes::{error_code_outcome, ErrorCode, ErrorCodeOutcome, ERROR_CODES}
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
+pub(crate) fn is_code_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Find a whole error-code token in text. Both inputs must already be ASCII-lowercased.
+/// ASCII letters, digits, and underscores continue a token.
+pub fn contains_code_token(text_lower: &str, code_lower: &str) -> bool {
+    if code_lower.is_empty() {
+        return false;
+    }
+    text_lower.match_indices(code_lower).any(|(start, _)| {
+        let before_ok = text_lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_code_token_char(c));
+        let after_ok = text_lower[start + code_lower.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_code_token_char(c));
+        before_ok && after_ok
+    })
+}
+
 /// Pre-built HashMap from error code values to their ErrorCode entries.
 /// Provides O(1) lookup instead of linear scan over the array.
 fn code_map() -> &'static HashMap<u32, &'static ErrorCode> {
