@@ -5,7 +5,7 @@ Thanks for your interest in contributing. This guide covers development setup, b
 ## Prerequisites
 
 - [Node.js](https://nodejs.org/) v18+ (v20 LTS recommended)
-- [Rust](https://www.rust-lang.org/tools/install) 1.88+ (MSVC toolchain on Windows)
+- [Rust](https://www.rust-lang.org/tools/install) 1.89+ (MSVC toolchain on Windows)
 - [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/)
 
 ### Windows-specific
@@ -41,6 +41,55 @@ npm run app:build:exe-only      # Executable only, no bundler
 npm run frontend:build          # tsc + vite build
 ```
 
+On Linux x86_64, the npm build commands prepare Tauri's AppRun launcher before
+AppImage bundling and signing. The first AppImage build downloads a pinned,
+SHA-256-verified launcher; later builds repair the cached launcher's permissions.
+If `bundle.useLocalToolsDir` is enabled, preparation uses Cargo metadata's target
+directory and its `.tauri` cache, matching the bundler.
+Debian/RPM-only and executable-only builds do not access that launcher or its cache:
+
+```bash
+npm run app:build:release -- --bundles deb
+npm run tauri -- bundle --bundles rpm
+npm run tauri -- build --config src-tauri/tauri.lite.conf.json --bundles deb -- --no-default-features
+```
+
+The wrapper preserves CLI arguments and config precedence. It adds the AppImage
+profile before user config overrides; an explicit user `beforeBundleCommand`
+therefore replaces the preparation hook. Config-only `bundle.targets` overrides
+also select which bundles need preparation. Flags after `--` belong to Cargo;
+`app:build:lite` already includes that delimiter, so use the generic command above
+to select its bundle formats.
+
+Direct `npx tauri` or `cargo tauri` calls bypass the npm wrapper. To prepare an
+AppImage through those entry points, explicitly opt into
+`--config src-tauri/tauri.appimage.conf.json`. Use the npm commands for automatic
+format selection; a raw invocation with that profile always prepares AppRun on
+Linux x86_64. Launcher permissions do not establish Linux library compatibility.
+
+The Linux application packaging jobs use Ubuntu 22.04 with current Jammy
+packages. Their compiled caches include the OS baseline. An opt-in workflow
+context makes the npm wrapper inspect the completed AppImage before returning
+success to the pinned Tauri action, including its release uploader. Inspection
+reads the archive and ELF metadata without running the AppImage: root-owned
+0755 launchers, the pinned launcher hash, every nested ELF's strong GLIBC imports
+through 2.35, and versioned dependency resolution against bundled libraries and
+official Jammy providers. Missing tools, incomplete inspection and cancellation
+fail the Linux build. Signing happens before this read-only inspection.
+The workflows install hash-pinned pure-Python inspection libraries from
+`scripts/appimage-abi-requirements.txt` into an isolated environment; auditwheel
+is used only for static dependency reading, never repair or artifact execution.
+Conflicting providers in the launcher's `LD_LIBRARY_PATH` and ELF search paths
+are rejected conservatively because auditwheel's search precedence differs from
+glibc's. Symlink aliases to the same provider are accepted.
+
+The `provenance/appimage-abi.json` CI artifact records the source/build commits,
+runner image, package origins, lockfile hashes, resolved bundling-tool hashes and
+artifact hash. Some Tauri tools come from mutable upstream URLs; recording their
+hashes does not make those inputs reproducible. Static inspection does not prove
+FUSE mounting, WebKit rendering or log workflows. Those require separate runtime
+validation of the same artifact on Ubuntu 22.04 and newer systems.
+
 ### Rust Commands
 
 Run from `src-tauri/`:
@@ -70,7 +119,7 @@ Six required status checks, on the `Protect` ruleset over `main`:
 Three more jobs run on every PR but are not required to merge:
 
 - **Source Quality** — `cargo fmt --all -- --check`, changed-range whitespace, and `cargo check --locked -p cmtraceopen-parser --target wasm32-unknown-unknown`. The wasm check is a purity constraint: the parser crate must stay wasm32-compatible.
-- **Rust MSRV (1.88)** — on Ubuntu and Windows. Anything added has to build on 1.88, not only on the pinned toolchain.
+- **Rust MSRV (1.89)** — on Ubuntu and Windows. Desktop/plugin changes must build on Rust 1.89; `cmtraceopen-parser` changes must retain its separate Rust 1.88 floor. CI checks the workspace on 1.89 and the parser alone on 1.88; neither may rely solely on the pinned toolchain.
 - **ESP Diagnostics (Windows)** — installer file-association cleanup, parser tests and Clippy, native and Graph ESP diagnostics, and the full application's all-features build, tests, manifest verification and Clippy on Windows.
 
 Native `cargo check` and `cargo test` on Linux or macOS skip `#[cfg(target_os = "windows")]` code, tests included. Contributors on those hosts need the Windows CI jobs or a separate Windows run to verify that code; contributors developing on Windows can compile and test it locally. State which checks actually ran in the pull request. Two compile errors in one pull request reached CI from a non-Windows workstation that way — one an unqualified path, one a missing import for a Windows-gated test — which is what #763 records.
@@ -101,11 +150,10 @@ Keep entries to what changed and why it mattered; the diff is the record of how.
 
 ## MCP Servers (optional)
 
-The repo ships an `.mcp.json` with three dev/debug MCP servers that MCP-aware clients (Claude Code, Cursor, VS Code with Copilot) pick up automatically:
+The repo ships an `.mcp.json` with two dev/debug MCP servers that MCP-aware clients (Claude Code, Cursor, VS Code with Copilot) pick up automatically:
 
 | Server | Purpose | Prerequisites |
 |--------|---------|---------------|
-| `github` | PRs, issues, CI logs via the official GitHub MCP (remote, OAuth) | Browser sign-in on first use |
 | `chrome-devtools` | Inspect DOM, console, and network on `http://localhost:1420` | Chrome Stable installed locally; Node ≥ 20.19 |
 | `playwright` | Scripted headless browser for UI repros and smoke checks | Triggers a ~150 MB Chromium download on first run; pre-run `npx playwright install chromium` to avoid the wait |
 

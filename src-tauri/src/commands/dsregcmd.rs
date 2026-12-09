@@ -605,17 +605,21 @@ fn stage_live_capture_bundle(stdout: &str) -> Result<LiveCaptureBundle, crate::e
 
     // Phase 3: Active diagnostics (connectivity + SCP)
     let evidence_connectivity = bundle_path.join("evidence").join("connectivity");
-    if fs::create_dir_all(&evidence_connectivity).is_ok() {
-        simulate_bundle_io_delay("capture-active-diagnostics");
-        let active_evidence = connectivity::run_active_diagnostics();
-        if let Ok(json) = serde_json::to_string_pretty(&active_evidence.connectivity_tests) {
-            let _ = fs::write(evidence_connectivity.join("endpoint-tests.json"), json);
-        }
-        if let Some(ref scp) = active_evidence.scp_query {
-            if let Ok(json) = serde_json::to_string_pretty(scp) {
-                let _ = fs::write(evidence_connectivity.join("scp-query.json"), json);
-            }
-        }
+    fs::create_dir_all(&evidence_connectivity).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to create the live capture's connectivity evidence directory '{}': {}",
+            evidence_connectivity.display(),
+            error
+        ))
+    })?;
+    simulate_bundle_io_delay("capture-active-diagnostics");
+    let active_evidence = connectivity::run_active_diagnostics();
+    write_evidence_json(
+        &evidence_connectivity.join("endpoint-tests.json"),
+        &active_evidence.connectivity_tests,
+    )?;
+    if let Some(ref scp) = active_evidence.scp_query {
+        write_evidence_json(&evidence_connectivity.join("scp-query.json"), scp)?;
     }
 
     // Phase 4: Event log collection
@@ -623,29 +627,59 @@ fn stage_live_capture_bundle(stdout: &str) -> Result<LiveCaptureBundle, crate::e
     let event_log_analysis = crate::dsregcmd::event_logs::collect_dsregcmd_event_logs();
     if let Some(ref analysis) = event_log_analysis {
         let evidence_event_logs = bundle_path.join("evidence").join("event-logs");
-        if fs::create_dir_all(&evidence_event_logs).is_ok() {
-            if let Ok(json) = serde_json::to_string_pretty(analysis) {
-                let _ = fs::write(evidence_event_logs.join("dsregcmd-events.json"), json);
-            }
-        }
+        fs::create_dir_all(&evidence_event_logs).map_err(|error| {
+            crate::error::AppError::Internal(format!(
+                "Failed to create the live capture's event-log evidence directory '{}': {}",
+                evidence_event_logs.display(),
+                error
+            ))
+        })?;
+        write_evidence_json(&evidence_event_logs.join("dsregcmd-events.json"), analysis)?;
     }
 
     // Phase 5: Scheduled task evidence (EnterpriseMgmt GUIDs)
     simulate_bundle_io_delay("capture-scheduled-task-evidence");
     let scheduled_task_evidence = collect_enterprise_mgmt_task_guids();
     let evidence_scheduled_tasks = bundle_path.join("evidence").join("scheduled-tasks");
-    if fs::create_dir_all(&evidence_scheduled_tasks).is_ok() {
-        if let Ok(json) = serde_json::to_string_pretty(&scheduled_task_evidence) {
-            let _ = fs::write(
-                evidence_scheduled_tasks.join("enterprise-mgmt-tasks.json"),
-                json,
-            );
-        }
-    }
+    fs::create_dir_all(&evidence_scheduled_tasks).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to create the live capture's scheduled-task evidence directory '{}': {}",
+            evidence_scheduled_tasks.display(),
+            error
+        ))
+    })?;
+    write_evidence_json(
+        &evidence_scheduled_tasks.join("enterprise-mgmt-tasks.json"),
+        &scheduled_task_evidence,
+    )?;
 
     Ok(LiveCaptureBundle {
         bundle_path,
         evidence_file_path,
+    })
+}
+
+/// Serialize and write one evidence value, propagating either failure so an
+/// incomplete capture is not reported as successful. The manifest write above
+/// already propagates its own failure.
+#[cfg(target_os = "windows")]
+fn write_evidence_json<T: serde::Serialize>(
+    path: &std::path::Path,
+    value: &T,
+) -> Result<(), crate::error::AppError> {
+    let json = serde_json::to_string_pretty(value).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to serialize the live capture evidence '{}': {}",
+            path.display(),
+            error
+        ))
+    })?;
+    fs::write(path, json).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to write the live capture evidence '{}': {}",
+            path.display(),
+            error
+        ))
     })
 }
 
@@ -1311,9 +1345,37 @@ extern "system" {
 
 #[cfg(test)]
 mod tests {
+    /// #760: a write that cannot succeed must report it, not return a bundle.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_evidence_write_that_fails_is_an_error_rather_than_a_quiet_bundle() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        // A directory where the file belongs: the write cannot succeed.
+        let occupied = directory.path().join("dsregcmd-events.json");
+        std::fs::create_dir(&occupied).expect("occupy the evidence path");
+
+        let error = write_evidence_json(&occupied, &serde_json::json!({ "a": 1 }))
+            .expect_err("writing over a directory must fail rather than be discarded");
+
+        let message = format!("{error}");
+        assert!(
+            message.contains("dsregcmd-events.json"),
+            "the error must name the file it could not write: {message}"
+        );
+        assert!(
+            message.contains("Failed to write the live capture evidence"),
+            "the error must say what failed: {message}"
+        );
+    }
+
     use super::analyze_dsregcmd;
     #[cfg(not(target_os = "windows"))]
     use super::capture_dsregcmd;
+    // The Windows-only test below drives this helper directly rather than
+    // through a capture, which is the point of it: the write has to fail
+    // without a live dsregcmd run to set one up.
+    #[cfg(target_os = "windows")]
+    use super::write_evidence_json;
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -1525,6 +1587,50 @@ mod tests {
         assert_eq!(super::simulated_bundle_io_stages_entered(), 1);
     }
 
+    /// #883: an unreadable Enrollments export is a coverage gap. It must not
+    /// surface as "zero enrollments" and trigger `enrollment-missing-on-joined`.
+    #[test]
+    fn an_unreadable_enrollments_export_does_not_raise_enrollment_missing_on_joined() {
+        let _env_guard = dsregcmd_test_env_lock()
+            .lock()
+            .expect("lock dsregcmd env guard");
+        let status = "\n AzureAdJoined : YES\n DomainJoined : NO\n TenantId : 11111111-2222-3333-4444-555555555555\n DeviceId : abcdefab-1111-2222-3333-abcdefabcdef\n";
+        let analyze = |export: &[u8]| {
+            let temp_dir = tempfile::tempdir().expect("create temp dir");
+            let registry_dir = temp_dir.path().join("evidence").join("registry");
+            std::fs::create_dir_all(&registry_dir).expect("create registry dir");
+            std::fs::write(registry_dir.join("enrollments.reg"), export).expect("write export");
+            let evidence =
+                super::load_bundle_evidence(temp_dir.path().to_str().expect("utf8 path"));
+            crate::dsregcmd::analyze_text_with_evidence(status, evidence, chrono::Utc::now())
+                .expect("analysis succeeds")
+        };
+        let missing = |result: &crate::dsregcmd::DsregcmdAnalysisResult| {
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "enrollment-missing-on-joined")
+        };
+
+        let unreadable = analyze(b"");
+        assert!(unreadable.enrollment_evidence.is_none());
+        assert!(!missing(&unreadable));
+
+        // A genuine header-only export with no enrollment subkeys is still
+        // negative evidence.
+        let genuine = analyze(
+            b"Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\r\n",
+        );
+        assert_eq!(
+            genuine
+                .enrollment_evidence
+                .as_ref()
+                .map(|e| e.enrollment_count),
+            Some(0)
+        );
+        assert!(missing(&genuine));
+    }
+
     #[test]
     fn simulated_stage_wait_fails_when_worker_exits_or_panics_before_entry() {
         for panics in [false, true] {
@@ -1638,6 +1744,86 @@ mod tests {
         assert!(
             result.event_log_analysis.is_some(),
             "expected event log analysis"
+        );
+    }
+
+    #[test]
+    fn bundle_analysis_links_event_log_entries_to_diagnostics_on_load() {
+        use crate::intune::apps::windows::ime::models::{
+            EventLogAnalysis, EventLogAnalysisSource, EventLogChannel, EventLogCorrelationKind,
+            EventLogEntry, EventLogSeverity,
+        };
+
+        let _env_guard = dsregcmd_test_env_lock()
+            .lock()
+            .expect("lock dsregcmd env guard");
+        let bundle = build_dsregcmd_bundle_fixture();
+
+        // The bundle file holds no links (no app path writes any); the analyzer builds them at load.
+        let entry = |id: u64, message: &str| EventLogEntry {
+            id,
+            channel: EventLogChannel::SystemLog,
+            channel_display: "System".to_string(),
+            provider: "Synthetic".to_string(),
+            event_id: 100,
+            severity: EventLogSeverity::Error,
+            timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            computer: None,
+            message: message.to_string(),
+            correlation_activity_id: None,
+            source_file: "System.evtx".to_string(),
+        };
+        let old_bundle_events = EventLogAnalysis {
+            source_kind: EventLogAnalysisSource::Bundle,
+            entries: vec![
+                entry(0, "Join pending, status 0x801c03f2."),
+                entry(1, "Longer code 0x801c03f21 must not match."),
+            ],
+            channel_summaries: Vec::new(),
+            correlation_links: Vec::new(),
+            parsed_file_count: 1,
+            total_entry_count: 2,
+            error_entry_count: 2,
+            warning_entry_count: 0,
+            timestamp_bounds: None,
+            live_query: None,
+        };
+        write_bundle_json(
+            &bundle
+                .path()
+                .join("evidence")
+                .join("event-logs")
+                .join("dsregcmd-events.json"),
+            &old_bundle_events,
+        );
+
+        let result = super::analyze_dsregcmd_blocking(
+            DSREGCMD_SAMPLE,
+            Some(bundle.path().to_string_lossy().as_ref()),
+        )
+        .expect("analyze dsregcmd bundle fixture");
+
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|d| d.id == "entra-sync-pending")
+            .expect("the sample's client error code fires entra-sync-pending");
+        assert_eq!(diagnostic.related_error_codes, vec!["0x801c03f2"]);
+
+        let links = &result
+            .event_log_analysis
+            .as_ref()
+            .expect("event log analysis loaded")
+            .correlation_links;
+        assert_eq!(links.len(), 1, "only the exact-code entry links: {links:?}");
+        assert_eq!(links[0].event_log_entry_id, 0);
+        assert_eq!(
+            links[0].linked_diagnostic_id.as_deref(),
+            Some("entra-sync-pending")
+        );
+        assert_eq!(
+            links[0].correlation_kind,
+            EventLogCorrelationKind::ErrorCodeMatch
         );
     }
 
