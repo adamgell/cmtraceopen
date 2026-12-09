@@ -92,7 +92,13 @@ export function useFileWatcher() {
       // batches do not restart these watches.
       if (!mergedSourceTails) return;
       const cleanups = Object.entries(mergedSourceTails).map(([path, tail]) =>
-        startSourceWatch(path, tail.formatDetected, tail.byteOffset, 0, tail.totalLines + 1),
+        startSourceWatch(
+          path,
+          tail.formatDetected,
+          tail.byteOffset,
+          tail.nextRecordId,
+          tail.totalLines + 1,
+        ),
       );
       return () => cleanups.forEach(cleanup => cleanup());
     }

@@ -29,6 +29,7 @@ export interface MergedSourceTail {
   formatDetected: LogFormat;
   byteOffset: number;
   totalLines: number;
+  nextRecordId: number;
 }
 
 export interface CorrelatedEntry {

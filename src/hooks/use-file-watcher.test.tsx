@@ -639,12 +639,40 @@ describe("merged tab live tailing", () => {
     return found;
   }
 
-  it("starts each source's tail where its tab snapshot left off", async () => {
+  it("continues each source record ID before allocating a merged display ID", async () => {
     seedMergedTab();
-    renderHook(() => useFileWatcher());
+    const agentSnapshot = getCachedTabSnapshot(AGENT);
+    if (!agentSnapshot) throw new Error("Agent snapshot is missing");
 
-    await waitFor(() => expect(startTailMock).toHaveBeenCalledWith(AGENT, "Timestamped", 100, 0, 2));
-    expect(startTailMock).toHaveBeenCalledWith(IME, "Timestamped", 100, 0, 3);
+    // Blank physical lines still advance the source cursor without creating records.
+    setCachedTabSnapshot(AGENT, { ...agentSnapshot, totalLines: 3 });
+    const emptyPath = "/logs/empty.log";
+    setCachedTabSnapshot(emptyPath, {
+      ...agentSnapshot,
+      entries: [],
+      totalLines: 2,
+      selectedSourceFilePath: emptyPath,
+    });
+    useLogStore.getState().createMergedTab([IME, AGENT, emptyPath]);
+    renderHook(() => useFileWatcher());
+    await waitFor(() => expect(eventMocks.tailListener).not.toBeNull());
+
+    const agentStart = startTailMock.mock.calls.find(([path]) => path === AGENT);
+    if (!agentStart) throw new Error("Agent watcher did not start");
+    expect.soft(agentStart).toEqual([AGENT, "Timestamped", 100, 1, 4]);
+    expect.soft(startTailMock).toHaveBeenCalledWith(IME, "Timestamped", 100, 2, 3);
+    expect(startTailMock).toHaveBeenCalledWith(emptyPath, "Timestamped", 100, 0, 3);
+
+    emit({
+      filePath: AGENT,
+      entries: [{ ...tailed(AGENT, agentStart[4], 3_000, "agent finished"), id: agentStart[3] }],
+    });
+
+    expect(entryWithMessage("agent finished")).toMatchObject({
+      id: 3,
+      sourceRecordId: 1,
+      lineNumber: 4,
+    });
   });
 
   it("keeps a stack-trace line under its record when it arrives in a later batch", async () => {
@@ -751,7 +779,7 @@ describe("merged tab live tailing", () => {
   it("leaves firewall sources as a snapshot and ignores their tail events", async () => {
     seedMergedTab({ firewallPaths: [AGENT] });
     renderHook(() => useFileWatcher());
-    await waitFor(() => expect(startTailMock).toHaveBeenCalledWith(IME, "Timestamped", 100, 0, 3));
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledWith(IME, "Timestamped", 100, 2, 3));
     await waitFor(() => expect(eventMocks.tailListener).not.toBeNull());
     expect(startTailMock.mock.calls.map((call) => call[0])).not.toContain(AGENT);
     const before = useLogStore.getState().entries;
