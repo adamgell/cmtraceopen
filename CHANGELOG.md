@@ -8,6 +8,15 @@ All notable changes to this project will be documented in this file.
 
 - Keep generic ISO timestamped logs with a lone stack frame in line-by-line parsing, so live tail can display an appended record without waiting for the next timestamped header.
 
+### Security
+
+- Removed Chrono from the Rust lockfile by limiting Tauri's serde_with dependency to its macros.
+- Updated the EVTX reader, ZIP archive reader, bundled SQLite library, and dependencies for cookies, JSON, and URLs to address security advisories.
+
+### Changed
+
+- Migrated first-party Rust timestamps to Jiff. Parser consumers using typed timestamps should update their imports and constructors.
+
 ## [1.6.3] - 2026-10-20
 
 ### Removed

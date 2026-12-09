@@ -61,9 +61,7 @@ pub fn parse_lines(lines: &[&str], file_path: &str) -> (Vec<LogEntry>, u32) {
             };
 
             // Parse timestamp: MM/DD/YYYY HH:MM:SS
-            let timestamp = chrono::NaiveDateTime::parse_from_str(ts_str, "%m/%d/%Y %H:%M:%S")
-                .ok()
-                .map(|dt| dt.and_utc().timestamp_millis());
+            let timestamp = crate::parser::parse_utc_millis("%m/%d/%Y %H:%M:%S", ts_str);
 
             let timestamp_display = Some(ts_str.to_string());
 
