@@ -4,9 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-### Fixed
+### Security
 
-- **Desktop webview IDs (#963):** Open log tabs, save Event Log filters and views, and start ESP diagnostics on supported webviews that only provide Web Crypto's random byte generator.
+- Removed Chrono from the Rust lockfile by limiting Tauri's serde_with dependency to its macros.
+- Updated the EVTX reader, ZIP archive reader, bundled SQLite library, and dependencies for cookies, JSON, and URLs to address security advisories.
+
+### Changed
+
+- Migrated first-party Rust timestamps to Jiff. Parser consumers using typed timestamps should update their imports and constructors.
 
 ## [1.6.3] - 2026-10-20
 
