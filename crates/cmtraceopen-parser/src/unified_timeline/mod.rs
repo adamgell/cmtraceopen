@@ -783,7 +783,7 @@ pub fn correlate_observations(
     type Relation = (String, String);
     let mut exact_candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut relation_keys: BTreeMap<Relation, BTreeSet<TimelineCorrelationKey>> = BTreeMap::new();
-    let mut fanout_gaps = BTreeSet::new();
+    let mut exact_fanout_gaps = BTreeSet::new();
     let mut relation_budget = MAX_CORRELATION_RELATIONS;
     for ((_, kind, value), ids) in &exact_groups {
         if ids.len() < 2 {
@@ -794,7 +794,7 @@ pub fn correlate_observations(
                 "exact {kind:?} identity group exceeds the {MAX_CORRELATION_GROUP_MEMBERS}-member correlation limit"
             );
             for id in ids {
-                fanout_gaps.insert((id.clone(), reason.clone()));
+                exact_fanout_gaps.insert((id.clone(), reason.clone()));
             }
             continue;
         }
@@ -802,7 +802,7 @@ pub fn correlate_observations(
             let reason =
                 format!("correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached");
             for id in ids {
-                fanout_gaps.insert((id.clone(), reason.clone()));
+                exact_fanout_gaps.insert((id.clone(), reason.clone()));
             }
             continue;
         }
@@ -811,7 +811,7 @@ pub fn correlate_observations(
             let reason =
                 format!("correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached");
             for id in ids {
-                fanout_gaps.insert((id.clone(), reason.clone()));
+                exact_fanout_gaps.insert((id.clone(), reason.clone()));
             }
             relation_budget = 0;
             continue;
@@ -853,13 +853,14 @@ pub fn correlate_observations(
             let reason =
                 format!("correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached");
             for id in ids {
-                fanout_gaps.insert((id, reason.clone()));
+                exact_fanout_gaps.insert((id, reason.clone()));
             }
         }
     }
 
     let mut candidate_relations: BTreeMap<Relation, BTreeSet<TimelineCorrelationKey>> =
         BTreeMap::new();
+    let mut secondary_fanout_gaps = BTreeSet::new();
     for ((machine, value), ids) in &secondary_groups {
         if ids.len() < 2 {
             continue;
@@ -869,7 +870,7 @@ pub fn correlate_observations(
                 "secondary identity group exceeds the {MAX_CORRELATION_GROUP_MEMBERS}-member correlation limit"
             );
             for id in ids {
-                fanout_gaps.insert((id.clone(), reason.clone()));
+                secondary_fanout_gaps.insert((id.clone(), reason.clone()));
             }
             continue;
         }
@@ -877,7 +878,7 @@ pub fn correlate_observations(
             let reason =
                 format!("correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached");
             for id in ids {
-                fanout_gaps.insert((id.clone(), reason.clone()));
+                secondary_fanout_gaps.insert((id.clone(), reason.clone()));
             }
             continue;
         }
@@ -915,11 +916,21 @@ pub fn correlate_observations(
             let reason =
                 format!("correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached");
             for id in ids {
-                fanout_gaps.insert((id, reason.clone()));
+                secondary_fanout_gaps.insert((id, reason.clone()));
             }
         }
     }
 
+    let mut limits_by_origin = BTreeMap::new();
+    for (exact, gaps) in [(true, &exact_fanout_gaps), (false, &secondary_fanout_gaps)] {
+        for (source, reason) in gaps {
+            limits_by_origin
+                .entry(source.as_str())
+                .or_insert((exact, reason.as_str()));
+        }
+    }
+
+    let mut output_gaps = BTreeSet::new();
     let mut edges = Vec::new();
     let mut candidate_output_budget = MAX_CORRELATION_CANDIDATE_BYTES;
     let mut edge_output_budget = MAX_CORRELATION_EDGE_BYTES;
@@ -950,7 +961,15 @@ pub fn correlate_observations(
             .filter(|candidate| *candidate != &left && *candidate != &right)
             .cloned()
             .collect();
-        let ambiguous = exact && !conflicting_candidates.is_empty();
+        let endpoint_limit = [left.as_str(), right.as_str()]
+            .into_iter()
+            .filter_map(|id| {
+                let &(exact_group, reason) = limits_by_origin.get(id)?;
+                Some((id, exact_group, reason))
+            })
+            .max_by_key(|&(_, exact_group, _)| exact_group);
+        let skipped_exact = endpoint_limit.is_some_and(|(_, exact_group, _)| exact_group);
+        let ambiguous = exact && (!conflicting_candidates.is_empty() || skipped_exact);
         let strength = if ambiguous {
             TimelineCorrelationStrength::Ambiguous
         } else if exact {
@@ -993,7 +1012,7 @@ pub fn correlate_observations(
         };
         let candidate_output_truncated = ambiguous && candidate_bytes > candidate_output_budget;
         if candidate_output_truncated {
-            fanout_gaps.insert((
+            output_gaps.insert((
                 CORRELATION_GAP_TRUNCATION_SOURCE.to_string(),
                 CORRELATION_CANDIDATE_BUDGET_REASON.to_string(),
             ));
@@ -1015,7 +1034,12 @@ pub fn correlate_observations(
             key_label(&key.kind),
             key_part(&key.value)
         );
-        let coverage_gap = if candidate_output_truncated {
+        let coverage_gap = if let Some((source, _, reason)) = endpoint_limit {
+            Some(TimelineCoverageGap {
+                source: source.to_string(),
+                reason: reason.to_string(),
+            })
+        } else if candidate_output_truncated {
             Some(TimelineCoverageGap {
                 source: left.clone(),
                 reason: CORRELATION_CANDIDATE_BUDGET_REASON.to_string(),
@@ -1069,7 +1093,7 @@ pub fn correlate_observations(
         let estimated_edge_bytes = edge_payload_bytes.saturating_mul(8);
         if estimated_edge_bytes > edge_output_budget {
             edge_output_truncated = true;
-            fanout_gaps.insert((
+            output_gaps.insert((
                 CORRELATION_GAP_TRUNCATION_SOURCE.to_string(),
                 CORRELATION_EDGE_BUDGET_REASON.to_string(),
             ));
@@ -1089,7 +1113,9 @@ pub fn correlate_observations(
         });
     }
 
-    let mut gap_set = fanout_gaps;
+    let mut gap_set = exact_fanout_gaps;
+    gap_set.extend(secondary_fanout_gaps);
+    gap_set.extend(output_gaps);
     for observation in ordered {
         gap_set.extend(
             observation
