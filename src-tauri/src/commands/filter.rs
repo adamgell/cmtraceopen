@@ -1,5 +1,7 @@
 use crate::models::log_entry::LogEntry;
-use cmtraceopen_parser::timestamp::{earlier_local_offset, epoch_millis, rfc3339_millis};
+use cmtraceopen_parser::timestamp::{
+    clock_has_leap_second, earlier_local_offset, epoch_millis, rfc3339_millis,
+};
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
@@ -202,10 +204,7 @@ fn parse_filter_timestamp_millis(value: &str) -> Result<i64, crate::error::AppEr
     ] {
         if let Ok(parsed) = DateTime::strptime(format, local_input) {
             // Jiff clamps :60 to :59 when parsing a local clock time.
-            let leap = local_input
-                .rsplit(':')
-                .next()
-                .is_some_and(|seconds| seconds.starts_with("60"));
+            let leap = clock_has_leap_second(local_input);
             return naive_to_local_millis(parsed)
                 .map(|millis| millis + if leap { 1000 } else { 0 })
                 .ok_or_else(|| invalid_timestamp_filter_value(value));
@@ -295,6 +294,13 @@ mod tests {
         let expected = 1_775_046_600_000;
 
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn audit_review_local_timestamp_filter_carries_a_padded_leap_second() {
+        let regular = parse_filter_timestamp_millis("12/31/2016 23:59:59.100").unwrap();
+        let leap = parse_filter_timestamp_millis("12/31/2016 23:59: 60.100").unwrap();
+        assert_eq!(leap, regular + 1000);
     }
 
     #[test]

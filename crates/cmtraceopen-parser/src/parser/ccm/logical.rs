@@ -644,7 +644,9 @@ fn local_earlier(naive: jiff::civil::DateTime) -> Option<jiff::Timestamp> {
 }
 
 fn parse_fallback_timestamp_utc(value: &str) -> Option<String> {
-    let naive = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S%.f", value).ok()?;
+    let parsing_text = crate::timestamp::truncate_fraction_to_nanoseconds(value);
+    let naive =
+        jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S%.f", parsing_text.as_ref()).ok()?;
     let instant = local_earlier(naive)?;
     if crate::parser::has_leap_second(value) {
         return Some(format!(
