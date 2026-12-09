@@ -268,6 +268,39 @@ describe("event-log live operations", () => {
     expect(after.tailCoverageGaps).toContain("System: earlier diagnostic");
   });
 
+  it.each([
+    ["negative sequence", { mode: "subscription", nextSequence: -1 }],
+    ["active unsupported mode", { mode: "unsupported", nextSequence: 0 }],
+  ])("rejects a tail restart with %s after denied Clear", async (_case, status) => {
+    await useEvtxStore.getState().startLiveTail();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_clear_channel") {
+        return { channel: args.channel, result: { status: "denied", detail: "Clear denied" } };
+      }
+      if (name === "evtx_start_tail" && args.channel === "Application") {
+        return {
+          requestId: args.requestId,
+          channel: args.channel,
+          active: true,
+          coverageGaps: [],
+          ...status,
+        };
+      }
+      return defaultInvoke(name, args);
+    });
+
+    const result = await useEvtxStore.getState().clearChannel("Application", true);
+    const after = useEvtxStore.getState();
+    await after.stopLiveTail();
+
+    expect(result).toEqual({ status: "denied", detail: "Clear denied" });
+    expect(after.tailChannels).toEqual(new Set(["System"]));
+    expect(after.tailCoverageGaps).toContain(
+      "Application: live tail unavailable (Command 'evtx_start_tail' returned an invalid response.)",
+    );
+  });
+
   it("keeps the channel controls disabled when the picker remounts during a clear", async () => {
     const pending = deferred<{ channel: string; result: { status: "denied"; detail: string } }>();
     const defaultInvoke = invoke.getMockImplementation()!;
@@ -298,6 +331,49 @@ describe("event-log live operations", () => {
     expect(clearSelectDisabled).toBe(true);
     expect(remounted.getByRole("button", { name: "Start live tail" })).not.toBeDisabled();
     expect(clearSelect).not.toBeDisabled();
+  });
+
+  it("rejects batches from an invalid tail while another channel is starting", async () => {
+    const systemStart = deferred<EvtxTailStatus>();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_start_tail") {
+        if (args.channel === "System") return systemStart.promise;
+        return { ...await defaultInvoke(name, args), nextSequence: -1 };
+      }
+      return defaultInvoke(name, args);
+    });
+
+    const startup = useEvtxStore.getState().startLiveTail();
+    const requestId = String(invoke.mock.calls.find(([name]) => name === "evtx_start_tail")?.[1].requestId);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "evtx_stop_tail", expect.objectContaining({ channel: "Application", requestId }),
+    ));
+    listeners.get("evtx-tail-batch")?.({
+      payload: {
+        requestId,
+        channel: "Application",
+        sequence: 0,
+        mode: "subscription",
+        records: [tailRecord(11)],
+        coverageGaps: [],
+      },
+    });
+    const recordsDuringStartup = useEvtxStore.getState().records;
+    systemStart.resolve({
+      requestId,
+      channel: "System",
+      mode: "polling",
+      active: true,
+      nextSequence: 0,
+      coverageGaps: [],
+    });
+    await startup;
+    const after = useEvtxStore.getState();
+    await after.stopLiveTail();
+
+    expect(recordsDuringStartup).toEqual([]);
+    expect(after.tailChannels).toEqual(new Set(["System"]));
   });
 
   it("waits for all live-tail starts before clearing a channel with an early batch", async () => {

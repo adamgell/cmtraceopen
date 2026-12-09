@@ -27,6 +27,8 @@ import type {
 import { EVTX_TIME_WINDOW_MS } from "./types";
 import {
   clearEventLogChannel,
+  InvalidCommandResponseError,
+  startEventLogTail,
   type EvtxClearStatusResult,
 } from "../../lib/commands";
 
@@ -414,6 +416,7 @@ function isLatestTailStop(outcome: TailStopOutcome): boolean {
 
 let requestGeneration = 0;
 let activeRequestId = "initial";
+let waitingForClearRequestId: string | null = null;
 let activeRefetchRequestId: string | null = null;
 let tailGeneration = 0;
 let activeTailRequestId: string | null = null;
@@ -515,6 +518,7 @@ function beginRequest(kind?: "refetch"): string {
   activeTailChannels = new Set<string>();
   activeTailModes.clear();
   activeRequestId = `event-log-${++requestGeneration}`;
+  waitingForClearRequestId = null;
   activeRefetchRequestId = kind === "refetch" ? activeRequestId : null;
   // A new request supersedes every stale tail cleanup represented above. Remove its old failure
   // records before clearing the gap-owner index, otherwise a later stop completion can retain
@@ -1152,6 +1156,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const requestId = beginRequest();
     const run = (async () => {
       const generation = get().loadGeneration + 1;
+      const remoteMachine = get().remoteMachine;
+      const pendingClear = get().clearingMachines.get(clearMachineKey(remoteMachine));
+      if (pendingClear) waitingForClearRequestId = requestId;
       captureSelectedRecord(get().records, get().selectedRecordId);
       invalidateAllStreamedRecords(requestId);
       set({
@@ -1170,10 +1177,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         get().filterLevels
       );
       try {
-        const remoteMachine = get().remoteMachine;
-        const pendingClear = get().clearingMachines.get(clearMachineKey(remoteMachine));
         if (pendingClear) {
           await pendingClear;
+          if (waitingForClearRequestId === requestId) waitingForClearRequestId = null;
           if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
         }
         const channels = remoteMachine
@@ -1428,6 +1434,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   queryChannels: async (channels, maxEvents) => {
     const generation = get().loadGeneration + 1;
     const requestId = beginRequest();
+    const remoteMachine = get().remoteMachine;
+    const pendingClear = get().clearingMachines.get(clearMachineKey(remoteMachine));
+    if (pendingClear) waitingForClearRequestId = requestId;
     captureSelectedRecord(get().records, get().selectedRecordId);
     set({
       isLoading: true,
@@ -1441,10 +1450,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       tailChannels: new Set<string>(),
       tailCoverageGaps: [],
     });
-    const remoteMachine = get().remoteMachine;
-    const pendingClear = get().clearingMachines.get(clearMachineKey(remoteMachine));
     if (pendingClear) {
       await pendingClear;
+      if (waitingForClearRequestId === requestId) waitingForClearRequestId = null;
       if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
     }
     const filterSnapshot = snapshotFilterInputs(
@@ -1627,6 +1635,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
   refreshLoadedChannels: async (mode?: typeof preserveSourceOpenError): Promise<void> => {
     const state = get();
+    if (pendingSourceOpenGeneration === state.loadGeneration) {
+      refreshBeforeLoad();
+      return;
+    }
     if (state.sourceMode === "live" && isEventLogSourceClearing(state)) return;
     const loaded = [...state.loadedChannels];
     if (loaded.length === 0) return;
@@ -1786,7 +1798,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       ),
       sourceMode: remoteRefreshFailed ? null : finalState.sourceMode,
       isLoading: false,
-      loadError: loadError ?? finalState.loadError,
+      loadError: mode === preserveSourceOpenError
+        ? finalState.loadError ?? loadError
+        : loadError ?? finalState.loadError,
       loadingChannel: null,
       loadingProgress: null,
       loadElapsedMs: performance.now() - startTime,
@@ -1820,7 +1834,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const statuses = await Promise.all(
       channels.map(async (channel) => {
         try {
-          const status = await invoke<EvtxTailStatus>("evtx_start_tail", {
+          const status = await startEventLogTail({
             channel,
             requestId,
             filter: buildServerFilter(
@@ -1838,6 +1852,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           return status;
         } catch (error) {
           resolveTailStart(requestId, channel);
+          if (isCurrentTailStart(requestId, sourceRequestId)) {
+            activeTailChannels.delete(channel);
+          }
+          if (error instanceof InvalidCommandResponseError) observeStaleTailStop(requestId, channel);
           const message = error instanceof Error ? error.message : String(error);
           return {
             requestId,
@@ -2139,7 +2157,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         let status: EvtxTailStatus | undefined;
         let gaps: string[];
         try {
-          status = await invoke<EvtxTailStatus>("evtx_start_tail", {
+          status = await startEventLogTail({
             channel,
             requestId,
             filter: buildServerFilter(state.timeWindow, state.filterEventIds, state.filterLevels),
@@ -2147,6 +2165,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           });
           gaps = status.coverageGaps;
         } catch (error) {
+          if (error instanceof InvalidCommandResponseError) observeStaleTailStop(requestId, channel);
           const message = error instanceof Error ? error.message : String(error);
           gaps = [`${channel}: live tail unavailable (${message})`];
         } finally {
@@ -2843,6 +2862,12 @@ export function resetStreamedRecords(channels: string[], requestId: string): voi
  */
 export async function cancelActiveLoad(): Promise<void> {
   if (!useEvtxStore.getState().isLoading) return;
+  if (waitingForClearRequestId === activeRequestId) {
+    automaticLoad = null;
+    beginRequest();
+    useEvtxStore.setState({ isLoading: false, loadingChannel: null, loadingProgress: null });
+    return;
+  }
   try {
     await invoke("evtx_cancel_channel_query", { requestId: activeRequestId });
   } catch (error) {

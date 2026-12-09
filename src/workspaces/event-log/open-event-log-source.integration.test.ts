@@ -11,7 +11,8 @@ const expandEventLogSources = vi.hoisted(() => vi.fn());
 const clearEventLogChannel = vi.hoisted(() => vi.fn());
 const invoke = vi.hoisted(() => vi.fn());
 
-vi.mock("../../lib/commands", () => ({
+vi.mock("../../lib/commands", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../lib/commands")>(),
   clearEventLogChannel,
   expandEventLogSources,
 }));
@@ -604,7 +605,31 @@ describe("source-open integration", () => {
     },
   );
 
-  it("keeps a failed source open visible while a clear delays the queued refresh", async () => {
+  it("defers manual Refresh while a folder source expands", async () => {
+    const folder = { kind: "folder", path: "/logs/new" } as const;
+    const nextManifest = manifest("/logs/new/Application.evtx");
+    const expansion = deferred<EventLogSourceManifest>();
+    useEvtxStore.setState({
+      sourceMode: "live",
+      loadedChannels: new Set(["Application"]),
+    });
+    expandEventLogSources.mockReturnValueOnce(expansion.promise);
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "evtx_parse_manifest") return parseResult(record("Application"));
+      throw new Error(`Unexpected command: ${command}`);
+    });
+
+    const open = openEventLogSource(folder);
+    await useEvtxStore.getState().refreshLoadedChannels();
+    expansion.resolve(nextManifest);
+    await open;
+
+    expect(invoke).not.toHaveBeenCalledWith("evtx_query_channels", expect.anything());
+    expect(invoke).toHaveBeenCalledWith("evtx_parse_manifest", { manifest: nextManifest });
+    expect(useEvtxStore.getState().sourceManifest).toEqual(nextManifest);
+  });
+
+  it.each(["success", "failure"] as const)("keeps a failed source open visible through queued refresh %s", async (outcome) => {
     const clearReply = deferred<EvtxClearResponse>();
     const expansion = deferred<EventLogSourceManifest>();
     const query = deferred<EvtxParseResult>();
@@ -643,22 +668,29 @@ describe("source-open integration", () => {
     expect(useEvtxStore.getState().isLoading).toBe(true);
     expect(useEvtxStore.getState().loadError).toBe(expansionError.message);
 
-    const { requestId } = invoke.mock.calls[0][1];
-    const completeStream = listeners.get("evtx-record-stream-complete");
-    if (!completeStream) throw new Error("Missing live query completion listener");
-    completeStream({
-      payload: { channel: "System", requestId, sequenceCount: 0, totalRecords: 0 },
-    });
-    query.resolve({
-      records: [],
-      channels: [systemChannel],
-      totalRecords: 0,
-      parseErrors: 0,
-      errorMessages: [],
-    });
+    if (outcome === "failure") {
+      query.reject(new Error("deferred refresh failed"));
+    } else {
+      const { requestId } = invoke.mock.calls[0][1];
+      const completeStream = listeners.get("evtx-record-stream-complete");
+      if (!completeStream) throw new Error("Missing live query completion listener");
+      completeStream({
+        payload: { channel: "System", requestId, sequenceCount: 0, totalRecords: 0 },
+      });
+      query.resolve({
+        records: [],
+        channels: [systemChannel],
+        totalRecords: 0,
+        parseErrors: 0,
+        errorMessages: [],
+      });
+    }
     await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
     const settled = useEvtxStore.getState();
-    expect(settled.loadedChannels).toEqual(new Set(["System"]));
+    expect(settled.loadedChannels).toEqual(new Set(outcome === "success" ? ["System"] : []));
+    if (outcome === "failure") {
+      expect(settled.coverageGaps).toContain("System: not read (deferred refresh failed)");
+    }
     expect(settled.records.some((event) => event.channel === "Application")).toBe(false);
     expect(settled.loadError).toBe(expansionError.message);
   });
