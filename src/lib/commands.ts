@@ -3371,7 +3371,7 @@ const COMMAND_DECODERS = {
   export_dsregcmd_shareable_bundle: (value, commandName) =>
     decodeRecordResponse<DsregcmdShareableBundle>(value, commandName, {
       bundlePath: (field) => typeof field === "string",
-      artifactCount: (field) => typeof field === "number",
+      artifactCount: isFiniteCommandNumber,
     }),
   load_dsregcmd_source: (value, commandName) =>
     decodeRecordResponse<DsregcmdResolvedSource>(value, commandName, {
