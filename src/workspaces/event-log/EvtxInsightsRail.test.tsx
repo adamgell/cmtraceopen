@@ -679,9 +679,16 @@ describe("EvtxInsightsRail filter actions", () => {
       expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
     });
 
-    it("counts a narrowing by a time range or a record scope as well as by a filter", () => {
-      render(<EvtxInsightsRail summary={SUMMARY} records={[loaded[1]]} scope={scopeOf(1, 4, 1)} />);
-      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+    it("uses the session's text log scope when a time range was applied", () => {
+      render(
+        <EvtxInsightsRail
+          summary={SUMMARY}
+          records={[loaded[1]]}
+          scope={{ ...scopeOf(1, 4, 1), textLogsTimeScoped: true }}
+        />,
+      );
+      expect(panelText()).toHaveTextContent("Scoped to 1 visible event");
+      expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
     });
 
     it("states no scope at all when it is given none, rather than counting the records it was handed", () => {

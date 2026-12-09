@@ -834,7 +834,13 @@ describe("EvtxFilterChips with the transient criteria", () => {
 
   it("carries the tooltips: the zone on the Time chip, and the scope's size on the Finding chip", () => {
     arm();
-    render(<EvtxFilterChips visibleCount={3} loadedCount={9} untimedHiddenCount={2} />);
+    render(
+      <EvtxFilterChips
+        visibleCount={3}
+        loadedCount={9}
+        untimedHiddenCount={{ events: 2, textLogLines: 0 }}
+      />,
+    );
     expect(screen.getByText(`Time: brushed 09:00${SEP}09:45`)).toHaveAttribute(
       "title",
       `Time: brushed 09:00${SEP}09:45 (UTC)\n2 events without a timestamp are hidden by this range`,
