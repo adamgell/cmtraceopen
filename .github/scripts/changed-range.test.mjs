@@ -128,6 +128,48 @@ test("a push with an ordinary base diffs only what that base changed", () => {
   );
 });
 
+test("a manual run on a branch checks changes from the default branch merge base", () => {
+  const { dir, root } = makeRepo();
+  writeFileSync(join(dir, "root.txt"), "root line without trailing space\n");
+  run("git", ["add", "root.txt"], dir);
+  run("git", ["commit", "-qm", "clean up the default branch"], dir);
+  const head = run("git", ["rev-parse", "HEAD"], dir).trim();
+  run("git", ["update-ref", "refs/remotes/origin/main", head], dir);
+  run("git", ["switch", "-q", "-c", "preview", root], dir);
+  writeFileSync(join(dir, "preview.txt"), "new trailing space   \n");
+  run("git", ["add", "."], dir);
+  run("git", ["commit", "-qm", "preview"], dir);
+
+  const range = selectedRange(dir, "workflow_dispatch", "", "");
+  assert.equal(range, `${head}...HEAD`);
+  assert.deepEqual(flaggedPaths(dir, range), ["preview.txt"]);
+});
+
+test("a manual run on the default branch checks its current commit", () => {
+  const { dir, head } = makeRepo();
+  writeFileSync(join(dir, "latest.txt"), "new trailing space   \n");
+  run("git", ["add", "."], dir);
+  run("git", ["commit", "-qm", "latest"], dir);
+  run("git", ["update-ref", "refs/remotes/origin/main", "HEAD"], dir);
+
+  const range = selectedRange(dir, "workflow_dispatch", "", "");
+  assert.equal(range, `${head}..HEAD`);
+  assert.deepEqual(flaggedPaths(dir, range), ["latest.txt"]);
+});
+
+test("a manual run without shared history checks the whole branch", () => {
+  const { dir, head } = makeRepo();
+  run("git", ["update-ref", "refs/remotes/origin/main", head], dir);
+  run("git", ["switch", "-q", "--orphan", "isolated"], dir);
+  writeFileSync(join(dir, "isolated.txt"), "new trailing space   \n");
+  run("git", ["add", "isolated.txt"], dir);
+  run("git", ["commit", "-qm", "isolated root"], dir);
+
+  const range = selectedRange(dir, "workflow_dispatch", "", "");
+  assert.equal(range, "--empty-tree");
+  assert.deepEqual(flaggedPaths(dir, range), ["isolated.txt"]);
+});
+
 test("a push with a root-commit base keeps that base rather than widening", () => {
   const { dir, root } = makeRepo();
 
