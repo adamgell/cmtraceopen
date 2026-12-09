@@ -2501,7 +2501,7 @@ describe("channel eligibility", () => {
 });
 
 describe("a live tail's lost events outlive the tail", () => {
-  const LOST = "System: live tail batch 12 was not received";
+  const LOST = { source: "System", kind: "tailDelivery" as const, reason: "live tail batch 12 was not received" };
   const UNAVAILABLE = "System: live tail unavailable (not supported)";
 
   beforeEach(() => {
@@ -2521,7 +2521,9 @@ describe("a live tail's lost events outlive the tail", () => {
       tailMode: "subscription",
       tailRequestId: "event-log-tail-1",
       tailChannels: new Set(["System"]),
-      tailCoverageGaps: [LOST, UNAVAILABLE],
+      tailCoverageGaps: [LOST],
+      tailNotices: [{ channel: "System", message: UNAVAILABLE }],
+      remoteMachine: null,
     });
   });
 
@@ -2534,32 +2536,64 @@ describe("a live tail's lost events outlive the tail", () => {
     expect(state.tailCoverageGaps).toEqual([]);
     // The records the tail delivered are still loaded, so the hole in them still shows. A tail that
     // merely could not start lost nothing and is not carried.
-    expect(state.coverageGaps).toContain(LOST);
-    expect(state.coverageGaps).not.toContain(UNAVAILABLE);
+    expect(state.coverageDetails).toContainEqual(LOST);
+    expect(state.tailNotices).toEqual([]);
     expect(state.records.map((record) => record.channel)).toContain("System");
   });
 
   it("drops it when that channel is loaded again, as it drops any other gap", async () => {
     invoke.mockResolvedValueOnce(result("Application", []));
     await useEvtxStore.getState().queryChannels(["Application"]);
-    expect(useEvtxStore.getState().coverageGaps).toContain(LOST);
+    expect(useEvtxStore.getState().coverageDetails).toContainEqual(LOST);
 
     invoke.mockResolvedValueOnce(result("System", []));
     await useEvtxStore.getState().queryChannels(["System"]);
 
-    expect(useEvtxStore.getState().coverageGaps).not.toContain(LOST);
+    expect(useEvtxStore.getState().coverageDetails).not.toContainEqual(LOST);
+  });
+
+  it("keeps the typed loss when local enumeration fails and the old records stay loaded", async () => {
+    invoke.mockRejectedValue(new Error("local enumeration unavailable"));
+
+    await useEvtxStore.getState().enumerateChannels();
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map((record) => record.channel)).toEqual(["System"]);
+    expect(state.coverageDetails).toContainEqual(LOST);
+    expect(state.loadError).toContain("local enumeration unavailable");
+  });
+
+  it("keeps the typed loss when a cancelled reread does not replace the old rows", async () => {
+    invoke.mockResolvedValueOnce({
+      ...result("System", []),
+      coverageGaps: [{
+        source: "System",
+        kind: "cancelled",
+        reason: "operator stopped the load",
+      }],
+    });
+
+    await useEvtxStore.getState().queryChannels(["System"]);
+
+    expect(useEvtxStore.getState().records.map((record) => record.channel)).toEqual(["System"]);
+    expect(useEvtxStore.getState().coverageDetails).toContainEqual(LOST);
   });
 });
 
 describe("a remote machine's tail loss", () => {
-  const LOST = "System: live tail batch 12 was not received";
+  const CHANNEL = "Microsoft-Windows-Sysmon/Operational";
+  const LOST = {
+    source: `SRV01/${CHANNEL}`,
+    kind: "tailDelivery" as const,
+    reason: "live tail batch 12 was not received",
+  };
 
   beforeEach(() => {
     invoke.mockReset();
     useEvtxStore.setState({
-      records: [streamedRecord("System", 1)],
+      records: [streamedRecord(CHANNEL, 1)],
       channels: [
-        { name: "System", eventCount: 1, sourceType: "live", enabledState: "enabled" },
+        { name: CHANNEL, eventCount: 1, sourceType: "live", enabledState: "enabled" },
         { name: "Application", eventCount: 0, sourceType: "live", enabledState: "enabled" },
       ],
       coverageGaps: [],
@@ -2567,11 +2601,11 @@ describe("a remote machine's tail loss", () => {
       sourceManifest: null,
       sourceMode: "live",
       remoteMachine: "SRV01",
-      loadedChannels: new Set(["System"]),
-      selectedChannels: new Set(["System"]),
+      loadedChannels: new Set([CHANNEL]),
+      selectedChannels: new Set([CHANNEL]),
       tailMode: "subscription",
       tailRequestId: "event-log-tail-1",
-      tailChannels: new Set(["System"]),
+      tailChannels: new Set([CHANNEL]),
       tailCoverageGaps: [LOST],
     });
   });
@@ -2581,47 +2615,38 @@ describe("a remote machine's tail loss", () => {
 
     await useEvtxStore.getState().queryChannels(["Application"]);
 
-    const { coverageGaps } = useEvtxStore.getState();
-    expect(coverageGaps).toContain(`SRV01/${LOST}`);
-    expect(coverageGaps).not.toContain(LOST);
+    expect(useEvtxStore.getState().coverageDetails).toEqual([LOST]);
   });
 
   it("drops it when that channel is loaded again", async () => {
     invoke.mockResolvedValueOnce(result("Application", []));
     await useEvtxStore.getState().queryChannels(["Application"]);
-    expect(useEvtxStore.getState().coverageGaps).toContain(`SRV01/${LOST}`);
+    expect(useEvtxStore.getState().coverageDetails).toContainEqual(LOST);
 
-    invoke.mockResolvedValueOnce(result("System", []));
-    await useEvtxStore.getState().queryChannels(["System"]);
+    invoke.mockResolvedValueOnce(result(CHANNEL, []));
+    await useEvtxStore.getState().queryChannels([CHANNEL]);
 
-    expect(useEvtxStore.getState().coverageGaps).toEqual([]);
+    expect(useEvtxStore.getState().coverageDetails).toEqual([]);
   });
 
   it("does not file a summary that names no channel under a machine", async () => {
-    useEvtxStore.setState({
-      tailCoverageGaps: ["<live tail coverage>: 40 additional live tail diagnostics were coalesced"],
-    });
+    const summary = {
+      source: "<live tail coverage>",
+      kind: "limitReached" as const,
+      reason: "40 additional live tail diagnostics were coalesced",
+    };
+    useEvtxStore.setState({ tailCoverageGaps: [summary] });
     invoke.mockResolvedValueOnce(result("Application", []));
 
     await useEvtxStore.getState().queryChannels(["Application"]);
 
-    expect(useEvtxStore.getState().coverageGaps).toEqual([
-      "<live tail coverage>: 40 additional live tail diagnostics were coalesced",
-    ]);
+    expect(useEvtxStore.getState().coverageDetails).toEqual([summary]);
   });
 
-  it("does not file a gap that is already qualified a second time", async () => {
-    useEvtxStore.setState({ tailCoverageGaps: [`SRV01/${LOST}`] });
-    invoke.mockResolvedValueOnce(result("Application", []));
-
-    await useEvtxStore.getState().queryChannels(["Application"]);
-
-    expect(useEvtxStore.getState().coverageGaps).toEqual([`SRV01/${LOST}`]);
-  });
 });
 
 describe("tail loss does not cross a switch of source", () => {
-  const LOST = "System: live tail batch 12 was not received";
+  const LOST = { source: "SRV01/System", kind: "tailDelivery" as const, reason: "live tail batch 12 was not received" };
 
   it("does not carry a remote machine's lost batch into the local view, even when enumeration fails", async () => {
     invoke.mockReset();
@@ -2647,6 +2672,7 @@ describe("tail loss does not cross a switch of source", () => {
     expect(state.remoteMachine).toBeNull();
     expect(state.loadError).toContain("RPC server is unavailable");
     expect(state.coverageGaps).toEqual([]);
+    expect(state.coverageDetails).toEqual([]);
     expect(state.tailCoverageGaps).toEqual([]);
   });
 });

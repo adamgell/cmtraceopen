@@ -91,6 +91,7 @@ export type EvtxCoverageGapKind =
   | "xml"
   | "provider"
   | "limit"
+  | "tailDelivery"
   | "cancelled";
 
 export type ProviderMessageStage = "openPublisherMetadata" | "formatMessage";
@@ -169,7 +170,8 @@ export interface EvtxTailStatus {
   mode: EvtxLiveMode;
   active: boolean;
   nextSequence: number;
-  coverageGaps: string[];
+  coverageGaps: EvtxCoverageGap[];
+  notice?: string;
 }
 
 export interface EvtxTailBatch {
@@ -178,7 +180,7 @@ export interface EvtxTailBatch {
   sequence: number;
   mode: EvtxLiveMode;
   records: EvtxRecord[];
-  coverageGaps: string[];
+  coverageGaps: EvtxCoverageGap[];
 }
 
 export type EvtxClearResult =

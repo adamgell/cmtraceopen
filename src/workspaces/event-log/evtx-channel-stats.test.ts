@@ -281,9 +281,31 @@ describe("buildChannelPaneModel", () => {
     expect(model.rows.get("Security")?.state).toBe("needsElevation");
   });
 
-  it("reports the live refusal text as needs elevation although the backend files it as a record gap", () => {
-    // `absorb_scan` turns every live scan gap into kind "record", the Windows error 5 and 1314
-    // refusals included, so the kind alone never says "denied" for a live channel.
+  it.each([
+    [null, "Security", "needsElevation"],
+    ["SRV01", "SRV01/Security", "accessDenied"],
+  ])("uses typed tail coverage to classify a localized refusal from %s", (machine, source, state) => {
+    const model = buildChannelPaneModel(
+      paneInput({
+        channels: [live("Security")],
+        remoteMachine: machine,
+        tailCoverage: [gap(source, "accessDenied", "Zugriff verweigert")],
+      }),
+    );
+    expect(model.rows.get("Security")?.state).toBe(state);
+  });
+
+  it("does not infer a refusal from the reason text of a record failure", () => {
+    const model = buildChannelPaneModel(
+      paneInput({
+        channels: [live("Security")],
+        coverageDetails: [gap("Security", "record", "render failed: access is denied")],
+      }),
+    );
+    expect(model.rows.get("Security")?.state).toBe("notRead");
+  });
+
+  it("reports typed refusals for both Windows errors as needing elevation", () => {
     for (const reason of [
       SECURITY_REFUSAL,
       "the Event Log service refused the channel query (Windows error 1314: A required privilege is not held by the client)",
@@ -291,7 +313,7 @@ describe("buildChannelPaneModel", () => {
       const model = buildChannelPaneModel(
         paneInput({
           channels: [live("Security")],
-          coverageDetails: [gap("Security", "record", reason)],
+          coverageDetails: [gap("Security", "accessDenied", reason)],
           legacyCoverage: [`Security: ${reason}`],
         }),
       );
@@ -304,7 +326,7 @@ describe("buildChannelPaneModel", () => {
       paneInput({
         remoteMachine: "SRV01",
         channels: [live("Security")],
-        legacyCoverage: [`SRV01/Security: ${SECURITY_REFUSAL}`],
+        coverageDetails: [gap("SRV01/Security", "accessDenied", SECURITY_REFUSAL)],
       }),
     );
     expect(model.rows.get("Security")?.state).toBe("accessDenied");
@@ -803,7 +825,7 @@ describe("what counts as acquired", () => {
 });
 
 describe("live tail gaps", () => {
-  const withTail = (tailCoverage: string[]) =>
+  const withTail = (tailCoverage: EvtxCoverageGap[]) =>
     buildChannelPaneModel(
       paneInput({
         channels: [live("System")],
@@ -814,33 +836,17 @@ describe("live tail gaps", () => {
     ).rows.get("System")?.state;
 
   it.each([
-    ["a batch that was not received", "System: live tail batch 12 was not received"],
-    ["a batch the backend could not deliver", "System: live tail batch 4 was not delivered (channel closed)"],
-    ["a subscription callback error", "System: subscription callback reported an error"],
-    [
-      "a stop that failed, after which the tail's check for missing batches never ran",
-      "System: live tail stop failed (channel not found)",
-    ],
-    [
-      "a gap carried by a tail batch's payload",
-      "System: 3 events could not be read and are missing from this view",
-    ],
-  ])("makes the row partial for %s", (_name, gapText) => {
-    expect(withTail([gapText])).toBe("partial");
+    ["tailDelivery", "live tail batch 12 was not received"],
+    ["tailDelivery", "live tail batch 4 was not delivered (channel closed)"],
+    ["tailDelivery", "subscription callback reported an error"],
+    ["tailDelivery", "live tail stop failed (channel not found)"],
+    ["record", "3 events could not be read and are missing from this view"],
+  ] as const)("makes the row partial for %s: %s", (kind, reason) => {
+    expect(withTail([gap("System", kind, reason)])).toBe("partial");
   });
 
-  it.each([
-    ["a tail that could not start", "System: live tail unavailable (not supported)"],
-    [
-      "a subscription that fell back to polling",
-      "System: EvtSubscribe unavailable; polling fallback is active (Windows error 87)",
-    ],
-    [
-      "a provider message that could not be formatted",
-      "System: provider message for Contoso could not be rendered at EvtFormatMessage (Windows error 15027); raw event data is shown instead",
-    ],
-  ])("leaves the row read for %s", (_name, gapText) => {
-    expect(withTail([gapText])).toBe("read");
+  it("leaves the row read when only a provider message could not be formatted", () => {
+    expect(withTail([gap("System", "provider", "raw event data is shown instead")])).toBe("read");
   });
 
   it("does not attribute a tail gap to another channel", () => {
@@ -849,7 +855,7 @@ describe("live tail gaps", () => {
         channels: [live("System"), live("Application")],
         loadedChannels: new Set(["System", "Application"]),
         records: [record("System", NOW - HOUR), record("Application", NOW - HOUR)],
-        tailCoverage: ["System: live tail batch 12 was not received"],
+        tailCoverage: [gap("System", "tailDelivery", "live tail batch 12 was not received")],
       }),
     );
     expect(model.rows.get("Application")?.state).toBe("read");
@@ -1448,7 +1454,7 @@ describe("what the header counts as unattributed", () => {
           "<coverage>: 4096 further coverage gaps were coalesced",
           "<live tail coverage>: 40 tail coverage gaps were coalesced",
         ],
-        tailCoverage: ["<live tail coverage>: 40 tail coverage gaps were coalesced"],
+        tailCoverage: [gap("<live tail coverage>", "limitReached", "40 tail coverage gaps were coalesced")],
       }),
     );
     expect(built.unattributed.count).toBe(2);

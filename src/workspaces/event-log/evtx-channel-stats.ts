@@ -207,28 +207,8 @@ interface ChannelGap {
   sourceIsPattern?: boolean;
 }
 
-/**
- * Kinds that mean the whole source could not be read. The rest leave part of a source readable.
- */
-const BLOCKING_KINDS: ReadonlySet<EvtxCoverageGapKind> = new Set([
-  "accessDenied",
-  "missing",
-  "unsupported",
-  "file",
-  "invalidPattern",
-]);
-
-/**
- * The backend files a live refusal as kind "record" (`absorb_scan` in commands.rs), not as
- * accessDenied, so for a live channel the reason is the only place the refusal is named. These are
- * the exact phrases `describe_query_status` in live.rs writes for Windows error 5 ("Access is
- * denied") and 1314 ("A required privilege is not held by the client"). A follow-up should let
- * the backend send accessDenied for both.
- */
-const DENIED_REASON = /\baccess (?:is )?denied\b|\bprivilege is not held\b/i;
-
 function isDenied(gap: ChannelGap): boolean {
-  return gap.kind === "accessDenied" || DENIED_REASON.test(gap.reason);
+  return gap.kind === "accessDenied";
 }
 
 /**
@@ -242,11 +222,6 @@ const COMPLETE_DESPITE_KINDS: ReadonlySet<EvtxCoverageGapKind> = new Set(["provi
 
 function isIncomplete(gap: ChannelGap): boolean {
   return gap.kind === null || !COMPLETE_DESPITE_KINDS.has(gap.kind);
-}
-
-function isBlocking(gap: ChannelGap): boolean {
-  if (gap.kind === null) return /\bnot read\b/i.test(gap.reason) || isDenied(gap);
-  return BLOCKING_KINDS.has(gap.kind) || isDenied(gap);
 }
 
 /**
@@ -356,8 +331,8 @@ export interface ChannelPaneInput {
   manifestCoverage: readonly EventLogSourceCoverage[];
   /** The legacy gap strings (`coverageGaps`); a thrown query leaves nothing else. */
   legacyCoverage: readonly string[];
-  /** The live tail's gap strings (`tailCoverageGaps`); only those that mean lost events count. */
-  tailCoverage: readonly string[];
+  /** The live tail's typed coverage (`tailCoverageGaps`); only those that mean lost events count. */
+  tailCoverage: readonly EvtxCoverageGap[];
   /** The archive members the open reported (`archiveMembers`): which text members are not channels. */
   archiveMembers: readonly Pick<EvtxArchiveMember, "path" | "kind">[];
   /** True when the service reports the channel as switched off. */
@@ -439,7 +414,6 @@ function classify(
   if (switchedOff && !acquired) return "disabled";
   const kept = stats.total > 0;
   if (!kept && gaps.some(isDenied)) return remote ? "accessDenied" : "needsElevation";
-  if (!kept && gaps.some(isBlocking)) return "notRead";
   // A gap with nothing kept is a channel that could not be read, however it was acquired: zero
   // here is not a count of events but the absence of any.
   if (gaps.length > 0) return kept ? "partial" : "notRead";
@@ -448,25 +422,6 @@ function classify(
 
 function distinctReasons(gaps: readonly ChannelGap[]): string[] {
   return [...new Set(gaps.map((gap) => gap.reason.trim()).filter(Boolean))].slice(0, MAX_REASONS);
-}
-
-/**
- * Live tail gaps that do not mean an event was lost. A tail that could not start, a subscription
- * that fell back to polling, and a provider message that could not be formatted all leave every
- * event delivered so far intact. Everything else a tail reports (a batch that was not received or
- * delivered, a callback error, a poll that could not read events, and a stop that failed, after
- * which the tail's own check for missing batches never ran) says events may be missing, and an
- * unrecognized gap is treated that way too.
- */
-const NEUTRAL_TAIL_GAP =
-  /\blive tail unavailable\b|polling fallback is active|raw event data is shown instead|provider database lookup failed/i;
-
-/**
- * True when a live tail gap string says events may be missing. The store uses it to keep such a gap
- * as long as the records it qualifies stay loaded, after the tail's own list is reset.
- */
-export function isLossShapedTailGap(text: string): boolean {
-  return !NEUTRAL_TAIL_GAP.test(legacyGap(text).reason);
 }
 
 function filePathOf(channel: EvtxChannelInfo): string | null {
@@ -530,6 +485,7 @@ export function buildChannelPaneModel(input: ChannelPaneInput): ChannelPaneModel
 
   const structured: EvtxCoverageGap[] = [
     ...input.coverageDetails,
+    ...input.tailCoverage,
     ...input.manifestCoverage.map(({ path, ...gap }) => ({ source: path, ...gap })),
   ];
   // A legacy string repeats a structured gap; it counts only when nothing structured says the same,
@@ -542,7 +498,6 @@ export function buildChannelPaneModel(input: ChannelPaneInput): ChannelPaneModel
       .filter((message) => !formattedGaps.has(message.trim()))
       .map(legacyGap)
       .filter((gap) => !structuredKeys.has(twinKey(gap))),
-    ...input.tailCoverage.map(legacyGap).filter((gap) => !NEUTRAL_TAIL_GAP.test(gap.reason)),
   ].filter(isIncomplete);
   // Pattern diagnostics belong to the selection even when a concrete path
   // has the same spelling. Keep them out of the row index and stray rows.

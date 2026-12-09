@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { deferred } from "../../test-utils/deferred";
-import type { EvtxRecord } from "./types";
+import type { EvtxCoverageGap, EvtxRecord, EvtxTailStatus } from "./types";
 
 const invoke = vi.hoisted(() => vi.fn());
 const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
@@ -50,6 +50,10 @@ function confirmChannelClear(channel = "Application") {
   return { channelSelect, clearButton };
 }
 
+function deliveryGap(source: string, reason: string): EvtxCoverageGap {
+  return { source, kind: "tailDelivery", reason };
+}
+
 describe("event-log live operations", () => {
   beforeEach(() => {
     invoke.mockReset();
@@ -66,7 +70,9 @@ describe("event-log live operations", () => {
       selectedChannels: new Set(["Application", "System"]),
       selectedRecordId: null,
       coverageGaps: [],
+      coverageDetails: [],
       tailCoverageGaps: [],
+      tailNotices: [],
       tailMode: null,
       tailRequestId: null,
       tailChannels: new Set<string>(),
@@ -134,13 +140,13 @@ describe("event-log live operations", () => {
   it("removes cleared channel tail gaps without hiding other-channel gaps", async () => {
     await useEvtxStore.getState().startLiveTail();
     useEvtxStore.setState({
-      tailCoverageGaps: ["Application: stale gap", "System: keep gap"],
+      tailCoverageGaps: [deliveryGap("Application", "stale gap"), deliveryGap("System", "keep gap")],
     });
 
     const result = await useEvtxStore.getState().clearChannel("Application", true);
 
     expect(result).toEqual({ status: "cleared" });
-    expect(useEvtxStore.getState().tailCoverageGaps).toEqual(["System: keep gap"]);
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual([deliveryGap("System", "keep gap")]);
   });
 
 
@@ -220,9 +226,7 @@ describe("event-log live operations", () => {
     await useEvtxStore.getState().startLiveTail();
     await useEvtxStore.getState().stopLiveTail();
 
-    expect(useEvtxStore.getState().tailCoverageGaps).toContain(
-      "Application: live tail stop failed (tail registry is unavailable)"
-    );
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(deliveryGap("Application", "live tail stop failed (tail registry is unavailable)"));
   });
 
   it("does not apply a stale stop rejection to a newer request", async () => {
@@ -259,9 +263,7 @@ describe("event-log live operations", () => {
     rejectStops.get(staleRequestId)?.(new Error("stale tail registry failure"));
     await staleStop;
 
-    expect(useEvtxStore.getState().tailCoverageGaps).toContain(
-      "Application: live tail stop failed (stale tail registry failure)"
-    );
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(deliveryGap("Application", "live tail stop failed (stale tail registry failure)"));
   });
   it("does not let stale stop recovery clear a current same-message failure", async () => {
     useEvtxStore.setState({
@@ -332,9 +334,7 @@ describe("event-log live operations", () => {
 
     staleReject(new Error("same failure"));
     await waitFor(() =>
-      expect(useEvtxStore.getState().tailCoverageGaps).toContain(
-        "Application: live tail stop failed (same failure)"
-      )
+      expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(deliveryGap("Application", "live tail stop failed (same failure)"))
     );
 
     const nextTail = useEvtxStore.getState().startLiveTail();
@@ -346,9 +346,7 @@ describe("event-log live operations", () => {
     currentReject(new Error("same failure"));
     await stopCurrent;
 
-    expect(useEvtxStore.getState().tailCoverageGaps).toContain(
-      "Application: live tail stop failed (same failure)"
-    );
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(deliveryGap("Application", "live tail stop failed (same failure)"));
 
     retryResolve({
       requestId: staleTailRequestId,
@@ -360,9 +358,7 @@ describe("event-log live operations", () => {
     });
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-    expect(useEvtxStore.getState().tailCoverageGaps).toContain(
-      "Application: live tail stop failed (same failure)"
-    );
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(deliveryGap("Application", "live tail stop failed (same failure)"));
 
     listeners.get("evtx-record-stream-complete")?.({
       payload: {
@@ -384,6 +380,7 @@ describe("event-log live operations", () => {
 
   it("retains a failed channel stop for retry", async () => {
     useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
+    const retryError = "Application's first stop attempt failed";
     let failStop = true;
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
       if (name === "evtx_start_tail") {
@@ -397,7 +394,7 @@ describe("event-log live operations", () => {
         };
       }
       if (name === "evtx_stop_tail" && failStop) {
-        throw new Error("tail registry is unavailable");
+        throw new Error(retryError);
       }
       if (name === "evtx_stop_tail") {
         return {
@@ -418,13 +415,13 @@ describe("event-log live operations", () => {
 
     expect(useEvtxStore.getState().tailRequestId).toBe(requestId);
     expect(useEvtxStore.getState().tailChannels).toEqual(new Set(["Application"]));
-    expect(useEvtxStore.getState().tailCoverageGaps).toContain(
-      "Application: live tail stop failed (tail registry is unavailable)"
-    );
+    const failure = deliveryGap("Application", `live tail stop failed (${retryError})`);
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(failure);
 
     failStop = false;
     await useEvtxStore.getState().stopLiveTail();
     expect(useEvtxStore.getState().tailRequestId).toBeNull();
+    expect(useEvtxStore.getState().tailCoverageGaps).not.toContainEqual(failure);
   });
 
   it("does not clear a channel when stopping its live tail fails", async () => {
@@ -460,9 +457,7 @@ describe("event-log live operations", () => {
     expect(invoke).not.toHaveBeenCalledWith("evtx_clear_channel", expect.anything());
     expect(useEvtxStore.getState().tailRequestId).toBe(requestId);
     expect(useEvtxStore.getState().tailChannels).toEqual(new Set(["Application"]));
-    expect(useEvtxStore.getState().tailCoverageGaps).toContain(
-      "Application: live tail stop failed (tail registry is unavailable)"
-    );
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(deliveryGap("Application", "live tail stop failed (tail registry is unavailable)"));
   });
   it("aborts a clear when its tail stop becomes stale", async () => {
     useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
@@ -674,12 +669,10 @@ describe("event-log live operations", () => {
       await waitFor(() => expect(useEvtxStore.getState().tailMode).not.toBeNull());
       expect(row()?.getAttribute("data-channel-state")).toBe("partial");
       // The carried copy is filed under the name the store's own filters match.
-      const carried = useEvtxStore
-        .getState()
-        .coverageGaps.filter((gap) => gap.includes("live tail batch 1 was not received"));
-      expect(carried).toEqual([
-        `${machine === null ? "" : `${machine}/`}Application: live tail batch 1 was not received`,
-      ]);
+      const applicationSource = machine === null ? "Application" : `${machine}/Application`;
+      const systemSource = machine === null ? "System" : `${machine}/System`;
+      const carried = useEvtxStore.getState().coverageDetails;
+      expect(carried).toContainEqual(deliveryGap(applicationSource, "live tail batch 1 was not received"));
 
       await act(async () => {
         await useEvtxStore.getState().clearChannel("Application", true);
@@ -687,10 +680,10 @@ describe("event-log live operations", () => {
       // Cleared: no stale reason survives for it, on the row or in the coverage. System was tailing
       // too and its own gap, filed the same way, is not Application's to lose.
       expect(
-        useEvtxStore.getState().coverageGaps.filter((gap) => gap.includes("Application")),
+        useEvtxStore.getState().coverageDetails.filter((gap) => gap.source === applicationSource),
       ).toEqual([]);
-      expect(useEvtxStore.getState().coverageGaps.join("\n")).toContain(
-        `${machine === null ? "" : `${machine}/`}System: live tail batch 0 was not received`,
+      expect(useEvtxStore.getState().coverageDetails).toContainEqual(
+        deliveryGap(systemSource, "live tail batch 0 was not received"),
       );
       // The pane's numbers follow a running tail through a 75 ms throttle, so the row settles.
       await waitFor(() => expect(row()?.getAttribute("data-channel-state")).toBe("notLoaded"));
@@ -703,9 +696,9 @@ describe("event-log live operations", () => {
     // earlier tails that no stop can ever reach (module state outlives a test).
     const stopFailure = (requestId: unknown, channel: unknown) =>
       `live tail ${String(channel)} for request ${String(requestId)} was not found`;
-    const startReply = (args: Record<string, unknown>) => ({
-      requestId: args.requestId,
-      channel: args.channel,
+    const startReply = (args: Record<string, unknown>): EvtxTailStatus => ({
+      requestId: String(args.requestId),
+      channel: String(args.channel),
       mode: "subscription",
       active: true,
       nextSequence: 0,
@@ -730,7 +723,81 @@ describe("event-log live operations", () => {
     const gapsOf = (requestId: string) =>
       useEvtxStore
         .getState()
-        .tailCoverageGaps.filter((gap) => gap.includes(`request ${requestId}`));
+        .tailCoverageGaps.filter((gap) => gap.reason.includes(`request ${requestId}`));
+
+    it.each([
+      ["System", true],
+      ["Application", false],
+    ] as const)("keeps final stop coverage only for retained data after loading %s", async (channel, retained) => {
+      useEvtxStore.setState({ loadedChannels: new Set(["Application"]), records: [tailRecord(1)] });
+      const finalStop = deferred<EvtxTailStatus>();
+      invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+        if (name === "evtx_start_tail") return startReply(args);
+        if (name === "evtx_stop_tail") return finalStop.promise;
+        if (name === "evtx_query_channels") return emptyRead(args);
+        return undefined;
+      });
+      await useEvtxStore.getState().startLiveTail();
+      const requestId = useEvtxStore.getState().tailRequestId!;
+      await useEvtxStore.getState().queryChannels([channel]);
+
+      const nativeGap = deliveryGap("Application", "live tail batch 0 was not delivered");
+      finalStop.resolve({
+        requestId,
+        channel: "Application",
+        mode: "subscription",
+        active: false,
+        nextSequence: 1,
+        coverageGaps: [nativeGap],
+      });
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const coverage = useEvtxStore.getState().coverageDetails;
+      if (retained) {
+        expect(coverage).toContainEqual(nativeGap);
+        expect(coverage).toContainEqual(deliveryGap("Application", "live tail batch 0 was not received"));
+      } else {
+        expect(coverage).toEqual([]);
+      }
+      expect(useEvtxStore.getState().records.map((record) => record.channel)).toContain("Application");
+    });
+
+    it("reuses a completed channel stop when a new load interrupts sibling stops", async () => {
+      useEvtxStore.setState({ records: [tailRecord(1)] });
+      const application = deferred<EvtxTailStatus>();
+      const system = deferred<EvtxTailStatus>();
+      const stoppedChannels: string[] = [];
+      let requestId = "";
+      invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+        if (name === "evtx_start_tail") return startReply(args);
+        if (name === "evtx_query_channels") return emptyRead(args);
+        if (name !== "evtx_stop_tail") return undefined;
+        if (args.requestId !== requestId) return { ...startReply(args), active: false };
+        const channel = String(args.channel);
+        const alreadyStopped = stoppedChannels.includes(channel);
+        stoppedChannels.push(channel);
+        if (alreadyStopped) throw new Error("worker already removed");
+        return channel === "Application" ? application.promise : system.promise;
+      });
+      await useEvtxStore.getState().startLiveTail();
+      requestId = useEvtxStore.getState().tailRequestId!;
+      const stopping = useEvtxStore.getState().stopLiveTail();
+      await waitFor(() => expect(stoppedChannels).toEqual(["Application", "System"]));
+
+      const gap = deliveryGap("Application", "one emitted batch was lost");
+      application.resolve({
+        ...startReply({ requestId, channel: "Application" }),
+        active: false,
+        coverageGaps: [gap],
+      });
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await useEvtxStore.getState().queryChannels(["Setup"]);
+      system.resolve({ ...startReply({ requestId, channel: "System" }), active: false });
+      await stopping;
+
+      await waitFor(() => expect(useEvtxStore.getState().coverageDetails).toContainEqual(gap));
+      expect(stoppedChannels).toEqual(["Application", "System"]);
+      expect(useEvtxStore.getState().tailCoverageGaps).toEqual([]);
+    });
 
     it("is logged, not written into a stable live view of the other machine", async () => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -960,8 +1027,8 @@ describe("event-log live operations", () => {
     });
   });
 
-  it("does not carry a gap that lost nothing across a restart", async () => {
-    useEvtxStore.setState({ tailCoverageGaps: ["Application: live tail unavailable (not supported)"] });
+  it("does not treat a failed startup notice as coverage on restart", async () => {
+    useEvtxStore.setState({ tailNotices: [{ channel: "Application", message: "Application: live tail unavailable (not supported)" }] });
 
     await useEvtxStore.getState().startLiveTail();
 
@@ -971,16 +1038,18 @@ describe("event-log live operations", () => {
   it("clears the carried gap when its channel is cleared", async () => {
     useEvtxStore.setState({
       records: [tailRecord(1)],
-      tailCoverageGaps: ["Application: live tail batch 4 was not received"],
+      tailCoverageGaps: [deliveryGap("Application", "live tail batch 4 was not received")],
     });
     await useEvtxStore.getState().startLiveTail();
-    expect(useEvtxStore.getState().coverageGaps).toContain(
-      "Application: live tail batch 4 was not received",
+    expect(useEvtxStore.getState().coverageDetails).toContainEqual(
+      deliveryGap("Application", "live tail batch 4 was not received"),
     );
 
     await useEvtxStore.getState().clearChannel("Application", true);
 
-    expect(useEvtxStore.getState().coverageGaps).toEqual([]);
+    expect(useEvtxStore.getState().coverageDetails).not.toContainEqual(
+      deliveryGap("Application", "live tail batch 4 was not received"),
+    );
   });
 
   it("accepts sequence zero after restarting the live tail with a fresh request", async () => {
@@ -1035,7 +1104,7 @@ describe("event-log live operations", () => {
           mode: "subscription",
           active: false,
           nextSequence: 2,
-          coverageGaps: ["Application: backend tail batch was not delivered"],
+          coverageGaps: [deliveryGap("Application", "backend tail batch was not delivered")],
         };
       }
       return undefined;
@@ -1056,12 +1125,47 @@ describe("event-log live operations", () => {
 
     await useEvtxStore.getState().stopLiveTail();
 
-    expect(useEvtxStore.getState().tailCoverageGaps).toContain(
-      "Application: live tail batch 1 was not received"
-    );
-    expect(useEvtxStore.getState().tailCoverageGaps).toContain(
-      "Application: backend tail batch was not delivered"
-    );
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(deliveryGap("Application", "live tail batch 1 was not received"));
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(deliveryGap("Application", "backend tail batch was not delivered"));
+  });
+
+  it.each([1, 2])("does not report a final batch received during %s stop requests as missing", async (stopCount) => {
+    useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = useEvtxStore.getState().tailRequestId!;
+    const handleBatch = listeners.get("evtx-tail-batch")!;
+    const emitBatch = (sequence: number) =>
+      handleBatch({
+        payload: {
+          requestId,
+          channel: "Application",
+          sequence,
+          mode: "subscription",
+          records: [tailRecord(sequence + 1)],
+          coverageGaps: [],
+        },
+      });
+    emitBatch(0);
+
+    const stopping = deferred<EvtxTailStatus>();
+    invoke.mockImplementation((name: string) => {
+      if (name === "evtx_stop_tail") return stopping.promise;
+      return Promise.resolve(undefined);
+    });
+    const stops = Array.from({ length: stopCount }, () => useEvtxStore.getState().stopLiveTail());
+    emitBatch(1);
+    stopping.resolve({
+      requestId,
+      channel: "Application",
+      mode: "subscription",
+      active: false,
+      nextSequence: 2,
+      coverageGaps: [],
+    });
+    await Promise.all(stops);
+
+    expect(useEvtxStore.getState().records.map((record) => record.eventRecordId)).toEqual([1, 2]);
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual([]);
   });
 
   it("keeps the selected record when an earlier tail row shifts numeric ids", async () => {
@@ -1126,9 +1230,7 @@ describe("event-log live operations", () => {
         coverageGaps: [],
       },
     });
-    expect(useEvtxStore.getState().tailCoverageGaps).toContain(
-      "Application: live tail batch 1 was not received"
-    );
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(deliveryGap("Application", "live tail batch 1 was not received"));
 
     useEvtxStore.getState().reset();
     handler!({

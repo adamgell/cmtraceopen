@@ -28,6 +28,7 @@ const COVERAGE_GAP_KINDS: Record<EvtxCoverageGapKind, true> = {
   xml: true,
   provider: true,
   limit: true,
+  tailDelivery: true,
   cancelled: true,
 };
 const ARCHIVE_MEMBER_KINDS = ["evtx", "text", "registry", "binary"] as const;
@@ -154,7 +155,7 @@ export function formatCoverageGap(gap: EvtxCoverageGap): string {
   return `${gap.source}${location}: ${gap.reason}`;
 }
 
-function coverageGapKey(gap: EvtxCoverageGap): string {
+export function coverageGapKey(gap: EvtxCoverageGap): string {
   const textRecordIdentity = parseU64Text(gap.eventRecordIdText);
   const recordIdentity =
     textRecordIdentity !== null
@@ -194,29 +195,6 @@ export function mergeStructuredCoverageGaps(
 
 const MAX_DIAGNOSIS_COVERAGE_GAPS = 256;
 
-function legacyGapKind(reason: string): EvtxCoverageGapKind {
-  const lower = reason.toLowerCase();
-  if (/(access denied|permission denied|\bdenied\b)/.test(lower)) return "accessDenied";
-  if (/(empty|no events?|no records?)/.test(lower)) return "empty";
-  if (/(malformed|invalid)/.test(lower)) return "invalidPattern";
-  if (/(unavailable|unsupported)/.test(lower)) return "unsupported";
-  if (
-    /\breader\s+stopped\s+at\s+\d[\d,]*\s+events?\b[\s,;:()-]*the\s+source\s+may\s+contain\s+more\b/.test(
-      lower
-    ) ||
-    /\bstopped\s+after\s+\d[\d,]*\s+events?\b[\s,;:()-]*the\s+channel\s+could\s+not\s+be\s+read\s+further\b/.test(
-      lower
-    ) ||
-    /(shortfall|not reached|not received|not delivered|delivery|limit|capped|truncat|maximum)/.test(
-      lower
-    )
-  ) {
-    return "limitReached";
-  }
-  if (/(missing|does not exist|not found)/.test(lower)) return "missing";
-  return "record";
-}
-
 function legacyCoverageGap(value: string, fallbackSource: string): EvtxCoverageGap {
   const message = value.trim();
   const separator = message.indexOf(": ");
@@ -224,7 +202,7 @@ function legacyCoverageGap(value: string, fallbackSource: string): EvtxCoverageG
   const reason = separator > 0 ? message.slice(separator + 2) : message;
   return {
     source: source || fallbackSource,
-    kind: legacyGapKind(reason),
+    kind: "record",
     reason,
   };
 }
@@ -232,16 +210,15 @@ function legacyCoverageGap(value: string, fallbackSource: string): EvtxCoverageG
 /**
  * Builds the bounded coverage contract sent to operational diagnosis.
  *
- * Structured parser and manifest gaps retain their exact kinds. Legacy stream strings are
- * classified into non-healthy kinds so delivery, shortfall, and unavailable states cannot be
- * mistaken for a complete source. The synthetic final gap makes the frontend bound explicit; the
+ * Structured parser, manifest, and tail gaps retain their exact kinds. String-only reports
+ * carry a generic record gap without inferring its cause. The final gap makes the frontend bound explicit; the
  * backend applies its own independent diagnosis bound after this conversion.
  */
 export function mergeDiagnosisCoverageGaps(
   coverageDetails: readonly EvtxCoverageGap[],
   manifestCoverage: readonly EventLogSourceCoverage[],
   legacyCoverageGaps: readonly string[],
-  tailCoverageGaps: readonly string[]
+  tailCoverageGaps: readonly EvtxCoverageGap[]
 ): EvtxCoverageGap[] {
   const typedManifestGaps: EvtxCoverageGap[] = manifestCoverage.map((gap) => ({
     source: gap.path,
@@ -250,17 +227,16 @@ export function mergeDiagnosisCoverageGaps(
     ...(gap.sourceIsPattern === true ? { sourceIsPattern: true } : {}),
   }));
   const formattedCoverageGaps = new Set(
-    [...coverageDetails, ...typedManifestGaps].map((gap) => formatCoverageGap(gap).trim())
+    [...coverageDetails, ...typedManifestGaps, ...tailCoverageGaps].map((gap) =>
+      formatCoverageGap(gap).trim()
+    )
   );
   const legacyGaps = legacyCoverageGaps
     .filter((gap) => !formattedCoverageGaps.has(gap.trim()))
     .map((gap) => legacyCoverageGap(gap, "event-log"));
-  const tailGaps = tailCoverageGaps
-    .filter((gap) => !formattedCoverageGaps.has(gap.trim()))
-    .map((gap) => legacyCoverageGap(gap, "live-tail"));
   const merged = mergeStructuredCoverageGaps(
     [],
-    [...coverageDetails, ...typedManifestGaps, ...legacyGaps, ...tailGaps]
+    [...coverageDetails, ...typedManifestGaps, ...legacyGaps, ...tailCoverageGaps]
   );
   if (merged.length <= MAX_DIAGNOSIS_COVERAGE_GAPS) return merged;
 

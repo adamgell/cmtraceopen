@@ -226,6 +226,7 @@ function resetPane(over: Record<string, unknown> = {}) {
     tailMode: null,
     tailChannels: new Set<string>(),
     tailCoverageGaps: [],
+    tailNotices: [],
     loadError: null,
     isLoading: false,
     ...over,
@@ -384,7 +385,7 @@ describe("the channel pane header and rows", () => {
   });
 
   it("does not let a tail gap change what was read", () => {
-    useEvtxStore.setState({ tailCoverageGaps: ["System: live tail unavailable (not supported)"] });
+    useEvtxStore.setState({ tailNotices: [{ channel: "System", message: "System: live tail unavailable (not supported)" }] });
     render(<ChannelPicker />);
     expect(paneRow("System")).toHaveAttribute("data-channel-state", "read");
   });
@@ -599,14 +600,11 @@ describe("channels that could not be read are coverage gaps", () => {
     expect(useEvtxStore.getState().selectedChannels.has("Security")).toBe(false);
   });
 
-  it("recognizes the live refusal the backend files as a record gap", () => {
-    const refusal =
-      "the Event Log service refused the channel query (Windows error 5: Access is denied)";
+  it("recognizes the typed refusal even when the reason is localized", () => {
     resetPane({
       channels: [channel("Security", "enabled"), channel("System", "enabled")],
       loadedChannels: new Set(["System"]),
-      coverageDetails: [gapRecord("Security", "record", refusal)],
-      coverageGaps: [`Security: ${refusal}`],
+      coverageDetails: [gapRecord("Security", "accessDenied", "Zugriff verweigert")],
     });
     render(<ChannelPicker />);
     expect(paneRow("Security")).toHaveTextContent("needs elevation");
@@ -617,9 +615,7 @@ describe("channels that could not be read are coverage gaps", () => {
     resetPane({
       remoteMachine: "SRV01",
       channels: [channel("Security", "enabled")],
-      coverageGaps: [
-        "SRV01/Security: the Event Log service refused the channel query (Windows error 5: Access is denied)",
-      ],
+      coverageDetails: [gapRecord("SRV01/Security", "accessDenied", "Zugriff verweigert")],
     });
     render(<ChannelPicker />);
     expect(paneRow("Security")).toHaveTextContent("access denied");
@@ -856,7 +852,7 @@ describe("gaps that reach no row", () => {
   it("counts a repeated gap once, and lists at most five reasons before 'and N more'", () => {
     useEvtxStore.setState({
       coverageGaps: Array.from({ length: 7 }, (_, i) => `Elsewhere${i}: not read (gone)`),
-      tailCoverageGaps: ["Elsewhere0: not read (gone)"],
+      tailCoverageGaps: [gapRecord("Elsewhere0", "tailDelivery", "not read (gone)")],
     });
     render(<ChannelPicker />);
     expect(screen.getByText("1 channel \u00B7 7 not attributed to a channel")).toBeInTheDocument();
@@ -942,7 +938,7 @@ describe("live tail gaps", () => {
     vi.useRealTimers();
   });
 
-  const tailing = (tailCoverageGaps: string[]) =>
+  const tailing = (tailCoverageGaps: EvtxCoverageGap[]) =>
     resetPane({
       channels: [channel("System", "enabled")],
       loadedChannels: new Set(["System"]),
@@ -953,19 +949,22 @@ describe("live tail gaps", () => {
     });
 
   it.each([
-    "System: live tail batch 12 was not received",
-    "System: subscription callback reported an error",
-    "System: 3 events could not be read and are missing from this view",
-  ])("marks the row partial for %s", (gapText) => {
-    tailing([gapText]);
+    ["tailDelivery", "live tail batch 12 was not received"],
+    ["tailDelivery", "subscription callback reported an error"],
+    ["record", "3 events could not be read and are missing from this view"],
+  ] as const)("marks the row partial for %s: %s", (kind, reason) => {
+    tailing([gapRecord("System", kind, reason)]);
     render(<ChannelPicker />);
     expect(paneRow("System")).toHaveAttribute("data-channel-state", "partial");
     expect(paneRow("System")).toHaveTextContent("partial");
-    expect(rowDescription("System")).toContain(gapText.replace("System: ", ""));
+    expect(rowDescription("System")).toContain(reason);
   });
 
-  it("leaves the row read for a tail that was unavailable, not one that lost events", () => {
-    tailing(["System: live tail unavailable (not supported)"]);
+  it("leaves the row read for a tail that was unavailable", () => {
+    tailing([]);
+    useEvtxStore.setState({
+      tailNotices: [{ channel: "System", message: "System: live tail unavailable (not supported)" }],
+    });
     render(<ChannelPicker />);
     expect(paneRow("System")).toHaveAttribute("data-channel-state", "read");
   });
@@ -1562,7 +1561,7 @@ describe("contrast of everything the pane renders", () => {
         evtxRecord("Microsoft-Windows-AAD/Operational", NOW - 3 * HOUR, "Error"),
       ],
       coverageDetails: [
-        gapRecord("Security", "record", refusal),
+        gapRecord("Security", "accessDenied", refusal),
         gapRecord("Application", "record", "record 7 could not be decoded"),
       ],
       tailMode: "subscription",

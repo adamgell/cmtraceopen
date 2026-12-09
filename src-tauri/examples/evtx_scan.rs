@@ -93,7 +93,7 @@ fn run(days: u64, only_channel: Option<String>, max_events: Option<u64>) {
         match live::query_channel_filtered(channel, &filter, &maps, &providers, max_events) {
             Ok(scan) => {
                 let records = scan.records;
-                gap_reports += scan.gaps.len() + scan.provider_gaps.len();
+                gap_reports += scan.gaps.reported_len() + scan.provider_gaps.len();
                 if !scan.gaps.is_empty() || !scan.provider_gaps.is_empty() {
                     channels_with_gaps += 1;
                 }

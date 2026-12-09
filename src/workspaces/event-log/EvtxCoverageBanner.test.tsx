@@ -13,6 +13,7 @@ describe("EvtxCoverageBanner archive provenance", () => {
       coverageGaps: [],
       coverageDetails: [],
       tailCoverageGaps: [],
+      tailNotices: [],
       archiveMembers: [],
     });
   });
@@ -75,5 +76,16 @@ describe("EvtxCoverageBanner archive provenance", () => {
       screen.getByText("<coverage gaps: 158 omitted by display limit>"),
     ).toBeInTheDocument();
     expect(screen.queryByText("source-257: coverage gap 257")).not.toBeInTheDocument();
+  });
+
+  it("shows polling fallback as a notice without counting a coverage gap", () => {
+    const message = "System: polling fallback is active";
+    useEvtxStore.setState({ tailNotices: [{ channel: "System", message }] });
+
+    render(<EvtxCoverageBanner />);
+
+    expect(screen.getByRole("status")).toHaveTextContent(message);
+    expect(screen.queryByRole("button", { name: "Hide" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("listitem")).not.toBeInTheDocument();
   });
 });

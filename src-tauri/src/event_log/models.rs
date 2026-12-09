@@ -21,6 +21,8 @@ pub enum EvtxCoverageGapKind {
     Xml,
     Provider,
     Limit,
+    /// Events from an active tail may be missing because delivery could not be completed.
+    TailDelivery,
     /// The operator stopped an in-flight live channel read. The records fetched before the stop
     /// are real and are shown; the rest of the channel was deliberately not read.
     Cancelled,
@@ -362,7 +364,10 @@ pub struct EvtxTailStatus {
     pub mode: EvtxLiveMode,
     pub active: bool,
     pub next_sequence: u64,
-    pub coverage_gaps: Vec<String>,
+    pub coverage_gaps: Vec<EvtxCoverageGap>,
+    /// A startup explanation that does not describe missing events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// Structured result for a destructive channel clear request.
@@ -392,7 +397,7 @@ pub struct EvtxTailBatch {
     pub sequence: u64,
     pub mode: EvtxLiveMode,
     pub records: Vec<EvtxRecord>,
-    pub coverage_gaps: Vec<String>,
+    pub coverage_gaps: Vec<EvtxCoverageGap>,
 }
 
 #[cfg(test)]

@@ -22,18 +22,19 @@ use super::event_node::{extract_event_data, extract_system_fields, parse_event_x
 use super::models::{
     ChannelEnabledState, ChannelSourceType, EvtxClearResult, EvtxClearStatus, EvtxTailStatus,
 };
-use super::models::{EvtxChannelInfo, EvtxCoverageGap, EvtxRecord};
+use super::models::{EvtxChannelInfo, EvtxCoverageGap, EvtxCoverageGapKind, EvtxRecord};
 // Only the Windows-only provider-message recovery path and its tests name this type, so it is
 // imported under the same gate: importing it unconditionally warns on macOS and Linux builds.
 #[cfg(any(target_os = "windows", test))]
 use super::models::EvtxField;
 #[cfg(any(target_os = "windows", test))]
-use super::models::{
-    EvtxCoverageGapKind, EvtxLiveMode, EvtxTailBatch, ProviderMessageCoverage, ProviderMessageStage,
-};
+use super::models::{EvtxLiveMode, EvtxTailBatch, ProviderMessageCoverage, ProviderMessageStage};
 #[cfg(any(target_os = "windows", test))]
 use super::parser::DescriptionOutcome;
 use super::provider_db::ProviderStore;
+use super::query_failure::ChannelQueryError;
+#[cfg(any(target_os = "windows", test))]
+use super::query_failure::{channel_failure_kind, is_access_refusal};
 #[cfg(target_os = "windows")]
 use cmtraceopen_parser::event_query::build_query;
 use cmtraceopen_parser::event_query::EventQueryFilter;
@@ -99,8 +100,8 @@ pub struct ChannelScan {
     /// Reporting the length instead would tell the frontend a fully read channel held no events,
     /// which is the same wrong answer as a channel that failed.
     pub delivered: usize,
-    /// Operator-facing explanations of what is missing. Empty means the channel was read whole.
-    pub gaps: Vec<String>,
+    /// What is missing and why. Empty means the channel was read whole.
+    pub gaps: LiveCoverage,
     /// Description failures for records that were still delivered successfully.
     pub provider_gaps: Vec<EvtxCoverageGap>,
     /// True when the read stopped because the operator cancelled the request. The records and
@@ -108,42 +109,54 @@ pub struct ChannelScan {
     pub cancelled: bool,
 }
 
+/// A read that stopped partway carries the channel identity and original failure reason.
 #[cfg(any(target_os = "windows", test))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct QueryPathStatus {
-    path: String,
-    status: u32,
+pub(super) fn stopped_read_gap(source: &str, failure: ChannelQueryError) -> EvtxCoverageGap {
+    let kind = failure.code.map_or(EvtxCoverageGapKind::Record, |code| {
+        channel_failure_kind(code, EvtxCoverageGapKind::Record)
+    });
+    EvtxCoverageGap::new(source, kind, failure.message)
 }
 
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum QueryStatusInspection {
+pub(super) struct QueryPathStatus {
+    pub(super) path: String,
+    pub(super) status: u32,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum QueryStatusInspection {
     Available(Vec<QueryPathStatus>),
     Unavailable { path: String, detail: String },
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn append_query_status_gaps(scan: &mut ChannelScan, inspection: &QueryStatusInspection) {
+pub(super) fn append_query_status_gaps(scan: &mut ChannelScan, inspection: &QueryStatusInspection) {
     match inspection {
         QueryStatusInspection::Available(statuses) => {
             for status in statuses.iter().filter(|status| status.status != 0) {
-                push_bounded_tail_coverage_gap(
-                    &mut scan.gaps,
+                scan.gaps.push(EvtxCoverageGap::new(
+                    &status.path,
+                    channel_failure_kind(status.status, EvtxCoverageGapKind::Record),
                     format!(
-                        "{}: the Event Log service {}",
-                        status.path,
+                        "the Event Log service {}",
                         describe_query_status(status.status)
                     ),
-                );
+                ));
             }
         }
+        // Not a refusal of the channel, whatever code the inspection failed with: the query ran,
+        // and only its per-path status could not be read back.
         QueryStatusInspection::Unavailable { path, detail } => {
-            push_bounded_tail_coverage_gap(
-                &mut scan.gaps,
+            scan.gaps.push(EvtxCoverageGap::new(
+                path,
+                EvtxCoverageGapKind::Record,
                 format!(
-                    "{path}: query status could not be inspected after EvtQuery; channel completeness is unknown ({detail})"
+                    "query status could not be inspected after EvtQuery; channel completeness is unknown ({detail})"
                 ),
-            );
+            ));
         }
     }
 }
@@ -263,7 +276,7 @@ fn decode_query_path_statuses(
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn decode_query_path_status_list(
+pub(super) fn decode_query_path_status_list(
     names: Vec<String>,
     statuses: Vec<u32>,
     coverage_channel: &str,
@@ -358,9 +371,21 @@ fn qualify_query_status_path(
         trimmed
     };
     match remote_machine {
-        Some(machine) if local_path.starts_with(&format!("{machine}/")) => local_path.to_string(),
-        Some(machine) if !local_path.contains('/') => format!("{machine}/{local_path}"),
+        Some(machine) => match local_path.split_once('/') {
+            Some((prefix, channel)) if prefix.eq_ignore_ascii_case(machine) => {
+                format!("{machine}/{channel}")
+            }
+            _ => format!("{machine}/{local_path}"),
+        },
         _ => local_path.to_string(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn live_channel_source(channel: &str, remote_machine: Option<&str>) -> String {
+    match remote_machine {
+        Some(machine) => format!("{machine}/{channel}"),
+        None => channel.to_string(),
     }
 }
 
@@ -402,9 +427,8 @@ struct TailDelivery {
 
 #[cfg(any(target_os = "windows", test))]
 impl TailDelivery {
-    fn into_pending_parts(self) -> (EvtxRecord, Vec<String>) {
-        let gaps = self.provider_gaps.iter().map(format_provider_gap).collect();
-        (self.record, gaps)
+    fn into_pending_parts(self) -> (EvtxRecord, Vec<EvtxCoverageGap>) {
+        (self.record, self.provider_gaps)
     }
 }
 
@@ -412,7 +436,7 @@ impl TailDelivery {
 #[derive(Debug)]
 struct PollingTailProjection {
     records: Vec<EvtxRecord>,
-    coverage_gaps: Vec<String>,
+    coverage_gaps: LiveCoverage,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -421,15 +445,23 @@ impl PollingTailProjection {
         self.records.is_empty() && self.coverage_gaps.is_empty()
     }
 
-    fn into_batch(self, request_id: &str, channel: &str, sequence: u64) -> EvtxTailBatch {
-        EvtxTailBatch {
-            request_id: request_id.to_string(),
-            channel: channel.to_string(),
-            sequence,
-            mode: EvtxLiveMode::Polling,
-            records: self.records,
-            coverage_gaps: self.coverage_gaps,
-        }
+    fn into_batch(
+        self,
+        request_id: &str,
+        channel: &str,
+        sequence: u64,
+    ) -> (EvtxTailBatch, LiveCoverage) {
+        (
+            EvtxTailBatch {
+                request_id: request_id.to_string(),
+                channel: channel.to_string(),
+                sequence,
+                mode: EvtxLiveMode::Polling,
+                records: self.records,
+                coverage_gaps: Vec::new(),
+            },
+            self.coverage_gaps,
+        )
     }
 }
 
@@ -515,10 +547,12 @@ fn project_polling_tail_scan(
     scan: ChannelScan,
     dedup: &mut ProviderGapDedup,
 ) -> PollingTailProjection {
+    // A tail batch carries its gaps as text. The scan's gaps are already bounded by the same rule,
+    // so they are taken as they are: bounding them again would reset the summary's count to 1.
     let mut coverage_gaps = scan.gaps;
     for gap in scan.provider_gaps {
         if dedup.keep(&gap) {
-            push_bounded_tail_coverage_gap(&mut coverage_gaps, format_provider_gap(&gap));
+            coverage_gaps.push(gap);
         }
     }
     PollingTailProjection {
@@ -696,7 +730,7 @@ fn remote_login(server: &mut [u16]) -> EVT_RPC_LOGIN {
 }
 
 #[cfg(target_os = "windows")]
-fn open_remote_session(machine: &str) -> Result<(OwnedEvtHandle, String), String> {
+fn open_remote_session(machine: &str) -> Result<(OwnedEvtHandle, String), ChannelQueryError> {
     let machine = normalize_remote_machine_name(machine)?;
     let mut server: Vec<u16> = machine.encode_utf16().chain(std::iter::once(0)).collect();
     let login = remote_login(&mut server);
@@ -709,7 +743,10 @@ fn open_remote_session(machine: &str) -> Result<(OwnedEvtHandle, String), String
         )
     }
     .map_err(|error| {
-        format_remote_error(&format!("cannot open remote session to {machine}"), &error)
+        channel_query_error(
+            &error,
+            format_remote_error(&format!("cannot open remote session to {machine}"), &error),
+        )
     })?;
     Ok((OwnedEvtHandle::new(session), machine))
 }
@@ -725,7 +762,7 @@ pub fn enumerate_channels() -> Result<Vec<EvtxChannelInfo>, String> {
 /// Enumerate channels from a remote computer using the current Windows credentials.
 #[cfg(target_os = "windows")]
 pub fn enumerate_remote_channels(machine: &str) -> Result<Vec<EvtxChannelInfo>, String> {
-    let (session, machine) = open_remote_session(machine)?;
+    let (session, machine) = open_remote_session(machine).map_err(|error| error.message)?;
     enumerate_channels_for_session(Some(session.raw()), ChannelSourceType::Remote { machine })
 }
 
@@ -861,7 +898,7 @@ pub fn query_channel(
     maps: &MapRegistry,
     providers: &std::sync::RwLock<ProviderStore>,
     max_events: Option<u64>,
-) -> Result<ChannelScan, String> {
+) -> Result<ChannelScan, ChannelQueryError> {
     query_channel_with_progress(channel, maps, providers, max_events, |_, _| {})
 }
 
@@ -876,7 +913,7 @@ pub fn query_channel_filtered(
     maps: &MapRegistry,
     providers: &std::sync::RwLock<ProviderStore>,
     max_events: Option<u64>,
-) -> Result<ChannelScan, String> {
+) -> Result<ChannelScan, ChannelQueryError> {
     query_channel_inner(
         channel,
         filter,
@@ -899,7 +936,7 @@ pub fn query_channel_with_progress(
     providers: &std::sync::RwLock<ProviderStore>,
     max_events: Option<u64>,
     on_progress: impl Fn(usize, Option<usize>),
-) -> Result<ChannelScan, String> {
+) -> Result<ChannelScan, ChannelQueryError> {
     query_channel_inner(
         channel,
         &EventQueryFilter::default(),
@@ -923,7 +960,7 @@ pub fn query_channel_filtered_with_progress(
     providers: &std::sync::RwLock<ProviderStore>,
     max_events: Option<u64>,
     on_progress: impl Fn(usize, Option<usize>),
-) -> Result<ChannelScan, String> {
+) -> Result<ChannelScan, ChannelQueryError> {
     query_channel_inner(
         channel,
         filter,
@@ -955,7 +992,7 @@ pub fn query_channel_streamed(
     is_cancelled: &AtomicBool,
     on_progress: impl Fn(usize, Option<usize>),
     on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
-) -> Result<ChannelScan, String> {
+) -> Result<ChannelScan, ChannelQueryError> {
     query_channel_inner(
         channel,
         filter,
@@ -983,7 +1020,7 @@ pub fn query_remote_channel_streamed(
     is_cancelled: &AtomicBool,
     on_progress: impl Fn(usize, Option<usize>),
     on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
-) -> Result<ChannelScan, String> {
+) -> Result<ChannelScan, ChannelQueryError> {
     let (session, machine) = open_remote_session(machine)?;
     let source_label = format!("Remote: {machine}");
     query_channel_inner(
@@ -1024,13 +1061,9 @@ fn query_channel_inner(
     is_cancelled: &AtomicBool,
     on_progress: impl Fn(usize, Option<usize>),
     mut on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
-) -> Result<ChannelScan, String> {
+) -> Result<ChannelScan, ChannelQueryError> {
     let remote = source_label.starts_with("Remote:");
-    let coverage_channel = if let Some(machine) = source_label.strip_prefix("Remote: ") {
-        format!("{machine}/{channel}")
-    } else {
-        channel.to_string()
-    };
+    let coverage_channel = live_channel_source(channel, source_label.strip_prefix("Remote: "));
     let limit = max_events.map(|n| n as usize).unwrap_or(usize::MAX);
     let channel_hstring = HSTRING::from(channel);
     // A filter that cannot be expressed is refused here rather than silently degraded to "*",
@@ -1049,7 +1082,12 @@ fn query_channel_inner(
             EvtQueryChannelPath.0 | EvtQueryReverseDirection.0 | EvtQueryTolerateQueryErrors.0,
         )
     }
-    .map_err(|e| format_source_error(&format!("EvtQuery({coverage_channel})"), &e, remote))?;
+    .map_err(|e| {
+        channel_query_error(
+            &e,
+            format_source_error(&format!("EvtQuery({coverage_channel})"), &e, remote),
+        )
+    })?;
     let query_handle = OwnedEvtHandle::new(query_handle);
     log::info!("event=evtx_live_query channel=\"{channel}\" limit={limit}");
 
@@ -1059,7 +1097,7 @@ fn query_channel_inner(
     let mut unrenderable = 0usize;
     let mut first_render_error = None;
     let mut message_failures = 0usize;
-    let mut gaps = Vec::new();
+    let mut gaps = LiveCoverage::default();
     let mut provider_gaps = Vec::new();
     let mut provider_gap_dedup = ProviderGapDedup::exact_scan();
     let mut batch = EVENT_FETCH_BATCH;
@@ -1123,14 +1161,19 @@ fn query_channel_inner(
                         win32_code(&error),
                         error.code().0 as u32
                     );
-                    push_bounded_tail_coverage_gap(
-                        &mut gaps,
-                        format!(
-                            "{coverage_channel}: stopped after {} events, the channel could not be read further ({})",
-                            produced,
-                            format_source_error("EvtNext", &error, remote),
+                    // A refusal partway through is still a refusal, so it reports as one; the
+                    // message keeps how much of the channel was read before it.
+                    gaps.push(stopped_read_gap(
+                        &coverage_channel,
+                        channel_query_error(
+                            &error,
+                            format!(
+                                "stopped after {} events, the channel could not be read further ({})",
+                                produced,
+                                format_source_error("EvtNext", &error, remote),
+                            ),
                         ),
-                    );
+                    ));
                     break;
                 }
             }
@@ -1267,23 +1310,24 @@ fn query_channel_inner(
         // Counted and reported rather than passed over. Events that never arrived look exactly like
         // evidence that the thing being investigated did not happen.
         log::warn!("event=evtx_live_query_gap channel=\"{channel}\" unparsable={unparsable}");
-        push_bounded_tail_coverage_gap(
-            &mut gaps,
-            format!(
-                "{coverage_channel}: {unparsable} events could not be read and are missing from this view"
-            ),
-        );
+        gaps.push(EvtxCoverageGap::new(
+            &coverage_channel,
+            EvtxCoverageGapKind::Record,
+            format!("{unparsable} events could not be read and are missing from this view"),
+        ));
     }
     if unrenderable > 0 {
         log::warn!("event=evtx_live_query_gap channel=\"{channel}\" unrenderable={unrenderable}");
-        push_bounded_tail_coverage_gap(
-            &mut gaps,
+        // Per-event failures counted together under the first one's text. One code does not
+        // describe them all, and the channel itself was read, so they stay record gaps.
+        gaps.push(EvtxCoverageGap::new(
+            &coverage_channel,
+            EvtxCoverageGapKind::Record,
             format!(
-                "{coverage_channel}: {unrenderable} events could not be rendered and are missing \
-                 from this view ({})",
+                "{unrenderable} events could not be rendered and are missing from this view ({})",
                 first_render_error.unwrap_or_else(|| "EvtRender failed".to_string())
             ),
-        );
+        ));
     }
     if message_failures > 0 {
         log::warn!(
@@ -1301,7 +1345,7 @@ fn query_channel_inner(
     log::info!(
         "event=evtx_live_query_done channel=\"{channel}\" records={} unparsable={unparsable} unrenderable={unrenderable} record_gaps={} provider_gaps={}",
         scan.records.len(),
-        scan.gaps.len(),
+        scan.gaps.reported_len(),
         scan.provider_gaps.len()
     );
     Ok(scan)
@@ -1315,47 +1359,77 @@ const SUBSCRIPTION_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(any(target_os = "windows", test))]
 const MAX_TAIL_COVERAGE_GAPS: usize = 256;
 
-#[cfg(any(target_os = "windows", test))]
-const TAIL_COVERAGE_SUMMARY_PREFIX: &str = "<live tail coverage>: ";
+/// Accumulates scan and tail coverage without losing its type or parsing a displayed summary.
+#[derive(Clone, Debug, Default)]
+pub struct LiveCoverage {
+    gaps: Vec<EvtxCoverageGap>,
+    omitted: usize,
+    omitted_event_coverage: bool,
+}
 
-#[cfg(any(target_os = "windows", test))]
-const TAIL_COVERAGE_SUMMARY_SUFFIX: &str = " additional live tail diagnostics were coalesced";
-
-#[cfg(any(target_os = "windows", test))]
-fn push_bounded_tail_coverage_gap(gaps: &mut Vec<String>, gap: String) {
-    if gaps.len() < MAX_TAIL_COVERAGE_GAPS - 1 {
-        gaps.push(gap);
-        return;
+impl LiveCoverage {
+    #[cfg(any(target_os = "windows", test))]
+    pub(super) fn push(&mut self, gap: EvtxCoverageGap) {
+        if self.gaps.len() < MAX_TAIL_COVERAGE_GAPS - 1 {
+            self.gaps.push(gap);
+        } else {
+            self.omitted = self.omitted.saturating_add(1);
+            self.omitted_event_coverage |= gap.kind != EvtxCoverageGapKind::Provider;
+        }
     }
-    if gaps.len() == MAX_TAIL_COVERAGE_GAPS - 1 {
-        gaps.push(format!(
-            "{TAIL_COVERAGE_SUMMARY_PREFIX}1{TAIL_COVERAGE_SUMMARY_SUFFIX}"
-        ));
-        return;
+
+    #[cfg(target_os = "windows")]
+    fn include_replayed(&mut self, pending: Self) {
+        if pending.is_empty() {
+            return;
+        }
+        self.include_distinct(pending.gaps);
+        self.omitted = self.omitted.saturating_add(pending.omitted);
+        self.omitted_event_coverage |= pending.omitted_event_coverage;
     }
 
-    let Some(summary) = gaps.last_mut() else {
-        return;
-    };
-    let Some(omitted) = summary
-        .strip_prefix(TAIL_COVERAGE_SUMMARY_PREFIX)
-        .and_then(|summary| summary.strip_suffix(TAIL_COVERAGE_SUMMARY_SUFFIX))
-        .and_then(|count| count.parse::<usize>().ok())
-    else {
-        *summary = format!("{TAIL_COVERAGE_SUMMARY_PREFIX}2{TAIL_COVERAGE_SUMMARY_SUFFIX}");
-        return;
-    };
-    *summary = format!(
-        "{TAIL_COVERAGE_SUMMARY_PREFIX}{}{TAIL_COVERAGE_SUMMARY_SUFFIX}",
-        omitted.saturating_add(1)
-    );
+    #[cfg(target_os = "windows")]
+    fn include_distinct(&mut self, incoming: impl IntoIterator<Item = EvtxCoverageGap>) {
+        for gap in std::mem::take(&mut self.gaps).into_iter().chain(incoming) {
+            if !self.gaps.contains(&gap) {
+                self.push(gap);
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.reported_len() == 0
+    }
+
+    pub fn reported_len(&self) -> usize {
+        self.gaps.len() + usize::from(self.omitted > 0)
+    }
+
+    pub fn into_gaps(mut self, source: &str) -> Vec<EvtxCoverageGap> {
+        if self.omitted > 0 {
+            let kind = if self.omitted_event_coverage {
+                EvtxCoverageGapKind::LimitReached
+            } else {
+                EvtxCoverageGapKind::Provider
+            };
+            self.gaps.push(EvtxCoverageGap::new(
+                source,
+                kind,
+                format!(
+                    "{} additional live tail diagnostics were coalesced",
+                    self.omitted
+                ),
+            ));
+        }
+        self.gaps
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]
 #[derive(Default)]
 struct PendingTailBatch {
     records: Vec<EvtxRecord>,
-    coverage_gaps: Vec<String>,
+    coverage_gaps: LiveCoverage,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1368,15 +1442,15 @@ impl PendingTailBatch {
         self.is_full()
     }
 
-    fn push_rendered(&mut self, record: EvtxRecord, gaps: Vec<String>) -> bool {
+    fn push_rendered(&mut self, record: EvtxRecord, gaps: Vec<EvtxCoverageGap>) -> bool {
         self.records.push(record);
         for gap in gaps {
-            push_bounded_tail_coverage_gap(&mut self.coverage_gaps, gap);
+            self.coverage_gaps.push(gap);
         }
         self.is_ready()
     }
 
-    fn take(&mut self) -> (Vec<EvtxRecord>, Vec<String>) {
+    fn take(&mut self) -> (Vec<EvtxRecord>, LiveCoverage) {
         (
             std::mem::take(&mut self.records),
             std::mem::take(&mut self.coverage_gaps),
@@ -1389,15 +1463,16 @@ struct TailBatcher {
     app: AppHandle,
     request_id: String,
     channel: String,
+    coverage_source: String,
     sequence: Arc<AtomicU64>,
-    coverage_gaps: Arc<Mutex<Vec<String>>>,
+    coverage_gaps: Arc<Mutex<LiveCoverage>>,
     pending: Mutex<PendingTailBatch>,
     emission: Mutex<()>,
 }
 
 #[cfg(target_os = "windows")]
 impl TailBatcher {
-    fn push_rendered(&self, record: EvtxRecord, gaps: Vec<String>) {
+    fn push_rendered(&self, record: EvtxRecord, gaps: Vec<EvtxCoverageGap>) {
         loop {
             let mut pending = self
                 .pending
@@ -1417,12 +1492,14 @@ impl TailBatcher {
         }
     }
 
-    fn push_gap(&self, gap: String) {
+    fn push_gap(&self, kind: EvtxCoverageGapKind, reason: String) {
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        push_bounded_tail_coverage_gap(&mut pending.coverage_gaps, gap);
+        pending
+            .coverage_gaps
+            .push(EvtxCoverageGap::new(&self.coverage_source, kind, reason));
     }
 
     fn flush(&self) {
@@ -1454,8 +1531,10 @@ impl TailBatcher {
                 sequence,
                 mode: EvtxLiveMode::Subscription,
                 records,
-                coverage_gaps: gaps,
+                coverage_gaps: Vec::new(),
             },
+            gaps,
+            &self.coverage_source,
         );
     }
 }
@@ -1492,10 +1571,11 @@ struct TailContext {
 struct ActiveTail {
     request_id: String,
     channel: String,
+    coverage_source: String,
     mode: EvtxLiveMode,
     stop: Arc<AtomicBool>,
     sequence: Arc<AtomicU64>,
-    coverage_gaps: Arc<Mutex<Vec<String>>>,
+    coverage_gaps: Arc<Mutex<LiveCoverage>>,
     subscription: Option<OwnedEvtHandle>,
     context: Option<Box<TailContext>>,
     session: Option<OwnedEvtHandle>,
@@ -1530,57 +1610,59 @@ fn active_tails() -> &'static Mutex<HashMap<String, ActiveTail>> {
     &ACTIVE_TAILS
 }
 #[cfg(target_os = "windows")]
-fn merge_tail_coverage_gaps(stored: &Mutex<Vec<String>>, gaps: &mut Vec<String>) {
-    let pending = stored
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for gap in pending.iter() {
-        if !gaps.iter().any(|existing| existing == gap) {
-            push_bounded_tail_coverage_gap(gaps, gap.clone());
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn remember_tail_coverage_gaps(stored: &Mutex<Vec<String>>, gaps: &[String]) {
-    let mut pending = stored
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for gap in gaps {
-        if !pending.iter().any(|existing| existing == gap) {
-            push_bounded_tail_coverage_gap(&mut pending, gap.clone());
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn clear_tail_coverage_gaps(stored: &Mutex<Vec<String>>) {
-    stored
+fn has_pending_tail_coverage(stored: &Mutex<LiveCoverage>) -> bool {
+    !stored
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
+        .is_empty()
 }
 
 #[cfg(target_os = "windows")]
-fn emit_tail_event(app: &AppHandle, stored_gaps: &Mutex<Vec<String>>, mut batch: EvtxTailBatch) {
-    merge_tail_coverage_gaps(stored_gaps, &mut batch.coverage_gaps);
-    let sequence = batch.sequence;
-    let channel = batch.channel.clone();
-    let delivered_gaps = batch.coverage_gaps.clone();
-    if let Err(error) = app.emit("evtx-tail-batch", batch) {
-        remember_tail_coverage_gaps(stored_gaps, &delivered_gaps);
-        let delivery_gap =
-            format!("{channel}: live tail batch {sequence} was not delivered ({error})");
-        remember_tail_coverage_gaps(stored_gaps, &[delivery_gap]);
+fn deliver_tail_batch<E: std::fmt::Display>(
+    stored_gaps: &Mutex<LiveCoverage>,
+    mut batch: EvtxTailBatch,
+    mut coverage: LiveCoverage,
+    source: &str,
+    emit: impl FnOnce(&EvtxTailBatch) -> Result<(), E>,
+) {
+    // Subscription flushes serialize delivery, and polling has one delivery worker per tail.
+    let pending = std::mem::take(
+        &mut *stored_gaps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    coverage.include_replayed(pending);
+    batch.coverage_gaps = coverage.clone().into_gaps(source);
+    if let Err(error) = emit(&batch) {
+        let sequence = batch.sequence;
+        coverage.include_distinct([EvtxCoverageGap::new(
+            source,
+            EvtxCoverageGapKind::TailDelivery,
+            format!("live tail batch {sequence} was not delivered ({error})"),
+        )]);
+        *stored_gaps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = coverage;
         log::warn!(
             "event=evtx_tail_batch_dropped channel=\"{}\" sequence={} error=\"{}\"",
-            channel,
+            batch.channel,
             sequence,
             error
         );
-    } else {
-        clear_tail_coverage_gaps(stored_gaps);
     }
+}
+
+#[cfg(target_os = "windows")]
+fn emit_tail_event(
+    app: &AppHandle,
+    stored_gaps: &Mutex<LiveCoverage>,
+    batch: EvtxTailBatch,
+    coverage: LiveCoverage,
+    source: &str,
+) {
+    deliver_tail_batch(stored_gaps, batch, coverage, source, |batch| {
+        app.emit("evtx-tail-batch", batch)
+    });
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1710,15 +1792,15 @@ unsafe extern "system" fn evt_subscribe_callback(
                 let (record, gaps) = delivery.into_pending_parts();
                 context.batcher.push_rendered(record, gaps);
             }
-            Err(error) => context
-                .batcher
-                .push_gap(format!("{}: {error}", context.channel)),
+            Err(error) => context.batcher.push_gap(EvtxCoverageGapKind::Record, error),
         }
     } else if action == EvtSubscribeActionError {
-        context.batcher.push_gap(format!(
-            "{}: subscription callback reported an error",
-            context.channel
-        ));
+        // For this action, Windows passes a DWORD error code in the event parameter.
+        let code = event.0 as u32;
+        context.batcher.push_gap(
+            channel_failure_kind(code, EvtxCoverageGapKind::TailDelivery),
+            format!("subscription callback reported Windows error {code}"),
+        );
     }
     0
 }
@@ -1730,17 +1812,17 @@ fn subscription_unavailable(error: &Error) -> bool {
     matches!(win32_code(error), 1 | 50 | 120 | 127)
 }
 
+/// Whether a clear that failed with Windows error `code` was refused, as opposed to the channel
+/// being unavailable. Decided apart from the Windows call so it is tested on every platform.
+#[cfg(any(target_os = "windows", test))]
+fn clear_refused(code: u32, remote: bool) -> bool {
+    is_access_refusal(code) || (remote && remote_error_kind(code) == "credentials rejected")
+}
+
 #[cfg(target_os = "windows")]
 fn clear_error_status(channel: &str, error: &Error, remote: bool) -> EvtxClearResult {
-    let code = win32_code(error);
     let detail = format_source_error("EvtClearLog", error, remote);
-    let denied = code == 5
-        || (remote
-            && matches!(
-                remote_error_kind(code),
-                "access denied" | "credentials rejected"
-            ));
-    if denied {
+    if clear_refused(win32_code(error), remote) {
         EvtxClearResult {
             channel: channel.to_string(),
             result: EvtxClearStatus::Denied { detail },
@@ -1753,10 +1835,12 @@ fn clear_error_status(channel: &str, error: &Error, remote: bool) -> EvtxClearRe
     }
 }
 
+/// A remote clear whose session could not be opened. Classified by the session's Windows code, not
+/// by its message; a failure without a code, such as an invalid machine name, is unavailable.
 #[cfg(target_os = "windows")]
-fn clear_remote_session_error(channel: &str, detail: String) -> EvtxClearResult {
-    let denied = detail.to_ascii_lowercase().contains("access denied")
-        || detail.to_ascii_lowercase().contains("credentials rejected");
+fn clear_remote_session_error(channel: &str, error: ChannelQueryError) -> EvtxClearResult {
+    let denied = error.code.is_some_and(|code| clear_refused(code, true));
+    let detail = error.message;
     let result = if denied {
         EvtxClearStatus::Denied { detail }
     } else {
@@ -1815,18 +1899,22 @@ fn start_polling_tail(
     maps: Arc<std::sync::RwLock<MapRegistry>>,
     providers: Arc<std::sync::RwLock<ProviderStore>>,
     remote_session: Option<(OwnedEvtHandle, String)>,
-    fallback_gap: String,
+    fallback_notice: String,
 ) -> Result<EvtxTailStatus, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let sequence = Arc::new(AtomicU64::new(0));
-    let coverage_gaps = Arc::new(Mutex::new(Vec::new()));
+    let coverage_gaps = Arc::new(Mutex::new(LiveCoverage::default()));
     let worker_stop = Arc::clone(&stop);
     let worker_sequence = Arc::clone(&sequence);
     let worker_coverage_gaps = Arc::clone(&coverage_gaps);
     let worker_providers = Arc::clone(&providers);
     let worker_request = request_id.clone();
     let worker_channel = channel.clone();
-    let worker_fallback_gap = fallback_gap.clone();
+    let coverage_source = live_channel_source(
+        &channel,
+        remote_session.as_ref().map(|(_, machine)| machine.as_str()),
+    );
+    let worker_coverage_source = coverage_source.clone();
     let worker_session = remote_session
         .as_ref()
         .map(|(session, _machine)| session.raw());
@@ -1838,7 +1926,6 @@ fn start_polling_tail(
         let mut seen = HashSet::<(String, u64)>::new();
         let mut seen_order = VecDeque::<(String, u64)>::new();
         let mut provider_gap_dedup = ProviderGapDedup::persistent_tail();
-        let mut first_poll = true;
         while !worker_stop.load(Ordering::Acquire) {
             let outcome = query_channel_inner(
                 &worker_channel,
@@ -1875,37 +1962,36 @@ fn start_polling_tail(
                     }
                     let mut projected = project_polling_tail_scan(scan, &mut provider_gap_dedup);
                     if saturated {
-                        push_bounded_tail_coverage_gap(
-                            &mut projected.coverage_gaps,
+                        projected.coverage_gaps.push(EvtxCoverageGap::new(
+                            &worker_coverage_source,
+                            EvtxCoverageGapKind::LimitReached,
                             format!(
-                                "{}: the polling window returned its full {EVENT_FETCH_BATCH}-record \
+                                "the polling window returned its full {EVENT_FETCH_BATCH}-record \
                                  batch; events written between polls may be missing",
-                                worker_channel
                             ),
-                        );
+                        ));
                     }
-                    if first_poll && !worker_fallback_gap.is_empty() {
-                        push_bounded_tail_coverage_gap(
-                            &mut projected.coverage_gaps,
-                            worker_fallback_gap.clone(),
-                        );
-                    }
-                    merge_tail_coverage_gaps(
-                        worker_coverage_gaps.as_ref(),
-                        &mut projected.coverage_gaps,
-                    );
-                    first_poll = false;
-                    if !projected.is_empty() {
+                    if !projected.is_empty() || has_pending_tail_coverage(&worker_coverage_gaps) {
                         let sequence_number = worker_sequence.fetch_add(1, Ordering::AcqRel);
+                        let (batch, coverage) =
+                            projected.into_batch(&worker_request, &worker_channel, sequence_number);
                         emit_tail_event(
                             &app,
                             worker_coverage_gaps.as_ref(),
-                            projected.into_batch(&worker_request, &worker_channel, sequence_number),
+                            batch,
+                            coverage,
+                            &worker_coverage_source,
                         );
                     }
                 }
                 Err(error) => {
                     let sequence_number = worker_sequence.fetch_add(1, Ordering::AcqRel);
+                    let mut coverage = LiveCoverage::default();
+                    coverage.push(EvtxCoverageGap::new(
+                        &worker_coverage_source,
+                        error.coverage_kind(),
+                        error.message,
+                    ));
                     emit_tail_event(
                         &app,
                         worker_coverage_gaps.as_ref(),
@@ -1915,8 +2001,10 @@ fn start_polling_tail(
                             sequence: sequence_number,
                             mode: EvtxLiveMode::Polling,
                             records: Vec::new(),
-                            coverage_gaps: vec![format!("{}: {error}", worker_channel)],
+                            coverage_gaps: Vec::new(),
                         },
+                        coverage,
+                        &worker_coverage_source,
                     );
                 }
             }
@@ -1939,7 +2027,8 @@ fn start_polling_tail(
         mode: EvtxLiveMode::Polling,
         active: true,
         next_sequence: 0,
-        coverage_gaps: vec![fallback_gap],
+        coverage_gaps: Vec::new(),
+        notice: Some(fallback_notice),
     };
     active_tails()
         .lock()
@@ -1949,6 +2038,7 @@ fn start_polling_tail(
             ActiveTail {
                 request_id,
                 channel,
+                coverage_source,
                 mode: EvtxLiveMode::Polling,
                 stop,
                 sequence,
@@ -1981,7 +2071,8 @@ pub fn start_channel_tail(
     let remote_session = remote_machine
         .as_deref()
         .map(open_remote_session)
-        .transpose()?;
+        .transpose()
+        .map_err(|error| error.message)?;
     let remote = remote_session.is_some();
     let session_handle = remote_session.as_ref().map(|(session, _)| session.raw());
     let source_label = remote_session
@@ -1993,12 +2084,16 @@ pub fn start_channel_tail(
     let channel_hstring = HSTRING::from(channel.as_str());
     let query_hstring = HSTRING::from(compiled.as_str());
     let sequence = Arc::new(AtomicU64::new(0));
-    let coverage_gaps = Arc::new(Mutex::new(Vec::new()));
+    let coverage_gaps = Arc::new(Mutex::new(LiveCoverage::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let batcher = Arc::new(TailBatcher {
         app,
         request_id: request_id.clone(),
         channel: channel.clone(),
+        coverage_source: live_channel_source(
+            &channel,
+            remote_session.as_ref().map(|(_, machine)| machine.as_str()),
+        ),
         sequence: Arc::clone(&sequence),
         coverage_gaps: Arc::clone(&coverage_gaps),
         pending: Mutex::new(PendingTailBatch::default()),
@@ -2039,6 +2134,7 @@ pub fn start_channel_tail(
                 active: true,
                 next_sequence: 0,
                 coverage_gaps: Vec::new(),
+                notice: None,
             };
             active_tails()
                 .lock()
@@ -2048,6 +2144,7 @@ pub fn start_channel_tail(
                     ActiveTail {
                         request_id,
                         channel,
+                        coverage_source: batcher.coverage_source.clone(),
                         mode: EvtxLiveMode::Subscription,
                         stop,
                         sequence,
@@ -2061,7 +2158,7 @@ pub fn start_channel_tail(
             Ok(status)
         }
         Err(error) if subscription_unavailable(&error) => {
-            let fallback_gap = format!(
+            let fallback_notice = format!(
                 "{}: EvtSubscribe unavailable; polling fallback is active ({})",
                 channel,
                 format_source_error("EvtSubscribe", &error, remote),
@@ -2075,7 +2172,7 @@ pub fn start_channel_tail(
                 fallback_maps,
                 fallback_providers,
                 remote_session,
-                fallback_gap,
+                fallback_notice,
             )
         }
         Err(error) => {
@@ -2096,6 +2193,7 @@ pub fn stop_channel_tail(request_id: &str, channel: &str) -> Result<EvtxTailStat
         .ok_or_else(|| format!("live tail {channel} for request {request_id} was not found"))?;
     let status_request_id = tail.request_id.clone();
     let status_channel = tail.channel.clone();
+    let coverage_source = tail.coverage_source.clone();
     let status_mode = tail.mode;
     let sequence = Arc::clone(&tail.sequence);
     let stored_gaps = Arc::clone(&tail.coverage_gaps);
@@ -2104,7 +2202,8 @@ pub fn stop_channel_tail(request_id: &str, channel: &str) -> Result<EvtxTailStat
     let coverage_gaps = stored_gaps
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+        .clone()
+        .into_gaps(&coverage_source);
     Ok(EvtxTailStatus {
         request_id: status_request_id,
         channel: status_channel,
@@ -2112,6 +2211,7 @@ pub fn stop_channel_tail(request_id: &str, channel: &str) -> Result<EvtxTailStat
         active: false,
         next_sequence,
         coverage_gaps,
+        notice: None,
     })
 }
 #[cfg(target_os = "windows")]
@@ -2158,7 +2258,7 @@ pub fn clear_channel(
     let remote_session = match remote_machine {
         Some(machine) => match open_remote_session(machine) {
             Ok((session, _normalized_machine)) => Some(session),
-            Err(detail) => return clear_remote_session_error(channel, detail),
+            Err(error) => return clear_remote_session_error(channel, error),
         },
         None => None,
     };
@@ -2206,8 +2306,10 @@ pub fn query_channel_with_progress(
     _providers: &std::sync::RwLock<ProviderStore>,
     _max_events: Option<u64>,
     _on_progress: impl Fn(usize, Option<usize>),
-) -> Result<ChannelScan, String> {
-    Err("Live event log queries are only available on Windows.".to_string())
+) -> Result<ChannelScan, ChannelQueryError> {
+    Err("Live event log queries are only available on Windows."
+        .to_string()
+        .into())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2216,8 +2318,10 @@ pub fn query_channel(
     _maps: &MapRegistry,
     _providers: &std::sync::RwLock<ProviderStore>,
     _max_events: Option<u64>,
-) -> Result<ChannelScan, String> {
-    Err("Live event log queries are only available on Windows.".to_string())
+) -> Result<ChannelScan, ChannelQueryError> {
+    Err("Live event log queries are only available on Windows."
+        .to_string()
+        .into())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2227,8 +2331,10 @@ pub fn query_channel_filtered(
     _maps: &MapRegistry,
     _providers: &std::sync::RwLock<ProviderStore>,
     _max_events: Option<u64>,
-) -> Result<ChannelScan, String> {
-    Err("Live event log queries are only available on Windows.".to_string())
+) -> Result<ChannelScan, ChannelQueryError> {
+    Err("Live event log queries are only available on Windows."
+        .to_string()
+        .into())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2239,8 +2345,10 @@ pub fn query_channel_filtered_with_progress(
     _providers: &std::sync::RwLock<ProviderStore>,
     _max_events: Option<u64>,
     _on_progress: impl Fn(usize, Option<usize>),
-) -> Result<ChannelScan, String> {
-    Err("Live event log queries are only available on Windows.".to_string())
+) -> Result<ChannelScan, ChannelQueryError> {
+    Err("Live event log queries are only available on Windows."
+        .to_string()
+        .into())
 }
 #[cfg(not(target_os = "windows"))]
 pub fn query_channel_streamed(
@@ -2251,8 +2359,10 @@ pub fn query_channel_streamed(
     _max_events: Option<u64>,
     _on_progress: impl Fn(usize, Option<usize>),
     _on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
-) -> Result<ChannelScan, String> {
-    Err("Live event log queries are only available on Windows.".to_string())
+) -> Result<ChannelScan, ChannelQueryError> {
+    Err("Live event log queries are only available on Windows."
+        .to_string()
+        .into())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2266,8 +2376,10 @@ pub fn query_remote_channel_streamed(
     _max_events: Option<u64>,
     _on_progress: impl Fn(usize, Option<usize>),
     _on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
-) -> Result<ChannelScan, String> {
-    Err("Remote event log queries are only available on Windows.".to_string())
+) -> Result<ChannelScan, ChannelQueryError> {
+    Err("Remote event log queries are only available on Windows."
+        .to_string()
+        .into())
 }
 // ── Win32 helpers (Windows only) ────────────────────────────────────────────
 
@@ -2439,14 +2551,14 @@ fn format_channel_code(context: &str, code: u32, remote: bool) -> String {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn remote_error_kind(code: u32) -> &'static str {
     match code {
         // ERROR_LOGON_FAILURE, ERROR_INVALID_PASSWORD, ERROR_ACCOUNT_RESTRICTION,
         // ERROR_LOGON_TYPE_NOT_GRANTED.
         1326 | 86 | 1327 | 1385 => "credentials rejected",
         // ERROR_ACCESS_DENIED and ERROR_PRIVILEGE_NOT_HELD.
-        5 | 1314 => "access denied",
+        code if is_access_refusal(code) => "access denied",
         // Network/path failures indicate an unavailable computer or Event Log service, not an
         // empty channel and not proof that the caller lacks permission.
         3 | 53 | 64 | 67 | 121 | 1231 | 1232 | 1237 | 1722 | 1723 | 1727 => {
@@ -2454,6 +2566,16 @@ fn remote_error_kind(code: u32) -> &'static str {
         }
         _ => "remote source query failed",
     }
+}
+
+/// A failed Event Log call as a [`ChannelQueryError`], keeping its Win32 code beside `message`.
+///
+/// Every failed call whose `Error` can report `accessDenied` builds its error here, so the code
+/// that decides the kind is extracted in one place, and a Windows test drives it with a real
+/// `Error`. Per-path query statuses already arrive as plain codes and do not pass through it.
+#[cfg(target_os = "windows")]
+pub(super) fn channel_query_error(error: &Error, message: String) -> ChannelQueryError {
+    ChannelQueryError::win32(win32_code(error), message)
 }
 
 /// Extract the Win32 error code from an HRESULT or raw error code.
@@ -2899,7 +3021,10 @@ mod portable_tests {
         let (queued_record, queued_gaps) = projected.into_pending_parts();
         assert_eq!(queued_record.message, "raw fallback");
         assert_eq!(
-            queued_gaps,
+            queued_gaps
+                .iter()
+                .map(format_provider_gap)
+                .collect::<Vec<_>>(),
             vec![
                 "Application: provider message for Example.Provider could not be rendered at \
                  EvtFormatMessage (Windows error 15027); raw event data is shown instead"
@@ -3010,7 +3135,10 @@ mod portable_tests {
         assert_eq!(record.message, "Payload: raw fallback");
         assert_eq!(record.source_label, "Live");
         assert_eq!(
-            diagnostics,
+            diagnostics
+                .iter()
+                .map(format_provider_gap)
+                .collect::<Vec<_>>(),
             vec![
                 "Application: provider message for Example.Provider could not be rendered at \
                  EvtFormatMessage (Windows error 15027); raw event data is shown instead"
@@ -3030,15 +3158,15 @@ mod portable_tests {
         let scan = ChannelScan {
             records: vec![test_record("raw fallback")],
             delivered: 1,
-            gaps: Vec::new(),
-            provider_gaps: vec![gap],
+            gaps: LiveCoverage::default(),
+            provider_gaps: vec![gap.clone()],
             cancelled: false,
         };
         let mut dedup = ProviderGapDedup::persistent_tail();
 
         let projected = project_polling_tail_scan(scan, &mut dedup);
         assert!(!projected.is_empty());
-        let batch = projected.into_batch("tail-request", "Application", 7);
+        let (batch, coverage) = projected.into_batch("tail-request", "Application", 7);
 
         assert_eq!(batch.request_id, "tail-request");
         assert_eq!(batch.channel, "Application");
@@ -3046,14 +3174,7 @@ mod portable_tests {
         assert_eq!(batch.mode, super::super::models::EvtxLiveMode::Polling);
         assert_eq!(batch.records.len(), 1);
         assert_eq!(batch.records[0].message, "raw fallback");
-        assert_eq!(
-            batch.coverage_gaps,
-            vec![
-                "Application: provider message for Example.Provider could not be rendered at \
-                 EvtOpenPublisherMetadata (Windows error 15002); raw event data is shown instead"
-                    .to_string()
-            ]
-        );
+        assert_eq!(coverage.into_gaps("Application"), vec![gap]);
     }
 
     #[test]
@@ -3172,13 +3293,11 @@ mod portable_tests {
             15027,
         );
 
-        assert!(
-            pending.push_rendered(test_record("raw fallback"), vec![format_provider_gap(&gap)],)
-        );
+        assert!(pending.push_rendered(test_record("raw fallback"), vec![gap.clone()],));
         let (records, gaps) = pending.take();
 
         assert_eq!(records.len(), EVENT_FETCH_BATCH);
-        assert_eq!(gaps, vec![format_provider_gap(&gap)]);
+        assert_eq!(gaps.into_gaps("Application"), vec![gap]);
     }
 
     #[test]
@@ -3186,7 +3305,7 @@ mod portable_tests {
         let mut scan = ChannelScan {
             records: Vec::new(),
             delivered: 0,
-            gaps: Vec::new(),
+            gaps: LiveCoverage::default(),
             provider_gaps: Vec::new(),
             cancelled: false,
         };
@@ -3201,10 +3320,12 @@ mod portable_tests {
 
         assert_eq!(scan.records.len(), 0);
         assert!(
-            scan.gaps
-                .iter()
-                .any(|gap| gap.contains("Security") && gap.contains("Windows error 5")),
-            "tolerated access-denied query status must stay visible as coverage"
+            scan.gaps.gaps.iter().any(|gap| {
+                gap.kind == EvtxCoverageGapKind::AccessDenied
+                    && gap.source == "Security"
+                    && gap.reason.contains("Windows error 5")
+            }),
+            "tolerated access-denied query status must stay visible as access-denied coverage"
         );
     }
 
@@ -3213,7 +3334,7 @@ mod portable_tests {
         let mut scan = ChannelScan {
             records: Vec::new(),
             delivered: 0,
-            gaps: Vec::new(),
+            gaps: LiveCoverage::default(),
             provider_gaps: Vec::new(),
             cancelled: false,
         };
@@ -3237,10 +3358,10 @@ mod portable_tests {
         );
 
         assert_eq!(
-            scan.gaps,
+            scan.gaps.gaps,
             vec![
-                "Security: the Event Log service refused the channel query (Windows error 5: Access is denied)".to_string(),
-                "System: the Event Log service refused the channel query (Windows error 1314: A required privilege is not held by the client)".to_string(),
+                EvtxCoverageGap::new("Security", EvtxCoverageGapKind::AccessDenied, "the Event Log service refused the channel query (Windows error 5: Access is denied)"),
+                EvtxCoverageGap::new("System", EvtxCoverageGapKind::AccessDenied, "the Event Log service refused the channel query (Windows error 1314: A required privilege is not held by the client)"),
             ]
         );
     }
@@ -3250,7 +3371,7 @@ mod portable_tests {
         let mut scan = ChannelScan {
             records: Vec::new(),
             delivered: 0,
-            gaps: Vec::new(),
+            gaps: LiveCoverage::default(),
             provider_gaps: Vec::new(),
             cancelled: false,
         };
@@ -3272,7 +3393,7 @@ mod portable_tests {
         let mut scan = ChannelScan {
             records: vec![test_record("kept record")],
             delivered: 1,
-            gaps: Vec::new(),
+            gaps: LiveCoverage::default(),
             provider_gaps: Vec::new(),
             cancelled: false,
         };
@@ -3287,10 +3408,11 @@ mod portable_tests {
 
         assert_eq!(scan.records.len(), 1);
         assert!(
-            scan.gaps.iter().any(|gap| {
-                gap.contains("Application")
-                    && gap.contains("query status")
-                    && gap.contains("Windows error 122")
+            scan.gaps.gaps.iter().any(|gap| {
+                gap.kind == EvtxCoverageGapKind::Record
+                    && gap.source == "Application"
+                    && gap.reason.contains("query status")
+                    && gap.reason.contains("Windows error 122")
             }),
             "missing query-status inspection must become explicit coverage uncertainty"
         );
@@ -3301,7 +3423,7 @@ mod portable_tests {
         let mut scan = ChannelScan {
             records: vec![test_record("kept record")],
             delivered: 1,
-            gaps: Vec::new(),
+            gaps: LiveCoverage::default(),
             provider_gaps: Vec::new(),
             cancelled: false,
         };
@@ -3317,10 +3439,8 @@ mod portable_tests {
         assert_eq!(scan.records.len(), 1);
         assert_eq!(scan.records[0].message, "kept record");
         assert_eq!(
-            scan.gaps,
-            vec![
-                "Application: query status could not be inspected after EvtQuery; channel completeness is unknown (EvtGetQueryInfo(EvtQueryNames): Windows error 122)".to_string(),
-            ]
+            scan.gaps.gaps,
+            vec![EvtxCoverageGap::new("Application", EvtxCoverageGapKind::Record, "query status could not be inspected after EvtQuery; channel completeness is unknown (EvtGetQueryInfo(EvtQueryNames): Windows error 122)")]
         );
     }
 
@@ -3329,7 +3449,7 @@ mod portable_tests {
         let mut scan = ChannelScan {
             records: vec![test_record("kept record")],
             delivered: 1,
-            gaps: Vec::new(),
+            gaps: LiveCoverage::default(),
             provider_gaps: Vec::new(),
             cancelled: false,
         };
@@ -3360,7 +3480,7 @@ mod portable_tests {
         let mut scan = ChannelScan {
             records: vec![test_record("kept record")],
             delivered: 1,
-            gaps: Vec::new(),
+            gaps: LiveCoverage::default(),
             provider_gaps: Vec::new(),
             cancelled: false,
         };
@@ -3374,10 +3494,12 @@ mod portable_tests {
             QueryStatusInspection::Unavailable { .. }
         ));
         assert!(
-            scan.gaps.iter().any(|gap| {
-                gap.contains("Application")
-                    && gap.contains("channel completeness is unknown")
-                    && gap.contains("EvtGetQueryInfo returned no query paths or statuses")
+            scan.gaps.gaps.iter().any(|gap| {
+                gap.source == "Application"
+                    && gap.reason.contains("channel completeness is unknown")
+                    && gap
+                        .reason
+                        .contains("EvtGetQueryInfo returned no query paths or statuses")
             }),
             "empty query-status data must stay visible as unknown completeness"
         );
@@ -3388,7 +3510,7 @@ mod portable_tests {
         let mut scan = ChannelScan {
             records: vec![test_record("kept record")],
             delivered: 1,
-            gaps: Vec::new(),
+            gaps: LiveCoverage::default(),
             provider_gaps: Vec::new(),
             cancelled: false,
         };
@@ -3402,14 +3524,16 @@ mod portable_tests {
         );
 
         assert_eq!(scan.records.len(), 1);
+        // The inspection failed with error 5, but the channel query itself ran: this is unknown
+        // completeness, a record gap, and never an access-denied claim about the channel.
         assert_eq!(
-            scan.gaps,
-            vec![
-                "Security: query status could not be inspected after EvtQuery; channel completeness is unknown (EvtGetQueryInfo(EvtQueryStatuses): Windows error 5)".to_string(),
-            ]
+            scan.gaps.gaps,
+            vec![EvtxCoverageGap::new("Security", EvtxCoverageGapKind::Record, "query status could not be inspected after EvtQuery; channel completeness is unknown (EvtGetQueryInfo(EvtQueryStatuses): Windows error 5)")]
         );
         assert!(
-            !scan.gaps[0].contains("refused the channel query"),
+            !scan.gaps.gaps[0]
+                .reason
+                .contains("refused the channel query"),
             "inspection failures must not fabricate a second access-denied gap"
         );
     }
@@ -3419,7 +3543,7 @@ mod portable_tests {
         let mut scan = ChannelScan {
             records: Vec::new(),
             delivered: 0,
-            gaps: Vec::new(),
+            gaps: LiveCoverage::default(),
             provider_gaps: Vec::new(),
             cancelled: false,
         };
@@ -3433,11 +3557,224 @@ mod portable_tests {
         );
 
         assert!(
-            scan.gaps
-                .iter()
-                .any(|gap| gap.contains("HOST-A/Security") && !gap.contains(": Security")),
-            "remote gaps must identify machine/channel"
+            scan.gaps.gaps.iter().any(|gap| {
+                gap.kind == EvtxCoverageGapKind::AccessDenied
+                    && gap.source == "HOST-A/Security"
+                    && !gap.reason.contains("HOST-A/Security")
+            }),
+            "remote gaps must identify machine/channel and keep the refusal's kind"
         );
+    }
+
+    #[test]
+    fn polling_tail_keeps_a_refused_channel_visible() {
+        // Keep the operator-facing reason as well as the typed refusal and source.
+        let mut scan = ChannelScan {
+            records: Vec::new(),
+            delivered: 0,
+            gaps: LiveCoverage::default(),
+            provider_gaps: Vec::new(),
+            cancelled: false,
+        };
+        append_query_status_gaps(
+            &mut scan,
+            &QueryStatusInspection::Available(vec![QueryPathStatus {
+                path: "Security".to_string(),
+                status: 5,
+            }]),
+        );
+
+        let projected = project_polling_tail_scan(scan, &mut ProviderGapDedup::persistent_tail());
+
+        assert_eq!(
+            projected.coverage_gaps.into_gaps("Security"),
+            vec![EvtxCoverageGap::new(
+                "Security",
+                EvtxCoverageGapKind::AccessDenied,
+                "the Event Log service refused the channel query (Windows error 5: Access is denied)",
+            )]
+        );
+    }
+
+    #[test]
+    fn tail_wire_preserves_both_refusal_codes() {
+        for status in [5, 1314] {
+            let mut scan = ChannelScan {
+                records: Vec::new(),
+                delivered: 0,
+                gaps: LiveCoverage::default(),
+                provider_gaps: Vec::new(),
+                cancelled: false,
+            };
+            append_query_status_gaps(
+                &mut scan,
+                &QueryStatusInspection::Available(vec![QueryPathStatus {
+                    path: "Security".to_string(),
+                    status,
+                }]),
+            );
+            let projected =
+                project_polling_tail_scan(scan, &mut ProviderGapDedup::persistent_tail());
+            let (mut batch, coverage) = projected.into_batch("tail-request", "Security", 0);
+            batch.coverage_gaps = coverage.into_gaps("Security");
+            let payload = serde_json::to_value(batch).expect("tail batch serializes");
+            let gap = &payload["coverageGaps"][0];
+            assert_eq!(gap["source"], "Security", "Windows error {status}");
+            assert_eq!(gap["kind"], "accessDenied", "Windows error {status}");
+            assert!(!gap["reason"].as_str().expect("refusal reason").is_empty());
+        }
+    }
+
+    #[test]
+    fn remote_query_coverage_qualifies_a_channel_whose_name_contains_a_slash() {
+        let channel = "Microsoft-Windows-Sysmon/Operational";
+        let source = "HOST-A/Microsoft-Windows-Sysmon/Operational";
+        assert_eq!(
+            qualify_query_status_path(channel, source, Some("HOST-A")),
+            source
+        );
+        assert_eq!(
+            qualify_query_status_path(source, source, Some("HOST-A")),
+            source
+        );
+        assert_eq!(
+            qualify_query_status_path(
+                "host-a/Microsoft-Windows-Sysmon/Operational",
+                source,
+                Some("HOST-A"),
+            ),
+            source
+        );
+    }
+
+    #[test]
+    fn polling_tail_keeps_the_count_a_full_scan_coalesced() {
+        // The scan is bounded by the tail's own rule, so its summary already carries the true
+        // count. Bounding it a second time would replace that count with 1.
+        let mut scan = ChannelScan {
+            records: Vec::new(),
+            delivered: 0,
+            gaps: LiveCoverage::default(),
+            provider_gaps: Vec::new(),
+            cancelled: false,
+        };
+        for index in 0..MAX_TAIL_COVERAGE_GAPS + 5 {
+            scan.gaps.push(EvtxCoverageGap::new(
+                "Security",
+                EvtxCoverageGapKind::Record,
+                format!("gap-{index}"),
+            ));
+        }
+
+        let projected = project_polling_tail_scan(scan, &mut ProviderGapDedup::persistent_tail());
+        let gaps = projected.coverage_gaps.into_gaps("Security");
+
+        assert_eq!(gaps.len(), MAX_TAIL_COVERAGE_GAPS);
+        assert_eq!(gaps[0].reason, "gap-0");
+        assert_eq!(
+            gaps.last(),
+            Some(&EvtxCoverageGap::new(
+                "Security",
+                EvtxCoverageGapKind::LimitReached,
+                "6 additional live tail diagnostics were coalesced",
+            ))
+        );
+    }
+
+    #[test]
+    fn coverage_bound_preserves_diagnostics_without_inventing_an_event_gap() {
+        let mut coverage = LiveCoverage::default();
+        for index in 0..=MAX_TAIL_COVERAGE_GAPS {
+            coverage.push(EvtxCoverageGap::new(
+                "Security",
+                EvtxCoverageGapKind::Provider,
+                format!("gap-{index}"),
+            ));
+        }
+        let gaps = coverage.clone().into_gaps("Security");
+        assert_eq!(gaps.len(), MAX_TAIL_COVERAGE_GAPS);
+        assert_eq!(gaps[0].reason, "gap-0");
+        assert_eq!(
+            gaps.last(),
+            Some(&EvtxCoverageGap::new(
+                "Security",
+                EvtxCoverageGapKind::Provider,
+                "2 additional live tail diagnostics were coalesced",
+            ))
+        );
+
+        coverage.push(EvtxCoverageGap::new(
+            "Security",
+            EvtxCoverageGapKind::AccessDenied,
+            "refused",
+        ));
+        let gaps = coverage.into_gaps("Security");
+        assert_eq!(
+            gaps.last(),
+            Some(&EvtxCoverageGap::new(
+                "Security",
+                EvtxCoverageGapKind::LimitReached,
+                "3 additional live tail diagnostics were coalesced",
+            ))
+        );
+    }
+
+    #[test]
+    fn remote_errors_name_both_refusals_access_denied() {
+        for code in [5, 1314] {
+            assert_eq!(remote_error_kind(code), "access denied", "code {code}");
+        }
+        assert_eq!(remote_error_kind(1326), "credentials rejected");
+        assert_eq!(remote_error_kind(53), "remote source unavailable");
+        assert_eq!(remote_error_kind(15007), "remote source query failed");
+    }
+
+    #[test]
+    fn a_refused_clear_is_denied_whether_local_or_remote() {
+        // The same refusals the query paths report as access denied: running elevated, or with
+        // other rights, is what changes the outcome.
+        for code in [5, 1314] {
+            assert!(clear_refused(code, false), "local code {code}");
+            assert!(clear_refused(code, true), "remote code {code}");
+        }
+    }
+
+    #[test]
+    fn rejected_credentials_deny_only_a_remote_clear() {
+        for code in [1326, 86, 1327, 1385] {
+            assert!(clear_refused(code, true), "remote code {code}");
+            assert!(!clear_refused(code, false), "local code {code}");
+        }
+    }
+
+    #[test]
+    fn any_other_clear_failure_is_unavailable() {
+        for code in [2, 53, 1722, 15007] {
+            assert!(!clear_refused(code, false), "local code {code}");
+            assert!(!clear_refused(code, true), "remote code {code}");
+        }
+    }
+
+    #[test]
+    fn a_read_stopped_by_a_refusal_reports_access_denied() {
+        for code in [5, 1314] {
+            let gap = stopped_read_gap(
+                "Security",
+                ChannelQueryError::win32(code, "stopped after 3 events".to_string()),
+            );
+            assert_eq!(gap.kind, EvtxCoverageGapKind::AccessDenied, "code {code}");
+            assert_eq!(gap.source, "Security");
+            assert_eq!(gap.reason, "stopped after 3 events");
+        }
+        for failure in [
+            ChannelQueryError::win32(15007, "stopped after 3 events".to_string()),
+            ChannelQueryError::from("stopped after 3 events".to_string()),
+        ] {
+            assert_eq!(
+                stopped_read_gap("Security", failure).kind,
+                EvtxCoverageGapKind::Record
+            );
+        }
     }
 
     fn test_record(message: &str) -> EvtxRecord {
@@ -3544,30 +3881,163 @@ mod tests {
             .expect_err("missing tails must not report a clean stop");
         assert!(error.contains("was not found"));
     }
+    fn tail_test_delivery<E: std::fmt::Display>(
+        stored: &Mutex<LiveCoverage>,
+        sequence: u64,
+        coverage: LiveCoverage,
+        emit: impl FnOnce(&EvtxTailBatch) -> Result<(), E>,
+    ) {
+        deliver_tail_batch(
+            stored,
+            EvtxTailBatch {
+                request_id: "tail-request".into(),
+                channel: "Application".into(),
+                sequence,
+                mode: EvtxLiveMode::Polling,
+                records: Vec::new(),
+                coverage_gaps: Vec::new(),
+            },
+            coverage,
+            "Application",
+            emit,
+        );
+    }
+
+    fn tail_test_gap(reason: impl Into<String>) -> EvtxCoverageGap {
+        EvtxCoverageGap::new("Application", EvtxCoverageGapKind::Record, reason)
+    }
+
+    fn tail_test_coverage(reasons: impl IntoIterator<Item = impl Into<String>>) -> LiveCoverage {
+        let mut coverage = LiveCoverage::default();
+        for reason in reasons {
+            coverage.push(tail_test_gap(reason));
+        }
+        coverage
+    }
+
+    fn coalesced_tail_gap(omitted: usize) -> EvtxCoverageGap {
+        EvtxCoverageGap::new(
+            "Application",
+            EvtxCoverageGapKind::LimitReached,
+            format!("{omitted} additional live tail diagnostics were coalesced"),
+        )
+    }
+
+    #[test]
+    fn tail_wire_replays_delivery_loss_with_its_own_kind() {
+        let stored = Mutex::new(LiveCoverage::default());
+        tail_test_delivery(&stored, 0, LiveCoverage::default(), |_| {
+            Err("test emit failure")
+        });
+        tail_test_delivery(&stored, 1, LiveCoverage::default(), |batch| {
+            let payload = serde_json::to_value(batch).expect("tail batch serializes");
+            let gaps = payload["coverageGaps"].as_array().expect("tail coverage");
+            assert_eq!(gaps.len(), 1);
+            assert_eq!(gaps[0]["source"], "Application");
+            assert_eq!(gaps[0]["kind"], "tailDelivery");
+            assert!(gaps[0]["reason"]
+                .as_str()
+                .expect("delivery reason")
+                .contains("test emit failure"));
+            Ok::<_, &str>(())
+        });
+    }
+
     #[test]
     fn tail_delivery_gaps_are_replayed_and_cleared() {
-        let stored = Mutex::new(vec!["previous gap".to_string()]);
-        let mut gaps = vec!["current gap".to_string()];
-        merge_tail_coverage_gaps(&stored, &mut gaps);
-        assert_eq!(gaps, vec!["current gap", "previous gap"]);
+        let stored = Mutex::new(tail_test_coverage(["previous gap", "current gap"]));
+        tail_test_delivery(&stored, 0, tail_test_coverage(["current gap"]), |attempt| {
+            assert_eq!(
+                attempt.coverage_gaps,
+                [tail_test_gap("current gap"), tail_test_gap("previous gap")]
+            );
+            Err("test emit failure")
+        });
+        assert!(has_pending_tail_coverage(&stored));
+        tail_test_delivery(&stored, 1, LiveCoverage::default(), |replay| {
+            assert_eq!(replay.request_id, "tail-request");
+            assert_eq!(replay.channel, "Application");
+            assert_eq!(replay.sequence, 1);
+            assert!(replay.records.is_empty());
+            assert_eq!(
+                replay.coverage_gaps,
+                [
+                    tail_test_gap("current gap"),
+                    tail_test_gap("previous gap"),
+                    EvtxCoverageGap::new(
+                        "Application",
+                        EvtxCoverageGapKind::TailDelivery,
+                        "live tail batch 0 was not delivered (test emit failure)"
+                    ),
+                ]
+            );
+            Ok::<_, &str>(())
+        });
+        assert!(!has_pending_tail_coverage(&stored));
+    }
 
-        remember_tail_coverage_gaps(
-            &stored,
-            &["current gap".to_string(), "delivery failed".to_string()],
-        );
-        let mut replay = Vec::new();
-        merge_tail_coverage_gaps(&stored, &mut replay);
+    #[test]
+    fn failed_tail_delivery_replays_coalesced_gap_count() {
+        let stored = Mutex::new(LiveCoverage::default());
+        let coverage = tail_test_coverage((0..262).map(|index| format!("gap-{index}")));
+        let gaps = coverage.clone().into_gaps("Application");
+        assert_eq!(gaps[255], coalesced_tail_gap(7));
+        tail_test_delivery(&stored, 0, coverage, |_| Err("test emit failure"));
+        tail_test_delivery(&stored, 1, LiveCoverage::default(), |replay| {
+            assert_eq!(replay.coverage_gaps.len(), 256);
+            assert_eq!(replay.coverage_gaps[..255], gaps[..255]);
+            assert_eq!(replay.coverage_gaps[255], coalesced_tail_gap(8));
+            Err("test emit failure")
+        });
+        tail_test_delivery(&stored, 2, LiveCoverage::default(), |replay| {
+            assert_eq!(replay.coverage_gaps.len(), 256);
+            assert_eq!(replay.coverage_gaps[..255], gaps[..255]);
+            assert_eq!(replay.coverage_gaps[255], coalesced_tail_gap(9));
+            Ok::<_, &str>(())
+        });
+        assert!(!has_pending_tail_coverage(&stored));
+    }
+
+    #[test]
+    fn replay_adds_both_summary_counts_and_new_overflow() {
+        let mut fresh = tail_test_coverage((0..258).map(|index| format!("fresh-{index}")));
+        let mut pending = fresh.clone();
+        pending.gaps[254] = tail_test_gap("pending-only");
+        fresh.include_replayed(pending);
+
+        let gaps = fresh.into_gaps("Application");
+        assert_eq!(gaps.len(), 256);
+        assert_eq!(gaps[254], tail_test_gap("fresh-254"));
+        assert_eq!(gaps[255], coalesced_tail_gap(7));
+    }
+
+    #[test]
+    fn repeated_gaps_keep_their_summary_through_two_failed_deliveries() {
+        let stored = Mutex::new(LiveCoverage::default());
+        let repeated = tail_test_coverage(std::iter::repeat_n("repeated diagnostic", 262));
+        tail_test_delivery(&stored, 0, repeated, |_| Err("test emit failure"));
+        tail_test_delivery(&stored, 1, LiveCoverage::default(), |_| {
+            Err("test emit failure")
+        });
         assert_eq!(
-            replay,
-            vec![
-                "previous gap".to_string(),
-                "current gap".to_string(),
-                "delivery failed".to_string(),
-            ]
+            stored
+                .lock()
+                .expect("stored coverage")
+                .clone()
+                .into_gaps("Application")
+                .last(),
+            Some(&coalesced_tail_gap(7))
         );
 
-        clear_tail_coverage_gaps(&stored);
-        assert!(stored.lock().expect("gap state").is_empty());
+        let fresh = tail_test_coverage((0..255).map(|index| format!("fresh-{index}")));
+        let gaps = fresh.clone().into_gaps("Application");
+        tail_test_delivery(&stored, 2, fresh, |replay| {
+            assert_eq!(replay.coverage_gaps.len(), 256);
+            assert_eq!(replay.coverage_gaps[..255], gaps);
+            assert_eq!(replay.coverage_gaps[255], coalesced_tail_gap(10));
+            Ok::<_, &str>(())
+        });
+        assert!(!has_pending_tail_coverage(&stored));
     }
 
     #[test]
@@ -3577,34 +4047,14 @@ mod tests {
         assert_eq!(normalize_remote_machine_name(r"\\host").unwrap(), "host");
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
-    fn subscription_coverage_gaps_are_bounded_and_coalesced() {
-        let mut gaps = Vec::new();
-        for index in 0..MAX_TAIL_COVERAGE_GAPS {
-            push_bounded_tail_coverage_gap(&mut gaps, format!("gap-{index}"));
-        }
-
-        assert_eq!(gaps.len(), MAX_TAIL_COVERAGE_GAPS);
-        assert_eq!(gaps[0], "gap-0");
-        assert_eq!(
-            gaps.last().expect("coalesced gap"),
-            "<live tail coverage>: 1 additional live tail diagnostics were coalesced"
-        );
-
-        push_bounded_tail_coverage_gap(&mut gaps, "overflow".to_string());
-        assert_eq!(
-            gaps.last().expect("updated coalesced gap"),
-            "<live tail coverage>: 2 additional live tail diagnostics were coalesced"
-        );
-        let mut full = (0..MAX_TAIL_COVERAGE_GAPS)
-            .map(|index| format!("raw-{index}"))
-            .collect();
-        push_bounded_tail_coverage_gap(&mut full, "raw-overflow".to_string());
-        assert_eq!(
-            full.last().expect("raw coalesced gap"),
-            "<live tail coverage>: 2 additional live tail diagnostics were coalesced"
-        );
+    fn replay_treats_summary_like_reason_as_ordinary_evidence() {
+        let reason = "<live tail coverage>: 7 additional live tail diagnostics were coalesced";
+        let stored = Mutex::new(tail_test_coverage([reason]));
+        tail_test_delivery(&stored, 0, LiveCoverage::default(), |replay| {
+            assert_eq!(replay.coverage_gaps, [tail_test_gap(reason)]);
+            Ok::<_, &str>(())
+        });
     }
 
     #[cfg(target_os = "windows")]

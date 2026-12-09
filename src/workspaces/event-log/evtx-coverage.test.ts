@@ -477,15 +477,15 @@ describe("diagnosis coverage gaps", () => {
           "Parser: malformed XML",
           "Application: live batch 1 was not delivered",
         ],
-        ["Tail: 2 records shortfall"]
+        [{ source: "Tail", kind: "tailDelivery", reason: "2 records shortfall" }]
       )
     ).toEqual([
       { source: "parser.evtx", kind: "chunk", reason: "incomplete chunk", chunkId: 4 },
       { source: "manifest.evtx", kind: "missing", reason: "source path does not exist" },
-      { source: "Application", kind: "limitReached", reason: "live batch 1 was not delivered" },
-      { source: "Remote", kind: "unsupported", reason: "remote source unavailable" },
-      { source: "Parser", kind: "invalidPattern", reason: "malformed XML" },
-      { source: "Tail", kind: "limitReached", reason: "2 records shortfall" },
+      { source: "Application", kind: "record", reason: "live batch 1 was not delivered" },
+      { source: "Remote", kind: "record", reason: "remote source unavailable" },
+      { source: "Parser", kind: "record", reason: "malformed XML" },
+      { source: "Tail", kind: "tailDelivery", reason: "2 records shortfall" },
     ]);
   });
   it("keeps one canonical typed gap when its formatted copy is also legacy coverage", () => {
@@ -504,11 +504,11 @@ describe("diagnosis coverage gaps", () => {
           "parser.evtx record 99: reader stopped at 100 events; the source may contain more",
           "Application: live batch 1 was not delivered",
         ],
-        ["Tail: unrelated live gap"]
+        [{ source: "Tail", kind: "record", reason: "unrelated live gap" }]
       )
     ).toEqual([
       typedGap,
-      { source: "Application", kind: "limitReached", reason: "live batch 1 was not delivered" },
+      { source: "Application", kind: "record", reason: "live batch 1 was not delivered" },
       { source: "Tail", kind: "record", reason: "unrelated live gap" },
     ]);
   });
@@ -525,11 +525,11 @@ describe("diagnosis coverage gaps", () => {
   it.each([
     "Application: reader stopped at 100 events; the source may contain more",
     "Application: stopped after 100 events, the channel could not be read further (EvtNext failed)",
-  ])("classifies backend reader truncation as limitReached: %s", (message) => {
+  ])("keeps text-only reader failures generic: %s", (message) => {
     expect(mergeDiagnosisCoverageGaps([], [], [message], [])).toEqual([
       {
         source: "Application",
-        kind: "limitReached",
+        kind: "record",
         reason: message.slice("Application: ".length),
       },
     ]);

@@ -21,12 +21,13 @@ export function EvtxCoverageBanner() {
   const legacyGaps = useEvtxStore((s) => s.coverageGaps);
   const structuredGaps = useEvtxStore((s) => s.coverageDetails);
   const tailGaps = useEvtxStore((s) => s.tailCoverageGaps);
+  const tailNotices = useEvtxStore((s) => s.tailNotices);
   const archiveMembers = useEvtxStore((s) => s.archiveMembers);
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const [collapsed, setCollapsed] = useState(false);
 
   const gaps = useMemo(
-    () => [...new Set([...legacyGaps, ...tailGaps, ...structuredGaps.map(formatCoverageGap)])],
+    () => [...new Set([...legacyGaps, ...[...tailGaps, ...structuredGaps].map(formatCoverageGap)])],
     [legacyGaps, tailGaps, structuredGaps]
   );
   const displayedGaps = useMemo(
@@ -59,7 +60,8 @@ export function EvtxCoverageBanner() {
 
   // The live region remains mounted so screen readers announce newly loaded gaps and member
   // provenance. An empty region stays unstyled and carries no children.
-  const empty = gaps.length === 0 && archiveMemberMessages.length === 0;
+  const hasDetails = gaps.length > 0 || archiveMemberMessages.length > 0;
+  const empty = !hasDetails && tailNotices.length === 0;
 
   return (
     <div
@@ -77,13 +79,16 @@ export function EvtxCoverageBanner() {
               fontFamily: LOG_UI_FONT_FAMILY,
               fontSize,
               lineHeight: `${rowLineHeight}px`,
-              color: tokens.colorPaletteDarkOrangeForeground1,
-              backgroundColor: tokens.colorPaletteDarkOrangeBackground1,
-              borderBottom: `1px solid ${tokens.colorPaletteDarkOrangeBorderActive}`,
+              color: hasDetails ? tokens.colorPaletteDarkOrangeForeground1 : tokens.colorNeutralForeground2,
+              backgroundColor: hasDetails ? tokens.colorPaletteDarkOrangeBackground1 : tokens.colorNeutralBackground2,
+              borderBottom: `1px solid ${hasDetails ? tokens.colorPaletteDarkOrangeBorderActive : tokens.colorNeutralStroke2}`,
             }
       }
     >
-      {empty ? null : (
+      {tailNotices.map(({ channel, message }) => (
+        <div key={channel}>{message}</div>
+      ))}
+      {hasDetails && (
         <>
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
             <span style={{ fontWeight: tokens.fontWeightSemibold }}>{summary}</span>
