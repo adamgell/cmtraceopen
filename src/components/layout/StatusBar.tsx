@@ -135,6 +135,15 @@ export function StatusBar() {
   const selectedId = useLogStore((s) => s.selectedId);
   const isLoading = useLogStore((s) => s.isLoading);
   const isPaused = useLogStore((s) => s.isPaused);
+  const firewallTailStopped = useLogStore((s) => {
+    const isStopped = (path: string) => {
+      const owner = s.firewallSources[path];
+      return owner !== undefined && owner.watchEpoch > 0 && !owner.active;
+    };
+    return s.sourceOpenMode === "aggregate-folder"
+      ? s.aggregateFiles.some((file) => isStopped(file.filePath))
+      : s.openFilePath !== null && isStopped(s.openFilePath);
+  });
   const sourceStatus = useLogStore((s) => s.sourceStatus);
   const folderLoadProgress = useLogStore((s) => s.folderLoadProgress);
   const folderLoadCurrentFile = useLogStore((s) => s.folderLoadCurrentFile);
@@ -291,7 +300,9 @@ export function StatusBar() {
 
   if (activeView === "log") {
     leftParts = [
-      streamStatus.label,
+      firewallTailStopped && streamStatus.mode !== "loading"
+        ? "Firewall live updates stopped"
+        : streamStatus.label,
       uiChromeStatus.viewLabel,
       uiChromeStatus.detailsLabel,
       uiChromeStatus.infoLabel,

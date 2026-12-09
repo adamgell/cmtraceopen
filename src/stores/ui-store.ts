@@ -267,7 +267,13 @@ export interface UiState {
   resetColumnOrder: () => void;
   toggleSidebar: () => void;
   resetColumns: () => void;
-  openTab: (filePath: string, fileName: string, sourceContext?: TabSourceContext | null, fileKind?: TabFileKind) => void;
+  openTab: (
+    filePath: string,
+    fileName: string,
+    sourceContext?: TabSourceContext | null,
+    fileKind?: TabFileKind,
+    options?: { activate?: boolean },
+  ) => void;
   closeTab: (index: number) => void;
   clearTabs: () => void;
   switchTab: (index: number) => void;
@@ -535,7 +541,10 @@ export const useUiStore = create<UiState>()(
         const activeWorkspace = get().activeWorkspace;
         const workspace = getWorkspace(activeWorkspace);
 
-        if (workspace.capabilities?.keepsViewOnLogLoad) {
+        const keeps = workspace.capabilities?.keepsViewOnLogLoad;
+        const keepsView =
+          keeps === true || (typeof keeps === "object" && keeps.includes(trigger));
+        if (keepsView) {
           // This workspace shows the log it loaded itself, so a log load that
           // started in it stays there. Explicit navigation still switches.
           console.info("[ui-store] keeping workspace visible for log load", {
@@ -730,7 +739,7 @@ export const useUiStore = create<UiState>()(
         set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
       resetColumns: () => set({ columnWidths: {}, columnOrder: null }),
 
-      openTab: (filePath, fileName, sourceContext, fileKind) => {
+      openTab: (filePath, fileName, sourceContext, fileKind, { activate = true } = {}) => {
         if (!filePath) {
           console.warn("[ui-store] openTab called with empty filePath, ignoring");
           return;
@@ -738,6 +747,7 @@ export const useUiStore = create<UiState>()(
         const { openTabs } = get();
         const existingIndex = openTabs.findIndex((t) => t.filePath === filePath);
         if (existingIndex >= 0) {
+          if (!activate) return;
           // Update source context and fileKind if provided (may have changed)
           const updates: Partial<TabState> = {};
           if (sourceContext) updates.sourceContext = sourceContext;
@@ -762,8 +772,10 @@ export const useUiStore = create<UiState>()(
         };
         set({
           openTabs: [...openTabs, newTab],
-          activeTabIndex: openTabs.length,
-          showInfoPane: get().defaultShowInfoPane,
+          ...(activate ? {
+            activeTabIndex: openTabs.length,
+            showInfoPane: get().defaultShowInfoPane,
+          } : {}),
         });
       },
 

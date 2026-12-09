@@ -91,6 +91,7 @@ fn firewall_candidate_commit_checks_current_owner() {
     state.open_files.lock().unwrap().insert(
         path.clone(),
         crate::state::app_state::OpenFile {
+            read_order: 0,
             path: path.clone(),
             parser_selection: crate::parser::ResolvedParser::windows_firewall(),
             initial_logical_record: None,
