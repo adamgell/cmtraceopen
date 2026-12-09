@@ -754,6 +754,8 @@ const CORRELATION_CANDIDATE_BUDGET_REASON: &str =
 const MAX_CORRELATION_EDGE_BYTES: usize = 16 * 1024 * 1024;
 const CORRELATION_EDGE_BUDGET_REASON: &str =
     "correlation edge output budget reached; additional edges omitted";
+const CORRELATION_INPUT_PEER_REASON: &str =
+    "correlation input limit reached; a same-machine exact identity peer was omitted";
 
 fn disambiguate_observation_ids(
     observations: &[TimelineCorrelationObservation],
@@ -839,13 +841,14 @@ fn disambiguate_observation_ids(
 pub fn correlate_observations(
     observations: &[TimelineCorrelationObservation],
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
-    correlate_observations_inner(observations, false, false)
+    correlate_observations_inner(observations, false, false, std::iter::empty())
 }
 
-fn correlate_observations_inner(
+fn correlate_observations_inner<'a>(
     observations: &[TimelineCorrelationObservation],
     quarantine_reused_record_keys: bool,
     mut reused_record_key: bool,
+    omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -880,6 +883,32 @@ fn correlate_observations_inner(
                 .entry((machine.clone(), key.value.clone()))
                 .or_default()
                 .insert(observation.origin_id.clone());
+        }
+    }
+
+    // Omitted observations can disprove uniqueness, but must not participate in
+    // pairing. Retain at most one witness per retained group, never the omitted rows.
+    let mut groups_with_omitted_peers = BTreeSet::new();
+    let mut origins_with_omitted_peers = BTreeSet::new();
+    for origin in omitted_origins {
+        let observation = observation_from_origin(origin);
+        let Some(machine) = observation.machine else {
+            continue;
+        };
+        if by_id.contains_key(&observation.origin_id) {
+            continue;
+        }
+        for key in observation.exact_keys {
+            let kind = correlation_kind(&key.kind);
+            if kind == TimelineCorrelationKeyKind::ProviderChannelEventRecord {
+                continue;
+            }
+            let group_key = (machine.clone(), kind, key.value);
+            if let Some((group, members)) = exact_groups.get_key_value(&group_key) {
+                if groups_with_omitted_peers.insert(group) {
+                    origins_with_omitted_peers.extend(members.iter().map(String::as_str));
+                }
+            }
         }
     }
 
@@ -1063,7 +1092,13 @@ fn correlate_observations_inner(
                 .get(source)?
                 .iter()
                 .find(|(peer, _)| *peer != partner)
-                .map(|(_, reason)| (source, reason))
+                .map(|(_, reason)| (source, reason.as_str()))
+        })
+        .or_else(|| {
+            [left.as_str(), right.as_str()]
+                .into_iter()
+                .find(|source| origins_with_omitted_peers.contains(source))
+                .map(|source| (source, CORRELATION_INPUT_PEER_REASON))
         });
         let ambiguous = exact && (!conflicting_candidates.is_empty() || skipped_partner.is_some());
         let strength = if ambiguous {
@@ -1142,7 +1177,7 @@ fn correlate_observations_inner(
                 .or_else(|| {
                     skipped_partner.map(|(source, reason)| TimelineCoverageGap {
                         source: source.to_string(),
-                        reason: reason.clone(),
+                        reason: reason.to_string(),
                     })
                 })
                 .or_else(|| {
@@ -1211,6 +1246,11 @@ fn correlate_observations_inner(
     }
 
     let mut gap_set = fanout_gaps;
+    gap_set.extend(
+        origins_with_omitted_peers
+            .into_iter()
+            .map(|id| (id.to_string(), CORRELATION_INPUT_PEER_REASON.to_string())),
+    );
     if reused_record_key {
         let gap = event_record_reuse_gap();
         gap_set.insert((gap.source, gap.reason));
@@ -1288,13 +1328,21 @@ pub fn correlate_timeline(
 pub fn correlate_origins<'a>(
     origins: impl IntoIterator<Item = &'a TimelineOrigin>,
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
+    correlate_origins_with_omissions(origins, std::iter::empty())
+}
+
+/// Correlates retained origins while allowing omitted exact peers to disprove uniqueness.
+pub fn correlate_origins_with_omissions<'a>(
+    origins: impl IntoIterator<Item = &'a TimelineOrigin>,
+    omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
+) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
     let origins = origins.into_iter().collect::<Vec<_>>();
     let reused_record_key = has_reused_event_record_numbers(origins.iter().copied());
     let observations = origins
         .into_iter()
         .map(observation_from_origin)
         .collect::<Vec<_>>();
-    correlate_observations_inner(&observations, true, reused_record_key)
+    correlate_observations_inner(&observations, true, reused_record_key, omitted_origins)
 }
 
 /// Validates the collector's generated bundle-directory identifier.

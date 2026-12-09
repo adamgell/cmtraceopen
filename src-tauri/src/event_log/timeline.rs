@@ -8,10 +8,10 @@
 
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
-    bundle_from_source, correlate_origins, event_origin_base_id, event_record_reuse_gap,
-    from_log_entry, has_reused_event_record_numbers, merge, origin_sort_cmp, TimelineItem,
-    TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem, UnplacedReason,
-    REUSED_EVENT_RECORD_ID,
+    bundle_from_source, correlate_origins_with_omissions, event_origin_base_id,
+    event_record_reuse_gap, from_log_entry, has_reused_event_record_numbers, merge,
+    origin_sort_cmp, TimelineItem, TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem,
+    UnplacedReason, REUSED_EVENT_RECORD_ID,
 };
 use std::collections::HashMap;
 
@@ -581,7 +581,12 @@ fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize)
     let omitted_origin_count = projection.omitted_origin_count();
     let retained_origin_count = projection.origins.len();
     let relevant_origin_count = projection.relevant_origin_count;
-    let (edges, mut gaps) = correlate_origins(projection.origins);
+    let omitted_origins = origins
+        .clone()
+        .filter(|origin| carries_meaningful_correlation_identity(origin))
+        .skip(retained_origin_count)
+        .take(omitted_origin_count);
+    let (edges, mut gaps) = correlate_origins_with_omissions(projection.origins, omitted_origins);
     let reuse_gap = event_record_reuse_gap();
     if !gaps.contains(&reuse_gap) && has_reused_event_record_numbers(origins) {
         gaps.push(reuse_gap);
@@ -1350,6 +1355,10 @@ mod tests {
 
     #[test]
     fn genuinely_correlatable_overflow_is_one_exact_grouped_gap() {
+        use cmtraceopen_parser::unified_timeline::{
+            origin_id, TimelineCorrelationCoverageState, TimelineCorrelationStrength,
+        };
+
         let records = (1..=3)
             .map(|id| {
                 let mut event = record(id, "correlatable", EvtxLevel::Information);
@@ -1362,6 +1371,21 @@ mod tests {
         let mut timeline = build(&[], &records);
 
         refresh_correlations_with_limit(&mut timeline, 2);
+
+        assert_eq!(timeline.edges.len(), 1);
+        let edge = &timeline.edges[0];
+        assert_eq!(edge.strength, TimelineCorrelationStrength::Ambiguous);
+        assert_eq!(edge.coverage.state, TimelineCorrelationCoverageState::Gap);
+        let gap = edge
+            .coverage
+            .gap
+            .as_ref()
+            .expect("the edge has incomplete coverage");
+        assert!(gap.reason.contains("correlation input limit"));
+        assert!(gap.source == edge.from_id || edge.to_id.as_ref() == Some(&gap.source));
+        assert!(!edge
+            .candidate_ids
+            .contains(&origin_id(&timeline.items[2].origin)));
 
         let projection_gap = timeline
             .coverage_gaps
@@ -1380,6 +1404,46 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn unrelated_overflow_does_not_weaken_an_exact_same_machine_pair() {
+        use cmtraceopen_parser::unified_timeline::{
+            TimelineCorrelationCoverageState, TimelineCorrelationStrength,
+        };
+
+        let mut first = record(1, "first", EvtxLevel::Information);
+        first.event_record_id = 1;
+        first.computer = "HOST-A".into();
+        first.activity_id = Some("{shared-activity}".into());
+        let mut second = first.clone();
+        second.timestamp_epoch = 2;
+        second.event_record_id = 2;
+
+        for (machine, activity_id) in [
+            ("HOST-B", "{shared-activity}"),
+            ("HOST-A", "{other-activity}"),
+            ("Unknown", "{shared-activity}"),
+        ] {
+            let mut omitted = first.clone();
+            omitted.timestamp_epoch = 3;
+            omitted.event_record_id = 3;
+            omitted.computer = machine.into();
+            omitted.activity_id = Some(activity_id.into());
+            let mut timeline = build(&[], &[first.clone(), second.clone(), omitted]);
+
+            refresh_correlations_with_limit(&mut timeline, 2);
+
+            assert_eq!(timeline.edges.len(), 1, "{machine} {activity_id}");
+            assert_eq!(
+                timeline.edges[0].strength,
+                TimelineCorrelationStrength::Exact
+            );
+            assert_eq!(
+                timeline.edges[0].coverage.state,
+                TimelineCorrelationCoverageState::Covered
+            );
+        }
     }
 
     #[test]
