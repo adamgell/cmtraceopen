@@ -777,6 +777,38 @@ fn item09_fully_offset_capture_is_cross_source_comparable() {
 }
 
 #[test]
+fn item09_console_rejects_offsets_of_one_day_or_more() {
+    for (offset, utc) in [
+        ("+2359", Some("2024-03-14T10:01:00.123456000Z")),
+        ("-2359", Some("2024-03-16T09:59:00.123456000Z")),
+        ("+2400", None),
+        ("-2400", None),
+        ("+2500", None),
+    ] {
+        let timestamp = format!("2024-03-15 10:00:00.123456{offset}");
+        let export = format!(
+            "Timestamp                       Thread     Type        Activity             PID    TTL\n\
+             {timestamp} 0x1a2b3    Default     0x0                  312    0    CompanyPortal: (Sync) [com.microsoft.CompanyPortal:Sync] Report\n"
+        );
+        let capture = parse_console_export(&export);
+        let record = record_at(&capture, 0);
+
+        assert_eq!(record.timestamp.raw_text, timestamp);
+        assert_eq!(record.timestamp.original_offset.as_deref(), Some(offset));
+        assert_eq!(record.timestamp.normalized_utc.as_deref(), utc, "{offset}");
+        assert_eq!(
+            capture.is_cross_source_comparable(),
+            utc.is_some(),
+            "{offset}"
+        );
+        if utc.is_none() {
+            assert_eq!(record.timestamp.kind, PortalTimestampKind::Invalid);
+            assert_eq!(record.parse_state, PortalConsoleParseState::Malformed);
+        }
+    }
+}
+
+#[test]
 fn item09_a_single_zoneless_record_downgrades_the_whole_capture() {
     let export = "\
 Timestamp                       Thread     Type        Activity             PID    TTL
