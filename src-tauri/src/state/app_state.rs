@@ -102,6 +102,7 @@ pub struct AppState {
     /// Firewall checkpoints that belong to parse results awaiting watcher admission.
     pub(crate) prepared_firewall_sources: Mutex<HashMap<String, PreparedFirewallSource>>,
     pub(crate) firewall_parse_order: AtomicU64,
+    firewall_page_generation: AtomicU64,
     /// Workers and watcher epoch watermarks keyed by file path.
     pub(crate) tail_sessions: Mutex<HashMap<PathBuf, TailSessionSlot>>,
     tail_watch_epoch: AtomicU64,
@@ -163,6 +164,21 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn firewall_page_generation(&self) -> u64 {
+        self.firewall_page_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn clear_prepared_firewall_sources(&self) -> Result<(), crate::error::AppError> {
+        let mut prepared = self
+            .prepared_firewall_sources
+            .lock()
+            .map_err(|error| crate::error::AppError::State(error.to_string()))?;
+        self.firewall_page_generation
+            .fetch_add(1, Ordering::Release);
+        prepared.clear();
+        Ok(())
+    }
+
     pub(crate) fn allocate_tail_watch_epoch(&self) -> Result<u64, crate::error::AppError> {
         self.tail_watch_epoch
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
@@ -189,6 +205,7 @@ impl AppState {
             open_files: Mutex::new(HashMap::new()),
             prepared_firewall_sources: Mutex::new(HashMap::new()),
             firewall_parse_order: AtomicU64::new(0),
+            firewall_page_generation: AtomicU64::new(0),
             tail_sessions: Mutex::new(HashMap::new()),
             tail_watch_epoch: AtomicU64::new(0),
             initial_file_paths: Mutex::new(initial_file_paths),

@@ -195,6 +195,18 @@ pub fn run() {
             initial_launch.workspace,
             initial_launch.elevation_restore,
         ))
+        .on_page_load(|webview, page| {
+            use tauri::Manager as _;
+
+            if webview.label() != "main" || page.event() != tauri::webview::PageLoadEvent::Started {
+                return;
+            }
+            if let Some(state) = webview.try_state::<AppState>() {
+                if let Err(error) = state.clear_prepared_firewall_sources() {
+                    log::warn!("Could not clear abandoned Firewall parses: {error}");
+                }
+            }
+        })
         .setup(|app| {
             #[cfg(desktop)]
             app.handle()

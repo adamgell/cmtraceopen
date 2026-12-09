@@ -262,6 +262,7 @@ fn ordinary_tail_seed(
 
 fn prepare_firewall_sources(
     state: &AppState,
+    page_generation: u64,
     files: impl IntoIterator<Item = OpenFile>,
 ) -> Result<(), crate::error::AppError> {
     let candidates: Vec<_> = files
@@ -287,6 +288,11 @@ fn prepare_firewall_sources(
         .prepared_firewall_sources
         .lock()
         .map_err(|e| crate::error::AppError::State(e.to_string()))?;
+    if page_generation != state.firewall_page_generation() {
+        return Err(crate::error::AppError::State(
+            "The source was read for a previous application page.".into(),
+        ));
+    }
     let unretained = pending.values().filter(|source| !source.retained).count();
     if unretained.saturating_add(candidates.len()) > MAX_UNRETAINED_FIREWALL_SOURCES {
         return Err(crate::error::AppError::State(
@@ -368,13 +374,14 @@ pub(super) fn open_log_file_impl(
     state: &AppState,
     watchable: bool,
 ) -> Result<NativeParseResult, crate::error::AppError> {
+    let page_generation = state.firewall_page_generation();
     let artifacts = parser::parse_file_with_artifacts(path)
         .map_err(|reason| classify_open_failure(path, reason))?;
     let (mut result, opened) = prepare_open_result(artifacts);
     result.ordinary_tail_seed =
         ordinary_tail_seed(&opened, next_record_id(&result.entries), result.total_lines)?;
     if watchable {
-        prepare_firewall_sources(state, [opened])?;
+        prepare_firewall_sources(state, page_generation, [opened])?;
     }
     Ok(result)
 }
@@ -409,6 +416,7 @@ pub fn parse_files_batch(
 ) -> Result<Vec<NativeParseResult>, crate::error::AppError> {
     use rayon::prelude::*;
 
+    let page_generation = state.firewall_page_generation();
     let total = paths.len() as u32;
     log::info!("event=parse_files_batch_start file_count={total}");
     for (i, path) in paths.iter().enumerate() {
@@ -519,7 +527,7 @@ pub fn parse_files_batch(
             }
         }
     }
-    prepare_firewall_sources(&state, open_file_states)?;
+    prepare_firewall_sources(&state, page_generation, open_file_states)?;
 
     let total_ms = batch_start.elapsed().as_millis();
     log::info!(
@@ -551,6 +559,7 @@ fn open_log_folder_aggregate_impl(
     path: String,
     state: &AppState,
 ) -> Result<NativeAggregateParseResult, crate::error::AppError> {
+    let page_generation = state.firewall_page_generation();
     let listing = list_log_folder(path.clone())?;
     let file_entries: Vec<&FolderEntry> = listing
         .entries
@@ -646,7 +655,7 @@ fn open_log_folder_aggregate_impl(
             file.ordinary_tail_seed = ordinary_tail_seed(&opened, next_id, file.total_lines)?;
             prepared.push(opened);
         }
-        prepare_firewall_sources(state, prepared)?;
+        prepare_firewall_sources(state, page_generation, prepared)?;
     }
 
     Ok(NativeAggregateParseResult {
@@ -1734,6 +1743,41 @@ mod firewall_wire_tests {
         let pending = state.prepared_firewall_sources.lock().unwrap();
         assert_eq!(pending.len(), 1);
         assert!(pending[&latest_id].retained);
+    }
+
+    #[test]
+    fn webview_reload_clears_abandoned_reservations_and_fences_a_late_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invented.log");
+        std::fs::write(&path, SYNTHETIC).unwrap();
+        let state = AppState::new(vec![]);
+        let parse = || parser::parse_file_with_artifacts(path.to_str().unwrap()).unwrap();
+        let (_, admitted) = prepare_open_result(parse());
+        state
+            .open_files
+            .lock()
+            .unwrap()
+            .insert(path.clone(), admitted);
+        let generation = state.firewall_page_generation();
+        let (_, reservation) = prepare_open_result(parse());
+        prepare_firewall_sources(&state, generation, [reservation]).unwrap();
+        let (_, in_flight) = prepare_open_result(parse());
+
+        state.clear_prepared_firewall_sources().unwrap();
+
+        assert!(state.prepared_firewall_sources.lock().unwrap().is_empty());
+        assert!(state.open_files.lock().unwrap().contains_key(&path));
+        assert_ne!(state.firewall_page_generation(), generation);
+        let late_result = prepare_firewall_sources(&state, generation, [in_flight]);
+        assert!(
+            late_result.is_err(),
+            "a prior page cannot reserve after reloading"
+        );
+        assert!(state.prepared_firewall_sources.lock().unwrap().is_empty());
+
+        let (_, fresh) = prepare_open_result(parse());
+        prepare_firewall_sources(&state, state.firewall_page_generation(), [fresh]).unwrap();
+        assert_eq!(state.prepared_firewall_sources.lock().unwrap().len(), 1);
     }
     #[test]
     fn firewall_single_and_batch_preparation_share_the_native_envelope() {
