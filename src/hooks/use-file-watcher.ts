@@ -2,7 +2,7 @@ import type { FirewallControlToken, LogFormat } from "../types/log";
 import { sameFirewallControl } from "../stores/firewall-state";
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { useLogStore } from "../stores/log-store";
+import { getTailSourceOpenMode, useLogStore } from "../stores/log-store";
 import { startTail, stopTail, pauseTail, resumeTail } from "../lib/commands";
 import { parseTailPayload } from "../lib/tail-payload-validation";
 
@@ -40,7 +40,7 @@ function startSourceWatch(path: string, format: LogFormat, offset: number, nextI
  */
 export function useFileWatcher() {
   const openFilePath = useLogStore((s) => s.openFilePath);
-  const sourceOpenMode = useLogStore((s) => s.sourceOpenMode);
+  const sourceOpenMode = useLogStore(getTailSourceOpenMode);
   const aggregateFiles = useLogStore((s) => s.aggregateFiles);
   const aggregateTailGeneration = useLogStore(
     (s) => s.aggregateTailGeneration,
@@ -63,7 +63,7 @@ export function useFileWatcher() {
   const resetMergedEntries = useLogStore((s) => s.resetMergedEntries);
   const setParserSelection = useLogStore((s) => s.setParserSelection);
   const setTotalLines = useLogStore((s) => s.setTotalLines);
-  const firewallSessionKey = useLogStore(s => s.sourceOpenMode === "aggregate-folder"
+  const firewallSessionKey = useLogStore(s => getTailSourceOpenMode(s) === "aggregate-folder"
     ? JSON.stringify(s.aggregateFiles.map(file => [file.filePath, s.firewallSources[file.filePath]?.sessionId]))
     : s.firewallSources[s.openFilePath ?? ""]?.sessionId ?? "");
   const aggregateTailKey = JSON.stringify(
@@ -176,9 +176,10 @@ export function useFileWatcher() {
         reset,
       } = payload;
       const state = useLogStore.getState();
+      const mode = getTailSourceOpenMode(state);
       // Merged tabs do not tail firewall sources (see createMergedTab). A late
       // firewall event must not reconcile its rows into the merged view.
-      if (state.sourceOpenMode === "merged" && (payload.firewallControl || state.firewallSources[filePath])) {
+      if (mode === "merged" && (payload.firewallControl || state.firewallSources[filePath])) {
         return;
       }
       if (payload.firewallControl || state.firewallSources[filePath]) {
@@ -186,7 +187,7 @@ export function useFileWatcher() {
         return;
       }
 
-      if (state.sourceOpenMode === "aggregate-folder") {
+      if (mode === "aggregate-folder") {
         const isTrackedFile = state.aggregateFiles.some((file) => file.filePath === filePath);
 
         if (!isTrackedFile) {
@@ -224,7 +225,7 @@ export function useFileWatcher() {
         return;
       }
 
-      if (state.sourceOpenMode === "merged") {
+      if (mode === "merged") {
         if (!state.mergedTabState?.sourceFilePaths.includes(filePath)) {
           return;
         }
@@ -251,7 +252,7 @@ export function useFileWatcher() {
 
       const currentPath = state.openFilePath;
 
-      if (state.sourceOpenMode !== "single-file" || !currentPath || currentPath !== filePath) {
+      if (mode !== "single-file" || !currentPath || currentPath !== filePath) {
         return;
       }
 

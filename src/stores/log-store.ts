@@ -784,6 +784,14 @@ interface LogState {
   setDiffDisplayMode: (mode: "side-by-side" | "unified") => void;
 }
 
+/** The source whose rows are retained underneath a comparison. */
+export function getTailSourceOpenMode(state: {
+  sourceOpenMode: SourceOpenMode;
+  preDiffSourceOpenMode: Exclude<SourceOpenMode, "diff">;
+}): Exclude<SourceOpenMode, "diff"> {
+  return state.sourceOpenMode === "diff" ? state.preDiffSourceOpenMode : state.sourceOpenMode;
+}
+
 /** Debounced version of recomputeAndSetMatches for keystroke-driven updates. */
 let recomputeTimer: ReturnType<typeof setTimeout> | null = null;
 const RECOMPUTE_DEBOUNCE_MS = 150;
@@ -894,8 +902,12 @@ export const useLogStore = create<LogState>((set, get) => ({
     let applied = false;
     let acceptedSource: FirewallSourceState | undefined;
     set(state => {
-      const aggregate = state.sourceOpenMode === "aggregate-folder";
-      if (aggregate ? !state.aggregateFiles.some(file => file.filePath === payload.filePath) : state.openFilePath !== payload.filePath) return state;
+      const mode = getTailSourceOpenMode(state);
+      const aggregate = mode === "aggregate-folder";
+      const ownsSource = aggregate
+        ? state.aggregateFiles.some(file => file.filePath === payload.filePath)
+        : mode === "single-file" && state.openFilePath === payload.filePath;
+      if (!ownsSource) return state;
       const source = state.firewallSources[payload.filePath];
       if (!source) return state;
       const reconciled = reconcileFirewallRows(state.entries, source, payload, aggregate);
@@ -922,13 +934,14 @@ export const useLogStore = create<LogState>((set, get) => ({
       const state = get();
       const cached = getCachedTabSnapshot(payload.filePath);
       const source = state.firewallSources[payload.filePath];
-      const ownsView = state.sourceOpenMode === "aggregate-folder"
+      const mode = getTailSourceOpenMode(state);
+      const ownsView = mode === "aggregate-folder"
         ? state.aggregateFiles.some(file => file.filePath === payload.filePath)
-        : state.openFilePath === payload.filePath;
+        : mode === "single-file" && state.openFilePath === payload.filePath;
       // Subscribers can replace the source or active view during publication.
       if (cached && source && source === acceptedSource && ownsView) {
         const entries = state.entries.filter(row => row.filePath === payload.filePath).map(row => ({ ...row, id: source.sourceIds[row.lineNumber] }));
-        const totalLines = state.sourceOpenMode === "aggregate-folder"
+        const totalLines = mode === "aggregate-folder"
           ? state.aggregateFiles.find(file => file.filePath === payload.filePath)?.totalLines ?? cached.totalLines
           : state.totalLines;
         setCachedTabSnapshot(payload.filePath, { ...cached, entries, totalLines });
