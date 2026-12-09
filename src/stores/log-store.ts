@@ -825,9 +825,14 @@ function recomputeAndSetMatches(): void {
   });
 }
 
-function carryPendingScrollTarget(state: LogState, entries: LogEntry[]): LogState["pendingScrollTarget"] {
+function carryPendingScrollTarget(
+  state: LogState,
+  entries: LogEntry[],
+  resetFilePath?: string,
+): LogState["pendingScrollTarget"] {
   const target = state.pendingScrollTarget;
-  return target?.entries === state.entries ? { ...target, entries } : null;
+  if (!target || target.entries !== state.entries || target.filePath === resetFilePath) return null;
+  return { ...target, entries };
 }
 
 export const useLogStore = create<LogState>((set, get) => ({
@@ -877,7 +882,9 @@ export const useLogStore = create<LogState>((set, get) => ({
       applied = true;
       acceptedSource = reconciled.source;
       return { entries, aggregateFiles,
-        pendingScrollTarget: payload.reset ? null : carryPendingScrollTarget(state, entries),
+        pendingScrollTarget: payload.reset && !aggregate
+          ? null
+          : carryPendingScrollTarget(state, entries, payload.reset ? payload.filePath : undefined),
         firewallSources: { ...state.firewallSources, [payload.filePath]: reconciled.source },
         totalLines: aggregate ? aggregateFiles.reduce((sum, file) => sum + file.totalLines, 0) : payload.reset ? observed : Math.max(state.totalLines, observed),
         guidNameMap: buildGuidNameMap(entries),
@@ -1193,6 +1200,7 @@ export const useLogStore = create<LogState>((set, get) => ({
 
       return {
         entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries, filePath),
         aggregateFiles,
         totalLines:
           aggregateFiles.length > 0

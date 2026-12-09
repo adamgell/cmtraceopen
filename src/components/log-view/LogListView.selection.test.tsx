@@ -337,6 +337,50 @@ describe("LogListView selection and jump fixtures", () => {
     expect(useLogStore.getState().pendingScrollTarget).toBeNull();
   });
 
+  it.each([
+    { source: "another file", rotatesTarget: false },
+    { source: "the target file", rotatesTarget: true },
+  ])("handles aggregate rollover of $source while a jump waits for filtering", ({ rotatesTarget }) => {
+    const folder = "C:/Windows/CCM/Logs";
+    const target = makeEntry(3);
+    const otherFile = {
+      ...makeEntry(2),
+      filePath: `${folder}/Archive/AppEnforce.log`,
+      lineNumber: target.lineNumber,
+    };
+    const rotated = rotatesTarget ? target : otherFile;
+    const replacement = { ...rotated, message: "Policy evaluation after rollover" };
+    useLogStore.setState({
+      activeSource: { kind: "folder", path: folder },
+      sourceOpenMode: "aggregate-folder",
+      openFilePath: null,
+      selectedSourceFilePath: null,
+      entries: [otherFile, target],
+    });
+    useFilterStore.getState().setClauses([{ field: "Message", op: "Contains", value: "Policy" }]);
+    useFilterStore.getState().setIsFiltering(true);
+    render(<LogListView />);
+
+    const request = { filePath: target.filePath, lineNumber: target.lineNumber };
+    act(() => useLogStore.getState().setPendingScrollTarget(request));
+    expect(useLogStore.getState().selectedId).toBeNull();
+    expect(useLogStore.getState().pendingScrollTarget).toMatchObject(request);
+
+    act(() => useLogStore.getState().resetAggregateEntries(rotated.filePath, [replacement]));
+    const updatedRows = useLogStore.getState().entries;
+    expect(updatedRows.find((entry) => entry.filePath === rotated.filePath)).toMatchObject({
+      lineNumber: target.lineNumber,
+      message: replacement.message,
+    });
+    act(() => {
+      useFilterStore.getState().setFilteredIds(new Set(updatedRows.map((entry) => entry.id)));
+      useFilterStore.getState().setIsFiltering(false);
+    });
+
+    expect(useLogStore.getState().selectedId).toBe(rotatesTarget ? null : target.id);
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+  });
+
   it("reports failure when the current filter cannot settle a pending jump", () => {
     const target = makeEntry(3);
     useFilterStore.getState().setClauses([{ field: "Message", op: "Contains", value: "Policy" }]);
