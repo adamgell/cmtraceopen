@@ -324,7 +324,7 @@ export interface RecordLinkCounts {
   unattributedGapOrigins: number;
   /**
    * The edges are complete, the scan is complete, no origin was unmatched, and the engine's gaps
-   * allow it: no limit or truncation left origins uncorrelated, the preview shows every gap, and
+   * allow it: there is no global gap, the source list is complete, and
    * every gap's origin was read. Only then may a record with no count be read as having no link
    * (`recordLinkStatus`).
    */

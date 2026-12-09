@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import type {
   EventLogAnalysisEdgePage,
   EventLogAnalysisSessionStatus,
+  EventLogAnalysisTimelineOrigins,
   EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
@@ -24,10 +25,9 @@ import {
 } from "./evtx-correlation-load";
 import {
   EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT,
-  EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
   EVENT_LOG_TIMELINE_PAGE_SIZE,
 } from "./evtx-timeline-paging";
-import type { TimelineCorrelationEdge, TimelineItem } from "./unified-timeline";
+import { timelineOriginId, type TimelineCorrelationEdge, type TimelineItem } from "./unified-timeline";
 
 const SESSION = "00000000-0000-4000-8000-000000000839";
 
@@ -79,10 +79,10 @@ interface FakeOptions {
 class FakeSession {
   readonly items: TimelineItem[];
   readonly edges: TimelineCorrelationEdge[];
-  readonly timelineCalls: { offset: number; limit: number }[] = [];
+  readonly originCalls: { ids: readonly string[]; offset: number; occurrenceOffset: number }[] = [];
   readonly edgeCalls: { offset: number; limit: number }[] = [];
   /** Reply tampering, by call index (0-based among that query's calls). */
-  failTimeline = new Map<number, Error | ((page: EventLogAnalysisTimelinePage) => EventLogAnalysisTimelinePage)>();
+  failOrigins = new Map<number, Error | ((page: EventLogAnalysisTimelineOrigins) => EventLogAnalysisTimelineOrigins)>();
   failEdges = new Map<number, Error | ((page: EventLogAnalysisEdgePage) => EventLogAnalysisEdgePage)>();
   readonly revision: number;
   readonly previewEdges: number;
@@ -121,18 +121,30 @@ class FakeSession {
       unplacedPreview: [],
       edgesPreview: offset === 0 ? this.edges.slice(0, this.previewEdges) : [],
       coverageGapsPreview: [],
+      coverageGapSources: null,
     };
   }
 
   deps(): CorrelationLoadDeps {
     return {
-      queryTimelinePage: async (sessionId, offset, limit) => {
-        const call = this.timelineCalls.length;
-        this.timelineCalls.push({ offset, limit });
-        const tamper = this.failTimeline.get(call);
+      queryOriginItems: async (sessionId, revision, ids, offset, occurrenceOffset) => {
+        const call = this.originCalls.length;
+        this.originCalls.push({ ids, offset, occurrenceOffset });
+        const tamper = this.failOrigins.get(call);
         if (tamper instanceof Error) throw tamper;
-        expect(sessionId).toBe(SESSION);
-        const page = this.page(offset, limit);
+        expect([sessionId, revision]).toEqual([SESSION, this.revision]);
+        const byId = new Map(this.items.map((item) => [timelineOriginId(item.origin), item]));
+        const requested = ids.slice(offset);
+        const items = requested.flatMap((id) => {
+          const item = byId.get(id);
+          return item === undefined ? [] : [item];
+        });
+        const page: EventLogAnalysisTimelineOrigins = {
+          sessionId, revision, offset, occurrenceOffset, items,
+          nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+          notFoundIds: requested.filter((id) => !byId.has(id)),
+          serializedBytes: Math.max(1, requested.length * 100),
+        };
         return tamper ? tamper(page) : page;
       },
       queryEdgePage: async (sessionId, offset, limit) => {
@@ -528,8 +540,8 @@ describe("a reply that arrives after the load was superseded is never returned",
         isCancelled: () => cancelled,
         deps: {
           ...deps,
-          queryTimelinePage: async (...args) => {
-            const page = await deps.queryTimelinePage(...args);
+          queryOriginItems: async (...args) => {
+            const page = await deps.queryOriginItems(...args);
             cancelled = true;
             return page;
           },
@@ -540,267 +552,154 @@ describe("a reply that arrives after the load was superseded is never returned",
 });
 
 describe("loadLinkedItems", () => {
-  const ids = (...indices: number[]) => new Set(indices.map((i) => `item-${i}`));
+  it("looks up distant endpoints at the same revision and reports missing IDs", async () => {
+    const session = new FakeSession({ itemCount: 100_001, edgeCount: 0, revision: 7 });
+    const queryOriginItems = vi.fn().mockResolvedValue({
+      sessionId: SESSION, revision: 7, offset: 0, occurrenceOffset: 0,
+      nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+      items: [session.items[100_000]], notFoundIds: ["absent"], serializedBytes: 500,
+    });
+    const loaded = await loadLinkedItems({
+      status: session.status(),
+      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
+      wantedIds: new Set(["item-100000", "absent"]),
+      isCancelled: never,
+      deps: { ...session.deps(), queryOriginItems },
+    });
+    expect(queryOriginItems).toHaveBeenCalledExactlyOnceWith(SESSION, 7, ["item-100000", "absent"], 0, 0);
+    expect(session.originCalls).toEqual([]);
+    expect(loaded).toMatchObject({ complete: true, items: [session.items[100_000]], notFoundIds: ["absent"] });
+  });
 
-  it("reads a one-page timeline from the first page and makes no call", async () => {
+  const fromSession = (session: FakeSession, wanted: string[], input: Partial<Parameters<typeof loadLinkedItems>[0]> = {}) =>
+    loadLinkedItems({
+      status: session.status(),
+      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
+      wantedIds: new Set(wanted),
+      isCancelled: never,
+      deps: session.deps(),
+      ...input,
+    });
+
+  it("uses an exhaustive first page and reports missing IDs without another call", async () => {
     const session = new FakeSession({ itemCount: 50, edgeCount: 0 });
-    const loaded = await loadLinkedItems({
-      status: session.status(),
-      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-      wantedIds: ids(3, 7, 999),
-      isCancelled: never,
-      deps: session.deps(),
+    const loaded = await fromSession(session, ["item-3", "absent", "item-7"]);
+    expect(session.originCalls).toEqual([]);
+    expect(loaded).toMatchObject({
+      items: [session.items[3], session.items[7]],
+      notFoundIds: ["absent"], pendingIds: [], complete: true, checkedIds: 3,
     });
-    expect(session.timelineCalls).toEqual([]);
-    expect(loaded.items.map((item) => item.message)).toEqual(["message 3", "message 7"]);
-    expect(loaded).toMatchObject({ complete: true, scannedItems: 50, totalItems: 50, error: null });
   });
 
-  it("scans every following page in order and keeps only the wanted items", async () => {
+  it("batches distinct origin IDs and reports progress against the requested total", async () => {
     const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
-    const loaded = await loadLinkedItems({
-      status: session.status(),
-      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-      wantedIds: ids(5, 1_200, 2_499),
-      isCancelled: never,
-      deps: session.deps(),
-    });
-    expect(session.timelineCalls).toEqual([
-      { offset: 1_000, limit: EVENT_LOG_TIMELINE_PAGE_SIZE },
-      { offset: 2_000, limit: EVENT_LOG_TIMELINE_PAGE_SIZE },
-    ]);
-    expect(loaded.items.map((item) => item.message)).toEqual([
-      "message 5",
-      "message 1200",
-      "message 2499",
-    ]);
-    expect(loaded).toMatchObject({ complete: true, scannedItems: 2_500, stoppedBy: null });
-    // Only wanted items are kept: the rest of the 2,500 were dropped as they were read.
-    expect(loaded.items).toHaveLength(3);
+    const wanted = session.items.slice(-1_001).map(({ origin }) => timelineOriginId(origin));
+    const onProgress = vi.fn();
+    const loaded = await fromSession(session, wanted, { onProgress });
+    expect(session.originCalls.map(({ ids }) => ids.length)).toEqual([1_000, 1]);
+    expect(loaded.items).toEqual(session.items.slice(-1_001));
+    expect(loaded.complete).toBe(true);
+    expect(onProgress.mock.calls.map(([p]) => p.checkedIds)).toEqual([1_000, 1_001]);
+    expect(onProgress).toHaveBeenLastCalledWith({ checkedIds: 1_001, totalIds: 1_001, retainedItems: 1_001 });
   });
 
-  it("does not claim an id that is missing is unplaced unless the scan completed", async () => {
+  it.each(["rows", "bytes"] as const)("resumes duplicate occurrences across the %s cap", async (omittedBy) => {
     const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
-    session.failTimeline.set(0, new Error("down"));
-    session.failTimeline.set(1, new Error("down"));
-    session.failTimeline.set(2, new Error("down"));
-    const loaded = await loadLinkedItems({
-      status: session.status(),
-      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-      wantedIds: ids(5, 1_200),
-      isCancelled: never,
-      deps: session.deps(),
+    const wanted = ["absent", "item-1", "item-2"];
+    const original = session.items[1]!;
+    const duplicate = { ...original, timestampMs: original.timestampMs + 1 };
+    const last = { ...original, timestampMs: original.timestampMs + 2 };
+    session.failOrigins.set(0, (page) => ({
+      ...page, items: [original], nextOffset: 1, nextOccurrenceOffset: 1, omittedBy,
+    }));
+    session.failOrigins.set(1, (page) => ({
+      ...page, items: [duplicate], nextOffset: 1, nextOccurrenceOffset: 2, omittedBy,
+    }));
+    session.failOrigins.set(2, (page) => ({ ...page, items: [last, session.items[2]!] }));
+    const onProgress = vi.fn();
+    const loaded = await fromSession(session, wanted, { onProgress });
+    expect(session.originCalls).toEqual([
+      { ids: wanted, offset: 0, occurrenceOffset: 0 },
+      { ids: wanted, offset: 1, occurrenceOffset: 1 },
+      { ids: wanted, offset: 1, occurrenceOffset: 2 },
+    ]);
+    expect(onProgress.mock.calls.map(([p]) => p.checkedIds)).toEqual([1, 1, 3]);
+    expect(loaded).toMatchObject({
+      items: [original, duplicate, last, session.items[2]], notFoundIds: ["absent"],
+      pendingIds: [], complete: true,
     });
-    expect(loaded.complete).toBe(false);
-    expect(loaded.stoppedBy).toBe("error");
-    expect(loaded.error).toBe("down");
-    // The first page was read; the second was not, so item 1200 is simply not read yet.
-    expect(loaded.items.map((item) => item.message)).toEqual(["message 5"]);
-    expect(loaded.scannedItems).toBe(1_000);
   });
 
-  it("stops at the byte budget and says so, without calling further", async () => {
-    const session = new FakeSession({ itemCount: 4_000, edgeCount: 0 });
-    // Every item is wanted; 100 bytes each, so 1,000 items is 100,000 bytes a page.
-    const loaded = await loadLinkedItems({
-      status: session.status(),
-      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-      wantedIds: new Set(session.items.map((item) => (item.origin as { stableId: string }).stableId)),
-      byteBudget: 150_000,
-      isCancelled: never,
-      deps: session.deps(),
-    });
-    expect(session.timelineCalls).toEqual([{ offset: 1_000, limit: EVENT_LOG_TIMELINE_PAGE_SIZE }]);
-    expect(loaded.stoppedBy).toBe("budget");
-    expect(loaded.complete).toBe(false);
-    expect(loaded.retainedBytes).toBe(200_000);
-    expect(loaded.items).toHaveLength(2_000);
-  });
-
-  it("stops on the first page when that alone is over budget", async () => {
-    const session = new FakeSession({ itemCount: 2_000, edgeCount: 0 });
-    const loaded = await loadLinkedItems({
-      status: session.status(),
-      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-      wantedIds: new Set(session.items.map((item) => (item.origin as { stableId: string }).stableId)),
-      byteBudget: 10,
-      isCancelled: never,
-      deps: session.deps(),
-    });
-    expect(session.timelineCalls).toEqual([]);
-    expect(loaded.stoppedBy).toBe("budget");
-  });
-
-  it("bounds what it keeps by the shared cache limit when no budget is given", async () => {
-    const session = new FakeSession({ itemCount: 2_000, edgeCount: 0 });
-    // One page whose kept share alone is one byte over the limit every timeline consumer shares.
-    const heavy = { ...session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE), serializedBytes: EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT + 1 };
-    const loaded = await loadLinkedItems({
-      status: session.status(),
-      initialPage: heavy,
-      wantedIds: new Set(session.items.map((item) => (item.origin as { stableId: string }).stableId)),
-      isCancelled: never,
-      deps: session.deps(),
-    });
-    expect(loaded.stoppedBy).toBe("budget");
-    expect(session.timelineCalls).toEqual([]);
-    // And just under the limit it goes on reading.
-    const light = { ...session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE), serializedBytes: EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT / 2 };
-    const more = await loadLinkedItems({
-      status: session.status(),
-      initialPage: light,
-      wantedIds: ids(5),
-      isCancelled: never,
-      deps: session.deps(),
-    });
-    expect(more.stoppedBy).toBeNull();
-  });
-
-  it("estimates kept bytes from the share of each page that was kept", async () => {
-    const session = new FakeSession({ itemCount: 1_000, edgeCount: 0 });
-    const loaded = await loadLinkedItems({
-      status: session.status(),
-      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-      wantedIds: ids(1, 2, 3, 4),
-      isCancelled: never,
-      deps: session.deps(),
-    });
-    expect(loaded.retainedBytes).toBe(400);
-  });
-
-  it("makes no call and keeps nothing when nothing is wanted, which is complete", async () => {
-    const session = new FakeSession({ itemCount: 5_000, edgeCount: 0 });
-    const loaded = await loadLinkedItems({
-      status: session.status(),
-      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-      wantedIds: new Set(),
-      isCancelled: never,
-      deps: session.deps(),
-    });
-    expect(session.timelineCalls).toEqual([]);
-    expect(loaded).toMatchObject({ items: [], complete: true, scannedItems: 0 });
-  });
-
-  it("is incomplete, with nothing read, when there is no usable session", async () => {
-    const session = new FakeSession({ itemCount: 50, edgeCount: 0 });
-    for (const [status, initialPage] of [
-      [null, session.page(0, 1000)],
-      [session.status(), null],
-      [{ ...session.status(), revision: 4 }, session.page(0, 1000)],
-    ] as const) {
-      const loaded = await loadLinkedItems({
-        status,
-        initialPage,
-        wantedIds: ids(1),
-        isCancelled: never,
-        deps: session.deps(),
-      });
-      expect(loaded.complete).toBe(false);
-      expect(loaded.items).toEqual([]);
+  it("retries failed lookups and leaves unqueried IDs pending", async () => {
+    const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
+    const attempts = EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT + 1;
+    for (let index = 0; index < attempts; index += 1) {
+      session.failOrigins.set(index, new Error("down"));
     }
-    expect(session.timelineCalls).toEqual([]);
-  });
-
-  it("reports progress after every page, ending at the total", async () => {
-    const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
-    const progress = vi.fn();
-    await loadLinkedItems({
-      status: session.status(),
-      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-      wantedIds: ids(5),
-      isCancelled: never,
-      onProgress: progress,
-      deps: session.deps(),
-    });
-    expect(progress.mock.calls.map(([p]) => p.scannedItems)).toEqual([1_000, 2_000, 2_500]);
-    expect(progress.mock.lastCall?.[0]).toEqual({
-      scannedItems: 2_500,
-      totalItems: 2_500,
-      retainedItems: 1,
+    const loaded = await fromSession(session, ["item-5", "absent"]);
+    expect(session.originCalls).toHaveLength(attempts);
+    expect(loaded).toMatchObject({
+      items: [], notFoundIds: [], pendingIds: ["item-5", "absent"], complete: false,
+      stoppedBy: "error", error: "down",
     });
   });
 
-  it("stops at once when cancelled between pages, and makes no further call", async () => {
+  it("stops before retaining a reply beyond the client byte budget", async () => {
+    const session = new FakeSession({ itemCount: 4_000, edgeCount: 0 });
+    const wanted = ["absent", ...session.items.map(({ origin }) => timelineOriginId(origin))];
+    const loaded = await fromSession(session, wanted, { byteBudget: 150_000 });
+    expect(session.originCalls).toHaveLength(2);
+    expect(loaded).toMatchObject({
+      notFoundIds: ["absent"], pendingIds: wanted.slice(1_000), complete: false,
+      checkedIds: 1_000, retainedBytes: 100_000, stoppedBy: "budget",
+    });
+    expect(loaded.items).toHaveLength(999);
+  });
+
+  it("makes no lookup for an empty request", async () => {
     const session = new FakeSession({ itemCount: 5_000, edgeCount: 0 });
-    let cancelled = false;
-    const deps = session.deps();
-    const run = loadLinkedItems({
-      status: session.status(),
-      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-      wantedIds: ids(5),
-      isCancelled: () => cancelled,
-      deps: {
-        ...deps,
-        queryTimelinePage: async (...args) => {
-          const page = await deps.queryTimelinePage(...args);
-          cancelled = true;
-          return page;
-        },
-      },
-    });
-    await expect(run).rejects.toBeInstanceOf(CorrelationLoadCancelled);
-    expect(session.timelineCalls).toHaveLength(1);
+    expect(await fromSession(session, [])).toMatchObject({ complete: true, checkedIds: 0 });
+    expect(session.originCalls).toEqual([]);
+  });
+
+  it("stays incomplete when there is no matching initial session page", async () => {
+    const session = new FakeSession({ itemCount: 50, edgeCount: 0 });
+    for (const input of [
+      { status: null },
+      { initialPage: null },
+      { status: { ...session.status(), revision: 4 } },
+    ]) {
+      expect(await fromSession(session, ["item-1"], input)).toMatchObject({
+        complete: false, items: [], notFoundIds: [], pendingIds: ["item-1"],
+      });
+    }
+    expect(session.originCalls).toEqual([]);
   });
 
   it("does not start when already cancelled", async () => {
     const session = new FakeSession({ itemCount: 5_000, edgeCount: 0 });
-    await expect(
-      loadLinkedItems({
-        status: session.status(),
-        initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-        wantedIds: ids(5),
-        isCancelled: () => true,
-        deps: session.deps(),
-      }),
-    ).rejects.toBeInstanceOf(CorrelationLoadCancelled);
-    expect(session.timelineCalls).toEqual([]);
+    await expect(fromSession(session, ["item-5"], { isCancelled: () => true }))
+      .rejects.toBeInstanceOf(CorrelationLoadCancelled);
+    expect(session.originCalls).toEqual([]);
   });
 
-  it("stops on a page from another session revision or offset, and is not complete", async () => {
-    for (const tamper of [
-      (page: EventLogAnalysisTimelinePage) => ({ ...page, revision: 9 }),
-      (page: EventLogAnalysisTimelinePage) => ({ ...page, offset: 0 }),
-    ]) {
-      const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
-      session.failTimeline.set(0, tamper);
-      const loaded = await loadLinkedItems({
-        status: session.status(),
-        initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-        wantedIds: ids(5, 1_200),
-        isCancelled: never,
-        deps: session.deps(),
-      });
-      expect(loaded.complete).toBe(false);
-      expect(loaded.stoppedBy).toBe("error");
-      expect(loaded.items.map((item) => item.message)).toEqual(["message 5"]);
-    }
-  });
-
-  it("is not complete when the pages add up to fewer items than the session counts", async () => {
+  const badPages: ((page: EventLogAnalysisTimelineOrigins) => EventLogAnalysisTimelineOrigins)[] = [
+    (page) => ({ ...page, sessionId: "another-session" }),
+    (page) => ({ ...page, revision: 9 }),
+    (page) => ({ ...page, offset: 1 }),
+    (page) => ({ ...page, occurrenceOffset: 1 }),
+    (page) => ({ ...page, nextOffset: page.offset, omittedBy: "rows" }),
+    (page) => ({ ...page, items: [] }),
+    (page) => ({ ...page, notFoundIds: ["item-5"] }),
+    (page) => ({ ...page, notFoundIds: ["unrequested"] }),
+  ];
+  it.each(badPages)("discards a mismatched or inconsistent origin reply", async (tamper) => {
     const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
-    session.failTimeline.set(1, (page) => ({ ...page, nextOffset: null, items: page.items.slice(0, 10) }));
-    const loaded = await loadLinkedItems({
-      status: session.status(),
-      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-      wantedIds: ids(5),
-      isCancelled: never,
-      deps: session.deps(),
+    session.failOrigins.set(0, tamper);
+    const loaded = await fromSession(session, ["item-5"]);
+    expect(loaded).toMatchObject({
+      complete: false, stoppedBy: "error", items: [], notFoundIds: [], pendingIds: ["item-5"],
     });
-    expect(loaded.complete).toBe(false);
-    expect(loaded.error).toMatch(/read 2010 of 2500 items/);
-  });
-
-  it("refuses a page that makes no progress", async () => {
-    const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
-    session.failTimeline.set(0, (page) => ({ ...page, nextOffset: page.offset }));
-    const loaded = await loadLinkedItems({
-      status: session.status(),
-      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
-      wantedIds: ids(5),
-      isCancelled: never,
-      deps: session.deps(),
-    });
-    expect(loaded.stoppedBy).toBe("error");
-    expect(session.timelineCalls).toHaveLength(1);
+    expect(session.originCalls).toHaveLength(1);
   });
 });

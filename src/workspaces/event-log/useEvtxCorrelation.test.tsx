@@ -22,7 +22,7 @@ import {
   useEvtxCorrelationData,
   type UseEvtxCorrelationOptions,
 } from "./useEvtxCorrelation";
-import type { TimelineCorrelationEdge, TimelineCoverageGap, TimelineItem } from "./unified-timeline";
+import { timelineOriginId, type TimelineCorrelationEdge, type TimelineCoverageGap, type TimelineItem } from "./unified-timeline";
 
 afterEach(cleanup);
 
@@ -98,12 +98,12 @@ class FakeSession {
   readonly items: TimelineItem[];
   readonly edges: TimelineCorrelationEdge[];
   readonly previewEdges: number;
-  readonly timelineCalls: { offset: number; limit: number }[] = [];
+  readonly originCalls: { originIds: readonly string[]; offset: number; occurrenceOffset: number }[] = [];
   readonly edgeCalls: { offset: number; limit: number }[] = [];
   readonly failEdgePages = { remaining: 0 };
-  readonly failTimelinePages = { remaining: 0 };
+  readonly failOriginReplies = { remaining: 0 };
   edgeGate: Gate | null = null;
-  timelineGate: Gate | null = null;
+  originGate: Gate | null = null;
   totalEdgesOverride: number | undefined;
   private readonly options: SessionOptions;
 
@@ -134,6 +134,8 @@ class FakeSession {
     const slice = this.items.slice(offset, offset + limit);
     const end = offset + slice.length;
     const { finalized: _finalized, ...status } = this.status();
+    const gaps = this.options.gaps ?? [];
+    const sources = [...new Set(gaps.map(({ source }) => source))].map((source) => ({ source }));
     return {
       ...status,
       totalEdges: this.totalEdgesOverride ?? this.edges.length,
@@ -146,7 +148,10 @@ class FakeSession {
         reason: "missingTimestamp" as const,
       })),
       edgesPreview: offset === 0 ? this.edges.slice(0, this.previewEdges) : [],
-      coverageGapsPreview: offset === 0 ? (this.options.gaps ?? []) : [],
+      coverageGapsPreview: offset === 0 ? gaps.slice(0, 100) : [],
+      coverageGapSources: offset === 0
+        ? { sources, totalSources: this.options.totalCoverageGaps ?? sources.length }
+        : null,
     };
   }
 
@@ -159,14 +164,26 @@ class FakeSession {
         this.sleeps.push(ms);
         if (ms > 0 && this.sleepGate !== null) await this.sleepGate.promise;
       },
-      queryTimelinePage: async (_sessionId, offset, limit) => {
-        this.timelineCalls.push({ offset, limit });
-        if (this.timelineGate !== null) await this.timelineGate.promise;
-        if (this.failTimelinePages.remaining > 0) {
-          this.failTimelinePages.remaining -= 1;
+      queryOriginItems: async (sessionId, revision, originIds, offset, occurrenceOffset) => {
+        this.originCalls.push({ originIds, offset, occurrenceOffset });
+        expect([sessionId, revision]).toEqual([this.id, this.revision]);
+        if (this.originGate !== null) await this.originGate.promise;
+        if (this.failOriginReplies.remaining > 0) {
+          this.failOriginReplies.remaining -= 1;
           throw new Error("timeline down");
         }
-        return this.page(offset, limit);
+        const byId = new Map(this.items.map((item) => [timelineOriginId(item.origin), item]));
+        const requested = originIds.slice(offset);
+        const items = requested.flatMap((id) => {
+          const item = byId.get(id);
+          return item === undefined ? [] : [item];
+        });
+        return {
+          sessionId, revision, offset, occurrenceOffset, items,
+          nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+          notFoundIds: requested.filter((id) => !byId.has(id)),
+          serializedBytes: Math.max(1, 100 * requested.length),
+        };
       },
       queryEdgePage: async (_sessionId, offset, limit) => {
         this.edgeCalls.push({ offset, limit });
@@ -266,7 +283,7 @@ describe("edges only (the Insights card, which needs counts and no scan)", () =>
     expect(result.current.hasItems).toBe(false);
     expect(result.current.model?.chains.every((chain) => chain.title === null)).toBe(true);
     expect(result.current.edges).toEqual({ loaded: 4, totalEdges: 4, complete: true, error: null });
-    expect(session.timelineCalls).toEqual([]);
+    expect(session.originCalls).toEqual([]);
     expect(session.edgeCalls).toEqual([]);
     expect(session.sleeps).not.toContain(CORRELATION_SETTLE_MS);
   });
@@ -300,7 +317,7 @@ describe("edges only (the Insights card, which needs counts and no scan)", () =>
     const props = session.props({ needItems: false });
     const { result } = renderHook(() => useEvtxCorrelation(props));
     await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
-    expect(session.timelineCalls).toEqual([]);
+    expect(session.originCalls).toEqual([]);
   });
 
   it("exposes link partners from the uncapped pairs, past the 100 row cap", async () => {
@@ -393,18 +410,19 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.model?.chains.every((chain) => chain.title !== null)).toBe(true);
     expect(result.current.model?.chains.every((chain) => chain.unresolvedMemberIds.length === 0)).toBe(true);
     expect(result.current.scan.state).toBe("complete");
-    expect(session.timelineCalls).toEqual([]);
+    expect(session.originCalls).toEqual([]);
     expect([...result.current.itemsById.keys()].sort()).toEqual(["item-1", "item-2", "item-3", "item-4"]);
   });
 
-  it("scans the following pages for the items the edges name and keeps only those", async () => {
+  it("looks up the endpoints across a large timeline", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200], [2_400, 7]] });
     const props = session.props({ needItems: true });
     const { result } = renderHook(() => useEvtxCorrelation(props));
     await waitFor(() => expect(result.current.stage).toBe("ready"));
-    expect(session.timelineCalls).toEqual([
-      { offset: 1_000, limit: 1_000 },
-      { offset: 2_000, limit: 1_000 },
+    expect(session.originCalls).toHaveLength(1);
+    expect(session.originCalls[0]).toMatchObject({ offset: 0, occurrenceOffset: 0 });
+    expect([...session.originCalls[0]!.originIds].sort()).toEqual([
+      "item-1200", "item-2400", "item-5", "item-7",
     ]);
     expect([...result.current.itemsById.keys()].sort()).toEqual([
       "item-1200",
@@ -414,7 +432,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     ]);
     expect(result.current.scan).toMatchObject({
       state: "complete",
-      progress: { scannedItems: 2_500, totalItems: 2_500, retainedItems: 4 },
+      progress: { checkedIds: 4, totalIds: 4, retainedItems: 4 },
       stoppedBy: null,
       error: null,
     });
@@ -424,7 +442,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
 
   it("shows the counts first, then the scan running, then the full model", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]] });
-    session.timelineGate = gate();
+    session.originGate = gate();
     const props = session.props({ needItems: true });
     const { result } = renderHook(() => useEvtxCorrelation(props));
     await waitFor(() => expect(result.current.stage).toBe("scanning"));
@@ -432,33 +450,84 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.hasItems).toBe(false);
     expect(result.current.nextScan?.state).toBe("running");
     expect(result.current.model?.chains[0]?.title).toBeNull();
-    act(() => session.timelineGate?.open());
+    act(() => session.originGate?.open());
     await waitFor(() => expect(result.current.stage).toBe("ready"));
     expect(result.current.model?.chains[0]?.title).not.toBeNull();
   });
 
   it("reports an incomplete scan, and builds from what was read", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]] });
-    session.failTimelinePages.remaining = 99;
+    session.failOriginReplies.remaining = 99;
     const props = session.props({ needItems: true });
     const { result } = renderHook(() => useEvtxCorrelation(props));
     await waitFor(() => expect(result.current.stage).toBe("ready"));
     expect(result.current.scan).toMatchObject({ state: "incomplete", stoppedBy: "error", error: "timeline down" });
     expect(result.current.unplaced.scanComplete).toBe(false);
-    // item-5 was on the first page; item-1200 was not read, so it is unresolved, not "unplaced".
+    // The failed lookup returned no evidence about either requested endpoint.
+    expect(result.current.model?.chains[0]?.unresolvedMemberIds).toEqual(["item-1200", "item-5"]);
+  });
+
+  it("withholds a partially read duplicate origin when the continuation fails", async () => {
+    const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], unplacedCount: 1 });
+    const completed = session.items[5]!;
+    const partial = session.items[1_200]!;
+    const continuation = gate();
+    const props = session.props({
+      needItems: true,
+      initialPage: {
+        ...session.page(),
+        unplacedPreview: [{ origin: partial.origin, reason: "missingTimestamp" }],
+      },
+      deps: {
+        ...session.deps(),
+        queryOriginItems: async (sessionId, revision, originIds, offset, occurrenceOffset) => {
+          expect(originIds).toEqual(["item-5", "item-1200"]);
+          if (offset === 1) {
+            expect(occurrenceOffset).toBe(1);
+            await continuation.promise;
+            throw new Error("duplicate continuation down");
+          }
+          return {
+            sessionId, revision, offset, occurrenceOffset,
+            items: [completed, partial],
+            nextOffset: 1, nextOccurrenceOffset: 1, omittedBy: "rows",
+            notFoundIds: [], serializedBytes: 200,
+          };
+        },
+      },
+    });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.nextScan?.progress).toEqual({
+      checkedIds: 1, totalIds: 2, retainedItems: 2,
+    }));
+    // Before a detail scan finishes, counts do not offer placed markers or actions.
+    expect(result.current.hasItems).toBe(false);
+    expect(result.current.itemsById.size).toBe(0);
+
+    act(() => continuation.open());
+    await waitFor(() => expect(result.current.scan.state).toBe("incomplete"));
+    expect(result.current.scan).toMatchObject({
+      progress: { checkedIds: 1, totalIds: 2, retainedItems: 2 },
+      stoppedBy: "error",
+      error: "duplicate continuation down",
+    });
+    expect(result.current.model?.chains[0]?.memberIds).toEqual(["item-5"]);
     expect(result.current.model?.chains[0]?.unresolvedMemberIds).toEqual(["item-1200"]);
+    expect([...result.current.itemsById.keys()]).toEqual(["item-5"]);
+    expect([...result.current.origins.keys()]).toEqual(["item-5"]);
+    expect(result.current.unplaced.scanComplete).toBe(false);
   });
 
   it("runs the failed step again on retry and then completes", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]] });
-    session.failTimelinePages.remaining = 3;
+    session.failOriginReplies.remaining = 3;
     const props = session.props({ needItems: true });
     const { result } = renderHook(() => useEvtxCorrelation(props));
     await waitFor(() => expect(result.current.scan.state).toBe("incomplete"));
-    const callsBefore = session.timelineCalls.length;
+    const callsBefore = session.originCalls.length;
     act(() => result.current.retry());
     await waitFor(() => expect(result.current.scan.state).toBe("complete"));
-    expect(session.timelineCalls.length).toBeGreaterThan(callsBefore);
+    expect(session.originCalls.length).toBeGreaterThan(callsBefore);
     expect(result.current.model?.chains[0]?.unresolvedMemberIds).toEqual([]);
   });
 
@@ -485,7 +554,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     await act(async () => undefined);
     expect(result.current.model).toBe(full);
     expect(session.edgeCalls).toHaveLength(1);
-    expect(session.timelineCalls).toHaveLength(2);
+    expect(session.originCalls).toHaveLength(1);
   });
 
   it("scans again for the whole edge set after a retry loaded more edges, and the scan state is true to that scan (G3)", async () => {
@@ -500,12 +569,12 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.edges).toMatchObject({ loaded: 10, totalEdges: 50, complete: false, error: "edges down" });
     expect(result.current.scan.state).toBe("complete");
     expect(result.current.itemsById.size).toBe(20);
-    const scansBefore = session.timelineCalls.length;
+    const scansBefore = session.originCalls.length;
 
     act(() => result.current.retry());
     await waitFor(() => expect(result.current.edges.complete).toBe(true));
     await waitFor(() => expect(result.current.itemsById.size).toBe(100));
-    expect(session.timelineCalls.length).toBeGreaterThan(scansBefore);
+    expect(session.originCalls.length).toBeGreaterThan(scansBefore);
     expect(result.current.scan.state).toBe("complete");
     expect(result.current.model?.counts.exact).toBe(50);
     // Every member of every chain was searched for: none is left unresolved.
@@ -523,7 +592,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     const fullOne = result.current.model;
     expect(fullOne?.chains[0]?.title).not.toBeNull();
 
-    two.timelineGate = gate();
+    two.originGate = gate();
     rerender(two.props({ needItems: true }));
     await waitFor(() => expect(result.current.nextScan?.state).toBe("running"));
     // The view still has revision 1's full model: titles, spans and positions are not dropped.
@@ -536,7 +605,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.counts).toMatchObject({ builtFor: `${two.id}:2`, updating: false });
     expect(result.current.counts?.model.counts.exact).toBe(3);
 
-    act(() => two.timelineGate?.open());
+    act(() => two.originGate?.open());
     await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:2`));
     expect(result.current.updating).toBe(false);
     expect(result.current.hasItems).toBe(true);
@@ -581,7 +650,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
       // on show is still the first session's, and so is the scope beside it.
       for (let revision = 2; revision <= 6; revision += 1) {
         const next = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision });
-        next.timelineGate = gate();
+        next.originGate = gate();
         rerender(next.props({ needItems: true, scope: scope(10 - revision) }));
         await waitFor(() => expect(result.current.nextScan?.state).toBe("running"));
       }
@@ -597,11 +666,11 @@ describe("items (the Correlation view and the Chains tab)", () => {
         initialProps: one.props({ needItems: true, scope: scope(3) }),
       });
       await waitFor(() => expect(result.current.stage).toBe("ready"));
-      two.timelineGate = gate();
+      two.originGate = gate();
       rerender(two.props({ needItems: true, scope: scope(7) }));
       await waitFor(() => expect(result.current.nextScan?.state).toBe("running"));
       expect(result.current.scope).toEqual(scope(3));
-      act(() => two.timelineGate?.open());
+      act(() => two.originGate?.open());
       await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:2`));
       expect(result.current.scope).toEqual(scope(7));
     });
@@ -610,8 +679,8 @@ describe("items (the Correlation view and the Chains tab)", () => {
   it("never replaces a full model with a counts-only one, even when no scan finishes", async () => {
     const one = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision: 1 });
     const two = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200], [7, 1_300]], revision: 2 });
-    two.failTimelinePages.remaining = 0;
-    two.timelineGate = gate();
+    two.failOriginReplies.remaining = 0;
+    two.originGate = gate();
     const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
       initialProps: one.props({ needItems: true }),
     });
@@ -636,7 +705,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(shown).toMatchObject({ scanComplete: true, unplacedListComplete: true });
     expect(shown.unplacedIds.size).toBe(2);
 
-    two.timelineGate = gate();
+    two.originGate = gate();
     rerender(two.props({ needItems: true }));
     await waitFor(() => expect(result.current.nextScan?.state).toBe("running"));
     expect(result.current.updating).toBe(true);
@@ -646,7 +715,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.origins.size).toBeGreaterThan(0);
     expect([...result.current.origins.keys()].filter((id) => id.startsWith("item-1000"))).toHaveLength(2);
 
-    act(() => two.timelineGate?.open());
+    act(() => two.originGate?.open());
     await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:2`));
     expect(result.current.unplaced.unplacedIds.size).toBe(5);
   });
@@ -691,17 +760,26 @@ describe("items (the Correlation view and the Chains tab)", () => {
       expect(result.current.gaps.previewCut).toBe(true);
     });
 
-    it("reads the items of the origins the gaps name, though no edge has them, so the join can place them", async () => {
+    it("looks up the off-page origin named only by the complete gap source list", async () => {
       // The edge is between items on page 0 and page 2; the gap names an item on page 1.
       const session = new FakeSession({
         itemCount: 2_500,
         pairs: [[5, 2_400]],
-        gaps: [fanOut("item-1200")],
-        totalCoverageGaps: 1,
+        gaps: [
+          ...Array.from({ length: 100 }, () => ({
+            source: "timeline-item-projection",
+            reason: "display text compacted",
+          })),
+          fanOut("item-1200"),
+        ],
       });
       const props = session.props({ needItems: true });
       const { result } = renderHook(() => useEvtxCorrelation(props));
       await waitFor(() => expect(result.current.stage).toBe("ready"));
+      expect(result.current.gaps.previewCut).toBe(false);
+      expect(session.originCalls).toEqual([
+        { originIds: ["item-5", "item-2400", "item-1200"], offset: 0, occurrenceOffset: 0 },
+      ]);
       expect(result.current.origins.has("item-1200")).toBe(true);
       expect(result.current.itemsById.has("item-1200")).toBe(true);
       // And the chain is unaffected by the extra item.
@@ -721,7 +799,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
         const props = session.props({ needItems: true });
         const { result } = renderHook(() => useEvtxCorrelation(props));
         await waitFor(() => expect(result.current.stage).toBe("ready"));
-        expect(session.timelineCalls.length).toBeGreaterThan(0);
+        expect(session.originCalls.length).toBeGreaterThan(0);
         expect(result.current.itemsById.has("item-1200")).toBe(true);
         expect(result.current.gaps.previewCut).toBe(false);
       });
@@ -736,10 +814,10 @@ describe("items (the Correlation view and the Chains tab)", () => {
         const { result } = renderHook(() => useEvtxCorrelation(props));
         await waitFor(() => expect(result.current.stage).toBe("ready"));
         // Attribution cannot make the answer complete, so no page is read for it.
-        expect(session.timelineCalls).toEqual([]);
+        expect(session.originCalls).toEqual([]);
         expect(session.sleeps.filter((ms) => ms > 0)).toEqual([]);
         expect(result.current.itemsById.size).toBe(0);
-        expect(result.current.gaps.originIds.has("item-1200")).toBe(true);
+        expect(result.current.gaps.originIds.has("item-1200")).toBe(Number.isFinite(total));
       });
 
       it("still reads the pages the edges need when the gaps already clear completeness", async () => {
@@ -752,7 +830,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
         const props = session.props({ needItems: true });
         const { result } = renderHook(() => useEvtxCorrelation(props));
         await waitFor(() => expect(result.current.stage).toBe("ready"));
-        expect(session.timelineCalls.length).toBeGreaterThan(0);
+        expect(session.originCalls.length).toBeGreaterThan(0);
         expect(result.current.itemsById.has("item-5")).toBe(true);
         expect(result.current.itemsById.has("item-2400")).toBe(true);
         // The gap's own origin is not asked for: it could not change the answer.
@@ -769,12 +847,12 @@ describe("items (the Correlation view and the Chains tab)", () => {
       await waitFor(() => expect(result.current.stage).toBe("ready"));
       const shown = result.current.gaps;
       expect(shown.originIds.has("item-7")).toBe(true);
-      two.timelineGate = gate();
+      two.originGate = gate();
       rerender(two.props({ needItems: true }));
       await waitFor(() => expect(result.current.nextScan?.state).toBe("running"));
       expect(result.current.updating).toBe(true);
       expect(result.current.gaps).toBe(shown);
-      act(() => two.timelineGate?.open());
+      act(() => two.originGate?.open());
       await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:2`));
       expect(result.current.gaps.originIds.size).toBe(0);
       expect(result.current.gaps.previewCut).toBe(false);
@@ -895,19 +973,19 @@ describe("a session that changes", () => {
     rerender(two.props({ needItems: true }));
     await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:2`));
     await waitFor(() => expect(result.current.stage).toBe("ready"));
-    expect(two.timelineCalls).toHaveLength(2);
+    expect(two.originCalls).toHaveLength(1);
   });
 
   it("stops quietly when unmounted in the middle of a scan", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]] });
-    session.timelineGate = gate();
+    session.originGate = gate();
     const props = session.props({ needItems: true });
     const { result, unmount } = renderHook(() => useEvtxCorrelation(props));
     await waitFor(() => expect(result.current.stage).toBe("scanning"));
     unmount();
-    session.timelineGate.open();
+    session.originGate.open();
     await act(async () => undefined);
-    expect(session.timelineCalls).toHaveLength(1);
+    expect(session.originCalls).toHaveLength(1);
   });
 });
 

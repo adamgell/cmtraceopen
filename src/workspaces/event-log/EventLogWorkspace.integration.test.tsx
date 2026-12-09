@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../../lib/commands", () => ({
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
+  queryEventLogAnalysisTimelineOrigins: vi.fn(),
   // The shared correlation model reads edge pages through the same module.
   queryEventLogAnalysisEdges: mocks.queryEdges,
 }));
@@ -93,6 +94,7 @@ function analysisResult(sessionId = "session-1", eventItems = 1) {
       unplacedPreview: [],
       edgesPreview: [],
       coverageGapsPreview: [],
+      coverageGapSources: { sources: [], totalSources: 0 },
     },
     diagnosis: {},
   };

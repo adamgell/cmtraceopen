@@ -40,6 +40,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "../fixtures";
 import { assertNoHostPaths } from "../fixtures/host-path-guard";
+import { timelineOriginId, type TimelineItem } from "../../src/workspaces/event-log/unified-timeline";
 import {
   buildParseResult,
   buildSourceManifest,
@@ -81,6 +82,15 @@ test.describe("event-logs screenshots", () => {
       );
     }
     timelineGridName = `Event log timeline - ${parseResult.records.length} records`;
+    const origins = new Map<string, TimelineItem[]>();
+    for (const { page: timelinePage } of replies.timelinePages) {
+      for (const item of timelinePage.items) {
+        const id = timelineOriginId(item.origin);
+        const rows = origins.get(id);
+        if (rows === undefined) origins.set(id, [item]);
+        else rows.push(item);
+      }
+    }
 
     // Same guard as e2e/fixtures/index.ts: nothing here may talk to a running backend.
     await page.route("http://127.0.0.1:1422/**", (route) =>
@@ -88,7 +98,7 @@ test.describe("event-logs screenshots", () => {
     );
 
     await page.addInitScript(
-      ({ parseResult, replies, selections, manifest }) => {
+      ({ parseResult, replies, selections, manifest, originEntries }) => {
         const overrides = window.__e2e_ipc_overrides__;
         // A guard failure reaches the app as a rejected invoke, which the app shows as an alert or
         // only as a notice, depending on the caller, and which no test step need be looking at. So
@@ -187,6 +197,38 @@ test.describe("event-logs screenshots", () => {
           }
           return captured.page;
         };
+        // Replay the endpoint lookup from the same recorded native timeline rows.
+        const placedOrigins = new Map(originEntries);
+        overrides["evtx_query_analysis_timeline_origins"] = (args: {
+          sessionId: string;
+          revision: number;
+          originIds: string[];
+          offset: number;
+          occurrenceOffset: number;
+        }) => {
+          const command = "evtx_query_analysis_timeline_origins";
+          requireSession(command, args);
+          if (args.revision !== replies.finalize.revision || args.offset !== 0 ||
+              args.occurrenceOffset !== 0 || args.originIds.length > 1_000) {
+            throw stale(command, "unexpected revision or lookup cursor");
+          }
+          const ids = [...new Set(args.originIds)];
+          const items = ids.flatMap((id) => placedOrigins.get(id) ?? []);
+          const notFoundIds = ids.filter((id) => !placedOrigins.has(id));
+          const response = {
+            sessionId: args.sessionId, revision: args.revision, offset: 0,
+            occurrenceOffset: 0, nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+            items, notFoundIds, serializedBytes: 0,
+          };
+          const size = () => new TextEncoder().encode(JSON.stringify(response)).length;
+          response.serializedBytes = size();
+          response.serializedBytes = size();
+          if (items.length + notFoundIds.length > 1_000 ||
+              response.serializedBytes > 8 * 1024 * 1024) {
+            throw stale(command, "fixture requires a bounded continuation");
+          }
+          return response;
+        };
         // No test pages edges: the first timeline page previews all of them. No edge page was
         // captured, so a fixture that holds more edges than that page carries reaches this and
         // fails through the guard record, not through the shim's "no static response" error, which
@@ -223,6 +265,7 @@ test.describe("event-logs screenshots", () => {
         replies,
         selections: buildSourceSelections(),
         manifest: buildSourceManifest(),
+        originEntries: [...origins],
       },
     );
 

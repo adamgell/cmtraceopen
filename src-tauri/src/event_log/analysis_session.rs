@@ -4,7 +4,12 @@
 //! serialized back again for diagnosis. Sessions accept bounded record chunks, immediately project
 //! them into compact timeline and diagnosis models, and expose the finalized timeline by page.
 
-use std::collections::{BTreeMap, HashMap};
+mod origin_lookup;
+
+pub use origin_lookup::EventLogAnalysisTimelineOriginPage;
+use origin_lookup::OriginIndex;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +41,9 @@ const MAX_ANALYSIS_TIMELINE_PAGE_ITEMS: usize = 1_000;
 const MAX_ANALYSIS_TIMELINE_PAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES: usize = 512 * 1024;
 const MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS: usize = 100;
+// Covers the reducer's 4,096-gap budget and additional timeline projection sources.
+const MAX_ANALYSIS_COVERAGE_GAP_SOURCES: usize = 5_000;
+const MAX_ANALYSIS_COVERAGE_GAP_SOURCE_BYTES: usize = 512 * 1024;
 const MAX_DIAGNOSIS_RESPONSE_ROWS: usize = 100;
 const MAX_ANALYSIS_SESSION_ID_BYTES: usize = 128;
 const DIAGNOSIS_RESPONSE_PROJECTION_SOURCE: &str = "diagnosis-response-projection";
@@ -83,7 +91,22 @@ pub struct EventLogAnalysisTimelinePage {
     pub unplaced_preview: Vec<UnplacedItem>,
     pub edges_preview: Vec<TimelineCorrelationEdge>,
     pub coverage_gaps_preview: Vec<TimelineCoverageGap>,
+    /// First-page structural evidence. Later pages carry null.
+    pub coverage_gap_sources: Option<EventLogAnalysisCoverageGapSources>,
     pub serialized_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventLogAnalysisCoverageGapSources {
+    pub sources: Vec<EventLogAnalysisCoverageGapSource>,
+    /// Distinct sources in the finalized timeline, including any omitted from this reply.
+    pub total_sources: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EventLogAnalysisCoverageGapSource {
+    pub source: String,
 }
 
 /// Timeline items whose `timestampMs` lies in the closed interval `[startMs, endMs]`.
@@ -184,6 +207,7 @@ pub(crate) struct EventLogAnalysisSession {
     revision: u64,
     builder: Option<TimelineBuilder>,
     timeline: Option<UnifiedTimeline>,
+    origin_index: OriginIndex,
     finalized_timeline_counts: (usize, usize, usize),
     diagnosis_events: EventDiagnosisAccumulator,
     diagnosis_text_findings: Vec<DiagnosisFinding>,
@@ -212,6 +236,7 @@ impl EventLogAnalysisSession {
             revision: 0,
             builder: Some(TimelineBuilder::default()),
             timeline: None,
+            origin_index: OriginIndex::default(),
             finalized_timeline_counts: (0, 0, 0),
             diagnosis_events: EventDiagnosisAccumulator::new(
                 relevant_event_limit,
@@ -449,6 +474,7 @@ impl EventLogAnalysisSession {
                         reason: grouped_identity_gap_detail(detail, *count),
                     }
                 }));
+            self.origin_index = OriginIndex::new(&timeline.items);
             self.timeline = Some(timeline);
             self.revision = self.revision.saturating_add(1);
         }
@@ -533,6 +559,9 @@ impl EventLogAnalysisSession {
             unplaced_preview,
             edges_preview,
             coverage_gaps_preview,
+            coverage_gap_sources: include_previews
+                .then(|| project_coverage_gap_sources(&timeline.coverage_gaps))
+                .transpose()?,
             // Reserve the longest serialized u64 while selecting items. The exact self-inclusive
             // response size is fixed after `nextOffset` is known.
             serialized_bytes: u64::MAX,
@@ -638,6 +667,27 @@ impl EventLogAnalysisSession {
             );
         }
         Ok(window)
+    }
+
+    fn timeline_origins(
+        &self,
+        revision: u64,
+        origin_ids: &[String],
+        offset: u32,
+        occurrence_offset: u32,
+    ) -> Result<EventLogAnalysisTimelineOriginPage, String> {
+        let timeline = self.finalized_timeline()?;
+        if revision != self.revision {
+            return Err("event-log analysis session revision changed".to_string());
+        }
+        self.origin_index.page(
+            &timeline.items,
+            &self.id,
+            self.revision,
+            origin_ids,
+            offset,
+            occurrence_offset,
+        )
     }
 
     /// Edges `[offset, offset + limit)`, trimmed to the shared page byte budget.
@@ -1367,6 +1417,30 @@ fn converge_serialized_bytes<T: Serialize>(
     Err("analysis response serialized byte size did not converge".to_string())
 }
 
+fn project_coverage_gap_sources(
+    gaps: &[TimelineCoverageGap],
+) -> Result<EventLogAnalysisCoverageGapSources, String> {
+    let names: BTreeSet<_> = gaps.iter().map(|gap| gap.source.as_str()).collect();
+    let total_sources = usize_to_u64(names.len());
+    let mut sources = Vec::new();
+    let mut remaining_bytes = MAX_ANALYSIS_COVERAGE_GAP_SOURCE_BYTES - 2;
+    for source in names.into_iter().take(MAX_ANALYSIS_COVERAGE_GAP_SOURCES) {
+        let row = EventLogAnalysisCoverageGapSource {
+            source: source.to_string(),
+        };
+        let row_bytes = serialized_len(&row)?.saturating_add(1);
+        if row_bytes > remaining_bytes {
+            break;
+        }
+        remaining_bytes -= row_bytes;
+        sources.push(row);
+    }
+    Ok(EventLogAnalysisCoverageGapSources {
+        sources,
+        total_sources,
+    })
+}
+
 fn bounded_preview<'a, T: Clone + Serialize + 'a>(
     rows: impl IntoIterator<Item = &'a T>,
     remaining_bytes: &mut usize,
@@ -1547,6 +1621,26 @@ pub async fn evtx_query_analysis_timeline_window(
     })
     .await
     .map_err(|error| format!("event-log analysis window task failed: {error}"))?
+}
+
+#[tauri::command]
+pub async fn evtx_query_analysis_timeline_origins(
+    session_id: String,
+    revision: u64,
+    origin_ids: Vec<String>,
+    offset: u32,
+    occurrence_offset: u32,
+    state: tauri::State<'_, AppState>,
+) -> Result<EventLogAnalysisTimelineOriginPage, String> {
+    let sessions = Arc::clone(&state.event_log_analysis_sessions);
+    tokio::task::spawn_blocking(move || {
+        find_session_in(&sessions, &session_id)?
+            .lock()
+            .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
+            .timeline_origins(revision, &origin_ids, offset, occurrence_offset)
+    })
+    .await
+    .map_err(|error| format!("event-log analysis origin lookup task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -2117,6 +2211,30 @@ mod tests {
         items
     }
 
+    #[test]
+    fn origin_lookup_requires_a_finalized_matching_revision() {
+        let mut session = EventLogAnalysisSession::new("session".to_string());
+        assert!(session
+            .timeline_origins(0, &[], 0, 0)
+            .unwrap_err()
+            .contains("not finalized"));
+        session
+            .append(vec![record(1, 1, "message")], Vec::new())
+            .unwrap();
+        let status = session.finalize().unwrap();
+        let placed = session.page(0, 1).unwrap().items.remove(0);
+        let origin_id = cmtraceopen_parser::unified_timeline::origin_id(&placed.origin);
+        assert!(session
+            .timeline_origins(status.revision - 1, std::slice::from_ref(&origin_id), 0, 0)
+            .unwrap_err()
+            .contains("revision"));
+        let page = session
+            .timeline_origins(status.revision, &[origin_id], 0, 0)
+            .unwrap();
+        assert_eq!(page.items, vec![placed]);
+        assert_eq!(page.revision, status.revision);
+    }
+
     fn item_record_id(item: &TimelineItem) -> u64 {
         match &item.origin {
             cmtraceopen_parser::unified_timeline::TimelineOrigin::Event { record_id, .. } => {
@@ -2422,6 +2540,104 @@ mod tests {
                 record
             })
             .collect()
+    }
+
+    fn overfull_activity_group_records(groups: u64) -> Vec<EvtxRecord> {
+        (0..groups * 257)
+            .map(|index| {
+                let id = index + 1;
+                let mut record = record(id, id as i64, "ordinary informational event");
+                record.activity_id = Some(format!(
+                    "{{{:08X}-0000-0000-0000-000000000000}}",
+                    index / 257
+                ));
+                record
+            })
+            .collect()
+    }
+
+    #[test]
+    fn coverage_gap_sources_include_all_257_exact_members_beyond_the_preview() {
+        use cmtraceopen_parser::unified_timeline::origin_id;
+
+        let mut records = overfull_activity_group_records(1);
+        records.push(record(258, 258, "ordinary informational event"));
+        let session = finalized_session(records);
+        let status = session.status();
+        let page = session.page(0, 1_000).unwrap();
+        assert_eq!(page.revision, status.revision);
+        assert_eq!(page.total_edges, 0);
+        assert_eq!(page.total_coverage_gaps, 257);
+        assert_eq!(page.coverage_gaps_preview.len(), 100);
+
+        let encoded = serde_json::to_value(&page).unwrap();
+        let coverage = &encoded["coverageGapSources"];
+        assert_eq!(coverage["totalSources"], 257);
+        let actual = coverage["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["source"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected = page.items[..257]
+            .iter()
+            .map(|item| origin_id(&item.origin))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(actual, expected.iter().map(String::as_str).collect());
+        assert!(!actual.contains(origin_id(&page.items[257].origin).as_str()));
+
+        let later = serde_json::to_value(session.page(100, 100).unwrap()).unwrap();
+        assert_eq!(
+            later.get("coverageGapSources"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+
+    #[test]
+    fn coverage_gap_sources_include_the_global_marker_when_the_engine_omits_gaps() {
+        let session = finalized_session(overfull_activity_group_records(16));
+        let page = session.page(0, 1).unwrap();
+        assert_eq!(page.total_coverage_gaps, 4_096);
+        assert!(!page
+            .coverage_gaps_preview
+            .iter()
+            .any(|gap| gap.source == "correlation"));
+
+        let encoded = serde_json::to_value(&page).unwrap();
+        let coverage = &encoded["coverageGapSources"];
+        assert_eq!(coverage["totalSources"], 4_096);
+        let sources = coverage["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 4_096);
+        assert!(sources.iter().any(|row| row["source"] == "correlation"));
+    }
+
+    #[test]
+    fn coverage_gap_sources_report_the_full_count_when_the_byte_budget_cuts_the_list() {
+        let mut session = finalized_session(vec![record(1, 1, "ordinary informational event")]);
+        let timeline = session.timeline.as_mut().unwrap();
+        timeline.coverage_gaps = (0..256)
+            .map(|i| TimelineCoverageGap {
+                source: format!("{i:03}-{}", "x".repeat(4096)),
+                reason: "coverage omitted for this origin".into(),
+            })
+            .collect();
+        timeline.coverage_gaps.push(TimelineCoverageGap {
+            source: timeline.coverage_gaps[0].source.clone(),
+            reason: "additional coverage gap for the same origin".into(),
+        });
+        let page = session.page(0, 1).unwrap();
+        assert_eq!(page.total_coverage_gaps, 257);
+        let encoded = serde_json::to_value(&page).unwrap();
+        let coverage = &encoded["coverageGapSources"];
+        assert_eq!(coverage["totalSources"], 256);
+        let sources = coverage["sources"].as_array().unwrap();
+        assert!(!sources.is_empty());
+        assert!(sources.len() < 256);
+        assert!(serialized_len(sources).unwrap() <= 512 * 1024);
+        assert_eq!(
+            page.serialized_bytes,
+            usize_to_u64(serialized_len(&page).unwrap())
+        );
     }
 
     fn spread_records(count: u64, spacing_ms: i64) -> Vec<EvtxRecord> {

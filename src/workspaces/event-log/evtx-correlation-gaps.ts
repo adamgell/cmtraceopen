@@ -52,23 +52,21 @@ export const DISPLAY_GAP_SOURCES: ReadonlySet<string> = new Set([
 
 export interface CorrelationGaps {
   /**
-   * Candidate origin ids: the sources of the gaps in the preview that are neither global nor
+   * Candidate origin ids: the sources of the gaps that are neither global nor
    * about display. Each makes its origin's records unknown once the origin is found.
    */
   originIds: ReadonlySet<string>;
   /** A gap about the whole correlation exists (a limit or a truncation): some origins were never correlated. */
   global: boolean;
   /**
-   * The preview does not show every gap: the session counts more than the preview holds (the
-   * preview is capped at 100 rows and there is no pager), or the count is not known. Which origins
-   * the missing gaps name cannot be told.
+   * The bounded source list is missing, incomplete, or inconsistent. A missing source
+   * could name another origin or describe a global limit.
    */
   previewCut: boolean;
 }
 
 /**
- * The gaps of an unknown session. It is the safe value for "no gap information": it claims a cut
- * preview, so nothing downstream reads the absence of gaps as completeness.
+ * Missing coverage evidence cannot establish that any origin is fully correlated.
  */
 export const UNKNOWN_CORRELATION_GAPS: CorrelationGaps = {
   originIds: new Set(),
@@ -77,16 +75,16 @@ export const UNKNOWN_CORRELATION_GAPS: CorrelationGaps = {
 };
 
 /**
- * Classifies the first page's coverage gap preview. `totalCoverageGaps` is the same reply's count
- * of every gap the session holds; null when it was not a trusted count.
+ * Classifies structural coverage gap sources. The total counts every source in the same reply,
+ * including omitted sources, or is null when it is unknown.
  */
-export function classifyCoverageGaps(
-  preview: readonly TimelineCoverageGap[],
-  totalCoverageGaps: number | null,
+export function classifyCoverageGaps<T extends Pick<TimelineCoverageGap, "source">>(
+  sources: readonly T[],
+  totalSources: number | null,
 ): CorrelationGaps {
   const originIds = new Set<string>();
   let global = false;
-  for (const gap of preview) {
+  for (const gap of sources) {
     if (GLOBAL_CORRELATION_GAP_SOURCES.has(gap.source)) global = true;
     else if (!DISPLAY_GAP_SOURCES.has(gap.source)) originIds.add(gap.source);
   }
@@ -94,7 +92,7 @@ export function classifyCoverageGaps(
     originIds,
     global,
     // A count below what the preview holds is a contradiction, and a contradiction is not proof.
-    previewCut: totalCoverageGaps === null || totalCoverageGaps !== preview.length,
+    previewCut: totalSources !== sources.length,
   };
 }
 

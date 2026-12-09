@@ -720,14 +720,14 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
       <div data-testid="correlation-detail" style={DETAIL_COLUMN_STYLE}>
         {(data.updating || reading) && (
-          // Not a live region: the scan reports a page at a time, which would queue an announcement
+          // Not a live region: the lookup reports each reply, which would queue an announcement
           // per page. The announcer says "Updating" once, throttled.
           <div data-testid="correlation-updating" style={{ fontSize: `${sizes.lane}px`, color: palette.caption }}>
             {data.updating ? "Updating correlation... " : ""}
             {reading
               ? progress === null
-                ? "Reading the timeline..."
-                : `Reading ${progress.scannedItems.toLocaleString()} of ${progress.totalItems.toLocaleString()} timeline items...`
+                ? "Looking up timeline origins..."
+                : `Looking up ${progress.checkedIds.toLocaleString()} of ${progress.totalIds.toLocaleString()} timeline origins...`
               : ""}
           </div>
         )}

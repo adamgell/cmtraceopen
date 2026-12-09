@@ -16,6 +16,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("../../lib/commands", () => ({
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
+  queryEventLogAnalysisTimelineOrigins: vi.fn(),
   // The shared correlation model reads edge pages through the same module.
   queryEventLogAnalysisEdges: mocks.queryEdges,
 }));
