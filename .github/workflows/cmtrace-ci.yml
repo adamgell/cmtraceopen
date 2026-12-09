@@ -178,7 +178,7 @@ jobs:
         run: cargo clippy --locked -p cmtraceopen-parser --all-targets -- -D warnings
 
       - name: Install cargo-deny and cargo-audit
-        uses: taiki-e/install-action@9983c65e42da123ff25d1f78505eb6de315aa172 # v2.87.20
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
           tool: cargo-deny,cargo-audit
 
@@ -187,10 +187,8 @@ jobs:
         run: cargo deny check
 
       - name: Security vulnerability audit
-        # cargo-audit reads Cargo.lock from the current directory (no
-        # workspace walk); run from the repo root where the lockfile now
-        # lives. Covers the full workspace: src-tauri + cmtraceopen-parser.
-        run: cargo audit
+        # Preserve registry advisory matching for the locally patched Tauri crate.
+        run: python3 .github/scripts/audit-cargo-lockfile.py
 
   msrv:
     name: Rust MSRV (1.89 / ${{ matrix.os }})
@@ -272,7 +270,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           cache: "npm"
@@ -347,7 +345,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           cache: "npm"
@@ -388,7 +386,7 @@ jobs:
 
       - name: Upload Playwright report
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-report
           path: playwright-report/
@@ -538,7 +536,7 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
-            libc6 libstdc++6 libfreetype6 \
+            libc6 libstdc++6 libexpat1 libfreetype6 \
             squashfs-tools python3-venv python3-apt
 
       - name: Install pinned AppImage inspection tools
@@ -548,7 +546,7 @@ jobs:
           .appimage-abi-venv/bin/python -m pip install --ignore-installed --require-hashes --only-binary=:all: -r scripts/appimage-abi-requirements.txt
 
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           cache: "npm"
@@ -615,7 +613,7 @@ jobs:
         run: node scripts/ci-windows-provenance.mjs
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cmtrace-open-${{ matrix.label }}
           path: |
