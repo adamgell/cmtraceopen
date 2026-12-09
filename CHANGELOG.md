@@ -13,6 +13,10 @@ All notable changes to this project will be documented in this file.
 
 - Migrated first-party Rust timestamps to Jiff. Parser consumers using typed timestamps should update their imports and constructors.
 
+### Fixed
+
+- **Desktop webview IDs (#963):** Open log tabs, save Event Log filters and views, and start ESP diagnostics on supported webviews that only provide Web Crypto's random byte generator.
+
 ## [1.6.3] - 2026-10-20
 
 ### Removed
