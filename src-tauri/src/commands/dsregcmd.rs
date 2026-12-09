@@ -1739,7 +1739,7 @@ mod tests {
             let _ = unreadable;
             let evidence =
                 super::load_bundle_evidence(temp_dir.path().to_str().expect("utf8 path"));
-            crate::dsregcmd::analyze_text_with_evidence(status, evidence, chrono::Utc::now())
+            crate::dsregcmd::analyze_text_with_evidence(status, evidence, jiff::Timestamp::now())
                 .expect("analysis succeeds")
         };
         let missing = |result: &crate::dsregcmd::DsregcmdAnalysisResult| {
