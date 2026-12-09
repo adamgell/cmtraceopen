@@ -48,6 +48,9 @@ jobs:
       - name: Parser wasm portability
         run: cargo check --locked -p cmtraceopen-parser --target wasm32-unknown-unknown
 
+      - name: OMP skill tests
+        run: python3 -B -m unittest discover -s .omp/skills/cmtraceopen-dev/tests -p 'test_*.py'
+
       - name: Changed-range whitespace
         env:
           BEFORE_SHA: ${{ github.event.before }}
@@ -70,6 +73,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The Linux Rust job failed while linking with `ld` terminated by signal 7
       # (SIGBUS) on three runs in one day -- main merges and a PR, on a different
@@ -94,7 +99,8 @@ jobs:
             libgtk-3-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
-            patchelf
+            patchelf \
+            dbus-daemon
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
@@ -120,6 +126,14 @@ jobs:
       - name: Rust tests
         working-directory: src-tauri
         run: cargo test
+
+      # Exercise the owned Linux D-Bus backend against an isolated real bus.
+      # The daemon dies with the command and never shares the runner session bus.
+      - name: Single-instance D-Bus election and handoff
+        run: dbus-run-session -- cargo test --locked -p tauri-plugin-single-instance
+
+      - name: Single-instance plugin clippy
+        run: cargo clippy --locked -p tauri-plugin-single-instance --all-targets --all-features -- -D warnings
 
       # Default full-feature checks/tests already cover the exporter. Also build
       # and exercise the actual CLI with the release feature selection. Include
@@ -179,13 +193,37 @@ jobs:
         run: cargo audit
 
   msrv:
-    name: Rust MSRV (1.88 / ${{ matrix.os }})
+    name: Rust MSRV (1.89 / ${{ matrix.os }})
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Issue #893: the OMP output validator must import on native Windows
+      # Python. Only the validator test file runs here; lane_state locking on
+      # Windows is tracked separately (#902). Advisory: the msrv job
+      # is not in build.needs and is not a required context. This step runs
+      # first so an earlier Rust failure cannot skip it.
+      - name: OMP validator on Windows Python
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s .omp/skills/cmtraceopen-dev/tests -p test_validate_agent_output.py
+          if ($LASTEXITCODE -ne 0) { throw "Validator tests failed." }
+          $payload = @'
+          {"role":"coder","phase":"blocked","summary":"x","implementation_proposals":[],"proposed_red_checks":[],"proposed_green_checks":[],"proposed_verification_checks":[],"blockers":["b"]}
+          '@
+          $path = Join-Path $env:RUNNER_TEMP "coder-payload.json"
+          Set-Content -Path $path -Value $payload -Encoding ascii
+          $output = python -B .omp/skills/cmtraceopen-dev/scripts/validate_agent_output.py --role coder --input $path
+          if ($LASTEXITCODE -ne 0) { throw "Validator CLI exited with $LASTEXITCODE." }
+          Write-Host $output
+          $verdict = $output | ConvertFrom-Json
+          if ($verdict.ok -ne $true) { throw "Validator did not print an ok verdict." }
 
       - name: Install system dependencies
         if: runner.os == 'Linux'
@@ -198,10 +236,15 @@ jobs:
             librsvg2-dev \
             patchelf
 
-      - name: Setup Rust 1.88
+      - name: Setup parser Rust 1.88
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: "1.88"
+
+      - name: Setup Rust 1.89
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: "1.89"
 
       - name: Cache Rust dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -211,17 +254,22 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             src-tauri/target/
-          key: ${{ runner.os }}-cargo-msrv-1.88-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-msrv-1.88-
+          key: ${{ runner.os }}-cargo-msrv-1.89-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-msrv-1.89-
+
+      - name: Parser Rust MSRV check
+        run: cargo +1.88 check -p cmtraceopen-parser --all-features --locked
 
       - name: Rust MSRV check
-        run: cargo +1.88 check --workspace --all-features --locked
+        run: cargo +1.89 check --workspace --all-features --locked
 
   frontend:
     name: TypeScript Check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -274,6 +322,7 @@ jobs:
           .github/scripts/installer-policy.test.mjs
           .github/scripts/source-quality-workflow.test.mjs
           .github/scripts/changed-range.test.mjs
+          .github/scripts/workflow-checkout-credentials.test.mjs
 
       - name: AppImage runtime harness contract tests
         run: |
@@ -294,6 +343,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -348,6 +399,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Test MSI file-association cleanup
         shell: powershell
@@ -377,17 +430,19 @@ jobs:
             throw "Evidence collector tests ended with result $($result.Result)."
           }
 
-      - name: Test Windows release signature guard
+      - name: Ensure exact Pester for signing contract tests
         shell: pwsh
         run: |
-          Import-Module Pester -MinimumVersion 5.0 -ErrorAction Stop
-          $result = Invoke-Pester `
-            -Path "./scripts/verify-windows-release-signatures.Tests.ps1" `
-            -Output Detailed `
-            -PassThru
-          if ($result.Result -ne "Passed") {
-            throw "Signature guard tests ended with result $($result.Result)."
+          $ErrorActionPreference = 'Stop'
+          $available = Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -eq [version]'5.7.1' }
+          if (-not $available) {
+            Install-Module -Name Pester -RequiredVersion 5.7.1 -Repository PSGallery -Scope CurrentUser -Force -ErrorAction Stop
           }
+          Import-Module Pester -RequiredVersion 5.7.1 -ErrorAction Stop
+
+      - name: Test Windows release signature guard
+        shell: pwsh
+        run: pwsh -NoLogo -NoProfile -NonInteractive -File scripts/run-windows-signing-contract-tests.ps1
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
@@ -470,6 +525,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -481,7 +538,7 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
-            libc6 libstdc++6 \
+            libc6 libstdc++6 libfreetype6 \
             squashfs-tools python3-venv python3-apt
 
       - name: Install pinned AppImage inspection tools
