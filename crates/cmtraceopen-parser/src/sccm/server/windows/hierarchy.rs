@@ -779,7 +779,7 @@ fn registered_profile_provenance(artifact: &SccmServerArtifactAssessment) -> boo
             .as_deref()
             .is_some_and(|digest| SYNTHETIC_PROFILE_PAYLOADS.contains(&digest))
         && provenance_ok
-        && chrono::DateTime::parse_from_rfc3339(&artifact.collected_at_utc).is_ok()
+        && crate::timestamp::parse_rfc3339(&artifact.collected_at_utc).is_ok()
         && !artifact.rotation_lineage_handle.is_empty()
 }
 
