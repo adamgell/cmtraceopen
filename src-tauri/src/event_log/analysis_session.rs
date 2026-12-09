@@ -2745,6 +2745,91 @@ mod tests {
             encoded.len()
         );
     }
+
+    /// The same fixture `timeline.rs` checks and `evtx-engine-compaction.test.ts` reads.
+    fn engine_compaction_vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../../src/workspaces/event-log/__fixtures__/engine-compaction-vectors.json"
+        ))
+        .expect("the engine compaction vectors parse")
+    }
+
+    #[test]
+    fn display_text_compaction_matches_the_committed_vectors() {
+        let vectors = engine_compaction_vectors();
+        let cases = vectors["displayText"]
+            .as_array()
+            .expect("displayText cases");
+        assert!(cases.len() >= 5, "the vectors lost cases");
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let input = case["input"].as_str().expect("case input");
+            let mut compacted = input.to_string();
+            let mut stats = DiagnosisDisplayProjectionStats::default();
+            compact_display_text(&mut compacted, &mut stats);
+            assert_eq!(compacted, case["compacted"].as_str().unwrap(), "{name}");
+            assert_eq!(
+                stats.compacted_text_fields == 1,
+                case["changed"].as_bool().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                input.len() as u64,
+                case["inputBytes"].as_u64().unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_identities_match_the_committed_vectors() {
+        use cmtraceopen_parser::unified_timeline::TimelineOrigin;
+
+        let vectors = engine_compaction_vectors();
+        let cases = vectors["identities"].as_array().expect("identity cases");
+        assert!(cases.len() >= 23, "the vectors lost cases");
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let mut source = record(1, 1_000, "m");
+            source.event_record_id = case["id"].as_u64().expect("case id");
+            source.event_record_id_text = case["text"].as_str().map(str::to_string);
+            source.origin_kind = match case["originKind"].as_str().unwrap() {
+                "log" => EvtxOriginKind::Log,
+                _ => EvtxOriginKind::Event,
+            };
+            let malformed = matches!(
+                diagnosis_record_identity(&source),
+                DiagnosisRecordIdentity::Malformed { .. }
+            );
+            assert_eq!(malformed, case["malformed"].as_bool().unwrap(), "{name}");
+            if matches!(source.origin_kind, EvtxOriginKind::Event) && malformed {
+                sanitize_malformed_timeline_record(&mut source);
+            }
+            let origin = match crate::event_log::timeline::from_event(&source) {
+                Ok(item) => item.origin,
+                Err(item) => item.origin,
+            };
+            let (record_id_text, record_id) = match origin {
+                TimelineOrigin::Event {
+                    record_id_text,
+                    record_id,
+                    ..
+                } => (record_id_text, record_id),
+                TimelineOrigin::Log { record_id, .. } => (None, record_id),
+                _ => panic!("{name}: unexpected origin variant"),
+            };
+            assert_eq!(
+                record_id_text.as_deref(),
+                case["originRecordIdText"].as_str(),
+                "{name} record id text"
+            );
+            assert_eq!(
+                record_id,
+                case["originRecordId"].as_u64().unwrap(),
+                "{name} record id"
+            );
+        }
+    }
 }
 
 /// The Event Logs screenshot harness replies, and the always-on test that keeps them honest.
@@ -2761,7 +2846,8 @@ mod screenshot_replies {
     const REGENERATE: &str = "regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`";
 
     /// Replays the UI's call sequence over `input`: create, append in chunks, finalize, every
-    /// timeline page, diagnose. Builds the session directly (no Tauri runtime).
+    /// timeline page, every timeline window the specs ask for, diagnose. Builds the session
+    /// directly (no Tauri runtime).
     fn engine_replies_for_input(input: &serde_json::Value) -> serde_json::Value {
         let records: Vec<EvtxRecord> = serde_json::from_value(input["records"].clone()).unwrap();
         let gaps: Vec<EvtxCoverageGap> =
@@ -2798,6 +2884,29 @@ mod screenshot_replies {
                 None => break,
             }
         }
+        // The windows a spec asks for, each answered by `window` as `evtx_query_analysis_timeline_window`
+        // answers it. The requests are in the input (built from named fixture records), so the
+        // engine, not the spec, decides what is in each window.
+        let windows: Vec<serde_json::Value> = input["timelineWindows"]
+            .as_array()
+            .expect("the engine input has `timelineWindows`")
+            .iter()
+            .map(|request| {
+                let start_ms = request["startMs"].as_i64().unwrap();
+                let end_ms = request["endMs"].as_i64().unwrap();
+                let limit = request["limit"].as_u64().unwrap() as u32;
+                let window = session.window(start_ms, end_ms, limit).unwrap();
+                serde_json::json!({
+                    "name": request["name"],
+                    "centerMs": request["centerMs"],
+                    "halfWidthMs": request["halfWidthMs"],
+                    "startMs": start_ms,
+                    "endMs": end_ms,
+                    "limit": limit,
+                    "window": window,
+                })
+            })
+            .collect();
         let diagnosis = session
             .diagnosis_snapshot()
             .unwrap()
@@ -2811,6 +2920,7 @@ mod screenshot_replies {
             "append": append,
             "finalize": finalize,
             "timelinePages": pages,
+            "timelineWindows": windows,
             "diagnosis": diagnosis,
         })
     }
@@ -2853,6 +2963,86 @@ mod screenshot_replies {
         let text = read_fixture_text(name);
         serde_json::from_str(&text)
             .unwrap_or_else(|error| panic!("parse {name}: {error}; {REGENERATE}"))
+    }
+
+    /// Always on: each committed window is the one its request names, read whole, around a center
+    /// that is an item of the timeline, with nothing outside its bounds.
+    #[test]
+    fn committed_window_replies_are_the_windows_they_were_asked_for() {
+        let input = read_fixture("event-log-engine-input.json");
+        let replies = read_fixture("event-log-engine-replies.json");
+        let requests = input["timelineWindows"]
+            .as_array()
+            .expect("window requests");
+        let answers = replies["timelineWindows"]
+            .as_array()
+            .expect("window replies");
+        assert_eq!(
+            requests.len(),
+            answers.len(),
+            "one reply per request; {REGENERATE}"
+        );
+        assert!(
+            !requests.is_empty(),
+            "the specs ask for at least one window"
+        );
+        for (request, answer) in requests.iter().zip(answers) {
+            let name = request["name"].as_str().unwrap();
+            let center = request["centerMs"].as_i64().unwrap();
+            let half = request["halfWidthMs"].as_i64().unwrap();
+            assert_eq!(
+                answer["name"], request["name"],
+                "{name}: replies are in request order"
+            );
+            assert_eq!(
+                request["startMs"].as_i64(),
+                Some(center - half),
+                "{name} start"
+            );
+            assert_eq!(request["endMs"].as_i64(), Some(center + half), "{name} end");
+            let window = &answer["window"];
+            assert_eq!(
+                window["startMs"].as_i64(),
+                Some(center - half),
+                "{name}: reply start"
+            );
+            assert_eq!(
+                window["endMs"].as_i64(),
+                Some(center + half),
+                "{name}: reply end"
+            );
+            // Read whole: the dataset is small, so a window is never cut by the row or byte bound.
+            assert_eq!(
+                window["omittedItems"].as_u64(),
+                Some(0),
+                "{name}: omitted items"
+            );
+            assert!(window["nextOffset"].is_null(), "{name}: next offset");
+            let items = window["items"].as_array().expect("window items");
+            assert_eq!(
+                window["windowItems"].as_u64(),
+                Some(items.len() as u64),
+                "{name}: window items"
+            );
+            let times: Vec<i64> = items
+                .iter()
+                .map(|item| item["timestampMs"].as_i64().unwrap())
+                .collect();
+            assert!(
+                times.windows(2).all(|pair| pair[0] <= pair[1]),
+                "{name}: items are in time order"
+            );
+            assert!(
+                times
+                    .iter()
+                    .all(|time| (center - half..=center + half).contains(time)),
+                "{name}: every item lies inside the closed window"
+            );
+            assert!(
+                times.contains(&center),
+                "{name}: the record the window is centered on is one of its items"
+            );
+        }
     }
 
     /// Always on: the committed replies must be exactly what the engine answers for the committed

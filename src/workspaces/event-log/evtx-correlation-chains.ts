@@ -20,6 +20,7 @@
  *   input here.
  */
 
+import { getBaseName } from "../../lib/file-paths";
 import type { DiagnosisFindingClass } from "./types";
 import {
   TIMELINE_SEVERITY_RANK,
@@ -30,7 +31,12 @@ import {
   type TimelineItem,
 } from "./unified-timeline";
 
-/** Same bound as `UNPLACED_PREVIEW_LIMIT` in `UnifiedTimelineView`. */
+/**
+ * The most chain rows the view and the rail draw (spec 8.11: 100). A render budget of this feature.
+ * It is not the engine's preview limit (`EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT`), which bounds the
+ * items in the first reply's previews and says nothing about how many rows are drawn; the numbers
+ * are equal and neither follows the other.
+ */
 export const CORRELATION_CHAIN_RENDER_LIMIT = 100;
 
 const TITLE_HEAD_LIMIT = 80;
@@ -41,8 +47,11 @@ export type CorrelationChainStrength =
   | "ambiguous"
   | "coverageBlocked";
 
-/** Strongest first. A higher index is a weaker label and wins a contradiction. */
-const STRENGTH_ORDER: readonly CorrelationChainStrength[] = [
+/**
+ * Strongest first. A higher index is a weaker label and wins a contradiction. The overview strip
+ * uses the same order for its rows, so the two cannot disagree about which strength is strongest.
+ */
+export const STRENGTH_ORDER: readonly CorrelationChainStrength[] = [
   "exact",
   "candidate",
   "ambiguous",
@@ -128,6 +137,15 @@ export interface CorrelationChain {
   title: string | null;
 }
 
+/** One reduced exact or candidate pair: the unit the links index counts partners from. */
+export interface CorrelationLinkedPair {
+  /** Endpoints are ordered (`left` < `right`). */
+  left: string;
+  right: string;
+  /** The reduced label of this pair, after every observation of it was combined. */
+  strength: "exact" | "candidate";
+}
+
 export interface CorrelationChainModel {
   /** Ordered rows, capped at `CORRELATION_CHAIN_RENDER_LIMIT`. */
   chains: CorrelationChain[];
@@ -151,13 +169,27 @@ export interface CorrelationChainModel {
   /** Rows per strength before the cap, after collapsing. */
   counts: Record<CorrelationChainStrength, number>;
   /**
+   * Every reduced exact or candidate pair, NOT capped by `CORRELATION_CHAIN_RENDER_LIMIT` (that cap
+   * trims `chains` only), in the model's deterministic pair order. A pair that any observation
+   * labelled ambiguous or coverage blocked is not here: the weakest label already vetoed it.
+   */
+  linkedPairs: CorrelationLinkedPair[];
+  /**
+   * EVERY row, before the render cap, by each of its member ids (resolved or not), in the model's
+   * row order, strongest first. The cap trims `chains` only: a record whose row is past it is
+   * still found here. A row listed here is the same object `chains` holds when the cap keeps it.
+   * An id that no row names is absent.
+   */
+  rowsByMember: ReadonlyMap<string, readonly CorrelationChain[]>;
+  /**
    * Reduced pairs that cannot link two entries: fewer than 2 distinct member ids, or an exact or
    * candidate relation with no second endpoint. Counted once per reduced pair, whatever the label.
    */
   ignoredRelationCount: number;
 }
 
-function compareStrings(a: string, b: string): number {
+/** Code-unit order, so a sort does not depend on the locale. The one comparator of the correlation modules. */
+export function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
@@ -338,7 +370,11 @@ class DisjointSet {
   }
 }
 
-function messageHead(message: string): string {
+/**
+ * The first non-empty line of a message, cut to the title head (80 code points, "..." when cut).
+ * Exported so the dock names an entry's message exactly as a chain title does.
+ */
+export function messageHead(message: string): string {
   const line =
     message
       .split(/\r?\n/)
@@ -351,14 +387,22 @@ function messageHead(message: string): string {
     : line;
 }
 
+/**
+ * A log line is named by its FILE, never by `origin.source`: for a CCM line `source` is the code
+ * file that wrote it (`entry.source_file`), so two unrelated logs would read alike.
+ */
 function itemLabel(item: TimelineItem): string {
   return item.origin.kind === "event"
     ? String(item.origin.eventId)
-    : `${item.origin.source} · line ${item.origin.line}`;
+    : `${getBaseName(item.origin.file) || item.origin.file} · line ${item.origin.line}`;
 }
 
-/** D19: highest-severity member, ties broken by earliest timestamp, then by id. */
-function derivedTitle(
+/**
+ * D19: highest-severity member, ties broken by earliest timestamp, then by id. Exported so the
+ * dock, which reads only the items inside its window, can name a row exactly as the model does
+ * when every member is among them. It is the title of a row with no covering finding.
+ */
+export function derivedTitle(
   memberIds: readonly string[],
   itemsById: ReadonlyMap<string, TimelineItem>,
 ): string | null {
@@ -634,7 +678,15 @@ export function buildCorrelationChains(
     ambiguous: 0,
     coverageBlocked: 0,
   };
-  for (const row of rows) counts[row.strength] += 1;
+  const rowsByMember = new Map<string, CorrelationChain[]>();
+  for (const row of rows) {
+    counts[row.strength] += 1;
+    for (const member of [...row.memberIds, ...row.unresolvedMemberIds]) {
+      const listed = rowsByMember.get(member);
+      if (listed === undefined) rowsByMember.set(member, [row]);
+      else listed.push(row);
+    }
+  }
 
   const chains = rows.slice(0, CORRELATION_CHAIN_RENDER_LIMIT);
   const totalIsValid =
@@ -650,6 +702,13 @@ export function buildCorrelationChains(
       ? Math.max(0, input.totalTimelineEdges - input.timelineEdges.length)
       : 0,
     counts,
+    // `links` is already one relation per pair and in pair-key order; this is the uncapped list.
+    linkedPairs: links.map((relation) => ({
+      left: relation.left,
+      right: relation.right as string,
+      strength: relation.strength as "exact" | "candidate",
+    })),
+    rowsByMember,
     ignoredRelationCount,
   };
 }

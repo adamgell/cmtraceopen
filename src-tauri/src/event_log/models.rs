@@ -289,12 +289,15 @@ pub enum EvtxArchiveMemberKind {
     Text,
     Registry,
     Binary,
+    Directory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EvtxArchiveMemberOutcome {
     Parsed,
+    /// A directory or successfully inventoried file outside the event sources.
+    Inventory,
     Unsupported,
     Malformed,
     Duplicate,
