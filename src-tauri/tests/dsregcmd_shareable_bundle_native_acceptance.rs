@@ -20,7 +20,6 @@ mod windows {
         DsregcmdPathSourceKind,
     };
     use cmtraceopen_parser::dsregcmd::DsregcmdAnalysisResult;
-    use cmtraceopen_parser::intune::apps::windows::common::split_leading_token;
     use cmtraceopen_parser::intune::apps::windows::ime::models::EventLogAnalysis;
     use serde_json::Value;
     use std::fs;
@@ -119,8 +118,15 @@ mod windows {
     fn account_replacement_count(message: &str) -> usize {
         message
             .match_indices('[')
-            .filter_map(|(start, _)| split_leading_token(&message[start..]))
-            .filter(|(token, _)| token.starts_with("[tenant:") || token.starts_with("[account:"))
+            .filter_map(|(start, _)| {
+                let text = &message[start..];
+                text.strip_prefix("[tenant:")
+                    .or_else(|| text.strip_prefix("[account:"))
+            })
+            .filter(|body| {
+                let bytes = body.as_bytes();
+                bytes.get(16) == Some(&b']') && bytes[..16].iter().all(u8::is_ascii_hexdigit)
+            })
             .count()
     }
 
@@ -233,6 +239,8 @@ mod windows {
     fn acceptance_distinguishes_replacement_from_dropped_event_text() {
         assert_eq!(account_replacement_count(""), 0);
         assert_eq!(account_replacement_count("record [tenant:incomplete]"), 0);
+        assert_eq!(account_replacement_count("[account:1234567890abcdef0]"), 0);
+        assert_eq!(account_replacement_count("[tenant:1234567890abcde]"), 0);
         assert_eq!(
             account_replacement_count(
                 "record [tenant:1234567890abcdef]\\[account:fedcba0987654321]"
