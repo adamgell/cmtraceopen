@@ -16,12 +16,14 @@
  */
 
 import { create } from "zustand";
+import { EVTX_COLUMNS, mappedColumnProperty, type EvtxFixedColumnId } from "./evtx-columns";
 import { assertParseResultShape, formatCoverageGap } from "./evtx-coverage";
 import { isEventRecord, selectVisibleRecords, type VisibleRecordsInput } from "./evtx-filter";
 import {
   EVTX_TIME_WINDOW_MS,
   type EventLogSourceCoverage,
   type EvtxCoverageGap,
+  type EvtxFilterRecord,
   type EvtxLevel,
   type EvtxParseResult,
   type EvtxRecord,
@@ -177,7 +179,7 @@ export interface ComparisonTally {
 }
 
 export interface ComparisonAggregator {
-  add(records: readonly EvtxRecord[]): void;
+  add(records: readonly EvtxFilterRecord[]): void;
   finish(): ComparisonTally;
 }
 
@@ -207,7 +209,7 @@ export function createAggregator(
 
   return {
     add(records) {
-      for (const candidate of selectVisibleRecords({ ...visibility, records: [...records] })) {
+      for (const candidate of selectVisibleRecords({ ...visibility, records })) {
         if (
           !hasUsableTimestamp(candidate.timestampEpoch) ||
           !Object.prototype.hasOwnProperty.call(levels, candidate.level)
@@ -682,6 +684,45 @@ export function messageTextCriterionActive(visibility: ComparisonVisibility): bo
     visibility.visibleColumns === undefined ||
     visibility.visibleColumns.includes("message")
   );
+}
+
+type ComparisonField = Exclude<EvtxFixedColumnId, "provider" | "channel" | "eventId" | "level">;
+
+export interface ComparisonProjection {
+  fields: ComparisonField[];
+  mappedProperties: string[];
+  allMapped: boolean;
+  eventData: boolean;
+}
+
+/** Count fields always travel. Add only the values the active search can inspect. */
+export function comparisonProjection(visibility: ComparisonVisibility): ComparisonProjection {
+  const quick = visibility.quickFilter;
+  const textQuick =
+    quick && quick.query.trim() !== "" && quick.mode !== "eventIds" ? quick : undefined;
+  const allMapped =
+    textQuick !== undefined &&
+    (textQuick.scope === "allColumns" || visibility.visibleColumns === undefined);
+  const columns = textQuick
+    ? (allMapped ? EVTX_COLUMNS.map((column) => column.id) : visibility.visibleColumns ?? [])
+    : [];
+  const fields = new Set<ComparisonField>();
+  const mappedProperties = new Set<string>();
+  if (messageTextCriterionActive(visibility)) fields.add("message");
+  for (const column of columns) {
+    if (column === "provider" || column === "channel" || column === "eventId" || column === "level") {
+      continue;
+    }
+    const property = mappedColumnProperty(column);
+    if (property !== null) mappedProperties.add(property);
+    else fields.add(column as ComparisonField);
+  }
+  return {
+    fields: [...fields],
+    mappedProperties: [...mappedProperties],
+    allMapped,
+    eventData: textQuick?.scope === "allColumns",
+  };
 }
 
 /** A coverage gap that can change a count, or that could while a text criterion is active. */
@@ -1273,7 +1314,7 @@ export interface ComparisonBatch {
   requestId: string;
   channel: string;
   sequence: number;
-  records: readonly EvtxRecord[];
+  records: readonly EvtxFilterRecord[];
 }
 
 /**

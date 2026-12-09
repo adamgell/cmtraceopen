@@ -54,6 +54,17 @@ export interface EvtxField {
   value: string;
 }
 
+/** Fields used by the shared visibility predicate and its searchable columns. */
+export type EvtxFilterRecord = Pick<
+  EvtxRecord,
+  "timestampEpoch" | "provider" | "channel" | "eventId" | "level" | "originKind"
+> &
+  Partial<Pick<
+    EvtxRecord,
+    "timestamp" | "eventRecordId" | "eventRecordIdText" | "computer" | "message" |
+    "task" | "opcode" | "processId" | "threadId" | "keywords" | "mapped"
+  >> & { eventData?: readonly Pick<EvtxField, "value">[] };
+
 export type EvtxLevel = "Critical" | "Error" | "Warning" | "Information" | "Verbose";
 
 /**

@@ -187,7 +187,8 @@ function priorEvent(channel: string, overrides: Partial<EvtxRecord> = {}): EvtxR
 }
 
 function deliver(channel: string, sequence: number, records: EvtxRecord[], requestId: string) {
-  listeners.get("evtx-record-batch")?.({ payload: { requestId, channel, sequence, records } });
+  const name = isComparisonRequestId(requestId) ? "evtx-comparison-record-batch" : "evtx-record-batch";
+  listeners.get(name)?.({ payload: { requestId, channel, sequence, records } });
 }
 
 function complete(channel: string, sequenceCount: number, totalRecords: number, requestId: string) {
@@ -481,6 +482,12 @@ describe("comparing a live source with its previous period", () => {
     expect(isComparisonRequestId(sent[0].args.requestId)).toBe(true);
     for (const query of sent) {
       expect(query.args.maxEvents).toBeNull();
+      expect(query.args).toHaveProperty("comparisonProjection", {
+        fields: [],
+        mappedProperties: [],
+        allMapped: false,
+        eventData: false,
+      });
       // The exact wire shape Rust's TimeWindow::Between reads, both bounds present and inclusive.
       expect(JSON.stringify(query.args.filter.time)).toBe(PRIOR_WINDOW_JSON);
     }
@@ -490,9 +497,83 @@ describe("comparing a live source with its previous period", () => {
     await resetStore({ loadedChannels: new Set<string>() });
     void useEvtxStore.getState().queryChannels(["System"]);
     await vi.waitFor(() => expect(queries).toHaveLength(1));
+    expect(queries[0].args).not.toHaveProperty("comparisonProjection");
     expect(JSON.stringify(queries[0].args.filter.time)).toBe(
       '{"kind":"last","milliseconds":86400000}'
     );
+  });
+
+  it("projects only the visible quick-filter fields and reads their separate batches", async () => {
+    await resetStore({
+      selectedChannels: new Set(["System"]),
+      quickFilter: { ...DEFAULT_QUICK_FILTER, query: "lab target", scope: "visibleColumns" },
+      columnConfig: { order: ["computer", "mapped:RemoteHost"], widths: {} },
+    });
+    const before = useEvtxStore.getState().records;
+    const run = startComparison();
+    await vi.waitFor(() => expect(comparisonQueries()).toHaveLength(1));
+    const query = comparisonQueries()[0];
+    const { requestId } = query.args;
+    expect(query.args).toHaveProperty("comparisonProjection", {
+      fields: ["computer"],
+      mappedProperties: ["RemoteHost"],
+      allMapped: false,
+      eventData: false,
+    });
+
+    const onBatch = listeners.get("evtx-comparison-record-batch");
+    if (!onBatch) throw new Error("Expected the comparison batch listener");
+    const core = {
+      timestampEpoch: PRIOR_FROM,
+      level: "Error",
+      eventId: 42,
+      provider: "Test Provider",
+      channel: "System",
+      computer: "fixture-computer",
+    };
+    onBatch({
+      payload: {
+        requestId,
+        channel: "System",
+        sequence: 0,
+        records: [
+          { ...core, mapped: [{ property: "RemoteHost", text: "lab target", complete: true }] },
+          { ...core, mapped: [{ property: "RemoteHost", text: "lab target", complete: false }] },
+        ],
+      },
+    });
+    complete("System", 1, 2, requestId);
+    query.resolve(reply(2));
+    await run;
+    expect(settled()).toMatchObject({ status: "complete", result: { counts: { total: 1 } } });
+    expect(useEvtxStore.getState().records).toBe(before);
+  });
+
+  it("requests the description for a message search", async () => {
+    await resetStore({ filterSearch: "timeout" });
+    void startComparison();
+    await vi.waitFor(() => expect(comparisonQueries()).toHaveLength(2));
+    expect(comparisonQueries()[0].args).toHaveProperty("comparisonProjection", {
+      fields: ["message"],
+      mappedProperties: [],
+      allMapped: false,
+      eventData: false,
+    });
+
+  });
+
+  it("requests event values for all-column quick search", async () => {
+    await resetStore({
+      quickFilter: { ...DEFAULT_QUICK_FILTER, query: "timeout", scope: "allColumns" },
+    });
+    void startComparison();
+    await vi.waitFor(() => expect(comparisonQueries()).toHaveLength(2));
+    expect(comparisonQueries()[0].args).toHaveProperty("comparisonProjection", {
+      fields: expect.arrayContaining(["timestamp", "recordId", "computer", "message"]),
+      mappedProperties: [],
+      allMapped: true,
+      eventData: true,
+    });
   });
 
   it("completes from the streamed batches and publishes once, with no store updates and no retained records", async () => {

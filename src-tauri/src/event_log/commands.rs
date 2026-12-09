@@ -1,6 +1,7 @@
 #[cfg(not(target_os = "windows"))]
 use super::models::EvtxLiveMode;
 // Named only by the Windows query path, which is where these channel entries are built.
+use super::comparison_projection::ComparisonProjection;
 #[cfg(target_os = "windows")]
 use super::models::ChannelEnabledState;
 use super::models::{
@@ -42,11 +43,11 @@ struct EvtxQueryProgress {
 #[cfg(target_os = "windows")]
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct EvtxRecordBatch {
+struct EvtxRecordBatch<R> {
     request_id: String,
     channel: String,
     sequence: usize,
-    records: Vec<super::models::EvtxRecord>,
+    records: Vec<R>,
 }
 #[cfg(target_os = "windows")]
 #[derive(Clone, Serialize)]
@@ -277,6 +278,7 @@ fn query_source_channel(
     }
     .map(|scan| (ChannelEnabledState::Enabled, scan))
 }
+#[allow(clippy::too_many_arguments)]
 async fn query_channels_impl(
     channels: Vec<String>,
     max_events: Option<u64>,
@@ -285,6 +287,7 @@ async fn query_channels_impl(
     state: tauri::State<'_, AppState>,
     remote_machine: Option<String>,
     request_id: String,
+    comparison_projection: Option<ComparisonProjection>,
 ) -> Result<EvtxParseResult, String> {
     validate_query_channels(&channels)?;
     validate_request_id(&request_id)?;
@@ -349,8 +352,18 @@ async fn query_channels_impl(
                                 return Ok(());
                             }
                             let records = std::mem::take(batch);
-                            app_ref
-                                .emit(
+                            let emitted = if let Some(projection) = &comparison_projection {
+                                app_ref.emit(
+                                    "evtx-comparison-record-batch",
+                                    EvtxRecordBatch {
+                                        request_id: batch_request_id.clone(),
+                                        channel: batch_channel.clone(),
+                                        sequence,
+                                        records: records.iter().map(|record| projection.record(record)).collect(),
+                                    },
+                                )
+                            } else {
+                                app_ref.emit(
                                     "evtx-record-batch",
                                     EvtxRecordBatch {
                                         request_id: batch_request_id.clone(),
@@ -359,12 +372,13 @@ async fn query_channels_impl(
                                         records,
                                     },
                                 )
-                                .map_err(|error| {
-                                    format!(
-                                        "event=evtx_batch_emit_failed channel=\"{batch_channel}\" \
-                                         sequence={sequence} error=\"{error}\""
-                                    )
-                                })?;
+                            };
+                            emitted.map_err(|error| {
+                                format!(
+                                    "event=evtx_batch_emit_failed channel=\"{batch_channel}\" \
+                                     sequence={sequence} error=\"{error}\""
+                                )
+                            })?;
                             sequence += 1;
                             Ok(())
                         },
@@ -479,6 +493,7 @@ async fn query_channels_impl(
             state,
             remote_machine,
             request_id,
+            comparison_projection,
         );
         Err("Live event log queries are only available on Windows.".to_string())
     }
@@ -490,19 +505,32 @@ pub async fn evtx_query_channels(
     max_events: Option<u64>,
     filter: Option<cmtraceopen_parser::event_query::EventQueryFilter>,
     request_id: String,
+    comparison_projection: Option<ComparisonProjection>,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<EvtxParseResult, String> {
-    query_channels_impl(channels, max_events, filter, app, state, None, request_id).await
+    query_channels_impl(
+        channels,
+        max_events,
+        filter,
+        app,
+        state,
+        None,
+        request_id,
+        comparison_projection,
+    )
+    .await
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn evtx_query_remote_channels(
     machine: String,
     channels: Vec<String>,
     max_events: Option<u64>,
     filter: Option<cmtraceopen_parser::event_query::EventQueryFilter>,
     request_id: String,
+    comparison_projection: Option<ComparisonProjection>,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<EvtxParseResult, String> {
@@ -516,6 +544,7 @@ pub async fn evtx_query_remote_channels(
         state,
         Some(machine),
         request_id,
+        comparison_projection,
     )
     .await
 }

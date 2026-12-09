@@ -53,6 +53,7 @@ import {
   cancelComparison,
   channelStartGap,
   comparedChannelsOfComparison,
+  comparisonProjection,
   getComparisonState,
   computePriorWindow,
   isComparisonRequestId,
@@ -65,6 +66,8 @@ import {
   publishComparisonUnavailable,
   publishFilesComparison,
   type ChannelRead,
+  type ComparisonBatch,
+  type ComparisonProjection,
   type ComparisonVisibility,
 } from "./evtx-comparison";
 
@@ -604,19 +607,24 @@ function invokeEventQuery<T>(
   remoteMachine: string | null,
   channels: string[],
   maxEvents: number | null,
-  filter: EventQueryFilterSubset
+  filter: EventQueryFilterSubset,
+  projection?: ComparisonProjection
 ): Promise<T> {
+  const args = {
+    channels,
+    maxEvents,
+    filter,
+    requestId,
+    ...(projection === undefined ? {} : { comparisonProjection: projection }),
+  };
   if (remoteMachine) {
     return invoke<T>("evtx_query_remote_channels", {
+      ...args,
       machine: remoteMachine,
-      channels,
-      maxEvents,
-      filter,
-      requestId,
     });
   }
 
-  return invoke<T>("evtx_query_channels", { channels, maxEvents, filter, requestId });
+  return invoke<T>("evtx_query_channels", args);
 }
 function mergeRecordsPreservingSelection(
   existing: EvtxRecord[],
@@ -2671,12 +2679,6 @@ listen<{ channel: string; requestId: string; sequence: number; records: EvtxReco
   "evtx-record-batch",
   (event) => {
     const { channel, requestId, sequence, records } = event.payload;
-    // A previous-period comparison shares these events with a load. Its batches are aggregated by
-    // the comparison and never reach the load's streams, `records`, or anything derived from them.
-    if (isComparisonRequestId(requestId)) {
-      observeComparisonBatch({ channel, requestId, sequence, records });
-      return;
-    }
     if (!isCurrentRequest(requestId) || activeRequestIds.get(channel) !== requestId) return;
     const pending = pendingFor(channel, requestId) ?? createPendingStream(channel, requestId);
     if (pending.consumerAcknowledged || pending.sequences.has(sequence)) return;
@@ -2698,6 +2700,10 @@ listen<{ channel: string; requestId: string; sequence: number; records: EvtxReco
     settlePendingStream(pending);
   }
 );
+
+listen<ComparisonBatch>("evtx-comparison-record-batch", (event) => {
+  observeComparisonBatch(event.payload);
+});
 
 listen<{ channel: string; requestId: string; sequenceCount: number; totalRecords: number }>(
   "evtx-record-stream-complete",
@@ -3088,6 +3094,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
     time: { kind: "between", from: session.prior.from, to: session.prior.to },
   };
   const request = { requestId: session.requestId };
+  const projection = comparisonProjection(visibility);
   const pool = (async () => {
     try {
       await invoke("evtx_register_channel_query", request);
@@ -3110,7 +3117,8 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
           remoteMachine,
           [channel],
           null,
-          filter
+          filter,
+          projection
         );
       } catch (error) {
         session.failed(channel, error instanceof Error ? error.message : String(error));
