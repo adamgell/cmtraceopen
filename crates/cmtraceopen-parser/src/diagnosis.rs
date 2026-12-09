@@ -405,6 +405,20 @@ fn is_correlation_id_name(name: &str) -> bool {
     CORRELATION_ID_NAMES.contains(&normalized.as_str())
 }
 
+fn xml_element_text_len(text: &str, element: &str) -> Option<usize> {
+    let mut remaining = text;
+    loop {
+        let markup = &remaining[remaining.find('<')?..];
+        if let Some(cdata) = markup.strip_prefix("<![CDATA[") {
+            remaining = &cdata[cdata.find("]]>")? + 3..];
+            continue;
+        }
+        let closing = markup.strip_prefix("</")?.strip_prefix(element)?;
+        let length = text.len() - markup.len();
+        return (length > 0 && closing.trim_start().starts_with('>')).then_some(length);
+    }
+}
+
 fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
     static FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
         let spaced_names = CORRELATION_ID_NAMES
@@ -420,7 +434,8 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
         // The native fallback renderer writes complete labels in semicolon-delimited name: value pairs.
         Regex::new(&format!(
             r#"(?ix)
-                <(?P<element>(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*))
+                (?P<cdata><!\[(?-i:CDATA)\[(?s:.*?)(?:\]\]>|\z))
+                | <(?P<element>(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*))
                     (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
                 | (?:^|[;\r\n])[\t\x20]*(?P<summary>[^=:;<>"'\r\n]+):
                 | (?:^|[;\r\n])[\t\x20]*(?P<equals_field>{spaced_names})[\t\x20]*=
@@ -441,15 +456,14 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
         )
         .expect("diagnosis identifier assignment value regex")
     });
-    static XML_ELEMENT_TEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\A(?P<value>(?:[^<]|<!\[CDATA\[(?s:.*?)\]\]>)+)</(?P<close>[A-Za-z_][A-Za-z0-9_.:-]*)\s*>")
-            .expect("diagnosis XML element text regex")
-    });
-
     let mut ranges: Vec<Range<usize>> = Vec::new();
     for captures in FIELD_RE.captures_iter(message) {
         let field = captures.get(0).expect("field match");
-        if ranges.last().is_some_and(|range| field.start() < range.end) {
+        // Consume CDATA as one field so even an unterminated section is scanned
+        // only once for embedded markup.
+        if captures.name("cdata").is_some()
+            || ranges.last().is_some_and(|range| field.start() < range.end)
+        {
             continue;
         }
         let value_start = field.end();
@@ -490,11 +504,8 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
         let identity_element = named_identity.unwrap_or_else(|| is_correlation_id_name(tag));
         if identity_element && !field.as_str().ends_with("/>") {
             let after_tag = &message[value_start..];
-            let value_length = XML_ELEMENT_TEXT_RE
-                .captures(after_tag)
-                .filter(|element_text| element_text["close"] == captures["element"])
-                .map(|element_text| element_text["value"].len())
-                .or_else(|| {
+            let value_length =
+                xml_element_text_len(after_tag, &captures["element"]).or_else(|| {
                     // Truncated markup can only claim its first value, leaving neighboring fields searchable.
                     let content = after_tag.trim_start();
                     let value = content.strip_prefix("<![CDATA[").unwrap_or(content);

@@ -121,6 +121,20 @@ fn identity_values_in_cdata_do_not_supply_error_tokens() {
 }
 
 #[test]
+fn cdata_boundaries_keep_nested_error_fields_searchable() {
+    assert_access_denied_only(&enrich_error_tokens(
+        r#"<SessionId><![CDATA[-2147024891]]><ErrorCode>0x80070005</ErrorCode><![CDATA[note]]></SessionId>"#,
+    ));
+}
+
+#[test]
+fn incomplete_cdata_excludes_only_the_identity_value() {
+    assert_access_denied_only(&enrich_error_tokens(
+        "<SessionId><![CDATA[-2147024891 ErrorCode=0x80070005",
+    ));
+}
+
+#[test]
 fn explicit_provider_field_name_takes_precedence_over_element_name() {
     assert_access_denied_only(&enrich_error_tokens(
         r#"<Event><UserData><Provider><Property Name="Session_Id">-2147024891</Property><SessionId Name="ErrorCode">0x80070005</SessionId></Provider></UserData></Event>"#,
