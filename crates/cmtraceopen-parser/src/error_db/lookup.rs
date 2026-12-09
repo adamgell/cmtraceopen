@@ -57,7 +57,17 @@ fn closes_url_wrapper(leading: &str, authority: &str) -> bool {
     let before_scheme = leading.trim_end_matches(|character: char| {
         character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
     });
-    if !before_scheme.ends_with('(') {
+    let Some((_, wrapper_content)) = before_scheme.rsplit_once('(') else {
+        return false;
+    };
+    // Log wrappers can open with either the URL or a field assignment like "(url=".
+    let has_label = wrapper_content.strip_suffix('=').is_some_and(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    });
+    if !wrapper_content.is_empty() && !has_label {
         return false;
     }
 
@@ -453,6 +463,18 @@ mod tests {
         ));
         assert!(!contains_code_token(
             "(https://mdm(edge).example:1355/)",
+            "1355"
+        ));
+    }
+
+    #[test]
+    fn labelled_urls_do_not_hide_following_decimal_errors() {
+        assert!(contains_code_token(
+            "(url=https://mdm.example),error:1355",
+            "1355"
+        ));
+        assert!(!contains_code_token(
+            "(endpoint_name=https://mdm(edge).example:1355/)",
             "1355"
         ));
     }
