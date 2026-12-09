@@ -4,17 +4,20 @@ import {
   useCallback,
   useRef,
   useSyncExternalStore,
+  type FormEvent,
 } from "react";
-import { tokens } from "@fluentui/react-components";
+import { Button, Field, Input, tokens } from "@fluentui/react-components";
 import { useUiStore } from "../../../stores/ui-store";
 import {
   graphAuthenticate,
+  graphAuthenticateAppRegistration,
   graphCancelAuthentication,
   graphGetAuthStatus,
   graphReserveInteractiveOperation,
   graphRequestMissingPermissions,
   graphSignOut,
   graphFetchAllApps,
+  type GraphAppRegistrationCredentials,
   type GraphAuthStatus,
   type GraphAuthAttemptResult,
   type GraphHostCapabilityKind,
@@ -257,6 +260,7 @@ export function GraphApiTab() {
   const [permissionNotice, setPermissionNotice] =
     useState<PermissionNotice | null>(null);
   const [showConfirmEnable, setShowConfirmEnable] = useState(false);
+  const [appSecretFieldVersion, setAppSecretFieldVersion] = useState(0);
   const activeSharedAction = useSyncExternalStore(
     subscribeGraphAction,
     getSharedGraphAction,
@@ -268,6 +272,9 @@ export function GraphApiTab() {
   const activeAction = activeSharedAction?.action ?? null;
   const displayedAuthStatus =
     authStatus ?? activeSharedAction?.statusAtStart ?? null;
+  const appRegistrationClientId = displayedAuthStatus?.appRegistrationClientId ?? null;
+  const canRequestAppCache =
+    appRegistrationClientId !== null || displayedAuthStatus?.capabilities.apps === true;
   const loading = activeAction === "signIn";
   const cacheLoading = activeAction === "cache";
   const permissionsLoading = activeAction === "permissions";
@@ -370,7 +377,7 @@ export function GraphApiTab() {
     finishSharedGraphAction(action, generation);
   };
 
-  const handleSignIn = async () => {
+  const handleSignIn = async (credentials?: GraphAppRegistrationCredentials) => {
     const generation = beginGraphAction("signIn");
     if (generation === null) return;
     setPermissionNotice(null);
@@ -387,7 +394,9 @@ export function GraphApiTab() {
         await graphCancelAuthentication(attemptId).catch(() => false);
         return;
       }
-      const result = await graphAuthenticate(attemptId);
+      const result = credentials
+        ? await graphAuthenticateAppRegistration(attemptId, credentials)
+        : await graphAuthenticate(attemptId);
       if (!canApplySharedGraphAction(generation)) return;
       if (useUiStore.getState().graphApiEnabled) {
         useUiStore.getState().setGraphApiLastAttempt({
@@ -404,7 +413,9 @@ export function GraphApiTab() {
                 : "disconnected",
             );
         } else {
-          useUiStore.getState().setGraphApiCapability(result.capability);
+          if (!credentials) {
+            useUiStore.getState().setGraphApiCapability(result.capability);
+          }
           useUiStore
             .getState()
             .setGraphApiStatus(graphApiPhaseFromAttempt(result));
@@ -422,13 +433,32 @@ export function GraphApiTab() {
       if (useUiStore.getState().graphApiEnabled) {
         useUiStore.getState().setGraphApiLastAttempt({
           outcome: "failed",
-          message: "Windows could not complete Microsoft Graph sign-in.",
+          message: credentials
+            ? "Could not connect the Microsoft Graph app registration."
+            : "Windows could not complete Microsoft Graph sign-in.",
         });
         useUiStore.getState().setGraphApiStatus("error");
       }
     } finally {
       finishGraphAction("signIn", generation);
     }
+  };
+
+  const handleAppRegistrationSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    const tenantId = values.get("tenantId");
+    const clientId = values.get("clientId");
+    const secret = form.elements.namedItem("clientSecret");
+    if (
+      typeof tenantId !== "string" ||
+      typeof clientId !== "string" ||
+      !(secret instanceof HTMLInputElement)
+    ) return;
+    const clientSecret = secret.value;
+    setAppSecretFieldVersion((version) => version + 1);
+    void handleSignIn({ tenantId, clientId, clientSecret });
   };
 
   const handleSignOut = async () => {
@@ -544,8 +574,7 @@ export function GraphApiTab() {
   if (currentPlatform !== "windows") {
     return (
       <div style={{ fontSize: "12px", color: tokens.colorNeutralForeground3 }}>
-        Graph API integration is only available on Windows (Entra-joined
-        devices).
+        Graph API integration is available on Windows.
       </div>
     );
   }
@@ -582,8 +611,8 @@ export function GraphApiTab() {
         </div>
         <ul style={{ margin: "0", paddingLeft: "16px" }}>
           <li>
-            This connects CMTrace Open to Microsoft Graph API using your Windows
-            sign-in session (WAM).
+            Connect with your Windows sign-in session (WAM) or your
+            organization’s app registration.
           </li>
           <li>
             It sends read-only requests to your Intune tenant to resolve app
@@ -597,12 +626,11 @@ export function GraphApiTab() {
             </strong>
           </li>
           <li>
-            Uses the Microsoft Graph PowerShell public client ID — no app
-            registration required.
+            Windows sign-in uses the Microsoft Graph PowerShell public client ID.
           </li>
           <li>
-            Requests only these delegated read permissions (admin consent may be
-            needed on first use):
+            Windows sign-in requests these delegated read permissions. App
+            registrations need the relevant application permissions with admin consent.
             <ul style={{ margin: "2px 0 0", paddingLeft: "16px" }}>
               {GRAPH_CAPABILITY_ROWS.map(([, , scope]) => (
                 <li key={scope}>
@@ -670,10 +698,9 @@ export function GraphApiTab() {
                 color: tokens.colorNeutralForeground2,
               }}
             >
-              You are about to enable network calls to Microsoft Graph API.
-              CMTrace Open will authenticate using your current Windows session
-              and make read-only API calls to your Intune tenant. No data is
-              sent to third parties.
+              You can connect using Windows sign-in or a Microsoft Entra app
+              registration. CMTrace Open makes read-only requests to Microsoft
+              Graph for Intune data.
             </div>
             <div style={{ display: "flex", gap: "8px" }}>
               <button
@@ -750,9 +777,11 @@ export function GraphApiTab() {
                     }}
                   />
                   <span>
-                    {displayedAuthStatus.missingScopes.length > 0
-                      ? "Connected with partial permissions"
-                      : "Connected"}
+                    {appRegistrationClientId
+                      ? "Connected using an app registration"
+                      : displayedAuthStatus.missingScopes.length > 0
+                        ? "Connected with partial permissions"
+                        : "Connected"}
                   </span>
                 </div>
                 {displayedAuthStatus.userPrincipalName && (
@@ -777,41 +806,47 @@ export function GraphApiTab() {
                     Tenant: {displayedAuthStatus.tenantId}
                   </div>
                 )}
-                <div
-                  aria-label="Graph delegated capabilities"
-                  style={{
-                    display: "grid",
-                    gap: "4px",
-                    marginBottom: "8px",
-                    color: tokens.colorNeutralForeground2,
-                    fontSize: "11px",
-                  }}
-                >
-                  {GRAPH_CAPABILITY_ROWS.map(([label, capability, scope]) => {
-                    const available =
-                      displayedAuthStatus.capabilities[capability];
-                    return (
-                      <div key={scope}>
-                        <span
-                          style={{
-                            color: available
-                              ? tokens.colorPaletteGreenForeground1
-                              : tokens.colorPaletteYellowForeground2,
-                            fontWeight: 600,
-                          }}
-                        >
-                          {label} ·{" "}
-                          {available ? "Available" : "Missing permission"}
-                        </span>
-                        {!available && (
-                          <span style={{ fontFamily: "monospace" }}>
-                            {` — ${scope}`}
+                {appRegistrationClientId ? (
+                  <p>
+                    Application ID {appRegistrationClientId}. Microsoft Graph
+                    checks the application permissions on each read.
+                  </p>
+                ) : (
+                  <div
+                    aria-label="Graph delegated capabilities"
+                    style={{
+                      display: "grid",
+                      gap: "4px",
+                      marginBottom: "8px",
+                      color: tokens.colorNeutralForeground2,
+                      fontSize: "11px",
+                    }}
+                  >
+                    {GRAPH_CAPABILITY_ROWS.map(([label, capability, scope]) => {
+                      const available = displayedAuthStatus.capabilities[capability];
+                      return (
+                        <div key={scope}>
+                          <span
+                            style={{
+                              color: available
+                                ? tokens.colorPaletteGreenForeground1
+                                : tokens.colorPaletteYellowForeground2,
+                              fontWeight: 600,
+                            }}
+                          >
+                            {label} ·{" "}
+                            {available ? "Available" : "Missing permission"}
                           </span>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                          {!available && (
+                            <span style={{ fontFamily: "monospace" }}>
+                              {` — ${scope}`}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
                 <div
                   style={{
                     display: "flex",
@@ -821,7 +856,7 @@ export function GraphApiTab() {
                     marginBottom: cachedAppCount != null ? "8px" : "0",
                   }}
                 >
-                  {displayedAuthStatus.missingScopes.length > 0 && (
+                  {!appRegistrationClientId && displayedAuthStatus.missingScopes.length > 0 && (
                     <button
                       type="button"
                       onClick={handleRequestMissingPermissions}
@@ -871,7 +906,7 @@ export function GraphApiTab() {
                     type="button"
                     onClick={handlePrePopulateCache}
                     disabled={
-                      graphActionBusy || !displayedAuthStatus.capabilities.apps
+                      graphActionBusy || !canRequestAppCache
                     }
                     style={{
                       padding: "4px 12px",
@@ -883,12 +918,12 @@ export function GraphApiTab() {
                       cursor: cacheLoading
                         ? "wait"
                         : graphActionBusy ||
-                            !displayedAuthStatus.capabilities.apps
+                            !canRequestAppCache
                           ? "not-allowed"
                           : "pointer",
                       opacity:
                         graphActionBusy ||
-                        !displayedAuthStatus.capabilities.apps
+                        !canRequestAppCache
                           ? 0.7
                           : 1,
                     }}
@@ -915,7 +950,7 @@ export function GraphApiTab() {
                     Sign out
                   </button>
                 </div>
-                {!displayedAuthStatus.capabilities.apps && (
+                {!canRequestAppCache && (
                   <div
                     style={{
                       fontSize: "11px",
@@ -1028,7 +1063,7 @@ export function GraphApiTab() {
                 ) : (
                   <button
                     type="button"
-                    onClick={handleSignIn}
+                    onClick={() => void handleSignIn()}
                     disabled={graphActionBusy}
                     style={{
                       padding: "4px 12px",
@@ -1044,6 +1079,35 @@ export function GraphApiTab() {
                     Sign in with Windows
                   </button>
                 )}
+                {displayedAuthStatus && <details style={{ marginTop: 12 }}>
+                  <summary>Use an app registration</summary>
+                  <form autoComplete="off" onSubmit={handleAppRegistrationSubmit}>
+                    <fieldset
+                      disabled={graphActionBusy}
+                      style={{ border: 0, padding: 0, display: "grid", gap: 8, marginTop: 8 }}
+                    >
+                      <Field label="Directory (tenant) ID" required>
+                        <Input name="tenantId" size="small" />
+                      </Field>
+                      <Field label="Application (client) ID" required>
+                        <Input name="clientId" size="small" />
+                      </Field>
+                      <Field
+                        key={appSecretFieldVersion}
+                        label="Client secret"
+                        required
+                        hint="Enter the secret value. CMTrace Open uses it once for this connection."
+                      >
+                        <Input name="clientSecret" type="password" size="small" maxLength={4096} />
+                      </Field>
+                      <div>
+                        <Button type="submit" size="small" appearance="primary">
+                          Connect app registration
+                        </Button>
+                      </div>
+                    </fieldset>
+                  </form>
+                </details>}
               </div>
             )}
             {permissionNotice && (

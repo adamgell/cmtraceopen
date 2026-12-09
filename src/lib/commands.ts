@@ -2872,6 +2872,7 @@ export interface GraphAuthStatus {
   userPrincipalName: string | null;
   objectId: string | null;
   tenantId: string | null;
+  appRegistrationClientId: string | null;
   grantedScopes: string[];
   missingScopes: string[];
   expiresAt: number | null;
@@ -2936,6 +2937,7 @@ function isGraphAuthStatus(value: unknown): value is GraphAuthStatus {
     isNullableCommandString(value.userPrincipalName) &&
     isNullableCommandString(value.objectId) &&
     isNullableCommandString(value.tenantId) &&
+    isNullableCommandString(value.appRegistrationClientId) &&
     isStringArray(value.grantedScopes) &&
     isStringArray(value.missingScopes) &&
     (value.expiresAt === null ||
@@ -3077,6 +3079,22 @@ export async function graphAuthenticate(
 ): Promise<GraphAuthAttemptResult> {
   const commandName = "graph_authenticate";
   return invokeCommand(commandName, { attemptId });
+}
+
+export interface GraphAppRegistrationCredentials {
+  tenantId: string;
+  clientId: string;
+  clientSecret: string;
+}
+
+export async function graphAuthenticateAppRegistration(
+  attemptId: string,
+  credentials: GraphAppRegistrationCredentials,
+): Promise<GraphAuthAttemptResult> {
+  return invokeCommand("graph_authenticate_app_registration", {
+    attemptId,
+    ...credentials,
+  });
 }
 
 export async function graphCancelAuthentication(
@@ -3514,6 +3532,7 @@ const COMMAND_DECODERS = {
   graph_cancel_esp_diagnostics: decodeUnitResponse,
   graph_reserve_interactive_operation: decodeGraphInteractiveOperationTicket,
   graph_authenticate: decodeGraphAuthAttemptResult,
+  graph_authenticate_app_registration: decodeGraphAuthAttemptResult,
   graph_cancel_authentication: decodeBooleanResponse,
   graph_request_missing_permissions: decodeGraphPermissionUpgradeResult,
   graph_get_auth_status: decodeGraphAuthStatus,

@@ -561,6 +561,7 @@ function validGraphStatus() {
   return {
     isAuthenticated: true,
     userPrincipalName: "admin@contoso.com",
+    appRegistrationClientId: null,
     objectId: "00000000-0000-0000-0000-0000000000a1",
     tenantId: "tenant-1",
     grantedScopes: ["DeviceManagementManagedDevices.Read.All"],

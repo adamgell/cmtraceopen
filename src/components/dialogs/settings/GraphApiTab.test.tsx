@@ -10,6 +10,7 @@ import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   graphAuthenticate,
+  graphAuthenticateAppRegistration,
   graphCancelAuthentication,
   graphFetchAllApps,
   graphGetAuthStatus,
@@ -28,6 +29,7 @@ import { GraphApiTab } from "./GraphApiTab";
 
 vi.mock("../../../lib/commands", () => ({
   graphAuthenticate: vi.fn(),
+  graphAuthenticateAppRegistration: vi.fn(),
   graphCancelAuthentication: vi.fn(),
   graphFetchAllApps: vi.fn(),
   graphGetAuthStatus: vi.fn(),
@@ -49,6 +51,7 @@ const partialStatus = (apps: boolean): GraphAuthStatus =>
     isAuthenticated: true,
     userPrincipalName: "user@contoso.example",
     objectId: "00000000-0000-0000-0000-0000000000a1",
+    appRegistrationClientId: null,
     tenantId: "tenant-a",
     grantedScopes: apps ? ["DeviceManagementApps.Read.All"] : [],
     missingScopes: [
@@ -72,6 +75,7 @@ const disconnectedStatus = (): GraphAuthStatus => ({
   isAuthenticated: false,
   userPrincipalName: null,
   objectId: null,
+  appRegistrationClientId: null,
   tenantId: null,
   grantedScopes: [],
   missingScopes: [
@@ -157,6 +161,78 @@ describe("GraphApiTab delegated capabilities", () => {
       permissionResult("unchanged"),
     );
     vi.mocked(graphSignOut).mockResolvedValue();
+  });
+
+  it("connects an app registration while Windows sign-in is unavailable", async () => {
+    const tenantId = "11111111-1111-4111-8111-111111111111";
+    const clientId = "22222222-2222-4222-8222-222222222222";
+    const clientSecret = "synthetic-client-secret";
+    vi.mocked(graphGetAuthStatus).mockResolvedValue(disconnectedStatus());
+    vi.mocked(graphAuthenticateAppRegistration).mockResolvedValue(
+      authResult({
+        ...partialStatus(false),
+        appRegistrationClientId: clientId,
+        tenantId,
+        userPrincipalName: null,
+        objectId: null,
+        missingScopes: [],
+      }),
+    );
+    render(<GraphApiTab />);
+    const appRegistration = await screen.findByText("Use an app registration");
+    act(() => {
+      useUiStore.setState({
+        graphApiStatus: "unsupported",
+        graphApiCapability: { kind: "noOrganizationalAccount" },
+      });
+    });
+    fireEvent.click(appRegistration);
+    fireEvent.change(screen.getByRole("textbox", { name: "Directory (tenant) ID" }), { target: { value: tenantId } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Application (client) ID" }), { target: { value: clientId } });
+    const secretField = screen.getByLabelText(/Client secret/);
+    expect(secretField).toHaveAttribute("type", "password");
+    fireEvent.change(secretField, { target: { value: clientSecret } });
+    fireEvent.click(screen.getByRole("button", { name: "Connect app registration" }));
+
+    expect(await screen.findByText("Connected using an app registration")).toBeVisible();
+    expect(graphAuthenticateAppRegistration).toHaveBeenCalledWith(
+      "00000000-0000-4000-8000-000000000001",
+      { tenantId, clientId, clientSecret },
+    );
+    expect(graphAuthenticate).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText(/Client secret/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Request missing permissions" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pre-populate app cache" })).toBeEnabled();
+  });
+
+  it("clears the submitted secret while retaining the registration IDs for a retry", async () => {
+    const tenantId = "11111111-1111-4111-8111-111111111111";
+    const clientId = "22222222-2222-4222-8222-222222222222";
+    const attempt = deferred<GraphAuthAttemptResult>();
+    vi.mocked(graphGetAuthStatus).mockResolvedValue(disconnectedStatus());
+    vi.mocked(graphAuthenticateAppRegistration).mockReturnValue(attempt.promise);
+
+    render(<GraphApiTab />);
+    fireEvent.click(await screen.findByText("Use an app registration"));
+    fireEvent.change(screen.getByRole("textbox", { name: "Directory (tenant) ID" }), {
+      target: { value: tenantId },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "Application (client) ID" }), {
+      target: { value: clientId },
+    });
+    fireEvent.change(screen.getByLabelText(/Client secret/), {
+      target: { value: "synthetic-rejected-secret" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Connect app registration" }));
+    await waitFor(() => expect(graphAuthenticateAppRegistration).toHaveBeenCalledOnce());
+    expect(screen.getByLabelText(/Client secret/)).toHaveValue("");
+
+    await act(async () => {
+      attempt.resolve(authResult(disconnectedStatus(), "failed", "The registration was rejected."));
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("The registration was rejected.");
+    expect(screen.getByLabelText(/Client secret/)).toHaveValue("");
+    expect(screen.getByRole("textbox", { name: "Application (client) ID" })).toHaveValue(clientId);
   });
 
   it("shows partial delegated permissions without treating missing sections as disconnected", async () => {
