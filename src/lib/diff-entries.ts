@@ -14,6 +14,7 @@ export interface DiffState {
   sourceA: DiffSource;
   sourceB: DiffSource;
   displayMode: "side-by-side" | "unified";
+  selectedEntry: LogEntry | null;
   entriesA: LogEntry[];
   entriesB: LogEntry[];
   commonKeys: Set<string>;

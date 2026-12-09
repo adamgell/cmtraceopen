@@ -1,16 +1,20 @@
 import { firewallSnapshot, firewallPayload } from "../test-utils/firewall";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { startTail, stopTail, pauseTail, resumeTail } from "../lib/commands";
+import { listLogSourceFolder, startTail, stopTail, pauseTail, resumeTail } from "../lib/commands";
+import { loadLogSource } from "../lib/log-source";
+import { deferred } from "../test-utils/deferred";
 import { useLogStore } from "../stores/log-store";
 import type {
   AggregateSourceFile,
+  FolderListingResult,
+  LogSource,
   LogEntry,
   ParserSelectionInfo,
   TailPayload,
 } from "../types/log";
 import { useFileWatcher } from "./use-file-watcher";
-import { setCachedTabSnapshot } from "../lib/tab-snapshot-cache";
+import { getCachedTabSnapshot, setCachedTabSnapshot } from "../lib/tab-snapshot-cache";
 
 const PLAIN_SELECTION: ParserSelectionInfo = {
   parser: "plain",
@@ -40,6 +44,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 vi.mock("../lib/commands", () => ({
+  listLogSourceFolder: vi.fn(),
   startTail: vi.fn(async () => undefined),
   stopTail: vi.fn(async () => undefined),
   pauseTail: vi.fn(async () => undefined),
@@ -871,6 +876,55 @@ describe("merged tab live tailing", () => {
 
     act(() => useLogStore.getState().closeDiff());
     expect(messages()).toEqual(["ime start", "[Sync] finished", "ime later"]);
+    expect(startTailMock).toHaveBeenCalledOnce();
+    expect(stopTailMock).not.toHaveBeenCalled();
+  });
+
+  it("retains live single-file rows when a comparison-time folder refresh uses cache", async () => {
+    seedMergedTab();
+    const snapshot = getCachedTabSnapshot(IME)!;
+    const folderSource: LogSource = { kind: "folder", path: "/logs" };
+    useLogStore.setState({
+      ...snapshot,
+      activeSource: folderSource,
+      mergedTabState: null,
+    });
+    renderHook(() => useFileWatcher());
+    await waitFor(() => expect(eventMocks.tailListener).not.toBeNull());
+    act(compareSources);
+    expect(useLogStore.getState().sourceOpenMode).toBe("diff");
+
+    emit({ filePath: IME, entries: [{ ...tailed(IME, 3, 5_000, "[Sync] finished"), id: 2 }] });
+    const listing = deferred<FolderListingResult>();
+    vi.mocked(listLogSourceFolder).mockReturnValueOnce(listing.promise);
+    const refresh = loadLogSource(folderSource, { selectedFilePath: IME });
+    expect(listLogSourceFolder).toHaveBeenCalledWith(folderSource);
+
+    const parserSelection: ParserSelectionInfo = { ...PLAIN_SELECTION, dateOrder: "monthFirst" };
+    emit({
+      filePath: IME,
+      entries: [{ ...tailed(IME, 4, 6_000, "[Sync] started"), id: 3 }],
+      observedThroughLine: 5,
+      parserSelection,
+    });
+    const liveMessages = ["ime start", "ime later", "[Sync] finished", "[Sync] started"];
+    expect(messages()).toEqual(liveMessages);
+    expect(useLogStore.getState().totalLines).toBe(5);
+
+    listing.resolve({
+      sourceKind: "folder",
+      source: folderSource,
+      entries: [{ name: "IntuneManagementExtension.log", path: IME, isDir: false, sizeBytes: 100, modifiedUnixMs: null }],
+    });
+    expect((await refresh)?.selectedFilePath).toBe(IME);
+
+    expect(messages()).toEqual(liveMessages);
+    expect(useLogStore.getState()).toMatchObject({
+      openFilePath: IME,
+      totalLines: 5,
+      parserSelection,
+      byteOffset: 100,
+    });
     expect(startTailMock).toHaveBeenCalledOnce();
     expect(stopTailMock).not.toHaveBeenCalled();
   });

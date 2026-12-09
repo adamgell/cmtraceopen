@@ -781,6 +781,7 @@ interface LogState {
   updateCorrelation: () => void;
   createDiff: (sourceA: DiffSource, sourceB: DiffSource) => void;
   closeDiff: () => void;
+  selectDiffEntry: (entry: LogEntry | null) => void;
   setDiffDisplayMode: (mode: "side-by-side" | "unified") => void;
 }
 
@@ -790,6 +791,16 @@ export function getTailSourceOpenMode(state: {
   preDiffSourceOpenMode: Exclude<SourceOpenMode, "diff">;
 }): Exclude<SourceOpenMode, "diff"> {
   return state.sourceOpenMode === "diff" ? state.preDiffSourceOpenMode : state.sourceOpenMode;
+}
+
+export function getSelectedLogEntry(state: LogState): LogEntry | null {
+  if (state.sourceOpenMode === "diff") {
+    return state.diffState?.selectedEntry ?? null;
+  }
+
+  return state.selectedId === null
+    ? null
+    : state.entries.find((entry) => entry.id === state.selectedId) ?? null;
 }
 
 /** Debounced version of recomputeAndSetMatches for keystroke-driven updates. */
@@ -1681,6 +1692,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         sourceA,
         sourceB,
         displayMode: "side-by-side",
+        selectedEntry: null,
         entriesA,
         entriesB,
         commonKeys,
@@ -1690,7 +1702,6 @@ export const useLogStore = create<LogState>((set, get) => ({
         stats,
       },
       sourceOpenMode: "diff" as SourceOpenMode,
-      selectedId: null,
     });
   },
 
@@ -1702,8 +1713,14 @@ export const useLogStore = create<LogState>((set, get) => ({
         ? state.preDiffSourceOpenMode
         : state.sourceOpenMode,
       preDiffSourceOpenMode: null,
-      selectedId: null,
     }));
+  },
+
+  selectDiffEntry: (entry) => {
+    set((state) => {
+      if (state.sourceOpenMode !== "diff" || !state.diffState) return state;
+      return { diffState: { ...state.diffState, selectedEntry: entry } };
+    });
   },
 
   setDiffDisplayMode: (mode) => {
