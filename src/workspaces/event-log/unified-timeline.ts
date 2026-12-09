@@ -24,7 +24,7 @@ export function normalizeLogPath(
   return platform === "windows" ? normalized.toLowerCase() : normalized;
 }
 
-function logEntryBelongsToSource(
+export function logEntryBelongsToSource(
   entry: LogEntry,
   source: LogSource | null,
   platform: Exclude<PlatformKind, "all">,

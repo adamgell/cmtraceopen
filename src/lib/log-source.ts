@@ -23,6 +23,7 @@ import { useFilterStore } from "../stores/filter-store";
 import type {
   AggregateSourceFile,
   FolderEntry,
+  FolderListingResult,
   KnownSourceMetadata,
   LogEntry,
   LogSource,
@@ -46,6 +47,8 @@ function buildTabSourceContext(source: LogSource): TabSourceContext {
 
 export interface LoadLogSourceOptions {
   selectedFilePath?: string | null;
+  /** Stage a whole-source open and replace the active source only when accepted. */
+  acceptSource?: (source: LogSource, files: readonly ParseResult[]) => boolean;
 }
 
 export interface LoadPathAsLogSourceOptions extends LoadLogSourceOptions {
@@ -64,6 +67,12 @@ export interface LoadLogSourceResult {
    * here because the store keeps nothing of it.
    */
   childErrors?: PathDiagnostic[];
+  folderRead?: { files: ParseResult[]; isEvidenceBundle: boolean };
+}
+
+interface LogSourceBatchResult {
+  source: LogSource;
+  files: ParseResult[];
 }
 
 const KNOWN_SOURCE_BY_PRESET_MENU_ID: Record<string, string> = {
@@ -143,7 +152,7 @@ export function getLogSourcePath(source: LogSource): string {
   return source.path;
 }
 
-async function stopCurrentTailIfNeeded(nextFilePath: string | null): Promise<void> {
+function tailsToRetire(nextFilePath: string | null) {
   const state = useLogStore.getState();
   const currentPaths =
     state.sourceOpenMode === "aggregate-folder"
@@ -152,29 +161,32 @@ async function stopCurrentTailIfNeeded(nextFilePath: string | null): Promise<voi
         ? [state.openFilePath]
         : [];
 
-  if (currentPaths.length === 0) {
-    return;
-  }
-
   if (nextFilePath && currentPaths.length === 1 && currentPaths[0] === nextFilePath) {
-    return;
+    return [];
   }
+  return currentPaths.map((path) => {
+    const owner = state.firewallSources[path];
+    const control = owner && owner.watchEpoch > 0
+      ? { sourceSessionId: owner.sessionId, watchEpoch: owner.watchEpoch }
+      : undefined;
+    return { path, control };
+  });
+}
 
+async function retireTails(tails: ReturnType<typeof tailsToRetire>): Promise<void> {
+  const state = useLogStore.getState();
   await Promise.all(
-    currentPaths.map((currentPath) => {
-      const owner = state.firewallSources[currentPath];
-      const control = owner && owner.watchEpoch > 0
-        ? { sourceSessionId: owner.sessionId, watchEpoch: owner.watchEpoch }
-        : undefined;
-      if (control) state.endFirewallWatch(currentPath, control);
-      return (control ? stopTail(currentPath, control) : stopTail(currentPath)).catch((error) => {
-        console.warn("[log-source] failed to stop current tail", {
-          currentPath,
-          error,
-        });
+    tails.map(({ path, control }) => {
+      if (control) state.endFirewallWatch(path, control);
+      return (control ? stopTail(path, control) : stopTail(path)).catch((error) => {
+        console.warn("[log-source] failed to stop current tail", { currentPath: path, error });
       });
     })
   );
+}
+
+function stopCurrentTailIfNeeded(nextFilePath: string | null): Promise<void> {
+  return retireTails(tailsToRetire(nextFilePath));
 }
 
 async function applyParseResultToStore(
@@ -182,10 +194,10 @@ async function applyParseResultToStore(
   selectedFilePath: string,
   result: ParseResult,
   switchGeneration: number,
+  keepSourceOnFailure = false,
 ): Promise<boolean> {
   if (!isCurrentTabSwitch(switchGeneration)) return false;
   const state = useLogStore.getState();
-  state.registerFirewallSource(result);
   // Registry files use a dedicated viewer — load structured data instead of log entries
   if (result.parserSelection?.parser === "registry") {
     let registryData: RegistryParseResult;
@@ -198,18 +210,20 @@ async function applyParseResultToStore(
     }
     const { setCachedRegistry, useRegistryStore } = await import("../stores/registry-store");
     if (!isCurrentTabSwitch(switchGeneration)) return false;
-
-    state.setActiveSource(source);
-    state.setSelectedSourceFilePath(selectedFilePath);
-    state.setSourceOpenMode("single-file");
-    state.setAggregateFiles([]);
-    state.setEntries([]);
-    state.setFormatDetected(result.formatDetected);
-    state.setParserSelection(result.parserSelection);
-    state.setSourceStatus({
-      kind: "loaded",
-      message: `Loaded ${getBaseName(selectedFilePath)}.`,
-    });
+    if (!keepSourceOnFailure) {
+      state.registerFirewallSource(result);
+      state.setActiveSource(source);
+      state.setSelectedSourceFilePath(selectedFilePath);
+      state.setSourceOpenMode("single-file");
+      state.setAggregateFiles([]);
+      state.setEntries([]);
+      state.setFormatDetected(result.formatDetected);
+      state.setParserSelection(result.parserSelection);
+      state.setSourceStatus({
+        kind: "loaded",
+        message: `Loaded ${getBaseName(selectedFilePath)}.`,
+      });
+    }
 
     setCachedTabSnapshot(selectedFilePath, {
       entries: [],
@@ -229,6 +243,12 @@ async function applyParseResultToStore(
     return true;
   }
 
+  const previousTails = keepSourceOnFailure ? tailsToRetire(selectedFilePath) : [];
+  if (keepSourceOnFailure) {
+    state.setSourceEntries([]);
+    state.setBundleMetadata(null);
+  }
+  state.registerFirewallSource(result);
   state.setActiveSource(source);
   state.setSelectedSourceFilePath(selectedFilePath);
   state.setSourceOpenMode("single-file");
@@ -262,6 +282,7 @@ async function applyParseResultToStore(
   // Open (or switch to) a tab for the loaded file
   const fileName = selectedFilePath.split(/[\\/]/).pop() ?? selectedFilePath;
   useUiStore.getState().openTab(selectedFilePath, fileName, buildTabSourceContext(source));
+  void retireTails(previousTails);
   return true;
 }
 
@@ -283,16 +304,20 @@ function clearSelectedFileState(source: LogSource, entries: FolderEntry[]): void
  */
 async function loadFolderProgressive(
   source: LogSource,
-  folderEntries: FolderEntry[],
+  listing: FolderListingResult,
   loadGeneration: number,
-): Promise<void> {
-  if (!isCurrentTabSwitch(loadGeneration)) return;
+  acceptSource: LoadLogSourceOptions["acceptSource"],
+): Promise<ParseResult[]> {
+  if (!isCurrentTabSwitch(loadGeneration)) return [];
+  const keepSourceOnFailure = acceptSource !== undefined;
   const state = useLogStore.getState();
+  const folderEntries = listing.entries;
   const fileEntries = folderEntries.filter((e) => !e.isDir);
   const folderPath = getLogSourcePath(source) ?? "folder";
   const folderName = getBaseName(folderPath);
 
   if (fileEntries.length === 0) {
+    if (keepSourceOnFailure) return [];
     state.setActiveSource(source);
     state.setSourceEntries(folderEntries);
     state.setSelectedSourceFilePath(null);
@@ -305,18 +330,20 @@ async function loadFolderProgressive(
       kind: "empty",
       message: "Source loaded, but no files were found.",
     });
-    return;
+    return [];
   }
 
   // Show loading overlay with progress tracking
   state.setFolderLoadRequestId(loadGeneration);
   const totalFiles = fileEntries.length;
   state.setFolderLoadProgress({ current: 0, total: totalFiles, currentFile: "" });
-  state.setSourceStatus({
-    kind: "loading",
-    message: `Parsing ${totalFiles} files from ${folderName}...`,
-    detail: "Files are being parsed in parallel batches",
-  });
+  if (!keepSourceOnFailure) {
+    state.setSourceStatus({
+      kind: "loading",
+      message: `Parsing ${totalFiles} files from ${folderName}...`,
+      detail: "Files are being parsed in parallel batches",
+    });
+  }
 
   const startTime = performance.now();
 
@@ -340,11 +367,11 @@ async function loadFolderProgressive(
     // by real-time "parse-progress" events from Rust) before we kick off
     // the next batch IPC call.
     await new Promise((r) => setTimeout(r, 0));
-    if (!isCurrentTabSwitch(loadGeneration)) return;
+    if (!isCurrentTabSwitch(loadGeneration)) return [];
 
     const batchStart = performance.now();
     const batchResults = await parseFilesBatch(batch, loadGeneration, offset);
-    if (!isCurrentTabSwitch(loadGeneration)) return;
+    if (!isCurrentTabSwitch(loadGeneration)) return [];
     const batchMs = Math.round(performance.now() - batchStart);
 
     console.info(`[log-source] batch ${batchIndex}/${totalBatches} — completed ${batchResults.length} files in ${batchMs} ms`);
@@ -358,7 +385,13 @@ async function loadFolderProgressive(
   // Yield so the "Finalizing..." progress text renders before the heavy
   // in-memory assembly work below.
   await new Promise((r) => setTimeout(r, 0));
-  if (!isCurrentTabSwitch(loadGeneration)) return;
+  if (!isCurrentTabSwitch(loadGeneration)) return [];
+
+  if (acceptSource && !acceptSource(source, allResults)) {
+    state.setFolderLoadProgress(null);
+    return allResults;
+  }
+  const previousTails = keepSourceOnFailure ? tailsToRetire(null) : [];
 
   // Cache each file's entries for instant tab switching
   for (const result of allResults) {
@@ -409,10 +442,11 @@ async function loadFolderProgressive(
     }
   }
 
-  if (!isCurrentTabSwitch(loadGeneration)) return;
+  if (!isCurrentTabSwitch(loadGeneration)) return [];
   // Apply the final aggregate state
   state.setActiveSource(source);
   state.setSourceEntries(folderEntries);
+  state.setBundleMetadata(listing.bundleMetadata ?? null);
   state.setSelectedSourceFilePath(null);
   state.setSourceOpenMode("aggregate-folder");
   state.setAggregateFiles(aggregateFiles);
@@ -434,12 +468,14 @@ async function loadFolderProgressive(
     message: `Loaded ${aggregateFiles.length} file${aggregateFiles.length === 1 ? "" : "s"} from ${folderName}.`,
     detail: `Parsed in ${parseMs} ms (parallel).`,
   });
+  void retireTails(previousTails);
 
   console.info("[log-source] batch folder load complete", {
     fileCount: aggregateFiles.length,
     totalEntries: allEntries.length,
     parseMs,
   });
+  return allResults;
 }
 /**
  * Recover from a selected file that would not load inside a folder source.
@@ -919,42 +955,58 @@ async function restoreSourceContext(
  * Load multiple files as a merged aggregate view.
  * Reuses the same batch-parse + merge logic as folder loading.
  */
-export async function loadFilesAsLogSource(paths: string[]): Promise<boolean> {
-  if (paths.length === 0) return true;
+export async function loadFilesAsLogSource(
+  paths: string[],
+  { acceptSource }: Pick<LoadLogSourceOptions, "acceptSource"> = {},
+): Promise<LogSourceBatchResult | null> {
+  if (paths.length === 0) return null;
 
   // Single file — use normal single-file flow
   if (paths.length === 1) {
     const result = await loadPathAsLogSource(paths[0], {
       fallbackToFolder: false,
+      acceptSource,
     });
-    return result !== null;
+    return result
+      ? { source: result.source, files: result.parseResult ? [result.parseResult] : [] }
+      : null;
   }
   const loadGeneration = ++tabSwitchGeneration;
+  const keepSourceOnFailure = acceptSource !== undefined;
 
   const state = useLogStore.getState();
   state.setFolderLoadProgress(null);
   state.setFolderLoadRequestId(loadGeneration);
 
   // Clean up current state before starting the parse
-  if (!isCurrentTabSwitch(loadGeneration)) return false;
-  await stopCurrentTailIfNeeded(null);
-  if (!isCurrentTabSwitch(loadGeneration)) return false;
-  useFilterStore.getState().clearFilter();
+  if (!isCurrentTabSwitch(loadGeneration)) return null;
+  if (!keepSourceOnFailure) {
+    await stopCurrentTailIfNeeded(null);
+    if (!isCurrentTabSwitch(loadGeneration)) return null;
+    useFilterStore.getState().clearFilter();
+  }
 
-  state.setLoading(true);
   state.setFolderLoadProgress({ current: 0, total: paths.length, currentFile: "" });
-  state.setSourceStatus({
-    kind: "loading",
-    message: `Parsing ${paths.length} files...`,
-    detail: "Files are being parsed in parallel",
-  });
+  if (!keepSourceOnFailure) {
+    state.setLoading(true);
+    state.setSourceStatus({
+      kind: "loading",
+      message: `Parsing ${paths.length} files...`,
+      detail: "Files are being parsed in parallel",
+    });
+  }
 
   const startTime = performance.now();
 
   try {
     const results = await parseFilesBatch(paths, loadGeneration, 0);
-    if (!isCurrentTabSwitch(loadGeneration)) return false;
+    if (!isCurrentTabSwitch(loadGeneration)) return null;
     const parseMs = Math.round(performance.now() - startTime);
+    // The sidebar and correlation use the same folder scope for a multi-file selection.
+    const source: LogSource = { kind: "folder", path: getCommonDirectory(paths) };
+    const batch = { source, files: results };
+    if (acceptSource && !acceptSource(source, results)) return batch;
+    const previousTails = keepSourceOnFailure ? tailsToRetire(null) : [];
 
     // Cache each file for instant tab switching
     for (const result of results) {
@@ -1004,11 +1056,6 @@ export async function loadFilesAsLogSource(paths: string[]): Promise<boolean> {
       }
     }
 
-    // Derive a common parent folder for the multi-file source so the sidebar
-    // treats this as folder-like and refresh/reload work correctly.
-    const commonDir = getCommonDirectory(paths);
-    const source: LogSource = { kind: "folder", path: commonDir };
-
     // Preserve each parsed file's metadata, including null for an unavailable time.
     const folderEntries: FolderEntry[] = results.map((r) => ({
       path: r.filePath,
@@ -1018,7 +1065,7 @@ export async function loadFilesAsLogSource(paths: string[]): Promise<boolean> {
       modifiedUnixMs: r.modifiedUnixMs,
     }));
 
-    if (!isCurrentTabSwitch(loadGeneration)) return false;
+    if (!isCurrentTabSwitch(loadGeneration)) return null;
     state.setActiveSource(source);
     state.setSourceEntries(folderEntries);
     state.setSelectedSourceFilePath(null);
@@ -1045,7 +1092,8 @@ export async function loadFilesAsLogSource(paths: string[]): Promise<boolean> {
       message: `Loaded ${aggregateFiles.length} files.`,
       detail: `Parsed in ${parseMs} ms (parallel).`,
     });
-    return true;
+    void retireTails(previousTails);
+    return batch;
   } finally {
     if (isCurrentTabSwitch(loadGeneration)) {
       state.setLoading(false);
@@ -1138,6 +1186,7 @@ export async function loadPathAsLogSource(
   useLogStore.getState().setFolderLoadProgress(null);
   const loadOptions: LoadLogSourceOptions = {
     selectedFilePath: options.selectedFilePath ?? null,
+    acceptSource: options.acceptSource,
   };
 
   const primarySource = await resolveSourceForPath(
@@ -1176,6 +1225,9 @@ export async function loadLogSource(
   // take its documented folder fallback.
   const loadGeneration = existingGeneration ?? ++tabSwitchGeneration;
   const state = useLogStore.getState();
+  const requestedFilePath = options.selectedFilePath ?? null;
+  const acceptSource = requestedFilePath ? undefined : options.acceptSource;
+  const keepSourceOnFailure = acceptSource !== undefined;
   state.setFolderLoadProgress(null);
 
   console.info("[log-source] loading source container", {
@@ -1183,133 +1235,62 @@ export async function loadLogSource(
     selectedFilePath: options.selectedFilePath ?? null,
   });
 
-  state.setLoading(true);
-  state.setSourceStatus({
-    kind: "loading",
-    message: "Loading source...",
-  });
+  if (!keepSourceOnFailure) {
+    state.setLoading(true);
+    state.setSourceStatus({ kind: "loading", message: "Loading source..." });
+  }
 
   try {
-    if (source.kind === "file") {
-      if (!isCurrentTabSwitch(loadGeneration)) {
-        return null;
-      }
-      await stopCurrentTailIfNeeded(source.path);
-      if (!isCurrentTabSwitch(loadGeneration)) {
-        return null;
-      }
-      const result = await openLogSourceFile(source);
-      if (!isCurrentTabSwitch(loadGeneration)) {
-        return null;
-      }
-
-      state.setSourceEntries([]);
-      state.setBundleMetadata(null);
-      const applied = await applyParseResultToStore(
-        source,
-        result.filePath,
-        result,
-        loadGeneration,
-      );
-      if (!applied) {
-        return null;
-      }
-
-      return {
-        source,
-        entries: [],
-        selectedFilePath: result.filePath,
-        parseResult: result,
-      };
-    }
-
-    const requestedFilePath = options.selectedFilePath ?? null;
-
-    if (source.kind === "folder") {
-      const listing = await listLogSourceFolder(source);
-      if (!isCurrentTabSwitch(loadGeneration)) {
-        return null;
-      }
-
-      state.setActiveSource(source);
-      state.setSourceEntries(listing.entries);
-      state.setBundleMetadata(listing.bundleMetadata ?? null);
-
-      if (!requestedFilePath) {
-        if (!isCurrentTabSwitch(loadGeneration)) {
-          return null;
-        }
-        await stopCurrentTailIfNeeded(null);
-        if (!isCurrentTabSwitch(loadGeneration)) {
-          return null;
-        }
-        await loadFolderProgressive(source, listing.entries, loadGeneration);
-        if (!isCurrentTabSwitch(loadGeneration)) {
-          return null;
-        }
-
-        return {
-          source,
-          entries: listing.entries,
-          selectedFilePath: null,
-          parseResult: null,
-          childErrors: listing.childErrors,
-        };
-      }
-
-      return recoverOrLoadSelectedFolderFile(
-        source,
-        listing.entries,
-        requestedFilePath,
-        loadGeneration,
-      );
-    }
-
-    const knownSources =
-      state.knownSources.length > 0
+    if (source.kind === "known") {
+      const knownSources = state.knownSources.length > 0
         ? state.knownSources
         : await refreshKnownLogSources();
-    if (!isCurrentTabSwitch(loadGeneration)) {
-      return null;
-    }
-
-    const metadata = knownSources.find((item) => item.id === source.sourceId);
-
-    if (!metadata) {
-      throw new Error(`Known source '${source.sourceId}' was not found.`);
-    }
-
-    if (source.pathKind === "file") {
-      if (!isCurrentTabSwitch(loadGeneration)) {
-        return null;
+      if (!isCurrentTabSwitch(loadGeneration)) return null;
+      if (!knownSources.some((item) => item.id === source.sourceId)) {
+        throw new Error(`Known source '${source.sourceId}' was not found.`);
       }
-      await stopCurrentTailIfNeeded(source.defaultPath);
-      if (!isCurrentTabSwitch(loadGeneration)) {
-        return null;
+    }
+
+    if (source.kind === "file" || (source.kind === "known" && source.pathKind === "file")) {
+      if (!isCurrentTabSwitch(loadGeneration)) return null;
+      if (!keepSourceOnFailure) {
+        await stopCurrentTailIfNeeded(getLogSourcePath(source));
+        if (!isCurrentTabSwitch(loadGeneration)) return null;
       }
       const result = await openLogSourceFile(source);
-      if (!isCurrentTabSwitch(loadGeneration)) {
-        return null;
-      }
+      if (!isCurrentTabSwitch(loadGeneration)) return null;
 
-      state.setSourceEntries([]);
-      state.setBundleMetadata(null);
-      const applied = await applyParseResultToStore(
-        source,
-        result.filePath,
-        result,
-        loadGeneration,
-      );
-      if (!applied) {
-        return null;
-      }
-
-      return {
+      const loaded: LoadLogSourceResult = {
         source,
         entries: [],
         selectedFilePath: result.filePath,
         parseResult: result,
       };
+      if (
+        acceptSource &&
+        !acceptSource(source, [result]) &&
+        result.parserSelection.parser !== "registry"
+      ) {
+        return loaded;
+      }
+
+      if (!keepSourceOnFailure) {
+        state.setSourceEntries([]);
+        state.setBundleMetadata(null);
+      }
+
+      const applied = await applyParseResultToStore(
+        source,
+        result.filePath,
+        result,
+        loadGeneration,
+        keepSourceOnFailure,
+      );
+      if (!applied) {
+        return null;
+      }
+
+      return loaded;
     }
 
     const listing = await listLogSourceFolder(source);
@@ -1317,19 +1298,19 @@ export async function loadLogSource(
       return null;
     }
 
-    state.setActiveSource(source);
-    state.setSourceEntries(listing.entries);
-    state.setBundleMetadata(listing.bundleMetadata ?? null);
+    if (!keepSourceOnFailure) {
+      state.setActiveSource(source);
+      state.setSourceEntries(listing.entries);
+      state.setBundleMetadata(listing.bundleMetadata ?? null);
+    }
 
     if (!requestedFilePath) {
-      if (!isCurrentTabSwitch(loadGeneration)) {
-        return null;
+      if (!keepSourceOnFailure) {
+        if (!isCurrentTabSwitch(loadGeneration)) return null;
+        await stopCurrentTailIfNeeded(null);
+        if (!isCurrentTabSwitch(loadGeneration)) return null;
       }
-      await stopCurrentTailIfNeeded(null);
-      if (!isCurrentTabSwitch(loadGeneration)) {
-        return null;
-      }
-      await loadFolderProgressive(source, listing.entries, loadGeneration);
+      const files = await loadFolderProgressive(source, listing, loadGeneration, acceptSource);
       if (!isCurrentTabSwitch(loadGeneration)) {
         return null;
       }
@@ -1340,6 +1321,7 @@ export async function loadLogSource(
         selectedFilePath: null,
         parseResult: null,
         childErrors: listing.childErrors,
+        folderRead: { files, isEvidenceBundle: listing.bundleMetadata != null },
       };
     }
 
@@ -1355,26 +1337,25 @@ export async function loadLogSource(
     }
     const { kind, message, accessDenied } = classifySourceError(error);
 
-    state.setActiveSource(source);
-    state.setSourceEntries([]);
-    state.setBundleMetadata(null);
-    state.clearActiveFile();
     state.setFolderLoadProgress(null);
-    state.setSourceStatus({
-      kind,
-      message: accessDenied
-        ? // Prefer the backend's own bounded path: it is the thing that was
-          // actually denied, already length-capped for the IPC payload, and for
-          // a known source it is the resolved path rather than the catalog
-          // default the frontend would otherwise print.
-          accessDenied.path
-          ? `Access to this source was denied: ${accessDenied.path}`
-          : "Access to this source was denied."
-        : kind === "missing"
-          ? `Source path is missing or inaccessible: ${getLogSourcePath(source)}`
-          : "Failed to load source.",
-      detail: message,
-    });
+    if (!keepSourceOnFailure) {
+      state.setActiveSource(source);
+      state.setSourceEntries([]);
+      state.setBundleMetadata(null);
+      state.clearActiveFile();
+      state.setSourceStatus({
+        kind,
+        message: accessDenied
+          ? // Native diagnostics carry the bounded path that was actually denied.
+            accessDenied.path
+            ? `Access to this source was denied: ${accessDenied.path}`
+            : "Access to this source was denied."
+          : kind === "missing"
+            ? `Source path is missing or inaccessible: ${getLogSourcePath(source)}`
+            : "Failed to load source.",
+        detail: message,
+      });
+    }
 
     console.error("[log-source] failed to load source", {
       source,
