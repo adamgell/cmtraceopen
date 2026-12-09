@@ -5,17 +5,21 @@ use crate::dsregcmd::{registry, DsregcmdAnalysisResult};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "windows")]
 use std::ffi::c_void;
-use std::fs;
 #[cfg(target_os = "windows")]
-use std::fs::File;
+use std::fs::{self, File};
 #[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
 #[cfg(target_os = "windows")]
 use std::ptr::{null, null_mut};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(any(target_os = "windows", debug_assertions, test))]
+use std::time::Duration;
+#[cfg(target_os = "windows")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,345 +144,39 @@ pub fn redact_dsregcmd_status_text(input: String) -> String {
     crate::dsregcmd::redacted_status_text(&input)
 }
 
-/// A capture bundle projected for hand-off.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DsregcmdShareableBundle {
-    /// Where the projected bundle was written.
-    pub bundle_path: String,
-    /// How many files it holds, the manifest included.
-    pub artifact_count: usize,
-}
-
-/// Write a projected copy of a capture bundle that may leave the machine.
+/// How many simulated I/O stages have started.
 ///
-/// The working bundle stays raw. It is the analyzer's own input — the captured
-/// command output and every evidence file are read back by `load_bundle_evidence`
-/// and by the ESP lane's bundle reader — so masking those files where they are
-/// *stored* would change what those readers conclude rather than what anyone
-/// publishes. This is the hand-off instead: the same files, projected once,
-/// written under `destination_root` and handed back as the path a support
-/// engineer can archive or attach (issue #628).
+/// A count is what makes a responsiveness assertion about *the moment*: a task
+/// created during one stage has to complete before the next begins, which a thread
+/// asleep inside a stage cannot allow.
+#[cfg(test)]
+static SIMULATED_BUNDLE_IO_STAGES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// A gate a test can hold the next simulated stage open with.
 ///
-/// The projection belongs to the parser crate, so this asks for the
-/// classification the analysis path already uses rather than declaring a second
-/// list of identity fields here, and it reads the bundle layout through the same
-/// constants the analysis path reads it with — a bundle this cannot resolve is
-/// one the analyzer cannot read either.
-#[tauri::command]
-pub async fn export_dsregcmd_shareable_bundle(
-    bundle_path: String,
-    destination_root: String,
-) -> Result<DsregcmdShareableBundle, crate::error::AppError> {
-    // Projecting a bundle walks its tree and then reads and writes every
-    // artifact, which is the same blocking class as the live capture and the
-    // bundle analysis, so it moves off the command thread alongside them
-    // (issue #627).
-    tokio::task::spawn_blocking(move || {
-        export_dsregcmd_shareable_bundle_blocking(&bundle_path, &destination_root)
-    })
-    .await
-    .map_err(|join_error| {
-        crate::error::AppError::Internal(format!(
-            "DsRegCmd shareable export worker failed: {}",
-            join_error
-        ))
-    })?
+/// A sleep models slow storage but not *observable* slow storage: a test inside the
+/// same runtime cannot ask anything while the thread is asleep in it. A gate lets the
+/// assertion happen while the stage is still running.
+#[cfg(test)]
+static SIMULATED_BUNDLE_IO_GATE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Read by the responsiveness test, so they exist for tests only.
+#[cfg(test)]
+fn simulated_bundle_io_stages_entered() -> usize {
+    SIMULATED_BUNDLE_IO_STAGES.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// The export itself, run off the command thread.
-fn export_dsregcmd_shareable_bundle_blocking(
-    bundle_path: &str,
-    destination_root: &str,
-) -> Result<DsregcmdShareableBundle, crate::error::AppError> {
-    let bundle_root = resolve_canonical_bundle_root_from_folder_path(Path::new(bundle_path))
-        .ok_or_else(|| {
-            crate::error::AppError::InvalidInput(
-                "Selected folder is not a supported dsregcmd evidence bundle location. Choose the bundle root, the bundle's evidence folder, or the bundle's command-output folder.".to_string(),
-            )
-        })?;
-
-    // Every input is required rather than merely read if present. A bundle with
-    // no command output would leave the classification with nothing to read, and
-    // the artefact written from it would look projected without being projected
-    // — the one failure mode this hand-off exists to prevent.
-    let capture_text = read_bundle_capture_text(&bundle_root).ok_or_else(|| {
-        crate::error::AppError::InvalidInput(format!(
-            "Resolved bundle root '{}' does not contain dsregcmd evidence. Expected '{}' or '{}'.",
-            bundle_root.display(),
-            DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/"),
-            DSREGCMD_TOP_LEVEL_FALLBACK_FILE
-        ))
-    })?;
-
-    let evidence = load_bundle_evidence(&bundle_root.to_string_lossy());
-    let artifacts = read_bundle_text_artifacts(&bundle_root)?;
-
-    let evaluated_at = chrono::Utc::now();
-    let projected = crate::dsregcmd::redacted_bundle_artifacts(
-        &capture_text,
-        evidence,
-        artifacts,
-        evaluated_at,
-    )
-    .map_err(crate::error::AppError::InvalidInput)?;
-
-    let shareable_root = create_shareable_bundle_root(Path::new(destination_root))?;
-    let artifact_count = write_shareable_bundle(&shareable_root, &projected)?;
-
-    log::info!(
-        "event=dsregcmd_shareable_export_complete bundle_path={} artifact_count={}",
-        shareable_root.display(),
-        artifact_count
-    );
-
-    Ok(DsregcmdShareableBundle {
-        bundle_path: shareable_root.to_string_lossy().to_string(),
-        artifact_count,
-    })
+/// Hold the next simulated stage until the returned sender fires.
+#[cfg(test)]
+fn hold_next_simulated_bundle_io_stage() -> std::sync::mpsc::Sender<()> {
+    let (release, hold) = std::sync::mpsc::channel();
+    *SIMULATED_BUNDLE_IO_GATE.lock().expect("lock the gate") = Some(hold);
+    release
 }
 
-/// The captured `dsregcmd /status` text a bundle holds, where the analysis path
-/// looks for it.
-fn read_bundle_capture_text(bundle_root: &Path) -> Option<String> {
-    let evidence_file_path = DSREGCMD_EVIDENCE_RELATIVE_PATH
-        .iter()
-        .fold(bundle_root.to_path_buf(), |path, segment| {
-            path.join(segment)
-        });
-
-    read_bundle_artifact_text(&evidence_file_path)
-        .ok()
-        .or_else(|| {
-            read_bundle_artifact_text(&bundle_root.join(DSREGCMD_TOP_LEVEL_FALLBACK_FILE)).ok()
-        })
-}
-
-/// Read every artifact under `bundle_root` as text, ordered by path so one
-/// bundle always projects to the same output.
-///
-/// The bytes are decoded with the lane's decoder rather than read as UTF-8: a
-/// real capture's registry exports are frequently UTF-16LE, and reading them as
-/// UTF-8 would reject the whole export rather than decode it.
-///
-/// Nothing is skipped, either way. An artifact that cannot be read at all is an
-/// error, because a hand-off that quietly dropped evidence would publish a
-/// bundle that looks complete.
-fn read_bundle_text_artifacts(
-    bundle_root: &Path,
-) -> Result<Vec<crate::dsregcmd::DsregcmdBundleArtifact>, crate::error::AppError> {
-    let mut paths = Vec::new();
-    collect_bundle_files(bundle_root, &mut paths)?;
-    paths.sort();
-
-    let mut artifacts = Vec::with_capacity(paths.len());
-    for path in paths {
-        let relative_path = path
-            .strip_prefix(bundle_root)
-            .map_err(|error| {
-                crate::error::AppError::Internal(format!(
-                    "Failed to resolve the bundle-relative path of '{}': {}",
-                    path.display(),
-                    error
-                ))
-            })?
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        let text = read_bundle_artifact_text(&path)?;
-
-        artifacts.push(crate::dsregcmd::DsregcmdBundleArtifact {
-            relative_path,
-            text,
-        });
-    }
-
-    Ok(artifacts)
-}
-
-/// Decode one bundle artifact's bytes into text.
-///
-/// Content that is still not text once decoded is an error rather than an
-/// artifact shipped as mojibake. Every decoder this lane uses succeeds on any
-/// byte sequence, so a NUL surviving the decode is the signal that the file was
-/// never a text artifact — and publishing it would corrupt evidence silently
-/// where failing says so.
-fn read_bundle_artifact_text(path: &Path) -> Result<String, crate::error::AppError> {
-    let bytes = fs::read(path).map_err(|error| {
-        crate::error::AppError::Internal(format!(
-            "Failed to read the capture bundle artifact '{}': {}",
-            path.display(),
-            error
-        ))
-    })?;
-
-    let text = crate::dsregcmd::registry::decode_reg_content(&bytes).ok_or_else(|| {
-        crate::error::AppError::Internal(format!(
-            "Failed to decode the capture bundle artifact '{}'.",
-            path.display()
-        ))
-    })?;
-
-    if text.contains('\0') {
-        return Err(crate::error::AppError::Internal(format!(
-            "The capture bundle artifact '{}' is not text: it still holds NUL characters after decoding.",
-            path.display()
-        )));
-    }
-
-    Ok(text)
-}
-
-fn collect_bundle_files(
-    directory: &Path,
-    out: &mut Vec<PathBuf>,
-) -> Result<(), crate::error::AppError> {
-    let entries = fs::read_dir(directory).map_err(|error| {
-        crate::error::AppError::Internal(format!(
-            "Failed to read the capture bundle folder '{}': {}",
-            directory.display(),
-            error
-        ))
-    })?;
-
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            crate::error::AppError::Internal(format!(
-                "Failed to read an entry of the capture bundle folder '{}': {}",
-                directory.display(),
-                error
-            ))
-        })?;
-        let file_type = entry.file_type().map_err(|error| {
-            crate::error::AppError::Internal(format!(
-                "Failed to inspect the capture bundle entry '{}': {}",
-                entry.path().display(),
-                error
-            ))
-        })?;
-
-        if file_type.is_dir() {
-            collect_bundle_files(&entry.path(), out)?;
-        } else if file_type.is_file() {
-            out.push(entry.path());
-        } else {
-            // A symlink, junction or other non-regular entry is neither followed
-            // nor skipped. `DirEntry::file_type` reports the link itself, so
-            // following it would be the only way to read it, and its target can
-            // live outside the bundle. Skipping it would contradict this
-            // projection's contract that it carries every artifact the bundle
-            // holds. Refusing is the only answer that keeps both.
-            return Err(crate::error::AppError::Internal(format!(
-                "The capture bundle holds an entry that is neither a file nor a folder, \
-                 so the projection cannot carry every artifact: {}",
-                entry.path().display()
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-/// Create a fresh folder under `destination_root` for one projected bundle.
-///
-/// A new folder per export rather than a fixed name, so a second export cannot
-/// overwrite a bundle someone already sent, and a half-written folder is never
-/// mistaken for the previous one.
-fn create_shareable_bundle_root(
-    destination_root: &Path,
-) -> Result<PathBuf, crate::error::AppError> {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|_| Duration::from_secs(0))
-        .as_millis();
-    let bundle_path = destination_root.join(format!(
-        "cmtraceopen-dsregcmd-shareable-{}-{}",
-        std::process::id(),
-        timestamp
-    ));
-
-    fs::create_dir_all(&bundle_path).map_err(|error| {
-        crate::error::AppError::Internal(format!(
-            "Failed to create the shareable bundle folder '{}': {}",
-            bundle_path.display(),
-            error
-        ))
-    })?;
-
-    Ok(bundle_path)
-}
-
-/// Write the projected artifacts under `destination`, returning how many files
-/// the bundle now holds.
-///
-/// The captured manifest is rewritten rather than copied, so a bundle found
-/// later without its conversation says what it is: a projection of a capture
-/// rather than a capture.
-fn write_shareable_bundle(
-    destination: &Path,
-    artifacts: &[crate::dsregcmd::DsregcmdBundleArtifact],
-) -> Result<usize, crate::error::AppError> {
-    let mut written = 0;
-
-    for artifact in artifacts {
-        if artifact.relative_path == MANIFEST_FILE {
-            continue;
-        }
-
-        let relative = Path::new(&artifact.relative_path);
-        if relative.is_absolute()
-            || relative
-                .components()
-                .any(|component| !matches!(component, std::path::Component::Normal(_)))
-        {
-            return Err(crate::error::AppError::Internal(format!(
-                "Refusing to write the projected artifact '{}': it is not a bundle-relative path.",
-                artifact.relative_path
-            )));
-        }
-
-        let output_path = destination.join(relative);
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                crate::error::AppError::Internal(format!(
-                    "Failed to create the projected evidence folder '{}': {}",
-                    parent.display(),
-                    error
-                ))
-            })?;
-        }
-        fs::write(&output_path, &artifact.text).map_err(|error| {
-            crate::error::AppError::Internal(format!(
-                "Failed to write the projected artifact '{}': {}",
-                output_path.display(),
-                error
-            ))
-        })?;
-        written += 1;
-    }
-
-    write_shareable_manifest(destination)?;
-    Ok(written + 1)
-}
-
-fn write_shareable_manifest(destination: &Path) -> Result<(), crate::error::AppError> {
-    let manifest_path = destination.join(MANIFEST_FILE);
-    fs::write(
-        &manifest_path,
-        format!(
-            "{{\n  \"manifestPath\": \"{MANIFEST_FILE}\",\n  \"source\": \"live-dsregcmd-capture\",\n  \"projection\": \"dsregcmd-redacted\"\n}}\n"
-        ),
-    )
-    .map_err(|error| {
-        crate::error::AppError::Internal(format!(
-            "Failed to write the shareable manifest '{}': {}",
-            manifest_path.display(),
-            error
-        ))
-    })
-}
-
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn simulate_bundle_io_delay(stage: &str) {
     let delay_ms = std::env::var("CMTRACE_SIMULATE_BUNDLE_IO_MS")
         .ok()
@@ -489,6 +187,26 @@ fn simulate_bundle_io_delay(stage: &str) {
         return;
     }
 
+    // A test synchronization point: a stage being *in progress* is the moment the
+    // assertion about responsiveness is about, and a counter is the smallest way to
+    // observe it from outside.
+    #[cfg(test)]
+    {
+        SIMULATED_BUNDLE_IO_STAGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        // A held stage waits for the test rather than for the clock. Taken under the
+        // env guard, which every bundle analysis in this module holds, so the stage a
+        // test gates is the stage its own analysis entered.
+        let held = SIMULATED_BUNDLE_IO_GATE
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take());
+        if let Some(hold) = held {
+            hold.recv_timeout(Duration::from_secs(30))
+                .expect("release the simulated I/O stage within 30s");
+        }
+    }
+
     log::debug!(
         "event=dsregcmd_simulated_bundle_io stage={} delay_ms={}",
         stage,
@@ -497,8 +215,7 @@ fn simulate_bundle_io_delay(stage: &str) {
     std::thread::sleep(Duration::from_millis(delay_ms));
 }
 
-#[cfg(not(debug_assertions))]
-#[inline(always)]
+#[cfg(not(any(debug_assertions, test)))]
 fn simulate_bundle_io_delay(_stage: &str) {}
 
 fn load_active_evidence_from_bundle(
@@ -553,7 +270,7 @@ fn load_active_evidence_from_bundle(
 
 fn load_event_log_from_bundle(
     bundle_path: &Path,
-) -> Option<crate::intune::models::EventLogAnalysis> {
+) -> Option<crate::intune::apps::windows::ime::models::EventLogAnalysis> {
     let path = bundle_path
         .join("evidence")
         .join("event-logs")
@@ -800,14 +517,16 @@ const LIVE_CAPTURE_REGISTRY_EXPORTS: &[RegistryExportSpec] = &[
     },
 ];
 
-// The bundle layout is not platform-specific. A capture is *taken* on Windows,
-// but reading a bundle back is ordinary file I/O: the analysis path already
-// reads one on every platform, and so does the hand-off that projects one.
+#[cfg(target_os = "windows")]
 const DSREGCMD_EVIDENCE_RELATIVE_PATH: [&str; 3] =
     ["evidence", "command-output", "dsregcmd-status.txt"];
+#[cfg(target_os = "windows")]
 const DSREGCMD_TOP_LEVEL_FALLBACK_FILE: &str = "dsregcmd-status.txt";
+#[cfg(target_os = "windows")]
 const MANIFEST_FILE: &str = "manifest.json";
+#[cfg(target_os = "windows")]
 const EVIDENCE_FOLDER_NAME: &str = "evidence";
+#[cfg(target_os = "windows")]
 const COMMAND_OUTPUT_FOLDER_NAME: &str = "command-output";
 
 // The bundle-relative name each evidence reader logs when its artifact does not
@@ -886,17 +605,21 @@ fn stage_live_capture_bundle(stdout: &str) -> Result<LiveCaptureBundle, crate::e
 
     // Phase 3: Active diagnostics (connectivity + SCP)
     let evidence_connectivity = bundle_path.join("evidence").join("connectivity");
-    if fs::create_dir_all(&evidence_connectivity).is_ok() {
-        simulate_bundle_io_delay("capture-active-diagnostics");
-        let active_evidence = connectivity::run_active_diagnostics();
-        if let Ok(json) = serde_json::to_string_pretty(&active_evidence.connectivity_tests) {
-            let _ = fs::write(evidence_connectivity.join("endpoint-tests.json"), json);
-        }
-        if let Some(ref scp) = active_evidence.scp_query {
-            if let Ok(json) = serde_json::to_string_pretty(scp) {
-                let _ = fs::write(evidence_connectivity.join("scp-query.json"), json);
-            }
-        }
+    fs::create_dir_all(&evidence_connectivity).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to create the live capture's connectivity evidence directory '{}': {}",
+            evidence_connectivity.display(),
+            error
+        ))
+    })?;
+    simulate_bundle_io_delay("capture-active-diagnostics");
+    let active_evidence = connectivity::run_active_diagnostics();
+    write_evidence_json(
+        &evidence_connectivity.join("endpoint-tests.json"),
+        &active_evidence.connectivity_tests,
+    )?;
+    if let Some(ref scp) = active_evidence.scp_query {
+        write_evidence_json(&evidence_connectivity.join("scp-query.json"), scp)?;
     }
 
     // Phase 4: Event log collection
@@ -904,29 +627,59 @@ fn stage_live_capture_bundle(stdout: &str) -> Result<LiveCaptureBundle, crate::e
     let event_log_analysis = crate::dsregcmd::event_logs::collect_dsregcmd_event_logs();
     if let Some(ref analysis) = event_log_analysis {
         let evidence_event_logs = bundle_path.join("evidence").join("event-logs");
-        if fs::create_dir_all(&evidence_event_logs).is_ok() {
-            if let Ok(json) = serde_json::to_string_pretty(analysis) {
-                let _ = fs::write(evidence_event_logs.join("dsregcmd-events.json"), json);
-            }
-        }
+        fs::create_dir_all(&evidence_event_logs).map_err(|error| {
+            crate::error::AppError::Internal(format!(
+                "Failed to create the live capture's event-log evidence directory '{}': {}",
+                evidence_event_logs.display(),
+                error
+            ))
+        })?;
+        write_evidence_json(&evidence_event_logs.join("dsregcmd-events.json"), analysis)?;
     }
 
     // Phase 5: Scheduled task evidence (EnterpriseMgmt GUIDs)
     simulate_bundle_io_delay("capture-scheduled-task-evidence");
     let scheduled_task_evidence = collect_enterprise_mgmt_task_guids();
     let evidence_scheduled_tasks = bundle_path.join("evidence").join("scheduled-tasks");
-    if fs::create_dir_all(&evidence_scheduled_tasks).is_ok() {
-        if let Ok(json) = serde_json::to_string_pretty(&scheduled_task_evidence) {
-            let _ = fs::write(
-                evidence_scheduled_tasks.join("enterprise-mgmt-tasks.json"),
-                json,
-            );
-        }
-    }
+    fs::create_dir_all(&evidence_scheduled_tasks).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to create the live capture's scheduled-task evidence directory '{}': {}",
+            evidence_scheduled_tasks.display(),
+            error
+        ))
+    })?;
+    write_evidence_json(
+        &evidence_scheduled_tasks.join("enterprise-mgmt-tasks.json"),
+        &scheduled_task_evidence,
+    )?;
 
     Ok(LiveCaptureBundle {
         bundle_path,
         evidence_file_path,
+    })
+}
+
+/// Serialize and write one evidence value, propagating either failure so an
+/// incomplete capture is not reported as successful. The manifest write above
+/// already propagates its own failure.
+#[cfg(target_os = "windows")]
+fn write_evidence_json<T: serde::Serialize>(
+    path: &std::path::Path,
+    value: &T,
+) -> Result<(), crate::error::AppError> {
+    let json = serde_json::to_string_pretty(value).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to serialize the live capture evidence '{}': {}",
+            path.display(),
+            error
+        ))
+    })?;
+    fs::write(path, json).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to write the live capture evidence '{}': {}",
+            path.display(),
+            error
+        ))
     })
 }
 
@@ -972,11 +725,7 @@ fn resolve_folder_bundle_evidence(
     )))
 }
 
-/// Resolve the bundle root a folder selects.
-///
-/// Not platform-gated: reading a bundle is ordinary path inspection, and the
-/// hand-off projects an existing bundle on any platform. Only *taking* a live
-/// capture is Windows-specific.
+#[cfg(target_os = "windows")]
 fn resolve_canonical_bundle_root_from_folder_path(folder_path: &Path) -> Option<PathBuf> {
     if folder_path.join(MANIFEST_FILE).is_file() {
         return Some(folder_path.to_path_buf());
@@ -1011,6 +760,7 @@ fn resolve_canonical_bundle_root_from_folder_path(folder_path: &Path) -> Option<
     None
 }
 
+#[cfg(target_os = "windows")]
 fn path_ends_with_directory(path: &Path, directory_name: &str) -> bool {
     path.file_name()
         .and_then(|value| value.to_str())
@@ -1595,10 +1345,37 @@ extern "system" {
 
 #[cfg(test)]
 mod tests {
+    /// #760: a write that cannot succeed must report it, not return a bundle.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_evidence_write_that_fails_is_an_error_rather_than_a_quiet_bundle() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        // A directory where the file belongs: the write cannot succeed.
+        let occupied = directory.path().join("dsregcmd-events.json");
+        std::fs::create_dir(&occupied).expect("occupy the evidence path");
+
+        let error = write_evidence_json(&occupied, &serde_json::json!({ "a": 1 }))
+            .expect_err("writing over a directory must fail rather than be discarded");
+
+        let message = format!("{error}");
+        assert!(
+            message.contains("dsregcmd-events.json"),
+            "the error must name the file it could not write: {message}"
+        );
+        assert!(
+            message.contains("Failed to write the live capture evidence"),
+            "the error must say what failed: {message}"
+        );
+    }
+
     use super::analyze_dsregcmd;
     #[cfg(not(target_os = "windows"))]
     use super::capture_dsregcmd;
-    use super::export_dsregcmd_shareable_bundle_blocking;
+    // The Windows-only test below drives this helper directly rather than
+    // through a capture, which is the point of it: the write has to fail
+    // without a live dsregcmd run to set one up.
+    #[cfg(target_os = "windows")]
+    use super::write_evidence_json;
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -1771,10 +1548,121 @@ mod tests {
         );
         write_bundle_json(
             &event_logs_dir.join("dsregcmd-events.json"),
-            &crate::intune::models::EventLogAnalysis::default(),
+            &crate::intune::apps::windows::ime::models::EventLogAnalysis::default(),
         );
 
         temp_dir
+    }
+
+    fn wait_for_test_condition(
+        timeout: Duration,
+        ready: impl Fn() -> bool,
+        worker_finished: impl Fn() -> bool,
+    ) -> Result<(), &'static str> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if ready() {
+                return Ok(());
+            }
+            if worker_finished() {
+                return Err("worker finished before the simulated I/O stage started");
+            }
+            if Instant::now() >= deadline {
+                return Err("test condition was not reached before the deadline");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn simulated_bundle_io_hook_signals_in_test_builds() {
+        let _env_guard = dsregcmd_test_env_lock()
+            .lock()
+            .expect("lock dsregcmd env guard");
+        let _simulated_io = SimulatedBundleIoEnvGuard::set(1);
+        super::SIMULATED_BUNDLE_IO_STAGES.store(0, std::sync::atomic::Ordering::SeqCst);
+        let release = super::hold_next_simulated_bundle_io_stage();
+        release.send(()).expect("release test stage");
+        super::simulate_bundle_io_delay("test-build");
+        assert_eq!(super::simulated_bundle_io_stages_entered(), 1);
+    }
+
+    /// #883: an unreadable Enrollments export is a coverage gap. It must not
+    /// surface as "zero enrollments" and trigger `enrollment-missing-on-joined`.
+    #[test]
+    fn an_unreadable_enrollments_export_does_not_raise_enrollment_missing_on_joined() {
+        let _env_guard = dsregcmd_test_env_lock()
+            .lock()
+            .expect("lock dsregcmd env guard");
+        let status = "\n AzureAdJoined : YES\n DomainJoined : NO\n TenantId : 11111111-2222-3333-4444-555555555555\n DeviceId : abcdefab-1111-2222-3333-abcdefabcdef\n";
+        let analyze = |export: &[u8]| {
+            let temp_dir = tempfile::tempdir().expect("create temp dir");
+            let registry_dir = temp_dir.path().join("evidence").join("registry");
+            std::fs::create_dir_all(&registry_dir).expect("create registry dir");
+            std::fs::write(registry_dir.join("enrollments.reg"), export).expect("write export");
+            let evidence =
+                super::load_bundle_evidence(temp_dir.path().to_str().expect("utf8 path"));
+            crate::dsregcmd::analyze_text_with_evidence(status, evidence, chrono::Utc::now())
+                .expect("analysis succeeds")
+        };
+        let missing = |result: &crate::dsregcmd::DsregcmdAnalysisResult| {
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "enrollment-missing-on-joined")
+        };
+
+        let unreadable = analyze(b"");
+        assert!(unreadable.enrollment_evidence.is_none());
+        assert!(!missing(&unreadable));
+
+        // A genuine header-only export with no enrollment subkeys is still
+        // negative evidence.
+        let genuine = analyze(
+            b"Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\r\n",
+        );
+        assert_eq!(
+            genuine
+                .enrollment_evidence
+                .as_ref()
+                .map(|e| e.enrollment_count),
+            Some(0)
+        );
+        assert!(missing(&genuine));
+    }
+
+    #[test]
+    fn simulated_stage_wait_fails_when_worker_exits_or_panics_before_entry() {
+        for panics in [false, true] {
+            let worker = std::thread::spawn(move || {
+                assert!(!panics, "simulated analysis failure before stage entry");
+            });
+            let observed =
+                wait_for_test_condition(Duration::from_secs(2), || false, || worker.is_finished());
+            assert_eq!(
+                observed,
+                Err("worker finished before the simulated I/O stage started")
+            );
+            assert_eq!(worker.join().is_err(), panics);
+        }
+    }
+
+    #[test]
+    fn simulated_stage_wait_times_out_and_releases_worker_before_join() {
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            hold.recv_timeout(Duration::from_secs(2))
+                .expect("release missing-stage worker");
+        });
+        let observed = wait_for_test_condition(Duration::ZERO, || false, || worker.is_finished());
+        let _ = release.send(());
+        wait_for_test_condition(Duration::from_secs(2), || worker.is_finished(), || false)
+            .expect("worker exits after release");
+        worker.join().expect("join missing-stage worker");
+        assert_eq!(
+            observed,
+            Err("test condition was not reached before the deadline")
+        );
     }
 
     #[test]
@@ -1782,467 +1670,160 @@ mod tests {
         let _env_guard = dsregcmd_test_env_lock()
             .lock()
             .expect("lock dsregcmd env guard");
-        let _simulated_io = SimulatedBundleIoEnvGuard::set(150);
+        let _simulated_io = SimulatedBundleIoEnvGuard::set(20);
         let bundle = build_dsregcmd_bundle_fixture();
 
-        // A current-thread runtime models Tauri's serialized command dispatch:
-        // one worker runs everything. Before the seam moved the analysis to
-        // the blocking pool, a synchronous command stalled every other queued
-        // task for the full analysis duration.
+        // The runtime runs on its own OS thread so that the assertions happen
+        // *outside* it. That is the whole point: a test inside a current-thread
+        // runtime cannot observe anything while a synchronous analysis blocks that
+        // thread, which is why three earlier versions of this assertion passed with
+        // the blocking-pool seam reverted.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("build current-thread runtime");
-        runtime.block_on(async move {
-            let spawned_at = Instant::now();
-            let unrelated_task = tokio::spawn(async move { spawned_at.elapsed() });
+        let handle = runtime.handle().clone();
+        let (unrelated_ran, unrelated_wait) = std::sync::mpsc::channel::<()>();
+        // The next simulated stage waits for this test rather than for the clock.
+        let release = super::hold_next_simulated_bundle_io_stage();
 
-            let analysis_started = Instant::now();
-            let result = analyze_dsregcmd(
-                DSREGCMD_SAMPLE.to_string(),
-                Some(bundle.path().to_string_lossy().to_string()),
-            )
-            .await
-            .expect("analyze dsregcmd bundle fixture");
-            let total_analysis_duration = analysis_started.elapsed();
-            let unrelated_latency = unrelated_task.await.expect("join unrelated latency task");
-
-            assert!(result.active_evidence.is_some(), "expected active evidence");
-            assert!(
-                result.scheduled_task_evidence.is_some(),
-                "expected scheduled task evidence"
-            );
-            assert!(
-                result.event_log_analysis.is_some(),
-                "expected event log analysis"
-            );
-
-            println!(
-                "bundle_analysis_no_longer_blocks_the_command_thread_on_slow_storage total_analysis_ms={} unrelated_task_latency_ms={}",
-                total_analysis_duration.as_millis(),
-                unrelated_latency.as_millis()
-            );
-
-            assert!(
-                total_analysis_duration >= Duration::from_millis(7 * 140),
-                "expected simulated bundle analysis to take at least 980ms, saw {:?}",
-                total_analysis_duration
-            );
-            assert!(
-                unrelated_latency < Duration::from_millis(100),
-                "expected the command thread to stay responsive while the analysis runs off-thread; total={:?} unrelated={:?}",
-                total_analysis_duration,
-                unrelated_latency
-            );
+        super::SIMULATED_BUNDLE_IO_STAGES.store(0, std::sync::atomic::Ordering::SeqCst);
+        let analysis_started = Instant::now();
+        let worker = std::thread::spawn(move || {
+            runtime.block_on(async move {
+                analyze_dsregcmd(
+                    DSREGCMD_SAMPLE.to_string(),
+                    Some(bundle.path().to_string_lossy().to_string()),
+                )
+                .await
+                .expect("analyze dsregcmd bundle fixture")
+            })
         });
-    }
 
-    // -----------------------------------------------------------------------
-    // The shareable bundle hand-off (issue #628)
-    // -----------------------------------------------------------------------
-
-    const EXPORT_TENANT_ID: &str = "8f9b2b41-1c0d-4f3a-9a1b-7d2e5c6f8a90";
-    const EXPORT_TENANT_DOMAIN: &str = "contoso.onmicrosoft.com";
-    const EXPORT_ON_PREMISES_DOMAIN: &str = "corp.contoso.com";
-    const EXPORT_DEVICE_ID: &str = "4a1f7c2e-9b3d-4e5f-8a6b-1c2d3e4f5a6b";
-    const EXPORT_THUMBPRINT: &str = "8E1B0C4A5D6F70819A2B3C4D5E6F70819A2B3C4D";
-    const EXPORT_UPN: &str = "adele.vance@contoso.onmicrosoft.com";
-    const EXPORT_COMPUTER: &str = "HELPDESK-LAPTOP01.corp.contoso.com";
-
-    /// Every identifier the hand-off has to keep out of a shareable artefact,
-    /// with the class it belongs to for the failure message.
-    const EXPORT_IDENTIFIERS: &[(&str, &str)] = &[
-        ("tenant id", EXPORT_TENANT_ID),
-        ("tenant domain", EXPORT_TENANT_DOMAIN),
-        ("on-premises domain", EXPORT_ON_PREMISES_DOMAIN),
-        ("device id", EXPORT_DEVICE_ID),
-        ("certificate thumbprint", EXPORT_THUMBPRINT),
-        ("user principal name", EXPORT_UPN),
-        ("event log computer name", EXPORT_COMPUTER),
-    ];
-
-    /// Every artifact a bundle of this shape is expected to export, so a
-    /// projection that quietly dropped evidence fails rather than passes on the
-    /// files it happened to write.
-    const EXPORT_EXPECTED_ARTIFACTS: &[&str] = &[
-        "manifest.json",
-        "evidence/command-output/dsregcmd-status.txt",
-        "evidence/registry/cdj-joininfo.reg",
-        "evidence/connectivity/scp-query.json",
-        "evidence/event-logs/dsregcmd-events.json",
-    ];
-
-    /// A bundle laid out the way a live capture lays one out, with an identifier
-    /// of every masked class planted in more than one artifact — including the
-    /// occurrences no shaped rule reaches, such as the tenant id sitting
-    /// unlabelled in a registry key path.
-    fn build_shareable_export_fixture() -> tempfile::TempDir {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let command_output_dir = temp_dir.path().join("evidence").join("command-output");
-        let registry_dir = temp_dir.path().join("evidence").join("registry");
-        let connectivity_dir = temp_dir.path().join("evidence").join("connectivity");
-        let event_logs_dir = temp_dir.path().join("evidence").join("event-logs");
-
-        std::fs::create_dir_all(&command_output_dir).expect("create command output dir");
-        std::fs::create_dir_all(&registry_dir).expect("create registry dir");
-        std::fs::create_dir_all(&connectivity_dir).expect("create connectivity dir");
-        std::fs::create_dir_all(&event_logs_dir).expect("create event logs dir");
-
-        std::fs::write(
-            temp_dir.path().join("manifest.json"),
-            "{\n  \"manifestPath\": \"manifest.json\",\n  \"source\": \"live-dsregcmd-capture\"\n}\n",
-        )
-        .expect("write manifest");
-
-        std::fs::write(
-            command_output_dir.join("dsregcmd-status.txt"),
-            format!(
-                " AzureAdJoined : YES\n \
-                 DomainJoined : YES\n \
-                 TenantId : {EXPORT_TENANT_ID}\n \
-                 TenantName : {EXPORT_TENANT_DOMAIN}\n \
-                 DomainName : {EXPORT_ON_PREMISES_DOMAIN}\n \
-                 DeviceId : {EXPORT_DEVICE_ID}\n \
-                 Thumbprint : {EXPORT_THUMBPRINT}\n \
-                 User Identity : {EXPORT_UPN}\n"
-            ),
-        )
-        .expect("write dsregcmd status sample");
-
-        std::fs::write(
-            registry_dir.join("cdj-joininfo.reg"),
-            format!(
-                "Windows Registry Editor Version 5.00\n\n\
-                 [HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo\\{EXPORT_TENANT_ID}]\n\
-                 \"UserEmail\"=\"{EXPORT_UPN}\"\n\
-                 \"IdpDomain\"=\"{EXPORT_TENANT_DOMAIN}\"\n"
-            ),
-        )
-        .expect("write cloud domain join sample");
-
-        write_bundle_json(
-            &connectivity_dir.join("scp-query.json"),
-            &crate::dsregcmd::DsregcmdScpQueryResult {
-                scp_found: true,
-                tenant_domain: Some(EXPORT_TENANT_DOMAIN.to_string()),
-                azuread_id: Some(EXPORT_TENANT_ID.to_string()),
-                keywords: vec![format!("azureADId:{EXPORT_TENANT_ID}")],
-                domain_controller: Some(format!("dc1.{EXPORT_ON_PREMISES_DOMAIN}")),
-                error: None,
-            },
+        // Wait until a stage is held, then ask whether the runtime scheduled the
+        // unrelated task while it was held. A runtime blocked *inside* the stage
+        // cannot; one whose slow work sits on the blocking pool can.
+        let stage_started = wait_for_test_condition(
+            Duration::from_secs(30),
+            || super::simulated_bundle_io_stages_entered() != 0,
+            || worker.is_finished(),
         );
-        write_bundle_json(
-            &event_logs_dir.join("dsregcmd-events.json"),
-            &crate::intune::models::EventLogAnalysis {
-                source_kind: crate::intune::models::EventLogAnalysisSource::Live,
-                entries: vec![crate::intune::models::EventLogEntry {
-                    id: 1,
-                    channel: crate::intune::models::EventLogChannel::AadOperational,
-                    channel_display: "AAD Operational".to_string(),
-                    provider: "Microsoft-Windows-AAD".to_string(),
-                    event_id: 1103,
-                    severity: crate::intune::models::EventLogSeverity::Error,
-                    timestamp: "2026-08-26T09:15:00Z".to_string(),
-                    computer: Some(EXPORT_COMPUTER.to_string()),
-                    message: format!("registration failed for {EXPORT_UPN}"),
-                    correlation_activity_id: None,
-                    source_file: "AAD.evtx".to_string(),
-                }],
-                ..Default::default()
-            },
+        let observed = stage_started.and_then(|()| {
+            handle.spawn(async move {
+                let _ = unrelated_ran.send(());
+            });
+            unrelated_wait
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| {
+                    "the runtime did not schedule the unrelated task while the stage was held"
+                })
+        });
+        // Release on both success and failure, before waiting for worker completion.
+        let _ = release.send(());
+        wait_for_test_condition(Duration::from_secs(30), || worker.is_finished(), || false)
+            .expect("runtime thread exits after the simulated I/O stage is released");
+        let result = worker.join().expect("join the runtime thread");
+        let total_analysis_duration = analysis_started.elapsed();
+
+        println!(
+            "bundle_analysis_no_longer_blocks_the_command_thread_on_slow_storage total_analysis_ms={} stages={}",
+            total_analysis_duration.as_millis(),
+            super::simulated_bundle_io_stages_entered()
         );
 
-        temp_dir
+        assert!(
+            observed.is_ok(),
+            "the runtime did not schedule the unrelated task while a simulated I/O stage \
+             was held: {observed:?}"
+        );
+        assert!(result.active_evidence.is_some(), "expected active evidence");
+        assert!(
+            result.scheduled_task_evidence.is_some(),
+            "expected scheduled task evidence"
+        );
+        assert!(
+            result.event_log_analysis.is_some(),
+            "expected event log analysis"
+        );
     }
 
-    /// Every file in a bundle tree, read as text and joined, so one assertion
-    /// covers the whole artefact instead of the file a leak was expected in.
-    fn read_bundle_tree_text(root: &Path) -> String {
-        let mut files = Vec::new();
-        collect_files_for_test(root, &mut files);
-        files.sort();
-        files
-            .iter()
-            .map(|path| std::fs::read_to_string(path).expect("read bundle artifact"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn collect_files_for_test(directory: &Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(directory).expect("read bundle folder") {
-            let entry = entry.expect("read bundle entry");
-            let path = entry.path();
-            if path.is_dir() {
-                collect_files_for_test(&path, out);
-            } else {
-                out.push(path);
-            }
-        }
-    }
-
-    /// A symlink is neither a file nor a folder as far as the bundle reader is
-    /// concerned. It must not be followed, because its target can sit outside the
-    /// bundle, and it must not be dropped, because the projection promises to
-    /// carry every artifact. Refusing the export is the only answer that keeps
-    /// both, and the refusal has to name the entry.
-    #[cfg(unix)]
     #[test]
-    fn exporting_refuses_a_bundle_holding_a_non_regular_entry() {
-        let bundle = build_shareable_export_fixture();
-        let outside = tempfile::tempdir().expect("create outside dir");
-        let secret = outside.path().join("outside.txt");
-        std::fs::write(&secret, "outside the bundle\n").expect("write outside file");
-        std::os::unix::fs::symlink(&secret, bundle.path().join("linked.txt"))
-            .expect("plant a link inside the bundle");
-
-        let destination = tempfile::tempdir().expect("create destination dir");
-        let error = match export_dsregcmd_shareable_bundle_blocking(
-            &bundle.path().to_string_lossy(),
-            &destination.path().to_string_lossy(),
-        ) {
-            Ok(exported) => panic!(
-                "a bundle holding a link must be refused, but the export wrote {}",
-                exported.bundle_path
-            ),
-            Err(error) => error,
+    fn bundle_analysis_links_event_log_entries_to_diagnostics_on_load() {
+        use crate::intune::apps::windows::ime::models::{
+            EventLogAnalysis, EventLogAnalysisSource, EventLogChannel, EventLogCorrelationKind,
+            EventLogEntry, EventLogSeverity,
         };
 
-        let message = error.to_string();
-        assert!(
-            message.contains("linked.txt"),
-            "the refusal must name the entry it refused: {message}"
-        );
-        assert!(
-            !message.contains("outside the bundle"),
-            "the refusal must not read through the link: {message}"
-        );
-    }
+        let _env_guard = dsregcmd_test_env_lock()
+            .lock()
+            .expect("lock dsregcmd env guard");
+        let bundle = build_dsregcmd_bundle_fixture();
 
-    /// The acceptance criteria at the command layer: the artefact a support
-    /// engineer would send carries none of the identifiers, it carries every
-    /// artifact the bundle held, and the working copy the analyzer reads is left
-    /// exactly as it was.
-    #[test]
-    fn exporting_writes_a_shareable_bundle_and_leaves_the_working_copy_raw() {
-        let bundle = build_shareable_export_fixture();
-        let raw_before = read_bundle_tree_text(bundle.path());
-        for (label, marker) in EXPORT_IDENTIFIERS {
-            assert!(
-                raw_before.contains(marker),
-                "the fixture no longer plants the {label}; the export assertion is vacuous"
-            );
-        }
+        // The bundle file holds no links (no app path writes any); the analyzer builds them at load.
+        let entry = |id: u64, message: &str| EventLogEntry {
+            id,
+            channel: EventLogChannel::SystemLog,
+            channel_display: "System".to_string(),
+            provider: "Synthetic".to_string(),
+            event_id: 100,
+            severity: EventLogSeverity::Error,
+            timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            computer: None,
+            message: message.to_string(),
+            correlation_activity_id: None,
+            source_file: "System.evtx".to_string(),
+        };
+        let old_bundle_events = EventLogAnalysis {
+            source_kind: EventLogAnalysisSource::Bundle,
+            entries: vec![
+                entry(0, "Join pending, status 0x801c03f2."),
+                entry(1, "Longer code 0x801c03f21 must not match."),
+            ],
+            channel_summaries: Vec::new(),
+            correlation_links: Vec::new(),
+            parsed_file_count: 1,
+            total_entry_count: 2,
+            error_entry_count: 2,
+            warning_entry_count: 0,
+            timestamp_bounds: None,
+            live_query: None,
+        };
+        write_bundle_json(
+            &bundle
+                .path()
+                .join("evidence")
+                .join("event-logs")
+                .join("dsregcmd-events.json"),
+            &old_bundle_events,
+        );
 
-        let destination = tempfile::tempdir().expect("create destination dir");
-        let exported = export_dsregcmd_shareable_bundle_blocking(
-            &bundle.path().to_string_lossy(),
-            &destination.path().to_string_lossy(),
+        let result = super::analyze_dsregcmd_blocking(
+            DSREGCMD_SAMPLE,
+            Some(bundle.path().to_string_lossy().as_ref()),
         )
-        .expect("export the shareable bundle");
+        .expect("analyze dsregcmd bundle fixture");
 
-        let shareable_root = Path::new(&exported.bundle_path);
-        for expected in EXPORT_EXPECTED_ARTIFACTS {
-            assert!(
-                shareable_root.join(expected).is_file(),
-                "the shareable bundle is missing '{expected}'"
-            );
-        }
+        let diagnostic = result
+            .diagnostics
+            .iter()
+            .find(|d| d.id == "entra-sync-pending")
+            .expect("the sample's client error code fires entra-sync-pending");
+        assert_eq!(diagnostic.related_error_codes, vec!["0x801c03f2"]);
+
+        let links = &result
+            .event_log_analysis
+            .as_ref()
+            .expect("event log analysis loaded")
+            .correlation_links;
+        assert_eq!(links.len(), 1, "only the exact-code entry links: {links:?}");
+        assert_eq!(links[0].event_log_entry_id, 0);
         assert_eq!(
-            exported.artifact_count,
-            EXPORT_EXPECTED_ARTIFACTS.len(),
-            "the export did not carry every artifact the bundle held"
+            links[0].linked_diagnostic_id.as_deref(),
+            Some("entra-sync-pending")
         );
-
-        let shareable = read_bundle_tree_text(shareable_root);
-        for (label, marker) in EXPORT_IDENTIFIERS {
-            assert!(
-                !shareable.contains(marker),
-                "the shareable bundle leaks the {label} ({marker}): {shareable}"
-            );
-        }
-        assert!(
-            shareable.contains("\"projection\": \"dsregcmd-redacted\""),
-            "the shareable bundle does not say that it is a projection: {shareable}"
-        );
-
         assert_eq!(
-            read_bundle_tree_text(bundle.path()),
-            raw_before,
-            "exporting rewrote the working bundle instead of projecting a copy"
-        );
-    }
-
-    #[test]
-    fn exporting_refuses_a_folder_that_is_not_a_bundle() {
-        let not_a_bundle = tempfile::tempdir().expect("create temp dir");
-        let destination = tempfile::tempdir().expect("create destination dir");
-
-        let error = export_dsregcmd_shareable_bundle_blocking(
-            &not_a_bundle.path().to_string_lossy(),
-            &destination.path().to_string_lossy(),
-        )
-        .expect_err("expected a non-bundle folder to be refused");
-
-        assert!(
-            error
-                .to_string()
-                .contains("not a supported dsregcmd evidence bundle"),
-            "expected the bundle-location error, saw: {error}"
-        );
-    }
-
-    /// A bundle with no command output classifies nothing, and an artefact
-    /// written from it would look projected without being projected.
-    #[test]
-    fn exporting_refuses_a_bundle_with_no_command_output() {
-        let bundle = tempfile::tempdir().expect("create temp dir");
-        std::fs::write(
-            bundle.path().join("manifest.json"),
-            "{\n  \"manifestPath\": \"manifest.json\"\n}\n",
-        )
-        .expect("write manifest");
-        let destination = tempfile::tempdir().expect("create destination dir");
-
-        let error = export_dsregcmd_shareable_bundle_blocking(
-            &bundle.path().to_string_lossy(),
-            &destination.path().to_string_lossy(),
-        )
-        .expect_err("expected a bundle with no command output to be refused");
-
-        assert!(
-            error
-                .to_string()
-                .contains("does not contain dsregcmd evidence"),
-            "expected the missing-evidence error, saw: {error}"
-        );
-    }
-
-    #[test]
-    fn exporting_projection_failure_creates_no_output() {
-        for malformed_json in [false, true] {
-            let bundle = build_shareable_export_fixture();
-            let (relative_path, invalid_text, expected_error) = if malformed_json {
-                ("evidence/event-logs/dsregcmd-events.json", "{", "JSON")
-            } else {
-                // Remove the fields from the existing fixture's status capture.
-                (
-                    "evidence/command-output/dsregcmd-status.txt",
-                    "",
-                    "classification failed",
-                )
-            };
-            std::fs::write(bundle.path().join(relative_path), invalid_text)
-                .expect("invalidate projection input");
-            let raw_before = read_bundle_tree_text(bundle.path());
-            for existing_destination in [false, true] {
-                let parent = tempfile::tempdir().expect("create destination parent");
-                let destination = parent.path().join("export");
-                if existing_destination {
-                    std::fs::create_dir(&destination).expect("create empty destination");
-                }
-                let error = export_dsregcmd_shareable_bundle_blocking(
-                    &bundle.path().to_string_lossy(),
-                    &destination.to_string_lossy(),
-                )
-                .expect_err("projection must fail before writing output");
-                assert!(matches!(error, crate::error::AppError::InvalidInput(_)));
-                assert!(error.to_string().contains(expected_error), "{error}");
-                if existing_destination {
-                    assert_eq!(
-                        std::fs::read_dir(&destination)
-                            .expect("read destination")
-                            .count(),
-                        0
-                    );
-                } else {
-                    assert!(
-                        !destination.exists(),
-                        "failed projection created its destination"
-                    );
-                }
-                assert_eq!(read_bundle_tree_text(bundle.path()), raw_before);
-            }
-        }
-    }
-
-    /// A minimal bundle holding one planted registry artifact, written with the
-    /// bytes supplied.
-    fn build_bundle_with_registry_artifact(contents: &[u8]) -> tempfile::TempDir {
-        let bundle = tempfile::tempdir().expect("create temp dir");
-        let command_output_dir = bundle.path().join("evidence").join("command-output");
-        let registry_dir = bundle.path().join("evidence").join("registry");
-        std::fs::create_dir_all(&command_output_dir).expect("create command output dir");
-        std::fs::create_dir_all(&registry_dir).expect("create registry dir");
-
-        std::fs::write(
-            bundle.path().join("manifest.json"),
-            "{\n  \"manifestPath\": \"manifest.json\"\n}\n",
-        )
-        .expect("write manifest");
-        std::fs::write(
-            command_output_dir.join("dsregcmd-status.txt"),
-            format!(
-                " AzureAdJoined : YES\n TenantId : {EXPORT_TENANT_ID}\n TenantName : {EXPORT_TENANT_DOMAIN}\n"
-            ),
-        )
-        .expect("write dsregcmd status sample");
-        std::fs::write(registry_dir.join("enrollments.reg"), contents)
-            .expect("write registry artifact");
-
-        bundle
-    }
-
-    /// A real capture's `.reg` exports are frequently UTF-16LE, because that is
-    /// what `reg.exe` writes. Reading an artifact as UTF-8 alone rejected the
-    /// whole export, so the decode order is pinned here rather than assumed.
-    #[test]
-    fn exporting_decodes_a_utf16le_registry_artifact_rather_than_rejecting_it() {
-        let reg_content = format!(
-            "Windows Registry Editor Version 5.00\r\n\r\n\
-             [HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\r\n\
-             \"UPN\"=\"{EXPORT_UPN}\"\r\n"
-        );
-        let mut utf16 = vec![0xFF, 0xFE];
-        for unit in reg_content.encode_utf16() {
-            utf16.extend_from_slice(&unit.to_le_bytes());
-        }
-
-        let bundle = build_bundle_with_registry_artifact(&utf16);
-        let destination = tempfile::tempdir().expect("create destination dir");
-        let exported = export_dsregcmd_shareable_bundle_blocking(
-            &bundle.path().to_string_lossy(),
-            &destination.path().to_string_lossy(),
-        )
-        .expect("export a bundle whose registry artifact is UTF-16LE");
-
-        let shareable = read_bundle_tree_text(Path::new(&exported.bundle_path));
-        assert!(
-            shareable.contains("Windows Registry Editor Version 5.00"),
-            "the UTF-16 export was not decoded into readable text: {shareable}"
-        );
-        assert!(
-            !shareable.contains(EXPORT_UPN),
-            "the decoded artifact still leaks the enrollment user principal name: {shareable}"
-        );
-    }
-
-    /// Binary content has no text representation, and shipping it as mojibake
-    /// would corrupt evidence silently where failing says so.
-    #[test]
-    fn exporting_refuses_an_artifact_that_is_not_text() {
-        let binary = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10";
-
-        let bundle = build_bundle_with_registry_artifact(binary);
-        let destination = tempfile::tempdir().expect("create destination dir");
-        let error = export_dsregcmd_shareable_bundle_blocking(
-            &bundle.path().to_string_lossy(),
-            &destination.path().to_string_lossy(),
-        )
-        .expect_err("expected a non-text artifact to be refused");
-
-        assert!(
-            error.to_string().contains("is not text"),
-            "expected the non-text-artifact error, saw: {error}"
+            links[0].correlation_kind,
+            EventLogCorrelationKind::ErrorCodeMatch
         );
     }
 
@@ -2255,6 +1836,9 @@ mod tests {
     }
     #[test]
     fn network_issue_and_endpoint_unreachable_both_fire() {
+        let _env_guard = dsregcmd_test_env_lock()
+            .lock()
+            .expect("lock dsregcmd env guard");
         use super::analyze_dsregcmd;
 
         let temp_dir = tempfile::tempdir().expect("create temp dir");
