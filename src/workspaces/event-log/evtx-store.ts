@@ -3063,6 +3063,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
     );
   }
 
+  let scansStarted = false;
   const session = beginLiveComparison({
     window: state.timeWindow,
     anchorEpoch,
@@ -3073,10 +3074,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
     channels,
     visibility,
     cancelQuery: (requestId) => {
-      // Best effort: the backend registers a request's cancel flag when its first read is polled,
-      // and a cancel that arrives before that finds nothing to flag, so a scan started a moment
-      // before the cancel can run on with every batch dropped. Whether that window is real is
-      // still to be confirmed on Windows; the unbounded scan makes it worth knowing.
+      if (!scansStarted) return;
       invoke("evtx_cancel_channel_query", { requestId }).catch((error: unknown) => {
         console.warn("[evtx] Failed to cancel the previous-period comparison:", error);
       });
@@ -3089,30 +3087,47 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
     ...buildServerFilter("all", state.filterEventIds, state.filterLevels),
     time: { kind: "between", from: session.prior.from, to: session.prior.to },
   };
-  const pool = mapWithConcurrency(channels, MAX_CONCURRENT_CHANNEL_QUERIES, async (channel) => {
-    if (!session.isActive()) return;
-    let result: EvtxParseResult;
+  const request = { requestId: session.requestId };
+  const pool = (async () => {
     try {
-      // Unbounded: nothing is retained, so a whole period costs time and not memory, and a cap
-      // would make the previous period a different sample from the one it is compared with.
-      result = await invokeEventQuery<EvtxParseResult>(
-        session.requestId,
-        remoteMachine,
-        [channel],
-        null,
-        filter
-      );
+      await invoke("evtx_register_channel_query", request);
     } catch (error) {
-      session.failed(channel, error instanceof Error ? error.message : String(error));
+      const reason = error instanceof Error ? error.message : String(error);
+      for (const channel of channels) session.failed(channel, reason);
       return;
     }
-    session.replied(channel, result);
+    if (!session.isActive()) return;
+
+    scansStarted = true;
+    await mapWithConcurrency(channels, MAX_CONCURRENT_CHANNEL_QUERIES, async (channel) => {
+      if (!session.isActive()) return;
+      let result: EvtxParseResult;
+      try {
+        // A cap would make the previous period a different sample from the one
+        // it is compared with. The comparison discards batches after counting.
+        result = await invokeEventQuery<EvtxParseResult>(
+          session.requestId,
+          remoteMachine,
+          [channel],
+          null,
+          filter
+        );
+      } catch (error) {
+        session.failed(channel, error instanceof Error ? error.message : String(error));
+        return;
+      }
+      session.replied(channel, result);
+    });
+  })().finally(async () => {
+    // Keep the shared flag until all issued workers have settled, even when the UI returns early.
+    try {
+      await invoke("evtx_release_channel_query", request);
+    } catch (error) {
+      console.warn("[evtx] Failed to release the previous-period query:", error);
+    }
   });
-  // A cancelled or superseded comparison must hand the call back at once. The pool returns only
-  // when every backend scan has, the scan is unbounded, and the cancel is best effort, so waiting on
-  // it would keep a caller busy long after the comparison went idle. `session.done` resolves on a
-  // cancel, a supersede and a settle. The abandoned pool drains on its own: the session drops every
-  // late reply, and a rejection it ends in is logged and not left unhandled.
+  // The UI returns on cancel or supersession while the pool drains and releases the group.
+  // The session drops late replies.
   pool.catch((error: unknown) => {
     console.debug("[evtx] A previous-period comparison read ended in an error:", error);
   });

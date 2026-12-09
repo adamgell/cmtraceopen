@@ -48,7 +48,7 @@ export interface PriorWindow {
   /** Inclusive epoch-millisecond bounds. */
   fromMs: number;
   toMs: number;
-  /** The same bounds as ISO 8601 UTC, ready for `TimeWindow::Between`. */
+  /** ISO 8601 UTC query bounds. The upper bound includes the last 100 ns tick. */
   from: string;
   to: string;
 }
@@ -98,14 +98,6 @@ export function computePriorWindow(window: EvtxTimeWindow, anchorEpoch: number):
     };
   }
   const fromMs = anchorEpoch - 2 * lengthMs;
-  // Whole-millisecond bounds, with a known hole. The service compares @SystemTime at (inferred, not
-  // yet verified on Windows) 100 ns resolution, while the native parser truncates an event's time
-  // to whole milliseconds. An event stamped strictly between this bound and `anchor - length`, for
-  // example 11:59:59.9995 against a bound of 11:59:59.999, is excluded by the inclusive `to` sent
-  // to the service, and its truncated epoch puts it before the current window, so on a live source
-  // it can fall in neither period. The sliver is under one millisecond wide. Closing it means
-  // sending a seven-digit bound (...9999999Z) once the Windows lab has confirmed the service
-  // accepts one; until then a test pins the millisecond form.
   const toMs = anchorEpoch - lengthMs - 1;
   if (
     !Number.isSafeInteger(anchorEpoch) ||
@@ -128,7 +120,9 @@ export function computePriorWindow(window: EvtxTimeWindow, anchorEpoch: number):
       fromMs,
       toMs,
       from: new Date(fromMs).toISOString(),
-      to: new Date(toMs).toISOString(),
+      // Windows accepts seven fractional digits. Include all ticks that the
+      // viewer assigns to the final millisecond, before the current period starts.
+      to: new Date(toMs).toISOString().replace(/Z$/, "9999Z"),
     },
   };
 }
@@ -615,9 +609,8 @@ export function limitGapLines(lines: readonly string[]): string[] {
  * turn in the pool, or behind a slow session, began later; the service also evaluates a window at
  * some point after the invoke that this side does not observe. Either way the first part of the
  * comparison's current period may not be in what the channel loaded. Under this share that band is
- * a documented tolerance, in the same spirit as the sub-millisecond sliver at the previous period's
- * end: real, small, and not worth a gap on every comparison. Above it the band is stated. Recorded
- * for Adam as a policy choice (1% of the window).
+ * a documented tolerance. Above it the band is stated. Recorded for Adam as a policy choice
+ * (1% of the window).
  */
 const MAX_UNREPORTED_START_BAND_SHARE = 0.01;
 

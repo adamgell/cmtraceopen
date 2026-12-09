@@ -61,7 +61,7 @@ const DAY = 24 * HOUR;
 const PRIOR_FROM = ANCHOR - 2 * DAY;
 const PRIOR_TO = ANCHOR - DAY - 1;
 const PRIOR_WINDOW_JSON =
-  '{"kind":"between","from":"2026-08-08T12:00:00.000Z","to":"2026-08-09T11:59:59.999Z"}';
+  '{"kind":"between","from":"2026-08-08T12:00:00.000Z","to":"2026-08-09T11:59:59.9999999Z"}';
 
 interface QueryArgs {
   channels: string[];
@@ -1436,6 +1436,56 @@ describe("comparing loaded files with their previous period", () => {
 });
 
 describe("a comparison is invalidated by what it compared", () => {
+  it("skips native scans when invalidated during cancellation registration", async () => {
+    let acknowledgeRegistration!: () => void;
+    const acknowledgement = new Promise<void>((resolve) => {
+      acknowledgeRegistration = resolve;
+    });
+    const bridge = invoke.getMockImplementation()!;
+    invoke.mockImplementation((name, args) =>
+      name === "evtx_register_channel_query" ? acknowledgement : bridge(name, args)
+    );
+
+    const run = startComparison();
+    const current = getComparisonState();
+    if (current.phase !== "running") throw new Error("Expected an active comparison");
+    const { requestId } = current;
+    expect(invoke).toHaveBeenCalledWith("evtx_register_channel_query", { requestId });
+    expect(comparisonQueries()).toHaveLength(0);
+
+    cancelComparison();
+    await expectReturned(run);
+    expect(invoke).not.toHaveBeenCalledWith("evtx_release_channel_query", { requestId });
+    acknowledgeRegistration();
+
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("evtx_release_channel_query", { requestId })
+    );
+    expect(comparisonQueries()).toHaveLength(0);
+    expect(cancelCalls()).not.toContain(requestId);
+    expect(getComparisonState()).toEqual({ phase: "idle" });
+  });
+
+  it("keeps the native registration through the last cancelled worker reply", async () => {
+    const run = startComparison();
+    await vi.waitFor(() => expect(comparisonQueries()).toHaveLength(2));
+    const [first, last] = comparisonQueries();
+    const { requestId } = first.args;
+
+    cancelComparison();
+    await expectReturned(run);
+    expect(cancelCalls()).toContain(requestId);
+    first.resolve(reply(0));
+    await nextTick();
+    expect(invoke).not.toHaveBeenCalledWith("evtx_release_channel_query", { requestId });
+
+    last.reject(new Error("query stopped"));
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("evtx_release_channel_query", { requestId })
+    );
+    expect(getComparisonState()).toEqual({ phase: "idle" });
+  });
+
   const changes: Array<[string, () => void | Promise<void>]> = [
     ["the source mode", () => useEvtxStore.setState({ sourceMode: "files" })],
     ["the source paths", () => useEvtxStore.setState({ sourcePaths: ["other.evtx"] })],
@@ -1659,7 +1709,7 @@ describe("the anchor of a live comparison", () => {
     JSON.stringify({
       kind: "between",
       from: iso(anchor - 2 * DAY),
-      to: iso(anchor - DAY - 1),
+      to: iso(anchor - DAY - 1).slice(0, -1) + "9999Z",
     });
 
   async function runAndSettle(nowEpoch: number) {

@@ -122,10 +122,11 @@ describe("computePriorWindow", () => {
     }
   );
 
-  it("renders both bounds as ISO 8601 UTC with milliseconds, the form the service accepts", () => {
+  it("covers every 100 ns timestamp in the final millisecond of the prior period", () => {
     const prior = priorFor("24h");
     expect(prior.from).toBe("2026-08-08T12:00:00.000Z");
-    expect(prior.to).toBe("2026-08-09T11:59:59.999Z");
+    expect(prior.to).toBe("2026-08-09T11:59:59.9999999Z");
+    expect(Date.parse(prior.to)).toBe(prior.toMs);
   });
 
   it("agrees with the app's own current-window test at the boundary, so no instant is in both or neither", () => {
@@ -135,18 +136,6 @@ describe("computePriorWindow", () => {
       expect(isWithinTimeWindow(firstOfCurrent, window, ANCHOR)).toBe(true);
       expect(isWithinTimeWindow(prior.toMs, window, ANCHOR)).toBe(false);
     }
-  });
-
-  it("sends the previous period's end at millisecond precision, a known sub-millisecond hole", () => {
-    // The service compares at a finer resolution than a whole millisecond, so an event stamped in
-    // the last fraction of a millisecond before the current window can fall in neither period on a
-    // live source. A record's epoch is whole milliseconds, so the model cannot represent such an
-    // event in a test; what can be pinned is the bound that leaves the hole. Closing it means a
-    // seven-digit bound, to be adopted once the Windows lab confirms the service accepts one.
-    const prior = priorFor("24h");
-    expect(prior.to).toMatch(/T\d{2}:\d{2}:\d{2}\.999Z$/);
-    expect(prior.to).toHaveLength("2026-08-09T11:59:59.999Z".length);
-    expect(Date.parse(prior.to)).toBe(prior.toMs);
   });
 
   it("has no previous period for All time and says so rather than inventing one", () => {
