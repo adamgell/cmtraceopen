@@ -752,7 +752,7 @@ function isTimelineSourceMeta(value: unknown): boolean {
     typeof value.displayName === "string" &&
     typeof value.color === "string" &&
     isFiniteCommandNumber(value.entryCount) &&
-    (value.firewallExcluded == null || isNonNegativeCommandCount(value.firewallExcluded))
+    (value.timestampExcluded == null || isNonNegativeCommandCount(value.timestampExcluded))
   );
 }
 

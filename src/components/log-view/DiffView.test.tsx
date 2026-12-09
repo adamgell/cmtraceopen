@@ -74,6 +74,36 @@ describe("DiffView (LOG-017)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close diff" }));
     expect(useLogStore.getState().diffState).toBeNull();
   });
+
+  it("orders dated rows even when a yearless Syslog record separates them", () => {
+    // Use the messages from the mixed timestamp corpus in an out-of-order file.
+    const path = "mixed.log";
+    const later = { ...entry(1, "warning: retry scheduled", path), timestamp: 2 };
+    const syslog = {
+      ...entry(2, "host daemon: request complete", path),
+      timestamp: null,
+      timestampDisplay: "Jul 29 09:15:32",
+    };
+    const earlier = { ...entry(3, "service started", path), timestamp: 1 };
+    const entriesA = [later, syslog, earlier];
+    useLogStore.setState({
+      diffState: {
+        mode: "two-file",
+        sourceA: { filePath: path, label: path },
+        sourceB: { filePath: "other.log", label: "other.log" },
+        displayMode: "unified",
+        entriesA,
+        entriesB: [],
+        ...classifyEntries(entriesA, []),
+      },
+    });
+
+    render(<DiffView />);
+
+    expect(screen.getByText(earlier.message).closest("[data-index]")).toHaveAttribute("data-index", "0");
+    expect(screen.getByText(later.message).closest("[data-index]")).toHaveAttribute("data-index", "1");
+    expect(screen.getByText(syslog.timestampDisplay).closest("[data-index]")).toHaveAttribute("data-index", "2");
+  });
 });
 
 it("preserves literal firewall time in diff rows", () => {

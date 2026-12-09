@@ -161,7 +161,7 @@ pub fn build_timeline(
                         kind: TimelineSourceKind::IntuneEvents,
                         path: req.path.clone(),
                         entry_count: events.len() as u32,
-                        firewall_excluded: None,
+                        timestamp_excluded: None,
                     });
                     ime_events.insert(idx, events);
                 }
@@ -201,7 +201,7 @@ pub fn build_timeline(
                     kind: TimelineSourceKind::LogFile { parser_kind },
                     path: req.path.clone(),
                     entry_count,
-                    firewall_excluded: excluded,
+                    timestamp_excluded: excluded,
                 });
                 indexes.insert(idx, idx_vec);
                 runtimes.insert(
@@ -317,8 +317,12 @@ fn parse_to_index(path: &std::path::Path) -> Result<IndexedSource, anyhow::Error
     }
 
     let mut idx_vec: Vec<EntryIndex> = Vec::with_capacity(parse_result.entries.len());
+    let mut excluded = 0_u32;
     for entry in &parse_result.entries {
-        let timestamp_ms = entry.timestamp.unwrap_or(0);
+        let Some(timestamp_ms) = entry.timestamp else {
+            excluded = excluded.saturating_add(1);
+            continue;
+        };
         let byte_offset = if entry.line_number == 0 {
             0
         } else {
@@ -344,7 +348,7 @@ fn parse_to_index(path: &std::path::Path) -> Result<IndexedSource, anyhow::Error
         parser,
         entries: idx_vec,
         firewall: None,
-        excluded: None,
+        excluded: (excluded > 0).then_some(excluded),
     })
 }
 

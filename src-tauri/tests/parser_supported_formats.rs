@@ -146,15 +146,43 @@ fn text_contract_timestamped() {
     assert_eq!(result.format_detected, LogFormat::Timestamped);
     assert_eq!(result.parse_errors, 0);
     assert_eq!(result.entries.len(), 4);
-    assert!(result.entries[..3]
+    assert!(result.entries[..2]
         .iter()
         .all(|entry| entry.timestamp.is_some()));
+    let syslog = &result.entries[2];
+    assert_eq!(syslog.timestamp, None);
+    assert_eq!(syslog.timestamp_display.as_deref(), Some("Jul 29 09:15:32"));
+    assert_eq!(syslog.timezone_offset, None);
+    assert_eq!(syslog.message, "host daemon: request complete");
     assert!(result.entries[3].timestamp.is_none());
     assert_eq!(
         result.entries[3].timestamp_display.as_deref(),
         Some("09:15:33.250")
     );
     assert_eq!(result.entries[1].severity, Severity::Warning);
+}
+
+#[test]
+fn yearless_syslog_never_matches_an_absolute_time_filter() {
+    use app_lib::commands::filter::{apply_filter, FilterClause, FilterField, FilterOp};
+
+    let (result, _) = parse_fixture("timestamped/clean/mixed.log");
+    let syslog = result.entries[2].clone();
+    assert_eq!(syslog.timestamp, None);
+    let mut epoch = syslog.clone();
+    epoch.id += 1;
+    epoch.timestamp = Some(0);
+    let epoch_id = epoch.id;
+    let filtered = apply_filter(
+        vec![syslog, epoch],
+        vec![FilterClause {
+            field: FilterField::Timestamp,
+            op: FilterOp::Equals,
+            value: "0".into(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(filtered, vec![epoch_id]);
 }
 
 #[test]

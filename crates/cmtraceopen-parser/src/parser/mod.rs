@@ -93,6 +93,22 @@ pub fn annotate_error_code_spans(entries: &mut [LogEntry]) {
     }
 }
 
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn historical_wall_clocks_use_the_explicit_zones_seasonal_offsets() {
+    let zone = TimeZone::get("America/New_York").unwrap();
+    for (wall, seconds) in [
+        ("2020-01-15T12:34:56", -18_000),
+        ("2020-07-15T12:34:56", -14_400),
+    ] {
+        let wall = wall.parse::<DateTime>().unwrap();
+        assert!(
+            matches!(local_clock_offset(&zone, wall), AmbiguousOffset::Unambiguous { offset } if offset.seconds() == seconds),
+            "{wall}"
+        );
+    }
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn eastern_clock_classification_changes_only_at_the_transition_endpoint() {

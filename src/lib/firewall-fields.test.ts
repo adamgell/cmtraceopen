@@ -45,7 +45,10 @@ describe("firewall field and time contracts", () => {
     for (const query of ["8801", "SYN-TEST", "invented-marker"]) { store.setFindQuery(query); store.recomputeFindMatches(); expect(useLogStore.getState().findMatchIds).toEqual([entry.id]); }
   });
   it("keeps mixed ordinary and firewall timestamp sorting transitive across permutations", () => {
-    const ordinary = { ...firewallEntry({ id: 10, timestamp: null }), firewall: undefined };
+    const ordinary = {
+      ...firewallEntry({ id: 10, timestamp: null, timestampDisplay: "Jul 29 09:15:32" }),
+      firewall: undefined,
+    };
     const dated = { ...ordinary, id: 11, timestamp: 1 };
     const utc = firewallEntry({ id: 12, timestamp: 2 });
     const local = firewallEntry({ id: 13, timestamp: null });
@@ -58,9 +61,8 @@ describe("firewall field and time contracts", () => {
     }
     for (const permutation of permutations(rows)) {
       const sorted = [...permutation].sort(compareEntryTimes);
-      expect(sorted.map(row => row.timestamp ?? (row.firewall ? null : 0))).toEqual([-1, 0, 0, 1, 2, null]);
-      // Epoch-zero ties retain input order; no arbitrary tie-breaker is needed.
-      expect(sorted.slice(1, 3).map(row => row.id)).toEqual(permutation.filter(row => row.id === 10 || row.id === 14).map(row => row.id));
+      expect(sorted.map(row => row.timestamp)).toEqual([-1, 0, 1, 2, null, null]);
+      expect(sorted[1].id).toBe(zero.id);
     }
     for (const a of rows) for (const b of rows) for (const c of rows) {
       if (compareEntryTimes(a, b) <= 0 && compareEntryTimes(b, c) <= 0) {
@@ -68,6 +70,6 @@ describe("firewall field and time contracts", () => {
       }
     }
     expect(compareEntryTimes(ordinary, { ...dated, timestamp: -1 })).toBeGreaterThan(0);
-    expect(compareEntryTimes(ordinary, { ...dated, timestamp: 0 })).toBe(0);
+    expect(compareEntryTimes(ordinary, { ...dated, timestamp: 0 })).toBeGreaterThan(0);
   });
 });
