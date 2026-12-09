@@ -9,7 +9,8 @@
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
     bundle_from_source, correlate_origins, from_log_entry, merge, origin_sort_cmp, TimelineItem,
-    TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem, UnplacedReason,
+    TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem, MAX_TIMELINE_MESSAGE_BYTES,
+    MAX_UNPLACED_MESSAGE_PREVIEW_BYTES,
 };
 
 use super::event_node::extract_event_identity;
@@ -17,7 +18,6 @@ use super::models::{EvtxLevel, EvtxOriginKind, EvtxRecord};
 
 const MAX_TIMELINE_CORRELATION_ORIGINS: usize = 25_000;
 const TIMELINE_CORRELATION_PROJECTION_SOURCE: &str = "timeline-correlation-projection";
-pub(crate) const MAX_TIMELINE_MESSAGE_BYTES: usize = 8 * 1024;
 const MAX_TIMELINE_MESSAGE_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_SERIALIZED_TIMELINE_ITEM_BYTES: usize = 128 * 1024;
 const MAX_TIMELINE_IDENTITY_TEXT_BYTES: usize = 256;
@@ -379,10 +379,10 @@ fn from_event_with_timestamp(
     timestamp_ms: Option<i64>,
 ) -> Result<TimelineItem, Box<UnplacedItem>> {
     let Some(timestamp_ms) = timestamp_ms else {
-        return Err(Box::new(UnplacedItem {
+        return Err(Box::new(UnplacedItem::missing_timestamp(
             origin,
-            reason: UnplacedReason::MissingTimestamp,
-        }));
+            &record.message,
+        )));
     };
 
     Ok(TimelineItem {
@@ -568,8 +568,8 @@ impl PendingEvent {
     fn message(&self) -> &str {
         match &self.item {
             PendingEventItem::Placed(item) => &item.message,
-            // Unplaced events do not render a message. For missing-record identities, the stable
-            // base already includes the message digest; severity remains the final compact tie.
+            // Retaining an unplaced preview must not change origin assignment. For missing-record
+            // identities the stable base already includes the message digest.
             PendingEventItem::Unplaced(_) => "",
         }
     }
@@ -598,6 +598,7 @@ pub(crate) struct TimelineBuilder {
     bounded_projection_item_count: usize,
     message_preview_byte_limit: usize,
     retained_message_preview_bytes: usize,
+    unplaced_message_bytes_remaining: usize,
     projected_message_count: usize,
     projected_message_original_bytes: usize,
     projected_message_bytes: usize,
@@ -615,6 +616,7 @@ impl Default for TimelineBuilder {
             bounded_projection_item_count: 0,
             message_preview_byte_limit: MAX_TIMELINE_MESSAGE_PREVIEW_BYTES,
             retained_message_preview_bytes: 0,
+            unplaced_message_bytes_remaining: MAX_UNPLACED_MESSAGE_PREVIEW_BYTES,
             projected_message_count: 0,
             projected_message_original_bytes: 0,
             projected_message_bytes: 0,
@@ -624,14 +626,11 @@ impl Default for TimelineBuilder {
 
 impl TimelineBuilder {
     fn retain_or_project_message(&mut self, item: &mut TimelineItem, original_message: &str) {
-        if self
+        let next = self
             .retained_message_preview_bytes
-            .saturating_add(item.message.len())
-            <= self.message_preview_byte_limit
-        {
-            self.retained_message_preview_bytes = self
-                .retained_message_preview_bytes
-                .saturating_add(item.message.len());
+            .saturating_add(item.message.len());
+        if next <= self.message_preview_byte_limit {
+            self.retained_message_preview_bytes = next;
             return;
         }
         let projected = format!(
@@ -658,9 +657,12 @@ impl TimelineBuilder {
                 self.log_placed.push(item);
             }
             Err(mut item) => {
-                if compact_unplaced_item(&mut item) {
+                if compact_unplaced_item(&mut item)
+                    || entry.message.len() > MAX_TIMELINE_MESSAGE_BYTES
+                {
                     self.bounded_projection_item_count += 1;
                 }
+                item.retain_message_preview(&mut self.unplaced_message_bytes_remaining);
                 self.unplaced_count += 1;
                 self.log_unplaced.push(*item);
             }
@@ -693,9 +695,10 @@ impl TimelineBuilder {
             }
             Err(mut item) => {
                 let item_was_compacted = compact_unplaced_item(&mut item);
-                if origin_was_compacted || item_was_compacted {
+                if origin_was_compacted || message_was_compacted || item_was_compacted {
                     self.bounded_projection_item_count += 1;
                 }
+                item.retain_message_preview(&mut self.unplaced_message_bytes_remaining);
                 self.unplaced_count += 1;
                 PendingEventItem::Unplaced(*item)
             }
@@ -970,7 +973,7 @@ mod tests {
         assert_eq!(timeline.unplaced.len(), 1);
         assert_eq!(
             timeline.unplaced[0].reason,
-            UnplacedReason::MissingTimestamp
+            cmtraceopen_parser::unified_timeline::UnplacedReason::MissingTimestamp
         );
     }
 
@@ -1259,6 +1262,35 @@ mod tests {
         assert_eq!(projection.relevant_origin_count, 0);
         assert_eq!(projection.origins.len(), 0);
         assert_eq!(projection.omitted_origin_count(), 0);
+    }
+
+    #[test]
+    fn unplaced_message_retention_keeps_origins_without_using_the_placed_budget() {
+        let mut builder = TimelineBuilder::default();
+        let message = "x".repeat(MAX_TIMELINE_MESSAGE_BYTES);
+        let retained = MAX_UNPLACED_MESSAGE_PREVIEW_BYTES / MAX_TIMELINE_MESSAGE_BYTES;
+        for row in 0..=retained {
+            builder.push_log_entry(&LogEntry {
+                id: row as u64,
+                line_number: row as u32 + 1,
+                message: message.clone(),
+                file_path: "synthetic.log".into(),
+                ..Default::default()
+            });
+        }
+        assert_eq!(builder.unplaced_message_bytes_remaining, 0);
+        assert_eq!(builder.retained_message_preview_bytes, 0);
+
+        let timeline = builder.finish();
+        assert_eq!(timeline.unplaced.len(), retained + 1);
+        assert_eq!(
+            timeline
+                .unplaced
+                .iter()
+                .filter(|item| item.message.is_some())
+                .count(),
+            retained
+        );
     }
 
     #[test]

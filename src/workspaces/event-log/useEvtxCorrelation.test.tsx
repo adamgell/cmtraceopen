@@ -143,7 +143,7 @@ class FakeSession {
       items: slice,
       unplacedPreview: Array.from({ length: this.options.unplacedCount ?? 0 }, (_, i) => ({
         origin: itemAt(10_000 + i).origin,
-        reason: "missingTimestamp" as const,
+        message: "", reason: "missingTimestamp" as const,
       })),
       edgesPreview: offset === 0 ? this.edges.slice(0, this.previewEdges) : [],
       coverageGapsPreview: offset === 0 ? (this.options.gaps ?? []) : [],

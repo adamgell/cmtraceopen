@@ -31,7 +31,7 @@ const FILE = "C:\\Logs\\IntuneManagementExtension.log";
 
 function logItem(n: number, file = FILE): UnplacedItem {
   return {
-    reason: "missingTimestamp",
+    message: "", reason: "missingTimestamp",
     origin: {
       kind: "log",
       file,
@@ -47,7 +47,7 @@ function logItem(n: number, file = FILE): UnplacedItem {
 
 function eventItem(n: number): UnplacedItem {
   return {
-    reason: "missingTimestamp",
+    message: "", reason: "missingTimestamp",
     origin: {
       kind: "event",
       stableId: `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`,
@@ -122,6 +122,21 @@ afterEach(() => {
 });
 
 describe("what it shows", () => {
+  it("shows available messages and counts message previews omitted by the limit", async () => {
+    const event = { ...eventItem(1), message: "The untimed event reported a recovery." };
+    const log = { ...logItem(7), message: "A log line with no timestamp." };
+    const omitted = { ...logItem(9), message: null };
+    mount({ list: { items: [event, log, omitted], total: 3 } });
+
+    expect(screen.getByText(event.message)).toBeVisible();
+    expect(screen.getByText(log.message)).toBeVisible();
+    expect(screen.getByText("1 shown entry has a message preview omitted by the limit.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await waitFor(() => expect(vi.mocked(writeText)).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(writeText).mock.calls[0]?.[0]).not.toContain(event.message);
+    expect(vi.mocked(writeText).mock.calls[0]?.[0]).not.toContain(log.message);
+  });
+
   it("selects the single loaded archive log row with the same origin", () => {
     const file = "C:\\Logs\\sample.zip::logs/Client.log";
     const archive = {

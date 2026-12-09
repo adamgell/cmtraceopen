@@ -37,6 +37,7 @@ import {
   openAtLineAvailability,
   unplacedCopyText,
   unplacedHeader,
+  unplacedMessageNotice,
   unplacedOmittedNotice,
   type UnplacedListInput,
   type UnplacedRow,
@@ -131,6 +132,7 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
   };
 
   const omitted = unplacedOmittedNotice(view);
+  const missingMessages = unplacedMessageNotice(view);
   const buttonFont = { fontSize: `${sizes.lane}px` };
   return (
     <section
@@ -215,6 +217,11 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
                   {OPEN_IN_LOG_VIEWER_LABEL}
                 </Button>
               )}
+              {row.message && (
+                <span style={{ flexBasis: "100%", color: cardSecondary, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                  {row.message}
+                </span>
+              )}
             </li>
           );
         })}
@@ -223,6 +230,9 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
         <div data-testid="unplaced-omitted" style={{ fontSize: `${sizes.lane}px`, color: tokens.colorNeutralForeground2 }}>
           {omitted}
         </div>
+      )}
+      {missingMessages !== null && (
+        <div style={{ fontSize: `${sizes.label}px`, color: cardSecondary }}>{missingMessages}</div>
       )}
     </section>
   );

@@ -9,6 +9,8 @@
 import type { LogEntry, LogSource, PlatformKind } from "../../types/log";
 import type { SourceOpenMode } from "../../lib/tab-snapshot-cache";
 
+const MAX_TIMELINE_MESSAGE_BYTES = 8 * 1024;
+
 function logEntryBelongsToSource(
   entry: LogEntry,
   source: LogSource | null,
@@ -105,6 +107,8 @@ export interface TimelineItem {
 export interface UnplacedItem {
   origin: TimelineOrigin;
   reason: "missingTimestamp";
+  /** A bounded message preview, or null when the preview budget omitted it. */
+  message: string | null;
 }
 
 export type TimelineCorrelationKeyKind =
@@ -423,11 +427,19 @@ function decodeTimelineItem(value: unknown, path: string): TimelineItem {
 
 function decodeUnplacedItem(value: unknown, path: string): UnplacedItem {
   const item = timelineRecord(value, path);
+  const message = item.message === null ? null : timelineString(item.message, `${path}.message`);
+  if (
+    message !== null &&
+    (message.length > MAX_TIMELINE_MESSAGE_BYTES || new TextEncoder().encode(message).length > MAX_TIMELINE_MESSAGE_BYTES)
+  ) {
+    throw new Error(`Invalid timeline: ${path}.message exceeds the 8 KiB preview limit.`);
+  }
   return {
     origin: decodeTimelineOrigin(item.origin, `${path}.origin`),
     reason: timelineEnum(item.reason, `${path}.reason`, [
       "missingTimestamp",
     ] as const),
+    message,
   };
 }
 

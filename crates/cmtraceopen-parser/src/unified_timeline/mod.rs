@@ -148,6 +148,9 @@ pub enum TimelineOrigin {
     },
 }
 
+pub const MAX_TIMELINE_MESSAGE_BYTES: usize = 8 * 1024;
+pub const MAX_UNPLACED_MESSAGE_PREVIEW_BYTES: usize = 512 * 1024;
+
 /// One placed item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,6 +176,40 @@ pub struct UnplacedItem {
     pub origin: TimelineOrigin,
     /// Why it has no position.
     pub reason: UnplacedReason,
+    /// A bounded message preview, or `None` when the preview budget omitted it.
+    pub message: Option<String>,
+}
+
+impl UnplacedItem {
+    pub fn missing_timestamp(origin: TimelineOrigin, message: &str) -> Self {
+        let message = if message.len() > MAX_TIMELINE_MESSAGE_BYTES {
+            const ELLIPSIS: &str = "…";
+            let mut end = MAX_TIMELINE_MESSAGE_BYTES - ELLIPSIS.len();
+            while !message.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}{ELLIPSIS}", &message[..end])
+        } else {
+            message.to_owned()
+        };
+        Self {
+            origin,
+            reason: UnplacedReason::MissingTimestamp,
+            message: Some(message),
+        }
+    }
+
+    /// Charges a retained preview to the caller's budget without dropping its origin.
+    pub fn retain_message_preview(&mut self, remaining_bytes: &mut usize) {
+        let Some(message) = self.message.as_ref() else {
+            return;
+        };
+        if message.len() <= MAX_TIMELINE_MESSAGE_BYTES && message.len() <= *remaining_bytes {
+            *remaining_bytes -= message.len();
+        } else {
+            self.message = None;
+        }
+    }
 }
 
 /// Why an item has no position on the timeline.
@@ -1245,10 +1282,10 @@ pub fn from_log_entry(entry: &LogEntry) -> Result<TimelineItem, Box<UnplacedItem
             message: entry.message.clone(),
             origin,
         }),
-        None => Err(Box::new(UnplacedItem {
+        None => Err(Box::new(UnplacedItem::missing_timestamp(
             origin,
-            reason: UnplacedReason::MissingTimestamp,
-        })),
+            &entry.message,
+        ))),
     }
 }
 
@@ -1256,10 +1293,17 @@ pub fn from_log_entry(entry: &LogEntry) -> Result<TimelineItem, Box<UnplacedItem
 pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry]) {
     let mut placed = std::mem::take(&mut timeline.items);
     let mut unplaced = std::mem::take(&mut timeline.unplaced);
+    let mut remaining_message_bytes = MAX_UNPLACED_MESSAGE_PREVIEW_BYTES;
+    for item in &mut unplaced {
+        item.retain_message_preview(&mut remaining_message_bytes);
+    }
     for entry in entries {
         match from_log_entry(entry) {
             Ok(item) => placed.push(item),
-            Err(item) => unplaced.push(*item),
+            Err(mut item) => {
+                item.retain_message_preview(&mut remaining_message_bytes);
+                unplaced.push(*item);
+            }
         }
     }
     *timeline = merge(placed, unplaced);
@@ -1558,7 +1602,7 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
 /// Merges already-converted items into one chronological timeline.
 ///
 /// Equal timestamps use deterministic source and row identity ordering, so channel completion
-/// order and append history cannot change the merged result.
+/// order and append history cannot change the order of the merged entries.
 pub fn merge(
     placed: impl IntoIterator<Item = TimelineItem>,
     unplaced: impl IntoIterator<Item = UnplacedItem>,
@@ -1577,7 +1621,14 @@ pub fn merge(
             .cmp(&right.timestamp_ms)
             .then_with(|| origin_sort_cmp(&left.origin, &right.origin))
     });
-    let mut unplaced: Vec<UnplacedItem> = unplaced.into_iter().collect();
+    let mut remaining_message_bytes = MAX_UNPLACED_MESSAGE_PREVIEW_BYTES;
+    let mut unplaced: Vec<UnplacedItem> = unplaced
+        .into_iter()
+        .map(|mut item| {
+            item.retain_message_preview(&mut remaining_message_bytes);
+            item
+        })
+        .collect();
     unplaced.sort_by(|left, right| origin_sort_cmp(&left.origin, &right.origin));
     UnifiedTimeline {
         items,
@@ -1597,6 +1648,47 @@ pub fn from_log_entries(entries: &[LogEntry]) -> UnifiedTimeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unplaced_text_log_previews_stay_bounded_across_build_and_append() {
+        let message = "x".repeat(MAX_TIMELINE_MESSAGE_BYTES);
+        let entries = vec![log_entry(None, &message, Severity::Info); 65];
+        let mut timeline = from_log_entries(&entries);
+        assert_eq!(timeline.unplaced.len(), entries.len());
+        assert_eq!(
+            timeline
+                .unplaced
+                .iter()
+                .filter(|item| item.message.is_some())
+                .count(),
+            64
+        );
+
+        append(&mut timeline, &entries);
+        assert_eq!(timeline.unplaced.len(), 2 * entries.len());
+        assert_eq!(
+            timeline
+                .unplaced
+                .iter()
+                .filter(|item| item.message.is_some())
+                .count(),
+            64
+        );
+
+        let converted = entries
+            .iter()
+            .map(|entry| *from_log_entry(entry).unwrap_err());
+        let merged = merge(Vec::new(), converted);
+        assert_eq!(merged.unplaced.len(), entries.len());
+        assert_eq!(
+            merged
+                .unplaced
+                .iter()
+                .filter(|item| item.message.is_some())
+                .count(),
+            64
+        );
+    }
 
     fn log_entry(timestamp: Option<i64>, message: &str, severity: Severity) -> LogEntry {
         LogEntry {
