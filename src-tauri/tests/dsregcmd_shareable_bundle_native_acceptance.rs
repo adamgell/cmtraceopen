@@ -1,398 +1,459 @@
-//! Native acceptance for the dsregcmd shareable-bundle hand-off (issue #628).
+//! Acceptance for the DsRegCmd shareable bundle from issue #628.
 //!
-//! This drives the *real* commands on a live Windows host: `capture_dsregcmd`
-//! shells out to `dsregcmd.exe /status` and stages a capture bundle, and
-//! `export_dsregcmd_shareable_bundle` projects it. Nothing here is synthetic, so
-//! it is excluded from the ordinary test run and invoked explicitly:
-//!
-//! ```text
-//! cargo test --locked \
-//!   -p cmtrace-open \
-//!   --test dsregcmd_shareable_bundle_native_acceptance \
-//!   -- --ignored --nocapture
-//! ```
-//!
-//! It is `#[ignore]`d rather than `#[cfg]`d out because a skipped acceptance is
-//! indistinguishable from a passing one. Invoked explicitly it takes a live
-//! capture or fails: a host with no `dsregcmd.exe`, or a capture that does not
-//! analyze, is an error rather than a silent pass.
-//!
-//! ## What it prints
-//!
-//! Counts, hashes and booleans only. The values it counts — the on-premises
-//! domain, any tenant id, the device id, the thumbprint and the user identity —
-//! are never printed, so the output can be attached to a pull request. Where a
-//! value has to be reported it is reported as a SHA-256 prefix.
-//!
-//! ## Definitions
-//!
-//! Occurrences are counted in **decoded semantic values**, not in serialized
-//! bytes: a JSON artifact is parsed and each string value counted, so an escaped
-//! `\\t` or `\\u0009` cannot hide a domain from the count or inflate it. The
-//! domain-qualified account occurrence is the `DOMAIN\account` pair, which is the
-//! shape a real event log carries in its message text.
+//! The ignored test captures, exports, and reopens a bundle through the
+//! desktop commands on an identity-bearing Windows lab host. Run it with
+//! cargo test --locked -p cmtrace-open --test dsregcmd_shareable_bundle_native_acceptance
+//! and pass --ignored --nocapture to the test harness.
+//! The report contains only fixed labels, counts, and booleans.
 
-#![cfg(all(feature = "dsregcmd", target_os = "windows"))]
-
-use app_lib::commands::dsregcmd::{capture_dsregcmd, export_dsregcmd_shareable_bundle};
-use cmtraceopen_parser::dsregcmd::{analyze_text_with_evidence, DsregcmdBundleEvidence};
-use sha2::{Digest, Sha256};
-use std::fs;
-use std::path::Path;
-
-/// A short, non-reversible label for a value the report may mention.
-fn digest(value: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(value.as_bytes());
-    let finished = hasher.finalize();
-    finished[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+#[cfg(not(all(feature = "dsregcmd", target_os = "windows")))]
+#[test]
+#[ignore = "requires Windows and the dsregcmd feature"]
+fn dsregcmd_shareable_bundle_native_acceptance() {
+    panic!("Native DsRegCmd acceptance requires Windows and the dsregcmd feature");
 }
 
-/// Decode an artifact the way the lane's reader does: UTF-16LE when it is
-/// marked as such, UTF-8 otherwise.
-fn decode(bytes: &[u8]) -> String {
-    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let units: Vec<u16> = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(bytes).to_string()
+#[cfg(all(feature = "dsregcmd", target_os = "windows"))]
+mod windows {
+    use app_lib::commands::dsregcmd::{
+        analyze_dsregcmd, capture_dsregcmd, export_dsregcmd_shareable_bundle, load_dsregcmd_source,
+        DsregcmdPathSourceKind,
+    };
+    use cmtraceopen_parser::dsregcmd::DsregcmdAnalysisResult;
+    use cmtraceopen_parser::intune::apps::windows::common::split_leading_token;
+    use cmtraceopen_parser::intune::apps::windows::ime::models::EventLogAnalysis;
+    use serde_json::Value;
+    use std::fs;
+    use std::path::Path;
+
+    fn decode(bytes: &[u8]) -> String {
+        if bytes.starts_with(&[0xff, 0xfe]) {
+            return encoding_rs::UTF_16LE.decode(bytes).0.into_owned();
+        }
+        if bytes.starts_with(&[0xfe, 0xff]) {
+            return encoding_rs::UTF_16BE.decode(bytes).0.into_owned();
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(value) => value.to_owned(),
+            Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
+        }
     }
-}
 
-/// Every text artifact under `root`, as (bundle-relative path, decoded text).
-fn read_artifacts(root: &Path) -> Vec<(String, String)> {
-    let mut files = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&current) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                if let Ok(bytes) = fs::read(&path) {
+    fn read_artifacts(root: &Path) -> Vec<(String, String)> {
+        let mut files = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(directory) = stack.pop() {
+            let entries =
+                fs::read_dir(directory).unwrap_or_else(|_| panic!("read bundle directory"));
+            for entry in entries {
+                let entry = entry.unwrap_or_else(|_| panic!("read bundle entry"));
+                let attributes = entry
+                    .metadata()
+                    .unwrap_or_else(|_| panic!("read bundle entry metadata"));
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                assert_eq!(
+                    attributes.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+                    0,
+                    "bundle entry is a reparse point",
+                );
+                let path = entry.path();
+                if attributes.is_dir() {
+                    stack.push(path);
+                } else {
+                    assert!(attributes.is_file(), "bundle entry is not a regular file");
                     let relative = path
                         .strip_prefix(root)
-                        .map(|value| value.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_default();
+                        .expect("bundle entry relative path")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let bytes = fs::read(path).unwrap_or_else(|_| panic!("read bundle artifact"));
                     files.push((relative, decode(&bytes)));
                 }
             }
         }
+        files.sort();
+        files
     }
-    files.sort();
-    files
-}
 
-fn is_json(relative_path: &str) -> bool {
-    relative_path
-        .rsplit_once('.')
-        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("json"))
-}
-
-/// The values a reader of this artifact would see, with JSON decoded.
-///
-/// A JSON artifact that no longer parses yields its raw text and a marker, so
-/// the caller can assert validity separately rather than silently counting
-/// bytes.
-fn decoded_values(relative_path: &str, text: &str) -> (Vec<String>, bool) {
-    if !is_json(relative_path) {
-        return (vec![text.to_string()], true);
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return (vec![text.to_string()], false);
-    };
-
-    fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
+    fn collect_json_strings(value: &Value, out: &mut Vec<String>) {
         match value {
-            serde_json::Value::String(text) => out.push(text.clone()),
-            serde_json::Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
-            serde_json::Value::Object(members) => {
-                members.values().for_each(|member| collect(member, out))
-            }
-            serde_json::Value::Number(_) | serde_json::Value::Bool(_) | serde_json::Value::Null => {
-            }
+            Value::String(text) => out.push(text.clone()),
+            Value::Array(items) => items
+                .iter()
+                .for_each(|item| collect_json_strings(item, out)),
+            Value::Object(members) => members
+                .values()
+                .for_each(|member| collect_json_strings(member, out)),
+            Value::Number(_) | Value::Bool(_) | Value::Null => {}
         }
     }
 
-    let mut values = Vec::new();
-    collect(&value, &mut values);
-    (values, true)
-}
-
-fn occurrences(haystack: &str, needle: &str) -> usize {
-    if needle.is_empty() {
-        return 0;
+    fn decoded_values(path: &str, text: &str) -> Vec<String> {
+        let is_json = path
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("json"));
+        if !is_json {
+            return vec![text.to_owned()];
+        }
+        let value = serde_json::from_str(text).unwrap_or_else(|_| panic!("bundle JSON is invalid"));
+        let mut values = Vec::new();
+        collect_json_strings(&value, &mut values);
+        values
     }
-    haystack.matches(needle).count()
-}
 
-/// The label/value pairs a live capture reports for the identity classes this
-/// hand-off masks, keeping only the ones this host actually carries.
-fn captured_identity_values(status: &str) -> Vec<(String, String)> {
-    const LABELS: &[&str] = &[
-        "TenantId",
-        "TenantName",
-        "DomainName",
-        "DeviceId",
-        "Thumbprint",
-        "User Identity",
-        "MdmUrl",
-        "AzureAdPrtAuthority",
-    ];
+    fn occurrences(haystack: &str, needle: &str) -> usize {
+        if needle.is_empty() {
+            return 0;
+        }
+        haystack
+            .to_lowercase()
+            .matches(&needle.to_lowercase())
+            .count()
+    }
 
-    let mut found = Vec::new();
-    for line in status.lines() {
-        let Some((label, value)) = line.split_once(':') else {
-            continue;
+    fn count_values(values: &[String], needle: &str) -> usize {
+        values.iter().map(|value| occurrences(value, needle)).sum()
+    }
+
+    fn account_replacement_count(message: &str) -> usize {
+        message
+            .match_indices('[')
+            .filter_map(|(start, _)| split_leading_token(&message[start..]))
+            .filter(|(token, _)| token.starts_with("[tenant:") || token.starts_with("[account:"))
+            .count()
+    }
+
+    fn event_log_artifact(artifacts: &[(String, String)]) -> EventLogAnalysis {
+        let (_, text) = artifacts
+            .iter()
+            .find(|(path, _)| path == "evidence/event-logs/dsregcmd-events.json")
+            .expect("the domain-joined bundle carries event logs");
+        serde_json::from_str(text).unwrap_or_else(|_| panic!("event log evidence is invalid"))
+    }
+
+    /// Status labels that the projection classifies as identities.
+    fn captured_identity_values(status: &str) -> Vec<(&'static str, String)> {
+        const LABELS: &[&str] = &[
+            "TenantId",
+            "TenantName",
+            "DomainName",
+            "DeviceId",
+            "Thumbprint",
+            "User Identity",
+        ];
+        let mut found: Vec<(&str, String)> = Vec::new();
+        for (label, value) in status.lines().filter_map(|line| line.split_once(':')) {
+            let Some(label) = LABELS
+                .iter()
+                .copied()
+                .find(|expected| expected.eq_ignore_ascii_case(label.trim()))
+            else {
+                continue;
+            };
+            let value = value.trim();
+            if value.len() < 4 || matches!(value, "(missing)" | "(none)" | "(unknown)" | "(no UPN)")
+            {
+                continue;
+            }
+            if !found
+                .iter()
+                .any(|(seen_label, seen)| *seen_label == label && seen.eq_ignore_ascii_case(value))
+            {
+                found.push((label, value.to_owned()));
+            }
+        }
+        found
+    }
+
+    fn reopen_analysis(bundle_path: String) -> DsregcmdAnalysisResult {
+        let source = load_dsregcmd_source(DsregcmdPathSourceKind::Folder, bundle_path)
+            .unwrap_or_else(|_| panic!("reopen DsRegCmd bundle"));
+        assert!(
+            source.bundle_path.is_some(),
+            "reopen must retain the evidence root"
+        );
+        tauri::async_runtime::block_on(analyze_dsregcmd(source.input, source.bundle_path))
+            .unwrap_or_else(|_| panic!("analyze reopened DsRegCmd bundle"))
+    }
+
+    fn diagnostic_ids(analysis: &DsregcmdAnalysisResult) -> Vec<&str> {
+        let mut ids: Vec<_> = analysis
+            .diagnostics
+            .iter()
+            .map(|issue| issue.id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn evidence_coverage(analysis: &DsregcmdAnalysisResult) -> [bool; 6] {
+        [
+            analysis.os_version.is_some(),
+            analysis.proxy_evidence.is_some(),
+            analysis.enrollment_evidence.is_some(),
+            analysis.active_evidence.is_some(),
+            analysis.scheduled_task_evidence.is_some(),
+            analysis.event_log_analysis.is_some(),
+        ]
+    }
+
+    #[test]
+    fn acceptance_counts_recognized_identities_case_insensitively() {
+        assert_eq!(occurrences("Fixture, FIXTURE, fixture", "Fixture"), 3);
+        assert_eq!(occurrences("Échantillon", "échantillon"), 1);
+        assert_eq!(occurrences("Fixture", ""), 0);
+    }
+
+    #[test]
+    fn acceptance_decodes_the_supported_artifact_encodings() {
+        assert_eq!(decode(&[0xfe, 0xff, 0, b'A', 0, b'B']), "AB");
+        assert_eq!(decode(&[0xff, 0xfe, b'A', 0, b'B', 0]), "AB");
+        assert_eq!(decode(b"fixture \x80"), "fixture €");
+    }
+
+    #[test]
+    fn acceptance_does_not_classify_an_entire_service_endpoint() {
+        let identities = captured_identity_values(concat!(
+            "TenantId : fixture-tenant\n",
+            "MdmUrl : https://fixture.invalid/service\n",
+            "AzureAdPrtAuthority : https://fixture.invalid/fixture-tenant\n",
+            "User Identity : user@fixture.invalid\n",
+        ));
+        assert_eq!(
+            identities
+                .iter()
+                .map(|(label, _)| *label)
+                .collect::<Vec<_>>(),
+            ["TenantId", "User Identity"],
+        );
+    }
+
+    #[test]
+    fn acceptance_distinguishes_replacement_from_dropped_event_text() {
+        assert_eq!(account_replacement_count(""), 0);
+        assert_eq!(account_replacement_count("record [tenant:incomplete]"), 0);
+        assert_eq!(
+            account_replacement_count(
+                "record [tenant:1234567890abcdef]\\[account:fedcba0987654321]"
+            ),
+            2,
+        );
+    }
+
+    #[test]
+    fn acceptance_counts_the_original_event_message() {
+        use cmtraceopen_parser::intune::apps::windows::ime::models::{
+            EventLogAnalysisSource, EventLogChannel, EventLogEntry, EventLogSeverity,
         };
-        let label = label.trim();
-        let value = value.trim();
-        if value.len() >= 4
-            && LABELS.contains(&label)
-            && !found.iter().any(|(seen, _)| seen == label)
-        {
-            found.push((label.to_string(), value.to_string()));
-        }
+        let log = EventLogAnalysis {
+            source_kind: EventLogAnalysisSource::Live,
+            entries: vec![EventLogEntry {
+                id: 1,
+                channel: EventLogChannel::AadOperational,
+                channel_display: "AAD Operational".into(),
+                provider: "Synthetic".into(),
+                event_id: 1103,
+                severity: EventLogSeverity::Information,
+                timestamp: "2026-08-26T09:15:00Z".into(),
+                computer: None,
+                message: "record FIXTURE\\account".into(),
+                correlation_activity_id: None,
+                source_file: "synthetic.evtx".into(),
+            }],
+            ..Default::default()
+        };
+        let artifacts = vec![(
+            "evidence/event-logs/dsregcmd-events.json".into(),
+            serde_json::to_string(&log).expect("serialize synthetic event log"),
+        )];
+        let decoded = event_log_artifact(&artifacts);
+        assert_eq!(occurrences(&decoded.entries[0].message, "fixture\\"), 1);
     }
-    found
-}
 
-/// The status text a bundle carries, which is what re-opening it analyzes.
-fn status_text(artifacts: &[(String, String)]) -> Option<String> {
-    artifacts
-        .iter()
-        .find(|(path, _)| path.ends_with("command-output/dsregcmd-status.txt"))
-        .or_else(|| {
-            artifacts
+    #[test]
+    fn acceptance_reopens_status_and_scheduled_task_evidence() {
+        let bundle =
+            tempfile::tempdir().unwrap_or_else(|_| panic!("create synthetic bundle directory"));
+        let root = bundle.path();
+        fs::write(root.join("manifest.json"), "{}").expect("synthetic manifest");
+        fs::write(
+            root.join("dsregcmd-status.txt"),
+            "\n AzureAdJoined : NO\n DomainJoined : NO\n",
+        )
+        .expect("synthetic status");
+        let folder = root.join("evidence/scheduled-tasks");
+        fs::create_dir_all(&folder).expect("synthetic scheduled task folder");
+        fs::write(
+            folder.join("enterprise-mgmt-tasks.json"),
+            r#"{"enterpriseMgmtGuids":[]}"#,
+        )
+        .expect("synthetic scheduled task evidence");
+
+        let result = reopen_analysis(root.to_string_lossy().into_owned());
+        assert_eq!(
+            evidence_coverage(&result),
+            [false, false, false, false, true, false]
+        );
+        assert!(!diagnostic_ids(&result).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a live Windows dsregcmd capture"]
+    fn dsregcmd_shareable_bundle_native_acceptance() {
+        let capture = tauri::async_runtime::block_on(capture_dsregcmd())
+            .unwrap_or_else(|_| panic!("the live DsRegCmd capture must succeed"));
+        let bundle_path = capture
+            .bundle_path
+            .expect("a successful capture stages a bundle");
+        let raw = read_artifacts(Path::new(&bundle_path));
+        let raw_values: Vec<_> = raw
+            .iter()
+            .flat_map(|(path, text)| decoded_values(path, text))
+            .collect();
+        let identities = captured_identity_values(&capture.input);
+        assert!(
+            !identities.is_empty(),
+            "this lab capture carries no eligible identities"
+        );
+
+        let destination =
+            tempfile::tempdir().unwrap_or_else(|_| panic!("create temporary export destination"));
+        let projected = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
+            bundle_path.clone(),
+            destination.path().to_string_lossy().into_owned(),
+        ))
+        .unwrap_or_else(|_| panic!("the shareable export must succeed"));
+        let exported = read_artifacts(Path::new(&projected.bundle_path));
+        let exported_values: Vec<_> = exported
+            .iter()
+            .flat_map(|(path, text)| decoded_values(path, text))
+            .collect();
+
+        println!("RAW_FILE_COUNT={}", raw.len());
+        println!("PROJECTED_FILE_COUNT={}", exported.len());
+        assert_eq!(
+            exported.len(),
+            projected.artifact_count,
+            "export count differs from disk"
+        );
+        assert!(
+            raw.iter()
+                .map(|(path, _)| path)
+                .eq(exported.iter().map(|(path, _)| path)),
+            "the hand-off changed its artifact inventory",
+        );
+        assert!(exported
+            .iter()
+            .any(|(path, _)| path.starts_with("evidence/registry/")));
+
+        for (label, value) in &identities {
+            let raw_hits = count_values(&raw_values, value);
+            let exported_hits = count_values(&exported_values, value);
+            println!("IDENTITY_OCCURRENCES class={label} raw={raw_hits} projected={exported_hits}");
+            assert!(
+                raw_hits > 0,
+                "the capture does not contain the {label} specimen"
+            );
+            assert_eq!(
+                exported_hits, 0,
+                "the captured {label} survived publication"
+            );
+        }
+        assert!(
+            exported_values
                 .iter()
-                .find(|(path, _)| path.ends_with("dsregcmd-status.txt"))
-        })
-        .map(|(_, text)| text.clone())
-}
+                .all(|value| !value.contains("oversized text omitted")),
+            "a projected artifact was omitted by the size limit",
+        );
+        let working_root = std::env::temp_dir();
+        assert_eq!(
+            count_values(
+                &exported_values,
+                working_root.to_string_lossy().trim_end_matches(['\\', '/'])
+            ),
+            0,
+            "the working directory survived publication",
+        );
 
-fn diagnostic_ids(text: &str) -> Vec<String> {
-    let evaluated_at = chrono::DateTime::parse_from_rfc3339("2026-03-10T10:30:00Z")
-        .expect("fixed acceptance evaluation instant")
-        .with_timezone(&chrono::Utc);
-    analyze_text_with_evidence(text, DsregcmdBundleEvidence::default(), evaluated_at)
-        .expect("the capture analyzes")
-        .diagnostics
-        .iter()
-        .map(|issue| issue.id.clone())
-        .collect()
-}
+        let raw_analysis = reopen_analysis(bundle_path);
+        let projected_analysis = reopen_analysis(projected.bundle_path);
+        assert_eq!(
+            evidence_coverage(&raw_analysis),
+            evidence_coverage(&projected_analysis),
+            "reopened analysis lost or gained an evidence class",
+        );
+        assert_eq!(
+            raw_analysis
+                .event_log_analysis
+                .as_ref()
+                .map(|logs| logs.entries.len()),
+            projected_analysis
+                .event_log_analysis
+                .as_ref()
+                .map(|logs| logs.entries.len()),
+            "reopened analysis changed the number of event log entries",
+        );
+        let raw_findings = diagnostic_ids(&raw_analysis);
+        let projected_findings = diagnostic_ids(&projected_analysis);
+        println!("RAW_FINDING_COUNT={}", raw_findings.len());
+        println!("PROJECTED_FINDING_COUNT={}", projected_findings.len());
+        println!("FINDINGS_IDENTICAL={}", raw_findings == projected_findings);
+        assert!(
+            raw_findings == projected_findings,
+            "the reopened bundle reaches different findings",
+        );
 
-#[test]
-#[ignore = "requires a live Windows dsregcmd capture"]
-fn dsregcmd_shareable_bundle_native_acceptance() {
-    // A capture is the prerequisite. Failing here rather than returning is what
-    // makes an explicitly invoked acceptance report a result.
-    let capture = tauri::async_runtime::block_on(capture_dsregcmd())
-        .expect("the live dsregcmd capture must succeed for this acceptance to run");
-    let bundle_path = capture
-        .bundle_path
-        .clone()
-        .expect("a successful capture stages a bundle");
-
-    let raw_artifacts = read_artifacts(Path::new(&bundle_path));
-    println!("RAW_FILE_COUNT={}", raw_artifacts.len());
-
-    let identity = captured_identity_values(&capture.input);
-    println!("HOST_IDENTITY_CLASSES_PRESENT={}", identity.len());
-    for (label, value) in &identity {
-        println!("HOST_CLASS {label} digest={}", digest(value));
-    }
-
-    // The on-premises domain is the class a domain-joined-only host carries and
-    // the class the escaped-JSON defect reached.
-    let domains: Vec<&String> = identity
-        .iter()
-        .filter(|(label, _)| label == "DomainName" || label == "TenantName")
-        .map(|(_, value)| value)
-        .collect();
-    for domain in &domains {
-        println!("DOMAIN digest={}", digest(domain));
-    }
-
-    // Count in decoded values on both sides, so the comparison is like for like.
-    let raw_values: Vec<String> = raw_artifacts
-        .iter()
-        .flat_map(|(path, text)| decoded_values(path, text).0)
-        .collect();
-    let raw_joined = raw_values.join("\n");
-
-    let dest = tempfile::tempdir().expect("a temporary destination");
-    let projected = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
-        bundle_path.clone(),
-        dest.path().to_string_lossy().to_string(),
-    ))
-    .expect("the shareable export must succeed");
-    println!("PROJECTED_FILE_COUNT={}", projected.artifact_count);
-
-    let proj_artifacts = read_artifacts(Path::new(&projected.bundle_path));
-    let proj_joined = proj_artifacts
-        .iter()
-        .flat_map(|(path, text)| decoded_values(path, text).0)
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    // 1. The domain itself, and the domain-qualified account form it appears in.
-    let mut raw_domain_hits = 0usize;
-    let mut proj_domain_hits = 0usize;
-    let mut raw_pair_hits = 0usize;
-    let mut proj_pair_hits = 0usize;
-    for domain in &domains {
-        raw_domain_hits += occurrences(&raw_joined, domain);
-        proj_domain_hits += occurrences(&proj_joined, domain);
-        let qualified = format!("{domain}\\");
-        raw_pair_hits += occurrences(&raw_joined, &qualified);
-        proj_pair_hits += occurrences(&proj_joined, &qualified);
-    }
-    println!("RAW_DOMAIN_OCCURRENCES={raw_domain_hits}");
-    println!("PROJECTED_DOMAIN_OCCURRENCES={proj_domain_hits}");
-    println!("RAW_DOMAIN_QUALIFIED_ACCOUNT_OCCURRENCES={raw_pair_hits}");
-    println!("PROJECTED_DOMAIN_QUALIFIED_ACCOUNT_OCCURRENCES={proj_pair_hits}");
-
-    // 2. The token that replaced them. Counting the token that stands where the
-    // domain stood is what ties the two numbers together.
-    let tenant_tokens = proj_joined.matches("[tenant:").count();
-    println!("PROJECTED_TENANT_TOKENS={tenant_tokens}");
-    let account_tokens = proj_joined.matches("[account:").count();
-    println!("PROJECTED_ACCOUNT_TOKENS={account_tokens}");
-
-    // The same comparison, scoped to the one artifact that carried the defect.
-    // Aggregate counts cannot show that the token stands where the occurrence
-    // stood, so both numbers here are read from that single file.
-    let mut log_raw_domain = 0usize;
-    let mut log_raw_pairs = 0usize;
-    let mut log_proj_domain = 0usize;
-    let mut log_tokens = 0usize;
-    if let Some((path, raw_text)) = raw_artifacts
-        .iter()
-        .find(|(path, _)| path.ends_with("dsregcmd-events.json"))
-    {
-        println!("EVENT_LOG_ARTIFACT={path}");
-        let raw_decoded = decoded_values(path, raw_text).0.join("\n");
-        for domain in &domains {
-            log_raw_domain += occurrences(&raw_decoded, domain);
-            log_raw_pairs += occurrences(&raw_decoded, &format!("{domain}\\"));
-        }
-        if let Some((_, proj_text)) = proj_artifacts.iter().find(|(p, _)| p == path) {
-            let proj_decoded = decoded_values(path, proj_text).0.join("\n");
-            log_proj_domain = domains
+        if raw_analysis.facts.join_state.domain_joined == Some(true) {
+            let domains: Vec<_> = identities
                 .iter()
-                .map(|domain| occurrences(&proj_decoded, domain))
-                .sum();
-            log_tokens = proj_decoded.matches("[tenant:").count();
+                .filter(|(label, _)| *label == "DomainName")
+                .map(|(_, value)| value)
+                .collect();
+            assert!(
+                !domains.is_empty(),
+                "the domain-joined capture carries no eligible domain"
+            );
+            // The reopened analysis projects its own messages. Inspect the
+            // decoded files to compare the original and exported occurrences.
+            let raw_log = event_log_artifact(&raw);
+            let projected_log = event_log_artifact(&exported);
+            assert_eq!(
+                raw_log.entries.len(),
+                projected_log.entries.len(),
+                "event log artifact entry count changed"
+            );
+            let count_pairs = |message: &str| {
+                domains
+                    .iter()
+                    .map(|domain| occurrences(message, &format!("{domain}\\")))
+                    .sum::<usize>()
+            };
+            let mut raw_pairs = 0;
+            let mut projected_pairs = 0;
+            for (raw_event, projected_event) in raw_log.entries.iter().zip(&projected_log.entries) {
+                assert!(
+                    raw_event.id == projected_event.id,
+                    "the reopened event order changed"
+                );
+                let entry_pairs = count_pairs(&raw_event.message);
+                raw_pairs += entry_pairs;
+                projected_pairs += count_pairs(&projected_event.message);
+                assert!(
+                    account_replacement_count(&projected_event.message) >= entry_pairs,
+                    "an event log lost qualified account text without a replacement",
+                );
+            }
+            println!("RAW_EVENT_LOG_QUALIFIED_COUNT={raw_pairs}");
+            println!("PROJECTED_EVENT_LOG_QUALIFIED_COUNT={projected_pairs}");
+            assert!(
+                raw_pairs > 0,
+                "the lab event log carries no domain-qualified account"
+            );
+            assert_eq!(
+                projected_pairs, 0,
+                "a domain-qualified account survived publication"
+            );
         }
-        println!("EVENT_LOG_RAW_DOMAIN_OCCURRENCES={log_raw_domain}");
-        println!("EVENT_LOG_RAW_DOMAIN_QUALIFIED_ACCOUNT_OCCURRENCES={log_raw_pairs}");
-        println!("EVENT_LOG_PROJECTED_DOMAIN_OCCURRENCES={log_proj_domain}");
-        println!("EVENT_LOG_PROJECTED_TENANT_TOKENS={log_tokens}");
     }
-
-    // 3. Every projected JSON artifact is still valid JSON.
-    let invalid_json: Vec<&String> = proj_artifacts
-        .iter()
-        .filter(|(path, text)| is_json(path) && !decoded_values(path, text).1)
-        .map(|(path, _)| path)
-        .collect();
-    println!("PROJECTED_JSON_INVALID_COUNT={}", invalid_json.len());
-
-    // 4. No artifact was dropped, and the UTF-16LE registry evidence survived.
-    let raw_paths: Vec<&String> = raw_artifacts.iter().map(|(path, _)| path).collect();
-    let proj_paths: Vec<&String> = proj_artifacts.iter().map(|(path, _)| path).collect();
-    let missing: Vec<&&String> = raw_paths
-        .iter()
-        .filter(|path| !proj_paths.contains(path))
-        .collect();
-    println!("DROPPED_ARTIFACT_COUNT={}", missing.len());
-    let registry_files = proj_artifacts
-        .iter()
-        .filter(|(path, _)| path.starts_with("evidence/registry/"))
-        .count();
-    println!("PROJECTED_REGISTRY_FILE_COUNT={registry_files}");
-
-    // 5. The oversize marker must be absent: it is what a refused projection
-    // leaves behind, and a refused projection is a silent leak.
-    println!(
-        "OVERSIZE_MARKER_PRESENT={}",
-        proj_joined.contains("oversized text omitted")
-    );
-
-    // 6. The bundle still reopens and reaches the same verdicts.
-    let raw_status = status_text(&raw_artifacts).expect("the raw bundle carries the capture");
-    let proj_status =
-        status_text(&proj_artifacts).expect("the projected bundle carries the capture");
-    let raw_findings = diagnostic_ids(&raw_status);
-    let proj_findings = diagnostic_ids(&proj_status);
-    println!("RAW_FINDING_COUNT={}", raw_findings.len());
-    println!("PROJECTED_FINDING_COUNT={}", proj_findings.len());
-    println!("FINDINGS_IDENTICAL={}", raw_findings == proj_findings);
-
-    // 7. The working path this run used must not travel in the projection.
-    let working_root = std::env::temp_dir().to_string_lossy().to_string();
-    println!(
-        "PROJECTED_WORKING_PATH_OCCURRENCES={}",
-        occurrences(&proj_joined, working_root.trim_end_matches(['\\', '/']))
-    );
-
-    // The acceptance baseline, asserted rather than only reported.
-    if !domains.is_empty() {
-        assert!(
-            raw_pair_hits > 0,
-            "this host carries no domain-qualified account occurrence, so the escaped-JSON \
-             defect is not observable here and this acceptance proves nothing"
-        );
-        assert_eq!(
-            proj_pair_hits, 0,
-            "a domain-qualified account occurrence survived the hand-off"
-        );
-        assert_eq!(
-            proj_domain_hits, 0,
-            "the on-premises domain survived the hand-off"
-        );
-        assert!(
-            tenant_tokens + account_tokens > 0,
-            "the removed occurrences reached no token, so they were dropped rather than masked"
-        );
-        assert_eq!(
-            log_proj_domain, 0,
-            "the event-log artifact still carries the on-premises domain"
-        );
-        assert!(log_raw_pairs > 0, "the defect specimen left this artifact");
-        assert!(
-            log_tokens >= log_raw_pairs,
-            "the event-log artifact lost domain-qualified occurrences without a typed token \
-             standing in their place"
-        );
-    }
-    assert!(
-        invalid_json.is_empty(),
-        "a projected JSON artifact is invalid"
-    );
-    assert!(missing.is_empty(), "the hand-off dropped an artifact");
-    assert!(
-        registry_files > 0,
-        "the projected bundle lost its registry evidence"
-    );
-    assert!(
-        !proj_joined.contains("oversized text omitted"),
-        "the projection refused an artifact and left its content in place"
-    );
-    assert_eq!(
-        raw_findings, proj_findings,
-        "the projected bundle reaches different verdicts than the raw one"
-    );
 }

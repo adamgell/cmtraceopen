@@ -1,7 +1,9 @@
 import { tokens } from "@fluentui/react-components";
+import { useState } from "react";
 import { useDsregcmdStore } from "./dsregcmd-store";
 import { getMdmVisibilityLabel, selectTopFindings } from "./dsregcmd-formatters";
 import { useAppActions } from "../../hooks/use-app-actions";
+import { getSafeErrorMessage } from "../../lib/commands";
 import {
   EmptyState,
   SectionHeader,
@@ -22,7 +24,22 @@ export function DsregcmdSidebar() {
   const sourceContext = useDsregcmdStore((s) => s.sourceContext);
   const analysisState = useDsregcmdStore((s) => s.analysisState);
   const isAnalyzing = useDsregcmdStore((s) => s.isAnalyzing);
+  const resultRevision = useDsregcmdStore((s) => s.resultRevision);
   const { openSourceFileDialog, openSourceFolderDialog, pasteDsregcmdSource, captureDsregcmdSource, exportDsregcmdBundle } = useAppActions();
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState<{ revision: number; detail: string } | null>(null);
+
+  async function exportBundle() {
+    setExportError(null);
+    setIsExporting(true);
+    try {
+      await exportDsregcmdBundle();
+    } catch (error) {
+      setExportError({ revision: resultRevision, detail: getSafeErrorMessage(error) });
+    } finally {
+      setIsExporting(false);
+    }
+  }
 
   const diagnostics = result?.diagnostics ?? [];
   // Ordered before it is limited, so the list can keep claiming
@@ -89,9 +106,16 @@ export function DsregcmdSidebar() {
                 <div style={{ marginTop: "8px" }}>
                   <SidebarActionButton
                     label="Export shareable bundle"
-                    disabled={isAnalyzing}
-                    onClick={() => void exportDsregcmdBundle().catch((err) => console.error("[dsregcmd-sidebar] export failed", err))}
+                    disabled={isAnalyzing || isExporting}
+                    onClick={() => void exportBundle()}
                   />
+                  {exportError?.revision === resultRevision && (
+                    <SourceStatusNotice
+                      kind="error"
+                      message="Could not finish the shareable export."
+                      detail={exportError.detail}
+                    />
+                  )}
                   <div style={{ marginTop: "4px" }}>
                     Writes a projected copy of this bundle — no tenant id, domain, device id, thumbprint, user principal name or SID — for attaching to a case. The folder above stays as captured, because the analyzer reads it back.
                   </div>

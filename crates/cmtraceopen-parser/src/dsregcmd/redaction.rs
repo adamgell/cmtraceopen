@@ -84,7 +84,7 @@ use chrono::{DateTime, Utc};
 
 use crate::intune::apps::windows::common::{
     caseless_equal, find_ignore_case, fold_with_offsets, redact_field_value, redact_text,
-    FoldedChar,
+    redact_text_with_spans, FoldedChar,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
@@ -544,10 +544,9 @@ struct Projection {
 }
 
 impl Projection {
-    /// A free-text field: the shared grammar first, then this lane's literal
-    /// scrub.
+    /// Apply the shared grammar, then scrub only the remaining source text.
     fn text(&self, value: &str) -> String {
-        self.literals.scrub(&redact_text(value))
+        redact_text_with_spans(value).map_source_text(|source| self.literals.scrub(source))
     }
 
     fn text_opt(&self, value: &Option<String>) -> Option<String> {
@@ -2029,6 +2028,38 @@ mod tests {
                 "the shareable bundle leaks the {label} ({marker}): {shareable}"
             );
         }
+    }
+
+    #[test]
+    fn bundle_projection_preserves_generated_tokens_in_text_and_json() {
+        let capture = bundle_capture().replace(BUNDLE_ON_PREMISES_DOMAIN, "host");
+        let computer = "ComputerName=fixture-device";
+        let message = format!("é {computer}; assigned to host");
+        let expected = format!(
+            "é {}; assigned to {}",
+            super::redact_text(computer),
+            super::identity_token("host", KIND_TENANT),
+        );
+        let projected = redacted_bundle_artifacts(
+            &capture,
+            DsregcmdBundleEvidence::default(),
+            vec![
+                DsregcmdBundleArtifact {
+                    relative_path: "evidence/trace.txt".into(),
+                    text: format!("{message}\n"),
+                },
+                DsregcmdBundleArtifact {
+                    relative_path: "evidence/events.json".into(),
+                    text: serde_json::json!({ "message": message, "count": 1 }).to_string(),
+                },
+            ],
+            evaluated_at(),
+        )
+        .expect("project the bundle");
+
+        assert_eq!(projected[0].text, format!("{expected}\n"));
+        let json: serde_json::Value = serde_json::from_str(&projected[1].text).expect("valid JSON");
+        assert_eq!(json, serde_json::json!({ "message": expected, "count": 1 }));
     }
 
     /// The acceptance criteria's second half: the analyzer still reaches its
