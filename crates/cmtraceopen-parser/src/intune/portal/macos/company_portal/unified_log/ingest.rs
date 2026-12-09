@@ -11,7 +11,7 @@
 //! [`PortalUnifiedLogCaptureSet`]. Anything the crate cannot interpret becomes
 //! an explicit [`PortalCoverageEntry`]; nothing is discarded.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use jiff::{civil::DateTime, Zoned};
 use serde_json::{Map, Value};
@@ -732,10 +732,21 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
         return PortalTimestamp::unspecified();
     }
 
+    let mut parsing_text = Cow::Borrowed(trimmed);
+    if let Some((whole, fraction_tail)) = trimmed.split_once('.') {
+        let fraction_len = fraction_tail.bytes().take_while(u8::is_ascii_digit).count();
+        if fraction_len > 9 {
+            let start = whole.len() + 1;
+            parsing_text
+                .to_mut()
+                .replace_range(start + 9..start + fraction_len, "");
+        }
+    }
+
     for format in ["%Y-%m-%d %H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%.f%z"] {
         // Portal offsets have minute precision. Jiff also parses seconds,
         // which the reported offset and UTC leap marker cannot represent.
-        if let Some(parsed) = Zoned::strptime(format, trimmed)
+        if let Some(parsed) = Zoned::strptime(format, parsing_text.as_ref())
             .ok()
             .filter(|parsed| parsed.offset().seconds() % 60 == 0)
         {
@@ -748,7 +759,7 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
     }
 
     for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
-        if DateTime::strptime(format, trimmed).is_ok() {
+        if DateTime::strptime(format, parsing_text.as_ref()).is_ok() {
             return PortalTimestamp {
                 raw_text: raw.to_string(),
                 original_offset: None,

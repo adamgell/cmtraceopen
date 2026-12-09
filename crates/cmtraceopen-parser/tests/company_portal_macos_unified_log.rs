@@ -19,6 +19,27 @@ const SUPPORTED_NDJSON: &str =
     include_str!("fixtures/intune/portal/macos/unified_log/v1/supported-records/capture.ndjson");
 const SUPPORTED_JSON: &str =
     include_str!("fixtures/intune/portal/macos/unified_log/v1/supported-records/capture.json");
+
+#[test]
+fn compact_offset_and_local_timestamps_retain_long_fractions_as_evidence() {
+    let offset_raw = "2016-12-31 18:59:60.1234567891-0500";
+    let offset = normalize_timestamp(offset_raw);
+    assert_eq!(offset.kind, PortalTimestampKind::Offset);
+    assert_eq!(offset.raw_text, offset_raw);
+    assert_eq!(offset.original_offset.as_deref(), Some("-05:00"));
+    assert_eq!(
+        offset.normalized_utc.as_deref(),
+        Some("2016-12-31T23:59:60.123456Z")
+    );
+
+    let local_raw = "2026-07-15 07:00:00.1234567891";
+    let local = normalize_timestamp(local_raw);
+    assert_eq!(local.kind, PortalTimestampKind::Local);
+    assert_eq!(local.raw_text, local_raw);
+    assert_eq!(local.original_offset, None);
+    assert_eq!(local.normalized_utc, None);
+}
+
 const LEVELS: &str =
     include_str!("fixtures/intune/portal/macos/unified_log/v1/levels/capture.ndjson");
 const ACTIVITY: &str =
