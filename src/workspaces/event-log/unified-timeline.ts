@@ -8,6 +8,7 @@
 
 import type { LogEntry, LogSource, PlatformKind } from "../../types/log";
 import type { SourceOpenMode } from "../../lib/tab-snapshot-cache";
+import type { EvtxTimeRange } from "./evtx-filter";
 
 const MAX_TIMELINE_MESSAGE_BYTES = 8 * 1024;
 
@@ -44,6 +45,22 @@ export function scopeLogEntries(
     : entries.filter((entry) =>
         logEntryBelongsToSource(entry, source, platform),
       );
+}
+
+export function clipLogEntriesToTimeRange(entries: LogEntry[], range: EvtxTimeRange | null): {
+  entries: LogEntry[];
+  untimedCount: number;
+} {
+  if (range === null) return { entries, untimedCount: 0 };
+  let untimedCount = 0;
+  const inRange = entries.filter(({ timestamp }) => {
+    if (timestamp === null || !Number.isFinite(timestamp)) {
+      untimedCount += 1;
+      return false;
+    }
+    return timestamp >= range.startMs && timestamp < range.endMs;
+  });
+  return { entries: inRange.length === entries.length ? entries : inRange, untimedCount };
 }
 
 export type TimelineSeverity =

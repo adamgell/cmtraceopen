@@ -1,0 +1,237 @@
+{
+  "about": "Real EventLogAnalysisSession replies for the finding capture. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
+  "provenance": {
+    "engineCommit": "8bd8869a9590b39e57027159332f6fba7e0031fc",
+    "engineTreeDirty": true,
+    "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
+    "inputSha256": "ef41f4a3711dac517ee6dea8ff61086282d35a1d8a4f0bb0aa0a3832e2be30f9",
+    "engineSourceSha256": "a192fab959c7b3ecec689416c7cfd6be05e8113b135ba5fcce1f75691d98f5b8"
+  },
+  "sessionId": "00000000-0000-4000-8000-000000000828",
+  "appendChunkRecordCounts": [
+    1
+  ],
+  "appendChunkEntryCounts": [
+    0
+  ],
+  "diagnoseCoverageGaps": [
+    {
+      "source": "C:\\Fixture\\EventLogs\\Security.evtx",
+      "kind": "accessDenied",
+      "reason": "source metadata access was denied"
+    }
+  ],
+  "create": {
+    "sessionId": "00000000-0000-4000-8000-000000000828",
+    "revision": 0,
+    "totalItems": 0,
+    "eventItems": 0,
+    "logItems": 0,
+    "totalUnplaced": 0,
+    "totalEdges": 0,
+    "totalCoverageGaps": 0,
+    "finalized": false
+  },
+  "append": [
+    {
+      "sessionId": "00000000-0000-4000-8000-000000000828",
+      "revision": 1,
+      "totalItems": 1,
+      "eventItems": 1,
+      "logItems": 0,
+      "totalUnplaced": 0,
+      "totalEdges": 0,
+      "totalCoverageGaps": 0,
+      "finalized": false
+    }
+  ],
+  "finalize": {
+    "sessionId": "00000000-0000-4000-8000-000000000828",
+    "revision": 2,
+    "totalItems": 1,
+    "eventItems": 1,
+    "logItems": 0,
+    "totalUnplaced": 0,
+    "totalEdges": 0,
+    "totalCoverageGaps": 0,
+    "finalized": true
+  },
+  "timelinePages": [
+    {
+      "offset": 0,
+      "limit": 1000,
+      "page": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 2,
+        "offset": 0,
+        "nextOffset": null,
+        "totalItems": 1,
+        "eventItems": 1,
+        "logItems": 0,
+        "totalUnplaced": 0,
+        "totalEdges": 0,
+        "totalCoverageGaps": 0,
+        "items": [
+          {
+            "timestampMs": 1791301403000,
+            "severity": "error",
+            "message": "MDM ConfigurationManager: Command failure status. Configuration Source: (MDM).",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89131",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "eventId": 404,
+              "recordId": 89131,
+              "recordIdText": "89131"
+            }
+          }
+        ],
+        "unplacedPreview": [],
+        "edgesPreview": [],
+        "coverageGapsPreview": [],
+        "serializedBytes": 984
+      }
+    }
+  ],
+  "timelineWindows": [],
+  "diagnosis": {
+    "findings": [
+      {
+        "findingId": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:4045:89131:mdm-enrollment-failure",
+        "class": "confirmedFailure",
+        "severity": "error",
+        "confidence": "medium",
+        "title": "MDM enrollment status reports failure",
+        "summary": "MDM ConfigurationManager: Command failure status. Configuration Source: (MDM). (Data=MDM ConfigurationManager: Command failure status. Configuration Source: (MDM).)",
+        "evidence": [
+          {
+            "kind": "event",
+            "value": {
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "eventId": 404,
+              "recordId": 89131,
+              "recordIdText": "89131",
+              "machine": "[host:610d3f569955ca35]",
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+            }
+          }
+        ],
+        "coverageGaps": [],
+        "recommendedChecks": [
+          "Inspect the enrollment provider error fields and HRESULT.",
+          "Compare the enrollment record with the corresponding IME and ESP evidence."
+        ]
+      },
+      {
+        "findingId": "coverage-gap:C:\\Fixture\\EventLogs\\Security.evtx:source metadata access was denied",
+        "class": "coverageGap",
+        "severity": "info",
+        "confidence": "unknown",
+        "title": "C:\\Fixture\\EventLogs\\Security.evtx evidence coverage is incomplete",
+        "summary": "source metadata access was denied",
+        "evidence": [],
+        "coverageGaps": [
+          {
+            "id": "coverage:C:\\Fixture\\EventLogs\\Security.evtx:AccessDenied:source metadata access was denied",
+            "source": "C:\\Fixture\\EventLogs\\Security.evtx",
+            "state": "accessDenied",
+            "detail": "source metadata access was denied",
+            "evidence": []
+          }
+        ],
+        "recommendedChecks": [
+          "Collect or grant access to the C:\\Fixture\\EventLogs\\Security.evtx evidence source."
+        ]
+      }
+    ],
+    "evidence": [
+      {
+        "kind": "event",
+        "value": {
+          "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+          "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+          "eventId": 404,
+          "recordId": 89131,
+          "recordIdText": "89131",
+          "machine": "[host:610d3f569955ca35]",
+          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+        }
+      }
+    ],
+    "coverageGaps": [
+      {
+        "id": "coverage:C:\\Fixture\\EventLogs\\Security.evtx:AccessDenied:source metadata access was denied",
+        "source": "C:\\Fixture\\EventLogs\\Security.evtx",
+        "state": "accessDenied",
+        "detail": "source metadata access was denied",
+        "evidence": []
+      }
+    ],
+    "correlations": [],
+    "events": [
+      {
+        "evidence": [
+          {
+            "kind": "event",
+            "value": {
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "eventId": 404,
+              "recordId": 89131,
+              "recordIdText": "89131",
+              "machine": "[host:610d3f569955ca35]",
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+            }
+          }
+        ],
+        "family": "mdmEnrollment",
+        "findings": [
+          {
+            "findingId": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:4045:89131:mdm-enrollment-failure",
+            "class": "confirmedFailure",
+            "severity": "error",
+            "confidence": "medium",
+            "title": "MDM enrollment status reports failure",
+            "summary": "MDM ConfigurationManager: Command failure status. Configuration Source: (MDM). (Data=MDM ConfigurationManager: Command failure status. Configuration Source: (MDM).)",
+            "evidence": [
+              {
+                "kind": "event",
+                "value": {
+                  "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+                  "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+                  "eventId": 404,
+                  "recordId": 89131,
+                  "recordIdText": "89131",
+                  "machine": "[host:610d3f569955ca35]",
+                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+                }
+              }
+            ],
+            "coverageGaps": [],
+            "recommendedChecks": [
+              "Inspect the enrollment provider error fields and HRESULT.",
+              "Compare the enrollment record with the corresponding IME and ESP evidence."
+            ]
+          }
+        ],
+        "errorTokens": []
+      }
+    ],
+    "overview": {
+      "outcome": "confirmedFailure",
+      "headline": "Evidence contains confirmed operational failure(s).",
+      "findingCount": 2,
+      "actionableFindingCount": 1,
+      "coverageGapCount": 1,
+      "evidenceCount": 1,
+      "correlationCount": 0,
+      "errorTokenEventCount": 0
+    }
+  }
+}

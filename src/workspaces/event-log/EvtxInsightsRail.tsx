@@ -159,7 +159,7 @@ export function EvtxInsightsRail({
     lastBuildRef.current = {
       summary,
       scopeCount: scope?.visibleCount ?? null,
-      textLogCount: scope?.textLogCount ?? 0,
+      textLogCount: scope?.textLogsTimeScoped ? 0 : (scope?.textLogCount ?? 0),
       loadedCount: scope?.loadedCount,
     };
   }

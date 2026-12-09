@@ -87,6 +87,8 @@ export interface EvtxFilterChipInput {
   recordScope?: EvtxRecordScope | null;
   /** The zone the range's times are written in. */
   timeZoneMode?: EvtxTimeZoneMode;
+  /** Text log lines excluded by the range because the parser could not place them in time. */
+  untimedTextLogCount?: number;
   /** How many events the range hides only because they have no usable timestamp. */
   untimedHiddenCount?: number;
   /** The clock the range's years are compared with (its current year); the real one when omitted. */
@@ -154,6 +156,13 @@ export function buildFilterChips(input: EvtxFilterChipInput): EvtxFilterChip[] {
         `${formatCount(untimed)} ${untimed === 1 ? "event without a timestamp is" : "events without a timestamp are"} hidden by this range`,
       );
     }
+    const untimedText = input.untimedTextLogCount ?? 0;
+    if (untimedText > 0) {
+      const linesWithoutTimestamps = untimedText === 1
+        ? "text log line without a timestamp is"
+        : "text log lines without a timestamp are";
+      lines.push(`${formatCount(untimedText)} ${linesWithoutTimestamps} excluded by this range`);
+    }
     chips.push({
       id: "timeRange",
       label,
@@ -186,7 +195,7 @@ export function buildFilterChips(input: EvtxFilterChipInput): EvtxFilterChip[] {
  * The chips for the current filter state, and the channels they were counted against. The filter
  * row reads the same chips for its "More filters" number, so the two cannot disagree.
  */
-export function useFilterChips(untimedHiddenCount = 0): {
+export function useFilterChips(untimedHiddenCount = 0, untimedTextLogCount = 0): {
   chips: EvtxFilterChip[];
   heldChannels: ReadonlySet<string>;
 } {
@@ -227,6 +236,7 @@ export function useFilterChips(untimedHiddenCount = 0): {
         recordScope,
         timeZoneMode,
         untimedHiddenCount,
+        untimedTextLogCount,
       }),
     [
       filterEventIds,
@@ -238,6 +248,7 @@ export function useFilterChips(untimedHiddenCount = 0): {
       recordScope,
       timeZoneMode,
       untimedHiddenCount,
+      untimedTextLogCount,
     ],
   );
   return { chips, heldChannels };
@@ -336,8 +347,8 @@ interface EvtxFilterChipsProps {
   visibleCount: number;
   /** How many events are loaded. */
   loadedCount: number;
-  /** How many events the time range hides only because they have no usable timestamp. */
-  untimedHiddenCount?: number;
+  /** Events and text log lines excluded by the time range because they lack a usable timestamp. */
+  untimedHiddenCount?: { events: number; textLogLines: number };
 }
 
 /** A chip's remove button, or the search box. The search chip has its own id, so the box is not a string. */
@@ -349,7 +360,7 @@ type FocusHold = { chip: EvtxFilterChipId } | { clearAll: true };
 export function EvtxFilterChips({
   visibleCount,
   loadedCount,
-  untimedHiddenCount = 0,
+  untimedHiddenCount,
 }: EvtxFilterChipsProps) {
   const styles = useStyles();
   const { selection } = useEvtxVisualTokens();
@@ -371,7 +382,10 @@ export function EvtxFilterChips({
   const setTimeRange = useEvtxStore((s) => s.setTimeRange);
   const setRecordScope = useEvtxStore((s) => s.setRecordScope);
   const isLoading = useEvtxStore((s) => s.isLoading);
-  const { chips, heldChannels } = useFilterChips(untimedHiddenCount);
+  const { chips, heldChannels } = useFilterChips(
+    untimedHiddenCount?.events,
+    untimedHiddenCount?.textLogLines,
+  );
 
   // A chip, the Clear all link or the whole row can unmount while focus is inside it, and then the
   // browser puts focus on the body. That happens by a click on a remove button (below), by Escape on

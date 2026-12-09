@@ -2972,6 +2972,7 @@ mod screenshot_replies {
     /// directly (no Tauri runtime).
     fn engine_replies_for_input(input: &serde_json::Value) -> serde_json::Value {
         let records: Vec<EvtxRecord> = serde_json::from_value(input["records"].clone()).unwrap();
+        let entries: Vec<LogEntry> = serde_json::from_value(input["entries"].clone()).unwrap();
         let gaps: Vec<EvtxCoverageGap> =
             serde_json::from_value(input["coverageGaps"].clone()).unwrap();
         let chunk_limit = input["chunkRecordLimit"].as_u64().unwrap() as usize;
@@ -2993,6 +2994,17 @@ mod screenshot_replies {
                 .collect();
             append.push(session.append_inputs(inputs, Vec::new()).unwrap());
             chunk_counts.push(chunk.len());
+        }
+        let mut entry_counts = vec![0; chunk_counts.len()];
+        for chunk in entries.chunks(chunk_limit) {
+            let inputs = chunk
+                .iter()
+                .cloned()
+                .map(EventLogAnalysisLogEntryInput::complete)
+                .collect();
+            append.push(session.append_inputs(Vec::new(), inputs).unwrap());
+            chunk_counts.push(0);
+            entry_counts.push(chunk.len());
         }
         let finalize = session.finalize().unwrap();
         let mut pages = Vec::new();
@@ -3037,6 +3049,7 @@ mod screenshot_replies {
         serde_json::json!({
             "sessionId": session_id,
             "appendChunkRecordCounts": chunk_counts,
+            "appendChunkEntryCounts": entry_counts,
             "diagnoseCoverageGaps": gaps,
             "create": create,
             "append": append,
@@ -3178,10 +3191,18 @@ mod screenshot_replies {
     /// `capture-event-log-replies.mjs --check` verifies `provenance.engineSourceSha256`.
     #[test]
     fn committed_engine_replies_match_the_engine() {
-        let input_text = read_fixture_text("event-log-engine-input.json");
+        for suffix in ["", "-brushed", "-finding"] {
+            assert_capture_matches_engine(suffix);
+        }
+    }
+
+    fn assert_capture_matches_engine(suffix: &str) {
+        let input_name = format!("event-log-engine-input{suffix}.json");
+        let replies_name = format!("event-log-engine-replies{suffix}.json");
+        let input_text = read_fixture_text(&input_name);
         let input: serde_json::Value = serde_json::from_str(&input_text)
-            .unwrap_or_else(|error| panic!("parse event-log-engine-input.json: {error}"));
-        let mut committed = read_fixture("event-log-engine-replies.json");
+            .unwrap_or_else(|error| panic!("parse {input_name}: {error}"));
+        let mut committed = read_fixture(&replies_name);
         let committed = committed.as_object_mut().expect("replies are an object");
         committed.remove("about");
         let provenance = committed
@@ -3194,8 +3215,7 @@ mod screenshot_replies {
         assert_eq!(
             provenance["inputSha256"].as_str(),
             Some(input_sha256.as_str()),
-            "e2e/fixtures/event-log-engine-replies.json provenance.inputSha256 is not the SHA-256 of \
-             e2e/fixtures/event-log-engine-input.json; {REGENERATE} (do not hand-edit the replies)"
+            "{replies_name} provenance.inputSha256 differs from {input_name}; {REGENERATE}"
         );
 
         let actual = engine_replies_for_input(&input);
@@ -3207,9 +3227,7 @@ mod screenshot_replies {
         for key in keys {
             assert!(
                 committed.get(key) == actual.get(key),
-                "e2e/fixtures/event-log-engine-replies.json field `{key}` no longer matches what the \
-                 engine answers for e2e/fixtures/event-log-engine-input.json; {REGENERATE} \
-                 (do not hand-edit the replies)"
+                "{replies_name} field `{key}` no longer matches the engine for {input_name}; {REGENERATE}"
             );
         }
     }
