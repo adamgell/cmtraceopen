@@ -180,9 +180,9 @@ fn build_entry_from_caps(caps: &regex::Captures<'_>, file_path: &str) -> Option<
         None => raw_message.to_string(),
     };
 
-    let timestamp = chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .and_then(|date| date.and_hms_opt(hour, minute, second))
-        .map(|dt| dt.and_utc().timestamp_millis());
+    let timestamp = crate::parser::civil_date(year, month, day)
+        .and_then(|date| crate::parser::civil_time(date, hour, minute, second, 0))
+        .map(crate::parser::utc_millis);
 
     let mut entry = LogEntry {
         id: 0,

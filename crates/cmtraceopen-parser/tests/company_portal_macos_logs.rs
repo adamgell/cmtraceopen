@@ -160,6 +160,18 @@ fn basic_information_warning_and_error_records_parse() {
     assert!(entries[3].timestamp.is_some());
 }
 
+#[test]
+fn leap_second_retains_epoch_carry_in_log_entry() {
+    let text = BASIC.replacen("2026-05-12 08:14:20:104", "2016-12-31 23:59:60:120", 1);
+    let parse = parse_scenario(&text, "basic-records", "CompanyPortal.log");
+    let entries = to_log_entries(&parse);
+    assert_eq!(entries[0].timestamp, Some(1_483_228_800_120));
+    assert_eq!(
+        entries[0].timestamp_display.as_deref(),
+        Some("2016-12-31 23:59:60.120")
+    );
+}
+
 // -- matrix item 2: advanced-logging certificate/network record + redaction ---
 
 #[test]
