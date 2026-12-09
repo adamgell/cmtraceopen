@@ -58,6 +58,7 @@ pub enum ParserKind {
     Timestamped,
     Plain,
     IisW3c,
+    WindowsFirewall,
     Panther,
     Cbs,
     Dism,
@@ -85,6 +86,7 @@ pub enum ParserImplementation {
     Simple,
     GenericTimestamped,
     IisW3c,
+    WindowsFirewall,
     ReportingEvents,
     PlainText,
     Msi,
@@ -167,6 +169,9 @@ pub struct ParserSelectionInfo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntry {
+    /// Original Windows Firewall fields; absent for other formats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall: Option<super::firewall::FirewallRecord>,
     /// Sequential ID for stable row identity
     pub id: u64,
     /// 1-based line number in the source file
@@ -299,7 +304,8 @@ pub struct LogEntry {
     /// Iteration identifier for Iteration entries (CmtLog)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub iteration: Option<String>,
-    /// Arbitrary tag list attached to a log entry (CmtLog)
+    /// Arbitrary tags attached to a log entry. IME parsing uses
+    /// `cmtrace:unparsed-ime-record` for source text without a complete frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
 }
@@ -308,6 +314,8 @@ pub struct LogEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParseResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall_coverage: Option<super::firewall::FirewallCoverage>,
     pub entries: Vec<LogEntry>,
     pub format_detected: LogFormat,
     pub parser_selection: ParserSelectionInfo,
@@ -315,6 +323,13 @@ pub struct ParseResult {
     pub parse_errors: u32,
     pub file_path: String,
     pub file_size: u64,
+    /// When the source file was last modified, as epoch milliseconds.
+    ///
+    /// Supplied by the native adapter from file metadata. Pure entry points
+    /// leave it `None` because they do not read a file. `None` means unavailable;
+    /// zero is a real epoch timestamp.
+    #[serde(default)]
+    pub modified_unix_ms: Option<u64>,
     /// Byte offset where parsing ended — used as the starting point for tailing
     pub byte_offset: u64,
 }

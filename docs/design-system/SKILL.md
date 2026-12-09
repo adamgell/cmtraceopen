@@ -11,7 +11,7 @@ A **free, open-source web reimagining of Microsoft's CMTrace.exe** — a log vie
 
 > Drop in a log file and start reading. Errors highlight automatically.
 
-CMTrace Open is **engineering-led**. Tokens, themes, components, and metrics all live in `cmtraceopen-web/cmtraceopen/src/` — this design system mirrors them. **The codebase is the source of truth.** When this system disagrees with the codebase, the codebase wins; update the system to match.
+CMTrace Open is **engineering-led**. Tokens, themes, components, and metrics all live in this repository's `src/` — this design system mirrors them. **The codebase is the source of truth.** When this system disagrees with the codebase, the codebase wins; update the system to match.
 
 ---
 
@@ -19,18 +19,18 @@ CMTrace Open is **engineering-led**. Tokens, themes, components, and metrics all
 
 | You need… | Look here (codebase) | Mirrored in this DS |
 |---|---|---|
-| Theme objects, brand ramps | `src/lib/themes/*` | `02-color-themes.html`, `tokens.css` |
-| Semantic color tokens | `src/lib/themes/*-theme.ts` | `03-color-tokens.html`, `tokens.css` |
-| Type ramp & families | `src/lib/themes/typography.ts` | `04-typography.html` |
-| Log row metrics | `src/lib/log-list-metrics.ts` (`getLogListMetrics()`) | `04-typography.html`, `09-components-log-grid.html` |
-| Spacing / radius / shadow | `src/lib/themes/tokens.ts` | `05-spacing-radius-shadow.html` |
-| Motion durations & curves | `src/lib/themes/motion.ts` | `06-motion.html` |
-| Icons | `@fluentui/react-icons` | `07-iconography.html` |
-| Buttons, inputs, badges | `src/components/ui/*` | `08-components-buttons-inputs.html` |
-| Log row, gutter, markers | `src/components/log/LogRow.tsx`, `LogGutter.tsx` | `09-components-log-grid.html` |
-| Toolbar, tabs, status bar | `src/components/chrome/*` | `10-components-chrome.html` |
-| Dialogs, settings, find | `src/components/dialogs/*` | `11-components-dialogs.html` |
-| Full app reference | `src/App.tsx` | `ui-kit.html` |
+| Theme objects, brand ramps | `src/lib/themes/*` | `tokens.css` (partial: complete Teal ramp, alternate-theme anchors only; full alternate ramps remain in code) |
+| Semantic color tokens | `src/lib/themes/theme-*.ts` | `tokens.css` |
+| Type ramp & families | `src/lib/themes/shared-overrides.ts` | `tokens.css` |
+| Log row metrics | `src/lib/log-accessibility.ts` (`getLogListMetrics()`) | — |
+| Spacing / radius / shadow | `src/lib/themes/tokens.css` | `tokens.css` |
+| Motion durations & curves | `src/lib/themes/shared-overrides.ts` (the complete set; `tokens.css` carries only a partial motion mirror) | `tokens.css` (partial) |
+| Icons | `@fluentui/react-icons` | — |
+| Buttons, inputs, badges | `@fluentui/react-components` (used directly by application components) | — |
+| Log row, gutter, markers | `src/components/log-view/LogRow.tsx` (the gutter is a slot in the row, not a separate component) | — |
+| Toolbar, tabs, status bar | `src/components/layout/Toolbar.tsx`, `TabStrip.tsx`, `StatusBar.tsx` | — |
+| Dialogs, settings, find | `src/components/dialogs/*` | — |
+| Full app reference | `src/App.tsx` | — |
 
 ---
 
@@ -60,8 +60,8 @@ If you find yourself reaching for a hex code that isn't in `tokens.css`, stop. E
 </html>
 ```
 
-Switch themes by changing the `data-cmt-theme` attribute. The eight valid IDs:
-`light` · `dark` · `high-contrast` · `classic-cmtrace` · `solarized-dark` · `nord` · `dracula` · `hotdog-stand`
+Switch themes by changing the `data-cmt-theme` attribute. The seven valid IDs:
+`light` · `dark` · `high-contrast` · `classic-cmtrace` · `solarized-dark` · `nord` · `dracula`
 
 ---
 
@@ -105,7 +105,7 @@ Use `--cmt-stroke-2` between regions. Reserve `shadow8` for popovers and `shadow
 Look at `LogRow.tsx` first. The row has fixed slots: gutter (line# + marker dot) · time · component · message · source · thread. Don't add a 7th column; either pack it into Inspector, or reuse an existing slot with a tooltip.
 
 ### Theming a new feature
-If the feature has a new color need, add it as a semantic token in **all eight themes** before shipping. Never reference brand ramp stops directly from a component — go through a semantic layer (`--cmt-status-success-fg`, not `--cmt-teal-70`).
+If the feature has a new color need, add it as a semantic token in **all seven themes** before shipping. Never reference brand ramp stops directly from a component — go through a semantic layer (`--cmt-status-success-fg`, not `--cmt-teal-70`).
 
 ---
 
@@ -135,5 +135,5 @@ If the feature has a new color need, add it as a semantic token in **all eight t
 
 - Look at `LogRow.tsx`. It's the densest, most-considered component and sets the rhythm for everything else.
 - Default to **Light theme + Teal brand**. It's the canonical surface; everything else is a variation.
-- Ship it behind the existing eight themes. If your design only works in one theme, the design isn't done.
+- Ship it behind the existing seven themes. If your design only works in one theme, the design isn't done.
 - The product is for people who read logs for a living. Respect their time.

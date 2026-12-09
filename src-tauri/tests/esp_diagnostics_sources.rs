@@ -15,7 +15,6 @@ use app_lib::esp::archive::{
 };
 use app_lib::esp::bundle::{
     analyze_captured_evidence_at, BundleError, MAX_BUNDLE_TOTAL_RECORDS, MAX_JSON_SCALAR_RECORDS,
-    MAX_LEGACY_BUNDLE_DEPTH, MAX_LEGACY_BUNDLE_ENTRIES,
 };
 #[cfg(target_os = "windows")]
 use app_lib::esp::discovery::default_known_source_specs;
@@ -58,7 +57,7 @@ use app_lib::intune::evtx_parser::{
     parse_esp_event_xml, EventLogProperty, ParsedEspEventRecord, MAX_ESP_EVTX_RECORD_BYTES,
 };
 use chrono::DateTime;
-use cmtraceopen_parser::esp::{
+use cmtraceopen_parser::intune::enrollment::windows::esp::{
     EspArtifactCoverage, EspArtifactStatus, EspDiagnosticsReducer, EspDiagnosticsSnapshot,
     EspElevationState, EspEvidenceProvenance, EspEvidenceRecord, EspEvidenceRef,
     EspGraphObservation, EspGraphObservationSection, EspHardwareEvidence, EspImeObservation,
@@ -7379,6 +7378,131 @@ fn archive_rejects_trailing_separator_zip_special_entries() {
     ));
 }
 
+/// Version-made-by host byte for MS-DOS. Windows tools that record a Unix file type
+/// store it in the high 16 external-attribute bits of a DOS-host entry.
+const ZIP_HOST_DOS: u8 = 0;
+
+/// Writes a one-entry ZIP, then stamps its central-directory header with `host` and
+/// `external_attributes`. One entry only, because the patch targets the last header.
+fn write_single_entry_zip_with_host_attributes(
+    path: &Path,
+    name: &str,
+    content: &[u8],
+    host: u8,
+    external_attributes: u32,
+) {
+    write_test_zip(path, &[(name, content)]);
+    let mut bytes = std::fs::read(path).expect("read ZIP fixture");
+    let central = find_last_signature(&bytes, [0x50, 0x4b, 0x01, 0x02]);
+    bytes[central + 5] = host;
+    patch_u32(&mut bytes, central + 38, external_attributes);
+    std::fs::write(path, bytes).expect("patch ZIP fixture");
+}
+
+#[test]
+fn archive_rejects_dos_host_zip_symlink_entries_by_their_stored_mode() {
+    let source = tempfile::tempdir().expect("source tempdir");
+    let extraction_parent = tempfile::tempdir().expect("extraction parent");
+    let archive_path = source.path().join("dos-host-symlink.zip");
+    write_single_entry_zip_with_host_attributes(
+        &archive_path,
+        "evidence/link.log",
+        b"../../outside.log",
+        ZIP_HOST_DOS,
+        0o120777_u32 << 16,
+    );
+
+    let error =
+        extract_captured_archive_with_cancel_in(&archive_path, extraction_parent.path(), &|| false)
+            .expect_err("reject a DOS-host entry whose stored mode is a symlink");
+    assert!(
+        matches!(
+            error,
+            ArchiveError::UnsupportedEntryType {
+                kind: ArchiveEntryKind::Symlink,
+                ..
+            }
+        ),
+        "unexpected result: {error:?}"
+    );
+    assert_eq!(
+        extraction_parent
+            .path()
+            .read_dir()
+            .expect("list extraction parent")
+            .count(),
+        0,
+        "a rejected symlink entry must not be written"
+    );
+}
+
+#[test]
+fn archive_rejects_dos_host_zip_special_entries_by_their_stored_mode() {
+    let source = tempfile::tempdir().expect("source tempdir");
+    let extraction_parent = tempfile::tempdir().expect("extraction parent");
+    let archive_path = source.path().join("dos-host-fifo.zip");
+    write_single_entry_zip_with_host_attributes(
+        &archive_path,
+        "evidence/fifo.log",
+        b"not a regular file",
+        ZIP_HOST_DOS,
+        0o010644_u32 << 16,
+    );
+
+    let error =
+        extract_captured_archive_with_cancel_in(&archive_path, extraction_parent.path(), &|| false)
+            .expect_err("reject a DOS-host entry whose stored mode is a FIFO");
+    assert!(
+        matches!(
+            error,
+            ArchiveError::UnsupportedEntryType {
+                kind: ArchiveEntryKind::Other,
+                ..
+            }
+        ),
+        "unexpected result: {error:?}"
+    );
+    assert_eq!(
+        extraction_parent
+            .path()
+            .read_dir()
+            .expect("list extraction parent")
+            .count(),
+        0,
+        "a rejected special entry must not be written"
+    );
+}
+
+#[test]
+fn archive_keeps_dos_host_zip_stored_regular_mode_over_the_dos_directory_bit() {
+    let source = tempfile::tempdir().expect("source tempdir");
+    let archive_path = source
+        .path()
+        .join("dos-host-regular-with-directory-bit.zip");
+    write_single_entry_zip_with_host_attributes(
+        &archive_path,
+        "evidence/app.log",
+        b"regular evidence",
+        ZIP_HOST_DOS,
+        (0o100644_u32 << 16) | 0x10,
+    );
+
+    let extracted = extract_captured_archive(&archive_path)
+        .expect("a stored regular-file mode decides the type over the DOS directory bit");
+    assert_eq!(
+        extracted
+            .files()
+            .iter()
+            .map(|file| file.relative_path.to_string_lossy().replace('\\', "/"))
+            .collect::<Vec<_>>(),
+        vec!["evidence/app.log"]
+    );
+    assert_eq!(
+        std::fs::read(&extracted.files()[0].path).expect("read extracted evidence"),
+        b"regular evidence"
+    );
+}
+
 #[test]
 fn archive_manifest_enforces_entry_per_file_and_total_uncompressed_caps() {
     let too_many = (0..=MAX_ARCHIVE_ENTRIES)
@@ -7846,80 +7970,25 @@ fn bundle_malformed_manifest_is_coverage_not_an_implicit_legacy_scan() {
     }));
 }
 
+// Derived from the former manifest-less Autopilot configuration exemplar. Without
+// a manifest, its presence must never be promoted into declared bundle evidence.
 #[test]
-fn bundle_legacy_fallback_is_depth_extension_and_basename_allowlisted() {
+fn bundle_missing_manifest_reports_missing_without_discovering_evidence() {
     let bundle = tempfile::tempdir().expect("bundle tempdir");
-    let accepted = bundle.path().join("one").join("two");
-    let too_deep = accepted.join("three");
-    std::fs::create_dir_all(&too_deep).expect("create legacy fixture folders");
     std::fs::write(
-        accepted.join("AutoPilotConfigurationFile.json"),
+        bundle.path().join("AutoPilotConfigurationFile.json"),
         r#"{"DeploymentProfileName":"Legacy Profile"}"#,
     )
-    .expect("write accepted legacy JSON");
-    std::fs::write(
-        too_deep.join("AutoPilotConfigurationFile.json"),
-        r#"{"DeploymentProfileName":"Too Deep"}"#,
-    )
-    .expect("write too-deep legacy JSON");
-    std::fs::write(
-        bundle.path().join("arbitrary.json"),
-        r#"{"secret":"ignored"}"#,
-    )
-    .expect("write unknown JSON");
-    std::fs::write(bundle.path().join("ignored.exe"), b"ignored")
-        .expect("write unsupported extension");
+    .expect("write undeclared exemplar");
 
     let snapshot =
         analyze_captured_evidence_at(bundle.path(), BUNDLE_REQUEST_ID, BUNDLE_OBSERVED_AT)
-            .expect("analyze legacy bundle");
+            .expect("missing manifest returns a coverage snapshot");
 
-    assert_eq!(MAX_LEGACY_BUNDLE_DEPTH, 3);
-    assert_eq!(
-        snapshot
-            .profile
-            .as_ref()
-            .and_then(|profile| profile.profile_name.as_deref()),
-        Some("Legacy Profile")
-    );
-    assert!(snapshot.raw_evidence.iter().all(|record| {
-        record
-            .provenance
-            .file_path
-            .as_deref()
-            .is_none_or(|path| !path.ends_with("arbitrary.json") && !path.ends_with("ignored.exe"))
-    }));
-}
-
-#[test]
-fn bundle_legacy_fallback_stops_after_256_directory_entries() {
-    let bundle = tempfile::tempdir().expect("bundle tempdir");
-    for index in (0..(MAX_LEGACY_BUNDLE_ENTRIES + 8)).rev() {
-        std::fs::write(
-            bundle.path().join(format!("evidence-{index:03}.log")),
-            format!("evidence {index}"),
-        )
-        .expect("write bounded legacy fixture");
-    }
-
-    let snapshot =
-        analyze_captured_evidence_at(bundle.path(), BUNDLE_REQUEST_ID, BUNDLE_OBSERVED_AT)
-            .expect("analyze bounded legacy bundle");
-
-    assert_eq!(MAX_LEGACY_BUNDLE_ENTRIES, 256);
-    assert!(snapshot.raw_evidence.len() <= MAX_LEGACY_BUNDLE_ENTRIES);
-    let retained_paths = snapshot
-        .raw_evidence
-        .iter()
-        .filter_map(|record| record.provenance.file_path.as_deref())
-        .collect::<std::collections::BTreeSet<_>>();
-    assert!(retained_paths.contains("evidence-000.log"));
-    assert!(retained_paths.contains("evidence-255.log"));
-    assert!(!retained_paths.contains("evidence-256.log"));
-    assert!(!retained_paths.contains("evidence-263.log"));
+    assert!(snapshot.raw_evidence.is_empty());
+    assert!(snapshot.profile.is_none());
     assert!(snapshot.coverage.iter().any(|coverage| {
-        coverage.artifact_id == "bundle.legacy-limit"
-            && coverage.status == EspArtifactStatus::ParseFailed
+        coverage.artifact_id == "bundle.manifest" && coverage.status == EspArtifactStatus::Missing
     }));
 }
 

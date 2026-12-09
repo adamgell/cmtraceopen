@@ -7,6 +7,8 @@
 //! The regex patterns are derived directly from the scanf format strings
 //! extracted from the CMTrace.exe binary (see REVERSE_ENGINEERING.md).
 
+pub mod logical;
+
 use chrono::{FixedOffset, TimeZone};
 use regex::Regex;
 
@@ -149,6 +151,7 @@ impl CcmParsed {
                 dns_flags: None,
                 dns_event_id: None,
                 zone_name: None,
+                firewall: None,
                 entry_kind: None,
                 whatif: None,
                 section_name: None,
@@ -270,7 +273,7 @@ pub fn parse_content(
 ) -> (Vec<LogEntry>, u32) {
     match specialization {
         Some(ParserSpecialization::Ime) => {
-            crate::intune::ime_parser::parse_ime_entries(content, file_path)
+            crate::parser::ccm::logical::parse_ime_entries(content, file_path)
         }
         None
         | Some(ParserSpecialization::IntuneDeviceInventoryHarvester)
@@ -745,6 +748,7 @@ fn push_unmatched_plain(
                 dns_flags: None,
                 dns_event_id: None,
                 zone_name: None,
+                firewall: None,
                 entry_kind: None,
                 whatif: None,
                 section_name: None,
@@ -843,6 +847,7 @@ pub fn parse_lines(lines: &[&str], file_path: &str) -> (Vec<LogEntry>, u32) {
                     dns_flags: None,
                     dns_event_id: None,
                     zone_name: None,
+                    firewall: None,
                     entry_kind: None,
                     whatif: None,
                     section_name: None,
