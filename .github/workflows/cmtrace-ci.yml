@@ -295,6 +295,9 @@ jobs:
       - name: TypeScript check
         run: npx tsc --noEmit
 
+      - name: Playwright TypeScript check
+        run: npx tsc -p tsconfig.e2e.json
+
       - name: Winget access diagnostic tests
         run: python3 -B -m unittest discover -s .github/scripts -p winget_access_diagnostic_test.py
 
