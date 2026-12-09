@@ -883,6 +883,7 @@ fn correlate_observations_inner(
     let mut exact_candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut relation_keys: BTreeMap<Relation, BTreeSet<TimelineCorrelationKey>> = BTreeMap::new();
     let mut fanout_gaps = BTreeSet::new();
+    let mut skipped_exact_peers: BTreeMap<&str, Vec<(&str, String)>> = BTreeMap::new();
     let mut relation_budget = MAX_CORRELATION_RELATIONS;
     for ((_, kind, value), ids) in &exact_groups {
         if ids.len() < 2 {
@@ -896,41 +897,39 @@ fn correlate_observations_inner(
             reused_record_key = true;
             continue;
         }
-        if ids.len() > MAX_CORRELATION_GROUP_MEMBERS {
-            let reason = format!(
-                "exact {kind:?} identity group exceeds the {MAX_CORRELATION_GROUP_MEMBERS}-member correlation limit"
-            );
-            for id in ids {
-                fanout_gaps.insert((id.clone(), reason.clone()));
-            }
-            continue;
-        }
-        if relation_budget == 0 {
-            let reason =
-                format!("correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached");
-            for id in ids {
-                fanout_gaps.insert((id.clone(), reason.clone()));
-            }
-            continue;
-        }
         let pair_count = ids.len().saturating_mul(ids.len().saturating_sub(1)) / 2;
-        if pair_count > relation_budget {
-            let reason =
-                format!("correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached");
+        let skip_reason = if ids.len() > MAX_CORRELATION_GROUP_MEMBERS {
+            Some(format!(
+                "exact {kind:?} identity group exceeds the {MAX_CORRELATION_GROUP_MEMBERS}-member correlation limit"
+            ))
+        } else if pair_count > relation_budget {
+            relation_budget = 0;
+            Some(format!(
+                "correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached"
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = skip_reason {
             for id in ids {
                 fanout_gaps.insert((id.clone(), reason.clone()));
+                let peers = skipped_exact_peers.entry(id).or_default();
+                // One witness can be the edge's known partner. Two distinct
+                // witnesses suffice to detect any skipped competing partner.
+                for peer in ids.iter().filter(|peer| *peer != id).take(2) {
+                    if peers.len() == 2 {
+                        break;
+                    }
+                    if !peers.iter().any(|(seen, _)| *seen == peer.as_str()) {
+                        peers.push((peer, reason.clone()));
+                    }
+                }
             }
-            relation_budget = 0;
             continue;
         }
         let ids: Vec<_> = ids.iter().cloned().collect();
-        let mut truncated = false;
-        'exact_pairs: for (left_index, left) in ids.iter().enumerate() {
+        for (left_index, left) in ids.iter().enumerate() {
             for right in ids.iter().skip(left_index + 1) {
-                if relation_budget == 0 {
-                    truncated = true;
-                    break 'exact_pairs;
-                }
                 relation_budget -= 1;
                 exact_candidates
                     .entry(left.clone())
@@ -954,13 +953,6 @@ fn correlate_observations_inner(
                         );
                     }
                 }
-            }
-        }
-        if truncated {
-            let reason =
-                format!("correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached");
-            for id in ids {
-                fanout_gaps.insert((id, reason.clone()));
             }
         }
     }
@@ -1057,7 +1049,19 @@ fn correlate_observations_inner(
             .filter(|candidate| *candidate != &left && *candidate != &right)
             .cloned()
             .collect();
-        let ambiguous = exact && !conflicting_candidates.is_empty();
+        let skipped_partner = [
+            (left.as_str(), right.as_str()),
+            (right.as_str(), left.as_str()),
+        ]
+        .into_iter()
+        .find_map(|(source, partner)| {
+            skipped_exact_peers
+                .get(source)?
+                .iter()
+                .find(|(peer, _)| *peer != partner)
+                .map(|(_, reason)| (source, reason))
+        });
+        let ambiguous = exact && (!conflicting_candidates.is_empty() || skipped_partner.is_some());
         let strength = if ambiguous {
             TimelineCorrelationStrength::Ambiguous
         } else if exact {
@@ -1131,6 +1135,12 @@ fn correlate_observations_inner(
             [&left, &right]
                 .iter()
                 .find_map(|endpoint| by_id.get(*endpoint)?.coverage_gaps.first().cloned())
+                .or_else(|| {
+                    skipped_partner.map(|(source, reason)| TimelineCoverageGap {
+                        source: source.to_string(),
+                        reason: reason.clone(),
+                    })
+                })
                 .or_else(|| {
                     ambiguous.then(|| TimelineCoverageGap {
                         source: left.clone(),
