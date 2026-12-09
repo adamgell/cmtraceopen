@@ -43,12 +43,13 @@ const CAPTURED_AT = "2026-07-13T09:12:00.000Z";
 
 function seed(overrides: Partial<DsregcmdSourceContext> = {}, withEventLogs = true) {
   const result = analysisResult();
-  if (!withEventLogs) {
+  const context = { ...fixtureSourceContext(), ...overrides };
+  if (!withEventLogs || context.source?.kind !== "capture") {
     result.eventLogAnalysis = null;
   }
   useDsregcmdStore
     .getState()
-    .setResults("AzureAdJoined : YES", result, { ...fixtureSourceContext(), ...overrides });
+    .setResults("AzureAdJoined : YES", result, context);
   return result;
 }
 
@@ -65,7 +66,15 @@ afterEach(() => {
 
 describe("DsregcmdSidebar source card", () => {
   it("renders the neutral badge, label, kind line, and counts for a file", () => {
-    seed();
+    seed({
+      source: { kind: "file", path: "C:\\temp\\dsregcmd.txt" },
+      requestedPath: "C:\\temp\\dsregcmd.txt",
+      resolvedPath: "C:\\temp\\dsregcmd.txt",
+      displayLabel: "dsregcmd.txt",
+      bundlePath: null,
+      evidenceFilePath: "C:\\temp\\dsregcmd.txt",
+      capturedAt: null,
+    });
     render(<DsregcmdSidebar />);
 
     expect(screen.getByText("DSREGCMD")).toBeInTheDocument();
@@ -394,7 +403,7 @@ describe("DsregcmdSidebar on this page", () => {
       result.eventLogAnalysis!.liveQuery!.perChannelEntryLimit = 200;
       result.eventLogAnalysis!.liveQuery!.channels = [
         { channel: "AadOperational", channelDisplay: "AAD", channelPath: "p", sourceFile: "f", status: "Success", entryCount: 200, errorMessage: null },
-      ] as never;
+      ];
       render(<DsregcmdSidebar />);
 
       const item = screen.getByRole("link", { name: /^Event logs/ });
