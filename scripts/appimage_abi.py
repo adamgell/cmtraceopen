@@ -355,7 +355,14 @@ def tool_hashes():
         raise ValueError("workflow tool provenance requires the configured global Tauri cache")
     xdg = Path(os.environ.get("XDG_CACHE_HOME", ""))
     cache = (xdg if xdg.is_absolute() else Path.home() / ".cache") / "tauri"
-    names = ["AppRun-x86_64", "linuxdeploy-x86_64.AppImage", "linuxdeploy-plugin-gtk.sh", "linuxdeploy-plugin-gstreamer.sh", "linuxdeploy-plugin-appimage.AppImage"]
+    # Tauri CLI 2.12.6 includes the linuxdeploy commit in this cache filename.
+    names = [
+        "AppRun-x86_64",
+        "linuxdeploy-07333c6-x86_64.AppImage",
+        "linuxdeploy-plugin-gtk.sh",
+        "linuxdeploy-plugin-gstreamer.sh",
+        "linuxdeploy-plugin-appimage.AppImage",
+    ]
     result = {}
     for name in names:
         path = cache / name
