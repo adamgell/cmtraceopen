@@ -473,6 +473,40 @@ describe("source-open integration", () => {
     expect(settledState.loadError).toBe("expansion unavailable");
   });
 
+  it("keeps a newer folder error when the active live refresh fails", async () => {
+    const refetchReply = deferred<never>();
+    const folderError = new Error("folder expansion unavailable");
+    const refreshError = new Error("live channel unavailable");
+    useEvtxStore.setState({
+      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+      sourceMode: "live",
+      loadedChannels: new Set(["Application"]),
+    });
+    invoke.mockReturnValueOnce(refetchReply.promise);
+    expandEventLogSources.mockRejectedValueOnce(folderError);
+
+    const refetch = useEvtxStore.getState().refreshLoadedChannels();
+    expect(invoke).toHaveBeenCalledWith(
+      "evtx_query_channels",
+      expect.objectContaining({ channels: ["Application"] }),
+    );
+    await expect(
+      openEventLogSource({ kind: "folder", path: "/logs/newer" }),
+    ).rejects.toBe(folderError);
+    expect(useEvtxStore.getState()).toMatchObject({
+      isLoading: true,
+      loadError: folderError.message,
+    });
+
+    refetchReply.reject(refreshError);
+    await refetch;
+
+    const settled = useEvtxStore.getState();
+    expect(settled.isLoading).toBe(false);
+    expect(settled.coverageGaps).toContain("Application: not read (live channel unavailable)");
+    expect(settled.loadError).toBe(folderError.message);
+  });
+
   it.each([
     "succeeds",
     "fails before the active refetch settles",

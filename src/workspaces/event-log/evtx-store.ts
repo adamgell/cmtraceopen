@@ -1798,9 +1798,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       ),
       sourceMode: remoteRefreshFailed ? null : finalState.sourceMode,
       isLoading: false,
-      loadError: mode === preserveSourceOpenError
-        ? finalState.loadError ?? loadError
-        : loadError ?? finalState.loadError,
+      // A newer source open can report an error while the live refresh is settling.
+      loadError: finalState.loadError ?? loadError,
       loadingChannel: null,
       loadingProgress: null,
       loadElapsedMs: performance.now() - startTime,
