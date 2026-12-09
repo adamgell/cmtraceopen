@@ -635,6 +635,28 @@ describe("event-viewer shared font metrics", () => {
       largeList.rowHeight * 3,
     );
   });
+  it("retains the column header when no loaded records match", async () => {
+    seedEventLog();
+    useEvtxStore.setState({ groupBy: [], sortField: "time", sortDirection: "desc" });
+
+    const timeline = render(<EvtxTimeline />);
+    expect(within(timeline.getByRole("grid")).getAllByRole("row")).toHaveLength(2);
+
+    await act(async () => {
+      useEvtxStore.setState({ filterSearch: "no such event in the seeded log" });
+    });
+
+    expect(timeline.getByText("No records match the current filters.")).toBeVisible();
+    const grid = timeline.getByRole("grid");
+    expect(grid).toHaveAttribute("aria-rowcount", "1");
+    const header = within(grid).getByRole("row");
+    expect(header).toHaveAttribute("aria-rowindex", "1");
+    expect(within(header).getByRole("columnheader", { name: "Event Time" })).toHaveAttribute(
+      "aria-sort",
+      "descending",
+    );
+  });
+
   it("mounts the column header as the first grid row, sized from the same metrics", () => {
     seedEventLog();
     useEvtxStore.setState({ groupBy: [], sortField: "time", sortDirection: "desc" });
@@ -670,15 +692,15 @@ describe("event-viewer shared font metrics", () => {
     const timeline = render(<EvtxTimeline />);
     const header = timeline.container.querySelector<HTMLElement>("[data-evtx-table-header]")!;
     const scroller = timeline.getByRole("rowgroup");
-    expect(header.scrollLeft).toBe(0);
+    expect(header.style.getPropertyValue("--evtx-header-offset")).toBe("");
 
     scroller.scrollLeft = 120;
     fireEvent.scroll(scroller);
-    expect(header.scrollLeft).toBe(120);
+    expect(header.style.getPropertyValue("--evtx-header-offset")).toBe("-120px");
 
     scroller.scrollLeft = 0;
     fireEvent.scroll(scroller);
-    expect(header.scrollLeft).toBe(0);
+    expect(header.style.getPropertyValue("--evtx-header-offset")).toBe("0px");
     timeline.unmount();
   });
   it("keeps a 100,000-record view addressable with a bounded DOM window", () => {

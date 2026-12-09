@@ -778,6 +778,7 @@ export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderP
               title={column.label}
               style={{
                 ...columnCellBox(columnConfig, column),
+                transform: "translateX(var(--evtx-header-offset, 0px))",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: centered ? "center" : "flex-start",

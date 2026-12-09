@@ -151,6 +151,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
     );
   }, [filteredRecords, sortField, sortDirection]);
 
+  const hasMatches = sortedRecords.length > 0;
   const parentRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
   const rowElementsRef = useRef(new Set<HTMLElement>());
@@ -384,45 +385,38 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
     );
   }
 
-  if (sortedRecords.length === 0) {
-    return (
-      <div
-        style={{
-          padding: "20px",
-          fontSize: `${fontSize}px`,
-          fontFamily: LOG_UI_FONT_FAMILY,
-        }}
-      >
-        No records match the current filters.
-      </div>
-    );
-  }
-
   const scroller = (
     <div
       ref={parentRef}
       role="rowgroup"
-      // The header sits outside the scroller, so it follows a sideways scroll by hand and stays
-      // over its columns when the grid is narrower than they are.
+      tabIndex={hasMatches ? undefined : 0}
+      // Classic scrollbars can give a clipped header a smaller scroll range than the body.
+      // Offset its cells directly so they follow the body's full horizontal range.
       onScroll={(event) => {
-        if (headerRef.current) headerRef.current.scrollLeft = event.currentTarget.scrollLeft;
+        headerRef.current?.style.setProperty(
+          "--evtx-header-offset",
+          `${-event.currentTarget.scrollLeft}px`
+        );
       }}
       style={{
-        overflowY: "auto",
-        // Fills what the header leaves, and reserves the gutter the header reserves too, so a
-        // classic scrollbar never moves the rows' columns out from under it.
+        // Keep the same horizontal scroll range when the last row disappears, even with
+        // classic scrollbars. A reserved gutter alone can still shrink that range.
+        overflowY: "scroll",
+        scrollbarGutter: "stable",
         flex: "1 1 auto",
         minHeight: 0,
-        scrollbarGutter: "stable",
         padding: "0",
         fontFamily: LOG_UI_FONT_FAMILY,
-        outline: "none",
+        outline: hasMatches ? "none" : undefined,
+        outlineOffset: -2,
       }}
     >
       <div
         style={{
           height: `${virtualizer.getTotalSize()}px`,
           width: "100%",
+          // Keep the full horizontal scroll range even when no rows are rendered.
+          minWidth: evtxRowMinWidth(columnConfig, columns),
           position: "relative",
         }}
       >
@@ -544,32 +538,49 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
   );
 
   return (
-    <div
-      // One tab stop roves across the data rows. The fixed header and the
-      // scrolling rows are part of the same grid for assistive technology.
-      role={groupBy.length > 0 ? "treegrid" : "grid"}
-      tabIndex={-1}
-      onKeyDown={handleKeyDown}
-      aria-label={`Event log timeline - ${sortedRecords.length} records`}
-      aria-rowcount={rows.length + 1}
-      aria-colcount={columns.length}
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        fontFamily: LOG_UI_FONT_FAMILY,
-      }}
-    >
-      <EvtxTimelineHeader
-        ref={headerRef}
-        columns={columns}
-        columnConfig={columnConfig}
-        fontSize={fontSize}
-        headerLineHeight={metrics.headerLineHeight}
-        sortField={sortField}
-        sortDirection={sortDirection}
-      />
-      {scroller}
+    <div style={{ height: "100%", position: "relative" }}>
+      <div
+        // One tab stop roves across the data rows. The fixed header and the
+        // scrolling rows are part of the same grid for assistive technology.
+        role={groupBy.length > 0 ? "treegrid" : "grid"}
+        tabIndex={-1}
+        onKeyDown={handleKeyDown}
+        aria-label={`Event log timeline - ${sortedRecords.length} records`}
+        aria-rowcount={rows.length + 1}
+        aria-colcount={columns.length}
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          height: "100%",
+          fontFamily: LOG_UI_FONT_FAMILY,
+        }}
+      >
+        <EvtxTimelineHeader
+          ref={headerRef}
+          columns={columns}
+          columnConfig={columnConfig}
+          fontSize={fontSize}
+          headerLineHeight={metrics.headerLineHeight}
+          sortField={sortField}
+          sortDirection={sortDirection}
+        />
+        {scroller}
+      </div>
+      {!hasMatches && (
+        <div
+          style={{
+            position: "absolute",
+            top: metrics.headerLineHeight + 2,
+            insetInline: 0,
+            pointerEvents: "none",
+            padding: "20px",
+            fontSize: `${fontSize}px`,
+            fontFamily: LOG_UI_FONT_FAMILY,
+          }}
+        >
+          No records match the current filters.
+        </div>
+      )}
     </div>
   );
 }
