@@ -220,13 +220,13 @@ test.describe("repo screenshots", () => {
       page.getByRole("option").filter({ hasText: "AppEnforce" }).first(),
     ).toBeVisible({ timeout: 15_000 });
 
-    // Select the error row so the info pane shows entry details + the recognized
-    // Windows error code. Best-effort — never fail the capture over selection.
-    try {
-      await page.getByText("0x80070643").first().click({ timeout: 3_000 });
-    } catch {
-      // No selectable error row in this data set — capture the list as-is.
-    }
+    // Click the error row's component cell to select the entry without opening its code link.
+    const errorRow = page.getByRole("option").filter({ hasText: "0x80070643" });
+    await errorRow.getByText("AppEnforce", { exact: true }).click();
+    await expect(errorRow).toHaveAttribute("aria-selected", "true");
+    await expect(
+      page.getByText(`File ${DEMO_LOG_DISPLAY_PATH}`, { exact: true }),
+    ).toBeVisible();
 
     await settle(page);
     await assertNoHostPaths(page);
