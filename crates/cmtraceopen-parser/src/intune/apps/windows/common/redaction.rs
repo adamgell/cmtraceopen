@@ -23,8 +23,10 @@
 //! guard. The leading whitespace still belongs to the field, which the greedy
 //! `\s*` consumes first.
 
-const REMOVED_OVERSIZE: &str = "[redacted: oversized text omitted]";
-const MAX_REDACTION_INPUT_BYTES: usize = 256 * 1024;
+/// The marker for text that exceeds the redaction size limit.
+pub const REDACTION_OVERSIZE_MARKER: &str = "[redacted: oversized text omitted]";
+/// The maximum number of bytes accepted or returned by the text redactor.
+pub const MAX_REDACTION_TEXT_BYTES: usize = 256 * 1024;
 // Ten bytes cover every decimal `u32` value and an `x` plus every hexadecimal
 // `u32` value. Longer numeric prefixes cannot decode to a Unicode scalar and
 // must not make each `&#` scan an unbounded remainder for a distant semicolon.
@@ -453,7 +455,7 @@ fn redact_entity_encoded_fields(value: &str) -> String {
     output
 }
 
-fn is_redaction_token(value: &str) -> bool {
+pub(crate) fn is_redaction_token(value: &str) -> bool {
     let value = value.trim_matches(|character| character == '"' || character == '\'');
     value
         .strip_prefix('[')
@@ -914,8 +916,8 @@ pub(crate) fn redact_text_parts(message: &str, fields: &[String]) -> String {
     let bytes = fields.iter().fold(message.len(), |bytes, field| {
         bytes.saturating_add(1).saturating_add(field.len())
     });
-    if bytes > MAX_REDACTION_INPUT_BYTES {
-        return REMOVED_OVERSIZE.to_owned();
+    if bytes > MAX_REDACTION_TEXT_BYTES {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
     }
 
     let mut masked = redact_security_event_fields(message).into_owned();
@@ -928,8 +930,8 @@ pub(crate) fn redact_text_parts(message: &str, fields: &[String]) -> String {
 
 /// Mask the sensitive spans inside a free-text value.
 pub fn redact_text(value: &str) -> String {
-    if value.len() > MAX_REDACTION_INPUT_BYTES {
-        return REMOVED_OVERSIZE.to_owned();
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
     }
     redact_shared_text(&redact_security_event_fields(value))
 }
@@ -1221,7 +1223,12 @@ fn redact_shared_text(value: &str) -> String {
         })
         .into_owned();
     let masked = redact_escaped_json_fields(&masked);
-    redact_entity_encoded_fields(&masked)
+    let masked = redact_entity_encoded_fields(&masked);
+    if masked.len() > MAX_REDACTION_TEXT_BYTES {
+        REDACTION_OVERSIZE_MARKER.to_owned()
+    } else {
+        masked
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1888,6 +1895,26 @@ mod tests {
         let redacted = redact_text(&input);
         assert!(redacted.contains("[redacted: oversized text omitted]"));
         assert!(!redacted.contains("secret-user@example.com"));
+    }
+
+    #[test]
+    fn rendered_field_expansion_obeys_the_redaction_limit() {
+        let field = "Account Name: fixture";
+        let prefix = "x".repeat(super::MAX_REDACTION_TEXT_BYTES - field.len() - 1);
+        let text = format!("{prefix}\n{field}");
+
+        let whole = redact_text(&text);
+        let parts = super::redact_text_parts(&prefix, &[field.to_owned()]);
+
+        assert_eq!(
+            [
+                whole.as_str() == super::REDACTION_OVERSIZE_MARKER,
+                parts.as_str() == super::REDACTION_OVERSIZE_MARKER,
+            ],
+            [true, true]
+        );
+        assert_eq!(redact_text(&whole), whole);
+        assert_eq!(redact_text(&parts), parts);
     }
 
     #[test]

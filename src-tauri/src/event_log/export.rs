@@ -8,7 +8,9 @@
 //! Formatting is deliberately separate from writing files, so the rules below are unit-testable
 //! without touching the filesystem.
 
-use cmtraceopen_parser::intune::apps::windows::common::{redact_text, split_leading_token};
+use cmtraceopen_parser::intune::apps::windows::common::{
+    redact_text, split_leading_token, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
@@ -173,15 +175,42 @@ fn closing_export_quote(value: &str, quote: char) -> Option<usize> {
     None
 }
 
+fn export_marker_re() -> &'static Regex {
+    static MARKERS: OnceLock<Regex> = OnceLock::new();
+    MARKERS.get_or_init(|| {
+        Regex::new(r"\[sensitive:[A-Za-z]+\]|\[exportmarker:[a-fA-F0-9]{16}\]")
+            .expect("export marker pattern")
+    })
+}
+
+fn is_native_export_marker(token: &str) -> bool {
+    token.starts_with("[sensitive:") && split_export_marker(token).is_some()
+}
+
+fn export_text_fits_next_pass(value: &str) -> bool {
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return false;
+    }
+    if !value.contains("[sensitive:") {
+        return true;
+    }
+    // The shared rules see a fixed-width placeholder in place of each native marker.
+    let placeholder_bytes = "[exportmarker:0000000000000000]".len();
+    let protected_bytes = export_marker_re()
+        .find_iter(value)
+        .map(|matched| matched.as_str())
+        .filter(|token| is_native_export_marker(token))
+        .fold(value.len(), |bytes, token| {
+            bytes - token.len() + placeholder_bytes
+        });
+    protected_bytes <= MAX_REDACTION_TEXT_BYTES
+}
+
 fn redact_shared_export_text(value: &str) -> String {
     if !value.contains("[sensitive:") {
         return redact_text(value);
     }
-    static MARKERS: OnceLock<Regex> = OnceLock::new();
-    let markers = MARKERS.get_or_init(|| {
-        Regex::new(r"\[sensitive:[A-Za-z]+\]|\[exportmarker:[a-fA-F0-9]{16}\]")
-            .expect("export marker pattern")
-    });
+    let markers = export_marker_re();
     let mut originals = HashMap::new();
     let mut next_id = 0usize;
     let mut used = HashSet::new();
@@ -194,7 +223,7 @@ fn redact_shared_export_text(value: &str) -> String {
     // spelling during the shared pass so its field rules still see the entire field and any tail.
     let protected = markers.replace_all(value, |captures: &regex::Captures<'_>| {
         let token = &value[captures.get(0).expect("whole marker match").range()];
-        if !token.starts_with("[sensitive:") || split_export_marker(token).is_none() {
+        if !is_native_export_marker(token) {
             return token.to_owned();
         }
         loop {
@@ -219,6 +248,9 @@ fn redact_shared_export_text(value: &str) -> String {
 }
 
 fn redact_export_text(value: &str) -> String {
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
+    }
     let mut redacted = redact_shared_export_text(value);
     let mut cursor = 0;
     while cursor < redacted.len() {
@@ -290,7 +322,11 @@ fn redact_export_text(value: &str) -> String {
         );
         cursor = content_start + marker_len + replacement.len() + closing_quote_len;
     }
-    redacted
+    if export_text_fits_next_pass(&redacted) {
+        redacted
+    } else {
+        REDACTION_OVERSIZE_MARKER.to_owned()
+    }
 }
 
 /// Map-derived column names present across `records`, in first-seen order.
@@ -1212,6 +1248,29 @@ mod tests {
             redact_export_text("CredentialCustom=[sensitive:SensitiveXmlValue]ABC123456"),
             "CredentialCustom=[sensitive:SensitiveXmlValue]"
         );
+    }
+
+    #[test]
+    fn expanding_export_fields_obey_the_limit_on_the_first_pass() {
+        let account = "\nAccount Name: fixture";
+        let native = " CredentialCustom=fixture";
+        let native_projected = " CredentialCustom=[sensitive:SensitiveXmlValue]";
+        let limit = MAX_REDACTION_TEXT_BYTES;
+        let normal = format!("{}{account}", "x".repeat(limit - account.len()));
+        let with_native_marker = format!("{}{native}", "x".repeat(limit - native_projected.len()));
+        let expected = REDACTION_OVERSIZE_MARKER;
+
+        let outputs = [
+            redact_export_text(&normal),
+            redact_export_text(&with_native_marker),
+        ];
+        assert_eq!(
+            outputs.each_ref().map(|output| output == expected),
+            [true, true]
+        );
+        for output in outputs {
+            assert_eq!(redact_export_text(&output), output);
+        }
     }
 
     #[test]
