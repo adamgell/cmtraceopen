@@ -1259,6 +1259,16 @@ describe("event-log manifest commands", () => {
     });
   });
 
+  it("rejects a nonboolean pattern scope in an expanded manifest", async () => {
+    invokeMock.mockResolvedValueOnce({
+      entries: [],
+      coverage: [{ kind: "missing", path: "/logs/Sys*.evtx", reason: "unmatched", sourceIsPattern: "true" }],
+    });
+
+    await expect(expandEventLogSources([{ path: "/logs/Sys*.evtx", kind: "wildcard" }]))
+      .rejects.toThrow("invalid source manifest coverage at index 0");
+  });
+
   it("validates a channel-clear reply at the shared command boundary", async () => {
     const response = {
       channel: "Application",

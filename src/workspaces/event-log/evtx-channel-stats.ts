@@ -18,6 +18,7 @@ import {
   type ChannelTree,
   type ChannelTreeNode,
 } from "./evtx-channel-order";
+import { formatCoverageGap } from "./evtx-coverage";
 import {
   EVTX_TIME_WINDOW_MS,
   type EvtxArchiveMember,
@@ -203,6 +204,7 @@ interface ChannelGap {
   /** Null for a legacy string, which carries no kind. */
   kind: EvtxCoverageGapKind | null;
   reason: string;
+  sourceIsPattern?: boolean;
 }
 
 /**
@@ -490,27 +492,6 @@ function listChannel(listed: Map<string, ListedChannel>, channel: EvtxChannelInf
 }
 
 /**
- * The reason the backend gives when a wildcard selection matched nothing (`parser.rs`, the
- * `Missing` gap `build_source_manifest` adds for an unmatched pattern). It is matched in this one
- * place. The expansion gives that gap no kind of its own yet, so #936 will replace this match with
- * one.
- */
-export const WILDCARD_MISSING_REASON = "wildcard did not match any filesystem path";
-
-/**
- * A gap the expansion filed about a pattern, whose source is the pattern and no file's path: an
- * unmatched wildcard, or a pattern the backend rejected. Nothing else says a source is a pattern.
- * The backend asks `is_wildcard_source` only of an input selection that does not exist on disk, so
- * a path found by a folder walk, a file whose name holds "[", "*" or "?", an archive member and a
- * shadow copy are all files, whatever characters their path holds.
- */
-function isPatternGap(gap: ChannelGap): boolean {
-  if (gap.kind === "invalidPattern") return true;
-  // A legacy string carries no kind, so for it the reason is all there is to go on.
-  return (gap.kind === "missing" || gap.kind === null) && gap.reason === WILDCARD_MISSING_REASON;
-}
-
-/**
  * Builds the rows, order and counts the pane renders.
  *
  * A gap belongs to a channel when its source is exactly the channel's name (a live channel) or the
@@ -547,19 +528,27 @@ export function buildChannelPaneModel(input: ChannelPaneInput): ChannelPaneModel
     }
   }
 
-  const structured: ChannelGap[] = [
-    ...input.coverageDetails.map(({ source, kind, reason }) => ({ source, kind, reason })),
-    ...input.manifestCoverage.map(({ path, kind, reason }) => ({ source: path, kind, reason })),
+  const structured: EvtxCoverageGap[] = [
+    ...input.coverageDetails,
+    ...input.manifestCoverage.map(({ path, ...gap }) => ({ source: path, ...gap })),
   ];
   // A legacy string repeats a structured gap; it counts only when nothing structured says the same,
   // as for a thrown query, which leaves no structured gap at all.
   const structuredKeys = new Set(structured.map(twinKey));
+  const formattedGaps = new Set(structured.map((gap) => formatCoverageGap(gap).trim()));
   const gaps = [
     ...structured,
-    ...input.legacyCoverage.map(legacyGap).filter((gap) => !structuredKeys.has(twinKey(gap))),
+    ...input.legacyCoverage
+      .filter((message) => !formattedGaps.has(message.trim()))
+      .map(legacyGap)
+      .filter((gap) => !structuredKeys.has(twinKey(gap))),
     ...input.tailCoverage.map(legacyGap).filter((gap) => !NEUTRAL_TAIL_GAP.test(gap.reason)),
   ].filter(isIncomplete);
-  const index = indexGaps(gaps, remoteMachine);
+  // Pattern diagnostics belong to the selection even when a concrete path
+  // has the same spelling. Keep them out of the row index and stray rows.
+  const unattributed = gaps.filter((gap) => gap.sourceIsPattern === true);
+  const concreteGaps = gaps.filter((gap) => gap.sourceIsPattern !== true);
+  const index = indexGaps(concreteGaps, remoteMachine);
 
   const listed = new Map<string, ListedChannel>();
   const listedLogs = new Map<string, ListedChannel>();
@@ -587,7 +576,7 @@ export function buildChannelPaneModel(input: ChannelPaneInput): ChannelPaneModel
   );
   const remotePrefix = remoteMachine ? `${remoteMachine}/` : "";
   const strays = new Map<string, ChannelGap[]>();
-  for (const gap of gaps) {
+  for (const gap of concreteGaps) {
     if (knownSources.has(gap.source)) continue;
     if (remotePrefix !== "" && knownSources.has(gap.source.slice(remotePrefix.length))) continue;
     const list = strays.get(gap.source);
@@ -604,10 +593,9 @@ export function buildChannelPaneModel(input: ChannelPaneInput): ChannelPaneModel
   );
   const takenNames = new Set([...listed.keys()].map((name) => name.toLowerCase()));
   const unopened: EvtxChannelInfo[] = [];
-  const unattributed: ChannelGap[] = [];
   for (const [source, sourceGaps] of strays) {
     if (inventoryOnly.has(source)) continue;
-    const stem = sourceGaps.some(isPatternGap) ? null : evtxStem(source);
+    const stem = evtxStem(source);
     if (stem === null) {
       unattributed.push(...sourceGaps);
       continue;

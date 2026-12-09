@@ -36,9 +36,10 @@ const { useEvtxStore } = await import("./evtx-store");
 const { ChannelPicker } = await import("./ChannelPicker");
 const { buildEvtxVisualTokens, resolveToken } = await import("./evtx-visual-tokens");
 const { orderChannelNames } = await import("./evtx-channel-order");
-const { WILDCARD_MISSING_REASON } = await import("./evtx-channel-stats");
 const { useLogStore } = await import("../../stores/log-store");
 const { useUiStore } = await import("../../stores/ui-store");
+
+const WILDCARD_MISSING_REASON = "wildcard did not match any filesystem path";
 
 function channel(
   name: string,
@@ -837,7 +838,7 @@ describe("gaps that reach no row", () => {
     useEvtxStore.setState({
       coverageDetails: [
         gapRecord("<coverage>", "limit", "4096 further coverage gaps were coalesced"),
-        gapRecord("C:\\logs\\Sys*.evtx", "missing", WILDCARD_MISSING_REASON),
+        { ...gapRecord("C:\\logs\\Sys*.evtx", "missing", WILDCARD_MISSING_REASON), sourceIsPattern: true },
       ],
     });
     render(<ChannelPicker />);

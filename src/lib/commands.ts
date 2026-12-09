@@ -22,7 +22,6 @@ import type {
   DiagnosisFinding,
   DiagnosisSummary,
   EventDiagnosis,
-  EventLogSourceCoverage,
   EventLogSourceKind,
   EventLogSourceManifest,
   EventLogSourceManifestEntry,
@@ -33,7 +32,7 @@ import type {
   EvtxParseResult,
   EvtxRecord,
 } from "../workspaces/event-log/types";
-import { assertParseResultShape } from "../workspaces/event-log/evtx-coverage";
+import { assertParseResultShape, isEventLogSourceCoverage } from "../workspaces/event-log/evtx-coverage";
 import {
   assertUnifiedTimelineShape,
   type TimelineCorrelationEdge,
@@ -1244,16 +1243,6 @@ const EVENT_LOG_SOURCE_KINDS: readonly EventLogSourceKind[] = [
   "archive",
   "vss",
 ];
-const EVENT_LOG_SOURCE_COVERAGE_KINDS: readonly EventLogSourceCoverage["kind"][] =
-  [
-    "unsupported",
-    "accessDenied",
-    "missing",
-    "empty",
-    "invalidPattern",
-    "limitReached",
-  ];
-
 function isManifestEntry(value: unknown): value is EventLogSourceManifestEntry {
   if (typeof value !== "object" || value === null) return false;
   const entry = value as Partial<EventLogSourceManifestEntry>;
@@ -1262,19 +1251,6 @@ function isManifestEntry(value: unknown): value is EventLogSourceManifestEntry {
     typeof entry.path === "string" &&
     typeof entry.kind === "string" &&
     EVENT_LOG_SOURCE_KINDS.includes(entry.kind as EventLogSourceKind)
-  );
-}
-
-function isSourceCoverage(value: unknown): value is EventLogSourceCoverage {
-  if (typeof value !== "object" || value === null) return false;
-  const coverage = value as Partial<EventLogSourceCoverage>;
-  return (
-    typeof coverage.path === "string" &&
-    typeof coverage.reason === "string" &&
-    typeof coverage.kind === "string" &&
-    EVENT_LOG_SOURCE_COVERAGE_KINDS.includes(
-      coverage.kind as EventLogSourceCoverage["kind"],
-    )
   );
 }
 
@@ -1306,7 +1282,7 @@ function assertEventLogSourceManifest(
     );
   }
   const invalidCoverageIndex = manifest.coverage.findIndex(
-    (coverage) => !isSourceCoverage(coverage),
+    (coverage) => !isEventLogSourceCoverage(coverage),
   );
   if (invalidCoverageIndex >= 0) {
     throw new Error(

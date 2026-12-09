@@ -798,6 +798,8 @@ fn parse_text_member(
         );
         coverage_gaps.push(gap);
     }
+    let record_budget_gap_index =
+        (truncated && line_limit == max_records).then_some(coverage_gaps.len());
     if truncated {
         coverage_gaps.push(EvtxCoverageGap::new(
             source_label,
@@ -819,6 +821,7 @@ fn parse_text_member(
         parse_errors: parsed.parse_errors,
         messages,
         coverage_gaps,
+        record_budget_gap_index,
     })
 }
 
@@ -895,6 +898,7 @@ fn bound_archive_records(
     }
     let omitted = parsed.records.len() - remaining;
     parsed.records.truncate(remaining);
+    parsed.record_budget_gap_index = Some(parsed.coverage_gaps.len());
     let gap = EvtxCoverageGap::new(
         source,
         EvtxCoverageGapKind::Limit,

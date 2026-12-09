@@ -7,9 +7,9 @@ import {
   recordTimestampMs,
   scaleActivityBars,
   summarizeLogSources,
-  WILDCARD_MISSING_REASON,
   type ChannelPaneInput,
 } from "./evtx-channel-stats";
+import { formatCoverageGap } from "./evtx-coverage";
 import type {
   EvtxChannelInfo,
   EvtxCoverageGap,
@@ -17,6 +17,7 @@ import type {
   EvtxRecord,
 } from "./types";
 
+const WILDCARD_MISSING_REASON = "wildcard did not match any filesystem path";
 const HOUR = 60 * 60 * 1000;
 const NOW = Date.UTC(2026, 9, 10, 12, 0, 0);
 const DAY_START = NOW - 24 * HOUR;
@@ -1138,8 +1139,8 @@ describe("sources no listed channel came from", () => {
     const built = buildChannelPaneModel(
       filesInput({
         manifestCoverage: [
-          { kind: "missing", path: "C:\\logs\\Sys*.evtx", reason: WILDCARD_MISSING_REASON },
-          { kind: "missing", path: "C:\\logs\\Sec?rity.evtx", reason: WILDCARD_MISSING_REASON },
+          { kind: "missing", path: "C:\\logs\\Sys*.evtx", reason: WILDCARD_MISSING_REASON, sourceIsPattern: true },
+          { kind: "missing", path: "C:\\logs\\Sec?rity.evtx", reason: WILDCARD_MISSING_REASON, sourceIsPattern: true },
         ],
       }),
     );
@@ -1147,6 +1148,54 @@ describe("sources no listed channel came from", () => {
     expect(built.channels.map((channel) => channel.name)).toEqual(["System"]);
     expect(built.unattributed.count).toBe(2);
     expect(built.unattributed.reasons[0]).toBe(`C:\\logs\\Sys*.evtx: ${WILDCARD_MISSING_REASON}`);
+  });
+
+  it("discloses a blocked wildcard selection without inventing an unopened file row", () => {
+    const deniedPattern = {
+      kind: "accessDenied" as const,
+      path: "C:\\logs\\Archive-*.evtx",
+      reason: "archived event-log sources require an elevated process",
+      sourceIsPattern: true,
+    };
+    const built = buildChannelPaneModel(filesInput({ manifestCoverage: [deniedPattern] }));
+
+    expect(built.channels.map((channel) => channel.name)).toEqual(["System"]);
+    expect(built.totalCount).toBe(1);
+    expect(built.unattributed.reasons).toContain(deniedPattern.path + ": " + deniedPattern.reason);
+  });
+
+  it("attributes gaps only to concrete paths even when a pattern has the same spelling", () => {
+    const literalGap = gap("C:\\logs\\Security[copy].evtx", "missing", WILDCARD_MISSING_REASON);
+    const built = buildChannelPaneModel(
+      filesInput({
+        coverageDetails: [
+          { ...gap("C:\\logs\\System.evtx", "missing", "pattern was blocked"), sourceIsPattern: true },
+          { ...literalGap, sourceIsPattern: true },
+          literalGap,
+        ],
+      }),
+    );
+
+    expect(built.rows.get("System")?.state).toBe("read");
+    expect(built.rows.get("Security[copy]")?.state).toBe("notRead");
+    expect(built.unattributed.count).toBe(2);
+  });
+
+  it("discards a legacy pattern twin before splitting a path containing a colon", () => {
+    const pattern = {
+      ...gap("/logs/report.evtx: staging/*.evtx", "missing", WILDCARD_MISSING_REASON),
+      sourceIsPattern: true,
+    };
+    const built = buildChannelPaneModel(
+      filesInput({
+        channels: [file("System", "/logs/report.evtx")],
+        coverageDetails: [pattern],
+        legacyCoverage: [formatCoverageGap(pattern)],
+      }),
+    );
+
+    expect(built.rows.get("System")?.state).toBe("read");
+    expect(built.unattributed.reasons).toEqual([formatCoverageGap(pattern)]);
   });
 
   it("discloses a gap on a folder, a gap with no source and a gap from a source nobody listed", () => {
@@ -1239,10 +1288,12 @@ describe("sources the backend accepts, mirrored", () => {
     const built = buildChannelPaneModel(
       filesInput({
         manifestCoverage: [
-          { kind: "invalidPattern", path: "C:\\logs\\Sys[t.evtx", reason: "the pattern is not valid" },
+          { kind: "invalidPattern", path: "C:\\logs\\Sys[t.evtx", reason: "the pattern is not valid", sourceIsPattern: true },
         ],
-        coverageDetails: [gap("\\\\?\\C:\\logs\\Sys*.evtx", "missing", WILDCARD_MISSING_REASON)],
-        // A legacy string has no kind, so the reason is all there is to match.
+        coverageDetails: [
+          { ...gap("\\\\?\\C:\\logs\\Sys*.evtx", "missing", WILDCARD_MISSING_REASON), sourceIsPattern: true },
+          { ...gap("C:\\logs\\Sec?rity.evtx", "missing", WILDCARD_MISSING_REASON), sourceIsPattern: true },
+        ],
         legacyCoverage: [`C:\\logs\\Sec?rity.evtx: ${WILDCARD_MISSING_REASON}`],
       }),
     );

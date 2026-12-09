@@ -66,6 +66,9 @@ pub struct EvtxCoverageGap {
     pub source: String,
     pub kind: EvtxCoverageGapKind,
     pub reason: String,
+    /// The source names an unresolved input pattern, rather than a file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_is_pattern: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +89,7 @@ impl EvtxCoverageGap {
             source: source.into(),
             kind,
             reason: reason.into(),
+            source_is_pattern: false,
             chunk_id: None,
             event_record_id: None,
             event_record_id_text: None,
