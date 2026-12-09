@@ -425,7 +425,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     estimateSize: (index) => wrapsLogText
       ? wrapRowEstimates.current.get(getRowKey(index)) ?? listMetrics.rowHeight
       : listMetrics.rowHeight,
-    getItemKey: wrapsLogText ? getRowKey : undefined,
+    getItemKey: getRowKey,
     anchorTo: wrapsLogText && !isPaused ? "end" : "start",
     scrollEndThreshold: 50,
     useAnimationFrameWithResizeObserver: wrapsLogText,
@@ -456,7 +456,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     if (!wrapsLogText && !previous.wrapsLogText) return;
 
     const element = parentRef.current;
-    if (element && wrapsLogText && previous.firstEntry === firstEntry) {
+    if (element && previous.firstEntry === firstEntry) {
       const scrollTop = element.scrollTop;
       // The current spacer still represents the layout before invalidation.
       const spacerHeight = element.firstElementChild?.clientHeight ?? element.scrollHeight;

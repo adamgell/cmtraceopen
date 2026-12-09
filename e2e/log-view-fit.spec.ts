@@ -199,7 +199,7 @@ test("caps wrapped Log Text and keeps neighboring rows readable", async ({ page 
   await expect((await openWrapSettings()).locator("option:checked")).toHaveText("2 lines");
 });
 
-test("resizing wrapped Log Text preserves the first visible row and its offset", async ({ page }) => {
+test("resizing or turning off wrapped Log Text preserves the first visible row and its offset", async ({ page }) => {
   expect(appEnforceCommand).toBeDefined();
   await page.setViewportSize({ width: 1024, height: 520 });
   await page.goto("/");
@@ -273,6 +273,15 @@ test("resizing wrapped Log Text preserves the first visible row and its offset",
 
   await dragLogText(600, 164, 6);
   await expect.poll(positionAfterResize).toEqual({ id: before.id, offsetError: 0, heightChange: 0 });
+
+  await page.evaluate(async () => {
+    const { useUiStore } = await import("/src/stores/ui-store.ts");
+    useUiStore.getState().setLogTextLineLimit(1);
+  });
+  await expect.poll(async () => {
+    const { id, offsetError, heightChange } = await positionAfterResize();
+    return { id, offsetError, shrank: heightChange < 0 };
+  }).toEqual({ id: before.id, offsetError: 0, shrank: true });
 });
 
 test("keeps following the newest log entry when wrapping changes row heights", async ({ page }) => {
