@@ -41,6 +41,19 @@ fn compact_offset_and_local_timestamps_retain_long_fractions_as_evidence() {
 }
 
 #[test]
+fn audit_review_colon_offset_after_repeated_spaces_retains_the_source_timestamp() {
+    let raw = "2016-12-31  18:59:60.1234567891-05:00";
+    let timestamp = normalize_timestamp(raw);
+    assert_eq!(timestamp.raw_text, raw);
+    assert_eq!(timestamp.kind, PortalTimestampKind::Offset);
+    assert_eq!(timestamp.original_offset.as_deref(), Some("-05:00"));
+    assert_eq!(
+        timestamp.normalized_utc.as_deref(),
+        Some("2016-12-31T23:59:60.123456Z")
+    );
+}
+
+#[test]
 fn compact_offsets_require_whole_minutes_within_the_offset_range() {
     for raw in ["2026-07-15 07:00:00+2359", "2026-07-15T07:00:00-23:59"] {
         assert_eq!(

@@ -190,6 +190,30 @@ fn explicit_source_offsets_remain_authoritative() {
 }
 
 #[test]
+fn audit_review_fallback_record_with_a_long_fraction_retains_utc_and_raw_time() {
+    for (zone, utc) in [
+        ("UTC", "2026-03-12T11:16:37.123Z"),
+        ("America/New_York", "2026-03-12T15:16:37.123Z"),
+    ] {
+        in_timezone(
+            "audit_review_fallback_record_with_a_long_fraction_retains_utc_and_raw_time",
+            zone,
+            || {
+                let lines = parse_ime_content("2026-03-12 11:16:37.1234567891 plain line 1");
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].message, "plain line 1");
+                assert_eq!(
+                    lines[0].timestamp.as_deref(),
+                    Some("2026-03-12 11:16:37.1234567891")
+                );
+                assert_eq!(lines[0].timestamp_utc.as_deref(), Some(utc));
+                assert_eq!(lines[0].timezone_offset, None);
+            },
+        );
+    }
+}
+
+#[test]
 fn invalid_or_missing_clocks_retain_records_without_epochs() {
     for zone in ["Europe/London", "UTC"] {
         in_timezone(
