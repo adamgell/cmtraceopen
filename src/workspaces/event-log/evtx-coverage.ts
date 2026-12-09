@@ -33,7 +33,7 @@ const COVERAGE_GAP_KINDS: Record<EvtxCoverageGapKind, true> = {
 const ARCHIVE_MEMBER_KINDS = ["evtx", "text", "registry", "binary", "directory"] as const;
 const ARCHIVE_MEMBER_OUTCOMES = [
   "parsed",
-  "inventory",
+  "inventoryOnly",
   "unsupported",
   "malformed",
   "duplicate",
@@ -306,7 +306,9 @@ const KINDS_THAT_LOSE_NO_RECORD: ReadonlySet<EvtxCoverageGapKind> = new Set<Evtx
 /**
  * Whether any source's records were not (all) loaded, so a surface that reasons about what the
  * loaded events leave out (the correlation dock's "no other entries", its "time only, not linked")
- * must say the data may be incomplete. `gaps` is the merged, typed list (`mergeDiagnosisCoverageGaps`).
+ * must say the data may be incomplete. Archive members with the `inventoryOnly` outcome are
+ * reported as provenance and do not enter this list. Genuine unsupported reads are typed gaps.
+ * `gaps` is the merged, typed list (`mergeDiagnosisCoverageGaps`).
  * Not exported: on a list that is not the merged one it skips the manifest, legacy and live-tail gaps,
  * so every consumer goes through `unreadSourcesFrom` (or the `useUnreadSources` hook over it).
  * A gap is not evidence that an event did not occur, and the absence of one is not evidence that

@@ -42,8 +42,10 @@ export function EvtxCoverageBanner() {
   const archiveMemberMessages = useMemo(
     () => [
       ...displayedArchiveMembers.map(
-        ({ path, kind, outcome, sha256 }) =>
-          `${path}: ${kind} ${outcome}${sha256 ? ` (sha256:${sha256})` : ""}`
+        ({ path, kind, outcome, sha256 }) => {
+          const outcomeLabel = outcome === "inventoryOnly" ? "inventory only" : outcome;
+          return `${path}: ${kind} ${outcomeLabel}${sha256 ? ` (sha256:${sha256})` : ""}`;
+        }
       ),
       ...(omittedArchiveMembers > 0
         ? [`<archive member metadata: ${omittedArchiveMembers} omitted by display limit>`]

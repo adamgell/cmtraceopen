@@ -504,7 +504,7 @@ where
                 if failure.is_some() {
                     EvtxArchiveMemberOutcome::Malformed
                 } else {
-                    EvtxArchiveMemberOutcome::Inventory
+                    EvtxArchiveMemberOutcome::InventoryOnly
                 },
             );
             if let Some(reason) = failure {
@@ -615,7 +615,7 @@ where
                             normalized_label.clone(),
                             member_kind,
                             Some(digest),
-                            EvtxArchiveMemberOutcome::Inventory,
+                            EvtxArchiveMemberOutcome::InventoryOnly,
                         );
                     }
                     Err(error) => {
@@ -1155,7 +1155,8 @@ mod tests {
         EvtxCoverageGap, EvtxCoverageGapKind,
     };
     use super::super::parser::{
-        parse_evtx_manifest, EventLogSource, EventLogSourceKind, EventLogSourceManifest,
+        parse_evtx_files, parse_evtx_manifest, EventLogSource, EventLogSourceKind,
+        EventLogSourceManifest,
     };
     use super::{
         account_archive_bytes, archive_budget_allows, archive_member_count, archive_member_kind,
@@ -1676,7 +1677,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_inventory_members_preserve_provenance_without_coverage_errors() {
+    fn archive_inventory_only_members_are_distinct_from_unsupported_reads() {
         let root = tempfile::tempdir().expect("create fixture directory");
         let path = root.path().join("inventory.zip");
         let file = File::create(&path).expect("create archive");
@@ -1693,26 +1694,40 @@ mod tests {
                 .write_all(b"synthetic inventory")
                 .expect("write inventory");
         }
+        writer
+            .add_symlink("Security.evtx", "inventory/cached.bin", options)
+            .expect("write unsupported member");
         writer.finish().expect("finish archive");
 
         let maps = RwLock::new(MapRegistry::new());
         let providers = RwLock::new(super::super::provider_db::ProviderStore::default());
-        let (parsed, members) =
-            collect_archive(&path, &maps, &providers, usize::MAX).expect("open inventory archive");
+        let parsed = parse_evtx_files(&[path.to_string_lossy().into_owned()], &maps, &providers)
+            .expect("open inventory archive");
 
-        assert!(members.is_empty());
-        assert_eq!(parsed.parse_errors, 0);
-        assert!(parsed.coverage.is_empty());
-        assert!(parsed.messages.is_empty());
-        let metadata = serde_json::to_value(&parsed.metadata).expect("serialize inventory");
+        assert!(parsed.records.is_empty());
+        assert_eq!(parsed.parse_errors, 1);
+        assert_eq!(parsed.error_messages.len(), 1);
+        let [gap] = parsed.coverage_gaps.as_slice() else {
+            panic!(
+                "expected one unsupported read, got {:?}",
+                parsed.coverage_gaps
+            );
+        };
+        assert!(gap.source.ends_with("::Security.evtx"));
+        assert_eq!(gap.kind, EvtxCoverageGapKind::Unsupported);
+
+        assert_eq!(parsed.archive_members.len(), 4);
+        let metadata = serde_json::to_value(&parsed.archive_members).expect("serialize inventory");
         assert_eq!(metadata[0]["kind"], "directory");
-        assert_eq!(metadata[0]["outcome"], "inventory");
+        assert_eq!(metadata[0]["outcome"], "inventoryOnly");
         assert!(metadata[0].get("sha256").is_none());
         for (index, kind) in [(1, "registry"), (2, "binary")] {
             assert_eq!(metadata[index]["kind"], kind);
-            assert_eq!(metadata[index]["outcome"], "inventory");
+            assert_eq!(metadata[index]["outcome"], "inventoryOnly");
             assert_eq!(metadata[index]["sha256"].as_str().unwrap().len(), 64);
         }
+        assert_eq!(metadata[3]["kind"], "evtx");
+        assert_eq!(metadata[3]["outcome"], "unsupported");
     }
 
     #[test]
@@ -1769,7 +1784,7 @@ mod tests {
         );
         assert!(retained
             .iter()
-            .all(|member| member.outcome == EvtxArchiveMemberOutcome::Inventory));
+            .all(|member| member.outcome == EvtxArchiveMemberOutcome::InventoryOnly));
     }
     #[test]
     fn text_archive_members_use_existing_parser_and_preserve_source() {
