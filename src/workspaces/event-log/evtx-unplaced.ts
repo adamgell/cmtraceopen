@@ -31,6 +31,7 @@ import {
   originLabel,
   timelineOriginId,
   unplacedSummary,
+  type TimelineOrigin,
   type UnplacedItem,
 } from "./unified-timeline";
 
@@ -45,6 +46,8 @@ export interface UnplacedRow {
   /** Unique within the list, for React. */
   key: string;
   originId: string;
+  /** The original engine evidence used to resolve a loaded archive text row. */
+  logOrigin: Extract<TimelineOrigin, { kind: "log" }> | null;
   kind: "event" | "log";
   /** The kind chip the Chains tab uses (8.13): `EVT` or `LOG`. */
   chip: KindChip;
@@ -92,6 +95,7 @@ function toRow(item: UnplacedItem, index: number): UnplacedRow {
       ...base,
       kind: "event",
       chip: chipForOriginKind(origin.kind),
+      logOrigin: null,
       position: record === null ? "no record ID" : `record ${record}`,
       file: null,
       line: null,
@@ -101,6 +105,7 @@ function toRow(item: UnplacedItem, index: number): UnplacedRow {
     ...base,
     kind: "log",
     chip: chipForOriginKind(origin.kind),
+    logOrigin: origin,
     position: `line ${origin.line}`,
     file: origin.file,
     line: origin.line,

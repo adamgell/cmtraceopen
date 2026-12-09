@@ -579,7 +579,8 @@ function referenceKey(value: DiagnosisEventEvidence): string {
  * digest-bounded values included). A reference that names more than one loaded record adds all of
  * them and is counted as ambiguous: the UI does not guess which one the engine meant, and it does
  * not drop any. References are counted once each however many times the finding cites them. Evidence
- * that is not an event (text-log lines, Intune, SCCM) is not a grid record and is not counted.
+ * from archive text lines can select a grid row through its session reference. This event scope
+ * counts only event references.
  * `engineBounded` is `summaryIsBounded` for the summary the finding came from.
  */
 export function scopeForFinding(

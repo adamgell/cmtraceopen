@@ -23,6 +23,10 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
+import { EvtxArchiveRecordAction } from "./EvtxArchiveRecordAction";
+import { timelineTextMatches } from "./evtx-insights-data";
+import { showArchiveRecord } from "./evtx-select-record";
+import { useEvtxStore } from "./evtx-store";
 import type { CorrelationSizes } from "./evtx-correlation-sizes";
 import {
   OPEN_IN_LOG_VIEWER_LABEL,
@@ -62,6 +66,15 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
   const openFilePath = useLogStore((s) => s.openFilePath);
   const sourceOpenMode = useLogStore((s) => s.sourceOpenMode);
   const entries = useLogStore((s) => s.entries);
+  const records = useEvtxStore((s) => s.records);
+  const archiveMembers = useEvtxStore((s) => s.archiveMembers);
+  const archiveSources = useMemo(() => {
+    const paths = new Set(archiveMembers.filter((member) => member.kind === "text").map((member) => member.path));
+    for (const record of records) {
+      if (record.originKind === "log") paths.add(record.sourceLabel);
+    }
+    return paths;
+  }, [archiveMembers, records]);
 
   // The lines the list names in the open file: the Log Viewer's pass keeps only these, so a large
   // tailed file does not build a set of every line, and the pass is memoized on what it reads.
@@ -151,6 +164,9 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
         style={{ listStyle: "none", margin: 0, padding: 0, display: "grid", fontSize: `${sizes.lane}px` }}
       >
         {view.rows.map((row) => {
+          const logOrigin = row.logOrigin;
+          const isArchiveLog = logOrigin !== null && (archiveSources.has(logOrigin.file) ||
+            [...archiveSources].some((path) => timelineTextMatches(logOrigin.file, path)));
           const availability =
             row.file === null || row.line === null
               ? null
@@ -175,7 +191,16 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
               <span style={{ fontFamily: tokens.fontFamilyNumeric, color: tokens.colorNeutralForeground2 }}>
                 {row.position}
               </span>
-              {availability !== null && (
+              {isArchiveLog && (
+                <EvtxArchiveRecordAction
+                  origin={logOrigin}
+                  label={`${row.label}, ${row.position}`}
+                  updating={updating}
+                  fontSize={sizes.lane}
+                  navigation={{ records, show: showArchiveRecord }}
+                />
+              )}
+              {!isArchiveLog && availability !== null && (
                 <Button
                   appearance="subtle"
                   size="small"

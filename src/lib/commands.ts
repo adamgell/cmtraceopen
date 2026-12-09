@@ -1514,7 +1514,8 @@ function isDiagnosisEvidence(value: unknown): value is DiagnosisEvidence {
         isDiagnosisIdentityString(evidence.filePath) &&
         isDiagnosisInteger(evidence.lineNumber) &&
         evidence.lineNumber > 0 &&
-        isDiagnosisInteger(evidence.entryId)
+        isDiagnosisInteger(evidence.entryId) &&
+        (evidence.archiveRecordId === undefined || isDiagnosisInteger(evidence.archiveRecordId))
       );
     case "event": {
       if (

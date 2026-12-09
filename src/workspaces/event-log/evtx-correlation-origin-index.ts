@@ -214,6 +214,21 @@ export function logOriginNamesRecord(origin: TimelineOrigin, record: EvtxRecord)
   return bundleAgrees(origin, record.sourceLabel);
 }
 
+/** The log origin of the exact archive row sent to the diagnosis session. */
+export function archiveLogOrigin(record: EvtxRecord | undefined): Extract<TimelineOrigin, { kind: "log" }> | null {
+  if (record?.originKind !== "log" || !Number.isSafeInteger(record.eventRecordId) || record.eventRecordId < 0) return null;
+  return {
+    kind: "log",
+    file: record.sourceLabel,
+    source: record.sourceLabel,
+    component: normalizedProvenance(record.provider),
+    machine: normalizedProvenance(record.computer),
+    bundle: bundleOfSource(record.sourceLabel),
+    line: Math.min(record.eventRecordId, LOG_LINE_MAX),
+    recordId: record.eventRecordId,
+  };
+}
+
 /**
  * Whether the event join can never name `record`, whatever the timeline holds: an EVENT record whose
  * timeline origin carries no usable record identity. The engine still places such a record and gives

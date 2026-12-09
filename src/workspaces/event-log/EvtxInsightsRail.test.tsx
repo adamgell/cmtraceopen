@@ -108,6 +108,33 @@ describe("EvtxInsightsRail", () => {
     expect(screen.queryByRole("tab", { name: /Chains/ })).toBeNull();
   });
 
+  it("selects the archive row cited by a finding even when its display path was redacted", () => {
+    const archive: EvtxRecord = {
+      ...RECORD, id: 42, originKind: "log", sourceLabel: "C:\\Logs\\report.zip::logs/Client.log",
+      eventRecordId: 7,
+    };
+    const evidence = {
+      kind: "textLog" as const,
+      value: { source: "[projected]", filePath: "[projected]", entryId: 7, lineNumber: 7, archiveRecordId: 42 },
+    };
+    const summary = { ...SUMMARY, findings: [{ ...SUMMARY.findings[0]!, evidence: [evidence] }] };
+    useEvtxLayoutStore.setState({ activeView: "correlation" });
+    useEvtxStore.setState({ records: [{ ...archive, message: "Replacement archive contents" }] });
+    render(<EvtxInsightsRail summary={summary} records={[archive]} archiveEvidenceRecords={[archive]} />);
+
+    const action = screen.getByRole("button", { name: /Show in table/ });
+    expect(action).toHaveAccessibleDescription("No loaded log record matches this entry, so no record is selected.");
+    fireEvent.click(action);
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+
+    act(() => useEvtxStore.setState({ records: [archive] }));
+    expect(screen.queryByText(/archiveRecordId/)).toBeNull();
+    fireEvent.click(action);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(42);
+    expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+  });
+
   it("counts actionable findings from the authoritative total on the Insights tab", () => {
     render(
       <EvtxInsightsRail

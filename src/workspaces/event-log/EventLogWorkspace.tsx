@@ -413,7 +413,10 @@ export function EventLogWorkspace() {
     [coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps],
   );
 
-  const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
+  const [diagnosis, setDiagnosis] = useState<{
+    summary: DiagnosisSummary;
+    records: readonly EvtxRecord[];
+  } | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
   const [analysisStatus, setAnalysisStatus] =
     useState<EventLogAnalysisSessionStatus | null>(null);
@@ -593,7 +596,7 @@ export function EventLogWorkspace() {
             loadedCount: useEvtxStore.getState().records.length,
             textLogCount: snapshot.entries.length,
           });
-          setDiagnosis(result.diagnosis);
+          setDiagnosis({ summary: result.diagnosis, records: snapshot.records });
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -927,8 +930,9 @@ export function EventLogWorkspace() {
               {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
               <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
                 <EvtxInsightsRail
-                  summary={diagnosis}
+                  summary={diagnosis?.summary ?? null}
                   records={analysisRecords}
+                  archiveEvidenceRecords={diagnosis?.records}
                   pending={timelinePending}
                   error={diagnosisError}
                   scope={analysisScope}

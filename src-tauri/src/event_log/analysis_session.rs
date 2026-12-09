@@ -351,9 +351,14 @@ impl EventLogAnalysisSession {
                         *self.diagnosis_input_gap_counts.entry(detail).or_default() += 1;
                         continue;
                     }
-                    if let Some(finding) =
+                    let archive_record_id = record.id;
+                    if let Some(mut finding) =
                         cmtraceopen_parser::diagnosis::adapt_log_entry(evtx_log_entry(record))
                     {
+                        if let Some(EvidenceRef::TextLog(reference)) = finding.evidence.first_mut()
+                        {
+                            reference.archive_record_id = Some(archive_record_id);
+                        }
                         self.retain_text_finding(finding)?;
                     }
                 }
@@ -1961,22 +1966,29 @@ mod tests {
         let event = mdm_success_record(1);
         let mut archive = record(2, 2, "Enrollment failed with error 0x80070005");
         archive.origin_kind = EvtxOriginKind::Log;
-        archive.source_label = "Application.evtx".into();
+        archive.source_label = r"C:\Users\Synthetic Lab\archive.zip::Client.log".into();
+        archive.id = 42;
 
         session.append(vec![event, archive], Vec::new()).unwrap();
         session.finalize().unwrap();
         let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
 
         assert_eq!(summary.events.len(), 1);
-        assert!(summary.findings.iter().any(|finding| {
-            finding.evidence.iter().any(|evidence| {
-                matches!(
-                    evidence,
-                    EvidenceRef::TextLog(value)
-                        if value.source == "Application.evtx" && value.entry_id == 2
-                )
+        let archive_evidence = summary
+            .findings
+            .iter()
+            .flat_map(|finding| &finding.evidence)
+            .find_map(|evidence| match evidence {
+                EvidenceRef::TextLog(value) if value.entry_id == 2 => Some(value),
+                _ => None,
             })
-        }));
+            .expect("archive finding retains its original text coordinates");
+        assert_eq!(
+            serde_json::to_value(archive_evidence).unwrap()["archiveRecordId"],
+            42
+        );
+        assert!(!archive_evidence.source.contains("Synthetic Lab"));
+        assert!(!archive_evidence.file_path.contains("Synthetic Lab"));
     }
 
     #[test]
