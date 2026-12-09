@@ -18,6 +18,21 @@ pub mod dns_audit;
 use crate::models::log_entry::ParseResult;
 use std::path::Path;
 
+/// Read an event timestamp with an explicit offset or a provider's offsetless UTC clock.
+#[cfg(any(feature = "event-log", feature = "sysmon"))]
+pub(crate) fn windows_event_millis(timestamp: &str) -> Option<i64> {
+    use cmtraceopen_parser::timestamp::rfc3339_millis;
+    rfc3339_millis(timestamp)
+        .or_else(|_| {
+            // Offsetless event stamps use the provider's ISO date/time separator.
+            if timestamp.as_bytes().get(10) != Some(&b'T') {
+                return Err("invalid event timestamp");
+            }
+            rfc3339_millis(&format!("{timestamp}Z"))
+        })
+        .ok()
+}
+
 /// Parse a log file from disk, auto-detecting its format.
 ///
 /// Handles the native-only paths (ETL rejection, DNS EVTX routing under the

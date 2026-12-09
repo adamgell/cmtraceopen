@@ -18,7 +18,7 @@
 
 use std::sync::OnceLock;
 
-use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+use jiff::{civil::DateTime, Zoned};
 use regex::Regex;
 
 use super::classify::{classify_semantics, classify_source, parse_version_banner};
@@ -826,17 +826,9 @@ fn normalize_level(raw: Option<&str>) -> PortalConsoleLevel {
     }
 }
 
-/// Fixed-width nanosecond rendering of `normalized_utc`.
-///
-/// The timestamp column grammar accepts 1-9 fractional digits because Console can emit
-/// nanosecond precision, and chrono carries the parsed value at nanosecond resolution. A
-/// narrower format (this used to be `%.6f`) would round a 7-9 digit source timestamp away
-/// while `raw_text` still showed the full text, so the two fields would silently disagree
-/// about the same instant. Nine digits is the widest the grammar can produce, so this cannot
-/// truncate. It is deliberately fixed-width rather than chrono's variable `%.f` / `AutoSi`:
-/// a constant number of fractional digits keeps byte comparison of two `normalized_utc`
-/// values consistent with comparing the instants they denote.
-const NORMALIZED_UTC_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.9fZ";
+// Console can emit up to nine fractional digits. A fixed width preserves source
+// precision and makes normalized UTC timestamps lexically sortable.
+const NORMALIZED_UTC_PRECISION: usize = 9;
 
 /// Normalize a Console timestamp.
 ///
@@ -877,9 +869,9 @@ fn normalize_timestamp(
     match &offset {
         Some(offset_text) => {
             let combined = format!("{naive_text}{offset_text}");
-            match DateTime::<FixedOffset>::parse_from_str(&combined, "%Y-%m-%d %H:%M:%S%.f%z") {
+            match Zoned::strptime("%Y-%m-%d %H:%M:%S%.f%z", &combined) {
                 Ok(parsed) => {
-                    let kind = if parsed.offset().local_minus_utc() == 0 {
+                    let kind = if parsed.offset().seconds() == 0 {
                         PortalTimestampKind::Utc
                     } else {
                         PortalTimestampKind::Offset
@@ -887,12 +879,11 @@ fn normalize_timestamp(
                     PortalTimestamp {
                         raw_text: raw.to_string(),
                         original_offset: offset,
-                        normalized_utc: Some(
-                            parsed
-                                .with_timezone(&Utc)
-                                .format(NORMALIZED_UTC_FORMAT)
-                                .to_string(),
-                        ),
+                        normalized_utc: Some(crate::timestamp::utc_string_with_precision(
+                            parsed.timestamp(),
+                            naive_text.get(17..19) == Some("60"),
+                            NORMALIZED_UTC_PRECISION,
+                        )),
                         kind,
                     }
                 }
@@ -904,7 +895,7 @@ fn normalize_timestamp(
                 },
             }
         }
-        None => match NaiveDateTime::parse_from_str(&naive_text, "%Y-%m-%d %H:%M:%S%.f") {
+        None => match DateTime::strptime("%Y-%m-%d %H:%M:%S%.f", &naive_text) {
             Ok(_) => PortalTimestamp {
                 raw_text: raw.to_string(),
                 original_offset: None,
