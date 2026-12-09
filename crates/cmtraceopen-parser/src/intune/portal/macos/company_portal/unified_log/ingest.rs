@@ -767,15 +767,11 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
 }
 
 fn from_offset_datetime(raw: &str, parsed: Zoned) -> PortalTimestamp {
+    // The accepted offset is the rightmost marker, even without a date/time separator.
     let leap_second = raw
         .trim()
-        .split_once(|c: char| c.is_whitespace() || matches!(c, 'T' | 't'))
-        .and_then(|(_, time)| {
-            time.trim_start()
-                .split(['.', '+', '-', '\u{2212}', 'Z', 'z'])
-                .next()
-        })
-        .is_some_and(crate::timestamp::clock_has_leap_second);
+        .rsplit_once(['+', '-', '\u{2212}', 'Z', 'z'])
+        .is_some_and(|(clock, _)| crate::timestamp::clock_has_leap_second(clock));
     let offset_seconds = parsed.offset().seconds();
     let kind = if offset_seconds == 0 {
         PortalTimestampKind::Utc
