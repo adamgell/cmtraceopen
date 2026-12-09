@@ -39,6 +39,7 @@ pub enum AppWorkspace {
     Deployment,
     EventLog,
     EspDiagnostics,
+    Sccm,
     Secureboot,
     Sysmon,
     Timeline,
@@ -58,6 +59,7 @@ impl AppWorkspace {
             Self::Deployment => "deployment",
             Self::EventLog => "event-log",
             Self::EspDiagnostics => "esp-diagnostics",
+            Self::Sccm => "sccm",
             Self::Secureboot => "secureboot",
             Self::Sysmon => "sysmon",
             Self::Timeline => "timeline",
@@ -78,6 +80,7 @@ impl AppWorkspace {
             "deployment" => Some(Self::Deployment),
             "event-log" => Some(Self::EventLog),
             "esp-diagnostics" => Some(Self::EspDiagnostics),
+            "sccm" => Some(Self::Sccm),
             "secureboot" => Some(Self::Secureboot),
             "sysmon" => Some(Self::Sysmon),
             "timeline" => Some(Self::Timeline),
@@ -295,45 +298,43 @@ mod tests {
 
     #[test]
     fn workspace_ids_match_the_frontend_union() {
-        // Guards the Rust <-> TypeScript allowlist. A new workspace must be
-        // added to both or restoration silently falls back to the default.
-        let ids: Vec<&str> = [
-            AppWorkspace::Log,
-            AppWorkspace::Intune,
-            AppWorkspace::NewIntune,
-            AppWorkspace::Dsregcmd,
-            AppWorkspace::MacosDiag,
-            AppWorkspace::MacosJamf,
-            AppWorkspace::Deployment,
-            AppWorkspace::EventLog,
-            AppWorkspace::EspDiagnostics,
-            AppWorkspace::Secureboot,
-            AppWorkspace::Sysmon,
-            AppWorkspace::Timeline,
-            AppWorkspace::DnsDhcp,
-        ]
-        .iter()
-        .map(|workspace| workspace.as_id())
-        .collect();
-
-        assert_eq!(
-            ids,
-            vec![
-                "log",
-                "intune",
-                "new-intune",
-                "dsregcmd",
-                "macos-diag",
-                "macos-jamf",
-                "deployment",
-                "event-log",
-                "esp-diagnostics",
-                "secureboot",
-                "sysmon",
-                "timeline",
-                "dns-dhcp",
-            ]
+        let (_, declaration) = include_str!("../../../src/types/log.ts")
+            .split_once("export type WorkspaceId =")
+            .expect("TypeScript declares WorkspaceId");
+        let (union, _) = declaration
+            .split_once(';')
+            .expect("WorkspaceId ends with ;");
+        let variants: Vec<_> = union
+            .split('|')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .collect();
+        assert!(
+            !variants.is_empty(),
+            "WorkspaceId includes concrete workspaces"
         );
+        for variant in variants {
+            let id: String =
+                serde_json::from_str(variant).expect("WorkspaceId has string literals");
+            let wire = serde_json::json!({
+                "reason": "explicitMenu",
+                "workspace": id,
+                "target": { "kind": "workspace" },
+            });
+            let request: ElevationRequest =
+                serde_json::from_value(wire.clone()).unwrap_or_else(|error| {
+                    panic!("explicit restart from {id} must deserialize: {error}")
+                });
+            let request = request
+                .validated()
+                .expect("workspace-only restart is valid");
+            assert_eq!(request.workspace.as_id(), id);
+            assert_eq!(
+                relaunch::parse_workspace_argument(&[format!("--elevation-workspace={id}")]),
+                Some(request.workspace),
+            );
+            assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        }
     }
 
     #[test]
@@ -354,25 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_workspace_ids_round_trip_through_the_closed_allowlist() {
-        for workspace in [
-            AppWorkspace::Log,
-            AppWorkspace::Intune,
-            AppWorkspace::NewIntune,
-            AppWorkspace::Dsregcmd,
-            AppWorkspace::MacosDiag,
-            AppWorkspace::MacosJamf,
-            AppWorkspace::Deployment,
-            AppWorkspace::EventLog,
-            AppWorkspace::EspDiagnostics,
-            AppWorkspace::Secureboot,
-            AppWorkspace::Sysmon,
-            AppWorkspace::Timeline,
-            AppWorkspace::DnsDhcp,
-        ] {
-            assert_eq!(AppWorkspace::from_id(workspace.as_id()), Some(workspace));
-        }
-
+    fn startup_workspace_ids_outside_the_closed_allowlist_are_rejected() {
         for untrusted in ["", "INTUNE", "future-workspace", "../intune"] {
             assert_eq!(AppWorkspace::from_id(untrusted), None, "{untrusted:?}");
         }
