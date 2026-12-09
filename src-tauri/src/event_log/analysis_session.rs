@@ -351,9 +351,14 @@ impl EventLogAnalysisSession {
                         *self.diagnosis_input_gap_counts.entry(detail).or_default() += 1;
                         continue;
                     }
-                    if let Some(finding) =
+                    let archive_record_id = record.id;
+                    if let Some(mut finding) =
                         cmtraceopen_parser::diagnosis::adapt_log_entry(evtx_log_entry(record))
                     {
+                        if let Some(EvidenceRef::TextLog(reference)) = finding.evidence.first_mut()
+                        {
+                            reference.archive_record_id = Some(archive_record_id);
+                        }
                         self.retain_text_finding(finding)?;
                     }
                 }
@@ -501,21 +506,42 @@ impl EventLogAnalysisSession {
         let status = self.status();
         let include_previews = offset == 0;
         let mut preview_bytes = MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES.saturating_sub(4_096);
-        let unplaced_preview = if include_previews {
-            bounded_preview(timeline.unplaced.iter(), &mut preview_bytes)
+        let mut unplaced_preview = if include_previews {
+            bounded_preview(
+                timeline.unplaced.iter().map(|item| UnplacedItem {
+                    origin: item.origin.clone(),
+                    reason: item.reason,
+                    message: None,
+                }),
+                &mut preview_bytes,
+            )
         } else {
             Vec::new()
         };
         let edges_preview = if include_previews {
-            bounded_preview(timeline.edges.iter(), &mut preview_bytes)
+            bounded_preview(timeline.edges.iter().cloned(), &mut preview_bytes)
         } else {
             Vec::new()
         };
         let coverage_gaps_preview = if include_previews {
-            bounded_preview(timeline.coverage_gaps.iter(), &mut preview_bytes)
+            bounded_preview(timeline.coverage_gaps.iter().cloned(), &mut preview_bytes)
         } else {
             Vec::new()
         };
+        // Spend the shared budget on origins, edges, and gaps before adding message text.
+        for (shown, source) in unplaced_preview.iter_mut().zip(&timeline.unplaced) {
+            let Some(message) = source.message.as_ref() else {
+                continue;
+            };
+            let Ok(encoded) = serde_json::to_vec(message) else {
+                continue;
+            };
+            let extra_bytes = encoded.len().saturating_sub("null".len());
+            if extra_bytes <= preview_bytes {
+                shown.message = Some(message.clone());
+                preview_bytes -= extra_bytes;
+            }
+        }
         let mut page = EventLogAnalysisTimelinePage {
             session_id: status.session_id,
             revision: status.revision,
@@ -1367,20 +1393,20 @@ fn converge_serialized_bytes<T: Serialize>(
     Err("analysis response serialized byte size did not converge".to_string())
 }
 
-fn bounded_preview<'a, T: Clone + Serialize + 'a>(
-    rows: impl IntoIterator<Item = &'a T>,
+fn bounded_preview<T: Serialize>(
+    rows: impl IntoIterator<Item = T>,
     remaining_bytes: &mut usize,
 ) -> Vec<T> {
     let mut preview = Vec::new();
     for row in rows.into_iter().take(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS) {
-        let Ok(encoded) = serde_json::to_vec(row) else {
+        let Ok(encoded) = serde_json::to_vec(&row) else {
             break;
         };
         let row_bytes = encoded.len().saturating_add(1);
         if row_bytes > *remaining_bytes {
             break;
         }
-        preview.push(row.clone());
+        preview.push(row);
         *remaining_bytes = remaining_bytes.saturating_sub(row_bytes);
     }
     preview
@@ -1609,6 +1635,7 @@ pub fn evtx_close_analysis_session(
 mod tests {
     use super::*;
     use crate::event_log::models::{EvtxField, EvtxLevel, EvtxOriginKind};
+    use cmtraceopen_parser::unified_timeline::MAX_TIMELINE_MESSAGE_BYTES;
 
     fn record(id: u64, timestamp: i64, message: &str) -> EvtxRecord {
         EvtxRecord {
@@ -1641,6 +1668,94 @@ mod tests {
             keywords: None,
             mapped: Vec::new(),
         }
+    }
+
+    #[test]
+    fn unplaced_event_and_log_messages_remain_bounded_in_the_preview() {
+        let mut session = EventLogAnalysisSession::new("test-session".to_string());
+        let mut event = record(1, 0, "Untimed event message");
+        event.timestamp.clear();
+        let log = LogEntry {
+            id: 2,
+            file_path: "synthetic.log".into(),
+            line_number: 7,
+            message: "界".repeat(4_096),
+            ..Default::default()
+        };
+        session.append(vec![event], vec![log]).unwrap();
+        session.finalize().unwrap();
+        let page = session.page(0, 1).unwrap();
+        let preview = serde_json::to_value(page.unplaced_preview).unwrap();
+        let messages: Vec<_> = preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["message"].as_str())
+            .collect();
+        assert!(messages.contains(&"Untimed event message"));
+        let log_message = messages
+            .into_iter()
+            .find(|message| message.starts_with('界'))
+            .unwrap();
+        assert!(log_message.ends_with('…'));
+        assert!(log_message.len() <= MAX_TIMELINE_MESSAGE_BYTES);
+        assert_eq!(page.total_unplaced, 2);
+    }
+
+    #[test]
+    fn unplaced_messages_do_not_displace_counted_origins_or_coverage() {
+        let mut session = EventLogAnalysisSession::new("test-session".to_string());
+        let log_entries = (1..=MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS as u32)
+            .map(|line_number| LogEntry {
+                id: u64::from(line_number),
+                file_path: "synthetic.log".into(),
+                line_number,
+                message: "\t".repeat(MAX_TIMELINE_MESSAGE_BYTES),
+                ..Default::default()
+            })
+            .collect();
+        session.append(Vec::new(), log_entries).unwrap();
+        session.finalize().unwrap();
+        session
+            .timeline
+            .as_mut()
+            .unwrap()
+            .coverage_gaps
+            .push(TimelineCoverageGap {
+                source: "synthetic.log".into(),
+                reason: "The latter part of this synthetic fixture was not read.".into(),
+            });
+
+        let page = session.page(0, 1).unwrap();
+        let preview = serde_json::to_value(&page.unplaced_preview).unwrap();
+        assert_eq!(
+            page.total_unplaced as usize,
+            MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS
+        );
+        assert_eq!(
+            page.unplaced_preview.len(),
+            MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS
+        );
+        assert!(page
+            .coverage_gaps_preview
+            .iter()
+            .any(|gap| gap.source == "synthetic.log"));
+        assert!(preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["message"].is_string()));
+        assert!(preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["message"].is_null()));
+        let bytes = serde_json::to_vec(&page.unplaced_preview).unwrap().len()
+            + serde_json::to_vec(&page.edges_preview).unwrap().len()
+            + serde_json::to_vec(&page.coverage_gaps_preview)
+                .unwrap()
+                .len();
+        assert!(bytes <= MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES);
     }
 
     fn mdm_success_record(id: u64) -> EvtxRecord {
@@ -1822,7 +1937,7 @@ mod tests {
         assert_eq!(status.total_items, 1);
         let page = session.page(0, 1).unwrap();
         assert_eq!(page.items.len(), 1);
-        assert!(page.items[0].message.len() <= super::super::timeline::MAX_TIMELINE_MESSAGE_BYTES);
+        assert!(page.items[0].message.len() <= MAX_TIMELINE_MESSAGE_BYTES);
         assert!(page
             .coverage_gaps_preview
             .iter()
@@ -1961,22 +2076,29 @@ mod tests {
         let event = mdm_success_record(1);
         let mut archive = record(2, 2, "Enrollment failed with error 0x80070005");
         archive.origin_kind = EvtxOriginKind::Log;
-        archive.source_label = "Application.evtx".into();
+        archive.source_label = r"C:\Users\Synthetic Lab\archive.zip::Client.log".into();
+        archive.id = 42;
 
         session.append(vec![event, archive], Vec::new()).unwrap();
         session.finalize().unwrap();
         let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
 
         assert_eq!(summary.events.len(), 1);
-        assert!(summary.findings.iter().any(|finding| {
-            finding.evidence.iter().any(|evidence| {
-                matches!(
-                    evidence,
-                    EvidenceRef::TextLog(value)
-                        if value.source == "Application.evtx" && value.entry_id == 2
-                )
+        let archive_evidence = summary
+            .findings
+            .iter()
+            .flat_map(|finding| &finding.evidence)
+            .find_map(|evidence| match evidence {
+                EvidenceRef::TextLog(value) if value.entry_id == 2 => Some(value),
+                _ => None,
             })
-        }));
+            .expect("archive finding retains its original text coordinates");
+        assert_eq!(
+            serde_json::to_value(archive_evidence).unwrap()["archiveRecordId"],
+            42
+        );
+        assert!(!archive_evidence.source.contains("Synthetic Lab"));
+        assert!(!archive_evidence.file_path.contains("Synthetic Lab"));
     }
 
     #[test]
@@ -2745,6 +2867,91 @@ mod tests {
             encoded.len()
         );
     }
+
+    /// The same fixture `timeline.rs` checks and `evtx-engine-compaction.test.ts` reads.
+    fn engine_compaction_vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../../src/workspaces/event-log/__fixtures__/engine-compaction-vectors.json"
+        ))
+        .expect("the engine compaction vectors parse")
+    }
+
+    #[test]
+    fn display_text_compaction_matches_the_committed_vectors() {
+        let vectors = engine_compaction_vectors();
+        let cases = vectors["displayText"]
+            .as_array()
+            .expect("displayText cases");
+        assert!(cases.len() >= 5, "the vectors lost cases");
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let input = case["input"].as_str().expect("case input");
+            let mut compacted = input.to_string();
+            let mut stats = DiagnosisDisplayProjectionStats::default();
+            compact_display_text(&mut compacted, &mut stats);
+            assert_eq!(compacted, case["compacted"].as_str().unwrap(), "{name}");
+            assert_eq!(
+                stats.compacted_text_fields == 1,
+                case["changed"].as_bool().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                input.len() as u64,
+                case["inputBytes"].as_u64().unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_identities_match_the_committed_vectors() {
+        use cmtraceopen_parser::unified_timeline::TimelineOrigin;
+
+        let vectors = engine_compaction_vectors();
+        let cases = vectors["identities"].as_array().expect("identity cases");
+        assert!(cases.len() >= 23, "the vectors lost cases");
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let mut source = record(1, 1_000, "m");
+            source.event_record_id = case["id"].as_u64().expect("case id");
+            source.event_record_id_text = case["text"].as_str().map(str::to_string);
+            source.origin_kind = match case["originKind"].as_str().unwrap() {
+                "log" => EvtxOriginKind::Log,
+                _ => EvtxOriginKind::Event,
+            };
+            let malformed = matches!(
+                diagnosis_record_identity(&source),
+                DiagnosisRecordIdentity::Malformed { .. }
+            );
+            assert_eq!(malformed, case["malformed"].as_bool().unwrap(), "{name}");
+            if matches!(source.origin_kind, EvtxOriginKind::Event) && malformed {
+                sanitize_malformed_timeline_record(&mut source);
+            }
+            let origin = match crate::event_log::timeline::from_event(&source) {
+                Ok(item) => item.origin,
+                Err(item) => item.origin,
+            };
+            let (record_id_text, record_id) = match origin {
+                TimelineOrigin::Event {
+                    record_id_text,
+                    record_id,
+                    ..
+                } => (record_id_text, record_id),
+                TimelineOrigin::Log { record_id, .. } => (None, record_id),
+                _ => panic!("{name}: unexpected origin variant"),
+            };
+            assert_eq!(
+                record_id_text.as_deref(),
+                case["originRecordIdText"].as_str(),
+                "{name} record id text"
+            );
+            assert_eq!(
+                record_id,
+                case["originRecordId"].as_u64().unwrap(),
+                "{name} record id"
+            );
+        }
+    }
 }
 
 /// The Event Logs screenshot harness replies, and the always-on test that keeps them honest.
@@ -2761,9 +2968,11 @@ mod screenshot_replies {
     const REGENERATE: &str = "regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`";
 
     /// Replays the UI's call sequence over `input`: create, append in chunks, finalize, every
-    /// timeline page, diagnose. Builds the session directly (no Tauri runtime).
+    /// timeline page, every timeline window the specs ask for, diagnose. Builds the session
+    /// directly (no Tauri runtime).
     fn engine_replies_for_input(input: &serde_json::Value) -> serde_json::Value {
         let records: Vec<EvtxRecord> = serde_json::from_value(input["records"].clone()).unwrap();
+        let entries: Vec<LogEntry> = serde_json::from_value(input["entries"].clone()).unwrap();
         let gaps: Vec<EvtxCoverageGap> =
             serde_json::from_value(input["coverageGaps"].clone()).unwrap();
         let chunk_limit = input["chunkRecordLimit"].as_u64().unwrap() as usize;
@@ -2786,6 +2995,17 @@ mod screenshot_replies {
             append.push(session.append_inputs(inputs, Vec::new()).unwrap());
             chunk_counts.push(chunk.len());
         }
+        let mut entry_counts = vec![0; chunk_counts.len()];
+        for chunk in entries.chunks(chunk_limit) {
+            let inputs = chunk
+                .iter()
+                .cloned()
+                .map(EventLogAnalysisLogEntryInput::complete)
+                .collect();
+            append.push(session.append_inputs(Vec::new(), inputs).unwrap());
+            chunk_counts.push(0);
+            entry_counts.push(chunk.len());
+        }
         let finalize = session.finalize().unwrap();
         let mut pages = Vec::new();
         let mut offset = 0u64;
@@ -2798,6 +3018,29 @@ mod screenshot_replies {
                 None => break,
             }
         }
+        // The windows a spec asks for, each answered by `window` as `evtx_query_analysis_timeline_window`
+        // answers it. The requests are in the input (built from named fixture records), so the
+        // engine, not the spec, decides what is in each window.
+        let windows: Vec<serde_json::Value> = input["timelineWindows"]
+            .as_array()
+            .expect("the engine input has `timelineWindows`")
+            .iter()
+            .map(|request| {
+                let start_ms = request["startMs"].as_i64().unwrap();
+                let end_ms = request["endMs"].as_i64().unwrap();
+                let limit = request["limit"].as_u64().unwrap() as u32;
+                let window = session.window(start_ms, end_ms, limit).unwrap();
+                serde_json::json!({
+                    "name": request["name"],
+                    "centerMs": request["centerMs"],
+                    "halfWidthMs": request["halfWidthMs"],
+                    "startMs": start_ms,
+                    "endMs": end_ms,
+                    "limit": limit,
+                    "window": window,
+                })
+            })
+            .collect();
         let diagnosis = session
             .diagnosis_snapshot()
             .unwrap()
@@ -2806,11 +3049,13 @@ mod screenshot_replies {
         serde_json::json!({
             "sessionId": session_id,
             "appendChunkRecordCounts": chunk_counts,
+            "appendChunkEntryCounts": entry_counts,
             "diagnoseCoverageGaps": gaps,
             "create": create,
             "append": append,
             "finalize": finalize,
             "timelinePages": pages,
+            "timelineWindows": windows,
             "diagnosis": diagnosis,
         })
     }
@@ -2855,6 +3100,86 @@ mod screenshot_replies {
             .unwrap_or_else(|error| panic!("parse {name}: {error}; {REGENERATE}"))
     }
 
+    /// Always on: each committed window is the one its request names, read whole, around a center
+    /// that is an item of the timeline, with nothing outside its bounds.
+    #[test]
+    fn committed_window_replies_are_the_windows_they_were_asked_for() {
+        let input = read_fixture("event-log-engine-input.json");
+        let replies = read_fixture("event-log-engine-replies.json");
+        let requests = input["timelineWindows"]
+            .as_array()
+            .expect("window requests");
+        let answers = replies["timelineWindows"]
+            .as_array()
+            .expect("window replies");
+        assert_eq!(
+            requests.len(),
+            answers.len(),
+            "one reply per request; {REGENERATE}"
+        );
+        assert!(
+            !requests.is_empty(),
+            "the specs ask for at least one window"
+        );
+        for (request, answer) in requests.iter().zip(answers) {
+            let name = request["name"].as_str().unwrap();
+            let center = request["centerMs"].as_i64().unwrap();
+            let half = request["halfWidthMs"].as_i64().unwrap();
+            assert_eq!(
+                answer["name"], request["name"],
+                "{name}: replies are in request order"
+            );
+            assert_eq!(
+                request["startMs"].as_i64(),
+                Some(center - half),
+                "{name} start"
+            );
+            assert_eq!(request["endMs"].as_i64(), Some(center + half), "{name} end");
+            let window = &answer["window"];
+            assert_eq!(
+                window["startMs"].as_i64(),
+                Some(center - half),
+                "{name}: reply start"
+            );
+            assert_eq!(
+                window["endMs"].as_i64(),
+                Some(center + half),
+                "{name}: reply end"
+            );
+            // Read whole: the dataset is small, so a window is never cut by the row or byte bound.
+            assert_eq!(
+                window["omittedItems"].as_u64(),
+                Some(0),
+                "{name}: omitted items"
+            );
+            assert!(window["nextOffset"].is_null(), "{name}: next offset");
+            let items = window["items"].as_array().expect("window items");
+            assert_eq!(
+                window["windowItems"].as_u64(),
+                Some(items.len() as u64),
+                "{name}: window items"
+            );
+            let times: Vec<i64> = items
+                .iter()
+                .map(|item| item["timestampMs"].as_i64().unwrap())
+                .collect();
+            assert!(
+                times.windows(2).all(|pair| pair[0] <= pair[1]),
+                "{name}: items are in time order"
+            );
+            assert!(
+                times
+                    .iter()
+                    .all(|time| (center - half..=center + half).contains(time)),
+                "{name}: every item lies inside the closed window"
+            );
+            assert!(
+                times.contains(&center),
+                "{name}: the record the window is centered on is one of its items"
+            );
+        }
+    }
+
     /// Always on: the committed replies must be exactly what the engine answers for the committed
     /// input. A hand edit of the replies, or an engine change that alters them, fails here.
     ///
@@ -2866,10 +3191,18 @@ mod screenshot_replies {
     /// `capture-event-log-replies.mjs --check` verifies `provenance.engineSourceSha256`.
     #[test]
     fn committed_engine_replies_match_the_engine() {
-        let input_text = read_fixture_text("event-log-engine-input.json");
+        for suffix in ["", "-brushed", "-finding"] {
+            assert_capture_matches_engine(suffix);
+        }
+    }
+
+    fn assert_capture_matches_engine(suffix: &str) {
+        let input_name = format!("event-log-engine-input{suffix}.json");
+        let replies_name = format!("event-log-engine-replies{suffix}.json");
+        let input_text = read_fixture_text(&input_name);
         let input: serde_json::Value = serde_json::from_str(&input_text)
-            .unwrap_or_else(|error| panic!("parse event-log-engine-input.json: {error}"));
-        let mut committed = read_fixture("event-log-engine-replies.json");
+            .unwrap_or_else(|error| panic!("parse {input_name}: {error}"));
+        let mut committed = read_fixture(&replies_name);
         let committed = committed.as_object_mut().expect("replies are an object");
         committed.remove("about");
         let provenance = committed
@@ -2882,8 +3215,7 @@ mod screenshot_replies {
         assert_eq!(
             provenance["inputSha256"].as_str(),
             Some(input_sha256.as_str()),
-            "e2e/fixtures/event-log-engine-replies.json provenance.inputSha256 is not the SHA-256 of \
-             e2e/fixtures/event-log-engine-input.json; {REGENERATE} (do not hand-edit the replies)"
+            "{replies_name} provenance.inputSha256 differs from {input_name}; {REGENERATE}"
         );
 
         let actual = engine_replies_for_input(&input);
@@ -2895,9 +3227,7 @@ mod screenshot_replies {
         for key in keys {
             assert!(
                 committed.get(key) == actual.get(key),
-                "e2e/fixtures/event-log-engine-replies.json field `{key}` no longer matches what the \
-                 engine answers for e2e/fixtures/event-log-engine-input.json; {REGENERATE} \
-                 (do not hand-edit the replies)"
+                "{replies_name} field `{key}` no longer matches the engine for {input_name}; {REGENERATE}"
             );
         }
     }
