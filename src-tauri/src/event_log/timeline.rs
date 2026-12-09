@@ -9,8 +9,9 @@
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
     bundle_from_source, correlate_origins, event_origin_base_id, event_record_reuse_gap,
-    from_log_entry, merge, origin_sort_cmp, TimelineItem, TimelineOrigin, TimelineSeverity,
-    UnifiedTimeline, UnplacedItem, UnplacedReason, REUSED_EVENT_RECORD_ID,
+    from_log_entry, has_reused_event_record_numbers, merge, origin_sort_cmp, TimelineItem,
+    TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem, UnplacedReason,
+    REUSED_EVENT_RECORD_ID,
 };
 use std::collections::HashMap;
 
@@ -577,32 +578,19 @@ fn select_correlation_origins<'a>(
 /// correlation candidate. Skipping those ordinary origins is neutral and keeps an all-channel
 /// timeline from materializing hundreds of thousands of owned correlation observations.
 fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize) {
-    let projection = select_correlation_origins(
-        timeline
-            .items
-            .iter()
-            .map(|item| &item.origin)
-            .chain(timeline.unplaced.iter().map(|item| &item.origin)),
-        limit,
-    );
+    let origins = timeline
+        .items
+        .iter()
+        .map(|item| &item.origin)
+        .chain(timeline.unplaced.iter().map(|item| &item.origin));
+    let projection = select_correlation_origins(origins.clone(), limit);
     let omitted_origin_count = projection.omitted_origin_count();
     let retained_origin_count = projection.origins.len();
     let relevant_origin_count = projection.relevant_origin_count;
     let (edges, mut gaps) = correlate_origins(projection.origins);
-    if timeline
-        .items
-        .iter()
-        .map(|item| &item.origin)
-        .chain(timeline.unplaced.iter().map(|item| &item.origin))
-        .any(|origin| {
-            matches!(origin, TimelineOrigin::Event { identity_conflicts, .. }
-            if identity_conflicts.iter().any(|field| field == REUSED_EVENT_RECORD_ID))
-        })
-    {
-        let gap = event_record_reuse_gap();
-        if !gaps.contains(&gap) {
-            gaps.push(gap);
-        }
+    let reuse_gap = event_record_reuse_gap();
+    if !gaps.contains(&reuse_gap) && has_reused_event_record_numbers(origins) {
+        gaps.push(reuse_gap);
     }
     if omitted_origin_count > 0 {
         gaps.push(cmtraceopen_parser::unified_timeline::TimelineCoverageGap {
@@ -1554,6 +1542,25 @@ mod tests {
         assert_eq!(origin_id(&earlier_appended.items[1].origin), retained_id);
         assert_ne!(origin_id(&earlier_appended.items[0].origin), retained_id);
         assert!(earlier_appended.edges.is_empty());
+    }
+
+    #[test]
+    fn normalized_machine_aliases_report_record_reuse_outside_the_projection() {
+        use cmtraceopen_parser::unified_timeline::origin_id;
+
+        let first = record(1_000, "first record", EvtxLevel::Information);
+        let mut second = record(2_000, "second record", EvtxLevel::Information);
+        second.computer = first.computer.to_ascii_lowercase();
+        second.event_record_id_text = Some("0001234".into());
+
+        let timeline = build(&[], &[first, second]);
+        assert_eq!(timeline.items.len(), 2);
+        assert_ne!(
+            origin_id(&timeline.items[0].origin),
+            origin_id(&timeline.items[1].origin)
+        );
+        assert!(timeline.edges.is_empty());
+        assert!(timeline.coverage_gaps.contains(&event_record_reuse_gap()));
     }
 
     #[test]
