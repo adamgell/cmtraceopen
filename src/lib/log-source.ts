@@ -413,7 +413,12 @@ async function loadFolderProgressive(
   let writeIndex = 0;
   for (const result of allResults) {
     for (let j = 0; j < result.entries.length; j++) {
-      allEntries[writeIndex] = { ...result.entries[j], id: writeIndex };
+      const entry = result.entries[j];
+      allEntries[writeIndex] = {
+        ...entry,
+        ...(result.ordinaryTailSeed !== undefined && { sourceRecordId: entry.id }),
+        id: writeIndex,
+      };
       writeIndex++;
     }
   }
@@ -1038,7 +1043,12 @@ export async function loadFilesAsLogSource(paths: string[]): Promise<boolean> {
     let writeIndex = 0;
     for (const result of results) {
       for (let j = 0; j < result.entries.length; j++) {
-        allEntries[writeIndex] = { ...result.entries[j], id: writeIndex };
+        const entry = result.entries[j];
+        allEntries[writeIndex] = {
+          ...entry,
+          ...(result.ordinaryTailSeed !== undefined && { sourceRecordId: entry.id }),
+          id: writeIndex,
+        };
         writeIndex++;
       }
     }

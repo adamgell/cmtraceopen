@@ -67,6 +67,13 @@ describe("parseTailPayload", () => {
     expect(parseTailPayload({ ...firewallPayload(), ordinaryWatchEpoch: 1 })).toBeNull();
   });
 
+  it.each([-1, 0.5, Number.MAX_SAFE_INTEGER + 1])("rejects an invalid source record number %s", sourceRecordId => {
+    expect(parseTailPayload(payload({
+      entries: [entry({ sourceRecordId })],
+      observedThroughLine: 1,
+    }))).toBeNull();
+  });
+
   it.each([
     {
       name: "entry start line",

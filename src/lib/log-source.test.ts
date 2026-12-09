@@ -1062,6 +1062,36 @@ describe("source loading progress ownership", () => {
     expect(commands.listLogSourceFolder).toHaveBeenCalledWith(folderSource);
   });
 
+  it.each(["folder", "multi-file"] as const)("keeps initial source ordinals in a %s view", async (mode) => {
+    const fileA = "C:/Windows/CCM/Logs/AppEnforce.log";
+    const fileB = "C:/Windows/CCM/Logs/CIAgent.log";
+    const paths = [fileA, fileB];
+    commands.parseFilesBatch.mockResolvedValueOnce(paths.map(filePath => ({
+      ...parseResult,
+      filePath,
+      ordinaryTailSeed: filePath,
+      entries: [{ ...makeEntry(0, filePath, "initial line"), lineNumber: 1 }],
+      totalLines: 1,
+    })));
+    commands.listLogSourceFolder.mockResolvedValueOnce({
+      sourceKind: "folder",
+      source: folderSource,
+      entries: paths.map(path => ({ ...folderEntries[0], path })),
+    });
+
+    if (mode === "folder") await loadLogSource(folderSource);
+    else await loadFilesAsLogSource(paths);
+    useLogStore.getState().appendAggregateEntries(fileB, [
+      { ...makeEntry(3, fileB, "tailed line"), lineNumber: 2, sourceRecordId: 1 },
+    ]);
+
+    expect(useLogStore.getState().entries).toMatchObject([
+      { filePath: fileA, id: 0, sourceRecordId: 0 },
+      { filePath: fileB, id: 1, sourceRecordId: 0 },
+      { filePath: fileB, id: 2, sourceRecordId: 1 },
+    ]);
+  });
+
   it("carries each file's modified time into the source entries", async () => {
     const rows: ParseResult[] = [
       {
