@@ -153,6 +153,37 @@ describe("AppShell workspace routing", () => {
     expect(useFilterStore.getState().filteredIds).toEqual(new Set([9]));
   });
 
+  it("clears an unrelated filter error when revisiting a completed source snapshot", async () => {
+    const otherFilter = deferred<number[]>();
+    const responses = [Promise.resolve([7]), otherFilter.promise];
+    let requests = 0;
+    vi.spyOn(tauriCore, "invoke").mockImplementation((command) => {
+      if (command !== "apply_filter") return Promise.resolve(undefined);
+      const response = responses[requests++];
+      if (!response) throw new Error("Unexpected filter request");
+      return response;
+    });
+    const firstEntries = useLogStore.getState().entries;
+    const otherEntries: typeof firstEntries = [];
+    const clauses: FilterClause[] = [{ field: "Message", op: "Contains", value: "Policy" }];
+    useFilterStore.getState().setClauses(clauses);
+
+    await act(async () => { render(<AppShell />); });
+    const completed = useFilterStore.getState();
+    expect(completed.filteredInput?.entries).toBe(firstEntries);
+
+    await act(async () => useLogStore.getState().setEntries(otherEntries));
+    await act(async () => otherFilter.reject(new Error("Other log filter failed")));
+    expect(useFilterStore.getState().filterError).toBe("Other log filter failed");
+    expect(useFilterStore.getState().filterErrorInput?.entries).toBe(otherEntries);
+
+    await act(async () => useLogStore.getState().setEntries(firstEntries));
+    expect(useFilterStore.getState().filteredIds).toBe(completed.filteredIds);
+    expect(useFilterStore.getState().filterError).toBeNull();
+    expect(useFilterStore.getState().filterErrorInput).toBeNull();
+    expect(requests).toBe(2);
+  });
+
   it("does not restore a filter from an IPC response that settles after Clear", async () => {
     let finishFilter: (ids: number[]) => void = () => {};
     const pending = new Promise<number[]>((resolve) => { finishFilter = resolve; });

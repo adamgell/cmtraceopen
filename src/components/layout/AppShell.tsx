@@ -205,9 +205,11 @@ export function AppShell() {
       const matchesInput = (input: typeof inFlightFilter.current) =>
         input?.entries === entriesSnapshot && input.clauses === clauses;
       if (matchesInput(inFlightFilter.current)) return;
-      if (matchesInput(useFilterStore.getState().filteredInput)) {
+      const { filteredInput, filterErrorInput } = useFilterStore.getState();
+      if (matchesInput(filteredInput)) {
         inFlightFilter.current = null;
         setIsFiltering(false);
+        if (filterErrorInput && !matchesInput(filterErrorInput)) setFilterError(null);
         return;
       }
 
