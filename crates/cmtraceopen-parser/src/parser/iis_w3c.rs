@@ -44,10 +44,7 @@ fn parse_w3c_datetime(date: Option<&str>, time: Option<&str>) -> (Option<i64>, O
         return (None, None);
     };
 
-    let timestamp =
-        chrono::NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S")
-            .ok()
-            .map(|dt| dt.and_utc().timestamp_millis());
+    let timestamp = crate::parser::parse_utc_millis("%Y-%m-%d %H:%M:%S", &format!("{date} {time}"));
 
     (timestamp, Some(format!("{date} {time}")))
 }
@@ -282,6 +279,13 @@ pub fn parse_lines(lines: &[&str], file_path: &str) -> (Vec<LogEntry>, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leap_second_keeps_its_source_text_and_following_epoch() {
+        let (epoch, display) = parse_w3c_datetime(Some("2016-12-31"), Some("23:59:60"));
+        assert_eq!(epoch, Some(1_483_228_800_000));
+        assert_eq!(display.as_deref(), Some("2016-12-31 23:59:60"));
+    }
 
     #[test]
     fn test_matches_iis_w3c_record() {
