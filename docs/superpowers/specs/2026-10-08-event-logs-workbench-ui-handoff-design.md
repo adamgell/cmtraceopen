@@ -209,7 +209,7 @@ The light-theme hexes below are informative only. They were checked against `src
 | Row tint, Critical / Error | `#fde7e9` / `#fff5f5` | `severityPalette.error.background` (`#FEE2E2`) / `.text` (`#7F1D1D`) |
 | Row tint, Warning | none | `severityPalette.warning.background` (`#FEF3C7`) / `.text` (`#78350F`) |
 | Finding callout (`#fee2e2` / `#d13438` / `#7f1d1d`) | — | `severityPalette.error.background`, `colorPaletteRedBorder2`, `severityPalette.error.text` (exact match) |
-| Ambiguous badge (`#fffef0` / `#78350f` / `#e8d44d`) | none | `severityPalette.warning.background` / `.text`, border `colorPaletteMarigoldBorder2`. #876 deviates in two places: the label falls back through `readableOn` to black or white when `.text` misses 4.5:1 (solarized-dark), and the border is `severityPalette.warning.text` (the marigold border is 2.16:1 on the light surface). |
+| Ambiguous badge (`#fffef0` / `#78350f` / `#e8d44d`) | none | The badge uses `severityPalette.warning.background` and a `severityPalette.warning.text` border. The label uses `readableOn` with a 4.5:1 minimum against the badge background. Every registered theme retains its warning text color. Solarized Dark has the lowest contrast at 4.63:1. |
 | Candidate badge, connector | `#f0f0f0` / `#424242` | bg `colorNeutralBackground3`, text and dashed line `colorNeutralForeground2` |
 | Not-linked marker | `#8a8f98` dotted | `colorNeutralStrokeAccessible`, 1 px dotted outline, no connector. #876 deviates from `colorNeutralForeground3`, which is 2.92:1 on the solarized-dark rail and 2.16 to 2.28:1 on the selection background. |
 | Running bar / Retrying (v2) | `#2a78d6` | Designed in the v2 phases (#855), not Phase 1 (owner decision 2026-10-09). Intent: see the #855 hue bands (a cool blue or indigo). |
@@ -223,7 +223,7 @@ The light-theme hexes below are informative only. They were checked against `src
 The level rules below are stated once and apply to all five levels. Components read the token map fields named here, never a palette or a phrase such as "the level color".
 
 - **Level marks (bars, dots):** `levels.<L>.barColor` / `dotColor`, which are `severityPalette.eventLog.<level>`.
-- **Level icons:** the grid icon is `levels.<L>.iconColor` (the mark, black or white below 3:1 on the row tint). Rail icons (the §8.13 Details header) and §8.8 group-row icons are `levels.<L>.railIconColor` (the mark). The selected row uses `levels.<L>.selectedIconColor` (`colorPaletteBlueForeground2`).
+- **Level icons:** the grid icon is `levels.<L>.iconColor` (the mark, black or white below 3:1 on the row tint). The Classic CMTrace Error grid icon uses white on `#DD0000`. Rail icons (the §8.13 Details header) and §8.8 group-row icons are `levels.<L>.railIconColor` (the mark). The selected row uses `levels.<L>.selectedIconColor` (`colorPaletteBlueForeground2`).
 - **Marks on a non-neutral background:** a dot or swatch on a row tint, the selection background or a pressed toggle draws a 1 px outline in `markOutline(<level> | "selected" | "pressed")`. A sparkline on a selected row uses `selectedDataColor`.
 - **Level text, all five levels:** `levels.<L>.textColor`, which is `severityPalette.eventLog.text.*`. Information and Verbose text are neutral grays, Verbose the dimmer.
 - **Text on a level's own row tint:** uses `levels.<L>.rowText` on `levels.<L>.rowBackground` (D3's pairing, `severityPalette.<kind>.text` on `.background`). Classic Error rows stay yellow on red, because their red identity is the background.

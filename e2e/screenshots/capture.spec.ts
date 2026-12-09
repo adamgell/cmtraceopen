@@ -25,7 +25,7 @@
  * Before every capture, `assertNoHostPaths` fails the run if the page text
  * shows the home directory, user name, host name or repo path.
  */
-import { captureScreenshot, dismissSplash, expect, settle, test } from "./helpers";
+import { captureScreenshot, dismissSplash, expect, test } from "./helpers";
 import {
   DEMO_LOG_DISPLAY_PATH,
   MOCK_LOG_PARSE_RESULT,
@@ -76,16 +76,13 @@ async function showEspCapture(
   await expect(
     page.getByRole("heading", { name: "ESP Diagnostics" }),
   ).toBeVisible({ timeout: 15_000 });
+  const evidence = page.getByRole("region", { name: "Live evidence and logs" });
   if (viewMode === "collapsed") {
-    await expect(
-      page.getByRole("region", { name: "Live evidence and logs" }),
-    ).toHaveCount(0);
+    await expect(evidence).toHaveCount(0);
   } else {
-    await expect(
-      page.getByRole("region", { name: "Live evidence and logs" }),
-    ).toHaveAttribute("data-view-mode", viewMode);
+    await expect(evidence).toHaveAttribute("data-view-mode", viewMode);
+    await expect(evidence.getByTestId("live-evidence-row").first()).toBeVisible();
   }
-  await settle(page);
 }
 
 /** One row of a status-bar composite: a label and the bar captured as PNG. */
@@ -210,7 +207,6 @@ test.describe("repo screenshots", () => {
       page.getByText(new RegExp(`^Line ${errorEntry.lineNumber} \\| Error \\| AppEnforce`)),
     ).toBeVisible();
 
-    await settle(page);
     await captureScreenshot(page, "log-viewer.png");
   });
 
@@ -242,7 +238,7 @@ test.describe("repo screenshots", () => {
       timeout: 15_000,
     });
 
-    await settle(page);
+    await expect(page.getByText("Company Portal", { exact: true }).first()).toBeVisible();
     await captureScreenshot(page, "intune-diagnostics.png");
   });
 
@@ -264,7 +260,7 @@ test.describe("repo screenshots", () => {
       timeout: 15_000,
     });
 
-    await settle(page);
+    await expect(page.getByText("Top Findings", { exact: true })).toBeVisible();
     await captureScreenshot(page, "dsregcmd.png");
   });
 

@@ -21,16 +21,15 @@ export async function dismissSplash(page: Page): Promise<void> {
   await page.waitForSelector("#splash", { state: "detached", timeout: 15_000 });
 }
 
-/** Let virtual-scroll rows, fonts, and mount transitions settle. */
-export async function settle(page: Page): Promise<void> {
-  await page.waitForTimeout(500);
-}
-
 export async function captureScreenshot(
   page: Page,
   name: string,
   options?: Omit<PageScreenshotOptions, "path">,
 ): Promise<void> {
   await assertNoHostPaths(page, name);
-  await page.screenshot({ ...options, path: path.join(outputDirectory, name) });
+  await page.screenshot({
+    animations: "disabled",
+    ...options,
+    path: path.join(outputDirectory, name),
+  });
 }
