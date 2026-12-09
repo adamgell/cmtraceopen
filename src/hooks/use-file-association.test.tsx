@@ -162,20 +162,20 @@ describe("useFileAssociation launch intent routing", () => {
     expect(loadFilesAsLogSourceMock).not.toHaveBeenCalled();
   });
 
-  it("routes a non-ESP workspace when a cross-account ticket cannot be read", async () => {
-    getInitialWorkspaceMock.mockResolvedValue("intune");
-    // The backend converts an unreadable or other-account ticket into absence;
-    // the closed workspace argv fallback remains available independently.
-    getInitialElevationRestoreMock.mockResolvedValue(null);
+  it.each(["intune", "sccm"] as const)(
+    "opens %s when a cross-account ticket cannot be read",
+    async (workspace) => {
+      useUiStore.setState({ currentPlatform: "windows" });
+      getInitialWorkspaceMock.mockResolvedValue(workspace);
+      getInitialElevationRestoreMock.mockResolvedValue(null);
 
-    renderHook(() => useFileAssociation());
+      renderHook(() => useFileAssociation());
 
-    await waitFor(() =>
-      expect(useUiStore.getState().activeView).toBe("intune"),
-    );
-    expect(loadPathAsLogSourceMock).not.toHaveBeenCalled();
-    expect(loadFilesAsLogSourceMock).not.toHaveBeenCalled();
-  });
+      await waitFor(() => expect(useUiStore.getState().activeView).toBe(workspace));
+      expect(loadPathAsLogSourceMock).not.toHaveBeenCalled();
+      expect(loadFilesAsLogSourceMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("gives an explicit file-open request precedence over the workspace flag", async () => {
     getInitialWorkspaceMock.mockResolvedValue("esp-diagnostics");
@@ -219,20 +219,22 @@ describe("useFileAssociation launch intent routing", () => {
     expect(markElevationRetryAttemptedMock).not.toHaveBeenCalled();
   });
 
-  it("restores only the workspace a workspace-only ticket names", async () => {
-    getInitialElevationRestoreMock.mockResolvedValue(
-      ticket({ workspace: "esp-diagnostics" }),
-    );
+  it.each(["esp-diagnostics", "sccm"] as const)(
+    "restores %s from a workspace-only ticket",
+    async (workspace) => {
+      useUiStore.setState({ currentPlatform: "windows" });
+      getInitialElevationRestoreMock.mockResolvedValue(
+        ticket({ workspace, reason: "explicitMenu", retryAttempted: false }),
+      );
 
-    renderHook(() => useFileAssociation());
+      renderHook(() => useFileAssociation());
 
-    await waitFor(() =>
-      expect(useUiStore.getState().activeView).toBe("esp-diagnostics"),
-    );
-    expect(loadPathAsLogSourceMock).not.toHaveBeenCalled();
-    expect(loadFilesAsLogSourceMock).not.toHaveBeenCalled();
-    expect(loadLogSourceMock).not.toHaveBeenCalled();
-  });
+      await waitFor(() => expect(useUiStore.getState().activeView).toBe(workspace));
+      expect(loadPathAsLogSourceMock).not.toHaveBeenCalled();
+      expect(loadFilesAsLogSourceMock).not.toHaveBeenCalled();
+      expect(loadLogSourceMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("reopens the exact typed file a ticket names", async () => {
     getInitialElevationRestoreMock.mockResolvedValue(

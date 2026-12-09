@@ -776,25 +776,26 @@ describe("useKeyboard native menu parity", () => {
 
     input.remove();
   });
-  it("restarts a non-log workspace without dragging a stale source along", async () => {
-    useUiStore.setState({ activeWorkspace: "esp-diagnostics" });
-    // activeSource survives a workspace switch, so it is still set here even
-    // though the user is looking at ESP.
-    useLogStore.setState({
-      activeSource: { kind: "file", path: "C:\\Logs\\stale.log" },
-    });
-    renderHook(() => useAppMenu());
+  it.each(["esp-diagnostics", "sccm"] as const)(
+    "restarts %s without reopening a stale log source",
+    async (workspace) => {
+      useUiStore.setState({ activeWorkspace: workspace, currentPlatform: "windows" });
+      useLogStore.setState({
+        activeSource: { kind: "file", path: "C:\\Logs\\stale.log" },
+      });
+      renderHook(() => useAppMenu());
 
-    await emitMenuAction({ action: "restart_as_administrator" });
+      await emitMenuAction({ action: "restart_as_administrator" });
 
-    expect(useUiStore.getState().elevationPrompt?.request).toEqual({
-      reason: "explicitMenu",
-      workspace: "esp-diagnostics",
-      target: { kind: "workspace" },
-    });
+      expect(useUiStore.getState().elevationPrompt?.request).toEqual({
+        reason: "explicitMenu",
+        workspace,
+        target: { kind: "workspace" },
+      });
 
-    useUiStore.setState({ elevationPrompt: null });
-  });
+      useUiStore.setState({ elevationPrompt: null });
+    },
+  );
 
   it("leaves a confirmation already on screen alone", async () => {
     useUiStore.setState({ activeWorkspace: "log" });
