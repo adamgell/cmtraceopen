@@ -884,7 +884,9 @@ function recomputeAndSetMatches(): void {
     findMatchIds: matchIds,
     findCurrentIndex: newIndex,
     findRegexError: null,
-    ...(newIndex >= 0 ? { selectedId: matchIds[newIndex] } : {}),
+    ...(state.sourceOpenMode !== "diff" && newIndex >= 0
+      ? { selectedId: matchIds[newIndex] }
+      : {}),
   });
 }
 
@@ -1348,13 +1350,13 @@ export const useLogStore = create<LogState>((set, get) => ({
   recomputeFindMatches: () => recomputeAndSetMatches(),
   findNext: (_trigger) => {
     const state = get();
-    if (state.findMatchIds.length === 0) return;
+    if (state.sourceOpenMode === "diff" || state.findMatchIds.length === 0) return;
     const nextIndex = (state.findCurrentIndex + 1) % state.findMatchIds.length;
     set({ findCurrentIndex: nextIndex, selectedId: state.findMatchIds[nextIndex] });
   },
   findPrevious: (_trigger) => {
     const state = get();
-    if (state.findMatchIds.length === 0) return;
+    if (state.sourceOpenMode === "diff" || state.findMatchIds.length === 0) return;
     const prevIndex = state.findCurrentIndex <= 0
       ? state.findMatchIds.length - 1
       : state.findCurrentIndex - 1;

@@ -101,7 +101,7 @@ describe("DiffView (LOG-017)", () => {
     return { comparisonRow, ordinaryRow };
   }
 
-  it("keeps the clicked comparison row highlighted through ordinary reset and Find", () => {
+  it("keeps both selections through an ordinary reset and Find refresh", () => {
     const { comparisonRow, ordinaryRow } = seedComparisonWithCollidingOrdinaryId();
     render(<DiffView />);
     const selectedBackground = "background-color: " + tokens.colorBrandBackground;
@@ -111,22 +111,34 @@ describe("DiffView (LOG-017)", () => {
     expect(row().parentElement).toHaveAttribute("style", expect.stringContaining(selectedBackground));
 
     const resetRow = { ...ordinaryRow, id: 20 };
-    act(() => useLogStore.getState().resetEntries([resetRow]));
+    const selectedSourceRow = { ...ordinaryRow, message: "source selection" };
+    act(() => {
+      useLogStore.setState({ selectedId: selectedSourceRow.id, preDiffSourceOpenMode: "single-file" });
+      useLogStore.getState().resetEntries([selectedSourceRow, resetRow]);
+    });
     expect(row().parentElement).toHaveAttribute("style", expect.stringContaining(selectedBackground));
 
     act(() => {
-      const state = useLogStore.getState();
-      state.setFindQuery(resetRow.message);
-      state.recomputeFindMatches();
-      state.findNext("toolbar");
+      useLogStore.setState({ findQuery: resetRow.message });
+      useLogStore.getState().recomputeFindMatches();
     });
-    expect(useLogStore.getState().selectedId).toBe(resetRow.id);
+    expect(useLogStore.getState().findMatchIds).toEqual([resetRow.id]);
+    expect(useLogStore.getState().selectedId).toBe(selectedSourceRow.id);
+    act(() => {
+      const state = useLogStore.getState();
+      state.findNext("toolbar");
+      state.findPrevious("toolbar");
+    });
+    expect(useLogStore.getState().selectedId).toBe(selectedSourceRow.id);
     expect(row().parentElement).toHaveAttribute("style", expect.stringContaining(selectedBackground));
 
     fireEvent.click(screen.getByRole("button", { name: "Unified" }));
     expect(row().parentElement).toHaveAttribute("style", expect.stringContaining(selectedBackground));
     fireEvent.click(row());
     expect(row().parentElement).not.toHaveAttribute("style", expect.stringContaining(selectedBackground));
+    fireEvent.click(screen.getByRole("button", { name: "Close diff" }));
+    expect(useLogStore.getState().selectedId).toBe(selectedSourceRow.id);
+    act(() => useLogStore.getState().findNext("toolbar"));
     expect(useLogStore.getState().selectedId).toBe(resetRow.id);
   });
 
