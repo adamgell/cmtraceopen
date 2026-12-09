@@ -1685,7 +1685,7 @@ fn estimate_duration(start: &str, end: &str) -> Option<f64> {
     if let (Some(start_dt), Some(end_dt)) =
         (parse_event_timestamp(start), parse_event_timestamp(end))
     {
-        return Some((end_dt - start_dt).num_milliseconds().abs() as f64 / 1000.0);
+        return Some(end_dt.duration_since(start_dt).as_millis().abs() as f64 / 1000.0);
     }
 
     let parse_seconds = |ts: &str| -> Option<f64> {
@@ -1711,16 +1711,17 @@ fn estimate_duration(start: &str, end: &str) -> Option<f64> {
     }
 }
 
-fn parse_event_timestamp(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(value) {
-        return Some(parsed.with_timezone(&chrono::Utc));
-    }
+fn parse_event_timestamp(value: &str) -> Option<crate::timestamp::EvidenceTimestamp> {
+    use crate::timestamp::{clock_has_leap_second, parse_rfc3339_with_leap, EvidenceTimestamp};
 
-    let naive = chrono::NaiveDateTime::parse_from_str(value, "%m-%d-%Y %H:%M:%S%.f").ok()?;
-    Some(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
-        naive,
-        chrono::Utc,
-    ))
+    if let Ok((instant, leap)) = parse_rfc3339_with_leap(value) {
+        return EvidenceTimestamp::new(instant, leap);
+    }
+    let wall = jiff::civil::DateTime::strptime("%m-%d-%Y %H:%M:%S%.f", value).ok()?;
+    let time = value.split_whitespace().last()?;
+    let clock = time.split_once('.').map_or(time, |(clock, _)| clock);
+    let instant = jiff::tz::Offset::UTC.to_timestamp(wall).ok()?;
+    EvidenceTimestamp::new(instant, clock_has_leap_second(clock))
 }
 
 #[cfg(test)]
