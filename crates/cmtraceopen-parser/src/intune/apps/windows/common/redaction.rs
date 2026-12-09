@@ -461,6 +461,30 @@ fn is_redaction_token(value: &str) -> bool {
         .is_some_and(is_token_body)
 }
 
+/// Blank complete masking tokens without shifting byte or UTF-16 offsets.
+pub(crate) fn blank_redaction_tokens(value: &str) -> Cow<'_, str> {
+    let mut start = None;
+    let mut clean = String::new();
+    let mut copied_until = 0;
+    for (offset, bracket) in value.match_indices(['[', ']']) {
+        if bracket == "[" {
+            start = Some(offset);
+        } else if let Some(start) = start.take() {
+            let end = offset + 1;
+            if is_redaction_token(&value[start..end]) {
+                clean.push_str(&value[copied_until..start]);
+                clean.extend(std::iter::repeat_n(' ', end - start));
+                copied_until = end;
+            }
+        }
+    }
+    if copied_until == 0 {
+        return Cow::Borrowed(value);
+    }
+    clean.push_str(&value[copied_until..]);
+    Cow::Owned(clean)
+}
+
 fn redact_sensitive_field(value: &str) -> String {
     let quote = value
         .chars()

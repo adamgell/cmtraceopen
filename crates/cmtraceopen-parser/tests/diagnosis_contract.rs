@@ -651,14 +651,22 @@ fn security_message_preserves_status_from_separate_event_data() {
     entry.event_id = 4625;
     let diagnosis = adapt_event_entry_with_data(entry, &["Status=0xc0000234".into()]);
 
-    assert!(
-        diagnosis
-            .error_tokens
-            .iter()
-            .any(|token| token.raw == "0xc0000234"),
-        "{:?}",
-        diagnosis.error_tokens
-    );
+    let tokens: Vec<_> = diagnosis
+        .error_tokens
+        .iter()
+        .map(|token| token.raw.as_str())
+        .collect();
+    assert_eq!(tokens, ["0xc0000234"]);
+}
+
+#[test]
+fn error_token_enrichment_skips_only_complete_redaction_tokens() {
+    let tokens = enrich_error_tokens(concat!(
+        "Status 🧪 [[account:f8f6c6187b559895]] known [error:0x80070005] ",
+        "unknown 0xDEADBEEF malformed 0xZZZZ signed -2147024891"
+    ));
+    let raw: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(raw, ["0x80070005", "0xDEADBEEF", "0xZZZZ", "-2147024891"]);
 }
 
 #[test]

@@ -6,7 +6,9 @@
 //! source-specific evidence that produced a conclusion.
 
 use crate::error_db::lookup::{detect_error_code_spans, lookup_error_code, ErrorLookupResult};
-use crate::intune::apps::windows::common::{redact_text, redact_text_parts};
+use crate::intune::apps::windows::common::{
+    blank_redaction_tokens, redact_text, redact_text_parts,
+};
 use crate::intune::apps::windows::ime::models::{EventLogChannel, EventLogEntry, EventLogSeverity};
 use crate::intune::enrollment::windows::esp::{
     EspDiagnosticFinding, EspEvidenceRef, EspFindingConfidence, EspFindingSeverity,
@@ -418,6 +420,8 @@ fn has_error_context(message: &str, start: usize, end: usize) -> bool {
 /// Enrich every plausible error token in a message. Known spans are consulted first through the
 /// shared detector; the wider token scan then keeps unknown and malformed forms lossless too.
 pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
+    let token_input = blank_redaction_tokens(message);
+    let message = token_input.as_ref();
     let mut candidates = detect_error_code_spans(message)
         .into_iter()
         .filter_map(|span| {
