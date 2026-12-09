@@ -113,9 +113,10 @@ export interface EvtxCoverageGap {
   providerMessage?: ProviderMessageCoverage;
 }
 
-export type EvtxArchiveMemberKind = "evtx" | "text" | "registry" | "binary";
+export type EvtxArchiveMemberKind = "evtx" | "text" | "registry" | "binary" | "directory";
 export type EvtxArchiveMemberOutcome =
   | "parsed"
+  | "inventoryOnly"
   | "unsupported"
   | "malformed"
   | "duplicate"
