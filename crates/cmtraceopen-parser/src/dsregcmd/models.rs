@@ -368,7 +368,6 @@ pub struct DsregcmdActiveEvidence {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DsregcmdScheduledTaskEvidence {
-    #[serde(default)]
     pub enterprise_mgmt_guids: Vec<String>,
 }
 

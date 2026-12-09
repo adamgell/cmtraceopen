@@ -893,122 +893,97 @@ fn discard_failed_registry_export(output_path: &Path) {
     }
 }
 
-/// Query the EnterpriseMgmt scheduled tasks. `None` when `schtasks` is missing
-/// or the capture is not assessable (see `classify_enterprise_mgmt_tasks`).
+/// Observe registered tasks in the immediate GUID folders under EnterpriseMgmt.
+/// The inbox Task Scheduler provider reports tasks visible within this scope.
 #[cfg(target_os = "windows")]
 fn collect_enterprise_mgmt_task_guids() -> Option<crate::dsregcmd::DsregcmdScheduledTaskEvidence> {
-    let schtasks_path = match resolve_system32_binary("schtasks.exe") {
-        Ok(p) => p,
-        Err(e) => {
-            log::warn!("event=dsregcmd_schtasks_skipped reason={e}");
+    const QUERY: &str = r#"
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$paths = @(ScheduledTasks\Get-ScheduledTask -TaskPath '\Microsoft\Windows\EnterpriseMgmt\*' |
+    Microsoft.PowerShell.Utility\Select-Object -ExpandProperty TaskPath -Unique)
+Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $paths -Compress
+"#;
+
+    let powershell = match resolve_system32_binary(r"WindowsPowerShell\v1.0\powershell.exe") {
+        Ok(path) => path,
+        Err(error) => {
+            log::warn!("event=dsregcmd_task_scheduler_skipped reason={error}");
             return None;
         }
     };
 
     classify_enterprise_mgmt_tasks(
-        crate::process_util::hidden_command(&schtasks_path)
+        crate::process_util::hidden_command(&powershell)
             .args([
-                "/query",
-                "/TN",
-                r"\Microsoft\Windows\EnterpriseMgmt",
-                "/FO",
-                "LIST",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                QUERY,
             ])
             .output(),
     )
 }
 
-/// Classify one `schtasks /query /TN \Microsoft\Windows\EnterpriseMgmt /FO LIST`
-/// run (reducer-contract ruling 2 on #924, decision 5).
-///
-/// The capture is assessable only when `schtasks` started, exited 0, and its
-/// output references the EnterpriseMgmt path. A spawn error, a non-zero exit
-/// (whatever it printed) and empty or unrecognized output are `None`, logged,
-/// and the live capture writes no task evidence for them. The Windows capture
-/// only runs the process; this is the whole decision, and the tests exercise
-/// it on every host.
+/// A failed process or unrecognized result is missing task evidence.
+/// An explicit empty array is collected evidence from an assessed folder.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn classify_enterprise_mgmt_tasks(
     outcome: std::io::Result<std::process::Output>,
 ) -> Option<crate::dsregcmd::DsregcmdScheduledTaskEvidence> {
     let output = match outcome {
         Ok(output) => output,
-        Err(e) => {
-            log::error!("event=dsregcmd_schtasks_failed error={e}");
+        Err(error) => {
+            log::error!("event=dsregcmd_task_scheduler_failed error={error}");
             return None;
         }
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        log::error!(
-            "event=dsregcmd_schtasks_failed exit_code={} stderr={}",
-            output.status.code().unwrap_or_default(),
-            stderr
+    if !output.status.success() || !output.stderr.iter().all(u8::is_ascii_whitespace) {
+        log::warn!(
+            "event=dsregcmd_task_scheduler_unavailable exit_code={:?}",
+            output.status.code()
         );
         return None;
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let Some(enterprise_mgmt_guids) = parse_enterprise_mgmt_task_guids(&stdout) else {
-        log::warn!(
-            "event=dsregcmd_schtasks_unrecognized stdout_chars={} stdout_lines={}",
-            stdout.len(),
-            stdout.lines().count()
-        );
+    let Some(enterprise_mgmt_guids) = parse_enterprise_mgmt_task_guids(&output.stdout) else {
+        log::warn!("event=dsregcmd_task_scheduler_unrecognized_output");
         return None;
     };
-
     log::info!(
-        "event=dsregcmd_schtasks_complete guid_count={}",
+        "event=dsregcmd_task_scheduler_complete guid_count={}",
         enterprise_mgmt_guids.len()
     );
-
     Some(crate::dsregcmd::DsregcmdScheduledTaskEvidence {
         enterprise_mgmt_guids,
     })
 }
 
-/// The enrollment GUIDs in the output of
-/// `schtasks /query /TN \Microsoft\Windows\EnterpriseMgmt /FO LIST` that exited 0.
-///
-/// Windows files each enrollment's tasks under a folder named after the
-/// enrollment GUID: `\Microsoft\Windows\EnterpriseMgmt\<GUID>\<task>`. No field
-/// label is read, because `schtasks` prints its labels in the display language.
-/// Every line is scanned for the path component right after `EnterpriseMgmt`,
-/// braced or not, so a folder line and the task lines under it name one GUID
-/// once. A GUID deeper in the path, or a non-GUID component there, is not an
-/// enrollment folder. Each GUID is kept as written, once, comparing without
-/// braces or case.
-///
-/// `None` means the output is not assessable: it is empty, or no line
-/// references the EnterpriseMgmt path, so what it says is unknown. `Some(list)`
-/// means the query was read; the list is empty when it named no GUID folder.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn parse_enterprise_mgmt_task_guids(stdout: &str) -> Option<Vec<String>> {
-    let mut references_enterprise_mgmt = false;
-    let mut seen = std::collections::HashSet::new();
-    let mut guids = Vec::new();
-    for line in stdout.lines() {
-        let mut components = line.trim().split('\\').map(str::trim);
-        if !components
-            .by_ref()
-            .any(|component| component.eq_ignore_ascii_case("EnterpriseMgmt"))
-        {
+fn parse_enterprise_mgmt_task_guids(stdout: &[u8]) -> Option<Vec<String>> {
+    const PREFIX: &str = "\\Microsoft\\Windows\\EnterpriseMgmt\\";
+    let paths: Vec<String> = serde_json::from_slice(stdout).ok()?;
+    let mut guids = std::collections::BTreeSet::new();
+    for path in paths {
+        let prefix = path.get(..PREFIX.len())?;
+        if !prefix.eq_ignore_ascii_case(PREFIX) || !path.ends_with('\\') {
+            return None;
+        }
+        let rest = &path[PREFIX.len()..];
+        let Some(folder) = rest.strip_suffix('\\') else {
+            continue;
+        };
+        if folder.contains('\\') {
             continue;
         }
-        references_enterprise_mgmt = true;
-        let Some(folder) = components.next() else {
-            continue;
-        };
-        let Some(bare) = crate::dsregcmd::extended::unbraced_guid(folder) else {
-            continue;
-        };
-        if seen.insert(bare.to_ascii_lowercase()) {
-            guids.push(folder.to_string());
+        if let Some(guid) = crate::dsregcmd::extended::unbraced_guid(folder) {
+            guids.insert(guid.to_ascii_lowercase());
         }
     }
-    references_enterprise_mgmt.then_some(guids)
+    Some(guids.into_iter().collect())
 }
 
 #[cfg(target_os = "windows")]
@@ -1807,202 +1782,95 @@ mod tests {
         assert!(missing(&read_empty));
     }
 
-    /// Synthetic `schtasks /query /FO LIST` lines. The repository holds no
-    /// captured output of this command, so the line shape and the folder
-    /// naming are not anchored to a real device (Windows-lab item). The parse
-    /// reads no label, so the labels here only show that none is needed.
-    fn task_list(task_names: &[&str]) -> String {
-        let mut lines = vec![
-            String::new(),
-            r"Folder: \Microsoft\Windows\EnterpriseMgmt".to_string(),
-            "HostName:                             DEVICE01".to_string(),
-        ];
-        for task_name in task_names {
-            lines.push(format!("TaskName:                             {task_name}"));
-            lines.push("Status:                               Ready".to_string());
-        }
-        lines.join("\r\n")
-    }
-
-    #[test]
-    fn enterprise_mgmt_task_guids_accept_unbraced_folder_names() {
-        let stdout = task_list(&[
-            r"\Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB\Schedule #1 created by enrollment client",
-            r"\Microsoft\Windows\EnterpriseMgmt\{CCCCCCCC-4444-5555-6666-DDDDDDDDDDDD}\Schedule #1 created by enrollment client",
-        ]);
-
-        assert_eq!(
-            super::parse_enterprise_mgmt_task_guids(&stdout),
-            Some(vec![
-                "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB".to_string(),
-                "{CCCCCCCC-4444-5555-6666-DDDDDDDDDDDD}".to_string(),
-            ])
-        );
-    }
-
-    #[test]
-    fn enterprise_mgmt_task_guids_dedupe_on_canonical_form() {
-        let stdout = task_list(&[
-            r"\Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB\Schedule #1 created by enrollment client",
-            r"\Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB\Schedule #3 created by enrollment client",
-            r"\Microsoft\Windows\EnterpriseMgmt\{aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb}\PushLaunch",
-            r"\Microsoft\Windows\EnterpriseMgmt\aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb\Login Schedule created by enrollment client",
-        ]);
-
-        assert_eq!(
-            super::parse_enterprise_mgmt_task_guids(&stdout),
-            Some(vec!["AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB".to_string()])
-        );
-    }
-
-    #[test]
-    fn enterprise_mgmt_task_guids_folder_and_task_lines_dedupe_to_one_guid() {
-        let stdout = [
-            r"Folder: \Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB",
-            "HostName:      DEVICE01",
-            r"TaskName:      \Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB\Schedule #1 created by enrollment client",
-            r"TaskName:      \Microsoft\Windows\EnterpriseMgmt\aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb\Schedule #2 created by enrollment client",
-        ]
-        .join("\r\n");
-
-        assert_eq!(
-            super::parse_enterprise_mgmt_task_guids(&stdout),
-            Some(vec!["AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB".to_string()])
-        );
-    }
-
-    /// `schtasks` prints its field labels in the display language. No label
-    /// may decide the result; only the path does.
-    #[test]
-    fn enterprise_mgmt_task_guids_localized_labels_are_recognized() {
-        let german = [
-            r"Ordner: \Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB",
-            "Hostname:                             GERAET01",
-            r"Aufgabenname:                         \Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB\Schedule #1 created by enrollment client",
-            "Status:                               Bereit",
-        ]
-        .join("\r\n");
-        let french = [
-            r"Dossier : \Microsoft\Windows\EnterpriseMgmt\CCCCCCCC-4444-5555-6666-DDDDDDDDDDDD",
-            "Nom d'h\u{f4}te :                         POSTE01",
-            r"Nom de la tâche :                    \Microsoft\Windows\EnterpriseMgmt\CCCCCCCC-4444-5555-6666-DDDDDDDDDDDD\Schedule #1 created by enrollment client",
-            "\u{c9}tat :                               Pr\u{ea}t",
-        ]
-        .join("\r\n");
-
-        assert_eq!(
-            super::parse_enterprise_mgmt_task_guids(&german),
-            Some(vec!["AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB".to_string()])
-        );
-        assert_eq!(
-            super::parse_enterprise_mgmt_task_guids(&french),
-            Some(vec!["CCCCCCCC-4444-5555-6666-DDDDDDDDDDDD".to_string()])
-        );
-    }
-
-    #[test]
-    fn enterprise_mgmt_task_guids_only_read_the_folder_right_under_enterprise_mgmt() {
-        let stdout = task_list(&[
-            r"\Microsoft\Windows\EnterpriseMgmt\Schedule created by enrollment client",
-            r"\Microsoft\Windows\EnterpriseMgmt\NotAGuid\EEEEEEEE-7777-8888-9999-FFFFFFFFFFFF",
-            r"\Microsoft\Windows\Other\11111111-2222-3333-4444-555555555555\Task",
-        ]);
-
-        assert_eq!(
-            super::parse_enterprise_mgmt_task_guids(&stdout),
-            Some(Vec::new())
-        );
-    }
-
-    /// Output that never references the EnterpriseMgmt path says nothing we
-    /// can read, so the capture is not assessable rather than "no tasks".
-    #[test]
-    fn enterprise_mgmt_task_guids_unrecognized_output_is_not_assessable() {
-        for stdout in [
-            "INFO: There are no scheduled tasks presently available at your access level.",
-            "INFO: Es sind keine geplanten Tasks vorhanden.\r\nAAAAAAAA-1111-2222-3333-BBBBBBBBBBBB",
-            r"TaskName: \Microsoft\Windows\Other\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB\Task",
-        ] {
-            assert_eq!(super::parse_enterprise_mgmt_task_guids(stdout), None, "{stdout}");
-        }
-    }
-
-    #[test]
-    fn enterprise_mgmt_task_guids_empty_output_is_not_assessable() {
-        for stdout in ["", "\r\n", "  \r\n\r\n  "] {
-            assert_eq!(
-                super::parse_enterprise_mgmt_task_guids(stdout),
-                None,
-                "{stdout:?}"
-            );
-        }
-    }
-
-    /// The folder was listed and holds no GUID folder: the query was read and
-    /// found no enrollment tasks.
-    #[test]
-    fn enterprise_mgmt_task_guids_folder_without_guid_is_assessable_and_empty() {
-        let stdout = "\r\nFolder: \\Microsoft\\Windows\\EnterpriseMgmt\r\nINFO: There are no scheduled tasks presently available at your access level.\r\n";
-
-        assert_eq!(
-            super::parse_enterprise_mgmt_task_guids(stdout),
-            Some(Vec::new())
-        );
-    }
-
-    fn schtasks_output(code: i32, stdout: &str) -> std::io::Result<std::process::Output> {
+    fn native_task_output(code: i32, stdout: &[u8]) -> std::io::Result<std::process::Output> {
         Ok(std::process::Output {
             status: exit_status(code),
-            stdout: stdout.as_bytes().to_vec(),
+            stdout: stdout.to_vec(),
             stderr: Vec::new(),
         })
     }
 
-    const GUID_TASK_LINE: &str = r"TaskName: \Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB\Schedule #1 created by enrollment client";
-
-    /// A non-zero exit is not assessable, even when stdout names a GUID folder.
     #[test]
-    fn enterprise_mgmt_task_guids_non_zero_exit_is_not_assessable() {
-        for code in [1, 2] {
-            assert_eq!(
-                super::classify_enterprise_mgmt_tasks(schtasks_output(code, GUID_TASK_LINE)),
-                None,
-                "exit {code}"
-            );
-        }
-    }
-
-    #[test]
-    fn enterprise_mgmt_task_guids_spawn_error_is_not_assessable() {
-        let outcome = Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "schtasks.exe could not start",
-        ));
-        assert_eq!(super::classify_enterprise_mgmt_tasks(outcome), None);
-    }
-
-    #[test]
-    fn enterprise_mgmt_task_guids_exit_0_with_a_guid_path_is_read() {
+    fn enterprise_mgmt_task_guids_normalize_direct_guid_folders() {
+        let folders = [
+            r"\Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB\",
+            r"\microsoft\windows\enterprisemgmt\{aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb}\",
+            r"\Microsoft\Windows\EnterpriseMgmt\11111111-2222-3333-4444-555555555555\",
+            r"\Microsoft\Windows\EnterpriseMgmt\ソフト\",
+            r"\Microsoft\Windows\EnterpriseMgmt\{44444444-2222-3333-4444-555555555555\",
+            r"\Microsoft\Windows\EnterpriseMgmt\",
+            r"\Microsoft\Windows\EnterpriseMgmt\NotAGuid\aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb\",
+        ];
+        let stdout = serde_json::to_vec(&folders).unwrap();
+        let evidence =
+            super::classify_enterprise_mgmt_tasks(native_task_output(0, &stdout)).unwrap();
         assert_eq!(
-            super::classify_enterprise_mgmt_tasks(schtasks_output(0, GUID_TASK_LINE)),
-            Some(crate::dsregcmd::DsregcmdScheduledTaskEvidence {
-                enterprise_mgmt_guids: vec!["AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB".to_string()],
-            })
+            evidence.enterprise_mgmt_guids,
+            [
+                "11111111-2222-3333-4444-555555555555",
+                "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb",
+            ],
         );
     }
 
     #[test]
-    fn enterprise_mgmt_task_guids_exit_0_unrecognized_output_is_not_assessable() {
-        for stdout in [
-            "",
-            "INFO: There are no scheduled tasks presently available at your access level.",
-        ] {
-            assert_eq!(
-                super::classify_enterprise_mgmt_tasks(schtasks_output(0, stdout)),
-                None,
-                "{stdout:?}"
-            );
+    fn an_observed_empty_enterprise_mgmt_folder_is_collected() {
+        assert_eq!(
+            super::classify_enterprise_mgmt_tasks(native_task_output(0, b"[]")),
+            Some(crate::dsregcmd::DsregcmdScheduledTaskEvidence::default()),
+        );
+    }
+
+    #[test]
+    fn failed_or_unrecognized_task_output_is_missing_evidence() {
+        let outside = [r"\Other\EnterpriseMgmt\aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb\"];
+        let json = serde_json::to_vec(&outside).unwrap();
+        assert!(super::classify_enterprise_mgmt_tasks(native_task_output(0, &json)).is_none());
+
+        let malformed: &[&[u8]] = &[
+            b"",
+            b"Permission denied",
+            br#"{"paths":[]}"#,
+            b"[\"\\\\Microsoft\\\\Windows\\\\EnterpriseMgmt\\\\\x83\"]",
+        ];
+        for stdout in malformed {
+            assert!(super::classify_enterprise_mgmt_tasks(native_task_output(0, stdout)).is_none());
         }
+
+        assert!(super::classify_enterprise_mgmt_tasks(native_task_output(1, b"[]")).is_none());
+        let mut warning = native_task_output(0, b"[]").unwrap();
+        warning.stderr = b"partial listing warning".to_vec();
+        assert!(super::classify_enterprise_mgmt_tasks(Ok(warning)).is_none());
+        let denied = Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "task query denied",
+        ));
+        assert!(super::classify_enterprise_mgmt_tasks(denied).is_none());
+    }
+
+    #[test]
+    fn an_imported_task_artifact_requires_an_explicit_guid_list() {
+        let bundle = tempfile::tempdir().unwrap();
+        let folder = bundle.path().join("evidence").join("scheduled-tasks");
+        std::fs::create_dir_all(&folder).unwrap();
+        let artifact = folder.join("enterprise-mgmt-tasks.json");
+        std::fs::write(&artifact, "{}").unwrap();
+        assert!(super::load_scheduled_task_evidence_from_bundle(bundle.path()).is_none());
+        std::fs::write(&artifact, r#"{"enterpriseMgmtGuids":[]}"#).unwrap();
+        let observed = super::load_scheduled_task_evidence_from_bundle(bundle.path()).unwrap();
+        assert!(observed.enterprise_mgmt_guids.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires an accessible EnterpriseMgmt folder on a live Windows host"]
+    fn live_enterprise_mgmt_scope_is_assessable() {
+        let evidence = super::collect_enterprise_mgmt_task_guids()
+            .expect("EnterpriseMgmt task folder is accessible on this lab host");
+        println!(
+            "EnterpriseMgmt scope observed, {} GUID folders with registered tasks",
+            evidence.enterprise_mgmt_guids.len()
+        );
     }
 
     /// Only an assessable capture is written. Not assessable writes nothing,
