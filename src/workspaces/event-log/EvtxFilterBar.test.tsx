@@ -1128,7 +1128,9 @@ describe("More filters", () => {
     });
     expect(useEvtxStore.getState().quickFilter.query).toBe("");
     expect(useEvtxStore.getState().quickFilterDraft?.query).toBe("level:erro");
-    expect(screen.getByRole("textbox", { name: "Search events" })).toHaveValue("Event ID: 7036");
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "More filters" }), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "More filters" })).toBeNull());
+    expect(await screen.findByRole("textbox", { name: "Search events" })).toHaveValue("Event ID: 7036");
     await waitFor(() =>
       expect(document.getElementById(EVTX_SEARCH_ERROR_ID)).toHaveTextContent(
         "Not applied: id: needs a value.",
