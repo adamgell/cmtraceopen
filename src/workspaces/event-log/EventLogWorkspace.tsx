@@ -1,12 +1,12 @@
 import { useCallback, useMemo, useRef, useState, useEffect } from "react";
-import { ProgressBar, Spinner, tokens } from "@fluentui/react-components";
+import { Button, ProgressBar, Spinner, tokens } from "@fluentui/react-components";
 import {
   closeEventLogAnalysisSession,
   queryEventLogAnalysisTimeline,
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
-import { useEvtxStore } from "./evtx-store";
+import { cancelActiveLoad, useEvtxStore } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import type { LogEntry } from "../../types/log";
@@ -403,11 +403,18 @@ export function EventLogWorkspace() {
           style={{
             flex: 1,
             display: "flex",
+            flexDirection: "column",
             alignItems: "center",
             justifyContent: "center",
+            gap: tokens.spacingVerticalS,
           }}
         >
           <Spinner label="Loading event logs..." />
+          {sourceMode === "live" && channels.length > 0 && (
+            <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
+              Stop load
+            </Button>
+          )}
         </div>
       </div>
     );

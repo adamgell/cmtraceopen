@@ -83,8 +83,14 @@ function configureInvoke() {
   });
 }
 
+const listeners = vi.hoisted(
+  () => new Map<string, (event: { payload: unknown }) => void>(),
+);
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn().mockResolvedValue(() => undefined),
+  listen: vi.fn((name: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.set(name, handler);
+    return Promise.resolve(() => undefined);
+  }),
 }));
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({
@@ -154,6 +160,7 @@ import {
   MIN_LOG_LIST_FONT_SIZE,
 } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
+import { deferred } from "../../test-utils/deferred";
 import { useEvtxStore } from "./evtx-store";
 import { defaultColumnConfig, visibleColumns } from "./evtx-columns";
 import { EventLogWorkspace } from "./EventLogWorkspace";
@@ -167,7 +174,8 @@ import {
   MAX_EXPORT_CHUNK_RECORDS,
 } from "./evtx-export";
 import { eventLogWorkspace } from "./index";
-import type { EvtxRecord } from "./types";
+import { openEventLogSource } from "./open-event-log-source";
+import type { EvtxParseResult, EvtxRecord } from "./types";
 
 const RECORD: EvtxRecord = {
   id: 1,
@@ -831,25 +839,63 @@ describe("EventLogWorkspace fixtures", () => {
     expect(recordGridRows(document.body)).toHaveLength(1);
   });
 
-  it("shows a source open error beside the empty live refetch spinner", () => {
-    useEvtxStore.setState({
-      records: [],
-      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
-      sourceMode: "live",
-      isLoading: true,
+  it("keeps the empty live refetch stoppable after a source fails to open", async () => {
+    const channel = { name: "Application", eventCount: 0, sourceType: "live" } as const;
+    const query = deferred<EvtxParseResult>();
+    const message = "expansion unavailable";
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "evtx_query_channels") return query.promise;
+      if (command === "evtx_expand_sources") return Promise.reject(message);
+      return undefined;
     });
+    useEvtxStore.setState({
+      channels: [channel],
+      loadedChannels: new Set([channel.name]),
+      sourceMode: "live",
+    });
+    const refetch = useEvtxStore.getState().refreshLoadedChannels();
+    const queryCall = invoke.mock.calls.find(([command]) => command === "evtx_query_channels");
+    if (!queryCall) throw new Error("Missing live refetch");
+    const { requestId } = queryCall[1];
     render(<EventLogWorkspace />);
     expect(screen.getByText("Loading event logs...")).toBeVisible();
 
-    const message = "expansion unavailable";
-    act(() => {
-      useEvtxStore.setState({ loadError: message });
+    await act(async () => {
+      await expect(openEventLogSource({ kind: "folder", path: "/logs/unavailable" }))
+        .rejects.toThrow(message);
     });
 
     expect(screen.getByText("Loading event logs...")).toBeVisible();
     const alert = screen.getByRole("alert");
     expect(alert).toHaveTextContent(message);
     expect(alert).toBeVisible();
+    const stop = screen.getByRole("button", { name: "Stop load" });
+    expect(stop).toBeVisible();
+    await act(async () => {
+      fireEvent.click(stop);
+    });
+    expect(invoke).toHaveBeenCalledWith("evtx_cancel_channel_query", { requestId });
+    expect(useEvtxStore.getState().isLoading).toBe(true);
+
+    const complete = listeners.get("evtx-record-stream-complete");
+    if (!complete) throw new Error("Missing live query completion listener");
+    await act(async () => {
+      complete({
+        payload: { channel: channel.name, requestId, sequenceCount: 0, totalRecords: 0 },
+      });
+      query.resolve({
+        records: [],
+        channels: [channel],
+        totalRecords: 0,
+        parseErrors: 0,
+        errorMessages: [],
+      });
+      await refetch;
+    });
+
+    expect(useEvtxStore.getState().isLoading).toBe(false);
+    expect(screen.queryByRole("button", { name: "Stop load" })).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
   });
 
   it("offers CSV, TSV, JSON, and Event XML export of visible events", () => {

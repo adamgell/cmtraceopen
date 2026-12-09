@@ -269,33 +269,44 @@ describe("event-log live operations", () => {
   });
 
   it.each([
-    ["negative sequence", { mode: "subscription", nextSequence: -1 }],
-    ["active unsupported mode", { mode: "unsupported", nextSequence: 0 }],
+    ["negative sequence", { mode: "subscription", nextSequence: -1, coverageGaps: [] }],
+    ["active unsupported mode", { mode: "unsupported", nextSequence: 0, coverageGaps: [] }],
+    ["missing coverage gaps", { mode: "polling", nextSequence: 0 }],
   ])("rejects a tail restart with %s after denied Clear", async (_case, status) => {
-    await useEvtxStore.getState().startLiveTail();
     const defaultInvoke = invoke.getMockImplementation()!;
+    let recovering = false;
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
       if (name === "evtx_clear_channel") {
+        recovering = true;
         return { channel: args.channel, result: { status: "denied", detail: "Clear denied" } };
       }
-      if (name === "evtx_start_tail" && args.channel === "Application") {
+      if (name === "evtx_start_tail" && args.channel === "System") {
+        return { ...(await defaultInvoke(name, args)), mode: "subscription" };
+      }
+      if (name === "evtx_start_tail" && args.channel === "Application" && recovering) {
         return {
           requestId: args.requestId,
           channel: args.channel,
           active: true,
-          coverageGaps: [],
           ...status,
         };
       }
       return defaultInvoke(name, args);
     });
 
+    await useEvtxStore.getState().startLiveTail();
+    const commandStart = invoke.mock.calls.length;
     const result = await useEvtxStore.getState().clearChannel("Application", true);
     const after = useEvtxStore.getState();
+    const stopped = invoke.mock.calls.slice(commandStart)
+      .filter(([command]) => command === "evtx_stop_tail")
+      .map(([, args]) => args.channel);
     await after.stopLiveTail();
 
     expect(result).toEqual({ status: "denied", detail: "Clear denied" });
     expect(after.tailChannels).toEqual(new Set(["System"]));
+    expect(after.tailMode).toBe("subscription");
+    expect(stopped).toEqual(["Application", "Application"]);
     expect(after.tailCoverageGaps).toContain(
       "Application: live tail unavailable (Command 'evtx_start_tail' returned an invalid response.)",
     );
