@@ -86,6 +86,8 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
   const openFilePath = useLogStore((s) => s.openFilePath);
 
   const logListFontSize = useUiStore((s) => s.logListFontSize);
+  const logTextLineLimit = useUiStore((s) => s.logTextLineLimit);
+  const fontFamily = useUiStore((s) => s.fontFamily);
   const themeId = useUiStore((s) => s.themeId);
   const severityPalette = useMemo(
     () => getThemeById(themeId).severityPalette,
@@ -196,6 +198,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     () => buildGridTemplateColumns(visibleColumns, columnWidths),
     [visibleColumns, columnWidths]
   );
+  const wrapsLogText = logTextLineLimit > 1 && visibleColumns.some((column) => column.id === "message");
   const listMetrics = useMemo(
     () => getLogListMetrics(logListFontSize),
     [logListFontSize]
@@ -411,12 +414,34 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     });
   }, []);
 
+  const getRowKey = useCallback(
+    (index: number) => displayEntries[index]?.id ?? index,
+    [displayEntries]
+  );
   const virtualizer = useVirtualizer({
     count: displayEntries.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => listMetrics.rowHeight,
+    getItemKey: wrapsLogText ? getRowKey : undefined,
+    anchorTo: wrapsLogText && !isPaused ? "end" : "start",
+    scrollEndThreshold: 50,
+    useAnimationFrameWithResizeObserver: wrapsLogText,
     overscan: 20,
   });
+
+  const wasWrappingLogText = useRef(false);
+  const firstEntry = entries[0];
+  useLayoutEffect(() => {
+    if (!wrapsLogText && !wasWrappingLogText.current) return;
+    wasWrappingLogText.current = wrapsLogText;
+    virtualizer.measure();
+    // Rows whose height stayed constant may not receive a resize notification.
+    if (wrapsLogText) {
+      parentRef.current?.querySelectorAll<HTMLElement>("[data-index]").forEach(
+        (row) => virtualizer.measureElement(row)
+      );
+    }
+  }, [virtualizer, wrapsLogText, logTextLineLimit, columnWidths.message, logListFontSize, fontFamily, firstEntry]);
 
   const handleScroll = useCallback(() => {
     const element = parentRef.current;
@@ -903,6 +928,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
             const entry = displayEntries[virtualRow.index];
             const isSectionDivider =
               entry.entryKind === "Section" || entry.entryKind === "Iteration";
+            const measureRow = wrapsLogText && !isSectionDivider;
 
             // Resolve section band color for regular rows
             const sectionBandColor = !isSectionDivider && entry.sectionName
@@ -918,13 +944,15 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
             return (
               <div
                 key={entry.id}
+                ref={measureRow ? virtualizer.measureElement : undefined}
+                data-index={isSectionDivider ? undefined : virtualRow.index}
                 data-highlighted={isInHighlightedRange ? "true" : undefined}
                 style={{
                   position: "absolute",
                   top: 0,
                   left: 0,
                   width: "100%",
-                  height: `${virtualRow.size}px`,
+                  height: measureRow ? undefined : `${virtualRow.size}px`,
                   transform: `translateY(${virtualRow.start}px)`,
                   boxShadow: isInHighlightedRange
                     ? `inset 3px 0 0 ${tokens.colorBrandStroke1}`
@@ -954,6 +982,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
                     gridTemplateColumns={gridTemplateColumns}
                     listFontSize={listMetrics.fontSize}
                     rowLineHeight={listMetrics.rowLineHeight}
+                    logTextLineLimit={logTextLineLimit}
                     severityPalette={severityPalette}
                     highlightText={highlightText}
                     highlightCaseSensitive={highlightCaseSensitive}

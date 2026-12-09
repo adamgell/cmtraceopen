@@ -7,6 +7,13 @@ export const DEFAULT_LOG_LIST_FONT_SIZE = 13;
 export const MIN_LOG_LIST_FONT_SIZE = 11;
 export const MAX_LOG_LIST_FONT_SIZE = 20;
 
+export const LOG_TEXT_LINE_LIMITS = [1, 2, 3, 4, 5] as const;
+export const DEFAULT_LOG_TEXT_LINE_LIMIT = LOG_TEXT_LINE_LIMITS[0];
+
+export function normalizeLogTextLineLimit(value: number): number {
+  return LOG_TEXT_LINE_LIMITS.find((limit) => limit === value) ?? DEFAULT_LOG_TEXT_LINE_LIMIT;
+}
+
 export const DEFAULT_LOG_DETAILS_FONT_SIZE = 13;
 export const MIN_LOG_DETAILS_FONT_SIZE = 11;
 export const MAX_LOG_DETAILS_FONT_SIZE = 24;
