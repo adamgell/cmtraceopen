@@ -1711,12 +1711,17 @@ fn estimate_duration(start: &str, end: &str) -> Option<f64> {
     }
 }
 
-fn parse_event_timestamp(value: &str) -> Option<jiff::Timestamp> {
-    if let Ok(parsed) = crate::timestamp::parse_rfc3339(value) {
-        return Some(parsed);
+fn parse_event_timestamp(value: &str) -> Option<crate::timestamp::EvidenceTimestamp> {
+    use crate::timestamp::{clock_has_leap_second, parse_rfc3339_with_leap, EvidenceTimestamp};
+
+    if let Ok((instant, leap)) = parse_rfc3339_with_leap(value) {
+        return EvidenceTimestamp::new(instant, leap);
     }
     let wall = jiff::civil::DateTime::strptime("%m-%d-%Y %H:%M:%S%.f", value).ok()?;
-    jiff::tz::Offset::UTC.to_timestamp(wall).ok()
+    let time = value.split_whitespace().last()?;
+    let clock = time.split_once('.').map_or(time, |(clock, _)| clock);
+    let instant = jiff::tz::Offset::UTC.to_timestamp(wall).ok()?;
+    EvidenceTimestamp::new(instant, clock_has_leap_second(clock))
 }
 
 #[cfg(test)]

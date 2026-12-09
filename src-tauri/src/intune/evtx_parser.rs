@@ -1612,13 +1612,12 @@ fn best_timestamp_for_ime(ime: &IntuneEvent) -> String {
 /// Parse a timestamp string loosely, supporting both ISO 8601 (EVTX) and
 /// common IME log timestamp formats.
 fn parse_timestamp_loose(ts: &str) -> Option<cmtraceopen_parser::timestamp::EvidenceTimestamp> {
-    use cmtraceopen_parser::timestamp::EvidenceTimestamp;
+    use cmtraceopen_parser::timestamp::{
+        clock_has_leap_second, parse_rfc3339_with_leap, EvidenceTimestamp,
+    };
 
-    if let Ok(timestamp) = cmtraceopen_parser::timestamp::parse_rfc3339(ts) {
-        return Some(EvidenceTimestamp::new(
-            timestamp,
-            ts.get(17..19) == Some("60"),
-        ));
+    if let Ok((timestamp, leap)) = parse_rfc3339_with_leap(ts) {
+        return EvidenceTimestamp::new(timestamp, leap);
     }
     [
         "%Y-%m-%dT%H:%M:%S%.f",
@@ -1630,8 +1629,7 @@ fn parse_timestamp_loose(ts: &str) -> Option<cmtraceopen_parser::timestamp::Evid
     .find_map(|format| {
         let civil = jiff::civil::DateTime::strptime(format, ts).ok()?;
         let instant = jiff::tz::Offset::UTC.to_timestamp(civil).ok()?;
-        let (_, seconds) = ts.rsplit_once(':')?;
-        Some(EvidenceTimestamp::new(instant, seconds.starts_with("60")))
+        EvidenceTimestamp::new(instant, clock_has_leap_second(ts))
     })
 }
 

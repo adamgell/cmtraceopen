@@ -583,11 +583,10 @@ fn workload_contains_process(workload: &EspWorkload, process_time: RecordedInsta
 }
 
 fn timestamp_value(timestamp: &EspTimestamp) -> Option<RecordedInstant> {
-    timestamp
-        .normalized_utc
-        .as_deref()
-        .or(Some(timestamp.raw_text.as_str()))
-        .and_then(RecordedInstant::parse)
+    match timestamp.normalized_utc.as_deref() {
+        Some(normalized) => RecordedInstant::parse_normalized_utc(normalized),
+        None => RecordedInstant::parse(&timestamp.raw_text),
+    }
 }
 
 fn context_timestamp(context: &EspObservationContext) -> Option<RecordedInstant> {
@@ -666,6 +665,10 @@ pub fn process_start_instant(timestamp: &EspTimestamp) -> Option<Timestamp> {
     process_start_time(timestamp).map(|time| time.instant)
 }
 
+pub(crate) fn normalized_process_start(timestamp: &EspTimestamp) -> Option<String> {
+    process_start_time(timestamp).map(RecordedInstant::utc_string)
+}
+
 fn process_start_time(timestamp: &EspTimestamp) -> Option<RecordedInstant> {
     let raw = timestamp.raw_text.as_str();
     // Process identity requires the model's lossless raw representation. A
@@ -676,7 +679,7 @@ fn process_start_time(timestamp: &EspTimestamp) -> Option<RecordedInstant> {
 
     // Native process snapshots classify any concrete zero offset as Utc.
     // RFC 3339 -00:00 means the offset is unknown, so it cannot prove identity.
-    let instant = match &timestamp.kind {
+    match &timestamp.kind {
         EspTimestampKind::Utc if raw_uses_utc_designator(raw) || raw.ends_with("+00:00") => {
             parse_rfc3339_utc(raw)
         }
@@ -691,23 +694,14 @@ fn process_start_time(timestamp: &EspTimestamp) -> Option<RecordedInstant> {
         | EspTimestampKind::Unspecified
         | EspTimestampKind::Utc
         | EspTimestampKind::Offset => None,
-    }?;
-    let seconds = if raw_looks_like_wmi_datetime(raw) {
-        raw.get(12..14)
-    } else {
-        raw.get(17..19)
-    };
-    Some(RecordedInstant {
-        instant,
-        leap: seconds == Some("60"),
-    })
+    }
 }
 
-fn parse_rfc3339_utc(raw: &str) -> Option<Timestamp> {
+fn parse_rfc3339_utc(raw: &str) -> Option<RecordedInstant> {
     if !rfc3339_fraction_is_representable(raw) {
         return None;
     }
-    crate::timestamp::parse_rfc3339(raw).ok()
+    RecordedInstant::parse(raw)
 }
 
 fn rfc3339_fraction_is_representable(raw: &str) -> bool {
@@ -736,7 +730,7 @@ fn raw_looks_like_wmi_datetime(raw: &str) -> bool {
     raw.len() == 25 && raw.as_bytes().get(14) == Some(&b'.')
 }
 
-fn parse_wmi_process_start(raw: &str) -> Option<Timestamp> {
+fn parse_wmi_process_start(raw: &str) -> Option<RecordedInstant> {
     if !raw_looks_like_wmi_datetime(raw) || !raw.is_ascii() {
         return None;
     }
@@ -777,7 +771,10 @@ fn parse_wmi_process_start(raw: &str) -> Option<Timestamp> {
         .ok()?
         .checked_mul(sign)?;
     let offset = Offset::from_seconds(offset_minutes.checked_mul(60)?).ok()?;
-    offset.to_timestamp(naive).ok()
+    Some(RecordedInstant {
+        instant: offset.to_timestamp(naive).ok()?,
+        leap: second == 60,
+    })
 }
 
 fn latest_process_sample_timestamp(samples: &[&EspProcessObservation]) -> Option<RecordedInstant> {

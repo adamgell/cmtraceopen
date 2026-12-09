@@ -54,7 +54,7 @@ fn timeline_instant(entry: &EspTimelineEntry) -> TimelineInstant {
         .timestamp
         .normalized_utc
         .as_deref()
-        .and_then(RecordedInstant::parse)
+        .and_then(RecordedInstant::parse_normalized_utc)
     {
         Some(parsed) => TimelineInstant::At(parsed),
         None => TimelineInstant::Unresolved(

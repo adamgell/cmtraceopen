@@ -329,11 +329,8 @@ fn parse_phase(value: &str) -> Option<DsregcmdDiagnosticPhase> {
 
 pub(super) fn parse_dsregcmd_timestamp(value: &str) -> Option<EvidenceTimestamp> {
     let trimmed = value.trim();
-    if let Ok(instant) = crate::timestamp::parse_rfc3339(trimmed) {
-        return Some(EvidenceTimestamp::new(
-            instant,
-            trimmed.get(17..19) == Some("60"),
-        ));
+    if let Ok((instant, leap)) = crate::timestamp::parse_rfc3339_with_leap(trimmed) {
+        return EvidenceTimestamp::new(instant, leap);
     }
 
     let utc_value = trimmed.strip_suffix(" UTC");
@@ -363,7 +360,7 @@ pub(super) fn parse_dsregcmd_timestamp(value: &str) -> Option<EvidenceTimestamp>
     } else {
         TimeZone::system()
     };
-    local_timestamp(civil, &zone).map(|instant| EvidenceTimestamp::new(instant, leap))
+    EvidenceTimestamp::new(local_timestamp(civil, &zone)?, leap)
 }
 
 fn local_timestamp(civil: DateTime, zone: &TimeZone) -> Option<Timestamp> {

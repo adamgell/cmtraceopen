@@ -78,10 +78,12 @@ fn parse_line(line: &str) -> Option<JamfConnectEvent> {
 
 /// Accepts `2026-04-29T09:12:03+0000`, `...+00:00` and `...Z`.
 fn parse_timestamp(raw: &str) -> Option<EvidenceTimestamp> {
-    Some(EvidenceTimestamp::new(
+    let (_, time) = raw.split_once('T')?;
+    let clock = time.split(['+', '-', 'Z']).next()?;
+    EvidenceTimestamp::new(
         raw.parse().ok()?,
-        raw.get(17..19) == Some("60"),
-    ))
+        cmtraceopen_parser::timestamp::clock_has_leap_second(clock),
+    )
 }
 
 #[test]

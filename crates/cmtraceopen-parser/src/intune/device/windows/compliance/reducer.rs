@@ -843,7 +843,7 @@ fn reduce_reporting(
     let latest_local = local
         .latest_evaluation_at_utc
         .as_deref()
-        .and_then(parse_rfc3339);
+        .and_then(RecordedInstant::parse_normalized_utc);
 
     let mut submissions = Vec::new();
     for event in &input.events {
@@ -1201,9 +1201,10 @@ fn keys_match(fact: &ComplianceAccessFact, result: &ComplianceServiceResult) -> 
 /// provenance instead.
 pub(super) fn normalized_timestamp(timestamp: &IntuneTimestamp) -> Option<RecordedInstant> {
     match timestamp.kind {
-        IntuneTimestampKind::Utc | IntuneTimestampKind::Offset => {
-            timestamp.normalized_utc.as_deref().and_then(parse_rfc3339)
-        }
+        IntuneTimestampKind::Utc | IntuneTimestampKind::Offset => timestamp
+            .normalized_utc
+            .as_deref()
+            .and_then(RecordedInstant::parse_normalized_utc),
         _ => None,
     }
 }

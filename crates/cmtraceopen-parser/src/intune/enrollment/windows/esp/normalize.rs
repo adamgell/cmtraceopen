@@ -174,7 +174,7 @@ pub fn decode_oobe_config(raw_mask: u64) -> EspOobeConfig {
 }
 
 pub fn normalize_timestamp(raw: &str, explicit_local_offset: Option<&str>) -> EspTimestamp {
-    if let Ok(parsed) = crate::timestamp::parse_rfc3339_zoned(raw) {
+    if let Ok((parsed, leap_second)) = crate::timestamp::parse_rfc3339_zoned_with_leap(raw) {
         let is_utc_text = raw.ends_with('Z') || raw.ends_with('z');
         return EspTimestamp {
             raw_text: raw.to_string(),
@@ -185,7 +185,7 @@ pub fn normalize_timestamp(raw: &str, explicit_local_offset: Option<&str>) -> Es
             }),
             normalized_utc: Some(crate::timestamp::utc_string_with_leap(
                 parsed.timestamp(),
-                raw.get(17..19) == Some("60"),
+                leap_second,
             )),
             kind: if is_utc_text {
                 EspTimestampKind::Utc
@@ -195,7 +195,7 @@ pub fn normalize_timestamp(raw: &str, explicit_local_offset: Option<&str>) -> Es
         };
     }
 
-    let Some(naive) = parse_naive_timestamp(raw) else {
+    let Some((naive, leap_second)) = parse_naive_timestamp(raw) else {
         return unresolved_timestamp(raw, EspTimestampKind::Invalid, explicit_local_offset);
     };
     let Some(offset_text) = explicit_local_offset else {
@@ -217,7 +217,7 @@ pub fn normalize_timestamp(raw: &str, explicit_local_offset: Option<&str>) -> Es
         }),
         normalized_utc: Some(crate::timestamp::utc_string_with_leap(
             with_offset,
-            raw.rsplit(':').next().and_then(|sec| sec.split('.').next()) == Some("60"),
+            leap_second,
         )),
         kind: EspTimestampKind::Local,
     }
@@ -310,7 +310,7 @@ fn is_guid_window(window: &[u8]) -> bool {
     })
 }
 
-fn parse_naive_timestamp(raw: &str) -> Option<DateTime> {
+fn parse_naive_timestamp(raw: &str) -> Option<(DateTime, bool)> {
     // Parse the fraction separately so source precision beyond nanoseconds is truncated.
     let (clock, nanos) = if let Some((clock, fraction)) = raw.split_once('.') {
         if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
@@ -332,6 +332,7 @@ fn parse_naive_timestamp(raw: &str) -> Option<DateTime> {
     .iter()
     .find_map(|format| DateTime::strptime(format, clock).ok())
     .and_then(|dt| dt.with().subsec_nanosecond(nanos).build().ok())
+    .map(|dt| (dt, crate::timestamp::clock_has_leap_second(clock)))
 }
 
 fn parse_fixed_offset(raw: &str) -> Option<Offset> {

@@ -238,10 +238,10 @@ fn parse_evtx_timestamp(raw: &str) -> (Option<i64>, Option<String>) {
     if raw.is_empty() {
         return (None, None);
     }
-    match cmtraceopen_parser::timestamp::parse_rfc3339_zoned(raw) {
-        Ok(dt) => {
+    match cmtraceopen_parser::timestamp::parse_rfc3339_zoned_with_leap(raw) {
+        Ok((dt, leap_second)) => {
             let mut millis = cmtraceopen_parser::timestamp::epoch_millis(dt.timestamp());
-            let format = if raw.get(17..19) == Some("60") {
+            let format = if leap_second {
                 millis += 1_000;
                 "%Y-%m-%d %H:%M:60%.3f"
             } else {

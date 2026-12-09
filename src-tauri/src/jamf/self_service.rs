@@ -52,8 +52,10 @@ fn parse_line(line: &str) -> Option<JamfSelfServiceEvent> {
     let msg = caps.name("msg")?.as_str();
 
     let ts = DateTime::strptime("%Y-%m-%d %H:%M:%S", ts_raw).ok()?;
-    let timestamp =
-        EvidenceTimestamp::new(local_naive_to_utc(ts)?, ts_raw.get(17..19) == Some("60"));
+    let timestamp = EvidenceTimestamp::new(
+        local_naive_to_utc(ts)?,
+        cmtraceopen_parser::timestamp::clock_has_leap_second(ts_raw),
+    )?;
 
     let (action, item_name, result) = classify(msg);
 

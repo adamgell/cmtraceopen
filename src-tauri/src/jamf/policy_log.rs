@@ -87,7 +87,10 @@ fn parse_line(line: &str, offset: u64, year: i16) -> Option<(JamfPolicyEvent, u3
     let time = Time::strptime("%H:%M:%S", clock).ok()?;
     let date = Date::new(year, mon, day).ok()?;
     let dt = date.to_datetime(time);
-    let ts = EvidenceTimestamp::new(local_naive_to_utc(dt)?, clock.get(6..8) == Some("60"));
+    let ts = EvidenceTimestamp::new(
+        local_naive_to_utc(dt)?,
+        cmtraceopen_parser::timestamp::clock_has_leap_second(clock),
+    )?;
     let pid: u32 = caps.name("pid")?.as_str().parse().ok()?;
 
     let msg = caps.name("msg")?.as_str();
@@ -327,8 +330,12 @@ fn fix_year_wrap(events: &mut [JamfPolicyEvent]) {
             let prior = events[i].timestamp;
             let civil = Offset::UTC.to_datetime(prior.instant());
             if let Ok(date) = Date::new(civil.year() - 1, civil.month(), civil.day()) {
-                if let Ok(timestamp) = Offset::UTC.to_timestamp(date.to_datetime(civil.time())) {
-                    events[i].timestamp = EvidenceTimestamp::new(timestamp, prior.is_leap_second());
+                if let Some(timestamp) = Offset::UTC
+                    .to_timestamp(date.to_datetime(civil.time()))
+                    .ok()
+                    .and_then(|timestamp| EvidenceTimestamp::new(timestamp, prior.is_leap_second()))
+                {
+                    events[i].timestamp = timestamp;
                 }
             }
         }

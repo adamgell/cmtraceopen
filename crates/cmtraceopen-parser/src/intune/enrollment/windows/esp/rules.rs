@@ -756,7 +756,10 @@ fn current_workloads(snapshot: &EspDiagnosticsSnapshot) -> impl Iterator<Item = 
 }
 
 fn normalized_timestamp(timestamp: &EspTimestamp) -> Option<RecordedInstant> {
-    timestamp.normalized_utc.as_deref().and_then(parse_rfc3339)
+    timestamp
+        .normalized_utc
+        .as_deref()
+        .and_then(RecordedInstant::parse_normalized_utc)
 }
 
 fn parse_rfc3339(value: &str) -> Option<RecordedInstant> {
