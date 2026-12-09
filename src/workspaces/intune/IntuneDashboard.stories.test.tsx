@@ -95,7 +95,7 @@ function seedReadyResults(metadata?: Partial<IntuneResultMetadata>) {
 }
 
 function tabButton(label: string) {
-  return screen.getByRole("button", { name: new RegExp(`^${label}\\d*$`) });
+  return screen.getByRole("button", { name: new RegExp(`^${label}(?:\\s*\\d+)?$`) });
 }
 
 function expectVisibleName(name: string) {
