@@ -276,7 +276,7 @@ fn collect_dns_dhcp_blocking(
             .to_string_lossy()
             .to_string()
     });
-    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let timestamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
     let bundle_dir = PathBuf::from(&root).join(format!("dns-dhcp-{}", timestamp));
     fs::create_dir_all(&bundle_dir).map_err(|e| {
         crate::error::AppError::Internal(format!("Failed to create output dir: {e}"))
