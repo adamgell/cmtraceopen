@@ -1219,7 +1219,7 @@ fn pop_largest_detail_row(summary: &mut DiagnosisSummary) -> Option<usize> {
     Some(bytes.saturating_add(1))
 }
 
-fn bound_diagnosis_response(mut summary: DiagnosisSummary) -> DiagnosisSummary {
+fn bound_diagnosis_response(summary: DiagnosisSummary) -> DiagnosisSummary {
     let actionable_finding_count = summary
         .findings
         .iter()
@@ -1237,15 +1237,16 @@ fn bound_diagnosis_response(mut summary: DiagnosisSummary) -> DiagnosisSummary {
         summary.correlations.len(),
         summary.events.len(),
     ];
-    summary.findings.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
-    summary.evidence.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
-    summary.coverage_gaps.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
-    summary.correlations.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
-    summary.events.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
     let mut display_stats = DiagnosisDisplayProjectionStats::default();
-    // Limit the rows we project while retaining their complete text for redaction.
-    truncate_diagnosis_detail_rows(&mut summary, &mut display_stats);
-    summary = cmtraceopen_parser::diagnosis::redacted_display_projection(summary);
+    let mut summary =
+        cmtraceopen_parser::diagnosis::redacted_display_projection_with(summary, |summary| {
+            summary.findings.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
+            summary.evidence.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
+            summary.coverage_gaps.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
+            summary.correlations.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
+            summary.events.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
+            truncate_diagnosis_detail_rows(summary, &mut display_stats);
+        });
     compact_diagnosis_details(&mut summary, &mut display_stats);
     let row_projection = original_totals
         .into_iter()
@@ -2733,6 +2734,120 @@ mod tests {
         assert!(projection_gap
             .detail
             .contains("omitted 6 nested detail rows"));
+    }
+
+    // In-memory response fixtures reuse mdm_success_record's source coordinates and the parser's
+    // structured Event evidence shape. The machine markers and finding prose are synthetic.
+    fn projection_fixture_evidence(id: u64, machine: Option<&str>) -> EvidenceRef {
+        let record = mdm_success_record(id);
+        EvidenceRef::Event(cmtraceopen_parser::diagnosis::EventEvidenceRef {
+            source: record.source_label,
+            provider: record.provider,
+            event_id: record.event_id,
+            record_id: record.event_record_id,
+            record_id_text: record.event_record_id_text,
+            fallback_identity: None,
+            machine: machine.map(str::to_owned),
+            channel: Some(record.channel),
+            activity_id: None,
+        })
+    }
+
+    fn projection_fixture_finding(index: usize) -> DiagnosisFinding {
+        use cmtraceopen_parser::diagnosis::{FindingConfidence, FindingSeverity};
+
+        DiagnosisFinding {
+            finding_id: format!("fixture-enrollment-{index}"),
+            class: FindingClass::ConfirmedFailure,
+            severity: FindingSeverity::Error,
+            confidence: FindingConfidence::High,
+            title: "Enrollment failed".into(),
+            summary: "Enrollment failed.".into(),
+            evidence: Vec::new(),
+            coverage_gaps: Vec::new(),
+            recommended_checks: Vec::new(),
+        }
+    }
+
+    fn assert_projection_redacts_fixture_machine(bounded: &DiagnosisSummary, machine: &str) {
+        let serialized = serde_json::to_string(bounded).unwrap();
+        assert!(serialized.len() <= MAX_DIAGNOSIS_RESPONSE_BYTES);
+        assert!(
+            !serialized.contains(machine),
+            "structured machine marker escaped into the serialized diagnosis"
+        );
+        let token =
+            cmtraceopen_parser::intune::apps::windows::common::redact_field_value("host", machine);
+        assert_eq!(
+            bounded.findings[1].summary,
+            format!("Enrollment failed on {token} during setup.")
+        );
+        assert!(bounded.findings[1].summary.len() <= MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES);
+    }
+
+    #[test]
+    fn diagnosis_response_redacts_machine_from_omitted_direct_evidence() {
+        let machine = "TESTHOST-RANK-FIVE-974";
+        let retained: Vec<_> = (1..=MAX_DIAGNOSIS_NESTED_ROWS as u64)
+            .map(|id| projection_fixture_evidence(id, None))
+            .collect();
+        let mut finding = projection_fixture_finding(0);
+        finding.summary = format!("Enrollment failed on {machine} during setup.");
+        finding.evidence = retained.clone();
+        finding.evidence.push(projection_fixture_evidence(
+            MAX_DIAGNOSIS_NESTED_ROWS as u64 + 1,
+            Some(machine),
+        ));
+
+        let bounded = bound_diagnosis_response(DiagnosisSummary {
+            findings: vec![finding],
+            ..DiagnosisSummary::default()
+        });
+
+        assert_eq!(bounded.findings.len(), 2);
+        assert_eq!(bounded.findings[1].evidence, retained);
+        let [gap] = bounded.coverage_gaps.as_slice() else {
+            panic!("expected one grouped response projection gap");
+        };
+        assert_eq!(gap.source, DIAGNOSIS_RESPONSE_PROJECTION_SOURCE);
+        assert_eq!(gap.state, CoverageState::Capped);
+        assert!(gap.detail.contains("omitted 1 nested detail rows"));
+        assert_projection_redacts_fixture_machine(&bounded, machine);
+    }
+
+    #[test]
+    fn diagnosis_response_redacts_machine_from_omitted_top_level_finding() {
+        let machine = "TESTHOST-FINDING-OVERFLOW-974";
+        let mut findings: Vec<_> = (0..=MAX_DIAGNOSIS_RESPONSE_ROWS)
+            .map(projection_fixture_finding)
+            .collect();
+        findings[0].summary = format!("Enrollment failed on {machine} during setup.");
+        findings[MAX_DIAGNOSIS_RESPONSE_ROWS]
+            .evidence
+            .push(projection_fixture_evidence(1, Some(machine)));
+        let original_count = findings.len();
+
+        let bounded = bound_diagnosis_response(DiagnosisSummary {
+            findings,
+            ..DiagnosisSummary::default()
+        });
+
+        assert_eq!(bounded.findings.len(), MAX_DIAGNOSIS_RESPONSE_ROWS);
+        for (index, finding) in bounded.findings[1..].iter().enumerate() {
+            assert_eq!(finding.finding_id, format!("fixture-enrollment-{index}"));
+            assert!(finding.evidence.is_empty());
+        }
+        let [gap] = bounded.coverage_gaps.as_slice() else {
+            panic!("expected one grouped response projection gap");
+        };
+        assert_eq!(gap.source, DIAGNOSIS_RESPONSE_PROJECTION_SOURCE);
+        assert_eq!(gap.state, CoverageState::Capped);
+        let omitted_findings = original_count - (bounded.findings.len() - 1);
+        assert!(gap
+            .detail
+            .contains(&format!("omitted {omitted_findings} of ")));
+        assert!(gap.detail.contains("omitted 0 nested detail rows"));
+        assert_projection_redacts_fixture_machine(&bounded, machine);
     }
 
     #[test]

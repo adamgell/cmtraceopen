@@ -2210,23 +2210,36 @@ pub struct DiagnosisSummary {
     pub overview: DiagnosisOverview,
 }
 
-fn redact_identifier(value: &str, machines: &BTreeMap<String, String>) -> String {
+struct MachineReplacements<'a> {
+    by_value: &'a BTreeMap<String, String>,
+    ordered: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> MachineReplacements<'a> {
+    fn new(by_value: &'a BTreeMap<String, String>) -> Self {
+        let mut ordered: Vec<_> = by_value
+            .iter()
+            .filter(|(machine, replacement)| machine != replacement)
+            .map(|(machine, replacement)| (machine.as_str(), replacement.as_str()))
+            .collect();
+        ordered.sort_unstable_by(|(left, _), (right, _)| {
+            right.len().cmp(&left.len()).then_with(|| left.cmp(right))
+        });
+        Self { by_value, ordered }
+    }
+}
+
+fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
     let mut redacted = redact_diagnostic_xml(value);
-    let mut ordered = machines.iter().collect::<Vec<_>>();
-    ordered.sort_by(|left, right| {
-        right
-            .0
-            .len()
-            .cmp(&left.0.len())
-            .then_with(|| left.0.cmp(right.0))
-    });
-    for (machine, replacement) in ordered {
-        redacted = redacted.replace(machine, replacement);
+    for &(machine, replacement) in &machines.ordered {
+        if redacted.contains(machine) {
+            redacted = redacted.replace(machine, replacement);
+        }
     }
     redacted
 }
 
-fn redact_evidence(reference: &mut EvidenceRef, machines: &BTreeMap<String, String>) {
+fn redact_evidence(reference: &mut EvidenceRef, machines: &MachineReplacements<'_>) {
     match reference {
         EvidenceRef::Intune(value) => {
             value.source_artifact_id = redact_identifier(&value.source_artifact_id, machines);
@@ -2258,6 +2271,7 @@ fn redact_evidence(reference: &mut EvidenceRef, machines: &BTreeMap<String, Stri
                 .map(|value| redact_identifier(value, machines));
             value.machine = value.machine.as_deref().map(|machine| {
                 machines
+                    .by_value
                     .get(machine)
                     .cloned()
                     .unwrap_or_else(|| redact_labeled_value("ComputerName", machine))
@@ -2280,12 +2294,16 @@ fn collect_machines_from_evidence(
 ) {
     if let EvidenceRef::Event(value) = reference {
         if let Some(machine) = value.machine.as_deref() {
-            let (label, value) = machine.split_once('=').unwrap_or(("ComputerName", machine));
+            let labeled = machine.split_once('=');
+            if labeled.is_none() && machines.contains_key(machine) {
+                return;
+            }
+            let (label, value) = labeled.unwrap_or(("ComputerName", machine));
             let replacement = redact_labeled_value(label, value);
             machines
                 .entry(machine.to_owned())
                 .or_insert_with(|| replacement.clone());
-            if machine.contains('=') && !value.is_empty() {
+            if labeled.is_some() && !value.is_empty() {
                 let prefix = format!("{label}=");
                 let value_replacement = replacement
                     .strip_prefix(&prefix)
@@ -2317,7 +2335,7 @@ fn collect_machines_from_finding(
     }
 }
 
-fn redact_coverage_gap(gap: &mut CoverageGap, machines: &BTreeMap<String, String>) {
+fn redact_coverage_gap(gap: &mut CoverageGap, machines: &MachineReplacements<'_>) {
     gap.id = redact_identifier(&gap.id, machines);
     gap.source = redact_identifier(&gap.source, machines);
     gap.detail = redact_identifier(&gap.detail, machines);
@@ -2326,7 +2344,7 @@ fn redact_coverage_gap(gap: &mut CoverageGap, machines: &BTreeMap<String, String
     }
 }
 
-fn redact_finding(finding: &mut DiagnosisFinding, machines: &BTreeMap<String, String>) {
+fn redact_finding(finding: &mut DiagnosisFinding, machines: &MachineReplacements<'_>) {
     finding.finding_id = redact_identifier(&finding.finding_id, machines);
     finding.title = redact_identifier(&finding.title, machines);
     finding.summary = redact_identifier(&finding.summary, machines);
@@ -2343,12 +2361,18 @@ fn redact_finding(finding: &mut DiagnosisFinding, machines: &BTreeMap<String, St
     }
 }
 
-fn redact_error_token(token: &mut ErrorToken, machines: &BTreeMap<String, String>) {
+fn redact_error_token(token: &mut ErrorToken, machines: &MachineReplacements<'_>) {
     token.raw = redact_identifier(&token.raw, machines);
-    token.hex = token
-        .hex
-        .as_deref()
-        .map(|value| redact_identifier(value, machines));
+    if let Some(hex) = &mut token.hex {
+        // Preserve the lookup's canonical code only when it matches the parsed number.
+        let canonical = token
+            .decimal
+            .and_then(|decimal| i32::try_from(decimal).ok())
+            .is_some_and(|decimal| *hex == format!("0x{:08X}", decimal as u32));
+        if token.malformed || !canonical {
+            *hex = redact_identifier(hex, machines);
+        }
+    }
     token.description = token
         .description
         .as_deref()
@@ -2359,7 +2383,7 @@ fn redact_error_token(token: &mut ErrorToken, machines: &BTreeMap<String, String
         .map(|value| redact_identifier(value, machines));
 }
 
-fn redact_correlation(edge: &mut CorrelationEdge, machines: &BTreeMap<String, String>) {
+fn redact_correlation(edge: &mut CorrelationEdge, machines: &MachineReplacements<'_>) {
     edge.left = redact_identifier(&edge.left, machines);
     edge.right = edge
         .right
@@ -2372,7 +2396,6 @@ fn redact_correlation(edge: &mut CorrelationEdge, machines: &BTreeMap<String, St
         .collect();
     for evidence in &mut edge.evidence {
         evidence.origin_id = redact_identifier(&evidence.origin_id, machines);
-        evidence.field = redact_identifier(&evidence.field, machines);
         let field_label = match evidence.field.to_ascii_lowercase().as_str() {
             "deviceid" => Some("DeviceId"),
             "userid" => Some("UserId"),
@@ -2384,6 +2407,7 @@ fn redact_correlation(edge: &mut CorrelationEdge, machines: &BTreeMap<String, St
             "userprincipalname" => Some("UserPrincipalName"),
             _ => None,
         };
+        evidence.field = redact_identifier(&evidence.field, machines);
         let value = redact_identifier(&evidence.value, machines);
         evidence.value = field_label
             .map(|label| redact_labeled_value(label, &value))
@@ -2397,25 +2421,38 @@ fn redact_correlation(edge: &mut CorrelationEdge, machines: &BTreeMap<String, St
 /// identity conclusions remain lossless. Only strings in the returned
 /// presentation graph are redacted, including derived identifiers, so source
 /// paths and identity-bearing text cannot bypass the UI boundary.
-pub fn redacted_display_projection(mut summary: DiagnosisSummary) -> DiagnosisSummary {
-    let mut machines = BTreeMap::new();
+pub fn redacted_display_projection(summary: DiagnosisSummary) -> DiagnosisSummary {
+    redacted_display_projection_with(summary, |_| {})
+}
+
+/// Projects a diagnosis display after the caller removes rows from the response.
+///
+/// Collects structured machine replacements from the original summary before
+/// `retain_rows` removes rows, then redacts the retained rows.
+pub fn redacted_display_projection_with(
+    mut summary: DiagnosisSummary,
+    retain_rows: impl FnOnce(&mut DiagnosisSummary),
+) -> DiagnosisSummary {
+    let mut machine_values = BTreeMap::new();
     for evidence in &summary.evidence {
-        collect_machines_from_evidence(evidence, &mut machines);
+        collect_machines_from_evidence(evidence, &mut machine_values);
     }
     for gap in &summary.coverage_gaps {
-        collect_machines_from_gap(gap, &mut machines);
+        collect_machines_from_gap(gap, &mut machine_values);
     }
     for finding in &summary.findings {
-        collect_machines_from_finding(finding, &mut machines);
+        collect_machines_from_finding(finding, &mut machine_values);
     }
     for event in &summary.events {
         for evidence in &event.evidence {
-            collect_machines_from_evidence(evidence, &mut machines);
+            collect_machines_from_evidence(evidence, &mut machine_values);
         }
         for finding in &event.findings {
-            collect_machines_from_finding(finding, &mut machines);
+            collect_machines_from_finding(finding, &mut machine_values);
         }
     }
+    retain_rows(&mut summary);
+    let machines = MachineReplacements::new(&machine_values);
 
     for finding in &mut summary.findings {
         redact_finding(finding, &machines);
@@ -2440,7 +2477,6 @@ pub fn redacted_display_projection(mut summary: DiagnosisSummary) -> DiagnosisSu
             redact_error_token(token, &machines);
         }
     }
-    summary.overview.outcome = redact_identifier(&summary.overview.outcome, &machines);
     summary.overview.headline = redact_identifier(&summary.overview.headline, &machines);
     summary
 }
@@ -2626,6 +2662,7 @@ mod tests {
         machines.insert("HOST".to_string(), "<redacted>".to_string());
         machines.insert("HOST-01".to_string(), "<redacted>".to_string());
 
+        let machines = super::MachineReplacements::new(&machines);
         assert_eq!(super::redact_identifier("HOST-01", &machines), "<redacted>");
     }
 
@@ -2723,6 +2760,21 @@ mod tests {
         assert!(serialized.contains("Enrollment failed"), "{serialized}");
         assert_eq!(redacted.overview, super::DiagnosisOverview::default());
     }
+    // Synthetic structured evidence uses the source coordinates of the neighboring projection test.
+    fn display_projection_machine_fixture(machine: &str) -> super::EvidenceRef {
+        super::EvidenceRef::Event(super::EventEvidenceRef {
+            source: "Live/Application".into(),
+            provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider".into(),
+            event_id: 404,
+            record_id: 17,
+            record_id_text: None,
+            fallback_identity: None,
+            machine: Some(machine.into()),
+            channel: Some("DeviceManagement-Enterprise-Diagnostics-Provider/Admin".into()),
+            activity_id: None,
+        })
+    }
+
     #[test]
     fn display_projection_redacts_field_labeled_correlation_values() {
         let summary = super::DiagnosisSummary {
@@ -2741,9 +2793,87 @@ mod tests {
             ..Default::default()
         };
 
-        let redacted = super::redacted_display_projection(summary);
+        let redacted = super::redacted_display_projection(summary.clone());
         let serialized = serde_json::to_string(&redacted).expect("diagnosis serializes");
         assert!(!serialized.contains("device-secret-guid"), "{serialized}");
+
+        let summary = super::DiagnosisSummary {
+            evidence: vec![display_projection_machine_fixture("deviceId")],
+            ..summary
+        };
+        let redacted = super::redacted_display_projection_with(summary, |summary| {
+            summary.evidence.clear();
+        });
+        assert!(redacted.evidence.is_empty());
+        let evidence = &redacted.correlations[0].evidence[0];
+        assert_eq!(
+            evidence.field,
+            super::redact_labeled_value("ComputerName", "deviceId")
+        );
+        let serialized = serde_json::to_string(&redacted).expect("diagnosis serializes");
+        assert!(
+            !serialized.contains("device-secret-guid"),
+            "the original field label must govern redaction after its display string changes"
+        );
+        assert_eq!(
+            evidence.value,
+            super::redact_labeled_value("DeviceId", "device-secret-guid")
+        );
+    }
+
+    #[test]
+    fn display_projection_preserves_outcome_when_omitted_machine_matches() {
+        let mut summary = super::DiagnosisSummary {
+            evidence: vec![display_projection_machine_fixture("noFindings")],
+            ..Default::default()
+        };
+        summary.overview.headline = "Enrollment failed on noFindings.".into();
+
+        let redacted = super::redacted_display_projection_with(summary, |summary| {
+            summary.evidence.clear();
+        });
+        assert!(redacted.evidence.is_empty());
+        let token = super::redact_labeled_value("ComputerName", "noFindings");
+        assert_eq!(
+            redacted.overview.headline,
+            format!("Enrollment failed on {token}.")
+        );
+        assert_eq!(redacted.overview.outcome, "noFindings");
+    }
+
+    #[test]
+    fn display_projection_preserves_only_verified_canonical_error_hex() {
+        let machine = "0x80070005";
+        let parsed = super::ErrorToken::from_raw("-2147024891");
+        assert_eq!(parsed.hex.as_deref(), Some(machine));
+        let mut inconsistent = super::ErrorToken::from_raw("2");
+        assert_ne!(inconsistent.hex.as_deref(), Some(machine));
+        inconsistent.hex = Some(machine.into());
+        let mut summary = super::DiagnosisSummary {
+            evidence: vec![display_projection_machine_fixture(machine)],
+            events: vec![super::EventDiagnosis {
+                evidence: Vec::new(),
+                family: super::EventFamily::MdmEnrollment,
+                findings: Vec::new(),
+                error_tokens: vec![parsed, inconsistent],
+            }],
+            ..Default::default()
+        };
+        summary.overview.headline = format!("Enrollment failed on {machine}.");
+        let projected = super::redacted_display_projection_with(summary, |summary| {
+            summary.evidence.clear();
+        });
+
+        let masked = super::redact_labeled_value("ComputerName", machine);
+        assert!(projected.evidence.is_empty());
+        assert_eq!(
+            projected.overview.headline,
+            format!("Enrollment failed on {masked}.")
+        );
+        let tokens = &projected.events[0].error_tokens;
+        assert_eq!(tokens[0].raw, "-2147024891");
+        assert_eq!(tokens[0].hex.as_deref(), Some(machine));
+        assert_eq!(tokens[1].hex.as_deref(), Some(masked.as_str()));
     }
 
     #[test]
