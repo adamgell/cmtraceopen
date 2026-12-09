@@ -1384,7 +1384,7 @@ fn correlate_by_time_window_channel(
                 None => continue,
             };
 
-            let delta = (ime_ndt - entry_ndt).num_seconds().unsigned_abs() as f64;
+            let delta = ime_ndt.duration_since(entry_ndt).as_secs().unsigned_abs() as f64;
             if delta > TIME_WINDOW_CHANNEL_SECS {
                 continue;
             }
@@ -1436,7 +1436,7 @@ fn correlate_by_error_code(
 
             let delta = ime_ndt.and_then(|i| {
                 parse_timestamp_loose(&entry.timestamp)
-                    .map(|e| (i - e).num_seconds().unsigned_abs() as f64)
+                    .map(|e| i.duration_since(e).as_secs().unsigned_abs() as f64)
             });
 
             links.push(EventLogCorrelationLink {
@@ -1490,7 +1490,7 @@ fn correlate_by_enrollment_context(
                 None => continue,
             };
 
-            let delta = (ime_ndt - entry_ndt).num_seconds().unsigned_abs() as f64;
+            let delta = ime_ndt.duration_since(entry_ndt).as_secs().unsigned_abs() as f64;
             if delta > TIME_WINDOW_ENROLLMENT_SECS {
                 continue;
             }
@@ -1611,40 +1611,28 @@ fn best_timestamp_for_ime(ime: &IntuneEvent) -> String {
 
 /// Parse a timestamp string loosely, supporting both ISO 8601 (EVTX) and
 /// common IME log timestamp formats.
-fn parse_timestamp_loose(ts: &str) -> Option<chrono::NaiveDateTime> {
-    if ts.is_empty() {
-        return None;
-    }
+fn parse_timestamp_loose(ts: &str) -> Option<cmtraceopen_parser::timestamp::EvidenceTimestamp> {
+    use cmtraceopen_parser::timestamp::EvidenceTimestamp;
 
-    // ISO 8601 with Z suffix (EVTX format)
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
-        return Some(dt.naive_utc());
+    if let Ok(timestamp) = cmtraceopen_parser::timestamp::parse_rfc3339(ts) {
+        return Some(EvidenceTimestamp::new(
+            timestamp,
+            ts.get(17..19) == Some("60"),
+        ));
     }
-
-    // ISO 8601 without timezone
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(dt);
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S") {
-        return Some(dt);
-    }
-
-    // IME format: MM/DD/YYYY HH:MM:SS (12h with AM/PM)
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%m/%d/%Y %I:%M:%S %p") {
-        return Some(dt);
-    }
-
-    // IME format: MM-DD-YYYY HH:MM:SS.fff
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%m-%d-%Y %H:%M:%S%.f") {
-        return Some(dt);
-    }
-
-    // IME format: MM/DD/YYYY HH:MM:SS.fff
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%m/%d/%Y %H:%M:%S%.f") {
-        return Some(dt);
-    }
-
-    None
+    [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%m/%d/%Y %I:%M:%S %p",
+        "%m-%d-%Y %H:%M:%S%.f",
+        "%m/%d/%Y %H:%M:%S%.f",
+    ]
+    .iter()
+    .find_map(|format| {
+        let civil = jiff::civil::DateTime::strptime(format, ts).ok()?;
+        let instant = jiff::tz::Offset::UTC.to_timestamp(civil).ok()?;
+        let (_, seconds) = ts.rsplit_once(':')?;
+        Some(EvidenceTimestamp::new(instant, seconds.starts_with("60")))
+    })
 }
 
 /// Build corroboration evidence strings from correlation links for appending
@@ -2037,6 +2025,10 @@ mod tests {
         assert!(parse_timestamp_loose("03/12/2026 04:01:23 PM").is_some());
         // IME dash format
         assert!(parse_timestamp_loose("03-12-2026 16:01:23.456").is_some());
+        let ime_leap = parse_timestamp_loose("12/31/2016 11:59:60 PM").unwrap();
+        let iso_leap = parse_timestamp_loose("2016-12-31T23:59:60Z").unwrap();
+        assert_eq!(ime_leap, iso_leap);
+        assert!(ime_leap.is_leap_second());
         // Empty
         assert!(parse_timestamp_loose("").is_none());
         // Garbage

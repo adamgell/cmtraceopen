@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use chrono::NaiveDateTime;
+use jiff::{civil::DateTime, tz::Offset};
 
 use super::models::{IntuneEvent, IntuneEventType, IntuneStatus, IntuneTimestampBounds};
 
 struct TimelineEvent {
     event: IntuneEvent,
-    parsed_time: Option<NaiveDateTime>,
+    parsed_time: Option<DateTime>,
     source_identity: String,
 }
 
@@ -56,13 +56,15 @@ pub fn build_timeline(events: Vec<IntuneEvent>) -> Vec<IntuneEvent> {
             .start_time
             .as_deref()
             .and_then(parse_timestamp)
-            .map(|dt| dt.and_utc().timestamp_millis());
+            .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt).ok())
+            .map(crate::timestamp::epoch_millis);
         entry.event.end_time_epoch = entry
             .event
             .end_time
             .as_deref()
             .and_then(parse_timestamp)
-            .map(|dt| dt.and_utc().timestamp_millis());
+            .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt).ok())
+            .map(crate::timestamp::epoch_millis);
     }
 
     timeline.into_iter().map(|entry| entry.event).collect()
@@ -172,7 +174,7 @@ fn is_rotation_suffix(value: &str) -> bool {
     normalized.len() == 8 && normalized.chars().all(|ch| ch.is_ascii_digit())
 }
 
-fn parsed_event_time(event: &IntuneEvent) -> Option<NaiveDateTime> {
+fn parsed_event_time(event: &IntuneEvent) -> Option<DateTime> {
     event
         .start_time
         .as_deref()
@@ -180,7 +182,7 @@ fn parsed_event_time(event: &IntuneEvent) -> Option<NaiveDateTime> {
         .or_else(|| event.end_time.as_deref().and_then(parse_timestamp))
 }
 
-pub fn parse_timestamp(value: &str) -> Option<NaiveDateTime> {
+pub fn parse_timestamp(value: &str) -> Option<DateTime> {
     const FORMATS: &[&str] = &[
         "%m-%d-%Y %H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S%.f",
@@ -188,21 +190,21 @@ pub fn parse_timestamp(value: &str) -> Option<NaiveDateTime> {
     ];
 
     for format in FORMATS {
-        if let Ok(parsed) = NaiveDateTime::parse_from_str(value, format) {
+        if let Ok(parsed) = DateTime::strptime(format, value) {
             return Some(parsed);
         }
     }
 
     // RFC 3339 / ISO 8601 with timezone (e.g. "2024-01-15T10:30:00.000Z")
-    // IME parser produces timestamp_utc in this format via to_rfc3339_opts().
-    chrono::DateTime::parse_from_rfc3339(value)
-        .map(|dt| dt.naive_utc())
+    // IME parser produces timestamp_utc in this format as UTC.
+    crate::timestamp::parse_rfc3339(value)
+        .map(|dt| Offset::UTC.to_datetime(dt))
         .ok()
 }
 
 pub fn calculate_timestamp_bounds(events: &[IntuneEvent]) -> Option<IntuneTimestampBounds> {
-    let mut earliest: Option<(NaiveDateTime, String)> = None;
-    let mut latest: Option<(NaiveDateTime, String)> = None;
+    let mut earliest: Option<(DateTime, String)> = None;
+    let mut latest: Option<(DateTime, String)> = None;
 
     for event in events {
         if let Some(timestamp) = event.start_time.as_deref() {
@@ -224,8 +226,8 @@ pub fn calculate_timestamp_bounds(events: &[IntuneEvent]) -> Option<IntuneTimest
 }
 
 fn update_timestamp_bounds(
-    earliest: &mut Option<(NaiveDateTime, String)>,
-    latest: &mut Option<(NaiveDateTime, String)>,
+    earliest: &mut Option<(DateTime, String)>,
+    latest: &mut Option<(DateTime, String)>,
     value: &str,
 ) {
     let Some(parsed) = parse_timestamp(value) else {
@@ -251,7 +253,7 @@ pub fn calculate_time_span(events: &[IntuneEvent]) -> Option<String> {
     let bounds = calculate_timestamp_bounds(events)?;
     let start = parse_timestamp(bounds.first_timestamp.as_deref()?)?;
     let end = parse_timestamp(bounds.last_timestamp.as_deref()?)?;
-    let duration = end.signed_duration_since(start).num_milliseconds() as f64 / 1000.0;
+    let duration = end.duration_since(start).as_millis() as f64 / 1000.0;
 
     if duration < 0.0 {
         None
@@ -306,7 +308,6 @@ fn format_duration(total_secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Timelike;
 
     #[test]
     fn test_format_duration() {

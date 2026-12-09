@@ -36,6 +36,34 @@
   "unknownString": { "raw": "FutureState", "normalized": "unknown", "display": "FutureState" },
   "timestamps": [
     {
+      "raw": "2026-07-15T08:00:00\u221204:00",
+      "explicitLocalOffset": null,
+      "kind": "offset",
+      "originalOffset": "-04:00",
+      "normalizedUtc": "2026-07-15T12:00:00Z"
+    },
+    {
+      "raw": "2026-07-15T08:00:00-00:00",
+      "explicitLocalOffset": null,
+      "kind": "offset",
+      "originalOffset": "+00:00",
+      "normalizedUtc": "2026-07-15T08:00:00Z"
+    },
+    {
+      "raw": "2017-01-01 00:59:60.125",
+      "explicitLocalOffset": "+01:00",
+      "kind": "local",
+      "originalOffset": "+01:00",
+      "normalizedUtc": "2016-12-31T23:59:60.125Z"
+    },
+    {
+      "raw": "2026-07-15 08:00:00.1234567890",
+      "explicitLocalOffset": "-04:00",
+      "kind": "local",
+      "originalOffset": "-04:00",
+      "normalizedUtc": "2026-07-15T12:00:00.123456789Z"
+    },
+    {
       "raw": "2026-07-15T12:00:00Z",
       "explicitLocalOffset": null,
       "kind": "utc",

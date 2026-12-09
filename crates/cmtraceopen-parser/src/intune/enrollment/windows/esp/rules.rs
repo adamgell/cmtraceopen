@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
+use crate::intune::common::RecordedInstant;
 
 use super::models::*;
 
@@ -129,8 +129,7 @@ fn push_stalled_workload(
             .or(workload.timestamps.started.as_ref())
             .and_then(normalized_timestamp)
             .is_some_and(|updated| {
-                generated_at.signed_duration_since(updated).num_seconds()
-                    >= STALLED_WORKLOAD_SECONDS
+                generated_at.duration_since(updated).as_secs() >= STALLED_WORKLOAD_SECONDS
             })
     });
     let evidence = collect_evidence(workloads.flat_map(|workload| workload.evidence.iter()));
@@ -179,7 +178,7 @@ fn push_esp_timeout(snapshot: &EspDiagnosticsSnapshot, findings: &mut Vec<EspDia
                 .as_ref()
                 .and_then(normalized_timestamp)
                 .is_some_and(|started| {
-                    generated_at.signed_duration_since(started).num_seconds() >= timeout_seconds_i64
+                    generated_at.duration_since(started).as_secs() >= timeout_seconds_i64
                 })
     });
     let mut evidence =
@@ -756,14 +755,12 @@ fn current_workloads(snapshot: &EspDiagnosticsSnapshot) -> impl Iterator<Item = 
     })
 }
 
-fn normalized_timestamp(timestamp: &EspTimestamp) -> Option<DateTime<Utc>> {
+fn normalized_timestamp(timestamp: &EspTimestamp) -> Option<RecordedInstant> {
     timestamp.normalized_utc.as_deref().and_then(parse_rfc3339)
 }
 
-fn parse_rfc3339(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|value| value.with_timezone(&Utc))
+fn parse_rfc3339(value: &str) -> Option<RecordedInstant> {
+    RecordedInstant::parse(value)
 }
 
 fn collect_evidence<'a>(

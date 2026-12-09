@@ -27,8 +27,60 @@ use crate::{
     intune::device::windows::inventory::{self, DeviceInventoryLogDialect},
     models::log_entry::{LogEntry, ParseResult, ParserSpecialization},
 };
-use chrono::{Local, LocalResult, NaiveDateTime, TimeZone};
+use jiff::{
+    civil::{Date, DateTime, Time},
+    tz::{AmbiguousOffset, TimeZone},
+};
 use std::path::Path;
+
+const BROWSER_LOCAL_CLOCK: bool = cfg!(all(
+    target_arch = "wasm32",
+    not(any(
+        target_os = "emscripten",
+        target_os = "wasi",
+        target_os = "linux"
+    ))
+));
+
+fn civil_date(year: i32, month: u32, day: u32) -> Option<Date> {
+    Date::new(
+        year.try_into().ok()?,
+        month.try_into().ok()?,
+        day.try_into().ok()?,
+    )
+    .ok()
+}
+
+fn civil_time(date: Date, hour: u32, minute: u32, second: u32, millis: u32) -> Option<DateTime> {
+    let nanos = i32::try_from(millis.checked_mul(1_000_000)?).ok()?;
+    let time = Time::new(
+        hour.try_into().ok()?,
+        minute.try_into().ok()?,
+        second.try_into().ok()?,
+        nanos,
+    )
+    .ok()?;
+    Some(date.to_datetime(time))
+}
+
+// Jiff represents a parsed leap second as :59. Logs that spell out :60
+// historically retain that extra second in their POSIX millisecond epoch.
+fn has_leap_second(text: &str) -> bool {
+    text.rsplit_once(':')
+        .is_some_and(|(_, seconds)| seconds.split('.').next() == Some("60"))
+}
+
+fn parse_utc_millis(format: &str, text: &str) -> Option<i64> {
+    let civil = DateTime::strptime(format, text).ok()?;
+    Some(utc_millis(civil) + i64::from(has_leap_second(text)) * 1_000)
+}
+
+fn utc_millis(dt: DateTime) -> i64 {
+    // Every civil date fits comfortably within an i64 count of milliseconds.
+    dt.duration_since(jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0))
+        .as_nanos()
+        .div_euclid(1_000_000) as i64
+}
 
 /// Post-process parsed entries to detect error code spans in messages.
 pub fn annotate_error_code_spans(entries: &mut [LogEntry]) {
@@ -40,6 +92,46 @@ pub fn annotate_error_code_spans(entries: &mut [LogEntry]) {
     }
 }
 
+/// Native Windows includes the transition endpoint in the preceding offset interval.
+fn local_clock_offset(zone: &TimeZone, wall: DateTime) -> AmbiguousOffset {
+    let current = zone.to_ambiguous_timestamp(wall).offset();
+    #[cfg(windows)]
+    if wall.subsec_nanosecond() == 0 {
+        if let Ok(previous) = wall.checked_sub(jiff::SignedDuration::from_nanos(1)) {
+            match (zone.to_ambiguous_timestamp(previous).offset(), current) {
+                (prior @ AmbiguousOffset::Unambiguous { .. }, AmbiguousOffset::Gap { .. })
+                | (prior @ AmbiguousOffset::Fold { .. }, AmbiguousOffset::Unambiguous { .. }) => {
+                    return prior
+                }
+                _ => {}
+            }
+        }
+    }
+    current
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn eastern_clock_classification_changes_only_at_the_transition_endpoint() {
+    let zone = TimeZone::get("America/New_York").unwrap();
+    let spring = "2026-03-08T02:00:00".parse::<DateTime>().unwrap();
+    let fall = "2026-11-01T02:00:00".parse::<DateTime>().unwrap();
+    let tick = jiff::SignedDuration::from_nanos(1);
+    assert!(
+        matches!(local_clock_offset(&zone, spring), AmbiguousOffset::Unambiguous { offset } if offset.seconds() == -18_000)
+    );
+    assert!(matches!(
+        local_clock_offset(&zone, spring.checked_add(tick).unwrap()),
+        AmbiguousOffset::Gap { .. }
+    ));
+    assert!(
+        matches!(local_clock_offset(&zone, fall), AmbiguousOffset::Fold { before, after } if before.seconds() == -14_400 && after.seconds() == -18_000)
+    );
+    assert!(
+        matches!(local_clock_offset(&zone, fall.checked_add(tick).unwrap()), AmbiguousOffset::Unambiguous { offset } if offset.seconds() == -18_000)
+    );
+}
+
 /// Interpret a zoneless wall-clock timestamp that the source wrote on the
 /// machine it was captured from.
 ///
@@ -47,7 +139,7 @@ pub fn annotate_error_code_spans(entries: &mut [LogEntry]) {
 /// text is therefore a local wall clock, and reading it as UTC invents a zone
 /// the file never carried: every epoch consumer (sorting, ranges, elapsed) then
 /// disagrees with the timestamp text the same record renders by exactly the
-/// machine's offset. Resolving through `Local` keeps the epoch and the rendered
+/// machine's offset. Resolving through the system time zone keeps the epoch and the rendered
 /// record on one wall clock.
 ///
 /// Two wall clocks a zone cannot place resolve to `None`, and the record keeps
@@ -60,11 +152,36 @@ pub fn annotate_error_code_spans(entries: &mut [LogEntry]) {
 /// on a small stamp inversion between writer threads or steps backwards across a
 /// sparse interval inside the repeated hour. A missing epoch is visible to every
 /// consumer; a wrong one is not.
-pub(crate) fn local_wall_clock_millis(naive: NaiveDateTime) -> Option<i64> {
-    match naive.and_local_timezone(Local) {
-        LocalResult::Single(value) => Some(value.timestamp_millis()),
-        LocalResult::Ambiguous(..) => None,
-        LocalResult::None => gap_transition_millis(naive),
+pub(crate) fn local_wall_clock_millis(naive: DateTime) -> Option<i64> {
+    let zone = TimeZone::system();
+    if BROWSER_LOCAL_CLOCK {
+        // The browser formerly constructed a JS Date and applied its offset
+        // to the source clock: the post-gap offset and the first fold offset.
+        return zone
+            .to_ambiguous_timestamp(naive)
+            .earlier()
+            .ok()
+            .map(crate::timestamp::epoch_millis);
+    }
+    match local_clock_offset(&zone, naive) {
+        AmbiguousOffset::Unambiguous { offset } => offset
+            .to_timestamp(naive)
+            .ok()
+            .map(crate::timestamp::epoch_millis),
+        AmbiguousOffset::Fold { .. } => None,
+        AmbiguousOffset::Gap { .. } => {
+            let hour = jiff::SignedDuration::from_hours(1);
+            let before = zone
+                .to_ambiguous_timestamp(naive.checked_sub(hour).ok()?)
+                .unambiguous()
+                .ok()?;
+            let after = zone
+                .to_ambiguous_timestamp(naive.checked_add(hour).ok()?)
+                .unambiguous()
+                .ok()?;
+            let transition = zone.following(before).next()?.timestamp();
+            (transition <= after).then_some(crate::timestamp::epoch_millis(transition))
+        }
     }
 }
 
@@ -72,55 +189,18 @@ pub(crate) fn local_wall_clock_millis(naive: NaiveDateTime) -> Option<i64> {
 /// obtain local time (negative west of Greenwich).
 ///
 /// Native single mappings supply an offset; gaps and repeated clocks return
-/// `None`. The browser backend also returns `None` because it cannot report
-/// uniqueness, preserving the caller's existing fallback for every local clock.
+/// `None`. The browser also returns `None` to preserve the caller's current-offset
+/// fallback for every local clock.
 /// The gap-clamped epoch from [`local_wall_clock_millis`] cannot supply an offset.
-pub(crate) fn local_minus_utc_minutes_at(naive: NaiveDateTime) -> Option<i32> {
-    // This crate enables Chrono's default `wasmbind` feature. Match its browser
-    // backend, which reports Single even for gaps and folds. Other WASM targets
-    // use their native/UTC backend and retain its existing mapping behavior.
-    if cfg!(all(
-        target_arch = "wasm32",
-        not(any(
-            target_os = "emscripten",
-            target_os = "wasi",
-            target_os = "linux"
-        ))
-    )) {
+pub(crate) fn local_minus_utc_minutes_at(naive: DateTime) -> Option<i32> {
+    // Preserve the browser fallback for every zoneless record.
+    if BROWSER_LOCAL_CLOCK {
         return None;
     }
-    let local = naive.and_local_timezone(Local).single()?;
-    Some(local.offset().local_minus_utc() / 60)
-}
-
-/// The first instant the local zone can represent at or after `naive`, for a
-/// wall clock that falls inside a DST gap.
-///
-/// Returns `None` when the gap is wider than the probe window, which leaves the
-/// zone's own boundary unresolvable from the offsets alone.
-fn gap_transition_millis(naive: NaiveDateTime) -> Option<i64> {
-    let hour = chrono::Duration::hours(1);
-    let before = (naive - hour).and_local_timezone(Local).earliest()?;
-    let after = (naive + hour).and_local_timezone(Local).earliest()?;
-    let post_gap_offset = *after.offset();
-
-    // Equal offsets mean the window holds no boundary to find, so the bisection
-    // below would converge on a wrong instant.
-    if *before.offset() == post_gap_offset {
-        return None;
+    match local_clock_offset(&TimeZone::system(), naive) {
+        AmbiguousOffset::Unambiguous { offset } => Some(offset.seconds() / 60),
+        _ => None,
     }
-
-    let mut low = before.timestamp_millis();
-    let mut high = after.timestamp_millis();
-    while high - low > 1 {
-        let middle = low + (high - low) / 2;
-        match Local.timestamp_millis_opt(middle).single() {
-            Some(value) if *value.offset() == post_gap_offset => high = middle,
-            _ => low = middle,
-        }
-    }
-
-    Some(high)
 }
 
 pub use detect::ResolvedParser;
@@ -415,7 +495,6 @@ mod tests {
         RecordFraming,
     };
     use crate::parser::timestamped::DateOrder;
-    use chrono::TimeZone;
 
     #[test]
     fn test_parse_lines_with_selection_uses_timestamp_date_order() {
@@ -668,7 +747,7 @@ mod tests {
             "2026-03-29 01:45:00",
             "2026-10-25 01:30:00",
         ] {
-            let naive = NaiveDateTime::parse_from_str(clock, "%Y-%m-%d %H:%M:%S").unwrap();
+            let naive = DateTime::strptime("%Y-%m-%d %H:%M:%S", clock).unwrap();
             assert_eq!(local_minus_utc_minutes_at(naive), None, "{clock}");
         }
     }
@@ -697,32 +776,30 @@ mod tests {
             "2026-03-29 01:45:00",
             "2026-10-25 01:30:00",
         ] {
-            let naive = NaiveDateTime::parse_from_str(clock, "%Y-%m-%d %H:%M:%S").unwrap();
+            let naive = DateTime::strptime("%Y-%m-%d %H:%M:%S", clock).unwrap();
             assert_eq!(local_minus_utc_minutes_at(naive), None, "{clock}");
         }
     }
 
     #[test]
     fn test_local_wall_clock_millis_keeps_the_clock_the_source_wrote() {
-        let naive =
-            NaiveDateTime::parse_from_str("2024-01-15 08:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let naive = DateTime::strptime("%Y-%m-%d %H:%M:%S", "2024-01-15 08:00:00").unwrap();
 
         let millis = local_wall_clock_millis(naive).expect("wall clock resolves");
 
         // The epoch renders back to the wall clock the record carried, which is
         // what keeps the Date/Time column and the epoch consumers (Time Range,
         // sorting, elapsed) in agreement (#657).
-        let rendered = Local
-            .timestamp_millis_opt(millis)
-            .single()
-            .expect("local instant");
-        assert_eq!(rendered.naive_local(), naive);
+        let rendered = jiff::Timestamp::from_millisecond(millis)
+            .expect("local instant")
+            .to_zoned(jiff::tz::TimeZone::system());
+        assert_eq!(rendered.datetime(), naive);
 
         // The zone this instant actually sits in decides whether the two
         // readings can be told apart: a zone that happened to sit on UTC that
         // day (London in January) cannot.
-        if rendered.offset().local_minus_utc() != 0 {
-            assert_ne!(millis, naive.and_utc().timestamp_millis());
+        if rendered.offset().seconds() != 0 {
+            assert_ne!(millis, crate::parser::utc_millis(naive));
         }
     }
 
@@ -740,8 +817,7 @@ mod tests {
         let epochs: Vec<i64> = wall_clocks
             .iter()
             .map(|text| {
-                let naive =
-                    NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").expect("wall clock");
+                let naive = DateTime::strptime("%Y-%m-%d %H:%M:%S", text).expect("wall clock");
                 local_wall_clock_millis(naive).expect("wall clock resolves")
             })
             .collect();
@@ -758,9 +834,11 @@ mod tests {
         // which pass it belongs to, so no epoch is asserted: the record keeps
         // its text and the gap stays visible instead of being placed an hour
         // from the truth in silence.
-        let naive =
-            NaiveDateTime::parse_from_str("2024-11-03 01:30:00", "%Y-%m-%d %H:%M:%S").unwrap();
-        let repeated = matches!(naive.and_local_timezone(Local), LocalResult::Ambiguous(..));
+        let naive = DateTime::strptime("%Y-%m-%d %H:%M:%S", "2024-11-03 01:30:00").unwrap();
+        let repeated = matches!(
+            TimeZone::system().to_ambiguous_timestamp(naive).offset(),
+            AmbiguousOffset::Fold { .. }
+        );
 
         let resolved = local_wall_clock_millis(naive);
 
@@ -779,8 +857,7 @@ mod tests {
 
     #[test]
     fn test_an_unrepeated_wall_clock_still_reports_an_epoch() {
-        let naive =
-            NaiveDateTime::parse_from_str("2024-01-15 08:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let naive = DateTime::strptime("%Y-%m-%d %H:%M:%S", "2024-01-15 08:00:00").unwrap();
         assert!(local_wall_clock_millis(naive).is_some());
     }
 

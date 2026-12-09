@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use chrono::{SecondsFormat, TimeZone, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::correlation::correlate_installer_processes;
@@ -3772,14 +3772,14 @@ fn normalize_embedded_timestamp(raw: &str) -> EspTimestamp {
             .map(|(_, character)| character)
             .collect::<String>();
         if let Ok(milliseconds) = millis_text.parse::<i64>() {
-            if let Some(timestamp) = Utc.timestamp_millis_opt(milliseconds).single() {
+            if let Ok(timestamp) = Timestamp::from_millisecond(milliseconds) {
                 return EspTimestamp {
                     raw_text: raw.to_string(),
                     original_offset: Some("Z".to_string()),
                     // Standardize on AutoSi like every other `normalized_utc`
                     // producer (see normalize.rs::format_utc) so equal instants
                     // serialize to identical strings regardless of source.
-                    normalized_utc: Some(timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+                    normalized_utc: Some(crate::timestamp::utc_string(timestamp)),
                     kind: EspTimestampKind::Utc,
                 };
             }

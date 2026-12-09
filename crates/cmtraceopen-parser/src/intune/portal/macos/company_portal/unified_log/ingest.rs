@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, NaiveDateTime};
+use jiff::{civil::DateTime, Zoned};
 use serde_json::{Map, Value};
 
 use super::models::*;
@@ -733,17 +733,17 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
     }
 
     for format in ["%Y-%m-%d %H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%.f%z"] {
-        if let Ok(parsed) = DateTime::parse_from_str(trimmed, format) {
+        if let Ok(parsed) = Zoned::strptime(format, trimmed) {
             return from_offset_datetime(raw, parsed);
         }
     }
 
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
+    if let Ok(parsed) = crate::timestamp::parse_rfc3339_zoned(trimmed) {
         return from_offset_datetime(raw, parsed);
     }
 
     for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
-        if NaiveDateTime::parse_from_str(trimmed, format).is_ok() {
+        if DateTime::strptime(format, trimmed).is_ok() {
             return PortalTimestamp {
                 raw_text: raw.to_string(),
                 original_offset: None,
@@ -761,8 +761,8 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
     }
 }
 
-fn from_offset_datetime(raw: &str, parsed: DateTime<chrono::FixedOffset>) -> PortalTimestamp {
-    let offset_seconds = parsed.offset().local_minus_utc();
+fn from_offset_datetime(raw: &str, parsed: Zoned) -> PortalTimestamp {
+    let offset_seconds = parsed.offset().seconds();
     let kind = if offset_seconds == 0 {
         PortalTimestampKind::Utc
     } else {
@@ -771,12 +771,11 @@ fn from_offset_datetime(raw: &str, parsed: DateTime<chrono::FixedOffset>) -> Por
     PortalTimestamp {
         raw_text: raw.to_string(),
         original_offset: Some(format_offset(offset_seconds)),
-        normalized_utc: Some(
-            parsed
-                .with_timezone(&chrono::Utc)
-                .format("%Y-%m-%dT%H:%M:%S%.6fZ")
-                .to_string(),
-        ),
+        normalized_utc: Some(crate::timestamp::utc_string_with_precision(
+            parsed.timestamp(),
+            raw.trim().get(17..19) == Some("60"),
+            6,
+        )),
         kind,
     }
 }

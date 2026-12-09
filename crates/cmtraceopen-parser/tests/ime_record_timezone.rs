@@ -1,9 +1,13 @@
-//! Chrono's Unix local zone honors TZ. Use a fresh process for each zone so
-//! neither the process environment nor Chrono's cache races another test.
-#![cfg(unix)]
+//! Jiff honors TZ when resolving the system timezone. Use a fresh process for each zone so
+//! neither the process environment nor the timezone cache races another test.
+#![cfg(any(unix, windows))]
 
-use chrono::{Local, LocalResult, NaiveDate, TimeZone};
 use cmtraceopen_parser::parser::ccm::logical::{parse_ime_content, parse_ime_entries};
+use jiff::{
+    civil::DateTime,
+    tz::{AmbiguousOffset, Offset, TimeZone},
+    Timestamp,
+};
 use std::process::Command;
 
 fn in_timezone(test_name: &str, zone: &str, test: impl FnOnce()) {
@@ -76,11 +80,9 @@ fn record_date_offsets_for_winter_and_summer() {
         in_timezone("record_date_offsets_for_winter_and_summer", zone, || {
             for (month, offset) in [(1, winter), (7, summer)] {
                 let content = record(&format!("{month}-15-2026"), "12:34:56.789");
-                let wall = NaiveDate::from_ymd_opt(2026, month, 15)
-                    .unwrap()
-                    .and_hms_milli_opt(12, 34, 56, 789)
-                    .unwrap();
-                let expected = wall.and_utc().timestamp_millis() - offset * 60_000;
+                let wall = DateTime::new(2026, month, 15, 12, 34, 56, 789_000_000).unwrap();
+                let expected =
+                    Offset::UTC.to_timestamp(wall).unwrap().as_millisecond() - offset * 60_000;
                 let (entries, errors) =
                     parse_ime_entries(&content, "IntuneManagementExtension.log");
                 assert_eq!(errors, 0);
@@ -98,9 +100,7 @@ fn record_date_offsets_for_winter_and_summer() {
                 );
                 let lines = parse_ime_content(&content);
                 assert_eq!(lines[0].timezone_offset, None);
-                let utc = chrono::DateTime::from_timestamp_millis(expected)
-                    .unwrap()
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let utc = format!("{:.3}", Timestamp::from_millisecond(expected).unwrap());
                 assert_eq!(lines[0].timestamp_utc.as_deref(), Some(utc.as_str()));
             }
         });
@@ -116,30 +116,30 @@ fn gap_and_fold_keep_current_offset_fallback() {
             for (month, day, minute, gap) in
                 [(3, 29, 30, true), (3, 29, 45, true), (10, 25, 30, false)]
             {
-                let wall = NaiveDate::from_ymd_opt(2026, month, day)
-                    .unwrap()
-                    .and_hms_opt(1, minute, 0)
-                    .unwrap();
-                let mapping = Local.from_local_datetime(&wall);
+                let wall = DateTime::new(2026, month, day, 1, minute, 0, 0).unwrap();
+                let mapping = TimeZone::system().to_ambiguous_timestamp(wall);
                 if gap {
-                    assert!(matches!(mapping, LocalResult::None));
+                    assert!(matches!(mapping.offset(), AmbiguousOffset::Gap { .. }));
                 } else {
-                    assert!(matches!(mapping, LocalResult::Ambiguous(..)));
+                    assert!(matches!(mapping.offset(), AmbiguousOffset::Fold { .. }));
                 }
                 let content = record(
                     &format!("{month}-{day}-2026"),
                     &format!("01:{minute}:00.000"),
                 );
-                let offset_before = Local::now().offset().local_minus_utc() / 60;
+                let offset_before = TimeZone::system().to_offset(Timestamp::now()).seconds() / 60;
                 let (entries, errors) =
                     parse_ime_entries(&content, "IntuneManagementExtension.log");
-                let offset_after = Local::now().offset().local_minus_utc() / 60;
+                let offset_after = TimeZone::system().to_offset(Timestamp::now()).seconds() / 60;
                 assert_eq!(errors, 0);
                 assert_eq!(entries.len(), 1);
                 assert!(
                     [offset_before, offset_after].into_iter().any(|offset| {
                         entries[0].timestamp
-                            == Some(wall.and_utc().timestamp_millis() - i64::from(offset) * 60_000)
+                            == Some(
+                                Offset::UTC.to_timestamp(wall).unwrap().as_millisecond()
+                                    - i64::from(offset) * 60_000,
+                            )
                     }),
                     "fallback changed for {wall}: {:?}",
                     entries[0].timestamp
@@ -147,11 +147,12 @@ fn gap_and_fold_keep_current_offset_fallback() {
                 assert_eq!(entries[0].timezone_offset, None);
                 // ImeLine's separate UTC rendering policy is pre-existing: gaps
                 // render the wall clock as UTC, folds pick the earliest occurrence.
-                let utc = mapping
-                    .earliest()
-                    .map(|value| value.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|| wall.and_utc())
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let expected = if gap {
+                    Offset::UTC.to_timestamp(wall).unwrap()
+                } else {
+                    mapping.earlier().unwrap()
+                };
+                let utc = format!("{expected:.3}");
                 let lines = parse_ime_content(&content);
                 assert_eq!(lines[0].timestamp_utc.as_deref(), Some(utc.as_str()));
                 assert_eq!(lines[0].timezone_offset, None);
@@ -170,11 +171,9 @@ fn explicit_source_offsets_remain_authoritative() {
                         &format!("{month}-{day}-2026"),
                         &format!("01:30:00.123{offset:+04}"),
                     );
-                    let wall = NaiveDate::from_ymd_opt(2026, month, day)
-                        .unwrap()
-                        .and_hms_milli_opt(1, 30, 0, 123)
-                        .unwrap();
-                    let expected = wall.and_utc().timestamp_millis() - i64::from(offset) * 60_000;
+                    let wall = DateTime::new(2026, month, day, 1, 30, 0, 123_000_000).unwrap();
+                    let expected = Offset::UTC.to_timestamp(wall).unwrap().as_millisecond()
+                        - i64::from(offset) * 60_000;
                     let (entries, errors) =
                         parse_ime_entries(&content, "IntuneManagementExtension.log");
                     assert_eq!(errors, 0);
@@ -182,9 +181,7 @@ fn explicit_source_offsets_remain_authoritative() {
                     assert_eq!(entries[0].timezone_offset, Some(offset));
                     let lines = parse_ime_content(&content);
                     assert_eq!(lines[0].timezone_offset, Some(offset));
-                    let utc = chrono::DateTime::from_timestamp_millis(expected)
-                        .unwrap()
-                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    let utc = format!("{:.3}", Timestamp::from_millisecond(expected).unwrap());
                     assert_eq!(lines[0].timestamp_utc.as_deref(), Some(utc.as_str()));
                 }
             }
@@ -218,4 +215,37 @@ fn invalid_or_missing_clocks_retain_records_without_epochs() {
             },
         );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_eastern_transition_endpoints() {
+    use cmtraceopen_parser::parser::{cbs, dism};
+    in_timezone(
+        "windows_eastern_transition_endpoints",
+        "America/New_York",
+        || {
+            for (date, ime_date, utc, epoch) in [
+                (
+                    "2026-03-08",
+                    "3-8-2026",
+                    "2026-03-08T07:00:00.000Z",
+                    Some(1772953200000),
+                ),
+                ("2026-11-01", "11-1-2026", "2026-11-01T06:00:00.000Z", None),
+            ] {
+                let lines = parse_ime_content(&record(ime_date, "02:00:00.000"));
+                assert_eq!(lines[0].timestamp_utc.as_deref(), Some(utc));
+                let cbs = format!(
+                    "{date} 02:00:00, Info                  CBS    Exec: Processing package"
+                );
+                let dism = format!("{date} 02:00:00, Info                  DISM   DISM Package Manager: PID=1234 TID=5678 loaded provider");
+                assert_eq!(cbs::parse_lines(&[&cbs], "CBS.log").0[0].timestamp, epoch);
+                assert_eq!(
+                    dism::parse_lines(&[&dism], "DISM.log").0[0].timestamp,
+                    epoch
+                );
+            }
+        },
+    );
 }

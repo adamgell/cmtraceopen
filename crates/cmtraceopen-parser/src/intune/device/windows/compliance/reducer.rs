@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 
-use chrono::{DateTime, Utc};
+use crate::intune::common::RecordedInstant;
 use serde::Serialize;
 
 use super::models::*;
@@ -108,7 +108,7 @@ struct PrerequisiteStatement {
 
 fn reduce_local(
     input: &ComplianceInput,
-    generated_at: Option<DateTime<Utc>>,
+    generated_at: Option<RecordedInstant>,
 ) -> ComplianceLocalPhase {
     let mut phase = ComplianceLocalPhase::default();
     let mut grouped: BTreeMap<String, Vec<SettingObservation>> = BTreeMap::new();
@@ -346,7 +346,7 @@ fn agreed_scope(scopes: impl IntoIterator<Item = ComplianceScope>) -> Compliance
 fn merge_setting(
     grouping_token: String,
     mut observations: Vec<SettingObservation>,
-    generated_at: Option<DateTime<Utc>>,
+    generated_at: Option<RecordedInstant>,
 ) -> ComplianceSettingEvaluation {
     // Canonicalize anyway. Every merge below is individually content-determined,
     // so today this changes no output; it is here so that a field added later
@@ -650,7 +650,7 @@ fn latest_submission_at<'a>(
 /// This key is deliberately *not* total. It answers only "when", so a caller
 /// that needs a total order must chain something after it: the raw stamp for
 /// records that share an instant or have none, and eventually [`content_key`].
-fn chronological_key(timestamp: Option<&IntuneTimestamp>) -> (bool, Option<DateTime<Utc>>) {
+fn chronological_key(timestamp: Option<&IntuneTimestamp>) -> (bool, Option<RecordedInstant>) {
     let instant = timestamp.and_then(normalized_timestamp);
     (instant.is_none(), instant)
 }
@@ -712,7 +712,7 @@ fn structural_key<T: Debug>(record: &T) -> (u8, String) {
     (1, format!("{record:?}"))
 }
 
-fn latest_evaluation(settings: &[ComplianceSettingEvaluation]) -> Option<DateTime<Utc>> {
+fn latest_evaluation(settings: &[ComplianceSettingEvaluation]) -> Option<RecordedInstant> {
     settings
         .iter()
         .filter_map(|setting| setting.evaluated_at.as_ref())
@@ -836,7 +836,7 @@ fn reduce_reporting(
     input: &ComplianceInput,
     local: &ComplianceLocalPhase,
     aggregate: &ComplianceAggregatePhase,
-    generated_at: Option<DateTime<Utc>>,
+    generated_at: Option<RecordedInstant>,
 ) -> ComplianceReportingPhase {
     let mut phase = ComplianceReportingPhase::default();
     let mut evidence = Vec::new();
@@ -1199,7 +1199,7 @@ fn keys_match(fact: &ComplianceAccessFact, result: &ComplianceServiceResult) -> 
 /// service record against an access decision, would manufacture a correlation
 /// out of an unknown. Such timestamps are declined here and surface as missing
 /// provenance instead.
-pub(super) fn normalized_timestamp(timestamp: &IntuneTimestamp) -> Option<DateTime<Utc>> {
+pub(super) fn normalized_timestamp(timestamp: &IntuneTimestamp) -> Option<RecordedInstant> {
     match timestamp.kind {
         IntuneTimestampKind::Utc | IntuneTimestampKind::Offset => {
             timestamp.normalized_utc.as_deref().and_then(parse_rfc3339)
@@ -1208,14 +1208,12 @@ pub(super) fn normalized_timestamp(timestamp: &IntuneTimestamp) -> Option<DateTi
     }
 }
 
-pub(super) fn parse_rfc3339(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|value| value.with_timezone(&Utc))
+pub(super) fn parse_rfc3339(value: &str) -> Option<RecordedInstant> {
+    RecordedInstant::parse(value)
 }
 
-fn format_utc(value: DateTime<Utc>) -> String {
-    value.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn format_utc(value: RecordedInstant) -> String {
+    crate::timestamp::utc_string_with_precision(value.instant, value.leap, 0)
 }
 
 #[cfg(test)]

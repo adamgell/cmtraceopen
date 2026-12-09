@@ -1685,7 +1685,7 @@ fn estimate_duration(start: &str, end: &str) -> Option<f64> {
     if let (Some(start_dt), Some(end_dt)) =
         (parse_event_timestamp(start), parse_event_timestamp(end))
     {
-        return Some((end_dt - start_dt).num_milliseconds().abs() as f64 / 1000.0);
+        return Some(end_dt.duration_since(start_dt).as_millis().abs() as f64 / 1000.0);
     }
 
     let parse_seconds = |ts: &str| -> Option<f64> {
@@ -1711,16 +1711,12 @@ fn estimate_duration(start: &str, end: &str) -> Option<f64> {
     }
 }
 
-fn parse_event_timestamp(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(value) {
-        return Some(parsed.with_timezone(&chrono::Utc));
+fn parse_event_timestamp(value: &str) -> Option<jiff::Timestamp> {
+    if let Ok(parsed) = crate::timestamp::parse_rfc3339(value) {
+        return Some(parsed);
     }
-
-    let naive = chrono::NaiveDateTime::parse_from_str(value, "%m-%d-%Y %H:%M:%S%.f").ok()?;
-    Some(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
-        naive,
-        chrono::Utc,
-    ))
+    let wall = jiff::civil::DateTime::strptime("%m-%d-%Y %H:%M:%S%.f", value).ok()?;
+    jiff::tz::Offset::UTC.to_timestamp(wall).ok()
 }
 
 #[cfg(test)]

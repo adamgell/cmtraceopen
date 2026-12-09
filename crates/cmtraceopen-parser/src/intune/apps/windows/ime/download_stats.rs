@@ -339,7 +339,8 @@ pub fn extract_downloads(
                 timestamp_epoch: ts
                     .as_deref()
                     .and_then(parse_timestamp)
-                    .map(|dt| dt.and_utc().timestamp_millis()),
+                    .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt).ok())
+                    .map(crate::timestamp::epoch_millis),
                 timestamp: ts,
             });
         }
@@ -657,7 +658,8 @@ fn finalize_download(
         timestamp_epoch: ts
             .as_deref()
             .and_then(parse_timestamp)
-            .map(|dt| dt.and_utc().timestamp_millis()),
+            .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt).ok())
+            .map(crate::timestamp::epoch_millis),
         timestamp: ts,
     })
 }
