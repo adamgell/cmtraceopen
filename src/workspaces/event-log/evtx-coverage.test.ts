@@ -594,30 +594,31 @@ describe("unreadSourcesFrom: the store's coverage state, merged as the diagnosis
     expect(unreadSourcesFrom(none)).toBe(false);
   });
 
-  it("keeps archive inventory in the decoded reply without reporting unread event sources", () => {
+  it("distinguishes typed archive inventory from an unsupported read", () => {
     const archiveMembers = [
-      { path: "bundle.zip::inventory", kind: "directory", outcome: "inventory" },
-      { path: "bundle.zip::inventory/settings.reg", kind: "registry", outcome: "inventory", sha256: "a".repeat(64) },
-      { path: "bundle.zip::inventory/cache.bin", kind: "binary", outcome: "inventory", sha256: "b".repeat(64) },
+      { path: "bundle.zip::inventory", kind: "directory", outcome: "inventoryOnly" },
+      { path: "bundle.zip::inventory/settings.reg", kind: "registry", outcome: "inventoryOnly", sha256: "a".repeat(64) },
+      { path: "bundle.zip::inventory/cache.bin", kind: "binary", outcome: "inventoryOnly", sha256: "b".repeat(64) },
     ];
-    const result = assertParseResultShape({ records: [], channels: [], archiveMembers });
-    const state = {
-      ...none,
-      archiveMembers: result.archiveMembers,
-      coverageDetails: result.coverageGaps,
-      coverageGaps: result.errorMessages,
-      manifestCoverage: result.coverage,
+    const inventory = assertParseResultShape({ records: [], channels: [], archiveMembers });
+    expect(inventory.archiveMembers).toEqual(archiveMembers);
+    expect(unreadSourcesFrom({ ...none, coverageDetails: inventory.coverageGaps })).toBe(false);
+
+    const unsupportedMember = { path: "bundle.zip::Security.evtx", kind: "evtx", outcome: "unsupported" };
+    const unsupportedGap = {
+      source: unsupportedMember.path,
+      kind: "unsupported",
+      reason: "symbolic-link archive members are not followed",
     };
-    expect(state.archiveMembers).toEqual(archiveMembers);
-    expect(unreadSourcesFrom(state)).toBe(false);
-    expect(unreadSourcesFrom({
-      ...state,
-      coverageDetails: [{
-        source: "bundle.zip::Security.evtx",
-        kind: "unsupported",
-        reason: "symbolic-link archive members are not followed",
-      }],
-    })).toBe(true);
+    const mixed = assertParseResultShape({
+      records: [],
+      channels: [],
+      archiveMembers: [...archiveMembers, unsupportedMember],
+      coverageGaps: [unsupportedGap],
+    });
+    expect(mixed.archiveMembers).toEqual([...archiveMembers, unsupportedMember]);
+    expect(mixed.coverageGaps).toEqual([unsupportedGap]);
+    expect(unreadSourcesFrom({ ...none, coverageDetails: mixed.coverageGaps })).toBe(true);
   });
 
   it("reads the structured gaps", () => {

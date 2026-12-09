@@ -261,7 +261,7 @@ describe("event-viewer shared font metrics", () => {
       sourceMode: "files",
       sourcePaths: ["bundle.zip"],
       archiveMembers: [
-        { path: "bundle.zip::inventory", kind: "directory", outcome: "inventory" },
+        { path: "bundle.zip::inventory", kind: "directory", outcome: "inventoryOnly" },
       ],
     });
 
@@ -269,6 +269,7 @@ describe("event-viewer shared font metrics", () => {
 
     expect(screen.getByText("1 archive member in this view")).toBeVisible();
     expect(screen.getByText("Archive member provenance (1)")).toBeVisible();
+    expect(screen.getByText("bundle.zip::inventory: directory inventory only")).toBeInTheDocument();
   });
 
   it("uses valid grid ownership for flat and grouped rows with interactive marker controls", () => {

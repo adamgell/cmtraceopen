@@ -126,17 +126,25 @@ describe("EvtxInsightsRail", () => {
     const summary = { ...SUMMARY, findings: [{ ...SUMMARY.findings[0]!, evidence: [evidence] }] };
     useEvtxLayoutStore.setState({ activeView: "correlation" });
     useEvtxStore.setState({ records: [{ ...archive, message: "Replacement archive contents" }] });
-    render(<EvtxInsightsRail summary={summary} records={[archive]} archiveEvidenceRecords={[archive]} />);
+    render(<EvtxInsightsRail summary={summary} records={[archive]} archiveEvidenceRecords={new Map([[42, archive]])} />);
 
     const action = screen.getByRole("button", { name: /Show in table/ });
-    expect(action).toHaveAccessibleDescription("No loaded log record matches this entry, so no record is selected.");
+    expect(action).toHaveAccessibleDescription("no loaded record matches, so activating it selects nothing");
     fireEvent.click(action);
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
 
-    act(() => useEvtxStore.setState({ records: [archive] }));
+    act(() => useEvtxStore.setState({ records: [archive, { ...archive, id: 43 }] }));
+    expect(action).toHaveAccessibleDescription("more than one loaded record matches, so activating it selects nothing");
+    fireEvent.click(action);
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+
+    act(() => {
+      archive.id = 44;
+      useEvtxStore.setState({ records: [archive] });
+    });
     expect(screen.queryByText(/archiveRecordId/)).toBeNull();
     fireEvent.click(action);
-    expect(useEvtxStore.getState().selectedRecordId).toBe(42);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(44);
     expect(useEvtxLayoutStore.getState().activeView).toBe("table");
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
   });

@@ -1,11 +1,11 @@
 {
   "about": "Real EventLogAnalysisSession replies for the brushed capture. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
   "provenance": {
-    "engineCommit": "6863c116406f2897e71a57c2ccfb378ba8fb8172",
+    "engineCommit": "5db2c090b11fa8cc807916e3999df52ffb7682b1",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
     "inputSha256": "68c87674b6474c6710df88dbf3fcc84c8ee024db06448c31cab3ab8c1c51d769",
-    "engineSourceSha256": "28897846e2cc59c9507fe6f2e457d0c58d77cbcec504bd41d4c43f94d1a27179"
+    "engineSourceSha256": "162328d6c0f2ae09e0b232f9cf2ea7034db73b4b69ca17ac7ef5778bef2aebfd"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
