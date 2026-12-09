@@ -6,8 +6,9 @@
  * comes from AppShell's active-tab effect, which asks for the Log view whenever a tab opens. A test
  * that stopped at the helper would pass while the app still switched workspaces.
  */
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { listen } from "@tauri-apps/api/event";
 import type { KnownSourceMetadata, LogEntry, ParseResult } from "../../types/log";
 
 const commands = vi.hoisted(() => ({ overrides: {} as Record<string, ReturnType<typeof vi.fn>> }));
@@ -23,7 +24,10 @@ vi.mock("../../lib/commands", async (importOriginal) => {
     openLogSourceFile: vi.fn(),
     parseFilesBatch: vi.fn(),
     parseRegistryFile: vi.fn(),
+    startTail: vi.fn().mockResolvedValue(undefined),
     stopTail: vi.fn().mockResolvedValue(undefined),
+    pauseTail: vi.fn().mockResolvedValue(undefined),
+    resumeTail: vi.fn().mockResolvedValue(undefined),
   };
   return { ...original, ...commands.overrides };
 });
@@ -98,6 +102,7 @@ const LOG_B = "/var/log/b.log";
 
 describe("adding a text log from the Event Logs channel pane", () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -153,6 +158,146 @@ describe("adding a text log from the Event Logs channel pane", () => {
     expect(useLogStore.getState().sourceOpenMode).toBe("aggregate-folder");
     expect(useLogStore.getState().entries).toHaveLength(4);
     expect(useUiStore.getState().activeWorkspace).toBe("event-log");
+  });
+
+  it("accepts a new entry from the previous tail after an add fails", async () => {
+    useUiStore.getState().setActiveWorkspace("event-log");
+    render(<AppShell />);
+    dialog.open.mockResolvedValueOnce([LOG_A]).mockResolvedValueOnce([LOG_B]);
+    await act(async () => {
+      await addLogSource("file");
+    });
+    await waitFor(() =>
+      expect(commands.overrides.startTail).toHaveBeenCalledWith(LOG_A, "Ccm", 0, 3, 3),
+    );
+    commands.overrides.stopTail.mockClear();
+    commands.overrides.openLogSourceFile.mockRejectedValueOnce(new Error("The file is locked."));
+
+    await act(async () => {
+      expect(await addLogSource("file")).toMatchObject({ status: "failed" });
+    });
+    const onTail = vi.mocked(listen).mock.calls.find(([name]) => name === "tail-new-entries")?.[1];
+    expect(onTail).toBeDefined();
+    act(() => onTail?.({
+      event: "tail-new-entries",
+      id: 1,
+      payload: {
+        entries: [entry(LOG_A, 3)],
+        amendments: [],
+        filePath: LOG_A,
+        parseErrors: 0,
+        observedThroughLine: 3,
+        reset: false,
+      },
+    }));
+
+    expect(useLogStore.getState().entries).toEqual([1, 2, 3].map((line) => entry(LOG_A, line)));
+    expect(commands.overrides.stopTail).not.toHaveBeenCalledWith(LOG_A);
+  });
+
+  it("hands a successful replacement to the file watcher once", async () => {
+    useUiStore.getState().setActiveWorkspace("event-log");
+    render(<AppShell />);
+    dialog.open.mockResolvedValueOnce([LOG_A]).mockResolvedValueOnce([LOG_B]);
+    await act(async () => {
+      await addLogSource("file");
+    });
+    await act(async () => {
+      await addLogSource("file");
+    });
+
+    expect(commands.overrides.stopTail.mock.calls).toEqual([[LOG_A]]);
+    expect(commands.overrides.startTail.mock.calls).toEqual([
+      [LOG_A, "Ccm", 0, 3, 3],
+      [LOG_B, "Ccm", 0, 3, 3],
+    ]);
+  });
+
+  it("shows a stopped Firewall tail and reparses the log when its tab is reopened", async () => {
+    useUiStore.getState().setActiveWorkspace("event-log");
+    commands.overrides.openLogSourceFile
+      .mockResolvedValueOnce({ ...parsed(LOG_A), firewallSessionId: "current-firewall" })
+      .mockResolvedValueOnce({ ...parsed(LOG_A), entries: [], firewallSessionId: "discarded" });
+    dialog.open.mockResolvedValueOnce([LOG_A]).mockResolvedValueOnce([LOG_A]).mockResolvedValueOnce([LOG_B]);
+    render(<AppShell />);
+    await act(async () => {
+      await addLogSource("file");
+    });
+    await act(async () => {
+      expect(await addLogSource("file")).toMatchObject({
+        status: "notAdded",
+        message: expect.stringContaining("Live updates stopped for a.log."),
+      });
+    });
+    act(() => useUiStore.getState().setActiveWorkspace("log"));
+
+    expect(screen.getByText(/Firewall live updates stopped/)).toBeVisible();
+    await act(async () => {
+      await addLogSource("file");
+    });
+    commands.overrides.openLogFile.mockResolvedValueOnce({
+      ...parsed(LOG_A),
+      firewallSessionId: "reopened-firewall",
+    });
+    act(() => useUiStore.getState().switchTab(0));
+
+    await waitFor(() => expect(commands.overrides.openLogFile).toHaveBeenCalledWith(LOG_A));
+    await waitFor(() => expect(commands.overrides.startTail).toHaveBeenLastCalledWith(
+      LOG_A, "Ccm", 0, 3, 3, { sourceSessionId: "reopened-firewall", watchEpoch: 1 },
+    ));
+  });
+
+  it("reports a failed open in the Log workspace sidebar", async () => {
+    useUiStore.getState().setActiveWorkspace("log");
+    useUiStore.setState({ sidebarCollapsed: false });
+    dialog.open.mockResolvedValueOnce([LOG_B]);
+    commands.overrides.openLogSourceFile.mockRejectedValueOnce(new Error("The file is locked."));
+    render(<AppShell />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Open..." }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Open file..." }));
+
+    const sidebar = screen.getByRole("complementary", { name: "Source files" });
+    const notice = await within(sidebar).findByRole("status");
+    await waitFor(() => expect(notice).toHaveTextContent("The file is locked."));
+    expect(notice).toHaveTextContent("Failed to load source.");
+    expect(useLogStore.getState()).toMatchObject({
+      activeSource: { kind: "file", path: LOG_B },
+      sourceStatus: { kind: "error", detail: "The file is locked." },
+    });
+  });
+
+  it("adds a detected registry export in the background while retaining the previous log", async () => {
+    const exportPath = "/var/log/policy.txt";
+    useUiStore.getState().setActiveWorkspace("event-log");
+    render(<AppShell />);
+    dialog.open.mockResolvedValueOnce([LOG_A]).mockResolvedValueOnce([exportPath]);
+    await act(async () => {
+      await addLogSource("file");
+    });
+    const registry = parsed(exportPath);
+    commands.overrides.openLogSourceFile.mockResolvedValueOnce({
+      ...registry,
+      entries: [],
+      parserSelection: { ...registry.parserSelection, parser: "registry" },
+    });
+    commands.overrides.parseRegistryFile.mockResolvedValueOnce({
+      filePath: exportPath, keys: [], fileSize: 1, totalKeys: 0, totalValues: 0, parseErrors: 0,
+    });
+
+    let outcome;
+    await act(async () => {
+      outcome = await addLogSource("file");
+    });
+
+    expect(useLogStore.getState().entries.map((entry) => entry.filePath)).toEqual([LOG_A, LOG_A]);
+    expect(useUiStore.getState().activeWorkspace).toBe("event-log");
+    const { openTabs, activeTabIndex } = useUiStore.getState();
+    expect(openTabs[activeTabIndex]?.filePath).toBe(LOG_A);
+    expect(openTabs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ filePath: exportPath, fileKind: "registry" }),
+    ]));
+    expect(outcome).toMatchObject({ status: "notAdded" });
   });
 
   describe("controls: the same adds from a workspace that keeps no view", () => {

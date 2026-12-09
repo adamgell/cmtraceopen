@@ -13,35 +13,30 @@
  * registry files, which the loaders hand to the registry viewer and which would leave the store
  * with no entries, and event logs, which Event Logs opens through its own source picker.
  *
- * Outcomes are decided from the store as it is AFTER the attempt, and the messages carry only what
- * happened; the pane appends how many text logs are correlated now, live
- * (`describeCorrelatedState`). A failed single-file or
- * folder load clears the active log (`loadLogSource`'s catch), a failed multi-file parse leaves the
- * previous one alone, and a batch parse skips the files it cannot read without an error, so
- * nothing here assumes which of those happened. An add that leaves none of its files correlated is
- * not "added".
+ * The attempted parse determines the outcome. The previous source remains correlated unless the
+ * new source supplies text-log rows. The pane independently reports how many text logs are live.
  *
- * The Log workspace's filter is cleared only after an add that took, as every open does. The
- * multi-file loader clears it itself, before it parses, so an add that then fails or takes nothing
- * gives it back, but only when that clear is the one thing that happened to the filter meanwhile
- * (`watchFilterClauses`). Both loaders stop the earlier tail before they parse, so an add that then
- * fails leaves the earlier log correlated but no longer live; nothing here can undo that.
+ * The Log workspace's filter is cleared after the add correlates at least one new log.
  */
 import { open } from "@tauri-apps/plugin-dialog";
+import { stopTail } from "../../lib/commands";
 import { getBaseName } from "../../lib/file-paths";
 import {
   classifySourceError,
   getLogSourcePath,
   loadFilesAsLogSource,
   loadPathAsLogSource,
+  type LoadLogSourceOptions,
   type LoadLogSourceResult,
 } from "../../lib/log-source";
+import { clearCachedTabSnapshot } from "../../lib/tab-snapshot-cache";
 import { useFilterStore } from "../../stores/filter-store";
+import { sameFirewallControl } from "../../stores/firewall-state";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
+import type { LogSource, ParseResult, PlatformKind } from "../../types/log";
 import { logWorkspace } from "../log";
-import { summarizeLogSources } from "./evtx-channel-stats";
-import { normalizeLogPath, scopeLogEntries } from "./unified-timeline";
+import { logEntryBelongsToSource, normalizeLogPath } from "./unified-timeline";
 
 export type AddLogSourceKind = "file" | "folder";
 
@@ -102,16 +97,17 @@ const plural = (count: number, one: string, many: string) => (count === 1 ? one 
 
 const sentence = (text: string) => text.replace(/[.\s]+$/, "") + ".";
 
-/** The text logs Event Logs correlates right now, as the workspace scopes them. */
-function correlatedLogSources() {
-  const log = useLogStore.getState();
-  return summarizeLogSources(
-    scopeLogEntries(
-      log.entries,
-      log.activeSource,
-      log.sourceOpenMode,
-      useUiStore.getState().currentPlatform,
-    ),
+function hasCorrelatedRows(
+  file: ParseResult,
+  source: LogSource,
+  platform: Exclude<PlatformKind, "all">,
+): boolean {
+  if (file.parserSelection.parser === "registry") return false;
+  const key = normalizeLogPath(file.filePath, platform);
+  return file.entries.some(
+    (entry) =>
+      normalizeLogPath(entry.filePath, platform) === key &&
+      logEntryBelongsToSource(entry, source, platform),
   );
 }
 
@@ -220,37 +216,6 @@ function failed(request: string, reason: string, coverage: readonly string[] = [
 }
 
 /**
- * Watches the Log filter's clauses across a multi-file load.
- *
- * `loadFilesAsLogSource` always clears the filter once, right after it takes the load generation
- * and before it parses (unless a newer load has already taken over, which this add reports as
- * cancelled and does not touch). So when the add did not take, exactly one change to the clauses
- * means the loader's own clear was the only thing that happened to the filter, and the filter that
- * was there can be given back. Any other change (a clear or a new filter by someone else, before or
- * after the loader's) is a second change, and what was done deliberately is left alone. The clauses
- * being empty says nothing: the loader leaves them empty, and so does a deliberate clear.
- */
-function watchFilterClauses() {
-  const prior = useFilterStore.getState().clauses;
-  let changes = 0;
-  let latest = prior;
-  const stop = useFilterStore.subscribe((state, previous) => {
-    if (state.clauses !== previous.clauses) {
-      changes += 1;
-      latest = state.clauses;
-    }
-  });
-  return {
-    stop,
-    giveBackIfOnlyTheLoaderCleared() {
-      stop();
-      const filter = useFilterStore.getState();
-      if (changes === 1 && prior.length > 0 && filter.clauses === latest) filter.setClauses(prior);
-    },
-  };
-}
-
-/**
  * Asks for a file or folder and loads it as the store's active text-log source.
  *
  * Never throws: a failure is an outcome. The caller disables its control while this runs.
@@ -268,90 +233,104 @@ export async function addLogSource(kind: AddLogSourceKind): Promise<AddLogSource
   const refusal = refusalFor(paths);
   if (refusal !== null) return { status: "rejected", message: refusal };
 
-  // Only the multi-file loader clears the Log filter itself (before it parses); the single-file and
-  // folder loaders never do, so an add that fails there has nothing to give back.
-  const watch = kind === "file" && paths.length > 1 ? watchFilterClauses() : null;
-  try {
-    return await loadAndReport(kind, paths, () => watch?.giveBackIfOnlyTheLoaderCleared());
-  } finally {
-    watch?.stop();
-  }
+  return loadAndReport(kind, paths);
 }
 
-/**
- * Loads the selection and decides what the add did. `keepFilter` gives the Log filter back when the
- * add did not take and the multi-file loader's own clear is all that happened to it.
- */
+async function prepareFirewallReread(
+  paths: readonly string[],
+  keyOf: (path: string) => string,
+  stopped: Set<string>,
+): Promise<void> {
+  const state = useLogStore.getState();
+  // Native parsing replaces the Firewall owner recorded under the parsed path,
+  // even when the result has no rows. Stop that owner's exact watch before rereading.
+  const watchKey = (path: string) => keyOf(path).replace(/\/\.(?=\/|$)/g, "");
+  const requested = new Set(paths.map(watchKey));
+  const results = await Promise.allSettled(Object.entries(state.firewallSources).map(async ([path, owner]) => {
+    if (!requested.has(watchKey(path))) return;
+    if (owner.active) {
+      const control = { sourceSessionId: owner.sessionId, watchEpoch: owner.watchEpoch };
+      try {
+        await stopTail(path, control);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(`Could not stop live updates for ${getBaseName(path)} (${reason})`);
+      }
+      state.endFirewallWatch(path, control);
+      // A newer read can install its owner and cache while this stop is pending.
+      if (!sameFirewallControl(useLogStore.getState().firewallSources[path], control)) return;
+      stopped.add(path);
+    }
+    // A later tab switch must reopen the file and obtain the new native owner.
+    clearCachedTabSnapshot(path);
+  }));
+  const failedStop = results.find((result) => result.status === "rejected");
+  if (failedStop) throw failedStop.reason;
+}
+
+/** Loads the selection and reports its correlation and coverage. */
 async function loadAndReport(
   kind: AddLogSourceKind,
   paths: readonly string[],
-  keepFilter: () => void,
 ): Promise<AddLogSourceOutcome> {
   const request = describeRequest(kind, paths);
-
-  let folderResult: LoadLogSourceResult | null = null;
-  let settled: boolean;
-  try {
-    if (kind === "folder") {
-      folderResult = await loadPathAsLogSource(paths[0], { preferFolder: true });
-      settled = folderResult !== null;
-    } else if (paths.length === 1) {
-      settled = (await loadPathAsLogSource(paths[0], { fallbackToFolder: false })) !== null;
-    } else {
-      settled = await loadFilesAsLogSource([...paths]);
-    }
-  } catch (error) {
-    keepFilter();
-    return failed(request, classifySourceError(error).message);
-  }
-  // A newer load took over, and it owns the filter from here.
-  if (!settled) return { status: "cancelled" };
-
-  const log = useLogStore.getState();
   const platform = useUiStore.getState().currentPlatform;
   const keyOf = (path: string) => normalizeLogPath(path, platform);
+  const stopped = new Set<string>();
+  const staged: NonNullable<LoadLogSourceOptions["staged"]> = {
+    beforeRead: (readPaths) => prepareFirewallReread(readPaths, keyOf, stopped),
+    accept: (source, files) => files.some((file) => hasCorrelatedRows(file, source, platform)),
+  };
+  const stoppedNotice = () => stopped.size > 0
+    ? [`Live updates stopped for ${nameFiles([...stopped].sort())}. Reopen ${stopped.size === 1 ? "the log" : "the affected logs"} to resume.`]
+    : [];
+  let pathResult: LoadLogSourceResult | null = null;
+  let source: LogSource;
+  let files: ParseResult[];
+  try {
+    if (kind === "folder" || paths.length === 1) {
+      pathResult = await loadPathAsLogSource(paths[0], {
+        preferFolder: kind === "folder",
+        fallbackToFolder: kind === "folder",
+        staged,
+      });
+      if (pathResult === null) return { status: "cancelled" };
+      source = pathResult.source;
+      files = pathResult.folderRead?.files ?? (pathResult.parseResult ? [pathResult.parseResult] : []);
+    } else {
+      const result = await loadFilesAsLogSource([...paths], { staged });
+      if (result === null) return { status: "cancelled" };
+      source = result.source;
+      files = result.files;
+    }
+  } catch (error) {
+    return failed(request, classifySourceError(error).message, stoppedNotice());
+  }
 
-  // A batch parse skips what it cannot read without an error, so ask the store what it loaded.
-  const loaded =
-    log.sourceOpenMode === "aggregate-folder"
-      ? log.aggregateFiles.map((file) => ({
-          path: file.filePath,
-          registry: file.parserSelection?.parser === "registry",
-        }))
-      : log.selectedSourceFilePath
-        ? [
-            {
-              path: log.selectedSourceFilePath,
-              registry: log.parserSelection?.parser === "registry",
-            },
-          ]
-        : [];
-
-  const coverage =
-    kind === "folder" && folderResult !== null
-      ? folderCoverage(folderResult, log.bundleMetadata !== null, keyOf)
-      : [];
-
-  if (loaded.length === 0) {
-    keepFilter();
+  const coverage = pathResult?.folderRead
+    ? folderCoverage(pathResult, pathResult.folderRead.isEvidenceBundle, keyOf)
+    : [];
+  if (files.length === 0) {
     return failed(
       request,
       kind === "folder" ? "no readable log file was found" : "no text log could be read",
-      coverage,
+      [...coverage, ...stoppedNotice()],
     );
   }
 
-  const loadedKeys = new Set(loaded.map((file) => keyOf(file.path)));
-  const expected =
-    kind === "folder"
-      ? log.sourceEntries.filter((entry) => !entry.isDir).map((entry) => entry.path)
-      : paths;
+  const loadedKeys = new Set(files.map((file) => keyOf(file.filePath)));
+  const expected = pathResult?.folderRead
+    ? pathResult.entries.filter((entry) => !entry.isDir).map((entry) => entry.path)
+    : paths;
   const notRead = expected.filter((path) => !loadedKeys.has(keyOf(path)));
 
-  const listedKeys = new Set(correlatedLogSources().map((source) => keyOf(source.path)));
-  const unlisted = loaded.filter((file) => !listedKeys.has(keyOf(file.path)));
-  const registryExports = unlisted.filter((file) => file.registry).map((file) => file.path);
-  const noEntries = unlisted.filter((file) => !file.registry).map((file) => file.path);
+  const unlisted = files.filter((file) => !hasCorrelatedRows(file, source, platform));
+  const registryExports = unlisted
+    .filter((file) => file.parserSelection.parser === "registry")
+    .map((file) => file.filePath);
+  const noEntries = unlisted
+    .filter((file) => file.parserSelection.parser !== "registry")
+    .map((file) => file.filePath);
 
   const parts: string[] = [];
   if (notRead.length > 0) parts.push(`Not read: ${nameFiles(notRead)}.`);
@@ -369,9 +348,8 @@ async function loadAndReport(
   }
   parts.push(...coverage);
 
-  if (unlisted.length === loaded.length) {
-    keepFilter();
-    return { status: "notAdded", message: `Not added: ${parts.join(" ")}` };
+  if (unlisted.length === files.length) {
+    return { status: "notAdded", message: `Not added: ${[...parts, ...stoppedNotice()].join(" ")}` };
   }
 
   // The add took: the filter that applied to the previous log no longer describes anything.

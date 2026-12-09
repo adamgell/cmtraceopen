@@ -22,8 +22,8 @@ const dialog = vi.hoisted(() => ({ open: vi.fn() }));
 vi.mock("../../lib/commands", () => commands);
 vi.mock("@tauri-apps/plugin-dialog", () => dialog);
 
-import { loadSelectedLogFile } from "../../lib/log-source";
-import { clearAllTabSnapshots, setCachedTabSnapshot } from "../../lib/tab-snapshot-cache";
+import { loadSelectedLogFile, switchToTab } from "../../lib/log-source";
+import { clearAllTabSnapshots, getCachedTabSnapshot, setCachedTabSnapshot } from "../../lib/tab-snapshot-cache";
 import { useFilterStore } from "../../stores/filter-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
@@ -258,20 +258,23 @@ describe("the Log workspace's filter", () => {
     expect(useFilterStore.getState().clauses).toHaveLength(1);
   });
 
-  // The multi-file loader clears the filter itself, before it parses (log-source.ts), so the
-  // helper has to give it back when the add does not take.
-  describe("after the multi-file loader has cleared it", () => {
-    it("is given back when the parse fails", async () => {
+  describe("during a multi-file add", () => {
+    it("is kept throughout a failed parse", async () => {
       withFilter();
       const before = useFilterStore.getState().clauses;
-      commands.parseFilesBatch.mockRejectedValueOnce(new Error("The parse service stopped."));
+      let clausesDuringParse: typeof before | undefined;
+      commands.parseFilesBatch.mockImplementationOnce(async () => {
+        clausesDuringParse = useFilterStore.getState().clauses;
+        throw new Error("The parse service stopped.");
+      });
       dialog.open.mockResolvedValue([A, B]);
 
       expect((await addLogSource("file")).status).toBe("failed");
+      expect(clausesDuringParse).toEqual(before);
       expect(useFilterStore.getState().clauses).toEqual(before);
     });
 
-    it("is given back when nothing could be read", async () => {
+    it("is kept when nothing could be read", async () => {
       withFilter();
       commands.parseFilesBatch.mockResolvedValue([]);
       dialog.open.mockResolvedValue([A, B]);
@@ -280,7 +283,7 @@ describe("the Log workspace's filter", () => {
       expect(useFilterStore.getState().clauses).toHaveLength(1);
     });
 
-    it("is given back when every file is empty", async () => {
+    it("is kept when every file is empty", async () => {
       withFilter();
       commands.parseFilesBatch.mockResolvedValue([parsed(A, 0), parsed(B, 0)]);
       dialog.open.mockResolvedValue([A, B]);
@@ -289,26 +292,9 @@ describe("the Log workspace's filter", () => {
       expect(useFilterStore.getState().clauses).toHaveLength(1);
     });
 
-    it("is still given back when the Log view only recomputed its rows meanwhile", async () => {
+    it("stays cleared when the user clears it during a failed parse", async () => {
       withFilter();
       commands.parseFilesBatch.mockImplementationOnce(async () => {
-        // The shell recomputes filteredIds as entries change; the clauses are not touched.
-        useFilterStore.getState().setIsFiltering(true);
-        useFilterStore.getState().setFilteredIds(new Set([1, 2]));
-        useFilterStore.getState().setIsFiltering(false);
-        throw new Error("The parse service stopped.");
-      });
-      dialog.open.mockResolvedValue([A, B]);
-
-      await addLogSource("file");
-      expect(useFilterStore.getState().clauses).toHaveLength(1);
-    });
-
-    it("is not given back over a deliberate clear after the loader's own", async () => {
-      withFilter();
-      commands.parseFilesBatch.mockImplementationOnce(async () => {
-        // The user clears the Log filter while the parse runs. The clauses are empty, as they are
-        // after the loader's clear, and that is the case an emptiness check cannot tell apart.
         useFilterStore.getState().clearFilter();
         throw new Error("The parse service stopped.");
       });
@@ -318,23 +304,7 @@ describe("the Log workspace's filter", () => {
       expect(useFilterStore.getState().clauses).toEqual([]);
     });
 
-    it("is not given back over a deliberate clear that came before the loader's", async () => {
-      withFilter();
-      // An earlier log is open, so the loader stops its tail first, and the user clears the filter
-      // while that runs: the loader's clear then finds nothing to clear.
-      useLogStore.setState({ openFilePath: "C:\\logs\\open.log", sourceOpenMode: "single-file" });
-      commands.stopTail.mockImplementationOnce(async () => {
-        useFilterStore.getState().clearFilter();
-      });
-      commands.parseFilesBatch.mockRejectedValueOnce(new Error("The parse service stopped."));
-      dialog.open.mockResolvedValue([A, B]);
-
-      await addLogSource("file");
-      expect(commands.stopTail).toHaveBeenCalled();
-      expect(useFilterStore.getState().clauses).toEqual([]);
-    });
-
-    it("is not given back over a filter someone set since", async () => {
+    it("keeps a filter the user sets during a failed parse", async () => {
       withFilter();
       commands.parseFilesBatch.mockImplementationOnce(async () => {
         useFilterStore.getState().clearFilter();
@@ -358,9 +328,7 @@ describe("the Log workspace's filter", () => {
     });
   });
 
-  // The single-file and folder loaders never clear the filter, so there is nothing to give back,
-  // and a clear that someone made meanwhile is theirs.
-  it("is never given back after a single-file failure, whatever happened to it meanwhile", async () => {
+  it("stays cleared when the user clears it during a failed single-file open", async () => {
     withFilter();
     commands.openLogSourceFile.mockImplementationOnce(async () => {
       useFilterStore.getState().clearFilter();
@@ -372,7 +340,7 @@ describe("the Log workspace's filter", () => {
     expect(useFilterStore.getState().clauses).toEqual([]);
   });
 
-  it("is never given back after a folder failure, whatever happened to it meanwhile", async () => {
+  it("stays cleared when the user clears it during a failed folder open", async () => {
     withFilter();
     commands.listLogSourceFolder.mockImplementationOnce(async () => {
       useFilterStore.getState().clearFilter();
@@ -436,6 +404,8 @@ describe("several files", () => {
   });
 
   it("fails, and says so, when the batch parse reads none of them", async () => {
+    dialog.open.mockResolvedValueOnce([A]);
+    await addLogSource("file");
     commands.parseFilesBatch.mockResolvedValue([]);
     dialog.open.mockResolvedValue([A, B]);
 
@@ -445,6 +415,8 @@ describe("several files", () => {
       status: "failed",
       message: "Could not add a.log, b.log: no text log could be read.",
     });
+    expect(correlated().map((source) => source.path)).toEqual([A]);
+    expect(commands.stopTail).not.toHaveBeenCalled();
   });
 
   it("is added when one file is correlated, and says the others are not", async () => {
@@ -563,7 +535,24 @@ describe("a folder", () => {
     expect(outcome).toEqual({ status: "added", notice: "Not read: two.log." });
   });
 
+  it("keeps the previous source when the folder contains only an empty log", async () => {
+    dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce(folder);
+    await addLogSource("file");
+    commands.listLogSourceFolder.mockResolvedValue(listing([files[0]]));
+    commands.parseFilesBatch.mockResolvedValue([parsed(files[0], 0)]);
+
+    const outcome = await addLogSource("folder");
+    expect(outcome).toMatchObject({
+      status: "notAdded",
+      message: expect.stringContaining("one.log holds no entries."),
+    });
+    expect(correlated().map((source) => source.path)).toEqual([A]);
+    expect(commands.stopTail).not.toHaveBeenCalled();
+  });
+
   it("says so when the folder holds no log file", async () => {
+    dialog.open.mockResolvedValueOnce([A]);
+    await addLogSource("file");
     commands.listLogSourceFolder.mockResolvedValue(listing([]));
     dialog.open.mockResolvedValue(folder);
 
@@ -573,6 +562,8 @@ describe("a folder", () => {
       status: "failed",
       message: "Could not add folder bundle: no readable log file was found.",
     });
+    expect(correlated().map((source) => source.path)).toEqual([A]);
+    expect(commands.stopTail).not.toHaveBeenCalled();
   });
 
   // soul.md rule 4: a folder add never presents partial coverage as complete. The loader reads the
@@ -859,20 +850,148 @@ describe("a selection that cannot be a text log", () => {
 });
 
 describe("a failed load", () => {
-  it("names the file, and the loader has left nothing correlated after a single-file failure", async () => {
+  it("keeps the newer same-path Firewall snapshot when an older stop settles", async () => {
+    dialog.open.mockResolvedValue([A]);
+    commands.openLogSourceFile.mockResolvedValueOnce({
+      ...parsed(A),
+      firewallSessionId: "initial-firewall",
+    });
+    expect((await addLogSource("file")).status).toBe("added");
+    const control = useLogStore.getState().beginFirewallWatch(A);
+    expect(control).toBeDefined();
+
+    const stopStarted = deferred<void>();
+    const oldStop = deferred<void>();
+    commands.stopTail.mockImplementationOnce(() => {
+      stopStarted.resolve();
+      return oldStop.promise;
+    });
+
+    const olderAdd = addLogSource("file");
+    await stopStarted.promise;
+    const winner = { ...parsed(A, 3), firewallSessionId: "newer-firewall" };
+    commands.openLogSourceFile.mockResolvedValueOnce(winner);
+    expect((await addLogSource("file")).status).toBe("added");
+    const winningSnapshot = getCachedTabSnapshot(A);
+    expect(winningSnapshot?.entries).toEqual(winner.entries);
+
+    oldStop.resolve();
+    expect(await olderAdd).toEqual({ status: "cancelled" });
+    expect(commands.stopTail.mock.calls).toEqual([[A, control], [A, control]]);
+    expect(commands.openLogSourceFile).toHaveBeenCalledTimes(2);
+    expect(useLogStore.getState().firewallSources[A]?.sessionId).toBe(winner.firewallSessionId);
+    expect(getCachedTabSnapshot(A)).toBe(winningSnapshot);
+  });
+
+  it("discloses when rereading an active Firewall path stops the prior tail", async () => {
+    const firewall = { ...parsed(A), firewallSessionId: "current-firewall" };
+    commands.openLogSourceFile.mockResolvedValueOnce(firewall);
+    dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce([A]);
+    await addLogSource("file");
+    const control = useLogStore.getState().beginFirewallWatch(A);
+    expect(control).toBeDefined();
+    commands.openLogSourceFile.mockResolvedValueOnce({
+      ...parsed(A, 0),
+      firewallSessionId: "discarded-firewall",
+    });
+
+    expect(await addLogSource("file")).toEqual({
+      status: "notAdded",
+      message: "Not added: a.log holds no entries. Live updates stopped for a.log. Reopen the log to resume.",
+    });
+    expect(correlated().map((source) => source.path)).toEqual([A]);
+    expect(commands.stopTail).toHaveBeenCalledWith(A, control);
+    expect(commands.stopTail.mock.invocationCallOrder[0])
+      .toBeLessThan(commands.openLogSourceFile.mock.invocationCallOrder[1]);
+    expect(useLogStore.getState().firewallSources[A]).toMatchObject({
+      sessionId: firewall.firewallSessionId,
+      active: false,
+    });
+  });
+
+  it("keeps the current Firewall watch when its stop fails before a folder read", async () => {
+    commands.openLogSourceFile.mockResolvedValueOnce({
+      ...parsed(A),
+      firewallSessionId: "current-firewall",
+    });
+    dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce("C:\\logs");
+    await addLogSource("file");
+    const control = useLogStore.getState().beginFirewallWatch(A);
+    commands.listLogSourceFolder.mockResolvedValueOnce({
+      entries: [{ path: "C:\\logs\\.\\A.log", name: "A.log", isDir: false }],
+    });
+    commands.stopTail.mockRejectedValueOnce(new Error("The stop command failed."));
+
+    expect(await addLogSource("folder")).toEqual({
+      status: "failed",
+      message: "Could not add folder logs: Could not stop live updates for a.log (The stop command failed.).",
+    });
+    expect(commands.stopTail).toHaveBeenCalledWith(A, control);
+    expect(commands.parseFilesBatch).not.toHaveBeenCalled();
+    expect(correlated().map((source) => source.path)).toEqual([A]);
+    expect(useLogStore.getState().firewallSources[A]?.active).toBe(true);
+  });
+
+  it("reparses an inactive Firewall tab if it takes over a staged read of that file", async () => {
+    commands.openLogSourceFile.mockResolvedValueOnce({
+      ...parsed(A),
+      firewallSessionId: "initial-firewall",
+    });
+    dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce([B]).mockResolvedValueOnce([A]);
+    await addLogSource("file");
+    await addLogSource("file");
+    const reading = deferred<void>();
+    const oldRead = deferred<ParseResult>();
+    commands.openLogSourceFile.mockImplementationOnce(() => {
+      reading.resolve();
+      return oldRead.promise;
+    });
+    const pending = addLogSource("file");
+    await reading.promise;
+    commands.openLogFile.mockResolvedValueOnce({
+      ...parsed(A),
+      firewallSessionId: "reopened-firewall",
+    });
+
+    await switchToTab(A, null);
+    oldRead.resolve({ ...parsed(A), firewallSessionId: "discarded-firewall" });
+
+    expect(await pending).toEqual({ status: "cancelled" });
+    expect(commands.openLogFile).toHaveBeenCalledWith(A);
+    expect(useLogStore.getState().firewallSources[A]?.sessionId).toBe("reopened-firewall");
+  });
+
+  it("names the failed file and keeps the earlier log and its tail", async () => {
     dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce([B]);
     await addLogSource("file");
-    commands.openLogSourceFile.mockRejectedValueOnce(new Error("The file is locked."));
+    const previous = useLogStore.getState();
+    const openStarted = deferred<void>();
+    const openResult = deferred<ParseResult>();
+    commands.openLogSourceFile.mockImplementationOnce(() => {
+      openStarted.resolve();
+      return openResult.promise;
+    });
 
-    const outcome = await addLogSource("file");
+    const pending = addLogSource("file");
+    await openStarted.promise;
+    // Event Logs keeps the existing analysis session while the candidate is read.
+    const wasLoading = useLogStore.getState().isLoading;
+    expect(correlated().map((source) => source.path)).toEqual([A]);
+    openResult.reject(new Error("The file is locked."));
+    const outcome = await pending;
 
+    expect(wasLoading).toBe(false);
     expect(outcome).toEqual({
       status: "failed",
       message: "Could not add b.log: The file is locked.",
     });
-    // loadLogSource clears the active log when it fails; the pane's live sentence reports that.
-    expect(useLogStore.getState().entries).toEqual([]);
-    expect(correlated()).toEqual([]);
+    expect(useLogStore.getState()).toMatchObject({
+      activeSource: previous.activeSource,
+      entries: previous.entries,
+      sourceStatus: previous.sourceStatus,
+    });
+    expect(correlated().map((source) => source.path)).toEqual([A]);
+    expect(commands.stopTail).not.toHaveBeenCalled();
   });
 
   it("leaves the earlier log correlated after a failed multi-file parse", async () => {
@@ -889,11 +1008,56 @@ describe("a failed load", () => {
       message: "Could not add c.log, d.log: The parse service stopped.",
     });
     expect(correlated().map((source) => source.path)).toEqual([A]);
+    expect(commands.stopTail).not.toHaveBeenCalled();
   });
+
+  it("cancels a batch whose failure arrives after a newer add", async () => {
+    const olderParse = deferred<ParseResult[]>();
+    const olderStarted = deferred<void>();
+    commands.parseFilesBatch.mockImplementationOnce(() => {
+      olderStarted.resolve();
+      return olderParse.promise;
+    });
+    dialog.open.mockResolvedValueOnce([A, B]).mockResolvedValueOnce([B]);
+    const olderAdd = addLogSource("file");
+    await olderStarted.promise;
+    expect(await addLogSource("file")).toMatchObject({ status: "added" });
+    olderParse.reject(new Error("The parse service stopped."));
+
+    expect(await olderAdd).toEqual({ status: "cancelled" });
+    expect(correlated().map((source) => source.path)).toEqual([B]);
+  });
+
+  it("preserves the source when a folder was listed but could not be parsed", async () => {
+    const folder = "C:\\other";
+    dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce(folder);
+    await addLogSource("file");
+    const previous = useLogStore.getState();
+    commands.listLogSourceFolder.mockResolvedValueOnce({
+      entries: [{ path: `${folder}\\b.log`, name: "b.log", isDir: false }],
+    });
+    commands.parseFilesBatch.mockRejectedValueOnce(new Error("The parse service stopped."));
+
+    expect(await addLogSource("folder")).toEqual({
+      status: "failed",
+      message: "Could not add folder other: The parse service stopped.",
+    });
+    expect(useLogStore.getState()).toMatchObject({
+      activeSource: previous.activeSource,
+      sourceEntries: previous.sourceEntries,
+      bundleMetadata: previous.bundleMetadata,
+      sourceStatus: previous.sourceStatus,
+      folderLoadProgress: null,
+      isLoading: false,
+    });
+    expect(correlated().map((source) => source.path)).toEqual([A]);
+    expect(commands.stopTail).not.toHaveBeenCalled();
+  });
+
 });
 
 describe("an add that leaves none of its files correlated", () => {
-  it("is not added when the log holds no entries, and the earlier correlation is gone", async () => {
+  it("keeps the previous source when the selected log holds no entries", async () => {
     dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce([B]);
     await addLogSource("file");
     commands.openLogSourceFile.mockResolvedValue(parsed(B, 0));
@@ -901,12 +1065,18 @@ describe("an add that leaves none of its files correlated", () => {
     const outcome = await addLogSource("file");
 
     expect(outcome).toEqual({ status: "notAdded", message: "Not added: b.log holds no entries." });
-    expect(correlated()).toEqual([]);
+    expect(correlated().map((source) => source.path)).toEqual([A]);
+    expect(commands.stopTail).not.toHaveBeenCalled();
   });
 
-  it("is not added when the parser classifies the file as a registry export by its content", async () => {
-    commands.openLogSourceFile.mockResolvedValue(registryExport("C:\\exports\\policy-export.txt"));
-    dialog.open.mockResolvedValue(["C:\\exports\\policy-export.txt"]);
+  it("keeps the previous source when the selected file opens as a registry tab", async () => {
+    const registry = "C:\\exports\\policy-export.txt";
+    dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce([registry]);
+    await addLogSource("file");
+    commands.openLogSourceFile.mockResolvedValue(registryExport(registry));
+    commands.parseRegistryFile.mockResolvedValue({
+      keys: [], filePath: registry, fileSize: 1, totalKeys: 0, totalValues: 0, parseErrors: 0,
+    });
 
     const outcome = await addLogSource("file");
 
@@ -914,7 +1084,11 @@ describe("an add that leaves none of its files correlated", () => {
       status: "notAdded",
       message: "Not added: policy-export.txt is a registry export; registry files are not correlated.",
     });
-    expect(useLogStore.getState().entries).toEqual([]);
+    expect(useUiStore.getState().openTabs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ filePath: registry, fileKind: "registry" }),
+    ]));
+    expect(correlated().map((source) => source.path)).toEqual([A]);
+    expect(commands.stopTail).not.toHaveBeenCalled();
   });
 
   it("names a registry export in a multi-file add that still correlated something", async () => {
@@ -930,17 +1104,20 @@ describe("an add that leaves none of its files correlated", () => {
     });
   });
 
-  it("is not added when every file of a multi-file add is empty or a registry export", async () => {
+  it("keeps the previous source when every file of a multi-file add is empty or a registry export", async () => {
     const registry = "C:\\logs\\policy-export.txt";
-    commands.parseFilesBatch.mockResolvedValue([parsed(A, 0), registryExport(registry)]);
-    dialog.open.mockResolvedValue([A, registry]);
+    dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce([B, registry]);
+    await addLogSource("file");
+    commands.parseFilesBatch.mockResolvedValue([parsed(B, 0), registryExport(registry)]);
 
     const outcome = await addLogSource("file");
 
     expect(outcome).toEqual({
       status: "notAdded",
       message:
-        "Not added: policy-export.txt is a registry export; registry files are not correlated. a.log holds no entries.",
+        "Not added: policy-export.txt is a registry export; registry files are not correlated. b.log holds no entries.",
     });
+    expect(correlated().map((source) => source.path)).toEqual([A]);
+    expect(commands.stopTail).not.toHaveBeenCalled();
   });
 });

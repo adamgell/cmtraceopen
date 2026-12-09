@@ -276,6 +276,7 @@ mod firewall_control_tests {
         state.open_files.lock().unwrap().insert(
             path.clone(),
             OpenFile {
+                read_order: 0,
                 path: path.clone(),
                 parser_selection: a.selection,
                 initial_logical_record: None,

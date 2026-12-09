@@ -948,13 +948,18 @@ describe("source loading progress ownership", () => {
     });
   });
 
-  it("clears progress when a progressive source load fails", async () => {
+  it("shows the attempted source's error when a regular progressive open fails", async () => {
+    useLogStore.getState().setActiveSource({ kind: "file", path: sourceEntries[0].path });
     commands.parseFilesBatch.mockRejectedValueOnce(new Error("batch failed"));
 
     await expect(loadLogSource(folderSource)).rejects.toThrow("batch failed");
 
-    expect(useLogStore.getState().folderLoadProgress).toBeNull();
-    expect(useLogStore.getState().sourceStatus.kind).toBe("error");
+    expect(useLogStore.getState()).toMatchObject({
+      activeSource: folderSource,
+      sourceEntries: [],
+      folderLoadProgress: null,
+      sourceStatus: { kind: "error", detail: "batch failed" },
+    });
   });
   it("returns null when selected-file recovery becomes stale", async () => {
     const selectedPath = sourceEntries[0].path;
@@ -1111,7 +1116,7 @@ describe("source loading progress ownership", () => {
     expect(useLogStore.getState().isLoading).toBe(false);
 
     pendingBatch.resolve([]);
-    await expect(staleLoad).resolves.toBe(false);
+    await expect(staleLoad).resolves.toBeNull();
     expect(useLogStore.getState().isLoading).toBe(false);
     expect(useLogStore.getState().entries[0]?.message).toBe("cached line");
   });
@@ -1198,7 +1203,7 @@ describe("source loading progress ownership", () => {
     await loadLogSource({ kind: "file", path: currentPath });
 
     pendingBatch.resolve([]);
-    await expect(staleLoad).resolves.toBe(false);
+    await expect(staleLoad).resolves.toBeNull();
   });
 });
 

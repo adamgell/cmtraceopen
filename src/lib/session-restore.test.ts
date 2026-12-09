@@ -9,7 +9,7 @@ import { useFilterStore } from "../stores/filter-store";
 // filter clauses end up in the filter store (issue #193).
 vi.mock("./log-source", () => ({
   loadPathAsLogSource: vi.fn().mockResolvedValue({}),
-  loadFilesAsLogSource: vi.fn().mockResolvedValue(true),
+  loadFilesAsLogSource: vi.fn(),
 }));
 
 const restoredLoadResult = {
@@ -56,7 +56,10 @@ describe("restoreSession filter restore (issue #193)", () => {
     vi.mocked(loadPathAsLogSource)
       .mockReset()
       .mockResolvedValue(restoredLoadResult);
-    vi.mocked(loadFilesAsLogSource).mockReset().mockResolvedValue(true);
+    vi.mocked(loadFilesAsLogSource).mockReset().mockResolvedValue({
+      source: { kind: "folder", path: "/logs" },
+      files: [],
+    });
     // compute_file_hash returns a matching hash so the tab is considered valid.
     vi.mocked(invoke).mockResolvedValue({ hash: "abc", sizeBytes: 100 });
     useFilterStore.getState().clearFilter();
@@ -86,7 +89,7 @@ describe("restoreSession filter restore (issue #193)", () => {
   it("aborts when aggregate restore is superseded", async () => {
     vi.mocked(readTextFile).mockResolvedValue(sessionJson([], 2));
     vi.mocked(loadPathAsLogSource).mockRejectedValue(new Error("load failed"));
-    vi.mocked(loadFilesAsLogSource).mockResolvedValue(false);
+    vi.mocked(loadFilesAsLogSource).mockResolvedValue(null);
 
     await expect(restoreSession("/tmp/session.cmtrace")).resolves.toBeNull();
     expect(loadFilesAsLogSource).toHaveBeenCalledWith([

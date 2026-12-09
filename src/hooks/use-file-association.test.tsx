@@ -148,7 +148,7 @@ describe("useFileAssociation launch intent routing", () => {
       selectedFilePath: null,
       parseResult: null,
     }));
-    loadFilesAsLogSourceMock.mockResolvedValue(true);
+    loadFilesAsLogSourceMock.mockResolvedValue({ source: { kind: "folder", path: "/logs" }, files: [] });
   });
 
   it("opens ESP Diagnostics when the elevated launch requests its workspace", async () => {
