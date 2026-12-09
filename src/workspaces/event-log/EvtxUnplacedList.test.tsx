@@ -152,18 +152,31 @@ describe("what it shows", () => {
 
     const button = screen.getByRole("button", { name: /Show in table/ });
     expect(button).toHaveAttribute("aria-disabled", "true");
-    expect(button).toHaveAccessibleDescription("More than one loaded log record matches this entry, so none is selected.");
+    expect(button).toHaveAccessibleDescription("more than one loaded record matches, so activating it selects nothing");
     fireEvent.click(button);
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
 
     act(() => useEvtxStore.setState({ records: [{ ...archive, id: 41, provider: "Other" }] }));
-    expect(button).toHaveAccessibleDescription("No loaded log record matches this entry, so no record is selected.");
+    expect(button).toHaveAccessibleDescription("no loaded record matches, so activating it selects nothing");
 
     act(() => useEvtxStore.setState({ records: [{ ...archive, id: 41, provider: "Other" }, archive] }));
     fireEvent.click(button);
     expect(useEvtxStore.getState().selectedRecordId).toBe(42);
     expect(useEvtxLayoutStore.getState().activeView).toBe("table");
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+  });
+
+  it("explains an absent row for a known archive member even when the grid is empty", () => {
+    const file = "C:\\Logs\\sample.zip::logs/Client.log";
+    const item = logItem(7, file);
+    useEvtxStore.setState({ archiveMembers: [{ path: file, kind: "text", outcome: "parsed" }] });
+    mount({ list: { items: [item], total: 1 } });
+
+    const button = screen.getByRole("button", { name: /Show in table/ });
+    expect(button).toHaveAccessibleDescription("no loaded record matches, so activating it selects nothing");
+    fireEvent.click(button);
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(screen.queryByRole("button", { name: /Open in Log Viewer/ })).toBeNull();
   });
 
   it("states the header with the engine's count, the caption, and one row per item with its kind chip", () => {

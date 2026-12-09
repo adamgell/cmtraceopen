@@ -42,8 +42,8 @@ interface EvtxInsightsRailProps {
   summary: DiagnosisSummary | null;
   /** The visible records the summary was built from. */
   records: readonly EvtxRecord[];
-  /** The input snapshot paired with the diagnosis's archive row references. */
-  archiveEvidenceRecords?: readonly EvtxRecord[];
+  /** Original grid rows keyed by the IDs sent in this diagnosis request. */
+  archiveEvidenceRecords?: ReadonlyMap<number, EvtxRecord>;
   /** A diagnosis build is under way; `summary` is null meanwhile. */
   pending?: boolean;
   /** Why the last diagnosis build failed. */
@@ -151,6 +151,7 @@ export function EvtxInsightsRail({
   // for that session, not the store's records now: the loaded count is read once, at the publish.
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
+    archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord> | undefined;
     scopeCount: number | null;
     textLogCount: number;
     loadedCount: number | undefined;
@@ -158,6 +159,7 @@ export function EvtxInsightsRail({
   if (summary && lastBuildRef.current?.summary !== summary) {
     lastBuildRef.current = {
       summary,
+      archiveEvidenceRecords,
       scopeCount: scope?.visibleCount ?? null,
       textLogCount: scope?.textLogsTimeScoped ? 0 : (scope?.textLogCount ?? 0),
       loadedCount: scope?.loadedCount,
@@ -166,6 +168,7 @@ export function EvtxInsightsRail({
   if (error || (!summary && !pending)) lastBuildRef.current = null;
   const shown = summary || (pending && !error) ? lastBuildRef.current : null;
   const shownSummary = shown?.summary ?? null;
+  const shownArchiveEvidenceRecords = shown?.archiveEvidenceRecords;
 
   // Record-derived cards are skipped while the rail cannot be seen. Everything derived from the
   // records (cards, Details order, Same ID series) follows the debounced set (spec section 11).
@@ -177,9 +180,9 @@ export function EvtxInsightsRail({
   ) ?? false, [shownSummary]);
   const archiveNavigation = useMemo(
     () => insightsActive && hasArchiveEvidence
-      ? { inputRecords: archiveEvidenceRecords ?? NO_RECORDS, records: storeRecords, show: showArchiveRecord }
+      ? { inputRecordsById: shownArchiveEvidenceRecords, records: storeRecords, show: showArchiveRecord }
       : undefined,
-    [insightsActive, hasArchiveEvidence, storeRecords, archiveEvidenceRecords],
+    [insightsActive, hasArchiveEvidence, storeRecords, shownArchiveEvidenceRecords],
   );
 
   // A finding from the previous build is not evidence for the records now shown, so the Details

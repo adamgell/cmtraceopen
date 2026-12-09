@@ -424,7 +424,7 @@ export function EventLogWorkspace() {
 
   const [diagnosis, setDiagnosis] = useState<{
     summary: DiagnosisSummary;
-    records: readonly EvtxRecord[];
+    archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord>;
   } | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
   const [analysisStatus, setAnalysisStatus] =
@@ -579,8 +579,16 @@ export function EventLogWorkspace() {
       const snapshot = pump.pending;
       pump.pending = null;
       pump.running = true;
+      // The grid can reassign IDs while the async builder sends chunks. Freeze the archive IDs
+      // for transport and keep their original objects so findings can check current membership.
+      const archiveEvidenceRecords = new Map<number, EvtxRecord>();
+      const analysisInputRecords = snapshot.records.map((record) => {
+        if (record.originKind !== "log") return record;
+        archiveEvidenceRecords.set(record.id, record);
+        return { ...record };
+      });
       void buildEventLogAnalysisSession({
-        records: snapshot.records,
+        records: analysisInputRecords,
         entries: snapshot.entries,
         coverageGaps: snapshot.coverageGaps,
         cancelled: () =>
@@ -607,7 +615,7 @@ export function EventLogWorkspace() {
             textLogCount: snapshot.entries.length,
             ...(snapshot.textLogsTimeScoped ? { textLogsTimeScoped: true } : {}),
           });
-          setDiagnosis({ summary: result.diagnosis, records: snapshot.records });
+          setDiagnosis({ summary: result.diagnosis, archiveEvidenceRecords });
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -945,7 +953,7 @@ export function EventLogWorkspace() {
                 <EvtxInsightsRail
                   summary={diagnosis?.summary ?? null}
                   records={analysisRecords}
-                  archiveEvidenceRecords={diagnosis?.records}
+                  archiveEvidenceRecords={diagnosis?.archiveEvidenceRecords}
                   pending={timelinePending}
                   error={diagnosisError}
                   scope={analysisScope}

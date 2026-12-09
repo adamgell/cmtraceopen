@@ -701,8 +701,8 @@ function withArticle(noun: string): string {
   return `${/^[aeiou]/.test(noun) ? "an" : "a"} ${noun}`;
 }
 
-/** What activating a marker did or can do, in the words that end its accessible name. */
-function selectabilityPhrase(selectability: MarkerSelectability): string {
+/** Explains what selecting a timeline entry can do, or why selection is unavailable. */
+export function selectabilityPhrase(selectability: MarkerSelectability): string {
   switch (selectability) {
     case "event":
       return "activate to select this event";

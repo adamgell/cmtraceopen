@@ -99,7 +99,9 @@ const CLASS_LABELS: Record<DiagnosisFindingClass, string> = {
 };
 
 interface EventDiagnosisPanelProps {
-  archiveNavigation?: ArchiveRecordNavigation & { inputRecords: readonly EvtxRecord[] };
+  archiveNavigation?: ArchiveRecordNavigation & {
+    inputRecordsById: ReadonlyMap<number, EvtxRecord> | undefined;
+  };
   summary: DiagnosisSummary | null;
   /**
    * The records the summary was built from (the visible set). Feeds the level mix and the top
@@ -290,7 +292,6 @@ function FindingCard({
   visuals,
   scope,
   onFilter,
-  archiveRecordById,
   archiveNavigation,
 }: {
   finding: DiagnosisFinding;
@@ -301,8 +302,7 @@ function FindingCard({
   /** What the finding's event evidence resolves to; null when the panel has no way to filter. */
   scope: FindingScope | null;
   onFilter?: (finding: DiagnosisFinding, scope: FindingScope) => void;
-  archiveRecordById: ReadonlyMap<number, EvtxRecord>;
-  archiveNavigation?: ArchiveRecordNavigation;
+  archiveNavigation?: EventDiagnosisPanelProps["archiveNavigation"];
 }) {
   const [checksExpanded, setChecksExpanded] = useState(false);
   const { cardSecondary } = useRailTextColors();
@@ -394,7 +394,7 @@ function FindingCard({
         >
           {shownEvidence.map((item, index) => {
             const archiveId = item.kind === "textLog" ? item.value.archiveRecordId : undefined;
-            const record = archiveId === undefined ? undefined : archiveRecordById.get(archiveId);
+            const record = archiveId === undefined ? undefined : archiveNavigation?.inputRecordsById?.get(archiveId);
             const label = evidenceLabel(item, includeOrigin);
             return (
               <div key={index}>
@@ -1051,13 +1051,6 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   const visuals = useEvtxVisualTokens();
   const [coverageOpen, setCoverageOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const archiveRecordById = useMemo(() => {
-    const byId = new Map<number, EvtxRecord>();
-    for (const record of archiveNavigation?.inputRecords ?? []) {
-      if (record.originKind === "log") byId.set(record.id, record);
-    }
-    return byId;
-  }, [archiveNavigation?.inputRecords]);
   const recordSummary = useMemo(
     () => (records && records.length > 0 ? summarizeRecords(records) : null),
     [records],
@@ -1179,7 +1172,6 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
                 evidenceIndex ? scopeForFinding(finding, evidenceIndex, engineBounded) : null
               }
               onFilter={onFilterToFinding}
-              archiveRecordById={archiveRecordById}
               archiveNavigation={archiveNavigation}
             />
           ))}
