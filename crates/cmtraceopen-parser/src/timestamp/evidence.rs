@@ -3,7 +3,10 @@ use std::{cmp::Ordering, fmt};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{epoch_seconds, instant_order_key, parse_legacy_json_timestamp, utc_string_with_leap};
+use super::{
+    epoch_seconds, evidence_duration_since, instant_order_key, parse_legacy_json_timestamp,
+    utc_string_with_leap,
+};
 
 /// A UTC evidence time that retains an explicitly recorded leap second on the wire.
 /// Jiff maps `:60` to `:59`; the marker distinguishes those two source readings.
@@ -36,18 +39,12 @@ impl EvidenceTimestamp {
     /// Preserve the elapsed durations historically computed from UTC calendar
     /// dates and time-of-day values, including a leap at either endpoint.
     pub fn duration_since(self, start: Self) -> SignedDuration {
-        let duration = start.instant.duration_until(self.instant);
-        if !self.leap_second && !start.leap_second {
-            return duration;
-        }
-        let end_clock = epoch_seconds(self.instant).rem_euclid(86_400);
-        let start_clock = epoch_seconds(start.instant).rem_euclid(86_400);
-        let adjustment = match end_clock.cmp(&start_clock) {
-            Ordering::Greater => i64::from(self.leap_second),
-            Ordering::Less => -i64::from(start.leap_second),
-            Ordering::Equal => i64::from(self.leap_second) - i64::from(start.leap_second),
-        };
-        duration + SignedDuration::from_secs(adjustment)
+        evidence_duration_since(
+            self.instant,
+            self.leap_second,
+            start.instant,
+            start.leap_second,
+        )
     }
 }
 
