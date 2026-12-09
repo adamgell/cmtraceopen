@@ -1,49 +1,29 @@
 use super::*;
-use crate::state::app_state::OpenFile;
-use crate::watcher::tail::InitialLogicalRecord;
+use crate::commands::file_ops::open_log_file_impl;
+use crate::models::log_entry::ParserKind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const PORTAL_CORPUS: &str = include_str!("../../../tests/corpus/company_portal/clean/Log_1.log");
+const SIMPLE_CORPUS: &str = include_str!("../../../tests/corpus/simple/clean/basic.log");
 
-fn portal_state() -> (AppState, tempfile::TempDir, PathBuf, u64, u64, u32) {
+fn portal_state() -> (AppState, tempfile::TempDir, PathBuf, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Log_1.log");
     std::fs::write(&path, PORTAL_CORPUS).unwrap();
-    let parsed = crate::parser::parse_file_with_artifacts(path.to_str().unwrap()).unwrap();
-    let offset = parsed.result.byte_offset;
-    let next_id = parsed.result.entries.last().unwrap().id + 1;
-    let next_line = parsed.result.total_lines + 1;
-    let anchor = InitialLogicalRecord::from_parse_result(&parsed.result, &parsed.selection);
-    assert!(
-        anchor.is_some(),
-        "the parsed fixture supplies an initial continuation"
-    );
     let state = AppState::new(vec![]);
-    state.open_files.lock().unwrap().insert(
-        path.clone(),
-        OpenFile {
-            path: path.clone(),
-            parser_selection: parsed.selection,
-            initial_logical_record: anchor,
-            byte_offset: offset,
-            file_identity: parsed.identity,
-            firewall: None,
-        },
-    );
-
-    (state, dir, path, offset, next_id, next_line)
+    let parsed = open_log_file_impl(path.to_str().unwrap(), &state).unwrap();
+    let seed = parsed.ordinary_tail_seed.unwrap();
+    (state, dir, path, seed)
 }
 
-fn start_controlled(state: &AppState, path: &Path, epoch: u64) -> Arc<AtomicBool> {
+fn start_controlled(state: &AppState, path: &Path, epoch: u64, seed: &str) -> Arc<AtomicBool> {
     let (session, flag) = tail::TailSession::controlled();
     admit_tail_start(
         state,
         path,
         &TailSessionLease::Ordinary(epoch),
-        0,
-        0,
-        1,
+        Some(seed),
         |plan| {
             assert!(matches!(plan, TailLaunch::Ordinary(_, accepted) if accepted == epoch));
             Ok(session)
@@ -57,7 +37,7 @@ fn start_controlled(state: &AppState, path: &Path, epoch: u64) -> Arc<AtomicBool
 fn ordinary_tail_controls_require_an_issued_epoch_and_an_exclusive_token() {
     let state = AppState::new(vec![]);
     assert!(tail_lease(&state, None, Some(1)).is_err());
-    let epoch = state.allocate_ordinary_watch_epoch().unwrap();
+    let epoch = state.allocate_tail_watch_epoch().unwrap();
     assert_eq!(epoch, 1);
     assert!(matches!(
         tail_lease(&state, None, Some(epoch)),
@@ -75,14 +55,86 @@ fn ordinary_tail_controls_require_an_issued_epoch_and_an_exclusive_token() {
 }
 
 #[test]
-fn ordinary_renderer_reload_allocates_a_new_epoch_for_the_same_path() {
-    let (state, _dir, path, _, _, _) = portal_state();
-    let previous_epoch = state.allocate_ordinary_watch_epoch().unwrap();
-    let previous = start_controlled(&state, &path, previous_epoch);
+fn ordinary_start_uses_the_accepted_read_after_a_discarded_same_path_parse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Log_1.log");
+    let path_text = path.to_str().unwrap();
+    std::fs::write(&path, PORTAL_CORPUS).unwrap();
+    let state = AppState::new(vec![]);
+    let accepted = open_log_file_impl(path_text, &state).unwrap();
+    assert_eq!(accepted.parser_selection.parser, ParserKind::CompanyPortal);
+    let old_identity = {
+        let file = std::fs::File::open(&path).unwrap();
+        crate::fs_identity::file_identity(&file, &file.metadata().unwrap())
+    };
+    let accepted_last_id = accepted.entries.last().unwrap().id;
+    let epoch = state.allocate_tail_watch_epoch().unwrap();
 
-    let replacement_epoch = state.allocate_ordinary_watch_epoch().unwrap();
+    std::fs::rename(&path, dir.path().join("retired.log")).unwrap();
+    std::fs::write(&path, SIMPLE_CORPUS.repeat(4)).unwrap();
+    // A background consumer can parse successfully before rejecting the format.
+    let discarded = open_log_file_impl(path_text, &state).unwrap();
+    assert_eq!(discarded.parser_selection.parser, ParserKind::Simple);
+    assert!(discarded.byte_offset > accepted.byte_offset);
+
+    admit_tail_start(
+        &state,
+        &path,
+        &TailSessionLease::Ordinary(epoch),
+        accepted.ordinary_tail_seed.as_deref(),
+        |launch| {
+            let TailLaunch::Ordinary(start, _) = launch else {
+                panic!("the accepted parse belongs to an ordinary watcher");
+            };
+            assert_eq!(start.parser_selection.parser, ParserKind::CompanyPortal);
+            assert_eq!(start.file_identity, old_identity);
+            assert_eq!(start.byte_offset, accepted.byte_offset);
+            assert_eq!(start.next_id, accepted_last_id + 1);
+            assert_eq!(start.next_line, accepted.total_lines + 1);
+            assert_eq!(
+                start.initial_logical_record.unwrap().entry_id_for_test(),
+                accepted_last_id
+            );
+            Ok(tail::TailSession::controlled().0)
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn ordinary_tail_seed_round_trips_native_identifiers_and_binds_the_path() {
+    let (_state, _dir, path, encoded) = portal_state();
+    let mut start = OrdinaryTailSeed::decode_for_path(&encoded, &path).unwrap();
+    start.file_identity = Some(
+        serde_json::from_value(serde_json::json!({
+            "volume": u64::MAX,
+            "index": 9_007_199_254_740_993u64
+        }))
+        .unwrap(),
+    );
+    let expected_identity = start.file_identity;
+    let seed = OrdinaryTailSeed {
+        path: path.clone(),
+        start,
+    }
+    .encode()
+    .unwrap();
+    let wire = serde_json::to_string(&seed).unwrap();
+    let returned = serde_json::from_str::<String>(&wire).unwrap();
+    let restored = OrdinaryTailSeed::decode_for_path(&returned, &path).unwrap();
+    assert_eq!(restored.file_identity, expected_identity);
+    assert!(OrdinaryTailSeed::decode_for_path(&returned, &path.with_extension("other")).is_err());
+}
+
+#[test]
+fn ordinary_renderer_reload_allocates_a_new_epoch_for_the_same_path() {
+    let (state, _dir, path, seed) = portal_state();
+    let previous_epoch = state.allocate_tail_watch_epoch().unwrap();
+    let previous = start_controlled(&state, &path, previous_epoch, &seed);
+
+    let replacement_epoch = state.allocate_tail_watch_epoch().unwrap();
     assert!(replacement_epoch > previous_epoch);
-    let replacement = start_controlled(&state, &path, replacement_epoch);
+    let replacement = start_controlled(&state, &path, replacement_epoch, &seed);
     assert!(previous.load(Ordering::Relaxed));
 
     control_tail(
@@ -97,8 +149,8 @@ fn ordinary_renderer_reload_allocates_a_new_epoch_for_the_same_path() {
 
 #[test]
 fn ordinary_cancellation_fences_late_starts_and_preserves_exact_cleanup() {
-    let (state, _dir, path, _, _, _) = portal_state();
-    let earlier = start_controlled(&state, &path, 4);
+    let (state, _dir, path, seed) = portal_state();
+    let earlier = start_controlled(&state, &path, 4, &seed);
     control_tail(
         &state,
         &path,
@@ -112,9 +164,7 @@ fn ordinary_cancellation_fences_late_starts_and_preserves_exact_cleanup() {
             &state,
             &path,
             &TailSessionLease::Ordinary(epoch),
-            0,
-            0,
-            1,
+            Some(&seed),
             |_| panic!("cancelled or stale epoch must not launch"),
         )
         .unwrap();
@@ -128,7 +178,7 @@ fn ordinary_cancellation_fences_late_starts_and_preserves_exact_cleanup() {
     .unwrap();
     assert!(earlier.load(Ordering::Relaxed));
 
-    let replacement = start_controlled(&state, &path, 7);
+    let replacement = start_controlled(&state, &path, 7, &seed);
     for epoch in [4, 6] {
         control_tail(
             &state,
@@ -151,9 +201,9 @@ fn ordinary_cancellation_fences_late_starts_and_preserves_exact_cleanup() {
 
 #[test]
 fn retired_controls_cannot_pause_or_resume_the_replacement() {
-    let (state, _dir, path, _, _, _) = portal_state();
-    start_controlled(&state, &path, 4);
-    start_controlled(&state, &path, 5);
+    let (state, _dir, path, seed) = portal_state();
+    start_controlled(&state, &path, 4, &seed);
+    start_controlled(&state, &path, 5, &seed);
     let paused = || {
         state.tail_sessions.lock().unwrap()[&path]
             .active
@@ -174,18 +224,15 @@ fn retired_controls_cannot_pause_or_resume_the_replacement() {
 }
 
 #[test]
-fn ordinary_stale_start_cannot_consume_the_current_continuation() {
-    let (state, _dir, path, offset, next_id, next_line) = portal_state();
-    // Starting at another offset leaves the initial seed available on the file.
-    let previous = start_controlled(&state, &path, 8);
+fn ordinary_accepted_seed_keeps_its_initial_continuation_on_restart() {
+    let (state, _dir, path, seed) = portal_state();
+    let previous = start_controlled(&state, &path, 8, &seed);
     for epoch in [7, 8] {
         admit_tail_start(
             &state,
             &path,
             &TailSessionLease::Ordinary(epoch),
-            offset,
-            next_id,
-            next_line,
+            Some(&seed),
             |_| panic!("stale or duplicate lease must not consume the seed"),
         )
         .unwrap();
@@ -195,9 +242,7 @@ fn ordinary_stale_start_cannot_consume_the_current_continuation() {
         &state,
         &path,
         &TailSessionLease::Ordinary(9),
-        offset,
-        next_id,
-        next_line,
+        Some(&seed),
         |plan| {
             let TailLaunch::Ordinary(start, 9) = plan else {
                 panic!("expected ordinary epoch 9");

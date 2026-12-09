@@ -26,7 +26,6 @@ import { getBaseName } from "../lib/file-paths";
 import { buildGuidNameMap, mergeGuidNameMap } from "../lib/guid-name-map";
 import {
   type MergedTabState,
-  type MergedSourceTail,
   type CorrelatedEntry,
   assignFileColors,
   buildMergeCacheKey,
@@ -680,8 +679,9 @@ interface LogState {
   findRegexError: string | null;
   findMatchIds: number[];
   findCurrentIndex: number;
-  /** Byte offset in the file after initial parse — used to start tailing */
+  /** Byte offset reached by the accepted file parse. */
   byteOffset: number;
+  ordinaryTailSeed?: string;
   /** Which columns to show — derived from detected parser, not a user preference. */
   activeColumns: ColumnId[];
   /** Folder loading progress (0–1) while progressive loading is active, null otherwise. */
@@ -711,14 +711,14 @@ interface LogState {
   beginOrdinaryWatches: (watches: ReadonlyMap<string, number>) => void;
   endOrdinaryWatches: (watches: ReadonlyMap<string, number>) => void;
   registerFirewallSource: (snapshot: ParseResult) => void;
-  beginFirewallWatch: (filePath: string) => FirewallControlToken | undefined;
+  beginFirewallWatch: (filePath: string, epoch: number) => FirewallControlToken | undefined;
   endFirewallWatch: (filePath: string, token: FirewallControlToken) => void;
   applyFirewallTail: (payload: TailPayload) => void;
 
   hasActiveSource: () => boolean;
   canRefreshSource: () => boolean;
   hasFindSession: () => boolean;
-  setEntries: (entries: LogEntry[]) => void;
+  setEntries: (entries: LogEntry[], ordinaryTailSeed?: string) => void;
   appendEntries: (entries: LogEntry[]) => void;
   /** Append a validated bounded suffix to an incomplete rendered record. */
   amendEntry: (amendment: TailEntryAmendment) => void;
@@ -915,12 +915,12 @@ export const useLogStore = create<LogState>((set, get) => ({
     else delete sources[snapshot.filePath];
     return { firewallSources: sources };
   }),
-  beginFirewallWatch: (filePath) => {
+  beginFirewallWatch: (filePath, epoch) => {
     let token: FirewallControlToken | undefined;
     set(state => {
       const source = state.firewallSources[filePath];
-      if (!source || source.watchEpoch >= Number.MAX_SAFE_INTEGER) return state;
-      token = { sourceSessionId: source.sessionId, watchEpoch: source.watchEpoch + 1 };
+      if (!source || !Number.isSafeInteger(epoch) || epoch <= source.watchEpoch) return state;
+      token = { sourceSessionId: source.sessionId, watchEpoch: epoch };
       return { firewallSources: { ...state.firewallSources, [filePath]: { ...source, watchEpoch: token.watchEpoch, active: true } } };
     });
     return token;
@@ -1035,9 +1035,10 @@ export const useLogStore = create<LogState>((set, get) => ({
     return !state.isLoading && hasSourceContext(state.activeSource, state.openFilePath);
   },
   hasFindSession: () => get().findQuery.trim().length > 0 && get().findMatchIds.length > 0,
-  setEntries: (entries) => {
+  setEntries: (entries, ordinaryTailSeed) => {
     set((state) => ({
       ...retireOrdinaryWatches(state),
+      ordinaryTailSeed,
       entries,
       guidNameMap: buildGuidNameMap(entries),
       selectedId:
@@ -1380,6 +1381,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       aggregateFiles: [],
       activeColumns: DEFAULT_COLUMNS,
       byteOffset: 0,
+      ordinaryTailSeed: undefined,
       guidNameMap: {},
       mergedTabState: null,
       correlatedEntries: [],
@@ -1415,6 +1417,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         message: "Ready",
       },
       byteOffset: 0,
+      ordinaryTailSeed: undefined,
       folderLoadProgress: null,
       folderLoadRequestId: null,
       folderLoadCurrentFile: null,
@@ -1453,10 +1456,8 @@ export const useLogStore = create<LogState>((set, get) => ({
   createMergedTab: (sourceFilePaths) => {
     const entriesByFile: Record<string, LogEntry[]> = {};
     const entryCounts: Record<string, number> = {};
-    const sourceTails: Record<string, MergedSourceTail> = {};
+    const sourceTails: Record<string, string> = {};
     const tailCursors: Record<string, number> = {};
-    const { firewallSources } = get();
-
     for (const fp of sourceFilePaths) {
       const snapshot = getCachedTabSnapshot(fp);
       if (snapshot) {
@@ -1465,14 +1466,8 @@ export const useLogStore = create<LogState>((set, get) => ({
         // Firewall sources reconcile rows through their own session-owned
         // path, which does not know about merged tabs, so they stay a
         // snapshot here rather than being tailed.
-        if (firewallSources[fp]) continue;
-        const lastEntry = snapshot.entries[snapshot.entries.length - 1];
-        sourceTails[fp] = {
-          formatDetected: snapshot.formatDetected ?? "Plain",
-          byteOffset: snapshot.byteOffset,
-          totalLines: snapshot.totalLines,
-          nextRecordId: lastEntry ? lastEntry.id + 1 : 0,
-        };
+        if (snapshot.ordinaryTailSeed === undefined) continue;
+        sourceTails[fp] = snapshot.ordinaryTailSeed;
         tailCursors[fp] = snapshot.totalLines;
       }
     }

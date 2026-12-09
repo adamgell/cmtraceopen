@@ -1,4 +1,4 @@
-import type { LogEntry, LogFormat } from "../types/log";
+import type { LogEntry } from "../types/log";
 import { themeSeverityPalettes } from "./themes/palettes";
 
 /** Default merge palette (light theme). Consumers should prefer the per-theme
@@ -16,20 +16,13 @@ export interface MergedTabState {
    * when the merged tab was created. Fixed for the life of the merged tab so
    * the watcher does not restart (and re-read lines) on every tail batch.
    */
-  sourceTails?: Record<string, MergedSourceTail>;
+  sourceTails?: Record<string, string>;
   /**
    * Highest physical line merged from each tailed source. A watcher restart
    * re-reads from the `sourceTails` offset, so lines at or below this cursor
    * are replays and are dropped. A truncation/rotation reset restarts it.
    */
   tailCursors?: Record<string, number>;
-}
-
-export interface MergedSourceTail {
-  formatDetected: LogFormat;
-  byteOffset: number;
-  totalLines: number;
-  nextRecordId: number;
 }
 
 export interface CorrelatedEntry {

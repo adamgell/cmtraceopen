@@ -24,7 +24,7 @@ const MAX_PENDING_LOGICAL_RECORD_BYTES: usize = 1024 * 1024;
 
 /// Minimal initial-parse state needed to continue the final Company Portal
 /// logical record without retaining or rereading the source file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct InitialLogicalRecord {
     entry_id: u64,
     entry_line_number: u32,
@@ -1526,6 +1526,7 @@ impl TailSession {
 ///
 /// These travel together: they all describe the state the initial parse reached,
 /// including the identity of the file whose bytes produced `byte_offset`.
+#[derive(Serialize, serde::Deserialize)]
 pub struct TailStart {
     pub byte_offset: u64,
     pub parser_selection: ResolvedParser,
@@ -1533,6 +1534,41 @@ pub struct TailStart {
     pub next_line: u32,
     pub initial_logical_record: Option<InitialLogicalRecord>,
     pub file_identity: Option<FileIdentity>,
+}
+
+/// The viewer returns this payload as a string so native file IDs and offsets
+/// never pass through JavaScript numbers.
+#[derive(Serialize, serde::Deserialize)]
+pub(crate) struct OrdinaryTailSeed {
+    pub(crate) path: PathBuf,
+    pub(crate) start: TailStart,
+}
+
+impl OrdinaryTailSeed {
+    pub(crate) fn encode(&self) -> Result<String, crate::error::AppError> {
+        serde_json::to_string(self)
+            .map_err(|error| crate::error::AppError::State(error.to_string()))
+    }
+
+    pub(crate) fn decode_for_path(
+        encoded: &str,
+        path: &Path,
+    ) -> Result<TailStart, crate::error::AppError> {
+        let seed = serde_json::from_str::<Self>(encoded).map_err(|_| {
+            crate::error::AppError::InvalidInput("Invalid ordinary tail seed".into())
+        })?;
+        if seed.path != path
+            || matches!(
+                seed.start.parser_selection.parser,
+                ParserKind::WindowsFirewall | ParserKind::Registry
+            )
+        {
+            return Err(crate::error::AppError::InvalidInput(
+                "Ordinary tail seed does not match the source".into(),
+            ));
+        }
+        Ok(seed.start)
+    }
 }
 
 pub fn start_tail_session<F>(

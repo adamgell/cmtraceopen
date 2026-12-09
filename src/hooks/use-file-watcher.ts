@@ -1,37 +1,35 @@
-import type { LogFormat } from "../types/log";
 import { sameFirewallControl } from "../stores/firewall-state";
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getTailSourceOpenMode, useLogStore } from "../stores/log-store";
 import {
-  allocateOrdinaryWatchEpoch,
-  startTail, stopTail, pauseTail, resumeTail, type TailWatchControl,
+  allocateTailWatchEpoch,
+  startTail, stopTail, pauseTail, resumeTail, type TailWatchControl, type TailWatchStart,
 } from "../lib/commands";
 import { parseTailPayload } from "../lib/tail-payload-validation";
 
-function currentWatchControl(path: string): TailWatchControl | undefined {
+function currentWatchControl(path: string, expectsOrdinary: boolean): TailWatchControl | undefined {
   const state = useLogStore.getState();
+  const epoch = state.ordinaryWatchEpochs.get(path);
+  if (expectsOrdinary || epoch !== undefined) return epoch;
   const source = state.firewallSources[path];
-  if (!source) return state.ordinaryWatchEpochs.get(path);
-  return source.active
+  return source?.active
     ? { sourceSessionId: source.sessionId, watchEpoch: source.watchEpoch }
     : undefined;
 }
 
 interface SourceWatch {
   path: string;
-  format: LogFormat;
-  offset: number;
-  nextId: number;
-  nextLine: number;
+  ordinaryTailSeed?: string;
 }
 
-function launchSourceWatch({ path, format, offset, nextId, nextLine }: SourceWatch, control: TailWatchControl) {
-  startTail(path, format, offset, nextId, nextLine, control).then(async () => {
+function launchSourceWatch(path: string, start: TailWatchStart) {
+  const control = "ordinaryWatchEpoch" in start ? start.ordinaryWatchEpoch : start.firewallControl;
+  startTail(path, start).then(async () => {
     const current = useLogStore.getState();
     const firewall = current.firewallSources[path];
     const stillActive = typeof control === "number"
-      ? !firewall && current.ordinaryWatchEpochs.get(path) === control
+      ? current.ordinaryWatchEpochs.get(path) === control
       : firewall?.active && sameFirewallControl(firewall, control);
     if (!stillActive) return;
     // The first pause may arrive before the native worker is ready.
@@ -41,7 +39,8 @@ function launchSourceWatch({ path, format, offset, nextId, nextLine }: SourceWat
 
 function startSourceWatches(watches: SourceWatch[], generation: number): () => void {
   const firewallWatches = new Map<string, Exclude<TailWatchControl, number>>();
-  const ordinarySources: SourceWatch[] = [];
+  const ordinarySources = new Map<string, string>();
+  const firewallSourceIds = new Map<string, string>();
   let ordinaryWatches: ReadonlyMap<string, number> = new Map();
   let disposed = false;
   const isCurrent = () =>
@@ -52,27 +51,35 @@ function startSourceWatches(watches: SourceWatch[], generation: number): () => v
 
   for (const watch of watches) {
     if (!isCurrent()) break;
-    const state = useLogStore.getState();
-    if (!state.firewallSources[watch.path]) {
-      ordinarySources.push(watch);
+    if (watch.ordinaryTailSeed !== undefined) {
+      ordinarySources.set(watch.path, watch.ordinaryTailSeed);
       continue;
     }
-    const control = state.beginFirewallWatch(watch.path);
-    if (control === undefined) continue;
-    firewallWatches.set(watch.path, control);
-    if (isCurrent()) launchSourceWatch(watch, control);
+    const sessionId = useLogStore.getState().firewallSources[watch.path]?.sessionId;
+    if (sessionId !== undefined) firewallSourceIds.set(watch.path, sessionId);
   }
 
-  if (ordinarySources.length > 0 && isCurrent()) {
+  if ((ordinarySources.size > 0 || firewallSourceIds.size > 0) && isCurrent()) {
     // Native IDs survive WebView reloads. Each source in this view shares
     // an epoch and is still addressed by its own path.
-    allocateOrdinaryWatchEpoch().then(epoch => {
+    allocateTailWatchEpoch().then(epoch => {
       if (!isCurrent()) return;
-      ordinaryWatches = new Map(ordinarySources.map(({ path }) => [path, epoch]));
-      useLogStore.getState().beginOrdinaryWatches(ordinaryWatches);
-      for (const watch of ordinarySources) {
+      ordinaryWatches = new Map(Array.from(ordinarySources.keys(), path => [path, epoch]));
+      if (ordinaryWatches.size > 0) useLogStore.getState().beginOrdinaryWatches(ordinaryWatches);
+      for (const [path, ordinaryTailSeed] of ordinarySources) {
         if (!isCurrent()) break;
-        if (currentWatchControl(watch.path) === epoch) launchSourceWatch(watch, epoch);
+        if (currentWatchControl(path, true) === epoch) {
+          launchSourceWatch(path, { ordinaryWatchEpoch: epoch, ordinaryTailSeed });
+        }
+      }
+      for (const [path, sessionId] of firewallSourceIds) {
+        if (!isCurrent()) break;
+        const state = useLogStore.getState();
+        if (state.firewallSources[path]?.sessionId !== sessionId) continue;
+        const control = state.beginFirewallWatch(path, epoch);
+        if (control === undefined) continue;
+        firewallWatches.set(path, control);
+        if (isCurrent()) launchSourceWatch(path, { firewallControl: control });
       }
     }).catch(err => console.error("Failed to allocate tail watcher epoch:", err));
   }
@@ -120,9 +127,18 @@ export function useFileWatcher() {
   const resetMergedEntries = useLogStore((s) => s.resetMergedEntries);
   const setParserSelection = useLogStore((s) => s.setParserSelection);
   const setTotalLines = useLogStore((s) => s.setTotalLines);
-  const firewallSessionKey = useLogStore(s => getTailSourceOpenMode(s) === "aggregate-folder"
-    ? JSON.stringify(s.aggregateFiles.map(file => [file.filePath, s.firewallSources[file.filePath]?.sessionId]))
-    : s.firewallSources[s.openFilePath ?? ""]?.sessionId ?? "");
+  const firewallSessionKey = useLogStore(s => {
+    const mode = getTailSourceOpenMode(s);
+    if (mode === "aggregate-folder") {
+      return JSON.stringify(s.aggregateFiles.map(file => [
+        file.filePath,
+        file.ordinaryTailSeed === undefined ? s.firewallSources[file.filePath]?.sessionId : undefined,
+      ]));
+    }
+    return mode === "single-file" && s.ordinaryTailSeed === undefined
+      ? s.firewallSources[s.openFilePath ?? ""]?.sessionId ?? ""
+      : "";
+  });
   const aggregateTailKey = JSON.stringify(
     aggregateFiles.map(({ filePath, byteOffset }) => [filePath, byteOffset]),
   );
@@ -136,13 +152,9 @@ export function useFileWatcher() {
     ) return;
 
     if (sourceOpenMode === "aggregate-folder") {
-      const tailFormat = live.formatDetected ?? "Plain";
       return startSourceWatches(live.aggregateFiles.map(file => ({
         path: file.filePath,
-        format: tailFormat,
-        offset: file.byteOffset,
-        nextId: 0,
-        nextLine: file.totalLines + 1,
+        ordinaryTailSeed: file.ordinaryTailSeed,
       })), aggregateTailGeneration);
     }
 
@@ -151,13 +163,10 @@ export function useFileWatcher() {
       // off. `sourceTails` is fixed when the merged tab is created, so tail
       // batches do not restart these watches.
       if (!mergedSourceTails || live.mergedTabState?.sourceTails !== mergedSourceTails) return;
-      return startSourceWatches(Object.entries(mergedSourceTails).map(([path, tail]) => ({
-        path,
-        format: tail.formatDetected,
-        offset: tail.byteOffset,
-        nextId: tail.nextRecordId,
-        nextLine: tail.totalLines + 1,
-      })), aggregateTailGeneration);
+      return startSourceWatches(
+        Object.entries(mergedSourceTails).map(([path, ordinaryTailSeed]) => ({ path, ordinaryTailSeed })),
+        aggregateTailGeneration,
+      );
     }
 
     // Only a single-file view owns `openFilePath`'s tail. Closing a merged
@@ -171,15 +180,8 @@ export function useFileWatcher() {
       live.parserSelection?.parser === "registry"
     ) return;
 
-    const { byteOffset, totalLines, entries: currentEntries } = live;
-    const nextId =
-      currentEntries.length > 0
-        ? currentEntries[currentEntries.length - 1].id + 1
-        : 0;
-    const nextLine = totalLines + 1;
-
     return startSourceWatches([{
-      path: openFilePath, format: formatDetected, offset: byteOffset, nextId, nextLine,
+      path: openFilePath, ordinaryTailSeed: live.ordinaryTailSeed,
     }], aggregateTailGeneration);
   }, [aggregateTailGeneration, aggregateTailKey, firewallSessionKey, formatDetected, mergedSourceTails, openFilePath, sourceOpenMode]);
 
@@ -192,7 +194,7 @@ export function useFileWatcher() {
 
       for (const file of aggregateFiles) {
         const action = isPaused ? pauseTail : resumeTail;
-        const control = currentWatchControl(file.filePath);
+        const control = currentWatchControl(file.filePath, file.ordinaryTailSeed !== undefined);
         if (control === undefined) continue;
         action(file.filePath, control).catch((err) =>
           console.error(`Failed to ${isPaused ? "pause" : "resume"} aggregate tail:`, err)
@@ -204,7 +206,7 @@ export function useFileWatcher() {
     if (sourceOpenMode === "merged") {
       for (const path of Object.keys(mergedSourceTails ?? {})) {
         const action = isPaused ? pauseTail : resumeTail;
-        const control = currentWatchControl(path);
+        const control = currentWatchControl(path, true);
         if (control === undefined) continue;
         action(path, control).catch((err) =>
           console.error(`Failed to ${isPaused ? "pause" : "resume"} merged tail:`, err)
@@ -215,7 +217,7 @@ export function useFileWatcher() {
 
     if (sourceOpenMode !== "single-file" || !openFilePath) return;
 
-    const control = currentWatchControl(openFilePath);
+    const control = currentWatchControl(openFilePath, useLogStore.getState().ordinaryTailSeed !== undefined);
     if (control === undefined) return;
     (isPaused ? pauseTail : resumeTail)(openFilePath, control).catch((err) =>
       console.error("Failed to toggle tail pause:", err)
@@ -243,11 +245,13 @@ export function useFileWatcher() {
       const mode = getTailSourceOpenMode(state);
       // Merged tabs do not tail firewall sources (see createMergedTab). A late
       // firewall event must not reconcile its rows into the merged view.
-      if (mode === "merged" && (payload.firewallControl || state.firewallSources[filePath])) {
-        return;
-      }
-      if (payload.firewallControl || state.firewallSources[filePath]) {
-        state.applyFirewallTail(payload);
+      if (payload.firewallControl) {
+        const expectsOrdinary = mode === "aggregate-folder"
+          ? state.aggregateFiles.some(file => file.filePath === filePath && file.ordinaryTailSeed !== undefined)
+          : filePath === state.openFilePath && state.ordinaryTailSeed !== undefined;
+        if (mode !== "merged" && !expectsOrdinary && !state.ordinaryWatchEpochs.has(filePath)) {
+          state.applyFirewallTail(payload);
+        }
         return;
       }
 
