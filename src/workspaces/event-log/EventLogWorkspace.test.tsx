@@ -253,19 +253,21 @@ describe("event-viewer shared font metrics", () => {
     const treegrid = grouped.getByRole("treegrid", {
       name: "Event log timeline - 1 records",
     });
-    expect(treegrid).toHaveAttribute("aria-rowcount", "2");
+    expect(treegrid).toHaveAttribute("aria-rowcount", "3");
     expect(treegrid).toHaveAttribute("aria-colcount", String(columnCount));
 
-    const [groupRow, recordRow] = grouped.getAllByRole("row");
+    const [headerRow, groupRow, recordRow] = within(treegrid).getAllByRole("row");
+    expect(headerRow).toHaveAttribute("aria-rowindex", "1");
+    expect(within(headerRow).getByRole("columnheader", { name: "Event Time" })).toBeVisible();
     const [groupCell] = within(groupRow).getAllByRole("gridcell");
     const recordCells = within(recordRow).getAllByRole("gridcell");
-    expect(groupRow).toHaveAttribute("aria-rowindex", "1");
+    expect(groupRow).toHaveAttribute("aria-rowindex", "2");
     expect(groupRow).toHaveAttribute("aria-level", "1");
     expect(groupRow).toHaveAttribute("aria-expanded", "true");
     expect(groupRow.firstElementChild).toBe(groupCell);
     expect(groupCell).toHaveAttribute("aria-colindex", "1");
     expect(groupCell).toHaveAttribute("aria-colspan", String(columnCount));
-    expect(recordRow).toHaveAttribute("aria-rowindex", "2");
+    expect(recordRow).toHaveAttribute("aria-rowindex", "3");
     expect(recordRow).toHaveAttribute("aria-level", "2");
     expect(recordRow).toHaveAttribute("aria-selected", "true");
     expect(recordCells).toHaveLength(columnCount);
@@ -279,7 +281,7 @@ describe("event-viewer shared font metrics", () => {
 
     fireEvent.click(groupRow);
     expect(groupRow).toHaveAttribute("aria-expanded", "false");
-    expect(treegrid).toHaveAttribute("aria-rowcount", "1");
+    expect(treegrid).toHaveAttribute("aria-rowcount", "2");
     grouped.unmount();
 
     useEvtxStore.setState({ groupBy: [], selectedRecordId: RECORD.id });
@@ -287,11 +289,13 @@ describe("event-viewer shared font metrics", () => {
     const grid = flat.getByRole("grid", {
       name: "Event log timeline - 1 records",
     });
-    const flatRow = flat.getByRole("row");
+    const [flatHeader, flatRow] = within(grid).getAllByRole("row");
     const flatCells = within(flatRow).getAllByRole("gridcell");
-    expect(grid).toHaveAttribute("aria-rowcount", "1");
+    expect(grid).toHaveAttribute("aria-rowcount", "2");
     expect(grid).toHaveAttribute("aria-colcount", String(columnCount));
-    expect(flatRow).toHaveAttribute("aria-rowindex", "1");
+    expect(flatHeader).toHaveAttribute("aria-rowindex", "1");
+    expect(within(flatHeader).getByRole("columnheader", { name: "Event Time" })).toBeVisible();
+    expect(flatRow).toHaveAttribute("aria-rowindex", "2");
     expect(flatRow).toHaveAttribute("aria-selected", "true");
     expect(flatRow).not.toHaveAttribute("aria-level");
     expect(flatCells).toHaveLength(columnCount);
@@ -349,7 +353,7 @@ describe("event-viewer shared font metrics", () => {
     )}px`;
 
     const view = render(<EvtxTimeline />);
-    const [groupRow, recordRow] = view.getAllByRole("row");
+    const [groupRow, recordRow] = within(view.getByRole("rowgroup")).getAllByRole("row");
     expect(groupRow).toHaveAttribute("aria-expanded");
     expect(groupRow.style.minWidth).toBe(minWidth);
     expect(recordRow.style.minWidth).toBe(minWidth);
@@ -440,7 +444,7 @@ describe("event-viewer shared font metrics", () => {
     );
     filter.unmount();
     const timeline = render(<EvtxTimeline />);
-    const [groupRow, recordRow] = screen.getAllByRole("row");
+    const [groupRow, recordRow] = within(timeline.getByRole("rowgroup")).getAllByRole("row");
     expect(recordRow.style.fontSize).toBe(`${smallList.fontSize}px`);
     expect(recordRow.style.lineHeight).toBe(`${smallList.rowLineHeight}px`);
     expect(virtualizerState.measured).toContain(recordRow);
@@ -507,7 +511,7 @@ describe("event-viewer shared font metrics", () => {
     virtualizerState.measured.length = 0;
     virtualizerState.items.length = 0;
     const timelineLarge = render(<EvtxTimeline />);
-    const [, recordRowLarge] = screen.getAllByRole("row");
+    const [groupRowLarge, recordRowLarge] = within(timelineLarge.getByRole("rowgroup")).getAllByRole("row");
     expect(recordRowLarge.style.lineHeight).toBe(`${largeList.rowLineHeight}px`);
     expect(virtualizerState.measured).toContain(recordRowLarge);
     expect(virtualizerState.items[1]).toMatchObject({
@@ -515,7 +519,6 @@ describe("event-viewer shared font metrics", () => {
       size: largeList.rowHeight,
       start: largeList.rowHeight,
     });
-    const groupRowLarge = screen.getAllByRole("row")[0];
     expect(virtualizerState.totalSize).toBe(
       largeList.rowHeight * 2
     );
@@ -632,41 +635,32 @@ describe("event-viewer shared font metrics", () => {
       largeList.rowHeight * 3,
     );
   });
-  it("mounts the column header above the grid, sized from the same metrics and outside the row count", () => {
+  it("mounts the column header as the first grid row, sized from the same metrics", () => {
     seedEventLog();
     useEvtxStore.setState({ groupBy: [], sortField: "time", sortDirection: "desc" });
     setListFontSize(MIN_LOG_LIST_FONT_SIZE);
 
     const timeline = render(<EvtxTimeline />);
-    const header = timeline.container.querySelector<HTMLElement>("[data-evtx-table-header]");
     const grid = timeline.getByRole("grid");
-    expect(header).not.toBeNull();
-    expect(header!.compareDocumentPosition(grid) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(header).not.toContainElement(grid);
-    // Presentational: it adds no row, so the grid still counts records only.
-    expect(header).toHaveAttribute("aria-hidden", "true");
-    expect(grid).toHaveAttribute("aria-rowcount", "1");
-    expect(timeline.getAllByRole("row")).toHaveLength(1);
-    expect(header!.style.height).toBe(
+    const [header] = within(grid).getAllByRole("row");
+    const timeHeader = within(header).getByRole("columnheader", { name: "Event Time" });
+    expect(header).toHaveAttribute("aria-rowindex", "1");
+    expect(grid).toHaveAttribute("aria-rowcount", "2");
+    expect(within(grid).getAllByRole("row")).toHaveLength(2);
+    expect(timeHeader).toHaveAttribute("aria-sort", "descending");
+    expect(header.style.height).toBe(
       `${getLogListMetrics(MIN_LOG_LIST_FONT_SIZE).headerLineHeight + 2}px`
     );
 
     setListFontSize(MAX_LOG_LIST_FONT_SIZE);
-    expect(header!.style.height).toBe(
+    expect(header.style.height).toBe(
       `${getLogListMetrics(MAX_LOG_LIST_FONT_SIZE).headerLineHeight + 2}px`
     );
 
-    expect(header!.querySelector("[data-evtx-sort-direction]")).toHaveAttribute(
-      "data-evtx-sort-direction",
-      "desc"
-    );
     act(() => {
       useEvtxStore.setState({ sortDirection: "asc" });
     });
-    expect(header!.querySelector("[data-evtx-sort-direction]")).toHaveAttribute(
-      "data-evtx-sort-direction",
-      "asc"
-    );
+    expect(timeHeader).toHaveAttribute("aria-sort", "ascending");
     timeline.unmount();
   });
   it("keeps the header over its columns when the grid scrolls sideways", () => {
@@ -675,15 +669,15 @@ describe("event-viewer shared font metrics", () => {
 
     const timeline = render(<EvtxTimeline />);
     const header = timeline.container.querySelector<HTMLElement>("[data-evtx-table-header]")!;
-    const grid = timeline.getByRole("grid");
+    const scroller = timeline.getByRole("rowgroup");
     expect(header.scrollLeft).toBe(0);
 
-    grid.scrollLeft = 120;
-    fireEvent.scroll(grid);
+    scroller.scrollLeft = 120;
+    fireEvent.scroll(scroller);
     expect(header.scrollLeft).toBe(120);
 
-    grid.scrollLeft = 0;
-    fireEvent.scroll(grid);
+    scroller.scrollLeft = 0;
+    fireEvent.scroll(scroller);
     expect(header.scrollLeft).toBe(0);
     timeline.unmount();
   });
@@ -718,10 +712,11 @@ describe("event-viewer shared font metrics", () => {
     });
     const rows = recordGridRows(timeline.container);
 
-    expect(grid).toHaveAttribute("aria-rowcount", "100000");
+    expect(grid).toHaveAttribute("aria-rowcount", "100001");
     expect(rows).toHaveLength(20);
     expect(virtualizerState.items).toHaveLength(20);
     expect(rows[0]).toHaveAttribute("data-index", "0");
+    expect(rows[0]).toHaveAttribute("aria-rowindex", "2");
 
     fireEvent.keyDown(rows[0], { key: "End" });
 
@@ -769,7 +764,7 @@ describe("event-viewer shared font metrics", () => {
     setListFontSize(MIN_LOG_LIST_FONT_SIZE);
 
     const timeline = render(<EvtxTimeline />);
-    expect(timeline.getAllByRole("row")).toHaveLength(2);
+    expect(within(timeline.getByRole("rowgroup")).getAllByRole("row")).toHaveLength(2);
     expect(virtualizerState.measuredSizes.has(1)).toBe(true);
     const initialCacheResetCalls = virtualizerState.cacheResetCalls;
 
@@ -799,7 +794,7 @@ describe("event-viewer shared font metrics", () => {
     setListFontSize(MIN_LOG_LIST_FONT_SIZE);
 
     const timeline = render(<EvtxTimeline />);
-    const row = timeline.getByRole("row");
+    const row = within(timeline.getByRole("rowgroup")).getByRole("row");
     Object.defineProperty(row, "getBoundingClientRect", {
       configurable: true,
       value: () => ({ height: 5 }),

@@ -468,7 +468,7 @@ export const EvtxTimelineRow = memo(
         onClick={() => onSelect(isSelected ? null : record.id)}
         onFocus={onFocus}
         role="row"
-        aria-rowindex={dataIndex + 1}
+        aria-rowindex={dataIndex + 2}
         aria-level={grouped ? depth + 1 : undefined}
         aria-selected={isSelected}
         aria-description={ariaDescription}
@@ -720,13 +720,8 @@ export interface EvtxTimelineHeaderProps {
 
 /**
  * The column header (spec 8.7): `colorNeutralBackground3`, a `colorNeutralStroke1` bottom border,
- * 600 weight at the font size minus one. The time header carries the sort direction.
- *
- * Presentational and hidden from assistive technology, which is acceptable for this phase: every
- * gridcell already names its column ("Event Time: ..."), and a header row inside the grid would
- * shift every row's `aria-rowindex`. Sorting stays on the filter bar's Sort control, which is the
- * accessible one. A `columnheader` row in the grid, with `aria-sort` on the time header, is the
- * follow-up that replaces this.
+ * 600 weight at the font size minus one. The time header carries the sort direction,
+ * and the filter bar's Sort control changes it.
  */
 export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderProps>(
   function EvtxTimelineHeader(
@@ -741,10 +736,12 @@ export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderP
     ref
   ) {
     const SortChevron = sortDirection === "desc" ? ChevronDown12Regular : ChevronUp12Regular;
+    const timeSort = sortDirection === "asc" ? "ascending" : "descending";
     return (
       <div
         ref={ref}
-        aria-hidden="true"
+        role="row"
+        aria-rowindex={1}
         data-evtx-table-header="true"
         style={{
           display: "flex",
@@ -767,11 +764,16 @@ export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderP
           scrollbarGutter: "stable",
         }}
       >
-        {columns.map((column) => {
+        {columns.map((column, index) => {
           const centered = column.id === "level" || column.id === "links";
+          const sortedByTime = column.id === "timestamp" && sortField === "time";
           return (
             <div
               key={column.id}
+              role="columnheader"
+              aria-label={column.label}
+              aria-colindex={index + 1}
+              aria-sort={sortedByTime ? timeSort : undefined}
               data-evtx-header-cell={column.id}
               title={column.label}
               style={{
@@ -787,7 +789,7 @@ export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderP
               ) : (
                 <span style={{ minWidth: 0, ...TRUNCATE }}>{column.headerLabel ?? column.label}</span>
               )}
-              {column.id === "timestamp" && sortField === "time" && (
+              {sortedByTime && (
                 <SortChevron data-evtx-sort-direction={sortDirection} style={{ flex: "none" }} />
               )}
             </div>

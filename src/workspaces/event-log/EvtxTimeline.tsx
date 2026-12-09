@@ -398,22 +398,15 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
     );
   }
 
-  const grid = (
+  const scroller = (
     <div
       ref={parentRef}
-      // One tab stop, roving across the rows, and arrow-key navigation between them: the grid
-      // pattern. A treegrid adds the grouped rows' hierarchy and disclosure state.
-      role={groupBy.length > 0 ? "treegrid" : "grid"}
-      tabIndex={-1}
-      onKeyDown={handleKeyDown}
+      role="rowgroup"
       // The header sits outside the scroller, so it follows a sideways scroll by hand and stays
       // over its columns when the grid is narrower than they are.
       onScroll={(event) => {
         if (headerRef.current) headerRef.current.scrollLeft = event.currentTarget.scrollLeft;
       }}
-      aria-label={`Event log timeline - ${sortedRecords.length} records`}
-      aria-rowcount={rows.length}
-      aria-colcount={columns.length}
       style={{
         overflowY: "auto",
         // Fills what the header leaves, and reserves the gutter the header reserves too, so a
@@ -453,7 +446,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
                   ref={measureRow}
                   data-index={virtualRow.index}
                   role="row"
-                  aria-rowindex={virtualRow.index + 1}
+                  aria-rowindex={virtualRow.index + 2}
                   aria-level={row.depth + 1}
                   // Focusable and activated by keyboard. It was reachable only by pointer, so a
                   // keyboard user could not expand or collapse a group at all.
@@ -552,6 +545,14 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
 
   return (
     <div
+      // One tab stop roves across the data rows. The fixed header and the
+      // scrolling rows are part of the same grid for assistive technology.
+      role={groupBy.length > 0 ? "treegrid" : "grid"}
+      tabIndex={-1}
+      onKeyDown={handleKeyDown}
+      aria-label={`Event log timeline - ${sortedRecords.length} records`}
+      aria-rowcount={rows.length + 1}
+      aria-colcount={columns.length}
       style={{
         display: "flex",
         flexDirection: "column",
@@ -568,7 +569,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
         sortField={sortField}
         sortDirection={sortDirection}
       />
-      {grid}
+      {scroller}
     </div>
   );
 }

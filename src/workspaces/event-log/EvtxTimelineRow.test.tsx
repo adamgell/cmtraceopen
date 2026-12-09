@@ -135,7 +135,7 @@ describe("EvtxTimelineRow triage state", () => {
 
     const row = screen.getByRole("row");
     expect(row).toHaveAttribute("aria-selected", "true");
-    expect(row).toHaveAttribute("aria-rowindex", "1");
+    expect(row).toHaveAttribute("aria-rowindex", "2");
     expect(row).toHaveAttribute("data-marker-category", "investigate");
     expect(row).toHaveAttribute("data-evtx-visual-state", "selected");
     expect(row).toHaveAttribute(
@@ -1187,11 +1187,16 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
   const headerCell = (id: string) =>
     document.querySelector<HTMLElement>(`[data-evtx-header-cell="${id}"]`)!;
 
-  it("is hidden from assistive technology and adds no row to the grid", () => {
+  it("exposes the ordered column names in the first grid row", () => {
     renderHeader();
-    expect(header()).toHaveAttribute("aria-hidden", "true");
-    expect(screen.queryAllByRole("row")).toHaveLength(0);
-    expect(screen.queryAllByRole("columnheader")).toHaveLength(0);
+    expect(screen.getByRole("row")).toHaveAttribute("aria-rowindex", "1");
+    const columns = visibleColumns(defaultColumnConfig());
+    const cells = screen.getAllByRole("columnheader");
+    expect(cells).toHaveLength(columns.length);
+    cells.forEach((cell, index) => {
+      expect(cell).toHaveAccessibleName(columns[index].label);
+      expect(cell).toHaveAttribute("aria-colindex", String(index + 1));
+    });
   });
 
   it("is Background3 with a Stroke1 bottom border, 600 weight at the font size minus one", () => {
@@ -1260,7 +1265,7 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
     });
     renderHeader({ columnConfig: config });
     renderRow({ columnConfig: config, columns: visibleColumns(config), linkCount: 2 });
-    const rowStyle = styleOf(screen.getByRole("row"));
+    const rowStyle = styleOf(screen.getByRole("row", { selected: false }));
     // Same left inset (4 px slot + 12 px padding) and the same right padding.
     expect(parseFloat(styleOf(header()).paddingLeft)).toBe(parseFloat(rowStyle.paddingLeft));
     expect(styleOf(header()).paddingRight).toBe(rowStyle.paddingRight);
@@ -1277,6 +1282,10 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
 
   it("shows the sort direction on the time header when sorted by time", () => {
     const view = renderHeader({ sortField: "time", sortDirection: "desc" });
+    expect(screen.getByRole("columnheader", { name: "Event Time" })).toHaveAttribute(
+      "aria-sort",
+      "descending",
+    );
     expect(headerCell("timestamp").querySelector("[data-evtx-sort-direction]")).toHaveAttribute(
       "data-evtx-sort-direction",
       "desc",
@@ -1284,6 +1293,10 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
     const down = headerCell("timestamp").querySelector("svg")!.innerHTML;
     view.unmount();
     renderHeader({ sortField: "time", sortDirection: "asc" });
+    expect(screen.getByRole("columnheader", { name: "Event Time" })).toHaveAttribute(
+      "aria-sort",
+      "ascending",
+    );
     expect(headerCell("timestamp").querySelector("[data-evtx-sort-direction]")).toHaveAttribute(
       "data-evtx-sort-direction",
       "asc",
@@ -1296,6 +1309,7 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
     "shows no direction on the time header when sorted by %s",
     (sortField) => {
       renderHeader({ sortField });
+      expect(screen.getByRole("columnheader", { name: "Event Time" })).not.toHaveAttribute("aria-sort");
       expect(header().querySelector("[data-evtx-sort-direction]")).toBeNull();
     },
   );

@@ -237,8 +237,17 @@ test.describe("event-logs screenshots", () => {
     // The capture must show the table: its header and a record row, wholly inside the viewport.
     // A grid squeezed to a few pixels still passes toBeVisible, so check what is in frame.
     const grid = page.getByRole("grid", { name: timelineGridName });
-    await expect(page.locator("[data-evtx-table-header]")).toBeInViewport({ ratio: 1 });
-    await expect(grid.getByRole("row").first()).toBeInViewport({ ratio: 1 });
+    const header = grid.getByRole("row").first();
+    await expect(header).toHaveAttribute("aria-rowindex", "1");
+    await expect(header).toBeInViewport({ ratio: 1 });
+    await expect(header.getByRole("columnheader", { name: "Links" })).toBeVisible();
+    await expect(header.getByRole("columnheader", { name: "Event Time" })).toHaveAttribute(
+      "aria-sort",
+      "descending",
+    );
+    const firstRecord = grid.getByRole("rowgroup").getByRole("row").first();
+    await expect(firstRecord).toHaveAttribute("aria-rowindex", "2");
+    await expect(firstRecord).toBeInViewport({ ratio: 1 });
     await assertNoHostPaths(page);
     await page.screenshot({
       path: outPath("event-logs-table.png"),
@@ -248,6 +257,7 @@ test.describe("event-logs screenshots", () => {
 
   test("event-logs selected record", async ({ page }) => {
     const grid = page.getByRole("grid", { name: timelineGridName });
+    const scroller = grid.getByRole("rowgroup");
     // Newest first, the first Error record (MsiInstaller 11708) is below the fold of a virtualized
     // list, so scroll it into the rendered window before clicking. Its index comes from the
     // fixture and the row height from the page, so this does not depend on either row height or
@@ -259,14 +269,14 @@ test.describe("event-logs screenshots", () => {
       record.message.includes("Installation failed."),
     );
     expect(targetIndex, "the fixture holds the Installation failed. record").toBeGreaterThanOrEqual(0);
-    const rowHeight = await grid
+    const rowHeight = await scroller
       .getByRole("row")
       .first()
       .evaluate((el) => el.getBoundingClientRect().height);
-    await grid.evaluate((el, top) => {
+    await scroller.evaluate((el, top) => {
       el.scrollTop = top;
     }, targetIndex * rowHeight);
-    const row = grid
+    const row = scroller
       .getByRole("row")
       .filter({ hasText: "Installation failed." })
       .first();
@@ -293,7 +303,7 @@ test.describe("event-logs screenshots", () => {
 
     // Put the selected row, with a tinted neighbour above it, in the grid, and require that the
     // capture really shows the table: its header, and the selected row inside the viewport.
-    await grid.evaluate((el, top) => {
+    await scroller.evaluate((el, top) => {
       el.scrollTop = top;
     }, Math.max(0, targetIndex - 1) * rowHeight);
     const selectedRow = grid.locator('[role="row"][aria-selected="true"]');
@@ -319,6 +329,7 @@ test.describe("event-logs screenshots", () => {
     await page.setViewportSize({ width: 1440, height: 1500 });
     await page.getByPlaceholder("Quick filter...").fill("ion");
     const grid = page.getByRole("grid", { name: /^Event log timeline - \d+ records$/ });
+    const scroller = grid.getByRole("rowgroup");
     await expect(grid).not.toHaveAttribute("aria-label", timelineGridName);
 
     const settle = () =>
@@ -328,12 +339,12 @@ test.describe("event-logs screenshots", () => {
             requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
           ),
       );
-    const rowHeight = await grid
+    const rowHeight = await scroller
       .getByRole("row")
       .first()
       .evaluate((el) => el.getBoundingClientRect().height);
     const scrollTo = async (top: number) => {
-      await grid.evaluate((el, y) => {
+      await scroller.evaluate((el, y) => {
         el.scrollTop = y;
       }, top);
       await settle();
@@ -341,8 +352,8 @@ test.describe("event-logs screenshots", () => {
 
     // Page down until the Error row is rendered; its data-index is then its position in the
     // filtered list, whatever the filter kept.
-    const errorRow = grid.getByRole("row").filter({ hasText: "Installation failed." }).first();
-    const scrollHeight = await grid.evaluate((el) => el.scrollHeight);
+    const errorRow = scroller.getByRole("row").filter({ hasText: "Installation failed." }).first();
+    const scrollHeight = await scroller.evaluate((el) => el.scrollHeight);
     let found = false;
     for (let top = 0; top <= scrollHeight && !found; top += 10 * rowHeight) {
       await scrollTo(top);
@@ -355,8 +366,8 @@ test.describe("event-logs screenshots", () => {
     await expect(page.getByRole("region", { name: "Event log details" })).toBeVisible();
     await scrollTo(Math.max(0, errorIndex - 5) * rowHeight);
 
-    // The frame must hold every state it is meant to show, fully inside the grid.
-    const rows = await grid.evaluate((el) => {
+    // Count only record rows fully inside the scrolling body.
+    const rows = await scroller.evaluate((el) => {
       const box = el.getBoundingClientRect();
       return Array.from(el.querySelectorAll<HTMLElement>('[role="row"]'))
         .filter((row) => {
@@ -378,9 +389,7 @@ test.describe("event-logs screenshots", () => {
     expect(rows.some((row) => row.marks > 0), JSON.stringify(rows)).toBe(true);
 
     await assertNoHostPaths(page);
-    // The header and the grid are siblings inside the table's wrapper.
-    const table = page.locator("[data-evtx-table-header]").locator("xpath=..");
-    await table.screenshot({
+    await grid.screenshot({
       path: outPath("event-logs-table-states.png"),
       animations: "disabled",
     });
