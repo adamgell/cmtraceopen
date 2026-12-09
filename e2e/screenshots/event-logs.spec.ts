@@ -280,6 +280,48 @@ test.describe("event-logs screenshots", () => {
     });
   });
 
+  test("event-logs histogram resizes both applied edges", async ({ page }) => {
+    const plot = page.getByRole("slider", { name: "Time range" });
+    const bounds = async () => {
+      const box = await plot.boundingBox();
+      if (box === null) throw new Error("The histogram plot is not visible");
+      return box;
+    };
+    const wash = plot.locator('[data-evtx-layer="wash"]');
+    const location = (side: "start" | "end") =>
+      plot.locator(`[data-evtx-edge="${side}"]`).evaluate((el) => parseFloat((el as HTMLElement).style.left));
+
+    const initial = await bounds();
+    const count = await plot.locator("[data-evtx-bucket]").count();
+    const width = initial.width / count;
+    const y = initial.y + initial.height / 2;
+    await page.mouse.move(initial.x + width * 10.5, y);
+    await page.mouse.down();
+    await page.mouse.move(initial.x + width * 20.5, y);
+    await page.mouse.up();
+    await expect(wash).toHaveAttribute("data-evtx-draft", "false");
+
+    for (const side of ["start", "end"] as const) {
+      const opposite = side === "start" ? "end" : "start";
+      const before = await location(side);
+      const fixed = await location(opposite);
+      // Applying the range can add a chip row, so read the plot's current bounds before each drag.
+      const box = await bounds();
+      const x = box.x + box.width * before / 100;
+      const centerY = box.y + box.height / 2;
+      const direction = side === "start" ? -1 : 1;
+      await page.mouse.move(x, centerY);
+      await expect.poll(() => plot.evaluate((el) => getComputedStyle(el).cursor)).toBe("ew-resize");
+      await page.mouse.down();
+      await page.mouse.move(x + direction * box.width * 2 / count, centerY);
+      await expect(wash).toHaveAttribute("data-evtx-draft", "true");
+      await page.mouse.up();
+      await expect(wash).toHaveAttribute("data-evtx-draft", "false");
+      expect(await location(opposite)).toBeCloseTo(fixed);
+      expect((await location(side) - before) * direction).toBeGreaterThan(0);
+    }
+  });
+
   test("event-logs selected record", async ({ page }) => {
     // Select a record that IS finding evidence, so the Details callout shows: the DeviceManagement
     // 404 at record 89131, the first piece of evidence of the top finding. The engine's evidence is

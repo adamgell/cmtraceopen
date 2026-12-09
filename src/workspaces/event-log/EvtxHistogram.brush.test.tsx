@@ -115,6 +115,78 @@ const tooltip = () => document.querySelector<HTMLElement>("[data-evtx-tooltip]")
 const cursorText = () => document.querySelector<HTMLElement>("[data-evtx-cursor-text]");
 const rangeOf = (first: number, last: number) => ({ startMs: edge(first), endMs: edge(last + 1) });
 
+describe("resizing an applied range", () => {
+  it.each([
+    { side: "start", press: x(20, 3), release: x(17, 3), expected: rangeOf(17, 24) },
+    { side: "end", press: x(25, -3), release: x(29, -3), expected: rangeOf(20, 28) },
+  ])("drags the $side edge and commits only on release", ({ press, release, expected }) => {
+    const { slider, container } = mount();
+    const applied = rangeOf(20, 24);
+    seedRange(applied);
+
+    move(slider, press, 0);
+    expect(slider).toHaveStyle({ cursor: "ew-resize" });
+    down(slider, press);
+    move(slider, release);
+    expect(storeRange()).toEqual(applied);
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
+    expect(wash(container)?.dataset.evtxDraft).toBe("true");
+
+    up(slider, release);
+    expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
+    expect(storeRange()).toEqual(expected);
+  });
+
+  it("keeps the opposite time after the histogram rebuckets an applied range", () => {
+    const { slider } = mount();
+    const endMs = edge(25) - MINUTE;
+    seedRange({ startMs: edge(20), endMs });
+
+    down(slider, x(20, 0));
+    move(slider, x(18, 0));
+    up(slider, x(18, 0));
+
+    expect(storeRange()).toEqual({ startMs: edge(18), endMs });
+  });
+
+  it("snaps an unaligned edge to its nearest grid edge", () => {
+    const { slider } = mount();
+    seedRange({ startMs: edge(20) + 2 * MINUTE, endMs: edge(25) });
+
+    down(slider, x(20, 1));
+    move(slider, x(20, 0));
+    up(slider, x(20, 0));
+
+    expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
+    expect(storeRange()).toEqual(rangeOf(20, 24));
+  });
+
+  it("keeps the applied range when a resize returns to the press point", () => {
+    const { slider } = mount();
+    const applied = rangeOf(20, 24);
+    seedRange(applied);
+
+    down(slider, x(20, 0));
+    move(slider, x(18, 0));
+    move(slider, x(20, 0));
+    up(slider, x(20, 0));
+
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
+    expect(storeRange()).toEqual(applied);
+  });
+
+  it("stops the moving edge before the opposite edge", () => {
+    const { slider } = mount();
+    seedRange(rangeOf(20, 24));
+
+    down(slider, x(20, 0));
+    move(slider, x(30, 0));
+    up(slider, x(30, 0));
+
+    expect(storeRange()).toEqual(rangeOf(24, 24));
+  });
+});
+
 describe("dragging a range", () => {
   it("draws a draft while dragging and sets the range once, on release, from whole buckets", () => {
     const { slider, container } = mount();
