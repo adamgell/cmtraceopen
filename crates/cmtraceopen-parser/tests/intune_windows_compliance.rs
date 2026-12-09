@@ -742,6 +742,38 @@ fn several_submissions_with_one_unknown_zone_name_no_latest_submission() {
 }
 
 #[test]
+fn normalized_submission_instants_remain_orderable_across_year_zero() {
+    assert!(cmtraceopen_parser::timestamp::parse_rfc3339("-0001-12-31T23:00:00Z").is_err());
+    let submission = |id: &str, raw: &str, offset: &str| {
+        let mut event = event(id, None, vec![("ReportStatus", "submitted")]);
+        event.context.source_timestamp = Some(IntuneTimestamp {
+            raw_text: raw.to_owned(),
+            original_offset: Some(offset.to_owned()),
+            normalized_utc: Some(cmtraceopen_parser::timestamp::rfc3339_utc_string(raw).unwrap()),
+            kind: IntuneTimestampKind::Offset,
+        });
+        event
+    };
+    let snapshot = analyze_compliance(&ComplianceInput {
+        generated_at_utc: "2026-07-31T12:00:00Z".to_owned(),
+        events: vec![
+            submission("evt-submit-late", "0000-01-01T00:00:00+01:00", "+01:00"),
+            submission("evt-submit-early", "0000-01-01T00:00:00+02:00", "+02:00"),
+        ],
+        ..ComplianceInput::default()
+    });
+
+    assert_eq!(
+        snapshot
+            .reporting
+            .last_submission_at
+            .as_ref()
+            .and_then(|stamp| stamp.normalized_utc.as_deref()),
+        Some("-0001-12-31T23:00:00Z"),
+    );
+}
+
+#[test]
 fn facts_sharing_an_evidence_ref_do_not_follow_caller_order() {
     let forward = facts_sharing_one_evidence_ref();
     let mut reverse = facts_sharing_one_evidence_ref();
