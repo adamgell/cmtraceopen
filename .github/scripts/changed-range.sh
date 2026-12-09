@@ -10,8 +10,8 @@
 # Usage: changed-range.sh <event-name> <before-sha> <pr-base-sha>
 #
 # Prints one of:
-#   <sha>..HEAD           push, valid base
-#   <sha>...HEAD          pull request, valid base
+#   <sha>..HEAD           push or manual run at the default branch tip, valid base
+#   <sha>...HEAD          pull request, merge group, or manual branch run, valid base
 #   --empty-tree          no usable base: diff the empty tree against HEAD
 #
 # The contract, per the ruling on #589:
@@ -23,6 +23,8 @@
 #   merge_group    root commit       base...HEAD
 #   push           ordinary commit   base..HEAD
 #   push           root commit       base..HEAD
+#   workflow_dispatch on a branch   origin/main...HEAD
+#   workflow_dispatch at main tip   HEAD^..HEAD
 #
 # A merge group is the merge queue's temporary merge commit: it carries a base
 # the same way a pull request does, and reporting the same range keeps the
@@ -41,6 +43,16 @@ pr_base="${3:-}"
 if [[ "$event" == "pull_request" || "$event" == "merge_group" ]]; then
   base="$pr_base"
   separator="..."
+elif [[ "$event" == "workflow_dispatch" ]]; then
+  # Manual runs do not carry an event base. Compare branch changes against main.
+  base="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}' 2>/dev/null || true)"
+  separator="..."
+  if [[ "$base" == "$(git rev-parse HEAD)" ]]; then
+    base="$(git rev-parse --verify 'HEAD^' 2>/dev/null || true)"
+    separator=".."
+  elif [[ -n "$base" ]] && ! git merge-base "$base" HEAD >/dev/null 2>&1; then
+    base=""
+  fi
 else
   base="$before"
   separator=".."
