@@ -789,6 +789,54 @@ test.describe("event-logs screenshots", () => {
     testInfo.annotations.push({ type: "rail measurements (1440 x 700)", description: JSON.stringify({ top, bottom }) });
   });
 
+  test("event-logs rail tabs stay reachable at 280 px with 20 px log text", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 700 });
+    await selectDeviceManagement404(page, timelineGridName);
+    await page.evaluate(async () => {
+      const { useEvtxLayoutStore } = await import("/src/workspaces/event-log/evtx-layout-store.ts");
+      const { useUiStore } = await import("/src/stores/ui-store.ts");
+      useEvtxLayoutStore.getState().setRailWidth(280);
+      useUiStore.getState().setLogListFontSize(20);
+    });
+
+    const rail = page.locator('[data-evtx-region="rail"]');
+    await expect.poll(() => rail.evaluate((element) => element.getBoundingClientRect().width)).toBe(280);
+    const strip = rail.getByRole("tablist", { name: "Rail tabs" });
+    const tabs = strip.getByRole("tab");
+    await expect(tabs).toHaveCount(3);
+    await expect.poll(() => strip.evaluate((element) => {
+      const railBounds = element.closest('[data-evtx-region="rail"]')!.getBoundingClientRect();
+      const stripBounds = element.getBoundingClientRect();
+      const tabBounds = Array.from(element.querySelectorAll('[role="tab"]'), (tab) => tab.getBoundingClientRect());
+      const fits = (bounds: DOMRect, container: DOMRect) =>
+        bounds.left >= container.left - 1 && bounds.right <= container.right + 1;
+      return fits(stripBounds, railBounds) && tabBounds.every((tab) => fits(tab, stripBounds));
+    })).toBe(true);
+
+    const chains = strip.getByRole("tab", { name: /^Chains\b/ });
+    await chains.click();
+    await expect(chains).toHaveAttribute("aria-selected", "true");
+    const panel = rail.getByTestId("rail-chains");
+    const list = panel.getByRole("list", { name: "Chains in this session, strongest first" });
+    await expect(list.locator(":scope > li")).toHaveCount(5);
+    await expect(panel).not.toHaveAttribute("aria-busy", "true");
+    await expect(list.getByRole("heading", { name: /Auto MDM Enroll: Failed/ }).first()).toBeVisible();
+    await expect(panel.getByTestId("rail-chains-notices")).toContainText("1 event could not be fully correlated");
+    await expect.poll(() => panel.evaluate((element) => element.scrollWidth - element.clientWidth))
+      .toBeLessThanOrEqual(1);
+    const chainsPanel = rail.getByRole("tabpanel", { name: /^Chains\b/ });
+    await expect.poll(() => chainsPanel.evaluate((element) => element.scrollWidth - element.clientWidth))
+      .toBeLessThanOrEqual(1);
+    await assertNoHostPaths(page);
+    await page.screenshot({ path: outPath("event-logs-chains.png"), animations: "disabled" });
+
+    await list.getByRole("button", { name: /^Open in correlation view:/ }).first().click();
+    const correlation = page.getByRole("tab", { name: "Correlation", exact: true });
+    await expect(correlation).toHaveAttribute("aria-selected", "true");
+    await expect(correlation).toBeFocused();
+    await expect(page.getByTestId("correlation-view")).toBeVisible();
+  });
+
   test("event-logs insights lower cards", async ({ page }) => {
     // The finding cards fill the top of the rail; scroll the panel to its end so the coverage
     // disclosure, level mix and top event IDs are reviewable. The Correlations card sits among

@@ -347,7 +347,7 @@ export function chainRowName(
   return `${STRENGTH_LABELS[chain.strength]}, ${chainAccessibleName(chain)}, ${entriesText(chain.memberCount)}${isPartialChain(chain) ? ", partial" : ""}`;
 }
 
-export interface CorrelationNoticesInput {
+interface CorrelationNoticesInput {
   edgeInput: EdgeInputState;
   edgeError: string | null;
   gaps: CorrelationGaps;

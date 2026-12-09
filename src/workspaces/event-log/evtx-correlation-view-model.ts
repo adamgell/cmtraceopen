@@ -460,7 +460,7 @@ export type PlotChain = Pick<
  * session can speak for an absence of a link, the engine's coverage gaps, and the entries that have
  * a loaded partner.
  */
-export interface NearbyLabelRule {
+interface NearbyLabelRule {
   /**
    * `sessionSpeaksForAbsence` over the members of the row the entry is compared with. A list that
    * is compared with no row (the rail's, which is session-level) asks `sessionSpeaksForAbsenceOverall`.

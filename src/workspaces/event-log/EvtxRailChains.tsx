@@ -60,7 +60,7 @@ const NO_NEARBY: readonly TimelineItem[] = [];
 const NOT_PLACED_SURFACE = tokens.colorNeutralBackground3;
 const NOT_PLACED_TEXT = tokens.colorNeutralForeground2;
 
-export interface EvtxRailChainsProps {
+interface EvtxRailChainsProps {
   /**
    * Context entries listed as "Nearby, not linked". Nothing produces them in this version (decision A
    * on issue 838), so the rail passes none and the group is not drawn; the seam exists so that what
@@ -110,8 +110,10 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
   const text = { fontSize: `${Math.max(10, sizes.lane)}px` };
   const shell = {
     display: "grid",
+    gridTemplateColumns: "minmax(0, 1fr)",
     gridAutoRows: "max-content",
     gap: "12px",
+    overflowWrap: "anywhere",
     fontFamily: LOG_UI_FONT_FAMILY,
   } as const;
 

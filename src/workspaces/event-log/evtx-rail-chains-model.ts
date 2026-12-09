@@ -81,7 +81,7 @@ const LEGEND_EXACT_WORD = "Exact match";
 const LEGEND_CANDIDATE_WORD = "Candidate identity";
 
 /** The parts of the shared data the tab reads, all from the snapshot of the model on show. */
-export type RailChainsData = Pick<
+type RailChainsData = Pick<
   EvtxCorrelationData,
   | "stage"
   | "model"
@@ -99,7 +99,7 @@ export type RailChainsData = Pick<
   | "error"
 >;
 
-export interface RailStep {
+interface RailStep {
   id: string;
   /** The clock with seconds, in the chosen zone. */
   timeText: string;
@@ -145,14 +145,14 @@ export interface RailCompactRow extends RailRowBase {
 
 export type RailRow = RailCardRow | RailCompactRow;
 
-export interface RailLegend {
+interface RailLegend {
   exact: string;
   candidate: string;
   /** The dotted entry's word, only when a nearby entry is listed. */
   notLinked: string | null;
 }
 
-export interface RailNearbyRow {
+interface RailNearbyRow {
   id: string;
   timeText: string;
   entry: string;
@@ -186,12 +186,12 @@ export interface RailChainsReady {
   actions: { canAct: boolean; reason: string | undefined };
 }
 
-export type RailChainsModel =
+type RailChainsModel =
   | { kind: "waiting"; text: string }
   | { kind: "failed"; text: string }
   | RailChainsReady;
 
-export interface RailChainsInput {
+interface RailChainsInput {
   data: RailChainsData;
   timeZoneMode: EvtxTimeZoneMode;
   /** Some source's records were not (all) loaded (`useUnreadSources`). */

@@ -40,7 +40,11 @@ export function scopeFailureText(counts: EvtxRecordScopeCounts, eventsLoading: b
     : "The table was not filtered: this chain names no event it can show.";
 }
 
-export type FilterTableToChainResult = { applied: true } | { applied: false; text: string };
+type FilterTableToChainResult = { applied: true } | { applied: false; text: string };
+
+export function focusTableViewTab(): void {
+  document.getElementById(evtxViewTabId("table"))?.focus();
+}
 
 /**
  * "Filter table to chain" and "Show in table" (spec 9): applies the chain's record scope, and only
@@ -68,7 +72,7 @@ export function filterTableToChain(input: {
     return { applied: false, text: scopeFailureText(chainScope.counts, useEvtxStore.getState().isLoading) };
   }
   useEvtxLayoutStore.getState().setActiveView("table");
-  document.getElementById(evtxViewTabId("table"))?.focus();
+  focusTableViewTab();
   return { applied: true };
 }
 

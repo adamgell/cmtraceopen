@@ -880,7 +880,7 @@ describe("the Chains tab of the rail (#841)", () => {
 
     it("is read by a label of its own, so a scan's progress re-renders that label and not the rail", () => {
       expect(railSource).toMatch(/function ChainsTabLabel[\s\S]*?useEvtxCorrelationData\(\)/);
-      const outside = railSource.replace(/function ChainsTabLabel[\s\S]*?\n}\n/, "");
+      const outside = railSource.replace(/function ChainsTabLabel[\s\S]*?\r?\n}\r?\n/, "");
       expect(outside).not.toMatch(/useEvtxCorrelationData\(\)/);
     });
   });

@@ -30,7 +30,7 @@ import type { EvtxVisualTokens } from "./evtx-visual-tokens";
 const SHOW_IN_TABLE = "Show in table";
 const OPEN_IN_CORRELATION = "Open in correlation view";
 
-export interface RailChainRowProps {
+interface RailChainRowProps {
   row: RailRow;
   sizes: CorrelationSizes;
   visuals: EvtxVisualTokens;
@@ -190,7 +190,7 @@ export function EvtxRailChainRow(props: RailChainRowProps) {
           fontFamily: LOG_UI_FONT_FAMILY,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "4px 8px" }}>
           <EvtxStrengthBadge
             strength={row.strength}
             selected={row.selected}
@@ -204,7 +204,6 @@ export function EvtxRailChainRow(props: RailChainRowProps) {
               fontFamily: tokens.fontFamilyNumeric,
               fontVariantNumeric: "tabular-nums",
               color: palette.secondary,
-              whiteSpace: "nowrap",
             }}
           >
             {row.span}
