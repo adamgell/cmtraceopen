@@ -6,6 +6,7 @@ use crate::dsregcmd::models::{
     DsregcmdCaptureConfidence, DsregcmdDerived, DsregcmdDiagnosticInsight, DsregcmdDiagnosticPhase,
     DsregcmdFacts, DsregcmdJoinType,
 };
+use crate::error_db::lookup::{contains_code_token, is_code_token_char};
 use crate::intune::apps::windows::ime::models::IntuneDiagnosticSeverity;
 use std::sync::OnceLock;
 
@@ -391,26 +392,56 @@ fn detect_network_error(raw_input: &str) -> Option<String> {
 
 // ── Utility helpers shared across rule modules ──────────────────────────────
 
-pub(super) fn aggregated_error_text(facts: &DsregcmdFacts) -> String {
+pub(super) fn error_fields(facts: &DsregcmdFacts) -> [(&'static str, Option<&str>); 6] {
     [
-        facts.registration.client_error_code.as_deref(),
-        facts.registration.server_error_code.as_deref(),
-        facts.registration.server_message.as_deref(),
-        facts.registration.server_error_description.as_deref(),
-        facts.diagnostics.attempt_status.as_deref(),
-        facts.diagnostics.http_error.as_deref(),
+        (
+            "Client ErrorCode",
+            facts.registration.client_error_code.as_deref(),
+        ),
+        (
+            "Server ErrorCode",
+            facts.registration.server_error_code.as_deref(),
+        ),
+        (
+            "Server Message",
+            facts.registration.server_message.as_deref(),
+        ),
+        (
+            "Server Error Description",
+            facts.registration.server_error_description.as_deref(),
+        ),
+        (
+            "Attempt Status",
+            facts.diagnostics.attempt_status.as_deref(),
+        ),
+        ("HTTP Error", facts.diagnostics.http_error.as_deref()),
     ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" ")
-    .to_ascii_lowercase()
+}
+
+pub(super) fn aggregated_error_text(facts: &DsregcmdFacts) -> String {
+    error_fields(facts)
+        .into_iter()
+        .filter_map(|(_, value)| value)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+pub(super) fn error_code_evidence(facts: &DsregcmdFacts, code_lower: &str) -> Vec<String> {
+    error_fields(facts)
+        .into_iter()
+        .filter_map(|(label, value)| {
+            let value = value?;
+            contains_code_token(&value.to_ascii_lowercase(), code_lower)
+                .then(|| format!("{label}: {value}"))
+        })
+        .collect()
 }
 
 pub(super) fn has_code(facts: &DsregcmdFacts, code: &str) -> bool {
     has_code_fields(facts)
         .iter()
-        .any(|field| contains_text(field, code))
+        .any(|field| field_cites_code(field, code))
 }
 
 /// The one list of fields [`has_code`] and [`matched_has_code`] both read.
@@ -430,53 +461,11 @@ fn has_code_fields(facts: &DsregcmdFacts) -> [&Option<String>; 11] {
     ]
 }
 
-/// True when `text_lower` contains `code` as a whole token: the characters on
-/// either side, if any, are not ASCII alphanumeric or `_`. Both inputs must
-/// already be lowercase. The one token-boundary matcher for error codes, used
-/// both to decide which codes a rule records and to link event-log entries.
-pub(super) fn contains_code_token(text_lower: &str, code: &str) -> bool {
-    if code.is_empty() {
-        return false;
-    }
-    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    text_lower.match_indices(code).any(|(start, _)| {
-        let before_ok = text_lower[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_word(c));
-        let after_ok = text_lower[start + code.len()..]
-            .chars()
-            .next()
-            .is_none_or(|c| !is_word(c));
-        before_ok && after_ok
-    })
-}
-
 /// True when `field` holds `code` on token boundaries (case-insensitive).
-fn field_cites_code(field: &Option<String>, code: &str) -> bool {
+pub(super) fn field_cites_code(field: &Option<String>, code: &str) -> bool {
     field.as_deref().is_some_and(|value| {
         contains_code_token(&value.to_ascii_lowercase(), &code.to_ascii_lowercase())
     })
-}
-
-/// The result of matching a rule's code list against the fields it reads.
-///
-/// Firing and recording are deliberately separate. A rule fires exactly when
-/// [`CodeMatch::is_empty`] is false, which is the substring test the rules have
-/// always used (`contains_text`), so firing is unchanged. The codes the
-/// diagnostic records as `related_error_codes` are only those that also occur
-/// in a field on token boundaries: a rule that fires on a substring hit such as
-/// `0x801c03f21` records nothing and links nothing, rather than claiming a code
-/// the capture never printed.
-pub(super) struct CodeMatch {
-    pub(super) fired: Vec<String>,
-    pub(super) recorded: Vec<String>,
-}
-
-impl CodeMatch {
-    pub(super) fn is_empty(&self) -> bool {
-        self.fired.is_empty()
-    }
 }
 
 fn push_unique(list: &mut Vec<String>, code: &str) {
@@ -486,69 +475,57 @@ fn push_unique(list: &mut Vec<String>, code: &str) {
 }
 
 /// Match `codes` against the fields [`has_code`] reads.
-pub(super) fn matched_has_code(facts: &DsregcmdFacts, codes: &[&str]) -> CodeMatch {
+pub(super) fn matched_has_code(facts: &DsregcmdFacts, codes: &[&str]) -> Vec<String> {
     let fields = has_code_fields(facts);
-    let mut result = CodeMatch {
-        fired: Vec::new(),
-        recorded: Vec::new(),
-    };
+    let mut matched = Vec::new();
     for code in codes {
-        if fields.iter().any(|field| contains_text(field, code)) {
-            push_unique(&mut result.fired, code);
-        }
         if fields.iter().any(|field| field_cites_code(field, code)) {
-            push_unique(&mut result.recorded, code);
+            push_unique(&mut matched, code);
         }
     }
-    result
+    matched
 }
 
 /// Match `(field, code)` pairs, for rules that read specific fields only.
-pub(super) fn matched_in(pairs: &[(&Option<String>, &str)]) -> CodeMatch {
-    let mut result = CodeMatch {
-        fired: Vec::new(),
-        recorded: Vec::new(),
-    };
+pub(super) fn matched_in(pairs: &[(&Option<String>, &str)]) -> Vec<String> {
+    let mut matched = Vec::new();
     for (field, code) in pairs {
-        if contains_text(field, code) {
-            push_unique(&mut result.fired, code);
-        }
         if field_cites_code(field, code) {
-            push_unique(&mut result.recorded, code);
+            push_unique(&mut matched, code);
         }
     }
-    result
+    matched
 }
 
 /// Attach the token-bounded codes a rule matched to the diagnostic it built.
 pub(super) fn coded(
     mut insight: DsregcmdDiagnosticInsight,
-    codes: CodeMatch,
+    codes: Vec<String>,
 ) -> DsregcmdDiagnosticInsight {
-    insight.related_error_codes = codes.recorded;
+    insight.related_error_codes = codes;
     insight
 }
 
 pub(super) fn has_any_code(facts: &DsregcmdFacts, codes: &[&str]) -> bool {
     codes.iter().any(|code| has_code(facts, code))
 }
-/// Match a Win32 error by decimal value or lowercase hex form (`1312` or
-/// `0x520`) as a whole token, so codes embedded in larger numbers, hex
-/// HRESULTs, or names like `ERROR_1312` do not false-positive. Comma- and
-/// slash-delimited code lists (e.g. `0x801c0021/0x80072ee2`) are evaluated
-/// per code, and surrounding punctuation such as brackets is ignored.
+/// Match a standalone decimal or lowercase hex Win32 code. Whitespace, slashes,
+/// and commas separate candidates. Keep punctuation inside a candidate so a URL
+/// port or part of a larger number cannot become evidence.
 pub(super) fn contains_win32_code(aggregated: &str, decimal: u32) -> bool {
     let decimal_text = decimal.to_string();
-    aggregated.split_whitespace().any(|token| {
-        token.split(['/', ',']).any(|part| {
-            let part = part.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    aggregated
+        .split(|c: char| c.is_whitespace() || matches!(c, '/' | ','))
+        .any(|part| {
+            let part = part
+                .trim_start_matches(|c| !is_code_token_char(c) && !matches!(c, '+' | '-'))
+                .trim_end_matches(|c| !is_code_token_char(c));
             part == decimal_text
                 || part
                     .strip_prefix("0x")
                     .and_then(|hex| u32::from_str_radix(hex, 16).ok())
                     .is_some_and(|value| value == decimal)
         })
-    })
 }
 
 pub(super) fn is_failure(field: &Option<String>) -> bool {
@@ -571,15 +548,6 @@ pub(super) fn is_failure_text(field: &Option<String>) -> bool {
 pub(super) fn render_phase_code_evidence(facts: &DsregcmdFacts, code: &str) -> String {
     let sources = [
         (
-            "Client ErrorCode",
-            facts.registration.client_error_code.as_deref(),
-        ),
-        (
-            "Attempt Status",
-            facts.diagnostics.attempt_status.as_deref(),
-        ),
-        ("HTTP Error", facts.diagnostics.http_error.as_deref()),
-        (
             "Token Acquisition Test",
             facts.pre_join_tests.token_acquisition_test.as_deref(),
         ),
@@ -601,12 +569,10 @@ pub(super) fn render_phase_code_evidence(facts: &DsregcmdFacts, code: &str) -> S
         ),
     ];
 
-    for (label, value) in sources {
+    let code_lower = code.to_ascii_lowercase();
+    for (label, value) in error_fields(facts).into_iter().chain(sources) {
         if let Some(value) = value {
-            if value
-                .to_ascii_lowercase()
-                .contains(&code.to_ascii_lowercase())
-            {
+            if contains_code_token(&value.to_ascii_lowercase(), &code_lower) {
                 return format!("{label}: {value}");
             }
         }
@@ -705,40 +671,6 @@ pub(super) fn contains_text(field: &Option<String>, needle: &str) -> bool {
                 .contains(&needle.to_ascii_lowercase())
         })
         .unwrap_or(false)
-}
-
-/// Match an `AADSTS…` code as a whole token, the way [`contains_win32_code`]
-/// matches a Win32 error.
-///
-/// [`contains_text`] is a substring test, which is what a free-text search wants
-/// and what a status code does not: `AADSTS50126` is a prefix of
-/// `AADSTS501260`, which is a different failure, so a substring test diagnoses
-/// the longer code as invalid credentials.
-///
-/// Unlike [`contains_win32_code`], the code is not split out of the text: these
-/// fields carry it inside prose, as in `Error(AADSTS50126): invalid username or
-/// password`, so the occurrence is found and then required to be bounded on both
-/// sides by anything that is not an ASCII alphanumeric — punctuation, brackets
-/// and whitespace all qualify, and so does the edge of the field.
-pub(super) fn contains_aadsts_code(field: &Option<String>, code: &str) -> bool {
-    let Some(value) = field.as_deref() else {
-        return false;
-    };
-
-    let haystack = value.to_ascii_lowercase();
-    let code = code.to_ascii_lowercase();
-    if code.is_empty() {
-        return false;
-    }
-
-    let ends_code = |character: Option<char>| {
-        character.is_none_or(|character| !character.is_ascii_alphanumeric())
-    };
-
-    haystack.match_indices(&code).any(|(start, _)| {
-        ends_code(haystack[..start].chars().next_back())
-            && ends_code(haystack[start + code.len()..].chars().next())
-    })
 }
 
 pub(super) fn equals_text(field: &Option<String>, expected: &str) -> bool {

@@ -13,6 +13,10 @@ All notable changes to this project will be documented in this file.
 
 - Migrated first-party Rust timestamps to Jiff. Parser consumers using typed timestamps should update their imports and constructors.
 
+### Fixed
+
+- **Diagnostic error codes (#909)**: Match whole error codes in Intune event links and DsRegCmd rules. Keep distinct Intune diagnostics linked to the same event when each cites the code.
+
 ## [1.6.3] - 2026-10-20
 
 ### Removed

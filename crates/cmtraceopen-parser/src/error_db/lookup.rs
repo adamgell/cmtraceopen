@@ -5,6 +5,52 @@ use super::codes::{error_code_outcome, ErrorCode, ErrorCodeOutcome, ERROR_CODES}
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
+pub(crate) fn is_code_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Find a whole error-code token in text. Both inputs must already be ASCII-lowercased.
+/// ASCII letters, digits, and underscores continue a token.
+/// Decimal codes include any leading sign and exclude URL authority ports.
+pub fn contains_code_token(text_lower: &str, code_lower: &str) -> bool {
+    if code_lower.is_empty() {
+        return false;
+    }
+    let digits = code_lower.strip_prefix(['+', '-']).unwrap_or(code_lower);
+    let decimal = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+    text_lower.match_indices(code_lower).any(|(start, _)| {
+        let prefix = &text_lower[..start];
+        let before_ok = prefix
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_code_token_char(c) && (!decimal || !matches!(c, '+' | '-')));
+        let after_ok = text_lower[start + code_lower.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_code_token_char(c));
+        before_ok && after_ok && (!decimal || !follows_url_authority(prefix))
+    })
+}
+
+fn follows_url_authority(prefix: &str) -> bool {
+    let Some(before_port) = prefix.strip_suffix(':') else {
+        return false;
+    };
+    before_port
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+        .next()
+        .and_then(|token| token.split_once("://"))
+        .filter(|(_, authority)| !authority.contains(['/', '?', '#']))
+        .and_then(|(_, authority)| authority.rsplit('@').next())
+        .is_some_and(|host| {
+            !host.is_empty()
+                && ((host.starts_with('[') && host.ends_with(']'))
+                    || host
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '%')))
+        })
+}
+
 /// Pre-built HashMap from error code values to their ErrorCode entries.
 /// Provides O(1) lookup instead of linear scan over the array.
 fn code_map() -> &'static HashMap<u32, &'static ErrorCode> {
@@ -324,6 +370,32 @@ pub fn search_error_codes(query: &str) -> Vec<ErrorSearchResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_code_tokens_keep_their_sign() {
+        assert!(contains_code_token("exit code:1355", "1355"));
+        assert!(contains_code_token("exit code: -1355", "-1355"));
+        assert!(!contains_code_token("exit code:-1355", "1355"));
+        assert!(!contains_code_token("exit code:+1355", "1355"));
+    }
+
+    #[test]
+    fn decimal_code_tokens_ignore_url_ports() {
+        assert!(!contains_code_token("https://mdm.example:1355/", "1355"));
+        assert!(!contains_code_token("https://[2001:db8::1]:1355", "1355"));
+        assert!(!contains_code_token(
+            "https://user;tag@mdm.example:1355/",
+            "1355"
+        ));
+        assert!(contains_code_token(
+            "https://mdm.example:1355/, exit code:1355",
+            "1355"
+        ));
+        assert!(contains_code_token(
+            "(https://mdm.example)error:1355",
+            "1355"
+        ));
+    }
 
     #[test]
     fn test_lookup_hex_prefix() {

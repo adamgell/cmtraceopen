@@ -5,9 +5,9 @@ use crate::intune::apps::windows::ime::models::IntuneDiagnosticSeverity;
 use jiff::Timestamp;
 
 use super::derive::{
-    aggregated_error_text, contains_aadsts_code, contains_text, contains_win32_code, derive_facts,
-    equals_text, is_failure, is_failure_text, is_missing, issue, push_test_failure, render_bool,
-    render_optional, render_phase_code_evidence,
+    aggregated_error_text, contains_text, contains_win32_code, derive_facts, equals_text,
+    error_code_evidence, error_fields, field_cites_code, is_failure, is_failure_text, is_missing,
+    issue, push_test_failure, render_bool, render_optional, render_phase_code_evidence,
 };
 use super::derive::{coded, matched_has_code, matched_in};
 
@@ -134,20 +134,15 @@ fn build_diagnostics(
         ), codes));
     }
 
-    if aggregated_errors.contains("aadsts50155") {
+    let evidence = error_code_evidence(facts, "aadsts50155");
+    if !evidence.is_empty() {
         diagnostics.push(issue(
             "aadsts50155",
             IntuneDiagnosticSeverity::Error,
             "authentication",
             "Device authentication failed with AADSTS50155",
             "The tenant rejected the authentication request because device authentication requirements were not satisfied.",
-            vec![
-                render_optional("Server Message", &facts.registration.server_message),
-                render_optional(
-                    "Server Error Description",
-                    &facts.registration.server_error_description,
-                ),
-            ],
+            evidence,
             vec![
                 "Confirm the device object exists and is enabled in Entra ID.".to_string(),
                 "Validate certificate trust and device authentication state.".to_string(),
@@ -158,14 +153,15 @@ fn build_diagnostics(
         ));
     }
 
-    if aggregated_errors.contains("aadsts50034") {
+    let evidence = error_code_evidence(facts, "aadsts50034");
+    if !evidence.is_empty() {
         diagnostics.push(issue(
             "aadsts50034",
             IntuneDiagnosticSeverity::Error,
             "user",
             "User account was not found in the tenant",
             "The dsregcmd error fields contain AADSTS50034, which points to an unknown or mismatched user account during sign-in or registration.",
-            vec![render_optional("Server Message", &facts.registration.server_message)],
+            evidence,
             vec![
                 "Check the user identity shown in the diagnostics block.".to_string(),
                 "Confirm the user belongs to the expected tenant and is synchronized.".to_string(),
@@ -793,8 +789,8 @@ fn build_diagnostics(
         ), codes));
     }
 
-    if contains_aadsts_code(&facts.registration.server_error_description, "aadsts50126")
-        || contains_aadsts_code(&facts.registration.server_message, "aadsts50126")
+    if field_cites_code(&facts.registration.server_error_description, "aadsts50126")
+        || field_cites_code(&facts.registration.server_message, "aadsts50126")
     {
         diagnostics.push(issue(
             "aadsts50126-detailed",
@@ -887,19 +883,25 @@ fn build_diagnostics(
         ), codes));
     }
 
-    if aggregated_errors.contains("aadsts90002")
-        || aggregated_errors.contains("tenant uuid not found")
-    {
+    let mut evidence = error_code_evidence(facts, "aadsts90002");
+    if !evidence.is_empty() || aggregated_errors.contains("tenant uuid not found") {
+        if evidence.is_empty() {
+            evidence.push(render_optional(
+                "Server Message",
+                &facts.registration.server_message,
+            ));
+        }
+        evidence.insert(
+            0,
+            render_optional("TenantId", &facts.tenant_details.tenant_id),
+        );
         diagnostics.push(issue(
             "tenant-uuid-not-found",
             IntuneDiagnosticSeverity::Error,
             "dynamic",
             "Tenant identifier could not be resolved",
             "The aggregated dsregcmd error fields contain an AADSTS90002-style tenant lookup failure.",
-            vec![
-                render_optional("TenantId", &facts.tenant_details.tenant_id),
-                render_optional("Server Message", &facts.registration.server_message),
-            ],
+            evidence,
             vec![
                 "Verify the tenant ID and tenant discovery URLs in the capture.".to_string(),
                 "Confirm the user and device are targeting the correct cloud tenant.".to_string(),
@@ -913,29 +915,7 @@ fn build_diagnostics(
         || contains_win32_code(&aggregated_errors, 1355)
     {
         let mut evidence = Vec::new();
-        for (label, value) in [
-            (
-                "Client ErrorCode",
-                facts.registration.client_error_code.as_deref(),
-            ),
-            (
-                "Server ErrorCode",
-                facts.registration.server_error_code.as_deref(),
-            ),
-            (
-                "Server Message",
-                facts.registration.server_message.as_deref(),
-            ),
-            (
-                "Server Error Description",
-                facts.registration.server_error_description.as_deref(),
-            ),
-            (
-                "Attempt Status",
-                facts.diagnostics.attempt_status.as_deref(),
-            ),
-            ("HTTP Error", facts.diagnostics.http_error.as_deref()),
-        ] {
+        for (label, value) in error_fields(facts) {
             if let Some(value) = value {
                 let lower = value.to_ascii_lowercase();
                 if contains_win32_code(&lower, 1312)
