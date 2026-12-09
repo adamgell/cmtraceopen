@@ -291,6 +291,7 @@ export type DiagnosisEvidence =
 export interface DiagnosisCoverageGap {
   id: string;
   source: string;
+  sourceIsPattern?: boolean;
   state: DiagnosisCoverageState;
   detail: string;
   evidence: DiagnosisEvidence[];

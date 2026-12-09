@@ -1566,6 +1566,7 @@ function isDiagnosisCoverageGap(value: unknown): value is DiagnosisCoverageGap {
   return (
     isDiagnosisIdentityString(value.id) &&
     isDiagnosisIdentityString(value.source) &&
+    (value.sourceIsPattern === undefined || typeof value.sourceIsPattern === "boolean") &&
     typeof value.state === "string" &&
     DIAGNOSIS_COVERAGE_STATES.has(value.state) &&
     isDiagnosisIdentityString(value.detail) &&

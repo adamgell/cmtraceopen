@@ -248,6 +248,8 @@ pub enum CoverageState {
 pub struct CoverageGap {
     pub id: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_is_pattern: bool,
     pub state: CoverageState,
     pub detail: String,
     #[serde(default)]
@@ -315,6 +317,7 @@ pub fn finding_for_coverage(
     let gap = CoverageGap {
         id: gap_id.clone(),
         source: source.clone(),
+        source_is_pattern: false,
         state,
         detail: detail.clone(),
         evidence: Vec::new(),
@@ -1013,6 +1016,7 @@ fn rule_coverage_finding(
     let gap = CoverageGap {
         id: format!("{}:{suffix}", evidence.stable_id()),
         source: family.to_string(),
+        source_is_pattern: false,
         state,
         detail: detail.clone(),
         evidence: vec![evidence.clone()],
@@ -1683,6 +1687,7 @@ pub fn adapt_intune_finding(value: &IntuneFinding) -> DiagnosisFinding {
             .map(|id| CoverageGap {
                 id: id.clone(),
                 source: "intune".to_string(),
+                source_is_pattern: false,
                 state: CoverageState::Unknown,
                 detail:
                     "Intune finding cites an incomplete artifact; capture state was not supplied."
@@ -1732,6 +1737,7 @@ pub fn adapt_esp_finding(value: &EspDiagnosticFinding) -> DiagnosisFinding {
             .map(|id| CoverageGap {
                 id: id.clone(),
                 source: "esp".to_string(),
+                source_is_pattern: false,
                 state: CoverageState::Unknown,
                 detail: "ESP finding cites an incomplete artifact; capture state was not supplied."
                     .to_string(),
@@ -1800,6 +1806,7 @@ pub fn adapt_sccm_finding(value: &SccmFinding) -> DiagnosisFinding {
             .map(|gap| CoverageGap {
                 id: gap.artifact_id.clone(),
                 source: gap.artifact_id.clone(),
+                source_is_pattern: false,
                 state: match gap.coverage {
                     crate::sccm::SccmCoverageState::Captured => CoverageState::Covered,
                     crate::sccm::SccmCoverageState::Absent => CoverageState::Absent,
@@ -2450,6 +2457,7 @@ mod tests {
             coverage_gaps: vec![super::CoverageGap {
                 id: format!("coverage:{source}"),
                 source: source.clone(),
+                source_is_pattern: false,
                 state: super::CoverageState::Covered,
                 detail: "Retry for jane.doe@example.invalid on DESKTOP-JANE".into(),
                 evidence: vec![evidence.clone()],
