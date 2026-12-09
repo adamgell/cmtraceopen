@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use cmtraceopen_parser::timestamp::EvidenceTimestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::macos_diag::models::{FdaStatus, MacosLogFileEntry, MacosMdmProfile};
@@ -14,7 +14,7 @@ pub struct JamfEnvironment {
     pub jamf_installed: bool,
     pub jamf_version: Option<String>,
     pub jss_url: Option<String>,
-    pub last_check_in: Option<DateTime<Utc>>,
+    pub last_check_in: Option<EvidenceTimestamp>,
     pub mdm_profile_present: bool,
     pub mdm_organization: Option<String>,
     pub jamf_connect_installed: bool,
@@ -69,7 +69,7 @@ pub enum JamfPolicyResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JamfPolicyEvent {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: EvidenceTimestamp,
     pub trigger: JamfPolicyTrigger,
     pub policy_id: Option<String>,
     pub policy_name: Option<String>,
@@ -82,7 +82,7 @@ pub struct JamfPolicyEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JamfSelfServiceEvent {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: EvidenceTimestamp,
     pub action: String,
     pub item_name: Option<String>,
     pub result: Option<String>,
@@ -92,7 +92,7 @@ pub struct JamfSelfServiceEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JamfConnectEvent {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: EvidenceTimestamp,
     pub event_type: String,
     pub idp: Option<String>,
     pub user: Option<String>,
@@ -122,4 +122,28 @@ pub struct JamfLogScanResult {
 pub struct JamfProfilesResult {
     pub profiles: Vec<MacosMdmProfile>,
     pub matched_organization: Option<String>,
+}
+
+#[test]
+fn serializes_utc_timestamps_with_wire_precision() {
+    let original = serde_json::json!({
+        "timestamp": "2026-04-29T09:12:03.100+01:00",
+        "eventType": "login", "idp": null, "user": null, "message": "", "rawLine": ""
+    });
+    let event: JamfConnectEvent = serde_json::from_value(original).unwrap();
+    assert_eq!(
+        serde_json::to_value(event).unwrap()["timestamp"],
+        "2026-04-29T08:12:03.100Z"
+    );
+}
+
+#[test]
+fn round_trips_leap_second_in_public_json() {
+    let json = serde_json::json!({
+        "timestamp": "1970-01-01T01:29:60.120+01:30",
+        "eventType": "login", "idp": null, "user": null, "message": "", "rawLine": ""
+    });
+    let event: JamfConnectEvent = serde_json::from_value(json).unwrap();
+    let value = serde_json::to_value(event).unwrap();
+    assert_eq!(value["timestamp"], "1969-12-31T23:59:60.120Z");
 }

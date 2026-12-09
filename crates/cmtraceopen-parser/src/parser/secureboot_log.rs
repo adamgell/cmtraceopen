@@ -35,7 +35,7 @@ pub fn matches_secureboot_log_record(line: &str) -> bool {
     secureboot_log_re()
         .captures(line)
         .and_then(|caps| {
-            chrono::NaiveDateTime::parse_from_str(caps.get(1)?.as_str(), "%Y-%m-%d %H:%M:%S").ok()
+            crate::parser::parse_utc_millis("%Y-%m-%d %H:%M:%S", caps.get(1)?.as_str())
         })
         .is_some()
 }
@@ -63,8 +63,7 @@ pub fn parse_lines(lines: &[&str], file_path: &str) -> (Vec<LogEntry>, u32) {
 
         let parsed = secureboot_log_re().captures(trimmed).and_then(|caps| {
             let ts_str = caps.get(1)?.as_str();
-            let timestamp =
-                chrono::NaiveDateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M:%S").ok()?;
+            let timestamp = crate::parser::parse_utc_millis("%Y-%m-%d %H:%M:%S", ts_str)?;
             Some((caps, timestamp))
         });
 
@@ -79,7 +78,7 @@ pub fn parse_lines(lines: &[&str], file_path: &str) -> (Vec<LogEntry>, u32) {
 
             let severity = severity_from_level(level);
 
-            let timestamp = Some(parsed_timestamp.and_utc().timestamp_millis());
+            let timestamp = Some(parsed_timestamp);
 
             let timestamp_display = Some(format!("{}.000", ts_str));
 

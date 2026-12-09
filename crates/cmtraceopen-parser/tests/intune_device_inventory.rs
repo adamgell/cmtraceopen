@@ -19,6 +19,43 @@ const ADAPTOR: &str = "[Thu Jul 30 13:05:01 2026][8604] - Adapter result:\n{\"St
 
 const ROTATION_FAILURE: &str = "2026-07-30T13:05:01.1234567-04:00 Failed to rotate Device Inventory log.\nSystem.IO.IOException: The process cannot access the file.\n   at Synthetic.Inventory.Rotate()";
 
+#[test]
+fn inventory_dialects_preserve_a_recorded_leap_second() {
+    for (second, epoch) in [(59, 1_483_228_799_000), (60, 1_483_228_800_000)] {
+        for (path, text, dialect, expected_display) in [
+            (
+                "IntuneInventoryHarvesterLog.log",
+                HARVESTER.replacen(
+                    "7/30/2026 6:00:53 AM",
+                    &format!("12/31/2016 11:59:{second} PM"),
+                    1,
+                ),
+                DeviceInventoryLogDialect::Harvester,
+                format!("12-31-2016 23:59:{second}.000"),
+            ),
+            (
+                "InventoryAdaptor.log",
+                ADAPTOR.replacen(
+                    "Thu Jul 30 13:05:01 2026",
+                    &format!("Sat Dec 31 23:59:{second} 2016"),
+                    1,
+                ),
+                DeviceInventoryLogDialect::InventoryAdaptor,
+                format!("2016-12-31 23:59:{second}.000"),
+            ),
+        ] {
+            let (entries, errors) = parse_content(path, &text, dialect);
+            assert_eq!(errors, 0, "{path}");
+            assert_eq!(entries[0].timestamp, Some(epoch), "{path}");
+            assert_eq!(
+                entries[0].timestamp_display.as_deref(),
+                Some(expected_display.as_str()),
+                "{path}"
+            );
+        }
+    }
+}
+
 const PARTIAL_ROTATION_FAILURE_HEADERS: [&str; 3] = [
     "2026-07-30T13:05:01.1234567-04:00 Failed to rollback transaction.",
     "2026-07-30T13:05:01.1234567-04:00 Rotation failedover to backup.",

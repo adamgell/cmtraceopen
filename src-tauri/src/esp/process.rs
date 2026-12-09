@@ -5,12 +5,15 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine as _;
-use chrono::{DateTime, FixedOffset, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use cmtraceopen_parser::intune::enrollment::windows::esp::{
     process_start_instant, EspEvidenceProvenance, EspEvidenceRef, EspObservationContext,
     EspParseState, EspProcessObservation, EspSensitivity, EspSourceAccessState, EspSourceKind,
     EspTimestamp, EspTimestampKind,
 };
+use cmtraceopen_parser::timestamp::{
+    instant_order_key, parse_rfc3339, parse_rfc3339_zoned, utc_string_with_leap,
+};
+use jiff::{civil::DateTime, tz::Offset, Zoned};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -205,18 +208,19 @@ fn coherent_process_sample_time(
     snapshots: &[RawProcessSnapshot],
     completed_at_utc: String,
 ) -> String {
-    let completed_at = DateTime::parse_from_rfc3339(&completed_at_utc)
+    let completed = parse_rfc3339(&completed_at_utc)
         .ok()
-        .map(|value| value.with_timezone(&Utc));
-    let latest_process_start = snapshots
+        .map(|instant| (instant, completed_at_utc.get(17..19) == Some("60")));
+    snapshots
         .iter()
-        .filter_map(|snapshot| process_start_instant(&process_timestamp(&snapshot.start_time_utc)))
-        .max();
-    completed_at
-        .into_iter()
-        .chain(latest_process_start)
-        .max()
-        .map(|value| value.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+        .filter_map(|snapshot| {
+            let raw = &snapshot.start_time_utc;
+            let instant = process_start_instant(&process_timestamp(raw))?;
+            Some((instant, process_leap_second(raw)))
+        })
+        .chain(completed)
+        .max_by_key(|&(instant, leap)| instant_order_key(instant, leap))
+        .map(|(instant, leap)| utc_string_with_leap(instant, leap))
         .unwrap_or(completed_at_utc)
 }
 
@@ -1411,17 +1415,34 @@ fn extract_log_path(command_line: &str) -> Option<String> {
     })
 }
 
+fn process_leap_second(raw: &str) -> bool {
+    // WMI dates start with YYYYMMDD, while RFC 3339 uses YYYY-MM-DD.
+    let seconds = if raw.as_bytes().get(4) == Some(&b'-') {
+        raw.get(17..19)
+    } else {
+        raw.get(12..14)
+    };
+    seconds == Some("60")
+}
+
+fn process_utc_seconds(timestamp: &Zoned, raw: &str) -> String {
+    if process_leap_second(raw) {
+        timestamp
+            .timestamp()
+            .strftime("%Y-%m-%dT%H:%M:60Z")
+            .to_string()
+    } else {
+        format!("{:.0}", timestamp.timestamp())
+    }
+}
+
 fn process_timestamp(raw: &str) -> EspTimestamp {
-    if let Ok(timestamp) = DateTime::parse_from_rfc3339(raw) {
+    if let Ok(timestamp) = parse_rfc3339_zoned(raw) {
         return EspTimestamp {
             raw_text: raw.to_string(),
-            original_offset: Some(timestamp.offset().to_string()),
-            normalized_utc: Some(
-                timestamp
-                    .with_timezone(&Utc)
-                    .to_rfc3339_opts(SecondsFormat::Secs, true),
-            ),
-            kind: if timestamp.offset().local_minus_utc() == 0 {
+            original_offset: Some(timestamp.strftime("%:z").to_string()),
+            normalized_utc: Some(process_utc_seconds(&timestamp, raw)),
+            kind: if timestamp.offset() == Offset::UTC {
                 EspTimestampKind::Utc
             } else {
                 EspTimestampKind::Offset
@@ -1431,12 +1452,8 @@ fn process_timestamp(raw: &str) -> EspTimestamp {
     if let Some(timestamp) = parse_wmi_datetime(raw) {
         return EspTimestamp {
             raw_text: raw.to_string(),
-            original_offset: Some(timestamp.offset().to_string()),
-            normalized_utc: Some(
-                timestamp
-                    .with_timezone(&Utc)
-                    .to_rfc3339_opts(SecondsFormat::Secs, true),
-            ),
+            original_offset: Some(timestamp.strftime("%:z").to_string()),
+            normalized_utc: Some(process_utc_seconds(&timestamp, raw)),
             kind: EspTimestampKind::Offset,
         };
     }
@@ -1448,19 +1465,19 @@ fn process_timestamp(raw: &str) -> EspTimestamp {
     }
 }
 
-fn parse_wmi_datetime(raw: &str) -> Option<DateTime<FixedOffset>> {
+fn parse_wmi_datetime(raw: &str) -> Option<Zoned> {
     if raw.len() < 25 {
         return None;
     }
-    let naive = NaiveDateTime::parse_from_str(&raw[..14], "%Y%m%d%H%M%S").ok()?;
+    let naive = DateTime::strptime("%Y%m%d%H%M%S", raw.get(..14)?).ok()?;
     let sign = match raw.as_bytes().get(21)? {
         b'+' => 1,
         b'-' => -1,
         _ => return None,
     };
     let offset_minutes = raw.get(22..25)?.parse::<i32>().ok()? * sign;
-    let offset = FixedOffset::east_opt(offset_minutes * 60)?;
-    offset.from_local_datetime(&naive).single()
+    let offset = Offset::from_seconds(offset_minutes * 60).ok()?;
+    naive.to_zoned(offset.to_time_zone()).ok()
 }
 
 fn process_context(index: usize, observed_at_utc: &str) -> EspObservationContext {
@@ -1838,6 +1855,25 @@ mod tests {
     }
 
     #[test]
+    fn native_sample_retains_leap_second_in_both_source_formats() {
+        for raw in ["2017-01-01T00:59:60.125+01:00", "20170101005960.125000+060"] {
+            let start = process(42, None, "msiexec.exe", raw, None);
+            assert_eq!(
+                process_timestamp(raw).normalized_utc.as_deref(),
+                Some("2016-12-31T23:59:60Z")
+            );
+            assert_eq!(
+                coherent_process_sample_time(&[start], "2016-12-31T23:59:59.999Z".into()),
+                "2016-12-31T23:59:60.125Z"
+            );
+            assert_eq!(
+                coherent_process_sample_time(&[], "2017-01-01T00:59:60.125+01:00".into()),
+                "2016-12-31T23:59:60.125Z"
+            );
+        }
+    }
+
+    #[test]
     fn process_born_during_snapshot_query_keeps_a_correlatable_sample_time() {
         let query_completed = Arc::new(AtomicBool::new(false));
         let provider = DelayedBirthProcessProvider {
@@ -1849,10 +1885,10 @@ mod tests {
             "2026-07-15T14:00:02Z".to_string()
         });
         let observation = &evidence.observations[0];
-        let started = DateTime::parse_from_rfc3339(&observation.process_start_time.raw_text)
-            .expect("process start time");
-        let sampled = DateTime::parse_from_rfc3339(&observation.context.observed_at_utc)
-            .expect("process sample time");
+        let started =
+            parse_rfc3339(&observation.process_start_time.raw_text).expect("process start time");
+        let sampled =
+            parse_rfc3339(&observation.context.observed_at_utc).expect("process sample time");
 
         assert!(
             sampled >= started,

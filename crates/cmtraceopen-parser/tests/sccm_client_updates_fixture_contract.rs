@@ -1,4 +1,3 @@
-use chrono::{DateTime, SecondsFormat, Utc};
 use cmtraceopen_parser::{
     models::log_entry::LogFormat,
     parser::{parse_content_with_selection, ResolvedParser},
@@ -2006,14 +2005,16 @@ fn counterpart_source_failures(
             record.timestamp.offset_minutes,
         ) {
             (SccmTimeOrderingState::NormalizedUtc, Some(utc_millis), Some(offset_minutes)) => {
-                DateTime::<Utc>::from_timestamp_millis(utc_millis).map(|timestamp| {
-                    serde_json::json!({
-                        "normalizedUtc": timestamp.to_rfc3339_opts(SecondsFormat::Millis, true),
-                        "utcMillis": utc_millis,
-                        "offsetMinutes": offset_minutes,
-                        "orderingState": "normalizedUtc"
+                jiff::Timestamp::from_millisecond(utc_millis)
+                    .ok()
+                    .map(|timestamp| {
+                        serde_json::json!({
+                            "normalizedUtc": format!("{timestamp:.3}"),
+                            "utcMillis": utc_millis,
+                            "offsetMinutes": offset_minutes,
+                            "orderingState": "normalizedUtc"
+                        })
                     })
-                })
             }
             _ => None,
         };

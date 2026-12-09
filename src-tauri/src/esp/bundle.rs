@@ -9,7 +9,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use chrono::{SecondsFormat, Utc};
 use cmtraceopen_parser::intune::enrollment::windows::esp::{
     EspArtifactCoverage, EspArtifactStatus, EspDeliveryOptimizationEventKind,
     EspDeliveryOptimizationEvidence, EspDeliveryOptimizationObservation, EspDiagnosticsReducer,
@@ -19,6 +18,7 @@ use cmtraceopen_parser::intune::enrollment::windows::esp::{
     EspSourceKind, EspSystemFact, EspSystemObservation,
 };
 use cmtraceopen_parser::parser::registry::{RegistryParseResult, RegistryValue, RegistryValueKind};
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -308,7 +308,7 @@ pub fn analyze_captured_evidence(
     path: &Path,
     request_id: &str,
 ) -> Result<EspDiagnosticsSnapshot, BundleError> {
-    let observed_at_utc = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let observed_at_utc = format!("{:.3}", Timestamp::now());
     analyze_captured_evidence_at(path, request_id, &observed_at_utc)
 }
 

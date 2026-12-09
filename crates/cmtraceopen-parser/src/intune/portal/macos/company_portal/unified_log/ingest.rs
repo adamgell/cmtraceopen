@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, NaiveDateTime};
+use jiff::{civil::DateTime, Zoned};
 use serde_json::{Map, Value};
 
 use super::models::*;
@@ -732,18 +732,38 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
         return PortalTimestamp::unspecified();
     }
 
-    for format in ["%Y-%m-%d %H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%.f%z"] {
-        if let Ok(parsed) = DateTime::parse_from_str(trimmed, format) {
-            return from_offset_datetime(raw, parsed);
+    let parsing_text = crate::timestamp::truncate_fraction_to_nanoseconds(trimmed);
+    let has_minute_offset =
+        trimmed
+            .rsplit_once(['+', '-', '\u{2212}'])
+            .is_some_and(|(_, offset)| match offset.as_bytes() {
+                [h1, h2, m1, m2] | [h1, h2, b':', m1, m2] => {
+                    [h1, h2, m1, m2].into_iter().all(u8::is_ascii_digit)
+                }
+                _ => false,
+            });
+    if has_minute_offset {
+        for format in [
+            "%Y-%m-%d %H:%M:%S%.f%z",
+            "%Y-%m-%dT%H:%M:%S%.f%z",
+            "%Y-%m-%d %H:%M:%S%.f%:z",
+            "%Y-%m-%dT%H:%M:%S%.f%:z",
+        ] {
+            if let Some(parsed) = Zoned::strptime(format, parsing_text.as_ref())
+                .ok()
+                .filter(|parsed| parsed.offset().seconds().unsigned_abs() < 24 * 60 * 60)
+            {
+                return from_offset_datetime(raw, parsed);
+            }
         }
     }
 
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
+    if let Ok(parsed) = crate::timestamp::parse_rfc3339_zoned(trimmed) {
         return from_offset_datetime(raw, parsed);
     }
 
     for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
-        if NaiveDateTime::parse_from_str(trimmed, format).is_ok() {
+        if DateTime::strptime(format, parsing_text.as_ref()).is_ok() {
             return PortalTimestamp {
                 raw_text: raw.to_string(),
                 original_offset: None,
@@ -761,8 +781,13 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
     }
 }
 
-fn from_offset_datetime(raw: &str, parsed: DateTime<chrono::FixedOffset>) -> PortalTimestamp {
-    let offset_seconds = parsed.offset().local_minus_utc();
+fn from_offset_datetime(raw: &str, parsed: Zoned) -> PortalTimestamp {
+    // The accepted offset is the rightmost marker, even without a date/time separator.
+    let leap_second = raw
+        .trim()
+        .rsplit_once(['+', '-', '\u{2212}', 'Z', 'z'])
+        .is_some_and(|(clock, _)| crate::timestamp::clock_has_leap_second(clock));
+    let offset_seconds = parsed.offset().seconds();
     let kind = if offset_seconds == 0 {
         PortalTimestampKind::Utc
     } else {
@@ -771,12 +796,11 @@ fn from_offset_datetime(raw: &str, parsed: DateTime<chrono::FixedOffset>) -> Por
     PortalTimestamp {
         raw_text: raw.to_string(),
         original_offset: Some(format_offset(offset_seconds)),
-        normalized_utc: Some(
-            parsed
-                .with_timezone(&chrono::Utc)
-                .format("%Y-%m-%dT%H:%M:%S%.6fZ")
-                .to_string(),
-        ),
+        normalized_utc: Some(crate::timestamp::utc_string_with_precision(
+            parsed.timestamp(),
+            leap_second,
+            6,
+        )),
         kind,
     }
 }

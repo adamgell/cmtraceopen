@@ -73,9 +73,9 @@ pub fn parse_lines(lines: &[&str], file_path: &str) -> (Vec<LogEntry>, u32) {
 
             let severity = severity_from_letter(severity_str);
 
-            let timestamp = chrono::NaiveDate::from_ymd_opt(yr, mon, day)
-                .and_then(|d| d.and_hms_milli_opt(h, m, s, ms))
-                .map(|dt| dt.and_utc().timestamp_millis());
+            let timestamp = crate::parser::civil_date(yr, mon, day)
+                .and_then(|d| crate::parser::civil_time(d, h, m, s, ms))
+                .map(crate::parser::utc_millis);
 
             let timestamp_display = Some(format!(
                 "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",

@@ -2,7 +2,8 @@ use std::fs;
 use std::io::BufReader;
 use std::path::Path;
 
-use chrono::NaiveDateTime;
+use cmtraceopen_parser::timestamp::EvidenceTimestamp;
+use jiff::civil::DateTime;
 use regex::Regex;
 
 use crate::error::AppError;
@@ -50,8 +51,11 @@ fn parse_line(line: &str) -> Option<JamfSelfServiceEvent> {
     let ts_raw = caps.name("ts")?.as_str();
     let msg = caps.name("msg")?.as_str();
 
-    let ts = NaiveDateTime::parse_from_str(ts_raw, "%Y-%m-%d %H:%M:%S").ok()?;
-    let timestamp = local_naive_to_utc(ts);
+    let ts = DateTime::strptime("%Y-%m-%d %H:%M:%S", ts_raw).ok()?;
+    let timestamp = EvidenceTimestamp::new(
+        local_naive_to_utc(ts)?,
+        cmtraceopen_parser::timestamp::clock_has_leap_second(ts_raw),
+    )?;
 
     let (action, item_name, result) = classify(msg);
 
@@ -94,4 +98,13 @@ fn classify(msg: &str) -> (String, Option<String>, Option<String>) {
         return ("launch".to_string(), None, None);
     }
     ("info".to_string(), Some(msg.to_string()), None)
+}
+
+#[test]
+fn keeps_leap_marker_from_the_log_clock() {
+    let timestamp = parse_line("[2016-12-31 23:59:60] Application successfully launched")
+        .unwrap()
+        .timestamp;
+    assert!(timestamp.is_leap_second());
+    assert!(timestamp.to_string().ends_with(":60Z"));
 }

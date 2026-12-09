@@ -19,7 +19,7 @@ pub fn test_endpoint_connectivity() -> Vec<DsregcmdConnectivityResult> {
 
     for endpoint in TEST_ENDPOINTS {
         let start = std::time::Instant::now();
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let timestamp = cmtraceopen_parser::timestamp::offset_string(jiff::Timestamp::now());
 
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(std::time::Duration::from_secs(ENDPOINT_TIMEOUT_SECS)))

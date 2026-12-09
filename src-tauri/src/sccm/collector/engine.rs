@@ -3,11 +3,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use chrono::{SecondsFormat, Utc};
 use cmtraceopen_parser::sccm::server::windows::{
     declared_server_source_catalog, SccmServerSourceKind, SccmServerSourceSpec,
 };
 use cmtraceopen_parser::sccm::{classify_artifact_name, SccmRotation};
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 
 use crate::sccm::contract::{logical_artifact_ids_for_basename, sha256_bytes};
@@ -76,7 +76,7 @@ pub(crate) fn capture_discovered_environment(
         return Err(SccmCollectorError::NoRolesDetected);
     }
     prepare_private_bundle_root(bundle_root)?;
-    let captured_at_utc = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let captured_at_utc = format!("{:.0}", Timestamp::now());
     let mut statuses = Vec::new();
     let mut candidates = Vec::new();
     let mut client_coverage = Vec::new();

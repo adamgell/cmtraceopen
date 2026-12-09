@@ -399,7 +399,7 @@ pub fn extract_config(events: &[SysmonEvent], summary: &SysmonSummary) -> Sysmon
 
 /// Builds pre-computed dashboard aggregations from parsed events.
 pub fn build_dashboard_data(events: &[SysmonEvent]) -> SysmonDashboardData {
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
 
     const TOP_N: usize = 20;
 
@@ -495,8 +495,8 @@ pub fn build_dashboard_data(events: &[SysmonEvent]) -> SysmonDashboardData {
         let mut vec: Vec<TimeBucket> = map
             .into_iter()
             .map(|(ms, count)| {
-                let ts = DateTime::<Utc>::from_timestamp_millis(ms)
-                    .map(|dt| dt.to_rfc3339())
+                let ts = Timestamp::from_millisecond(ms)
+                    .map(cmtraceopen_parser::timestamp::offset_string)
                     .unwrap_or_default();
                 TimeBucket {
                     timestamp: ts,
@@ -600,16 +600,7 @@ fn extract_event_id(system: &Value) -> u32 {
 
 /// Parse ISO 8601 timestamp to unix millis.
 fn parse_timestamp_ms(ts: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(ts)
-        .ok()
-        .or_else(|| {
-            // Handle timestamps like "2024-04-28T22:08:22.025812200Z" that may have
-            // extra precision beyond what RFC 3339 strictly allows
-            chrono::NaiveDateTime::parse_from_str(ts.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S%.f")
-                .ok()
-                .map(|ndt| ndt.and_utc().fixed_offset())
-        })
-        .map(|dt| dt.timestamp_millis())
+    crate::parser::windows_event_millis(ts)
 }
 
 fn get_data_str(event_data: &Value, key: &str) -> Option<String> {

@@ -8907,6 +8907,32 @@ fn finding_by_id<'a>(findings: &'a [EspDiagnosticFinding], id: &str) -> &'a EspD
 }
 
 #[test]
+fn stalled_workload_preserves_the_threshold_across_a_leap_second() {
+    let mut snapshot = findings_snapshot();
+    snapshot.workloads = vec![findings_workload(
+        "app",
+        EspTrackedKind::Msi,
+        EspNormalizedStatus::Installing,
+        Some(false),
+        "2016-12-31T23:59:60.100Z",
+    )];
+
+    for (generated_at, stalled) in [
+        ("2017-01-01T00:14:59.900Z", false),
+        ("2017-01-01T00:15:00.100Z", true),
+    ] {
+        snapshot.generated_at_utc = generated_at.to_string();
+        assert_eq!(
+            derive_findings(&snapshot)
+                .iter()
+                .any(|finding| finding.finding_id == "workload-stalled"),
+            stalled,
+            "unexpected stall result at {generated_at}"
+        );
+    }
+}
+
+#[test]
 fn findings_failed_blocking_app_and_stalled_install_are_evidence_backed() {
     let mut snapshot = findings_snapshot();
     snapshot.workloads = vec![

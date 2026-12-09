@@ -352,13 +352,7 @@ fn parsed_timestamp_epoch(record: &EvtxRecord) -> Option<i64> {
     if timestamp.is_empty() {
         return None;
     }
-    chrono::DateTime::parse_from_rfc3339(timestamp)
-        .map(|parsed| parsed.timestamp_millis())
-        .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%dT%H:%M:%S%.f")
-                .map(|parsed| parsed.and_utc().timestamp_millis())
-        })
-        .ok()
+    crate::parser::windows_event_millis(timestamp)
 }
 
 /// Converts one event, or reports why it has no position.

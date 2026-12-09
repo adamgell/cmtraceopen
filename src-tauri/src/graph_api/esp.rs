@@ -5,7 +5,6 @@ use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use cmtraceopen_parser::intune::enrollment::windows::esp::{
     EspClassifiedString, EspCorrelationConfidence, EspEvidenceRef, EspGraphAppRecord,
     EspGraphAssignment, EspGraphAssignmentIntent, EspGraphAutopilotEvent,
@@ -15,6 +14,9 @@ use cmtraceopen_parser::intune::enrollment::windows::esp::{
     EspGraphScriptRecord, EspGraphTargetKind, EspGraphTargeting, EspIdentityEvidence, EspJoinMode,
     EspNormalizedStatus, EspRawStatus, EspSensitivity, EspStatus, EspStatusDetail, EspTimestamp,
     EspTimestampKind, GraphApiVersion, GraphSection, GraphSectionError, GraphSectionStatus,
+};
+use cmtraceopen_parser::timestamp::{
+    instant_order_key, parse_rfc3339, parse_rfc3339_zoned, utc_string_with_leap,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2166,9 +2168,11 @@ fn graph_status(raw: &str) -> EspStatus {
     }
 }
 
+type GraphInstant = (i64, bool, jiff::Timestamp);
+
 struct EvidenceWindow {
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: GraphInstant,
+    end: GraphInstant,
 }
 
 fn evidence_window(request: &EspGraphRequest) -> Result<Option<EvidenceWindow>, GraphClientError> {
@@ -2193,33 +2197,34 @@ fn evidence_window(request: &EspGraphRequest) -> Result<Option<EvidenceWindow>, 
 fn graph_timestamp(
     raw: &str,
     scope: &str,
-) -> Result<(EspTimestamp, DateTime<Utc>), GraphClientError> {
-    let parsed = DateTime::parse_from_rfc3339(raw).map_err(|_| invalid_response(scope))?;
-    let instant = parsed.with_timezone(&Utc);
-    let is_utc = raw.ends_with('Z') || raw.ends_with('z');
+) -> Result<(EspTimestamp, GraphInstant), GraphClientError> {
+    let zoned = parse_rfc3339_zoned(raw).map_err(|_| invalid_response(scope))?;
+    let instant = zoned.timestamp();
+    let leap = raw.get(17..19) == Some("60");
+    let is_utc = raw.ends_with(['Z', 'z']);
     Ok((
         EspTimestamp {
             raw_text: raw.to_string(),
             original_offset: Some(if is_utc {
                 "Z".to_string()
             } else {
-                parsed.offset().to_string()
+                zoned.strftime("%:z").to_string()
             }),
-            normalized_utc: Some(instant.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+            normalized_utc: Some(utc_string_with_leap(instant, leap)),
             kind: if is_utc {
                 EspTimestampKind::Utc
             } else {
                 EspTimestampKind::Offset
             },
         },
-        instant,
+        instant_order_key(instant, leap),
     ))
 }
 
-fn parse_rfc3339_instant(raw: &str, scope: &str) -> Result<DateTime<Utc>, GraphClientError> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|timestamp| timestamp.with_timezone(&Utc))
-        .map_err(|_| invalid_response(scope))
+fn parse_rfc3339_instant(raw: &str, scope: &str) -> Result<GraphInstant, GraphClientError> {
+    let timestamp = parse_rfc3339(raw).map_err(|_| invalid_response(scope))?;
+    let leap = raw.get(17..19) == Some("60");
+    Ok(instant_order_key(timestamp, leap))
 }
 
 fn push_unique_guid(ids: &mut Vec<String>, value: &str) {
@@ -2379,6 +2384,28 @@ fn device_identifier_matches(identifier: &str, device: &EspGraphManagedDevice) -
 mod tests {
     use super::graph_status;
     use cmtraceopen_parser::intune::enrollment::windows::esp::EspNormalizedStatus;
+
+    #[test]
+    fn graph_timestamp_preserves_offset_and_precision_on_the_wire() {
+        let (timestamp, _) = super::graph_timestamp("2026-04-01T12:30:00.1+02:30", "test").unwrap();
+        let json = serde_json::to_value(timestamp).unwrap();
+        assert_eq!(json["rawText"], "2026-04-01T12:30:00.1+02:30");
+        assert_eq!(json["originalOffset"], "+02:30");
+        assert_eq!(json["normalizedUtc"], "2026-04-01T10:00:00.100Z");
+    }
+
+    #[test]
+    fn graph_evidence_window_orders_leap_second_after_normal_second() {
+        let ordinary = super::parse_rfc3339_instant("2016-12-31T23:59:59.999Z", "test").unwrap();
+        let (timestamp, leap) =
+            super::graph_timestamp("2017-01-01T00:59:60+01:00", "test").unwrap();
+        let next = super::parse_rfc3339_instant("2017-01-01T00:00:00Z", "test").unwrap();
+        assert!(ordinary < leap && leap < next);
+        assert_eq!(
+            timestamp.normalized_utc.as_deref(),
+            Some("2016-12-31T23:59:60Z")
+        );
+    }
 
     #[test]
     fn graph_script_status_covers_every_documented_run_state() {

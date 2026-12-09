@@ -1,3 +1,7 @@
 [workspace]
 members = ["src-tauri", "crates/cmtraceopen-parser", "crates/tauri-plugin-single-instance"]
+exclude = ["crates/tauri-utils"]
 resolver = "2"
+
+[patch.crates-io]
+tauri-utils = { path = "crates/tauri-utils" }

@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use chrono::DateTime;
 use cmtraceopen_parser::sccm::{
     classify_artifact_name, normalize_ccm_artifact, normalize_key, SccmArtifact,
     SccmArtifactFamily, SccmCorrelationKeyKind, SccmCoverageState, SccmEvidence, SccmKeyConfidence,
@@ -396,7 +395,7 @@ fn artifact_is_exact_candidate(manifest: &Value, artifact: &Value) -> bool {
         && artifact_has_exact_public_provenance(artifact)
         && artifact["collectedUtc"]
             .as_str()
-            .is_some_and(|value| DateTime::parse_from_rfc3339(value).is_ok())
+            .is_some_and(|value| cmtraceopen_parser::timestamp::parse_rfc3339(value).is_ok())
         && artifact["encoding"] == "utf-8"
         && artifact["bytesCopied"].as_u64().is_some()
         && artifact["collectionLimit"]["byteLimit"].as_u64().is_some()
@@ -1391,7 +1390,7 @@ fn identity_and_schema_failures(scenario: &str, manifest: &Value, expected: &Val
         || manifest["bundle"]["workflow"] != "hierarchyAndReplication"
         || manifest["bundle"]["capturedUtc"]
             .as_str()
-            .is_none_or(|value| DateTime::parse_from_rfc3339(value).is_err())
+            .is_none_or(|value| cmtraceopen_parser::timestamp::parse_rfc3339(value).is_err())
     {
         failures.push("manifest loses the versioned synthetic preparation boundary".to_owned());
     }
@@ -1503,7 +1502,7 @@ fn identity_and_schema_failures(scenario: &str, manifest: &Value, expected: &Val
             || !artifact_has_canonical_basename_rotation(artifact)
             || artifact["collectedUtc"]
                 .as_str()
-                .is_none_or(|value| DateTime::parse_from_rfc3339(value).is_err())
+                .is_none_or(|value| cmtraceopen_parser::timestamp::parse_rfc3339(value).is_err())
         {
             failures.push(format!("{artifact_id}: invalid typed provenance"));
         }
@@ -2360,7 +2359,7 @@ fn hierarchy_manifest_sources_and_physical_evidence_are_bounded() {
                 "{scenario}: manifest loses the additive server boundary"
             ));
         }
-        if DateTime::parse_from_rfc3339(
+        if cmtraceopen_parser::timestamp::parse_rfc3339(
             manifest["bundle"]["capturedUtc"]
                 .as_str()
                 .unwrap_or_default(),

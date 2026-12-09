@@ -9,7 +9,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use crate::intune::common::RecordedInstant;
 
 use crate::intune::evidence::{IntuneErrorCode, IntuneEvidenceRef};
 
@@ -631,7 +631,7 @@ fn source_statements(
 /// comparing them across two files would manufacture a contradiction that the
 /// evidence does not contain.
 fn ordering_is_contradictory(observations: &[ConfigurationObservation]) -> bool {
-    let mut by_artifact: BTreeMap<&str, Vec<(u64, DateTime<Utc>)>> = BTreeMap::new();
+    let mut by_artifact: BTreeMap<&str, Vec<(u64, RecordedInstant)>> = BTreeMap::new();
     for observation in observations.iter().filter(|obs| is_device_side(obs)) {
         let (Some(record_id), Some(instant)) = (
             observation.record_id,
@@ -642,13 +642,13 @@ fn ordering_is_contradictory(observations: &[ConfigurationObservation]) -> bool 
         if !observation.time_is_reliable {
             continue;
         }
-        let Ok(instant) = DateTime::parse_from_rfc3339(instant) else {
+        let Some(instant) = RecordedInstant::parse(instant) else {
             continue;
         };
         by_artifact
             .entry(observation.evidence_ref.source_artifact_id.as_str())
             .or_default()
-            .push((record_id, instant.with_timezone(&Utc)));
+            .push((record_id, instant));
     }
 
     by_artifact.into_values().any(|mut records| {

@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-const workflow = (name) => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), "utf8");
+const workflow = (name) => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), "utf8").replaceAll("\r\n", "\n");
 
 test("Linux CI refreshes the preinstalled FreeType provider before archive inspection", () => {
   const build = workflow("cmtrace-ci").split("\n  build:\n")[1];
@@ -16,6 +16,15 @@ test("Linux CI refreshes the preinstalled FreeType provider before archive inspe
   assert.match(packages, /\blibfreetype6\b/);
   assert.doesNotMatch(install, /apt-get (?:upgrade|dist-upgrade)|allow-unauthenticated|trusted=yes/);
   assert.ok(build.indexOf("- name: Install Linux dependencies") < build.indexOf("- name: Build Tauri app"));
+});
+
+test("Linux package producers refresh Expat from the archive before building", () => {
+  for (const name of ["cmtrace-ci", "cmtrace-release"]) {
+    const workflowText = workflow(name);
+    const install = workflowText.split("- name: Install Linux dependencies\n")[1].split("\n      - name:")[0];
+    assert.match(install, /sudo apt-get update[\s\S]*sudo apt-get install -y[\s\S]*\blibexpat1\b/, name);
+    assert.ok(workflowText.indexOf(install) < workflowText.indexOf("uses: tauri-apps/tauri-action@"), name);
+  }
 });
 
 test("only application package producers select the Ubuntu 22.04 baseline", () => {
