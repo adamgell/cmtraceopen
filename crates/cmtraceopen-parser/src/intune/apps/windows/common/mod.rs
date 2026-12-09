@@ -8,6 +8,10 @@
 mod redaction;
 
 pub(crate) use redaction::{
-    caseless_equal, caseless_key, find_ignore_case, fold_with_offsets, FoldedChar,
+    blank_redaction_tokens, caseless_equal, caseless_key, find_ignore_case, fold_with_offsets,
+    is_redaction_token, redact_text_parts, redact_text_with_spans, FoldedChar,
 };
-pub use redaction::{redact_field_value, redact_text, sid_occurrences};
+pub use redaction::{
+    redact_field_value, redact_text, sid_occurrences, split_leading_token,
+    MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
+};

@@ -6,7 +6,9 @@
 //! source-specific evidence that produced a conclusion.
 
 use crate::error_db::lookup::{detect_error_code_spans, lookup_error_code, ErrorLookupResult};
-use crate::intune::apps::windows::common::redact_text;
+use crate::intune::apps::windows::common::{
+    blank_redaction_tokens, is_redaction_token, redact_text, redact_text_parts,
+};
 use crate::intune::apps::windows::ime::models::{EventLogChannel, EventLogEntry, EventLogSeverity};
 use crate::intune::enrollment::windows::esp::{
     EspDiagnosticFinding, EspEvidenceRef, EspFindingConfidence, EspFindingSeverity,
@@ -418,6 +420,8 @@ fn has_error_context(message: &str, start: usize, end: usize) -> bool {
 /// Enrich every plausible error token in a message. Known spans are consulted first through the
 /// shared detector; the wider token scan then keeps unknown and malformed forms lossless too.
 pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
+    let token_input = blank_redaction_tokens(message);
+    let message = token_input.as_ref();
     let mut candidates = detect_error_code_spans(message)
         .into_iter()
         .filter_map(|span| {
@@ -1498,7 +1502,7 @@ fn adapt_event_entry_for_family(
         diagnostic_text.push(' ');
         diagnostic_text.push_str(value);
     }
-    let mut token_text = redact_text(&diagnostic_text);
+    let mut token_text = redact_text_parts(&entry.message, event_data);
     if !raw_xml.is_empty() {
         token_text.push(' ');
         token_text.push_str(&redact_diagnostic_xml(raw_xml));
@@ -2213,6 +2217,24 @@ pub fn redacted_display_projection(mut summary: DiagnosisSummary) -> DiagnosisSu
     summary.overview.outcome = redact_identifier(&summary.overview.outcome, &machines);
     summary.overview.headline = redact_identifier(&summary.overview.headline, &machines);
     summary
+}
+
+/// Clip already projected diagnosis text at a UTF-8 boundary without splitting a replacement.
+pub fn diagnosis_display_text_prefix(value: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(value.len());
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(start) = value[..end].rfind('[') {
+        if let Some(closing) = value[start..].find(']') {
+            let marker_end = start + closing + 1;
+            let marker = &value[start..marker_end];
+            if end < marker_end && (marker == "[redacted]" || is_redaction_token(marker)) {
+                end = start;
+            }
+        }
+    }
+    &value[..end]
 }
 
 fn normalize_correlation(mut edge: CorrelationEdge) -> CorrelationEdge {

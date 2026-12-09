@@ -14,6 +14,9 @@ import type {
 } from "./types";
 import type { EventLogAnalysis, EventLogEntry } from "../../types/event-log";
 import { useUiStore } from "../../stores/ui-store";
+import { exportDsregcmdShareableBundle } from "../../lib/commands";
+
+const { exportDsregcmdBundle } = vi.hoisted(() => ({ exportDsregcmdBundle: vi.fn() }));
 
 vi.mock("../../hooks/use-app-actions", () => ({
   useAppActions: () => ({
@@ -21,6 +24,7 @@ vi.mock("../../hooks/use-app-actions", () => ({
     openSourceFolderDialog: vi.fn(),
     pasteDsregcmdSource: vi.fn(),
     captureDsregcmdSource: vi.fn(),
+    exportDsregcmdBundle,
     commandState: { canRefresh: false },
     refreshActiveSource: vi.fn(),
   }),
@@ -348,12 +352,31 @@ afterEach(() => {
 beforeEach(() => {
   useUiStore.setState({ currentPlatform: "windows" });
   useDsregcmdStore.getState().clear();
+  exportDsregcmdBundle.mockReset();
 });
 
 /** Matches any button the removed header row used to carry, including the old "Capture" label and the toolbar's "Capture now". */
 const NO_HEADER_BUTTONS = /^(Capture|Paste|Open (Text File|Evidence Folder))/;
 
 describe("DsregcmdWorkspace fixtures", () => {
+  it("shows an export error beside the capture action", async () => {
+    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", analysisResult(), {
+      ...sourceContext(),
+      bundlePath: "C:/fixture/capture",
+    });
+    vi.mocked(invoke).mockRejectedValueOnce("Choose a different export folder.");
+    exportDsregcmdBundle.mockImplementationOnce(() =>
+      exportDsregcmdShareableBundle("C:/fixture/capture", "C:/fixture/output"),
+    );
+    render(<DsregcmdSidebar />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Export shareable bundle" }));
+
+    expect(await screen.findByText("Could not finish the shareable export.")).toBeInTheDocument();
+    expect(screen.getByText("Choose a different export folder.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Export shareable bundle" })).toBeEnabled();
+  });
+
   it.each([
     { mdmEnrolled: false, label: "Not enrolled" },
     { mdmEnrolled: null, label: "Unknown" },
