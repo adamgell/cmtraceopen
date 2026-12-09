@@ -12,6 +12,7 @@ use regex::{Captures, Regex};
 use std::sync::OnceLock;
 
 use crate::models::log_entry::{LogEntry, LogFormat, Severity};
+use crate::timestamp::{clock_has_leap_second, EvidenceTimestamp};
 
 /// Maximum UTF-8 byte length of one in-memory Device Inventory logical record.
 ///
@@ -516,6 +517,8 @@ fn parse_harvester(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
     let time = caps.name("time").expect("time capture").as_str();
     let timestamp = DateTime::strptime("%m/%d/%Y %I:%M:%S %p", format!("{date} {time}")).ok();
     let valid = timestamp.is_some();
+    let (timestamp, timestamp_display) =
+        inventory_timestamp_fields(timestamp, time, "%m-%d-%Y %H:%M:");
     let message = caps.name("message").expect("message capture").as_str();
     let severity = match caps.name("level").expect("level capture").as_str() {
         "Information" => Severity::Info,
@@ -530,11 +533,8 @@ fn parse_harvester(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
             message,
             severity,
             EntryMetadata {
-                timestamp: timestamp
-                    .and_then(|value| Offset::UTC.to_timestamp(value).ok())
-                    .map(crate::timestamp::epoch_millis),
-                timestamp_display: timestamp
-                    .map(|value| value.strftime("%m-%d-%Y %H:%M:%S.000").to_string()),
+                timestamp,
+                timestamp_display,
                 ..EntryMetadata::default()
             },
         ),
@@ -556,6 +556,8 @@ fn parse_adaptor(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
         .parse::<u32>()
         .ok();
     let valid = timestamp.is_some() && pid.is_some();
+    let (timestamp, timestamp_display) =
+        inventory_timestamp_fields(timestamp, timestamp_text, "%Y-%m-%d %H:%M:");
     let message = caps.name("message").expect("message capture").as_str();
 
     (
@@ -564,11 +566,8 @@ fn parse_adaptor(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
             message,
             Severity::Info,
             EntryMetadata {
-                timestamp: timestamp
-                    .and_then(|value| Offset::UTC.to_timestamp(value).ok())
-                    .map(crate::timestamp::epoch_millis),
-                timestamp_display: timestamp
-                    .map(|value| value.strftime("%Y-%m-%d %H:%M:%S.000").to_string()),
+                timestamp,
+                timestamp_display,
                 thread: pid,
                 thread_display: pid.map(|pid| format!("{pid} (0x{pid:X})")),
                 ..EntryMetadata::default()
@@ -576,6 +575,23 @@ fn parse_adaptor(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
         ),
         valid,
     )
+}
+
+fn inventory_timestamp_fields(
+    timestamp: Option<DateTime>,
+    source_clock: &str,
+    display_prefix: &str,
+) -> (Option<i64>, Option<String>) {
+    let leap = clock_has_leap_second(source_clock);
+    let epoch = timestamp
+        .and_then(|value| Offset::UTC.to_timestamp(value).ok())
+        .and_then(|instant| EvidenceTimestamp::new(instant, leap))
+        .map(EvidenceTimestamp::epoch_millis);
+    let display = timestamp.map(|value| {
+        let second = if leap { 60 } else { value.second() };
+        format!("{}{second:02}.000", value.strftime(display_prefix))
+    });
+    (epoch, display)
 }
 
 fn parse_rotation(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
