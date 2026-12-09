@@ -383,17 +383,32 @@ export function EventLogWorkspace() {
     return <SourcePicker />;
   }
 
+  const loadErrorAlert = loadError && (
+    <div
+      role="alert"
+      style={{
+        color: tokens.colorPaletteRedForeground1,
+        padding: "4px 12px",
+      }}
+    >
+      {loadError}
+    </div>
+  );
+
   if (isLoading && records.length === 0) {
     return (
-      <div
-        style={{
-          flex: 1,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-        }}
-      >
-        <Spinner label="Loading event logs..." />
+      <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
+        {loadErrorAlert}
+        <div
+          style={{
+            flex: 1,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Spinner label="Loading event logs..." />
+        </div>
       </div>
     );
   }
@@ -407,17 +422,7 @@ export function EventLogWorkspace() {
         overflow: "hidden",
       }}
     >
-      {loadError && (
-        <div
-          role="alert"
-          style={{
-            color: tokens.colorPaletteRedForeground1,
-            padding: "4px 12px",
-          }}
-        >
-          {loadError}
-        </div>
-      )}
+      {loadErrorAlert}
       {diagnosisError && (
         <div
           role="alert"
