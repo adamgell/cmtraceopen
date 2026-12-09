@@ -23,6 +23,7 @@ const mdmDerived = (overrides: Partial<MdmDerived>) =>
   buildDerived({
     mdmEnrolled: null,
     mdmUrlsPresent: null,
+    confirmedEnrollmentCount: null,
     missingMdm: false,
     missingComplianceUrl: false,
     ...overrides,

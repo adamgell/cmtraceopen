@@ -2497,14 +2497,32 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // `multiple-enrollments` and the active enrollment count (reducer-contract
-    // ruling 2 on #924). Run the group with `--lib multiple_enrollments_`.
+    // Multiple enrollments confirmed by matching registry and task evidence.
     // ---------------------------------------------------------------------
 
     const MULTIPLE_ENROLLMENTS: &str = "multiple-enrollments";
     const GUID_B: &str = "BBBBBBBB-2222-3333-4444-CCCCCCCCCCCC";
     const GUID_C: &str = "CCCCCCCC-3333-4444-5555-DDDDDDDDDDDD";
     const GUID_D: &str = "DDDDDDDD-4444-5555-6666-EEEEEEEEEEEE";
+
+    #[test]
+    fn state_one_registry_keys_on_a_domain_joined_host_do_not_prove_multiple_enrollments() {
+        // Preserve only the observed shape of the Windows control. None of
+        // these identifiers come from the host.
+        let entries = (1..=33)
+            .map(|index| {
+                let id = format!("aaaaaaaa-1111-2222-3333-{index:012x}");
+                keyed(Some(&id), Some(1), None)
+            })
+            .collect();
+        let status = "\n AzureAdJoined : NO\n DomainJoined : YES\n WorkplaceJoined : NO\n";
+        let (result, ids) = analyze_mdm(status, registry(entries), tasks(&[]));
+
+        assert_eq!(result.enrollment_evidence.unwrap().enrollment_count, 33);
+        assert_eq!(result.derived.confirmed_enrollment_count, Some(0));
+        assert_eq!(result.derived.mdm_enrolled, None);
+        assert!(!has(&ids, MULTIPLE_ENROLLMENTS), "{ids:?}");
+    }
 
     fn keyed(
         guid: Option<&str>,
@@ -2519,9 +2537,8 @@ mod tests {
         }
     }
 
-    /// The fixture matrix shared with `activeEnrollmentCount` in
-    /// `fact-group-builders.test.ts`: each case's entries and its active count.
-    fn active_count_matrix() -> Vec<(&'static str, Vec<DsregcmdEnrollmentEntry>, usize)> {
+    /// Each fixture tests registry state consensus with matching task GUIDs.
+    fn confirmed_count_matrix() -> Vec<(&'static str, Vec<DsregcmdEnrollmentEntry>, u32)> {
         let ms = Some("MS DM Server");
         vec![
             ("no keys", vec![], 0),
@@ -2577,6 +2594,14 @@ mod tests {
                 ],
                 0,
             ),
+            (
+                "one GUID with an active state and an unreported state",
+                vec![
+                    keyed(Some(MDM_GUID), Some(1), ms),
+                    keyed(Some(MDM_GUID_VARIANT), None, None),
+                ],
+                1,
+            ),
             ("no GUID", vec![keyed(None, Some(1), ms)], 0),
             (
                 "not GUID-shaped",
@@ -2607,22 +2632,33 @@ mod tests {
     }
 
     #[test]
-    fn multiple_enrollments_active_count_matrix() {
-        use crate::dsregcmd::extended::active_enrollment_count;
-
-        for (name, entries, expected) in active_count_matrix() {
+    fn multiple_enrollments_confirmed_count_matrix() {
+        for (name, entries, expected) in confirmed_count_matrix() {
             let evidence = registry(entries).expect("registry evidence");
-            assert_eq!(active_enrollment_count(&evidence), expected, "{name}");
-            let (_, ids) = analyze_mdm(&mdm_status(Join::Joined, true), Some(evidence), None);
+            let (result, ids) = analyze_mdm(
+                &mdm_status(Join::Joined, true),
+                Some(evidence),
+                tasks(&[MDM_GUID_VARIANT, GUID_B, GUID_C, GUID_D]),
+            );
+            assert_eq!(
+                result.derived.confirmed_enrollment_count,
+                Some(expected),
+                "{name}"
+            );
+            assert_eq!(
+                result.derived.mdm_enrolled,
+                (expected > 0).then_some(true),
+                "{name}"
+            );
             assert_eq!(has(&ids, MULTIPLE_ENROLLMENTS), expected > 1, "{name}");
         }
     }
 
     /// Three registry keys (state 1, no values, state 6) are three keys for
-    /// the negative but one active enrollment: no multiple-enrollments, and no
+    /// the negative but no confirmed enrollment: no multiple-enrollments, and no
     /// negative either.
     #[test]
-    fn multiple_enrollments_ignore_keys_that_are_not_active() {
+    fn multiple_enrollments_ignore_keys_without_task_corroboration() {
         let (result, ids) = analyze_mdm(
             &mdm_status(Join::Joined, true),
             registry(vec![
@@ -2639,13 +2675,14 @@ mod tests {
                 .map(|e| e.enrollment_count),
             Some(3)
         );
+        assert_eq!(result.derived.confirmed_enrollment_count, None);
         assert!(!has(&ids, MULTIPLE_ENROLLMENTS));
         assert_eq!(result.derived.mdm_enrolled, None);
         assert!(!has(&ids, MISSING_WARNING));
     }
 
     #[test]
-    fn multiple_enrollments_fire_for_two_active_entries_with_different_providers() {
+    fn multiple_enrollments_fire_for_two_confirmed_entries_with_different_providers() {
         let analysis = analyze_mdm(
             &mdm_status(Join::Joined, true),
             registry(vec![
@@ -2653,22 +2690,39 @@ mod tests {
                 keyed(Some(GUID_B), Some(1), Some("Contoso MDM")),
                 keyed(Some(GUID_C), Some(6), Some("MS DM Server")),
             ]),
-            tasks(&[MDM_GUID]),
+            tasks(&[MDM_GUID, GUID_B]),
         );
         assert!(has(&analysis.1, MULTIPLE_ENROLLMENTS));
         let evidence = multiple_enrollments_evidence(&analysis);
         assert!(
             evidence
                 .iter()
-                .any(|line| line == "Active enrollments (EnrollmentState 1): 2"),
+                .any(|line| line == "Confirmed enrollments in this capture: 2"),
             "{evidence:?}"
         );
         assert!(
             evidence
                 .iter()
-                .any(|line| line == "Enrollment registry keys: 3"),
+                .any(|line| line == "Distinct enrollment registry GUIDs: 3"),
             "{evidence:?}"
         );
+        let public = crate::dsregcmd::redaction::redacted_analysis(&analysis.0);
+        assert_eq!(public.derived.confirmed_enrollment_count, Some(2));
+    }
+
+    #[test]
+    fn repeated_tasks_confirm_one_registry_key() {
+        let (result, ids) = analyze_mdm(
+            &mdm_status(Join::Joined, true),
+            registry(vec![
+                keyed(Some(MDM_GUID), Some(1), None),
+                keyed(Some(GUID_B), Some(1), None),
+            ]),
+            tasks(&[MDM_GUID, MDM_GUID_VARIANT]),
+        );
+        assert_eq!(result.derived.confirmed_enrollment_count, Some(1));
+        assert_eq!(result.derived.mdm_enrolled, Some(true));
+        assert!(!has(&ids, MULTIPLE_ENROLLMENTS));
     }
 
     #[test]
@@ -2679,7 +2733,7 @@ mod tests {
                 keyed(Some(MDM_GUID), Some(1), None),
                 keyed(Some(GUID_B), Some(1), None),
             ]),
-            None,
+            tasks(&[MDM_GUID_VARIANT, GUID_B]),
         );
         assert!(has(&ids, MULTIPLE_ENROLLMENTS));
     }
@@ -2695,12 +2749,16 @@ mod tests {
         let orders: [[usize; 4]; 4] = [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]];
         for order in orders {
             let permuted = order.iter().map(|&i| entries[i].clone()).collect();
-            let analysis = analyze_mdm(&mdm_status(Join::Joined, true), registry(permuted), None);
+            let analysis = analyze_mdm(
+                &mdm_status(Join::Joined, true),
+                registry(permuted),
+                tasks(&[MDM_GUID, MDM_GUID_VARIANT, GUID_B, GUID_C]),
+            );
             assert!(has(&analysis.1, MULTIPLE_ENROLLMENTS), "{order:?}");
             assert!(
                 multiple_enrollments_evidence(&analysis)
                     .iter()
-                    .any(|line| line == "Active enrollments (EnrollmentState 1): 2"),
+                    .any(|line| line == "Confirmed enrollments in this capture: 2"),
                 "{order:?}"
             );
         }

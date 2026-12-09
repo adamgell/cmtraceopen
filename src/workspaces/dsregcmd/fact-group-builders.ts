@@ -12,7 +12,6 @@ import {
   type DisplayPhaseAssessment,
   type FactGroup,
   type FactRow,
-  activeEnrollmentCount,
   enrollmentGuidKey,
   formatBool,
   formatCertificateValidityRange,
@@ -749,31 +748,26 @@ export function buildEnrollmentStatusGroup(
   if (!result.enrollmentEvidence) {
     return [];
   }
-  const activeCount = activeEnrollmentCount(result.enrollmentEvidence);
+  const confirmedCount = result.derived.confirmedEnrollmentCount;
   return [
     {
       id: "enrollment-status",
       title: "Enrollment Status",
       caption:
-        "Keys under the Enrollments registry key, and how many are active (EnrollmentState 1).",
+        "Distinct registry GUIDs and enrollments corroborated by matching EnterpriseMgmt tasks.",
       rows: withNotReportedMetadata([
         {
-          // Counts every GUID key, whatever its values: it errs high on
-          // purpose for the negative, so it is never "good". It warns exactly
-          // when the parser raised `enrollment-missing-on-joined`, read through
-          // the same helper as the MDM chip and the visibility tone, and is
-          // neutral otherwise (an empty registry beside a task GUID, or a
-          // device that is not joined).
-          label: "Enrollment registry keys",
+          // Use the same missing-enrollment warning as the MDM chip.
+          label: "Distinct enrollment registry GUIDs",
           value: String(result.enrollmentEvidence.enrollmentCount),
           tone: hasEnrollmentMissingOnJoined(result)
             ? ("warn" as const)
             : ("neutral" as const),
         },
         {
-          label: "Active enrollments (EnrollmentState 1)",
-          value: String(activeCount),
-          tone: activeCount > 1 ? ("warn" as const) : ("neutral" as const),
+          label: "Confirmed enrollments in this capture",
+          value: formatValue(confirmedCount),
+          tone: (confirmedCount ?? 0) > 1 ? ("warn" as const) : ("neutral" as const),
         },
         ...(() => {
           // GUID identity ignores braces and case, as the parser compares it.
@@ -786,7 +780,7 @@ export function buildEnrollmentStatusGroup(
             const guidKey = enrollmentGuidKey(e.guid);
             const hasTaskMatch = guidKey !== null && taskGuidSet.has(guidKey);
             return {
-              label: `Enrollment ${i + 1}`,
+              label: `Registry entry ${i + 1}`,
               value: [
                 e.guid ?? "(no GUID)",
                 e.upn ?? "(no UPN)",
@@ -798,10 +792,6 @@ export function buildEnrollmentStatusGroup(
               ]
                 .filter(Boolean)
                 .join(" — "),
-              tone:
-                e.enrollmentState === 1 && hasTaskMatch
-                  ? ("good" as const)
-                  : undefined,
             };
           });
         })(),
@@ -849,16 +839,12 @@ export function buildEnterpriseMgmtTasksGroup(
             const guidKey = enrollmentGuidKey(guid);
             const matchingEnrollment =
               guidKey === null ? undefined : enrollmentByGuid.get(guidKey);
-            const enrolled =
-              matchingEnrollment?.enrollmentState === 1;
             return {
               label: guid,
               value: matchingEnrollment
                 ? `Registry match — ${matchingEnrollment.upn ?? "(no UPN)"} — state=${matchingEnrollment.enrollmentState}`
                 : "No matching enrollment registry entry",
-              tone: enrolled
-                ? ("good" as const)
-                : ("neutral" as const),
+              tone: "neutral" as const,
             };
           },
         ),

@@ -156,6 +156,7 @@ export function buildDerived(overrides: Partial<DsregcmdDerived> = {}): Dsregcmd
     captureConfidenceReason: "",
     mdmEnrolled: null,
     mdmUrlsPresent: null,
+    confirmedEnrollmentCount: null,
     missingMdm: null,
     complianceUrlPresent: null,
     missingComplianceUrl: null,

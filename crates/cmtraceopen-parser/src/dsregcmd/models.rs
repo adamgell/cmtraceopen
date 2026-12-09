@@ -237,9 +237,8 @@ pub struct DsregcmdDerived {
     pub capture_confidence: DsregcmdCaptureConfidence,
     pub capture_confidence_reason: String,
     /// Registry-confirmed enrollment:
-    /// - `Some(true)` when an enrollment in `EnrollmentState` 1 has a GUID that
-    ///   matches an EnterpriseMgmt scheduled task GUID (ignoring braces and
-    ///   case).
+    /// - Some(true) when at least one enrollment is confirmed by its
+    ///   reconciled registry state and matching EnterpriseMgmt task GUID.
     /// - `Some(false)` only when the Enrollments export was read, holds no
     ///   enrollment, and the EnterpriseMgmt task evidence is absent or lists
     ///   no task.
@@ -249,6 +248,9 @@ pub struct DsregcmdDerived {
     ///
     /// URL presence never sets it; see `mdm_urls_present`.
     pub mdm_enrolled: Option<bool>,
+    /// Distinct enrollments corroborated in the capture. None means the
+    /// registry or scheduled-task evidence was not collected.
+    pub confirmed_enrollment_count: Option<u32>,
     /// Whether the dsregcmd capture shows an `MdmUrl` or `MdmComplianceUrl`.
     /// `Some(true)` or `None`: `None` when the capture does not show the fields
     /// or shows them empty, `-` or `n/a`. URL presence does not prove
@@ -329,8 +331,8 @@ pub struct DsregcmdEnrollmentEntry {
 pub struct DsregcmdEnrollmentEvidence {
     /// Enrollment registry keys: distinct GUID keys under the Enrollments root,
     /// whatever their values or state. It errs high on purpose and feeds only
-    /// the negative `mdm_enrolled`; positive claims use
-    /// `extended::active_enrollment_count`.
+    /// the negative MDM verdict. Positive claims require corroborating task
+    /// evidence.
     pub enrollment_count: u32,
     #[serde(default)]
     pub enrollments: Vec<DsregcmdEnrollmentEntry>,

@@ -130,6 +130,7 @@ pub(super) fn derive_facts(
         capture_confidence,
         capture_confidence_reason,
         mdm_enrolled: None,
+        confirmed_enrollment_count: None,
         mdm_urls_present,
         missing_mdm,
         compliance_url_present,

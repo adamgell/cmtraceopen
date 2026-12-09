@@ -185,7 +185,7 @@ export interface DsregcmdDerived {
   captureConfidence: DsregcmdCaptureConfidence;
   captureConfidenceReason: string;
   /**
-   * Registry-confirmed enrollment: true when an enrollment in state 1 matches
+   * Registry-confirmed enrollment: true when a reconciled state 1 matches
    * an EnterpriseMgmt task GUID; false only when the Enrollments export was
    * read, holds no enrollment, and the task evidence is absent or lists no
    * task; null otherwise (missing or unreadable export, an enrollment no task
@@ -193,6 +193,8 @@ export interface DsregcmdDerived {
    * sets it.
    */
   mdmEnrolled: boolean | null;
+  /** Matching registry and Task Scheduler evidence, or null if either was missing. */
+  confirmedEnrollmentCount: number | null;
   /**
    * true when dsregcmd shows an MdmUrl or MdmComplianceUrl; null when it does
    * not, or shows them empty, "-" or "n/a".
@@ -254,9 +256,8 @@ export interface DsregcmdEnrollmentEntry {
 
 export interface DsregcmdEnrollmentEvidence {
   /**
-   * Enrollment registry keys, whatever their values or state. It errs high on
-   * purpose and feeds only the negative; positive claims use
-   * `activeEnrollmentCount`.
+   * Distinct enrollment registry GUIDs, regardless of state. Positive
+   * claims use the analyzer's confirmedEnrollmentCount.
    */
   enrollmentCount: number;
   enrollments: DsregcmdEnrollmentEntry[];

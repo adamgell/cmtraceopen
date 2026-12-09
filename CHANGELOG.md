@@ -12,7 +12,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- **DsRegCmd enrollment evidence (#869)**: Count Enrollments subkeys whose GUID Windows writes without braces, which previously read as no enrollment on enrolled devices. Match enrollment and EnterpriseMgmt task GUIDs ignoring braces and case in the analyzer and the Facts panel. Treat a failed `reg export`, or an Enrollments export without its root key, as not collected rather than as an empty registry. Read EnterpriseMgmt task GUIDs from the task path on every line, so localized `schtasks` output is recognized, and write no task evidence when the query failed or its output was not recognized. `multiple-enrollments` now counts active enrollments (EnrollmentState 1) rather than registry keys, and the Facts panel shows "Enrollment registry keys" and "Active enrollments (EnrollmentState 1)" separately; the key count warns only where the missing-enrollment warning fires.
+- **DsRegCmd enrollment evidence (#869, #883)**: Recognize braced and unbraced registry GUIDs and collect matching task GUIDs from the Windows Task Scheduler. Failed collections remain missing evidence. The Facts panel shows distinct registry GUIDs and confirmed enrollments separately. The multiple-enrollments finding requires two distinct registry entries with reconciled state 1 and matching task GUIDs.
 
 ## [1.6.3] - 2026-10-20
 

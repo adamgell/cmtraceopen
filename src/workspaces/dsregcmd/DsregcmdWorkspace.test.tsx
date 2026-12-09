@@ -245,6 +245,7 @@ function analysisResult(): DsregcmdAnalysisResult {
       captureConfidence: "high",
       captureConfidenceReason: "Live capture includes dsregcmd and registry evidence.",
       mdmEnrolled: true,
+      confirmedEnrollmentCount: 1,
       mdmUrlsPresent: true,
       missingMdm: false,
       complianceUrlPresent: true,
@@ -361,6 +362,7 @@ function seedReady(
   result.derived.complianceUrlPresent = urls ? true : null;
   result.derived.missingComplianceUrl = urls ? false : null;
   result.derived.mdmEnrolled = mdmEnrolled;
+  result.derived.confirmedEnrollmentCount = mdmEnrolled === true ? 1 : null;
   if (mdmEnrolled === null) {
     result.enrollmentEvidence = null;
     result.scheduledTaskEvidence = null;

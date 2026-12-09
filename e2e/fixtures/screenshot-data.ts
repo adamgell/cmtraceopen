@@ -608,6 +608,7 @@ const DSREGCMD_RESULT = {
     // The fixture carries no enrollment registry evidence, so enrollment is
     // unknown; the MDM URLs above are what make visibility read Present.
     mdmEnrolled: null,
+    confirmedEnrollmentCount: null,
     mdmUrlsPresent: true,
     missingMdm: false,
     complianceUrlPresent: true,

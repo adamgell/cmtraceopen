@@ -5,7 +5,6 @@ import {
   buildEnterpriseMgmtTasksGroup,
   buildProxyConfigGroup,
 } from "./fact-group-builders";
-import { activeEnrollmentCount } from "./dsregcmd-formatters";
 import {
   buildAnalysisResult,
   buildDerived,
@@ -120,9 +119,9 @@ describe("enrollment and task GUID cross-reference", () => {
 
   it("marks an unbraced registry enrollment as matched by a braced task GUID", () => {
     const [group] = buildEnrollmentStatusGroup(result);
-    const row = group.rows.find((candidate) => candidate.label === "Enrollment 1");
+    const row = group.rows.find((candidate) => candidate.label === "Registry entry 1");
     expect(row?.value).toContain("task-matched");
-    expect(row?.tone).toBe("good");
+    expect(row?.tone ?? "neutral").toBe("neutral");
   });
 
   it("finds the registry match for a braced task GUID", () => {
@@ -130,7 +129,7 @@ describe("enrollment and task GUID cross-reference", () => {
     const row = group.rows.find((candidate) => candidate.label === bracedTaskGuid);
     expect(row?.value).toContain("Registry match");
     expect(row?.value).toContain("user@contoso.test");
-    expect(row?.tone).toBe("good");
+    expect(row?.tone ?? "neutral").toBe("neutral");
   });
 
   it("does not match a different GUID", () => {
@@ -142,20 +141,18 @@ describe("enrollment and task GUID cross-reference", () => {
     });
     const [enrollmentGroup] = buildEnrollmentStatusGroup(other);
     expect(
-      enrollmentGroup.rows.find((row) => row.label === "Enrollment 1")?.value,
+      enrollmentGroup.rows.find((row) => row.label === "Registry entry 1")?.value,
     ).not.toContain("task-matched");
     const [taskGroup] = buildEnterpriseMgmtTasksGroup(other);
     expect(taskGroup.rows[1]?.value).toBe("No matching enrollment registry entry");
   });
 });
 
-const KEY_ROW = "Enrollment registry keys";
-const ACTIVE_ROW = "Active enrollments (EnrollmentState 1)";
+const KEY_ROW = "Distinct enrollment registry GUIDs";
+const CONFIRMED_ROW = "Confirmed enrollments in this capture";
 const MDM_GUID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
 const MDM_GUID_VARIANT = "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
 const GUID_B = "BBBBBBBB-2222-3333-4444-CCCCCCCCCCCC";
-const GUID_C = "CCCCCCCC-3333-4444-5555-DDDDDDDDDDDD";
-const GUID_D = "DDDDDDDD-4444-5555-6666-EEEEEEEEEEEE";
 
 const keyed = (
   guid: string | null,
@@ -163,49 +160,33 @@ const keyed = (
   providerId: string | null = "MS DM Server",
 ): DsregcmdEnrollmentEntry => buildEnrollmentEntry({ guid, enrollmentState, providerId });
 
-/// The fixture matrix shared with `multiple_enrollments_active_count_matrix`
-/// in crates/cmtraceopen-parser/src/dsregcmd/rules.rs: each case's entries and
-/// its active count.
-const ACTIVE_COUNT_MATRIX: Array<[string, DsregcmdEnrollmentEntry[], number]> = [
-  ["no keys", [], 0],
-  ["one active", [keyed(MDM_GUID, 1)], 1],
-  ["active, no values, state 6", [keyed(MDM_GUID, 1), keyed(GUID_B, null, null), keyed(GUID_C, 6)], 1],
-  ["two active, different providers", [keyed(MDM_GUID, 1), keyed(GUID_B, 1, "Contoso MDM")], 2],
-  ["two active, no providers", [keyed(MDM_GUID, 1, null), keyed(GUID_B, 1, null)], 2],
-  ["none active", [keyed(MDM_GUID, 0), keyed(GUID_B, 2), keyed(GUID_C, 6), keyed(GUID_D, null)], 0],
-  ["one GUID braced and unbraced, both active", [keyed(MDM_GUID, 1), keyed(MDM_GUID_VARIANT, 1)], 1],
-  ["one GUID braced and unbraced, disagreeing", [keyed(MDM_GUID, 1), keyed(MDM_GUID_VARIANT, 6)], 0],
-  ["no GUID", [keyed(null, 1)], 0],
-  ["not GUID-shaped", [keyed("Context", 1)], 0],
-  ["three active", [keyed(MDM_GUID, 1), keyed(GUID_B, 1), keyed(GUID_C, 1, null)], 3],
-];
-
 function enrollmentRows(result: DsregcmdAnalysisResult) {
   const [group] = buildEnrollmentStatusGroup(result);
   const row = (label: string) => group.rows.find((candidate) => candidate.label === label);
-  return { group, keyRow: row(KEY_ROW), activeRow: row(ACTIVE_ROW) };
+  return { group, keyRow: row(KEY_ROW), confirmedRow: row(CONFIRMED_ROW) };
 }
 
-/// Active enrollments (reducer-contract ruling 2 on #924): only distinct GUIDs
-/// whose reconciled EnrollmentState is exactly 1 count.
-describe("activeEnrollmentCount", () => {
-  it.each(ACTIVE_COUNT_MATRIX)("%s", (_name, enrollments, expected) => {
-    expect(activeEnrollmentCount({ enrollments })).toBe(expected);
+describe("Confirmed enrollment Facts", () => {
+  it.each([
+    [null, "Not Reported", "neutral"],
+    [0, "0", "neutral"],
+    [1, "1", "neutral"],
+    [2, "2", "warn"],
+  ] as const)("displays analyzer count %s and its associated tone", (count, label, tone) => {
+    const { confirmedRow } = enrollmentRows(
+      buildAnalysisResult({
+        derived: buildDerived({ confirmedEnrollmentCount: count }),
+        enrollmentEvidence: {
+          enrollmentCount: 2,
+          enrollments: [keyed(MDM_GUID, 1), keyed(GUID_B, 1)],
+        },
+        scheduledTaskEvidence: count === null
+          ? null
+          : { enterpriseMgmtGuids: [MDM_GUID_VARIANT, GUID_B].slice(0, count) },
+      }),
+    );
+    expect(confirmedRow).toMatchObject({ value: label, tone });
   });
-
-  it.each(ACTIVE_COUNT_MATRIX)(
-    "%s: the active row shows the count and warns only above 1",
-    (_name, enrollments, expected) => {
-      const { activeRow } = enrollmentRows(
-        buildAnalysisResult({
-          facts: buildFacts(),
-          enrollmentEvidence: { enrollmentCount: enrollments.length, enrollments },
-        }),
-      );
-      expect(activeRow?.value).toBe(String(expected));
-      expect(activeRow?.tone).toBe(expected > 1 ? "warn" : "neutral");
-    },
-  );
 });
 
 /// The registry-key row reads the parser's `enrollment-missing-on-joined`
@@ -215,6 +196,23 @@ describe("Enrollment Status rows", () => {
   const missingOnJoined = buildDiagnostic({
     id: "enrollment-missing-on-joined",
     severity: "Warning",
+  });
+
+  it("keeps registry keys informational when an observed task list is empty", () => {
+    const enrollments = Array.from({ length: 33 }, (_, index) =>
+      keyed("aaaaaaaa-1111-2222-3333-" + (index + 1).toString(16).padStart(12, "0"), 1, null),
+    );
+    const { keyRow, confirmedRow } = enrollmentRows(
+      buildAnalysisResult({
+        facts: buildFacts(),
+        derived: buildDerived({ confirmedEnrollmentCount: 0 }),
+        enrollmentEvidence: { enrollmentCount: enrollments.length, enrollments },
+        scheduledTaskEvidence: { enterpriseMgmtGuids: [] },
+      }),
+    );
+    expect(keyRow?.value).toBe("33");
+    expect(confirmedRow?.value).toBe("0");
+    expect(confirmedRow?.tone).toBe("neutral");
   });
 
   /** Analyses the parser produces, with registry evidence read. */
@@ -238,6 +236,7 @@ describe("Enrollment Status rows", () => {
       derived: buildDerived({
         joinType: joined ? "EntraIdJoined" : "NotJoined",
         mdmEnrolled,
+        confirmedEnrollmentCount: state === "confirmed" ? 1 : state === "case-a" ? 0 : null,
       }),
       diagnostics: state === "negative" && joined ? [missingOnJoined] : [],
       enrollmentEvidence: { enrollmentCount: enrollments.length, enrollments },
@@ -288,24 +287,16 @@ describe("Enrollment Status rows", () => {
   });
 
   it("never marks a count row good", () => {
-    const fixtures = [
-      ...CASES.map(({ joined, state }) => parserState(joined, state)),
-      ...ACTIVE_COUNT_MATRIX.map(([, enrollments]) =>
-        buildAnalysisResult({
-          facts: buildFacts(),
-          enrollmentEvidence: { enrollmentCount: enrollments.length, enrollments },
-        }),
-      ),
-    ];
+    const fixtures = CASES.map(({ joined, state }) => parserState(joined, state));
     for (const result of fixtures) {
-      const { keyRow, activeRow } = enrollmentRows(result);
+      const { keyRow, confirmedRow } = enrollmentRows(result);
       expect(keyRow?.tone).not.toBe("good");
-      expect(activeRow?.tone).not.toBe("good");
+      expect(confirmedRow?.tone).not.toBe("good");
     }
   });
 
-  it("shows one registry key and no active enrollment for a key without values", () => {
-    const { group, keyRow, activeRow } = enrollmentRows(
+  it("shows one registry key and an unreported confirmation count without task evidence", () => {
+    const { group, keyRow, confirmedRow } = enrollmentRows(
       buildAnalysisResult({
         facts: buildFacts(),
         enrollmentEvidence: {
@@ -315,7 +306,7 @@ describe("Enrollment Status rows", () => {
       }),
     );
     expect(keyRow?.value).toBe("1");
-    expect(activeRow?.value).toBe("0");
+    expect(confirmedRow?.value).toBe("Not Reported");
     expect(group.caption).not.toMatch(/MDM enrollment entries/);
   });
 

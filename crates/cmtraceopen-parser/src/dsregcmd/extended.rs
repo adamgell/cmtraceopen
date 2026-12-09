@@ -1,8 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::dsregcmd::models::{
-    DsregcmdAnalysisResult, DsregcmdDiagnosticInsight, DsregcmdEnrollmentEntry,
-    DsregcmdEnrollmentEvidence, DsregcmdJoinType,
+    DsregcmdAnalysisResult, DsregcmdDiagnosticInsight, DsregcmdJoinType,
 };
 use crate::intune::apps::windows::ime::models::IntuneDiagnosticSeverity;
 
@@ -38,93 +37,61 @@ pub fn same_enrollment_guid(left: &str, right: &str) -> bool {
     }
 }
 
-/// The number of active enrollments: distinct enrollment GUIDs (compared
-/// ignoring braces and case) whose `EnrollmentState` is exactly 1 once all the
-/// entries of that GUID are reconciled. A missing state, any other state,
-/// entries of one GUID that disagree on the state, and an entry without a
-/// GUID-shaped value do not count. `ProviderID` plays no part.
-///
-/// Every positive claim about enrollments uses this count
-/// (`multiple-enrollments` and the Facts tones). `enrollment_count` counts
-/// registry keys for the negative and errs high on purpose, so it never feeds a
-/// positive claim (reducer-contract ruling 2 on #924). `activeEnrollmentCount`
-/// in `src/workspaces/dsregcmd/dsregcmd-formatters.ts` is the same definition,
-/// tested on the same fixture matrix.
-pub fn active_enrollment_count(evidence: &DsregcmdEnrollmentEvidence) -> usize {
-    let mut states: HashMap<String, Vec<u32>> = HashMap::new();
-    for entry in &evidence.enrollments {
-        let Some(guid) = entry.guid.as_deref().and_then(unbraced_guid) else {
+/// GUIDs confirmed by an exact task match and a reconciled state of 1.
+fn confirmed_enrollment_guids(result: &DsregcmdAnalysisResult) -> Option<HashSet<String>> {
+    let enrollment = result.enrollment_evidence.as_ref()?;
+    let tasks = result.scheduled_task_evidence.as_ref()?;
+    let task_guids: HashSet<_> = tasks
+        .enterprise_mgmt_guids
+        .iter()
+        .filter_map(|guid| unbraced_guid(guid).map(str::to_ascii_lowercase))
+        .collect();
+    let mut states = HashMap::<String, bool>::new();
+    for entry in &enrollment.enrollments {
+        let (Some(guid), Some(state)) = (
+            entry.guid.as_deref().and_then(unbraced_guid),
+            entry.enrollment_state,
+        ) else {
             continue;
         };
-        let guid_states = states.entry(guid.to_ascii_lowercase()).or_default();
-        if let Some(state) = entry.enrollment_state {
-            guid_states.push(state);
+        let guid = guid.to_ascii_lowercase();
+        if task_guids.contains(&guid) {
+            let active = state == 1;
+            states
+                .entry(guid)
+                .and_modify(|consistent| *consistent &= active)
+                .or_insert(active);
         }
     }
-    states
-        .values()
-        .filter(|guid_states| {
-            !guid_states.is_empty() && guid_states.iter().all(|&state| state == 1)
-        })
-        .count()
+    Some(
+        states
+            .into_iter()
+            .filter_map(|(guid, active)| active.then_some(guid))
+            .collect(),
+    )
 }
 
-/// Set the registry-confirmed `mdm_enrolled` from the enrollment evidence.
-///
-/// [`registry_mdm_enrollment`] is the only producer of the value, and
-/// `enrollment-missing-on-joined` reads the value it sets, so the field and the
-/// diagnostic cannot disagree.
+/// Derive the positive count and the MDM verdict from the captured evidence.
 pub fn apply_enrollment_cross_reference(result: &mut DsregcmdAnalysisResult) {
-    result.derived.mdm_enrolled = registry_mdm_enrollment(result);
-}
-
-/// The registry-confirmed MDM enrollment answer (reducer-contract ruling on
-/// #924, ADR-001 and ADR-003):
-/// - `Some(true)` when an enrollment with `EnrollmentState` 1 has a GUID that
-///   matches an observed EnterpriseMgmt task GUID.
-/// - `Some(false)` only when the Enrollments export was read (`Some`), holds no
-///   enrollment (a zero count and an empty list), and no EnterpriseMgmt task
-///   entry was observed (task evidence absent or its list empty). Absent and
-///   empty task evidence are the same here: a failed task capture is absence
-///   and neither supports nor blocks the negative. Any listed task entry
-///   blocks it, even one that is not GUID-shaped, which only makes the
-///   negative rarer.
-/// - `None` otherwise: the export was not collected, an enrollment exists but
-///   is not confirmed by a task, or an empty registry sits beside an observed
-///   task GUID (a contradiction, so the answer stays unknown).
-///
-/// Join state is not part of this answer; it only gates the warning. Input
-/// order and duplicated or differently written GUIDs do not change it.
-fn registry_mdm_enrollment(result: &DsregcmdAnalysisResult) -> Option<bool> {
-    let enrollment = result.enrollment_evidence.as_ref()?;
-    let task_guids = observed_task_guids(result);
-    if enrollment
-        .enrollments
-        .iter()
-        .any(|entry| is_task_confirmed(entry, task_guids))
-    {
-        return Some(true);
-    }
-    let registry_empty = enrollment.enrollment_count == 0 && enrollment.enrollments.is_empty();
-    (registry_empty && task_guids.is_empty()).then_some(false)
-}
-
-fn observed_task_guids(result: &DsregcmdAnalysisResult) -> &[String] {
-    result
+    let confirmed_count = confirmed_enrollment_guids(result)
+        .map(|guids| u32::try_from(guids.len()).unwrap_or(u32::MAX));
+    let registry_empty = result
+        .enrollment_evidence
+        .as_ref()
+        .is_some_and(|enrollment| {
+            enrollment.enrollment_count == 0 && enrollment.enrollments.is_empty()
+        });
+    let no_observed_task = result
         .scheduled_task_evidence
         .as_ref()
-        .map_or(&[], |tasks| tasks.enterprise_mgmt_guids.as_slice())
-}
+        .is_none_or(|tasks| tasks.enterprise_mgmt_guids.is_empty());
 
-/// An enrollment in `EnrollmentState` 1 whose GUID matches an EnterpriseMgmt
-/// task GUID, ignoring braces and case.
-fn is_task_confirmed(entry: &DsregcmdEnrollmentEntry, task_guids: &[String]) -> bool {
-    entry.enrollment_state == Some(1)
-        && entry.guid.as_deref().is_some_and(|guid| {
-            task_guids
-                .iter()
-                .any(|task| same_enrollment_guid(task, guid))
-        })
+    result.derived.confirmed_enrollment_count = confirmed_count;
+    result.derived.mdm_enrolled = if confirmed_count.is_some_and(|count| count > 0) {
+        Some(true)
+    } else {
+        (registry_empty && no_observed_task).then_some(false)
+    };
 }
 
 /// Extended diagnostics based on registry evidence collected in Phase 2.
@@ -245,21 +212,22 @@ pub fn build_extended_diagnostics(
             ));
         }
 
-        // A positive claim, so it counts active enrollments only, never the
-        // registry keys that `enrollment_count` counts for the negative.
-        let active = active_enrollment_count(enrollment);
-        if active > 1 {
+        if let Some(confirmed) = result
+            .derived
+            .confirmed_enrollment_count
+            .filter(|count| *count > 1)
+        {
             diagnostics.push(issue(
                 "multiple-enrollments",
                 IntuneDiagnosticSeverity::Info,
                 "configuration",
-                "Multiple MDM enrollment entries detected",
-                "The device has more than one active enrollment (EnrollmentState 1) in the registry, which can indicate dual management or stale enrollment records.",
+                "Multiple MDM enrollments confirmed in the capture",
+                "The capture corroborates more than one MDM enrollment through matching registry and EnterpriseMgmt task GUIDs.",
                 vec![
-                    format!("Active enrollments (EnrollmentState 1): {active}"),
-                    format!("Enrollment registry keys: {}", enrollment.enrollment_count),
+                    format!("Confirmed enrollments in this capture: {confirmed}"),
+                    format!("Distinct enrollment registry GUIDs: {}", enrollment.enrollment_count),
                 ],
-                vec!["Review enrollment entries and confirm only the expected MDM enrollment is active.".to_string()],
+                vec!["Review the matching registry and task evidence to confirm that the enrollments are expected.".to_string()],
                 Vec::new(),
             ));
         }
@@ -270,11 +238,21 @@ pub fn build_extended_diagnostics(
         && result.facts.management_details.mdm_compliance_url.is_none();
     if result.derived.mdm_enrolled == Some(true) && mdm_urls_absent {
         let mut evidence_lines = Vec::new();
-        if let (Some(ref enrollment), Some(ref tasks)) =
-            (&result.enrollment_evidence, &result.scheduled_task_evidence)
-        {
+        if let (Some(enrollment), Some(tasks), Some(mut confirmed)) = (
+            &result.enrollment_evidence,
+            &result.scheduled_task_evidence,
+            confirmed_enrollment_guids(result),
+        ) {
             for entry in &enrollment.enrollments {
-                if is_task_confirmed(entry, &tasks.enterprise_mgmt_guids) {
+                let matches = entry
+                    .guid
+                    .as_deref()
+                    .and_then(unbraced_guid)
+                    .is_some_and(|guid| {
+                        entry.enrollment_state == Some(1)
+                            && confirmed.remove(&guid.to_ascii_lowercase())
+                    });
+                if matches {
                     let guid_display = entry.guid.as_deref().unwrap_or("(unknown)");
                     let upn_display = entry.upn.as_deref().unwrap_or("(no UPN)");
                     evidence_lines.push(format!(
