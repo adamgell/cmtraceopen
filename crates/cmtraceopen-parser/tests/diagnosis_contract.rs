@@ -328,6 +328,74 @@ fn error_tokens_are_lossless_for_known_unknown_malformed_signed_and_hex_inputs()
 }
 
 #[test]
+fn empty_correlation_assignment_does_not_consume_the_next_line() {
+    let tokens = enrich_error_tokens("ActivityID=\nSession ID=-2147024891; ErrorCode=0x80070005");
+    assert_eq!(
+        tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect::<Vec<_>>(),
+        ["0x80070005"]
+    );
+}
+
+#[test]
+fn colon_delimited_event_data_keeps_correlation_ids_out_of_error_tokens() {
+    let event = adapt_event_entry_with_data(
+        event_entry("Enrollment completed"),
+        &[
+            "Session ID: -2147024891".into(),
+            "Parent Activity ID: flag=0x80070490".into(),
+            "ErrorCode: 0x80070005".into(),
+        ],
+    );
+    assert_eq!(
+        event
+            .error_tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect::<Vec<_>>(),
+        ["0x80070005"]
+    );
+}
+
+#[test]
+fn event_data_fallback_summary_keeps_correlation_ids_out_of_error_tokens() {
+    for value in ["flag=0x80070490", "flag=0x80070490; note"] {
+        let event = adapt_event_entry_with_data(
+            event_entry(&format!(
+                "Parent Activity ID: {value}; ErrorCode: 0x80070005"
+            )),
+            &[
+                format!("Parent Activity ID={value}"),
+                "ErrorCode=0x80070005".into(),
+            ],
+        );
+        assert_eq!(
+            event
+                .error_tokens
+                .iter()
+                .map(|token| token.raw.as_str())
+                .collect::<Vec<_>>(),
+            ["0x80070005"]
+        );
+    }
+
+    let event = adapt_event_entry_with_data(
+        event_entry("Session: HRESULT=0x80070005"),
+        &["Session=12345678".into()],
+    );
+    assert_eq!(
+        event
+            .error_tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect::<Vec<_>>(),
+        ["0x80070005"]
+    );
+}
+
+#[test]
 fn bare_numeric_tokens_require_local_error_context() {
     let tokens =
         enrich_error_tokens("No error was reported. Policy version 20260818 applied deadbeef");
@@ -638,6 +706,58 @@ fn unsupported_event_family_with_failed_status_and_success_language_is_neutral()
     assert!(diagnosis.findings.is_empty());
     assert_eq!(diagnosis.evidence.len(), 1);
     assert!(!diagnosis.error_tokens.is_empty());
+}
+
+#[test]
+fn security_message_preserves_status_from_separate_event_data() {
+    // Account and status from Microsoft's rendered event and XML example.
+    // https://learn.microsoft.com/windows/security/threat-protection/auditing/event-4625
+    let mut entry = event_entry("Account Name:\tAuditor");
+    entry.channel = EventLogChannel::Other("Security".into());
+    entry.channel_display = "Security".into();
+    entry.provider = "Microsoft-Windows-Security-Auditing".into();
+    entry.event_id = 4625;
+    let diagnosis = adapt_event_entry_with_data(entry, &["Status=0xc0000234".into()]);
+
+    let tokens: Vec<_> = diagnosis
+        .error_tokens
+        .iter()
+        .map(|token| token.raw.as_str())
+        .collect();
+    assert_eq!(tokens, ["0xc0000234"]);
+}
+
+#[test]
+fn error_token_enrichment_skips_only_complete_redaction_tokens() {
+    let tokens = enrich_error_tokens(concat!(
+        "Status 🧪 [[account:f8f6c6187b559895]] known [error:0x80070005] ",
+        "unknown 0xDEADBEEF malformed 0xZZZZ signed -2147024891"
+    ));
+    let raw: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(raw, ["0x80070005", "0xDEADBEEF", "0xZZZZ", "-2147024891"]);
+}
+
+#[test]
+fn event_data_keeps_the_message_context_for_bare_error_codes() {
+    let diagnosis = adapt_event_entry_with_data(event_entry("Error status"), &["20260818".into()]);
+
+    assert!(diagnosis
+        .error_tokens
+        .iter()
+        .any(|token| token.raw == "20260818"));
+}
+
+#[test]
+fn event_data_keeps_sensitive_field_masking_across_the_message_boundary() {
+    let diagnosis = adapt_event_entry_with_data(
+        event_entry("CredentialData:"),
+        &["Payload=0xDEADBEEF".into()],
+    );
+
+    assert!(diagnosis
+        .error_tokens
+        .iter()
+        .all(|token| token.raw != "0xDEADBEEF"));
 }
 
 #[test]
