@@ -1066,8 +1066,7 @@ mod windows_impl {
         pub fn execute(
             self,
         ) -> cmtraceopen_parser::intune::enrollment::windows::esp::EspGraphOverlay {
-            let requested_at =
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let requested_at = format!("{:.3}", jiff::Timestamp::now());
             super::esp::fetch_esp_graph_overlay(
                 &self.provider,
                 &self.request,
