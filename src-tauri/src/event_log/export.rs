@@ -1089,6 +1089,65 @@ mod tests {
     use crate::event_log::models::EvtxLevel;
 
     #[test]
+    fn rendered_security_logon_fields_stay_redacted_across_export_formats() {
+        let message = concat!(
+            "Account Name: fixture-account\n",
+            "Account Domain: FIXTUREDOMAIN\n",
+            "Workstation Name: fixture-workstation\n",
+            "Source Network Address: 192.0.2.15\n",
+            "Source Network Address: (none)\n",
+            "Network Account Name: fixture-user@example.invalid\n",
+            "UserName: fixture-user@example.invalid",
+        );
+        let shared = redact_text(message);
+        let mut token_lines = shared.lines();
+        let expected_tokens = ["[account:", "[account:", "[host:", "[host:"].map(|kind| {
+            let (_, value) = token_lines.next().unwrap().split_once(':').unwrap();
+            let (token, rest) = split_leading_token(value.trim()).expect("a stable token");
+            assert!(token.starts_with(kind));
+            assert!(rest.is_empty());
+            token
+        });
+        let upn_line = redact_text("UserName: fixture-user@example.invalid");
+        let upn = upn_line.strip_prefix("UserName: ").unwrap();
+        assert!(upn.starts_with("[upn:"));
+
+        let mut event = record(message);
+        event.raw_xml = format!("<Event><Message>{message}</Message></Event>");
+        let projected = redact_record(&event);
+        for format in [
+            ExportFormat::Csv,
+            ExportFormat::Tsv,
+            ExportFormat::Json,
+            ExportFormat::Html,
+            ExportFormat::Xml,
+            ExportFormat::RawXml,
+        ] {
+            let output = export_records(std::slice::from_ref(&event), format).unwrap();
+            let repeated = export_records(std::slice::from_ref(&projected), format).unwrap();
+            for token in expected_tokens {
+                assert!(output.contains(token), "{format:?} lost a stable token");
+            }
+            for identity in [
+                "fixture-account",
+                "FIXTUREDOMAIN",
+                "fixture-workstation",
+                "192.0.2.15",
+                "fixture-user@example.invalid",
+            ] {
+                assert!(
+                    !output.contains(identity),
+                    "{format:?} retained fixture identity"
+                );
+            }
+            assert!(output.contains("Source Network Address: (none)"));
+            assert!(output.contains(&format!("Network Account Name: {upn}")));
+            assert!(output.contains(&upn_line));
+            assert_eq!(output, repeated, "{format:?} changed on a second pass");
+        }
+    }
+
+    #[test]
     fn repeated_exports_keep_shared_account_tokens_intact() {
         use cmtraceopen_parser::diagnosis::{
             redacted_display_projection, DiagnosisSummary, EventEvidenceRef, EvidenceRef,
