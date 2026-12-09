@@ -628,21 +628,41 @@ describe("the chain of the selected event", () => {
     expect(card().querySelector("[data-strength-badge]")).not.toBeNull();
   });
 
-  it.each(getAllThemes())("draws a 3:1 EVT chip boundary on the selected card in $id", (theme) => {
+  it.each(getAllThemes())("keeps the selected EVT chip at 3:1 during a rebuild in $id", (theme) => {
     useUiStore.setState({ themeId: theme.id });
     seedStore([recordFor(1), recordFor(2)]);
     useEvtxStore.setState({ selectedRecordId: 1 });
-    show(pair());
+    const { update } = show(pair());
 
-    const selected = card();
-    expect(selected).toHaveAttribute("aria-current", "true");
-    const chip = within(selected).getAllByRole("img", { name: "Windows event" })[0]!;
-    expect(chip.style.outlineStyle).toBe("solid");
-    expect(chip.style.outlineWidth).toBe("1px");
+    const assertSelectedChipContrast = () => {
+      const selected = card();
+      expect(selected).toHaveAttribute("aria-current", "true");
+      expect(selected.style.opacity).toBe("1");
+      const chip = within(selected).getAllByRole("img", { name: "Windows event" })[0]!;
+      expect(chip.style.outlineStyle).toBe("solid");
+      expect(chip.style.outlineWidth).toBe("1px");
+      expect(contrastRatio(
+        resolveToken(chip.style.outlineColor, theme),
+        resolveToken(selected.style.backgroundColor, theme),
+      )).toBeGreaterThanOrEqual(3);
+    };
+
+    assertSelectedChipContrast();
+    expect(within(card()).queryByText("Showing previous correlation results")).not.toBeInTheDocument();
+
+    update(pair({ updating: true }));
+    expect(card()).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByTestId("rail-chains-status")).toHaveTextContent("Updating correlation...");
+    assertSelectedChipContrast();
+    const previous = within(card()).getByText("Showing previous correlation results");
+    expect(previous).toBeVisible();
     expect(contrastRatio(
-      resolveToken(chip.style.outlineColor, theme),
-      resolveToken(selected.style.backgroundColor, theme),
-    )).toBeGreaterThanOrEqual(3);
+      resolveToken(previous.style.color, theme),
+      resolveToken(card().style.backgroundColor, theme),
+    )).toBeGreaterThanOrEqual(4.5);
+
+    update(pair());
+    expect(within(card()).queryByText("Showing previous correlation results")).not.toBeInTheDocument();
   });
 
   it("marks none for a record no chain holds, and follows a selection that changes", () => {

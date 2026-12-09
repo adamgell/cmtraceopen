@@ -36,7 +36,7 @@ interface RailChainRowProps {
   visuals: EvtxVisualTokens;
   railText: RailTextColors;
   actions: RailChainsReady["actions"];
-  /** The rows are an earlier session's: dimmed, and marked busy. */
+  /** The row is marked busy while it shows data from an earlier session. */
   stale: boolean;
   /** Why Show in table did not filter the table, for this row, as an alert. */
   failure: string | null;
@@ -150,6 +150,9 @@ function Steps({
 export function EvtxRailChainRow(props: RailChainRowProps) {
   const { row, sizes, visuals, railText, actions, stale, failure, onShowInTable, onOpen } = props;
   const palette = paletteOf(row, visuals, railText);
+  const showsPreviousResults = stale && row.selected && row.kind === "card";
+  // Keep the selected EVT outline at full contrast while the previous result is shown.
+  const dimmed = stale && !showsPreviousResults;
   const open = (
     <Link
       as="button"
@@ -178,7 +181,7 @@ export function EvtxRailChainRow(props: RailChainRowProps) {
         data-rail-chain={row.chain.id}
         data-rail-kind={row.kind}
         style={{
-          opacity: stale ? 0.6 : 1,
+          opacity: dimmed ? 0.6 : 1,
           display: "grid",
           gap: "6px",
           padding: "10px 12px",
@@ -216,6 +219,11 @@ export function EvtxRailChainRow(props: RailChainRowProps) {
         >
           {row.title}
         </h3>
+        {showsPreviousResults && (
+          <div style={{ fontSize: `${sizes.label}px`, color: palette.primary }}>
+            Showing previous correlation results
+          </div>
+        )}
         {row.kind === "compact" ? (
           <CompactBody row={row} sizes={sizes} palette={palette} />
         ) : (
