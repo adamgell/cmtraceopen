@@ -64,7 +64,8 @@ async function showEspCapture(
   phase: "live" | "ready" = "live",
 ): Promise<void> {
   await page.evaluate(
-    async ({ value, mode, workspacePhase }) => {
+    async ({ snapshotJson, mode, workspacePhase }) => {
+      const value: EspDiagnosticsSnapshot = JSON.parse(snapshotJson);
       const { useUiStore } = await import("/src/stores/ui-store.ts");
       const { useEspDiagnosticsStore } =
         await import("/src/workspaces/esp-diagnostics/esp-diagnostics-store.ts");
@@ -87,7 +88,7 @@ async function showEspCapture(
         nextEvidenceOrder: 0,
       });
     },
-    { value: snapshot, mode: viewMode, workspacePhase: phase },
+    { snapshotJson: JSON.stringify(snapshot), mode: viewMode, workspacePhase: phase },
   );
   await expect(
     page.getByRole("heading", { name: "ESP Diagnostics" }),
