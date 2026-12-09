@@ -14,7 +14,7 @@
 //! previous entry's time would invent a sequence the evidence does not support.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
