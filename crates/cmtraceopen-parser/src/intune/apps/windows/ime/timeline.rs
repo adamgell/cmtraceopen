@@ -4,7 +4,10 @@ use std::path::Path;
 use jiff::{civil::DateTime, tz::Offset};
 
 use super::models::{IntuneEvent, IntuneEventType, IntuneStatus, IntuneTimestampBounds};
-use crate::timestamp::{clock_has_leap_second, parse_rfc3339_with_leap, EvidenceTimestamp};
+use crate::timestamp::{
+    clock_has_leap_second, parse_rfc3339_with_leap, truncate_fraction_to_nanoseconds,
+    EvidenceTimestamp,
+};
 
 struct TimelineEvent {
     event: IntuneEvent,
@@ -189,8 +192,9 @@ pub fn parse_timestamp(value: &str) -> Option<EvidenceTimestamp> {
         "%Y/%m/%d %H:%M:%S%.f",
     ];
 
+    let parsing_text = truncate_fraction_to_nanoseconds(value);
     for format in FORMATS {
-        if let Ok(parsed) = DateTime::strptime(format, value) {
+        if let Ok(parsed) = DateTime::strptime(format, parsing_text.as_ref()) {
             let instant = Offset::UTC.to_timestamp(parsed).ok()?;
             return EvidenceTimestamp::new(instant, clock_has_leap_second(value));
         }

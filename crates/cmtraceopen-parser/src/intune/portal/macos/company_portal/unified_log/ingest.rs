@@ -11,7 +11,7 @@
 //! [`PortalUnifiedLogCaptureSet`]. Anything the crate cannot interpret becomes
 //! an explicit [`PortalCoverageEntry`]; nothing is discarded.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 use jiff::{civil::DateTime, Zoned};
 use serde_json::{Map, Value};
@@ -732,25 +732,24 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
         return PortalTimestamp::unspecified();
     }
 
-    let mut parsing_text = Cow::Borrowed(trimmed);
-    if let Some((whole, fraction_tail)) = trimmed.split_once('.') {
-        let fraction_len = fraction_tail.bytes().take_while(u8::is_ascii_digit).count();
-        if fraction_len > 9 {
-            let start = whole.len() + 1;
-            parsing_text
-                .to_mut()
-                .replace_range(start + 9..start + fraction_len, "");
-        }
-    }
-
-    for format in ["%Y-%m-%d %H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%.f%z"] {
-        // Portal offsets have minute precision. Jiff also parses seconds,
-        // which the reported offset and UTC leap marker cannot represent.
-        if let Some(parsed) = Zoned::strptime(format, parsing_text.as_ref())
-            .ok()
-            .filter(|parsed| parsed.offset().seconds() % 60 == 0)
-        {
-            return from_offset_datetime(raw, parsed);
+    let parsing_text = crate::timestamp::truncate_fraction_to_nanoseconds(trimmed);
+    let has_minute_offset =
+        trimmed
+            .rsplit_once(['+', '-', '\u{2212}'])
+            .is_some_and(|(_, offset)| match offset.as_bytes() {
+                [h1, h2, m1, m2] | [h1, h2, b':', m1, m2] => {
+                    [h1, h2, m1, m2].into_iter().all(u8::is_ascii_digit)
+                }
+                _ => false,
+            });
+    if has_minute_offset {
+        for format in ["%Y-%m-%d %H:%M:%S%.f%z", "%Y-%m-%dT%H:%M:%S%.f%z"] {
+            if let Some(parsed) = Zoned::strptime(format, parsing_text.as_ref())
+                .ok()
+                .filter(|parsed| parsed.offset().seconds().unsigned_abs() < 24 * 60 * 60)
+            {
+                return from_offset_datetime(raw, parsed);
+            }
         }
     }
 
