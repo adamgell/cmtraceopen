@@ -1518,6 +1518,61 @@ pub(crate) fn diagnosis_coverage_state(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires an unelevated Windows token that is refused Security"]
+    fn zero_record_security_query_reports_access_denied() {
+        use cmtraceopen_parser::{event_query::EventQueryFilter, eventmap::MapRegistry};
+        use std::sync::RwLock;
+
+        assert!(
+            matches!(crate::elevation::relaunch::is_process_elevated(), Ok(false)),
+            "the querying process must have a verified unelevated Windows token"
+        );
+        let channel = "Security";
+        let result = super::super::live::query_channel_filtered(
+            channel,
+            &EventQueryFilter::default(),
+            &MapRegistry::new(),
+            &RwLock::new(super::super::provider_db::ProviderStore::default()),
+            // EvtQuery and its status inspection still run. EvtNext is never called.
+            Some(0),
+        );
+        let mut aggregation = super::QueryAggregation::default();
+        let code = match result {
+            Ok(scan) => {
+                aggregation.absorb_scan(channel, channel, scan);
+                None
+            }
+            Err(error) => {
+                let code = error.code;
+                aggregation.absorb_failure(channel, channel, error);
+                code
+            }
+        };
+        let refused = aggregation.coverage_gaps.iter().any(|gap| {
+            gap.source == channel
+                && gap.kind == super::EvtxCoverageGapKind::AccessDenied
+                && gap.unread_channel.as_deref() == Some(channel)
+        });
+        let records = aggregation.records.len();
+        println!(
+            "{}",
+            serde_json::json!({
+                "channel": channel,
+                "elevated": false,
+                "accessDenied": refused,
+                "recordCount": records,
+                "win32Code": code
+            })
+        );
+        assert_eq!(records, 0);
+        assert!(
+            refused,
+            "the zero-record Security query did not show refusal"
+        );
+    }
+
     #[test]
     fn concurrent_channel_invokes_share_one_cancel_flag_until_the_last_settles() {
         // The frontend sends one query per channel under one request id. The first invoke starts
