@@ -122,7 +122,7 @@ pub fn update_android_manifest(
       return Ok(());
     }
     let manifest = read_to_string(&manifest_path)?;
-    let rewritten = insert_into_xml(&manifest, block_identifier, parent, &insert);
+    let rewritten = insert_into_xml(&manifest, block_identifier, parent, &insert)?;
     if rewritten != manifest {
       write(&manifest_path, rewritten)?;
     }
@@ -134,7 +134,12 @@ fn xml_block_comment(id: &str) -> String {
   format!("<!-- {id}. AUTO-GENERATED. DO NOT REMOVE. -->")
 }
 
-fn insert_into_xml(xml: &str, block_identifier: &str, parent_tag: &str, contents: &str) -> String {
+fn insert_into_xml(
+  xml: &str,
+  block_identifier: &str,
+  parent_tag: &str,
+  contents: &str,
+) -> anyhow::Result<String> {
   let block_comment = xml_block_comment(block_identifier);
 
   let mut rewritten = Vec::new();
@@ -152,16 +157,53 @@ fn insert_into_xml(xml: &str, block_identifier: &str, parent_tag: &str, contents
     }
 
     if let Some(index) = line.find(&parent_closing_tag) {
-      let indentation = " ".repeat(index + 4);
+      let (prefix, closing) = line.split_at(index);
+      let leading = prefix.len() - prefix.trim_start().len();
+      let indentation = " ".repeat(leading + 4);
+      if !prefix.trim().is_empty() {
+        rewritten.push(prefix.to_string());
+      }
       rewritten.push(format!("{indentation}{block_comment}"));
       for l in contents.split('\n') {
         rewritten.push(format!("{indentation}{l}"));
       }
       rewritten.push(format!("{indentation}{block_comment}"));
+      rewritten.push(format!("{}{closing}", &prefix[..leading]));
+      continue;
     }
 
     rewritten.push(line.to_string());
   }
 
-  rewritten.join("\n")
+  anyhow::ensure!(
+    !found_block,
+    "Unmatched generated Android manifest marker: {block_identifier}"
+  );
+  Ok(rewritten.join("\n"))
+}
+
+#[cfg(test)]
+mod manifest_tests {
+  use super::*;
+
+  #[test]
+  fn generated_block_stays_inside_inline_parent() {
+    let input = "<manifest><application></application></manifest>";
+    let output = insert_into_xml(input, "test", "application", "<meta-data/>").unwrap();
+    assert!(output.find("<application>").unwrap() < output.find("<meta-data/>").unwrap());
+    assert!(output.find("<meta-data/>").unwrap() < output.find("</application>").unwrap());
+    assert_eq!(
+      insert_into_xml(&output, "test", "application", "<meta-data/>").unwrap(),
+      output
+    );
+  }
+
+  #[test]
+  fn unmatched_marker_is_an_error() {
+    let input = format!(
+      "<application>\n{}\n<meta-data/>\n</application>",
+      xml_block_comment("test")
+    );
+    assert!(insert_into_xml(&input, "test", "application", "").is_err());
+  }
 }

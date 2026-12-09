@@ -13,6 +13,10 @@ All notable changes to this project will be documented in this file.
 
 - Migrated first-party Rust timestamps to Jiff. Parser consumers using typed timestamps should update their imports and constructors.
 
+### Fixed
+
+- Corrected bundled Tauri utility behavior for configuration, Android manifest updates, and resource paths used in Windows and AppImage builds.
+
 ## [1.6.3] - 2026-10-20
 
 ### Removed
