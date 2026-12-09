@@ -104,21 +104,8 @@ export function EventLogWorkspace() {
   const quickFilter = useEvtxStore((s) => s.quickFilter);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
-  const nowEpoch = useMemo(
-    () => Date.now(),
-    [
-      records,
-      selectedChannels,
-      filterLevels,
-      filterEventIds,
-      filterSearch,
-      quickFilter,
-      columnOrder,
-      timeZoneMode,
-      timeWindow,
-      isLoading,
-    ],
-  );
+  // Inspecting the current records does not move their time-window boundary.
+  const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
   const visibleRecords = useMemo(
     () =>
       isLoading
