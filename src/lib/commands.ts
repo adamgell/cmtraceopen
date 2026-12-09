@@ -1938,6 +1938,13 @@ export interface EventLogAnalysisTimelinePage extends Omit<
   unplacedPreview: UnplacedItem[];
   edgesPreview: TimelineCorrelationEdge[];
   coverageGapsPreview: TimelineCoverageGap[];
+  /** Source-only evidence on the first page. Null means coverage is unknown. */
+  coverageGapSources: EventLogAnalysisCoverageGapSources | null;
+}
+
+export interface EventLogAnalysisCoverageGapSources {
+  sources: Pick<TimelineCoverageGap, "source">[];
+  totalSources: number;
 }
 
 export interface EventLogAnalysisTimelineWindow {
@@ -1957,6 +1964,23 @@ export interface EventLogAnalysisTimelineWindow {
   serializedBytes: number;
 }
 
+export const EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE = 1_000;
+
+export interface EventLogAnalysisTimelineOrigins {
+  sessionId: string;
+  revision: number;
+  offset: number;
+  occurrenceOffset: number;
+  /** Position in this same request's originIds, or null when exhausted. */
+  nextOffset: number | null;
+  /** Timeline occurrences already returned for the origin at nextOffset. */
+  nextOccurrenceOffset: number;
+  items: TimelineItem[];
+  notFoundIds: string[];
+  omittedBy: "rows" | "bytes" | null;
+  serializedBytes: number;
+}
+
 export interface EventLogAnalysisEdgePage {
   sessionId: string;
   revision: number;
@@ -1968,6 +1992,7 @@ export interface EventLogAnalysisEdgePage {
 }
 
 const EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT = 8 * 1024 * 1024;
+const EVENT_LOG_ANALYSIS_GAP_SOURCE_LIMIT = 5_000;
 
 function analysisCount(value: unknown, path: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
@@ -2015,6 +2040,30 @@ function decodeEventLogAnalysisSessionStatus(
     ),
     finalized: status.finalized,
   };
+}
+
+function decodeEventLogAnalysisCoverageGapSources(
+  value: unknown,
+): EventLogAnalysisCoverageGapSources | null {
+  if (value === null || typeof value !== "object") return null;
+  const { sources, totalSources } = value as { sources?: unknown; totalSources?: unknown };
+  if (
+    !Array.isArray(sources) ||
+    sources.length > EVENT_LOG_ANALYSIS_GAP_SOURCE_LIMIT ||
+    typeof totalSources !== "number" ||
+    !Number.isSafeInteger(totalSources) ||
+    totalSources < sources.length
+  ) {
+    return null;
+  }
+  const names = new Set<string>();
+  for (const row of sources as unknown[]) {
+    if (row === null || typeof row !== "object" || !("source" in row)) return null;
+    const { source } = row;
+    if (typeof source !== "string" || source.length === 0 || names.has(source)) return null;
+    names.add(source);
+  }
+  return { sources: Array.from(names, (source) => ({ source })), totalSources };
 }
 
 function decodeEventLogAnalysisTimelinePage(
@@ -2070,6 +2119,9 @@ function decodeEventLogAnalysisTimelinePage(
     unplacedPreview: timeline.unplaced,
     edgesPreview: timeline.edges,
     coverageGapsPreview: timeline.coverageGaps,
+    coverageGapSources: offset === 0
+      ? decodeEventLogAnalysisCoverageGapSources(page.coverageGapSources)
+      : null,
   };
 }
 
@@ -2140,6 +2192,49 @@ function decodeEventLogAnalysisTimelineWindow(
     omittedItems,
     items,
     serializedBytes: analysisPageSerializedBytes(window.serializedBytes),
+  };
+}
+
+function decodeEventLogAnalysisTimelineOrigins(
+  value: unknown,
+): EventLogAnalysisTimelineOrigins {
+  const page = analysisRecord(value, "originPage");
+  const { notFoundIds, omittedBy } = page;
+  if (
+    !Array.isArray(page.items) ||
+    !Array.isArray(notFoundIds) ||
+    notFoundIds.some((id) => typeof id !== "string" || id.length === 0) ||
+    page.items.length + notFoundIds.length > EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE
+  ) {
+    throw new Error("Invalid event-log analysis response: originPage results");
+  }
+  const items = assertUnifiedTimelineShape({
+    items: page.items, unplaced: [], edges: [], coverageGaps: [],
+  }).items;
+  const nextOffset = page.nextOffset === null
+    ? null
+    : analysisCount(page.nextOffset, "originPage.nextOffset");
+  const nextOccurrenceOffset = analysisCount(
+    page.nextOccurrenceOffset, "originPage.nextOccurrenceOffset",
+  );
+  if (
+    (omittedBy !== null && omittedBy !== "rows" && omittedBy !== "bytes") ||
+    (nextOffset === null) !== (omittedBy === null) ||
+    (nextOffset === null && nextOccurrenceOffset !== 0)
+  ) {
+    throw new Error("Invalid event-log analysis response: originPage continuation");
+  }
+  return {
+    sessionId: analysisSessionId(page.sessionId, "originPage.sessionId"),
+    revision: analysisCount(page.revision, "originPage.revision"),
+    offset: analysisCount(page.offset, "originPage.offset"),
+    occurrenceOffset: analysisCount(page.occurrenceOffset, "originPage.occurrenceOffset"),
+    nextOffset,
+    nextOccurrenceOffset,
+    items,
+    notFoundIds,
+    omittedBy,
+    serializedBytes: analysisPageSerializedBytes(page.serializedBytes),
   };
 }
 
@@ -2240,6 +2335,23 @@ export async function queryEventLogAnalysisTimelineWindow(
     startMs,
     endMs,
     limit,
+  });
+}
+
+/** Placed origin matches and explicit misses, bounded to the supplied analysis revision. */
+export async function queryEventLogAnalysisTimelineOrigins(
+  sessionId: string,
+  revision: number,
+  originIds: readonly string[],
+  offset: number,
+  occurrenceOffset: number,
+): Promise<EventLogAnalysisTimelineOrigins> {
+  return invokeCommand("evtx_query_analysis_timeline_origins", {
+    sessionId,
+    revision,
+    originIds,
+    offset,
+    occurrenceOffset,
   });
 }
 
@@ -3260,6 +3372,7 @@ const COMMAND_DECODERS = {
   evtx_finalize_analysis_session: decodeEventLogAnalysisSessionStatus,
   evtx_query_analysis_timeline: decodeEventLogAnalysisTimelinePage,
   evtx_query_analysis_timeline_window: decodeEventLogAnalysisTimelineWindow,
+  evtx_query_analysis_timeline_origins: decodeEventLogAnalysisTimelineOrigins,
   evtx_query_analysis_edges: decodeEventLogAnalysisEdgePage,
   evtx_diagnose_analysis_session: decodeDiagnosisSummary,
   evtx_close_analysis_session: decodeUnitResponse,

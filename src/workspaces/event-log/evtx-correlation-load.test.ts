@@ -1,0 +1,705 @@
+/**
+ * Loading edges and linked items from an analysis session.
+ *
+ * `FakeSession` answers the two paged queries from in-memory arrays with the same shapes and
+ * invariants the decoders in lib/commands.ts enforce (nextOffset, offsets, per-page totals), and
+ * records every call, so a test can say what was NOT asked as well as what was.
+ */
+import { describe, expect, it, vi } from "vitest";
+import type {
+  EventLogAnalysisEdgePage,
+  EventLogAnalysisSessionStatus,
+  EventLogAnalysisTimelineOrigins,
+  EventLogAnalysisTimelinePage,
+} from "../../lib/commands";
+import { buildCorrelationChains } from "./evtx-correlation-chains";
+import {
+  CORRELATION_EDGE_PAGE_SIZE,
+  CorrelationLoadCancelled,
+  edgeEndpointIds,
+  knownTotal,
+  loadAnalysisEdges,
+  loadLinkedItems,
+  modelEdgeTotal,
+  type CorrelationLoadDeps,
+} from "./evtx-correlation-load";
+import {
+  EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT,
+  EVENT_LOG_TIMELINE_PAGE_SIZE,
+} from "./evtx-timeline-paging";
+import { timelineOriginId, type TimelineCorrelationEdge, type TimelineItem } from "./unified-timeline";
+
+const SESSION = "00000000-0000-4000-8000-000000000839";
+
+function itemAt(index: number): TimelineItem {
+  return {
+    timestampMs: 1_000 * index,
+    severity: "info",
+    message: `message ${index}`,
+    origin: {
+      kind: "event",
+      stableId: `item-${index}`,
+      source: "Live",
+      machine: "HOST",
+      bundle: null,
+      channel: "System",
+      provider: "P",
+      processId: null,
+      eventId: 100,
+      recordId: index + 1,
+    },
+  };
+}
+
+function edgeAt(index: number, from = `item-${index * 2}`, to = `item-${index * 2 + 1}`): TimelineCorrelationEdge {
+  return {
+    id: `edge-${index}`,
+    fromId: from,
+    toId: to,
+    key: { kind: "activityId", value: `k${index}` },
+    strength: "exact",
+    confidence: "high",
+    candidateIds: [],
+    evidence: [
+      { originId: from, field: "activityId", value: `k${index}` },
+      { originId: to, field: "activityId", value: `k${index}` },
+    ],
+    coverage: { state: "covered" },
+  };
+}
+
+interface FakeOptions {
+  itemCount: number;
+  edgeCount: number;
+  /** How many edges the first page's preview carries. */
+  previewEdges?: number;
+  revision?: number;
+}
+
+class FakeSession {
+  readonly items: TimelineItem[];
+  readonly edges: TimelineCorrelationEdge[];
+  readonly originCalls: { ids: readonly string[]; offset: number; occurrenceOffset: number }[] = [];
+  readonly edgeCalls: { offset: number; limit: number }[] = [];
+  /** Reply tampering, by call index (0-based among that query's calls). */
+  failOrigins = new Map<number, Error | ((page: EventLogAnalysisTimelineOrigins) => EventLogAnalysisTimelineOrigins)>();
+  failEdges = new Map<number, Error | ((page: EventLogAnalysisEdgePage) => EventLogAnalysisEdgePage)>();
+  readonly revision: number;
+  readonly previewEdges: number;
+
+  constructor(options: FakeOptions) {
+    this.items = Array.from({ length: options.itemCount }, (_, i) => itemAt(i));
+    this.edges = Array.from({ length: options.edgeCount }, (_, i) => edgeAt(i));
+    this.revision = options.revision ?? 1;
+    this.previewEdges = options.previewEdges ?? options.edgeCount;
+  }
+
+  status(): EventLogAnalysisSessionStatus {
+    return {
+      sessionId: SESSION,
+      revision: this.revision,
+      totalItems: this.items.length,
+      eventItems: this.items.length,
+      logItems: 0,
+      totalUnplaced: 0,
+      totalEdges: this.edges.length,
+      totalCoverageGaps: 0,
+      finalized: true,
+    };
+  }
+
+  page(offset: number, limit: number): EventLogAnalysisTimelinePage {
+    const slice = this.items.slice(offset, offset + limit);
+    const end = offset + slice.length;
+    const { finalized: _finalized, ...status } = this.status();
+    return {
+      ...status,
+      offset,
+      nextOffset: end < this.items.length ? end : null,
+      serializedBytes: Math.max(1, slice.length * 100),
+      items: slice,
+      unplacedPreview: [],
+      edgesPreview: offset === 0 ? this.edges.slice(0, this.previewEdges) : [],
+      coverageGapsPreview: [],
+      coverageGapSources: null,
+    };
+  }
+
+  deps(): CorrelationLoadDeps {
+    return {
+      queryOriginItems: async (sessionId, revision, ids, offset, occurrenceOffset) => {
+        const call = this.originCalls.length;
+        this.originCalls.push({ ids, offset, occurrenceOffset });
+        const tamper = this.failOrigins.get(call);
+        if (tamper instanceof Error) throw tamper;
+        expect([sessionId, revision]).toEqual([SESSION, this.revision]);
+        const byId = new Map(this.items.map((item) => [timelineOriginId(item.origin), item]));
+        const requested = ids.slice(offset);
+        const items = requested.flatMap((id) => {
+          const item = byId.get(id);
+          return item === undefined ? [] : [item];
+        });
+        const page: EventLogAnalysisTimelineOrigins = {
+          sessionId, revision, offset, occurrenceOffset, items,
+          nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+          notFoundIds: requested.filter((id) => !byId.has(id)),
+          serializedBytes: Math.max(1, requested.length * 100),
+        };
+        return tamper ? tamper(page) : page;
+      },
+      queryEdgePage: async (sessionId, offset, limit) => {
+        const call = this.edgeCalls.length;
+        this.edgeCalls.push({ offset, limit });
+        const tamper = this.failEdges.get(call);
+        if (tamper instanceof Error) throw tamper;
+        expect(sessionId).toBe(SESSION);
+        const slice = this.edges.slice(offset, offset + limit);
+        const end = offset + slice.length;
+        const page: EventLogAnalysisEdgePage = {
+          sessionId: SESSION,
+          revision: this.revision,
+          offset,
+          nextOffset: end < this.edges.length ? end : null,
+          totalEdges: this.edges.length,
+          edges: slice,
+          serializedBytes: Math.max(1, slice.length * 50),
+        };
+        return tamper ? tamper(page) : page;
+      },
+      sleep: this.sleep,
+    };
+  }
+
+  readonly sleeps: number[] = [];
+  readonly sleep = async (ms: number) => {
+    this.sleeps.push(ms);
+  };
+}
+
+const never = () => false;
+
+describe("knownTotal and modelEdgeTotal", () => {
+  it("trusts only a non-negative safe integer", () => {
+    expect(knownTotal(0)).toBe(0);
+    expect(knownTotal(7)).toBe(7);
+    for (const bad of [-1, 1.5, Number.NaN, Infinity, Number.MAX_SAFE_INTEGER + 2, "3", null, undefined]) {
+      expect(knownTotal(bad), String(bad)).toBeNull();
+    }
+  });
+
+  it("gives the model a non-finite total for an unknown one, never 0", () => {
+    expect(modelEdgeTotal(null)).toBeNaN();
+    expect(modelEdgeTotal(0)).toBe(0);
+    expect(modelEdgeTotal(5)).toBe(5);
+  });
+});
+
+describe("edgeEndpointIds", () => {
+  it("names both endpoints and every candidate of an ambiguous relation, once", () => {
+    const ids = edgeEndpointIds([
+      edgeAt(0, "a", "b"),
+      { ...edgeAt(1, "a", "c"), candidateIds: ["b", "d"] },
+      { ...edgeAt(2, "e", "f"), toId: null },
+    ]);
+    // The third relation has no second endpoint, so only "e" is named.
+    expect([...ids].sort()).toEqual(["a", "b", "c", "d", "e"]);
+  });
+});
+
+describe("loadAnalysisEdges", () => {
+  it("makes no call when the preview holds every edge the same reply counts", async () => {
+    const session = new FakeSession({ itemCount: 10, edgeCount: 4 });
+    const loaded = await loadAnalysisEdges({
+      status: session.status(),
+      initialPage: session.page(0, 1000),
+      isCancelled: never,
+      deps: session.deps(),
+    });
+    expect(session.edgeCalls).toEqual([]);
+    expect(loaded).toMatchObject({ totalEdges: 4, complete: true, error: null });
+    expect(loaded.edges).toEqual(session.edges);
+  });
+
+  it("is complete with no edges when the session holds none, which is a total of 0 it was told", async () => {
+    const session = new FakeSession({ itemCount: 3, edgeCount: 0 });
+    const loaded = await loadAnalysisEdges({
+      status: session.status(),
+      initialPage: session.page(0, 1000),
+      isCancelled: never,
+      deps: session.deps(),
+    });
+    expect(loaded).toEqual({ edges: [], totalEdges: 0, complete: true, error: null });
+  });
+
+  it("treats a missing session as unknown, with no total and no call", async () => {
+    const session = new FakeSession({ itemCount: 3, edgeCount: 5, previewEdges: 2 });
+    for (const [status, initialPage] of [
+      [null, session.page(0, 1000)],
+      [session.status(), null],
+      [null, null],
+    ] as const) {
+      const loaded = await loadAnalysisEdges({
+        status,
+        initialPage,
+        isCancelled: never,
+        deps: session.deps(),
+      });
+      expect(loaded).toEqual({ edges: [], totalEdges: null, complete: false, error: null });
+      // The model reads that as an incomplete input, not as a complete empty one.
+      const model = buildCorrelationChains({
+        items: [],
+        timelineEdges: loaded.edges,
+        totalTimelineEdges: modelEdgeTotal(loaded.totalEdges),
+        findings: [],
+      });
+      expect(model.edgeInputComplete).toBe(false);
+    }
+    expect(session.edgeCalls).toEqual([]);
+  });
+
+  it("does not use a first page that belongs to another revision", async () => {
+    const session = new FakeSession({ itemCount: 3, edgeCount: 2 });
+    const loaded = await loadAnalysisEdges({
+      status: { ...session.status(), revision: 2 },
+      initialPage: session.page(0, 1000),
+      isCancelled: never,
+      deps: session.deps(),
+    });
+    expect(loaded).toEqual({ edges: [], totalEdges: null, complete: false, error: null });
+  });
+
+  it("reads a total that is not a count as unknown and never as complete or as 0", async () => {
+    const session = new FakeSession({ itemCount: 3, edgeCount: 2 });
+    for (const bad of [Number.NaN, -3, 2.5, Infinity]) {
+      const loaded = await loadAnalysisEdges({
+        status: session.status(),
+        initialPage: { ...session.page(0, 1000), totalEdges: bad },
+        isCancelled: never,
+        deps: session.deps(),
+      });
+      expect(loaded.totalEdges, String(bad)).toBeNull();
+      expect(loaded.complete, String(bad)).toBe(false);
+      expect(session.edgeCalls).toEqual([]);
+      const model = buildCorrelationChains({
+        items: [],
+        timelineEdges: loaded.edges,
+        totalTimelineEdges: modelEdgeTotal(loaded.totalEdges),
+        findings: [],
+      });
+      expect(model.edgeInputComplete, String(bad)).toBe(false);
+      expect(model.unloadedEdgeCount, String(bad)).toBe(0);
+    }
+  });
+
+  it("pages the rest from the end of the preview, in order, until the reply says it is done", async () => {
+    const session = new FakeSession({
+      itemCount: 10,
+      edgeCount: CORRELATION_EDGE_PAGE_SIZE * 2 + 110,
+      previewEdges: 100,
+    });
+    const loaded = await loadAnalysisEdges({
+      status: session.status(),
+      initialPage: session.page(0, 1000),
+      isCancelled: never,
+      deps: session.deps(),
+    });
+    expect(session.edgeCalls).toEqual([
+      { offset: 100, limit: CORRELATION_EDGE_PAGE_SIZE },
+      { offset: 1100, limit: CORRELATION_EDGE_PAGE_SIZE },
+      { offset: 2100, limit: CORRELATION_EDGE_PAGE_SIZE },
+    ]);
+    expect(loaded.edges).toEqual(session.edges);
+    expect(loaded).toMatchObject({ complete: true, totalEdges: session.edges.length, error: null });
+  });
+
+  it("pages from 0 when the preview came back empty but the session counts edges", async () => {
+    const session = new FakeSession({ itemCount: 10, edgeCount: 5, previewEdges: 0 });
+    const loaded = await loadAnalysisEdges({
+      status: session.status(),
+      initialPage: session.page(0, 1000),
+      isCancelled: never,
+      deps: session.deps(),
+    });
+    expect(session.edgeCalls).toEqual([{ offset: 0, limit: CORRELATION_EDGE_PAGE_SIZE }]);
+    expect(loaded.complete).toBe(true);
+  });
+
+  describe("takes each total from the reply it arrived with (#839 comment 1)", () => {
+    const load = async (total: number) => {
+      const session = new FakeSession({ itemCount: 10, edgeCount: 50, previewEdges: 10 });
+      session.failEdges.set(0, (page) => ({ ...page, totalEdges: total }));
+      const loaded = await loadAnalysisEdges({
+        status: session.status(),
+        initialPage: session.page(0, 1000),
+        isCancelled: never,
+        deps: session.deps(),
+      });
+      return { loaded, session };
+    };
+    const modelOf = (loaded: { edges: TimelineCorrelationEdge[]; totalEdges: number | null }) =>
+      buildCorrelationChains({
+        items: [],
+        timelineEdges: loaded.edges,
+        totalTimelineEdges: modelEdgeTotal(loaded.totalEdges),
+        findings: [],
+      });
+
+    it("replaces the preview's total with a different finite one from a later reply", async () => {
+      const { loaded } = await load(52);
+      expect(loaded.edges).toHaveLength(50);
+      // 52 is the reply's own count, not the preview's 50: two edges are still missing.
+      expect(loaded.totalEdges).toBe(52);
+      expect(loaded.complete).toBe(false);
+      const model = modelOf(loaded);
+      expect(model.edgeInputComplete).toBe(false);
+      expect(model.unloadedEdgeCount).toBe(2);
+    });
+
+    it("takes a total below what was loaded as it is, and is not complete", async () => {
+      const { loaded } = await load(45);
+      expect(loaded.totalEdges).toBe(45);
+      expect(loaded.complete).toBe(false);
+      expect(modelOf(loaded).edgeInputComplete).toBe(false);
+    });
+
+    it.each([Number.NaN, Infinity, -1, 3.5])(
+      "does not keep the preview's total over a reply whose total is %s: it is unknown",
+      async (total) => {
+        const { loaded } = await load(total);
+        expect(loaded.edges).toHaveLength(50);
+        expect(loaded.totalEdges).toBeNull();
+        expect(loaded.complete).toBe(false);
+        const model = modelOf(loaded);
+        expect(model.edgeInputComplete).toBe(false);
+        expect(model.unloadedEdgeCount).toBe(0);
+      },
+    );
+
+    it("is complete when the reply's total equals what was loaded", async () => {
+      const { loaded } = await load(50);
+      expect(loaded).toMatchObject({ totalEdges: 50, complete: true });
+    });
+  });
+
+  it("stops on a reply for another revision, keeps what it had, and is not complete", async () => {
+    const session = new FakeSession({ itemCount: 10, edgeCount: 50, previewEdges: 10 });
+    session.failEdges.set(0, (page) => ({ ...page, revision: 9 }));
+    const loaded = await loadAnalysisEdges({
+      status: session.status(),
+      initialPage: session.page(0, 1000),
+      isCancelled: never,
+      deps: session.deps(),
+    });
+    expect(loaded.edges).toHaveLength(10);
+    expect(loaded.complete).toBe(false);
+    expect(loaded.error).toBe("The event-log analysis session changed while paging.");
+    // The total is the one the preview came with, not 0 and not the stale reply's.
+    expect(loaded.totalEdges).toBe(50);
+  });
+
+  it("stops on a reply for another offset", async () => {
+    const session = new FakeSession({ itemCount: 10, edgeCount: 50, previewEdges: 10 });
+    session.failEdges.set(0, (page) => ({ ...page, offset: 0 }));
+    const loaded = await loadAnalysisEdges({
+      status: session.status(),
+      initialPage: session.page(0, 1000),
+      isCancelled: never,
+      deps: session.deps(),
+    });
+    expect(loaded.error).toBe("The event-log analysis returned the wrong page.");
+    expect(loaded.edges).toHaveLength(10);
+  });
+
+  it("retries a failed page with the unified timeline's backoff and then succeeds", async () => {
+    const session = new FakeSession({ itemCount: 10, edgeCount: 50, previewEdges: 10 });
+    session.failEdges.set(0, new Error("busy"));
+    session.failEdges.set(1, new Error("busy"));
+    const loaded = await loadAnalysisEdges({
+      status: session.status(),
+      initialPage: session.page(0, 1000),
+      isCancelled: never,
+      deps: session.deps(),
+    });
+    expect(session.sleeps).toEqual([100, 200]);
+    expect(session.edgeCalls).toHaveLength(3);
+    expect(loaded).toMatchObject({ complete: true, error: null });
+  });
+
+  it("gives up after the retry limit, returns what it has, and says why", async () => {
+    const session = new FakeSession({ itemCount: 10, edgeCount: 50, previewEdges: 10 });
+    for (let call = 0; call <= EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT; call += 1) {
+      session.failEdges.set(call, new Error("gone"));
+    }
+    const loaded = await loadAnalysisEdges({
+      status: session.status(),
+      initialPage: session.page(0, 1000),
+      isCancelled: never,
+      deps: session.deps(),
+    });
+    expect(session.edgeCalls).toHaveLength(EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT + 1);
+    expect(loaded.edges).toHaveLength(10);
+    expect(loaded).toMatchObject({ complete: false, error: "gone", totalEdges: 50 });
+  });
+
+  it("feeds the model so a short preview reads as paged and bounded, and a full load as complete", async () => {
+    const session = new FakeSession({ itemCount: 10, edgeCount: 50, previewEdges: 10 });
+    const shortOnly = await loadAnalysisEdges({
+      status: session.status(),
+      initialPage: session.page(0, 1000),
+      isCancelled: never,
+      deps: { ...session.deps(), queryEdgePage: async () => Promise.reject(new Error("down")) },
+    });
+    const short = buildCorrelationChains({
+      items: [],
+      timelineEdges: shortOnly.edges,
+      totalTimelineEdges: modelEdgeTotal(shortOnly.totalEdges),
+      findings: [],
+    });
+    expect(short.edgeInputComplete).toBe(false);
+    expect(short.unloadedEdgeCount).toBe(40);
+
+    const full = await loadAnalysisEdges({
+      status: session.status(),
+      initialPage: session.page(0, 1000),
+      isCancelled: never,
+      deps: session.deps(),
+    });
+    const whole = buildCorrelationChains({
+      items: [],
+      timelineEdges: full.edges,
+      totalTimelineEdges: modelEdgeTotal(full.totalEdges),
+      findings: [],
+    });
+    expect(whole.edgeInputComplete).toBe(true);
+    expect(whole.unloadedEdgeCount).toBe(0);
+  });
+
+  it("throws as cancelled, before any call and between pages", async () => {
+    const session = new FakeSession({ itemCount: 10, edgeCount: 3000, previewEdges: 10 });
+    await expect(
+      loadAnalysisEdges({
+        status: session.status(),
+        initialPage: session.page(0, 1000),
+        isCancelled: () => true,
+        deps: session.deps(),
+      }),
+    ).rejects.toBeInstanceOf(CorrelationLoadCancelled);
+    expect(session.edgeCalls).toEqual([]);
+
+    let cancelled = false;
+    const deps = session.deps();
+    const result = loadAnalysisEdges({
+      status: session.status(),
+      initialPage: session.page(0, 1000),
+      isCancelled: () => cancelled,
+      deps: {
+        ...deps,
+        queryEdgePage: async (...args) => {
+          const page = await deps.queryEdgePage(...args);
+          cancelled = true;
+          return page;
+        },
+      },
+    });
+    await expect(result).rejects.toBeInstanceOf(CorrelationLoadCancelled);
+    expect(session.edgeCalls).toHaveLength(1);
+  });
+});
+
+describe("a reply that arrives after the load was superseded is never returned", () => {
+  it("rejects when edges are cancelled during their last call", async () => {
+    const session = new FakeSession({ itemCount: 10, edgeCount: 50, previewEdges: 10 });
+    let cancelled = false;
+    const deps = session.deps();
+    await expect(
+      loadAnalysisEdges({
+        status: session.status(),
+        initialPage: session.page(0, 1000),
+        isCancelled: () => cancelled,
+        deps: {
+          ...deps,
+          queryEdgePage: async (...args) => {
+            const page = await deps.queryEdgePage(...args);
+            cancelled = true;
+            return page;
+          },
+        },
+      }),
+    ).rejects.toBeInstanceOf(CorrelationLoadCancelled);
+  });
+
+  it("rejects when the scan is cancelled during its last call", async () => {
+    const session = new FakeSession({ itemCount: 1_500, edgeCount: 0 });
+    let cancelled = false;
+    const deps = session.deps();
+    await expect(
+      loadLinkedItems({
+        status: session.status(),
+        initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
+        wantedIds: new Set(["item-1"]),
+        isCancelled: () => cancelled,
+        deps: {
+          ...deps,
+          queryOriginItems: async (...args) => {
+            const page = await deps.queryOriginItems(...args);
+            cancelled = true;
+            return page;
+          },
+        },
+      }),
+    ).rejects.toBeInstanceOf(CorrelationLoadCancelled);
+  });
+});
+
+describe("loadLinkedItems", () => {
+  it("looks up distant endpoints at the same revision and reports missing IDs", async () => {
+    const session = new FakeSession({ itemCount: 100_001, edgeCount: 0, revision: 7 });
+    const queryOriginItems = vi.fn().mockResolvedValue({
+      sessionId: SESSION, revision: 7, offset: 0, occurrenceOffset: 0,
+      nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+      items: [session.items[100_000]], notFoundIds: ["absent"], serializedBytes: 500,
+    });
+    const loaded = await loadLinkedItems({
+      status: session.status(),
+      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
+      wantedIds: new Set(["item-100000", "absent"]),
+      isCancelled: never,
+      deps: { ...session.deps(), queryOriginItems },
+    });
+    expect(queryOriginItems).toHaveBeenCalledExactlyOnceWith(SESSION, 7, ["item-100000", "absent"], 0, 0);
+    expect(session.originCalls).toEqual([]);
+    expect(loaded).toMatchObject({ complete: true, items: [session.items[100_000]], notFoundIds: ["absent"] });
+  });
+
+  const fromSession = (session: FakeSession, wanted: string[], input: Partial<Parameters<typeof loadLinkedItems>[0]> = {}) =>
+    loadLinkedItems({
+      status: session.status(),
+      initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
+      wantedIds: new Set(wanted),
+      isCancelled: never,
+      deps: session.deps(),
+      ...input,
+    });
+
+  it("uses an exhaustive first page and reports missing IDs without another call", async () => {
+    const session = new FakeSession({ itemCount: 50, edgeCount: 0 });
+    const loaded = await fromSession(session, ["item-3", "absent", "item-7"]);
+    expect(session.originCalls).toEqual([]);
+    expect(loaded).toMatchObject({
+      items: [session.items[3], session.items[7]],
+      notFoundIds: ["absent"], pendingIds: [], complete: true, checkedIds: 3,
+    });
+  });
+
+  it("batches distinct origin IDs and reports progress against the requested total", async () => {
+    const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
+    const wanted = session.items.slice(-1_001).map(({ origin }) => timelineOriginId(origin));
+    const onProgress = vi.fn();
+    const loaded = await fromSession(session, wanted, { onProgress });
+    expect(session.originCalls.map(({ ids }) => ids.length)).toEqual([1_000, 1]);
+    expect(loaded.items).toEqual(session.items.slice(-1_001));
+    expect(loaded.complete).toBe(true);
+    expect(onProgress.mock.calls.map(([p]) => p.checkedIds)).toEqual([1_000, 1_001]);
+    expect(onProgress).toHaveBeenLastCalledWith({ checkedIds: 1_001, totalIds: 1_001, retainedItems: 1_001 });
+  });
+
+  it.each(["rows", "bytes"] as const)("resumes duplicate occurrences across the %s cap", async (omittedBy) => {
+    const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
+    const wanted = ["absent", "item-1", "item-2"];
+    const original = session.items[1]!;
+    const duplicate = { ...original, timestampMs: original.timestampMs + 1 };
+    const last = { ...original, timestampMs: original.timestampMs + 2 };
+    session.failOrigins.set(0, (page) => ({
+      ...page, items: [original], nextOffset: 1, nextOccurrenceOffset: 1, omittedBy,
+    }));
+    session.failOrigins.set(1, (page) => ({
+      ...page, items: [duplicate], nextOffset: 1, nextOccurrenceOffset: 2, omittedBy,
+    }));
+    session.failOrigins.set(2, (page) => ({ ...page, items: [last, session.items[2]!] }));
+    const onProgress = vi.fn();
+    const loaded = await fromSession(session, wanted, { onProgress });
+    expect(session.originCalls).toEqual([
+      { ids: wanted, offset: 0, occurrenceOffset: 0 },
+      { ids: wanted, offset: 1, occurrenceOffset: 1 },
+      { ids: wanted, offset: 1, occurrenceOffset: 2 },
+    ]);
+    expect(onProgress.mock.calls.map(([p]) => p.checkedIds)).toEqual([1, 1, 3]);
+    expect(loaded).toMatchObject({
+      items: [original, duplicate, last, session.items[2]], notFoundIds: ["absent"],
+      pendingIds: [], complete: true,
+    });
+  });
+
+  it("retries failed lookups and leaves unqueried IDs pending", async () => {
+    const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
+    const attempts = EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT + 1;
+    for (let index = 0; index < attempts; index += 1) {
+      session.failOrigins.set(index, new Error("down"));
+    }
+    const loaded = await fromSession(session, ["item-5", "absent"]);
+    expect(session.originCalls).toHaveLength(attempts);
+    expect(loaded).toMatchObject({
+      items: [], notFoundIds: [], pendingIds: ["item-5", "absent"], complete: false,
+      stoppedBy: "error", error: "down",
+    });
+  });
+
+  it("stops before retaining a reply beyond the client byte budget", async () => {
+    const session = new FakeSession({ itemCount: 4_000, edgeCount: 0 });
+    const wanted = ["absent", ...session.items.map(({ origin }) => timelineOriginId(origin))];
+    const loaded = await fromSession(session, wanted, { byteBudget: 150_000 });
+    expect(session.originCalls).toHaveLength(2);
+    expect(loaded).toMatchObject({
+      notFoundIds: ["absent"], pendingIds: wanted.slice(1_000), complete: false,
+      checkedIds: 1_000, retainedBytes: 100_000, stoppedBy: "budget",
+    });
+    expect(loaded.items).toHaveLength(999);
+  });
+
+  it("makes no lookup for an empty request", async () => {
+    const session = new FakeSession({ itemCount: 5_000, edgeCount: 0 });
+    expect(await fromSession(session, [])).toMatchObject({ complete: true, checkedIds: 0 });
+    expect(session.originCalls).toEqual([]);
+  });
+
+  it("stays incomplete when there is no matching initial session page", async () => {
+    const session = new FakeSession({ itemCount: 50, edgeCount: 0 });
+    for (const input of [
+      { status: null },
+      { initialPage: null },
+      { status: { ...session.status(), revision: 4 } },
+    ]) {
+      expect(await fromSession(session, ["item-1"], input)).toMatchObject({
+        complete: false, items: [], notFoundIds: [], pendingIds: ["item-1"],
+      });
+    }
+    expect(session.originCalls).toEqual([]);
+  });
+
+  it("does not start when already cancelled", async () => {
+    const session = new FakeSession({ itemCount: 5_000, edgeCount: 0 });
+    await expect(fromSession(session, ["item-5"], { isCancelled: () => true }))
+      .rejects.toBeInstanceOf(CorrelationLoadCancelled);
+    expect(session.originCalls).toEqual([]);
+  });
+
+  const badPages: ((page: EventLogAnalysisTimelineOrigins) => EventLogAnalysisTimelineOrigins)[] = [
+    (page) => ({ ...page, sessionId: "another-session" }),
+    (page) => ({ ...page, revision: 9 }),
+    (page) => ({ ...page, offset: 1 }),
+    (page) => ({ ...page, occurrenceOffset: 1 }),
+    (page) => ({ ...page, nextOffset: page.offset, omittedBy: "rows" }),
+    (page) => ({ ...page, items: [] }),
+    (page) => ({ ...page, notFoundIds: ["item-5"] }),
+    (page) => ({ ...page, notFoundIds: ["unrequested"] }),
+  ];
+  it.each(badPages)("discards a mismatched or inconsistent origin reply", async (tamper) => {
+    const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
+    session.failOrigins.set(0, tamper);
+    const loaded = await fromSession(session, ["item-5"]);
+    expect(loaded).toMatchObject({
+      complete: false, stoppedBy: "error", items: [], notFoundIds: [], pendingIds: ["item-5"],
+    });
+    expect(session.originCalls).toHaveLength(1);
+  });
+});
