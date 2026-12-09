@@ -268,7 +268,7 @@ describe("event-log live operations", () => {
     expect(after.tailCoverageGaps).toContain("System: earlier diagnostic");
   });
 
-  it("keeps live-tail and refresh controls disabled when the picker remounts during a clear", async () => {
+  it("keeps the channel controls disabled when the picker remounts during a clear", async () => {
     const pending = deferred<{ channel: string; result: { status: "denied"; detail: string } }>();
     const defaultInvoke = invoke.getMockImplementation()!;
     invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
@@ -284,6 +284,8 @@ describe("event-log live operations", () => {
     const remounted = render(<ChannelPicker />);
     const tailDisabled = (remounted.getByRole("button", { name: "Start live tail" }) as HTMLButtonElement).disabled;
     const refreshDisabled = (remounted.getByRole("button", { name: "Refresh" }) as HTMLButtonElement).disabled;
+    const clearSelect = remounted.getByRole("combobox", { name: "Channel to clear" }) as HTMLSelectElement;
+    const clearSelectDisabled = clearSelect.disabled;
     await useEvtxStore.getState().refreshLoadedChannels();
     expect(invoke).not.toHaveBeenCalledWith("evtx_query_channels", expect.anything());
     await act(async () => {
@@ -293,7 +295,9 @@ describe("event-log live operations", () => {
 
     expect(tailDisabled).toBe(true);
     expect(refreshDisabled).toBe(true);
+    expect(clearSelectDisabled).toBe(true);
     expect(remounted.getByRole("button", { name: "Start live tail" })).not.toBeDisabled();
+    expect(clearSelect).not.toBeDisabled();
   });
 
   it("waits for all live-tail starts before clearing a channel with an early batch", async () => {
