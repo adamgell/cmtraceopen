@@ -1526,7 +1526,6 @@ export const useLogStore = create<LogState>((set, get) => ({
       const added = fresh.map((entry, index) => ({
         ...entry,
         filePath,
-        sourceRecordId: entry.id,
         id: nextId + index,
       }));
       const fileEntries = [

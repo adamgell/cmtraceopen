@@ -229,6 +229,7 @@ pub struct TailReader {
     pending_reset: Option<PendingReset>,
     parser_selection: ResolvedParser,
     next_id: u64,
+    first_generation_id: u64,
     next_line: u32,
     /// Leftover partial record fragment from the previous read.
     pending_fragment: String,
@@ -315,6 +316,7 @@ impl TailReader {
             pending_reset: None,
             parser_selection,
             next_id,
+            first_generation_id: 0,
             next_line,
             pending_fragment: String::new(),
             pending_fragment_selection: None,
@@ -425,6 +427,7 @@ impl TailReader {
             self.pending_fragment_selection = None;
             self.inventory_line_continuation = false;
             self.pending_logical_record = None;
+            self.first_generation_id = self.next_id;
             self.next_line = 1;
             batch.reset = true;
         }
@@ -1464,24 +1467,28 @@ fn collect_complete_ime_lines<'a>(text: &'a str, pending_fragment: &mut String) 
     text[..cutoff].lines().collect()
 }
 
-fn emit_read_tail_batches(tail_reader: &mut TailReader, mut on_new_entries: impl FnMut(TailBatch)) {
+fn emit_read_tail_batches(
+    tail_reader: &mut TailReader,
+    mut on_new_entries: impl FnMut(TailBatch, u64),
+) {
+    let retired_first_id = tail_reader.first_generation_id;
     if let Ok(mut batch) = tail_reader.read_new_entries() {
         if let Some(retired) = batch.before_reset.take() {
-            on_new_entries(*retired);
+            on_new_entries(*retired, retired_first_id);
         }
         if batch.is_reportable() {
-            on_new_entries(batch);
+            on_new_entries(batch, tail_reader.first_generation_id);
         }
     }
 }
 
 fn emit_final_tail_batch<F>(tail_reader: &mut TailReader, on_new_entries: F)
 where
-    F: FnOnce(TailBatch),
+    F: FnOnce(TailBatch, u64),
 {
     let batch = tail_reader.finalize_pending_input();
     if batch.is_reportable() {
-        on_new_entries(batch);
+        on_new_entries(batch, tail_reader.first_generation_id);
     }
 }
 
@@ -1577,7 +1584,7 @@ pub fn start_tail_session<F>(
     on_new_entries: F,
 ) -> Result<TailSession, crate::error::AppError>
 where
-    F: Fn(TailBatch) + Send + 'static,
+    F: Fn(TailBatch, u64) + Send + 'static,
 {
     let TailStart {
         byte_offset,
@@ -2181,7 +2188,7 @@ mod tests {
             fs::write(&path, []).expect("should truncate terminal UTF-8 fixture");
 
             let mut emitted = Vec::new();
-            emit_read_tail_batches(&mut reader, |batch| emitted.push(batch));
+            emit_read_tail_batches(&mut reader, |batch, _| emitted.push(batch));
             assert_eq!(emitted.len(), 2, "{label}");
             let finalized = &emitted[0];
             assert!(!finalized.reset, "{label}");
@@ -2220,7 +2227,7 @@ mod tests {
         let (path, mut reader) = reader_with_terminal_utf8_prefix("terminal-watcher-exit", &[0xC2]);
         let mut emitted = None;
 
-        emit_final_tail_batch(&mut reader, |batch| emitted = Some(batch));
+        emit_final_tail_batch(&mut reader, |batch, _| emitted = Some(batch));
 
         let emitted = emitted.expect("terminal parse error must reach the watcher callback");
         assert_eq!(emitted.parse_errors, 1);
@@ -4108,7 +4115,7 @@ mod replacement_regression_tests {
         assert!(replacement.len() as u64 > reader.byte_offset);
         replace_file(&path, replacement.as_bytes());
         let mut emitted = Vec::new();
-        emit_read_tail_batches(&mut reader, |batch| emitted.push(batch));
+        emit_read_tail_batches(&mut reader, |batch, _| emitted.push(batch));
         assert_eq!(emitted.len(), 1, "replacement discards old pending content");
         let batch = &emitted[0];
         assert!(batch.reset);
@@ -4208,7 +4215,7 @@ mod replacement_regression_tests {
         assert!(repaired.len() as u64 > old_offset);
         fs::write(&path, &repaired).unwrap();
         let mut emitted = Vec::new();
-        emit_read_tail_batches(&mut reader, |batch| emitted.push(batch));
+        emit_read_tail_batches(&mut reader, |batch, _| emitted.push(batch));
         assert_eq!(emitted.len(), 2);
         let retired = &emitted[0];
         let reset = &emitted[1];
@@ -4229,7 +4236,7 @@ mod replacement_regression_tests {
             .iter()
             .any(|entry| entry.message.starts_with("Old completed action")));
 
-        emit_read_tail_batches(&mut reader, |batch| emitted.push(batch));
+        emit_read_tail_batches(&mut reader, |batch, _| emitted.push(batch));
         assert_eq!(
             emitted.len(),
             2,

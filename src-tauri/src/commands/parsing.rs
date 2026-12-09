@@ -3,7 +3,7 @@ use crate::models::log_entry::LogEntry;
 use crate::state::app_state::{AppState, TailSessionLease};
 use crate::watcher::{
     firewall::{self, FirewallControlToken, FirewallDecodingStatus, StartAdmission},
-    tail::{self, OrdinaryTailSeed, TailEntryAmendment},
+    tail::{self, OrdinaryTailSeed, TailBatch, TailEntryAmendment},
 };
 use cmtraceopen_parser::{
     models::firewall::FirewallCoverage, parser::firewall_stream::FirewallRowReplacement,
@@ -14,8 +14,17 @@ use tauri::{AppHandle, Emitter, State};
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TailPayloadEntry {
+    #[serde(flatten)]
+    entry: LogEntry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_record_id: Option<u64>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TailPayload {
-    pub entries: Vec<LogEntry>,
+    pub entries: Vec<TailPayloadEntry>,
     pub amendments: Vec<TailEntryAmendment>,
     pub file_path: String,
     pub parse_errors: u32,
@@ -33,13 +42,43 @@ pub struct TailPayload {
     pub firewall_decoding: Option<FirewallDecodingStatus>,
 }
 impl TailPayload {
+    pub(crate) fn ordinary(path: String, epoch: u64, batch: TailBatch, first_id: u64) -> Self {
+        Self {
+            entries: batch
+                .entries
+                .into_iter()
+                .map(|entry| TailPayloadEntry {
+                    source_record_id: Some(entry.id - first_id),
+                    entry,
+                })
+                .collect(),
+            amendments: batch.amendments,
+            file_path: path,
+            parse_errors: batch.parse_errors,
+            observed_through_line: batch.observed_through_line,
+            reset: batch.reset,
+            ordinary_watch_epoch: Some(epoch),
+            firewall_control: None,
+            firewall_replacements: None,
+            firewall_coverage: None,
+            firewall_decoding: None,
+        }
+    }
+
     pub(crate) fn firewall(
         path: String,
         control: FirewallControlToken,
         batch: firewall::FirewallBatch,
     ) -> Self {
         Self {
-            entries: batch.entries,
+            entries: batch
+                .entries
+                .into_iter()
+                .map(|entry| TailPayloadEntry {
+                    entry,
+                    source_record_id: None,
+                })
+                .collect(),
             amendments: vec![],
             file_path: path,
             parse_errors: batch.coverage.parse_errors(),
@@ -255,20 +294,8 @@ pub fn start_tail(
                 firewall::start_session(path_buf.clone(), control, app)
             }
             TailLaunch::Ordinary(start, epoch) => {
-                tail::start_tail_session(path_buf.clone(), start, move |batch| {
-                    let payload = TailPayload {
-                        entries: batch.entries,
-                        amendments: batch.amendments,
-                        file_path: path.clone(),
-                        parse_errors: batch.parse_errors,
-                        observed_through_line: batch.observed_through_line,
-                        reset: batch.reset,
-                        ordinary_watch_epoch: Some(epoch),
-                        firewall_control: None,
-                        firewall_replacements: None,
-                        firewall_coverage: None,
-                        firewall_decoding: None,
-                    };
+                tail::start_tail_session(path_buf.clone(), start, move |batch, first_id| {
+                    let payload = TailPayload::ordinary(path.clone(), epoch, batch, first_id);
                     if let Err(error) = app.emit("tail-new-entries", &payload) {
                         log::error!("Failed to emit tail entries: {error}");
                     }
