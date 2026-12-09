@@ -904,40 +904,6 @@ fn related_error_codes(events: &[&IntuneEvent], limit: usize) -> Vec<String> {
     labels
 }
 
-#[cfg(test)]
-mod related_error_code_tests {
-    use super::*;
-
-    #[test]
-    fn related_error_codes_preserve_the_recorded_spelling_of_known_errors() {
-        let recorded_code = "-2147024891";
-        let event = IntuneEvent {
-            id: 1,
-            event_type: IntuneEventType::Other,
-            name: String::new(),
-            guid: None,
-            status: IntuneStatus::Failed,
-            start_time: None,
-            end_time: None,
-            duration_secs: None,
-            error_code: Some(recorded_code.to_string()),
-            detail: String::new(),
-            source_file: String::new(),
-            line_number: 0,
-            start_time_epoch: None,
-            end_time_epoch: None,
-            script_body: None,
-            parent_app_guid: None,
-        };
-        let lookup = lookup_error_code(recorded_code);
-        assert!(lookup.found);
-        assert_eq!(
-            related_error_codes(&[&event], 3),
-            [format!("{recorded_code} ({})", lookup.description)]
-        );
-    }
-}
-
 fn top_failed_download_labels(downloads: &[DownloadStat], limit: usize) -> Vec<String> {
     let mut label_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -1644,4 +1610,38 @@ fn top_event_labels(events: &[&IntuneEvent], limit: usize) -> Vec<String> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod related_error_code_tests {
+    use super::*;
+
+    #[test]
+    fn related_error_codes_preserve_the_recorded_spelling_of_known_errors() {
+        let recorded_code = "-2147024891";
+        let event = IntuneEvent {
+            id: 1,
+            event_type: IntuneEventType::Other,
+            name: String::new(),
+            guid: None,
+            status: IntuneStatus::Failed,
+            start_time: None,
+            end_time: None,
+            duration_secs: None,
+            error_code: Some(recorded_code.to_string()),
+            detail: String::new(),
+            source_file: String::new(),
+            line_number: 0,
+            start_time_epoch: None,
+            end_time_epoch: None,
+            script_body: None,
+            parent_app_guid: None,
+        };
+        let lookup = lookup_error_code(recorded_code);
+        assert!(lookup.found);
+        assert_eq!(
+            related_error_codes(&[&event], 3),
+            [format!("{recorded_code} ({})", lookup.description)]
+        );
+    }
 }

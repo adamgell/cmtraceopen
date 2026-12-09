@@ -39,16 +39,43 @@ fn follows_url_authority(prefix: &str) -> bool {
     before_port
         .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
         .next()
-        .and_then(|token| token.split_once("://"))
-        .filter(|(_, authority)| !authority.contains(['/', '?', '#']))
+        .and_then(|token| token.rsplit_once("://"))
+        .filter(|(leading, authority)| {
+            !authority.contains(['/', '?', '#']) && !closes_url_wrapper(leading, authority)
+        })
         .and_then(|(_, authority)| authority.rsplit('@').next())
         .is_some_and(|host| {
             !host.is_empty()
                 && ((host.starts_with('[') && host.ends_with(']'))
                     || host
                         .chars()
-                        .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '%')))
+                        .all(|c| c.is_alphanumeric() || ".-_%~!$&'()*+,;=".contains(c)))
         })
+}
+
+fn closes_url_wrapper(leading: &str, authority: &str) -> bool {
+    let before_scheme = leading.trim_end_matches(|character: char| {
+        character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+    });
+    if !before_scheme.ends_with('(') {
+        return false;
+    }
+
+    // Parentheses inside a registered name can balance without closing the log wrapper.
+    let mut depth = 1;
+    for character in authority.bytes() {
+        match character {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Pre-built HashMap from error code values to their ErrorCode entries.
@@ -383,6 +410,11 @@ mod tests {
     fn decimal_code_tokens_ignore_url_ports() {
         assert!(!contains_code_token("https://mdm.example:1355/", "1355"));
         assert!(!contains_code_token("https://[2001:db8::1]:1355", "1355"));
+        assert!(!contains_code_token("(https://mdm.example:1355/)", "1355"));
+        assert!(!contains_code_token(
+            "https://mdm(edge).example:1355/",
+            "1355"
+        ));
         assert!(!contains_code_token(
             "https://user;tag@mdm.example:1355/",
             "1355"
@@ -393,6 +425,34 @@ mod tests {
         ));
         assert!(contains_code_token(
             "(https://mdm.example)error:1355",
+            "1355"
+        ));
+    }
+
+    #[test]
+    fn decimal_code_tokens_use_the_nearest_url_authority() {
+        assert!(!contains_code_token(
+            "https://first.example/,https://mdm.example:1355/",
+            "1355"
+        ));
+    }
+
+    #[test]
+    fn decimal_code_tokens_ignore_ports_on_registered_names_with_sub_delimiters() {
+        assert!(!contains_code_token(
+            "https://mdm!edge.example:1355/",
+            "1355"
+        ));
+    }
+
+    #[test]
+    fn nearest_url_defines_its_own_parenthetical_boundary() {
+        assert!(!contains_code_token(
+            "(https://first.example/),https://mdm(edge).example:1355/",
+            "1355"
+        ));
+        assert!(!contains_code_token(
+            "(https://mdm(edge).example:1355/)",
             "1355"
         ));
     }
