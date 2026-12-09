@@ -190,15 +190,17 @@ test.describe("event-logs screenshots", () => {
       );
     }
 
-    // The grid, the diagnosis card and a loaded unified-timeline row all depend on the full
-    // parse and analysis round trip, so together they mean the workspace has settled.
+    // Both the unified analysis timeline and the record grid are visible in these captures.
     await expect(page.getByRole("grid", { name: timelineGridName })).toBeVisible({
       timeout: 15_000,
     });
     await expect(page.getByLabel("Operational diagnosis")).toBeVisible({
       timeout: 15_000,
     });
-    await expect(page.getByText("Loading timeline row")).toHaveCount(0);
+    await expect(page.getByTitle("Windows event", { exact: true }).first()).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByText("Loading timeline row…", { exact: true })).toHaveCount(0);
 
     // Newest first, through the filter bar's own sort control, so the table opens on the Warning
     // rows instead of the early-morning run of Information rows. The first Error is row 39.
@@ -212,7 +214,10 @@ test.describe("event-logs screenshots", () => {
 
   test("event-logs table", async ({ page }) => {
     await expect(page.getByRole("region", { name: "Event log details" })).toHaveCount(0);
-    await captureScreenshot(page, "event-logs-table.png", { animations: "disabled" });
+    const grid = page.getByRole("grid", { name: timelineGridName });
+    await captureScreenshot(page, "event-logs-table.png", {
+      ready: grid.getByRole("row").filter({ has: page.getByRole("gridcell") }).first(),
+    });
   });
 
   test("event-logs selected record", async ({ page }) => {
@@ -227,9 +232,10 @@ test.describe("event-logs screenshots", () => {
       .filter({ hasText: "Installation failed." })
       .first();
     await row.click();
-    await expect(
-      page.getByRole("region", { name: "Event log details" }),
-    ).toContainText("Installation failed.");
-    await captureScreenshot(page, "event-logs-selected.png", { animations: "disabled" });
+    await captureScreenshot(page, "event-logs-selected.png", {
+      ready: page
+        .getByRole("region", { name: "Event log details" })
+        .filter({ hasText: "Installation failed." }),
+    });
   });
 });

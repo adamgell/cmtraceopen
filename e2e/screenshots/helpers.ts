@@ -1,7 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Page, PageScreenshotOptions } from "@playwright/test";
-import { test as base } from "../fixtures";
+import type { Locator, Page, PageScreenshotOptions } from "@playwright/test";
+import { expect, test as base } from "../fixtures";
 import { assertNoHostPaths } from "../fixtures/host-path-guard";
 
 const outputDirectory = fileURLToPath(new URL("../../screenshots/", import.meta.url));
@@ -15,7 +15,7 @@ export const test = base.extend({
   },
 });
 
-export { expect } from "../fixtures";
+export { expect };
 
 export async function dismissSplash(page: Page): Promise<void> {
   await page.waitForSelector("#splash", { state: "detached", timeout: 15_000 });
@@ -24,12 +24,15 @@ export async function dismissSplash(page: Page): Promise<void> {
 export async function captureScreenshot(
   page: Page,
   name: string,
-  options?: Omit<PageScreenshotOptions, "path">,
+  { ready, ...options }: Omit<PageScreenshotOptions, "path" | "animations"> & {
+    ready: Locator;
+  },
 ): Promise<void> {
+  await expect(ready).toBeVisible();
   await assertNoHostPaths(page, name);
   await page.screenshot({
-    animations: "disabled",
     ...options,
+    animations: "disabled",
     path: path.join(outputDirectory, name),
   });
 }

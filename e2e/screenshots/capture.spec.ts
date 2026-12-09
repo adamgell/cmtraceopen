@@ -81,7 +81,6 @@ async function showEspCapture(
     await expect(evidence).toHaveCount(0);
   } else {
     await expect(evidence).toHaveAttribute("data-view-mode", viewMode);
-    await expect(evidence.getByTestId("live-evidence-row").first()).toBeVisible();
   }
 }
 
@@ -166,9 +165,32 @@ async function writeStatusBarComposite(
         ${rows}
       </body>
     </html>`);
-  await captureScreenshot(sheet, fileName, { fullPage: true });
+  await captureScreenshot(sheet, fileName, {
+    ready: sheet.locator(".row img").last(),
+    fullPage: true,
+  });
   await sheet.close();
 }
+
+test("missing fixture readiness prevents screenshot output", async ({ page }) => {
+  const originalScreenshot = page.screenshot;
+  let screenshotRequested = false;
+  page.screenshot = async () => {
+    screenshotRequested = true;
+    return Buffer.alloc(0);
+  };
+
+  try {
+    await expect(
+      captureScreenshot(page, "never-written.png", {
+        ready: page.getByTestId("fixture-ready-for-capture"),
+      }),
+    ).rejects.toThrow(/fixture-ready-for-capture/);
+    expect(screenshotRequested).toBe(false);
+  } finally {
+    page.screenshot = originalScreenshot;
+  }
+});
 
 test.describe("repo screenshots", () => {
   test("log-viewer", async ({ page }) => {
@@ -203,11 +225,11 @@ test.describe("repo screenshots", () => {
     // Click the component cell so the nested error-code button does not intercept selection.
     await errorRow.getByText("AppEnforce", { exact: true }).click();
     await expect(errorRow).toHaveAttribute("aria-selected", "true");
-    await expect(
-      page.getByText(new RegExp(`^Line ${errorEntry.lineNumber} \\| Error \\| AppEnforce`)),
-    ).toBeVisible();
-
-    await captureScreenshot(page, "log-viewer.png");
+    await captureScreenshot(page, "log-viewer.png", {
+      ready: page.getByText(
+        new RegExp(`^Line ${errorEntry.lineNumber} \\| Error \\| AppEnforce`),
+      ),
+    });
   });
 
   test("intune-diagnostics", async ({ page }) => {
@@ -238,8 +260,9 @@ test.describe("repo screenshots", () => {
       timeout: 15_000,
     });
 
-    await expect(page.getByText("Company Portal", { exact: true }).first()).toBeVisible();
-    await captureScreenshot(page, "intune-diagnostics.png");
+    await captureScreenshot(page, "intune-diagnostics.png", {
+      ready: page.getByText("Company Portal", { exact: true }).first(),
+    });
   });
 
   test("dsregcmd", async ({ page }) => {
@@ -262,10 +285,11 @@ test.describe("repo screenshots", () => {
 
     const issues = page.locator('[data-dsregcmd-section="findings"]');
     await expect(issues.getByText("Issues Overview", { exact: true })).toBeVisible();
-    await expect(
-      issues.getByRole("article").getByText("No on-premises SSO artifacts present", { exact: true }),
-    ).toBeVisible();
-    await captureScreenshot(page, "dsregcmd.png");
+    await captureScreenshot(page, "dsregcmd.png", {
+      ready: issues
+        .getByRole("article")
+        .getByText("No on-premises SSO artifacts present", { exact: true }),
+    });
   });
 
   for (const viewport of [
@@ -280,10 +304,13 @@ test.describe("repo screenshots", () => {
       await dismissSplash(page);
 
       const elevated = buildElevatedEspSnapshot();
+      const summary = page.getByLabel("ESP session summary");
+      const evidenceRow = page
+        .getByRole("region", { name: "Live evidence and logs" })
+        .getByTestId("live-evidence-row")
+        .first();
       await showEspCapture(page, elevated, "collapsed");
-      await expect(page.getByLabel("ESP session summary")).toContainText(
-        "3 / 3 sources",
-      );
+      await expect(summary).toContainText("3 / 3 sources");
       await expect(
         page.getByRole("region", {
           name: "Administrator coverage recommendation",
@@ -292,21 +319,21 @@ test.describe("repo screenshots", () => {
       await captureScreenshot(
         page,
         `esp-diagnostics-${viewport.width}x${viewport.height}-collapsed.png`,
-        { animations: "disabled" },
+        { ready: summary },
       );
 
       await showEspCapture(page, elevated, "docked");
       await captureScreenshot(
         page,
         `esp-diagnostics-${viewport.width}x${viewport.height}-docked.png`,
-        { animations: "disabled" },
+        { ready: evidenceRow },
       );
 
       await showEspCapture(page, elevated, "full");
       await captureScreenshot(
         page,
         `esp-diagnostics-${viewport.width}x${viewport.height}-full-logs.png`,
-        { animations: "disabled" },
+        { ready: evidenceRow },
       );
 
       await showEspCapture(page, buildBaseEspSnapshot(), "collapsed", "ready");
@@ -322,7 +349,7 @@ test.describe("repo screenshots", () => {
       await captureScreenshot(
         page,
         `esp-diagnostics-${viewport.width}x${viewport.height}-non-elevated.png`,
-        { animations: "disabled" },
+        { ready: recommendation },
       );
 
       const devicePreparation = buildDevicePreparationSnapshot();
@@ -349,13 +376,12 @@ test.describe("repo screenshots", () => {
         ),
       ).toBe(true);
       await showEspCapture(page, devicePreparation, "collapsed");
-      await expect(
-        page.getByLabel("ESP session summary").getByText("Autopilot Device Preparation", { exact: true }),
-      ).toBeVisible();
       await captureScreenshot(
         page,
         `esp-diagnostics-${viewport.width}x${viewport.height}-device-preparation.png`,
-        { animations: "disabled" },
+        {
+          ready: summary.getByText("Autopilot Device Preparation", { exact: true }),
+        },
       );
     });
   }
