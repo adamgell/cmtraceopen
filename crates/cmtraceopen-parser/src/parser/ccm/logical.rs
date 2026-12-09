@@ -1,4 +1,4 @@
-use chrono::{FixedOffset, Local, LocalResult, TimeZone, Utc};
+use jiff::tz::{AmbiguousOffset, TimeZone};
 use regex::Regex;
 
 use crate::models::log_entry::{LogEntry, LogFormat, Severity};
@@ -571,11 +571,11 @@ fn parse_timestamp_fields(
     // repeated clock, or browser backend keeps the existing current-offset
     // fallback; explicit source offsets win.
     let effective_tz = timezone_offset.or_else(|| {
-        chrono::NaiveDate::from_ymd_opt(year, month, day)
-            .and_then(|date| date.and_hms_milli_opt(hour, minute, second, millis))
+        crate::parser::civil_date(year, month, day)
+            .and_then(|date| crate::parser::civil_time(date, hour, minute, second, millis))
             .and_then(crate::parser::local_minus_utc_minutes_at)
             .or_else(|| {
-                let offset_secs = chrono::Local::now().offset().local_minus_utc();
+                let offset_secs = jiff::Zoned::now().offset().seconds();
                 offset_secs.checked_div(60)
             })
     });
@@ -615,40 +615,47 @@ fn build_utc_timestamp(
     millis: u32,
     timezone_offset: Option<i32>,
 ) -> Option<String> {
-    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?
-        .and_hms_milli_opt(hour, minute, second, millis)?;
+    let naive = crate::parser::civil_time(
+        crate::parser::civil_date(year, month, day)?,
+        hour,
+        minute,
+        second,
+        millis,
+    )?;
 
-    let utc_value = if let Some(offset_minutes) = timezone_offset {
-        offset_minutes
-            .checked_mul(60)
-            .and_then(FixedOffset::east_opt)
-            .and_then(|offset| offset.from_local_datetime(&naive).single())
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|| naive.and_utc())
+    let timestamp = if let Some(minutes) = timezone_offset {
+        jiff::Timestamp::from_millisecond(super::naive_to_utc_millis(naive, Some(minutes))).ok()?
     } else {
-        match Local.from_local_datetime(&naive) {
-            LocalResult::Single(local_value) => local_value.with_timezone(&Utc),
-            LocalResult::Ambiguous(local_value, _) => local_value.with_timezone(&Utc),
-            LocalResult::None => naive.and_utc(),
-        }
+        local_earlier(naive).or_else(|| jiff::tz::Offset::UTC.to_timestamp(naive).ok())?
     };
+    Some(format!("{timestamp:.3}"))
+}
 
-    Some(utc_value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+fn local_earlier(naive: jiff::civil::DateTime) -> Option<jiff::Timestamp> {
+    let zone = TimeZone::system();
+    match crate::timestamp::local_clock_offset(&zone, naive) {
+        AmbiguousOffset::Unambiguous { offset } => offset.to_timestamp(naive).ok(),
+        AmbiguousOffset::Fold { before, .. } => before.to_timestamp(naive).ok(),
+        AmbiguousOffset::Gap { after, .. } if crate::parser::BROWSER_LOCAL_CLOCK => {
+            after.to_timestamp(naive).ok()
+        }
+        AmbiguousOffset::Gap { .. } => None,
+    }
 }
 
 fn parse_fallback_timestamp_utc(value: &str) -> Option<String> {
-    let naive = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").ok()?;
-    let local_value = match Local.from_local_datetime(&naive) {
-        LocalResult::Single(local_value) => local_value,
-        LocalResult::Ambiguous(local_value, _) => local_value,
-        LocalResult::None => return None,
-    };
-
-    Some(
-        local_value
-            .with_timezone(&Utc)
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    )
+    let parsing_text = crate::timestamp::truncate_fraction_to_nanoseconds(value);
+    let naive =
+        jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S%.f", parsing_text.as_ref()).ok()?;
+    let instant = local_earlier(naive)?;
+    if crate::parser::has_leap_second(value) {
+        return Some(format!(
+            "{}60.{:03}Z",
+            instant.strftime("%Y-%m-%dT%H:%M:"),
+            naive.millisecond()
+        ));
+    }
+    Some(format!("{instant:.3}"))
 }
 
 fn parse_date(date: &str) -> Option<(u32, u32, i32)> {
@@ -1311,15 +1318,19 @@ mod tests {
         ] {
             let date = format!("{month}-{day}-2026");
             let time = format!("{hour:02}:{minute:02}:00.123");
-            let wall = chrono::NaiveDate::from_ymd_opt(2026, month, day)
-                .unwrap()
-                .and_hms_milli_opt(hour, minute, 0, 123)
-                .unwrap();
-            let before = Local::now().offset().local_minus_utc() / 60;
+            let wall = crate::parser::civil_time(
+                crate::parser::civil_date(2026, month, day).unwrap(),
+                hour,
+                minute,
+                0,
+                123,
+            )
+            .unwrap();
+            let before = jiff::Zoned::now().offset().seconds() / 60;
             let (epoch, _, source_offset, _, _) = parse_timestamp_fields(Some(&date), Some(&time));
-            let after = Local::now().offset().local_minus_utc() / 60;
+            let after = jiff::Zoned::now().offset().seconds() / 60;
             assert!([before, after].into_iter().any(|offset| {
-                epoch == Some(wall.and_utc().timestamp_millis() - i64::from(offset) * 60_000)
+                epoch == Some(crate::parser::utc_millis(wall) - i64::from(offset) * 60_000)
             }));
             assert_eq!(source_offset, None);
         }
@@ -1343,27 +1354,32 @@ mod tests {
         let ts = entries[0].timestamp.expect("timestamp should be set");
 
         // Compute what the timestamp would be if naive time were treated as UTC (the old bug).
-        let naive_utc = chrono::NaiveDate::from_ymd_opt(2026, 3, 27)
+        let naive_utc = "2026-03-27T00:22:30.000Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .and_hms_milli_opt(0, 22, 30, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+            .as_millisecond();
 
         // Unresolvable local clocks retain the existing current-offset fallback.
-        let local_offset_mins = chrono::NaiveDate::from_ymd_opt(2026, 3, 27)
-            .unwrap()
-            .and_hms_opt(0, 22, 30)
-            .unwrap()
-            .and_local_timezone(chrono::Local)
-            .single()
-            .map(|value| value.offset().local_minus_utc() / 60)
-            .unwrap_or_else(|| chrono::Local::now().offset().local_minus_utc() / 60);
+        let local_offset_mins = crate::parser::local_minus_utc_minutes_at(
+            crate::parser::civil_time(
+                crate::parser::civil_date(2026, 3, 27).unwrap(),
+                0,
+                22,
+                30,
+                0,
+            )
+            .unwrap(),
+        )
+        .unwrap_or_else(|| jiff::Zoned::now().offset().seconds() / 60);
         let expected = crate::parser::ccm::naive_to_utc_millis(
-            chrono::NaiveDate::from_ymd_opt(2026, 3, 27)
-                .unwrap()
-                .and_hms_milli_opt(0, 22, 30, 0)
-                .unwrap(),
+            crate::parser::civil_time(
+                crate::parser::civil_date(2026, 3, 27).unwrap(),
+                0,
+                22,
+                30,
+                0,
+            )
+            .unwrap(),
             Some(local_offset_mins),
         );
 
