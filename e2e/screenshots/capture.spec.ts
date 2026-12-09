@@ -25,9 +25,7 @@
  * Before every capture, `assertNoHostPaths` fails the run if the page text
  * shows the home directory, user name, host name or repo path.
  */
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { test, expect } from "../fixtures";
+import { captureScreenshot, dismissSplash, expect, settle, test } from "./helpers";
 import {
   DEMO_LOG_DISPLAY_PATH,
   MOCK_LOG_PARSE_RESULT,
@@ -41,21 +39,6 @@ import {
 } from "../fixtures/esp-diagnostics-data";
 import type { EspDiagnosticsSnapshot } from "../../src/workspaces/esp-diagnostics/types";
 import { assertNoHostPaths } from "../fixtures/host-path-guard";
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const OUT_DIR = path.resolve(HERE, "..", "..", "screenshots");
-const outPath = (name: string) => path.join(OUT_DIR, name);
-
-async function dismissSplash(
-  page: import("@playwright/test").Page,
-): Promise<void> {
-  await page.waitForSelector("#splash", { state: "detached", timeout: 15_000 });
-}
-
-/** Let virtual-scroll rows, fonts, and any mount transitions settle. */
-async function settle(page: import("@playwright/test").Page): Promise<void> {
-  await page.waitForTimeout(500);
-}
 
 async function showEspCapture(
   page: import("@playwright/test").Page,
@@ -186,16 +169,11 @@ async function writeStatusBarComposite(
         ${rows}
       </body>
     </html>`);
-  await assertNoHostPaths(sheet, fileName);
-  await sheet.screenshot({ path: outPath(fileName), fullPage: true });
+  await captureScreenshot(sheet, fileName, { fullPage: true });
   await sheet.close();
 }
 
 test.describe("repo screenshots", () => {
-  test.beforeEach(async ({ page }) => {
-    await page.route("http://127.0.0.1:1422/**", (route) => route.abort());
-  });
-
   test("log-viewer", async ({ page }) => {
     // Applied before the app boots; useFileAssociation() reads get_initial_file_paths
     // on mount and auto-opens the returned path through the real load pipeline.
@@ -233,8 +211,7 @@ test.describe("repo screenshots", () => {
     ).toBeVisible();
 
     await settle(page);
-    await assertNoHostPaths(page);
-    await page.screenshot({ path: outPath("log-viewer.png") });
+    await captureScreenshot(page, "log-viewer.png");
   });
 
   test("intune-diagnostics", async ({ page }) => {
@@ -266,8 +243,7 @@ test.describe("repo screenshots", () => {
     });
 
     await settle(page);
-    await assertNoHostPaths(page);
-    await page.screenshot({ path: outPath("intune-diagnostics.png") });
+    await captureScreenshot(page, "intune-diagnostics.png");
   });
 
   test("dsregcmd", async ({ page }) => {
@@ -289,8 +265,7 @@ test.describe("repo screenshots", () => {
     });
 
     await settle(page);
-    await assertNoHostPaths(page);
-    await page.screenshot({ path: outPath("dsregcmd.png") });
+    await captureScreenshot(page, "dsregcmd.png");
   });
 
   for (const viewport of [
@@ -314,31 +289,25 @@ test.describe("repo screenshots", () => {
           name: "Administrator coverage recommendation",
         }),
       ).toHaveCount(0);
-      await assertNoHostPaths(page);
-      await page.screenshot({
-        path: outPath(
-          `esp-diagnostics-${viewport.width}x${viewport.height}-collapsed.png`,
-        ),
-        animations: "disabled",
-      });
+      await captureScreenshot(
+        page,
+        `esp-diagnostics-${viewport.width}x${viewport.height}-collapsed.png`,
+        { animations: "disabled" },
+      );
 
       await showEspCapture(page, elevated, "docked");
-      await assertNoHostPaths(page);
-      await page.screenshot({
-        path: outPath(
-          `esp-diagnostics-${viewport.width}x${viewport.height}-docked.png`,
-        ),
-        animations: "disabled",
-      });
+      await captureScreenshot(
+        page,
+        `esp-diagnostics-${viewport.width}x${viewport.height}-docked.png`,
+        { animations: "disabled" },
+      );
 
       await showEspCapture(page, elevated, "full");
-      await assertNoHostPaths(page);
-      await page.screenshot({
-        path: outPath(
-          `esp-diagnostics-${viewport.width}x${viewport.height}-full-logs.png`,
-        ),
-        animations: "disabled",
-      });
+      await captureScreenshot(
+        page,
+        `esp-diagnostics-${viewport.width}x${viewport.height}-full-logs.png`,
+        { animations: "disabled" },
+      );
 
       await showEspCapture(page, buildBaseEspSnapshot(), "collapsed", "ready");
       const recommendation = page.getByRole("region", {
@@ -350,13 +319,11 @@ test.describe("repo screenshots", () => {
       await expect(recommendation).not.toContainText(
         "MDM diagnostic event logs",
       );
-      await assertNoHostPaths(page);
-      await page.screenshot({
-        path: outPath(
-          `esp-diagnostics-${viewport.width}x${viewport.height}-non-elevated.png`,
-        ),
-        animations: "disabled",
-      });
+      await captureScreenshot(
+        page,
+        `esp-diagnostics-${viewport.width}x${viewport.height}-non-elevated.png`,
+        { animations: "disabled" },
+      );
 
       const devicePreparation = buildDevicePreparationSnapshot();
       expect(devicePreparation.profile?.devicePreparation).not.toBeNull();
@@ -382,13 +349,11 @@ test.describe("repo screenshots", () => {
         ),
       ).toBe(true);
       await showEspCapture(page, devicePreparation, "collapsed");
-      await assertNoHostPaths(page);
-      await page.screenshot({
-        path: outPath(
-          `esp-diagnostics-${viewport.width}x${viewport.height}-device-preparation.png`,
-        ),
-        animations: "disabled",
-      });
+      await captureScreenshot(
+        page,
+        `esp-diagnostics-${viewport.width}x${viewport.height}-device-preparation.png`,
+        { animations: "disabled" },
+      );
     });
   }
 

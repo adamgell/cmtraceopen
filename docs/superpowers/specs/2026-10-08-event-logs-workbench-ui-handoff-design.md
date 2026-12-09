@@ -993,13 +993,14 @@ These requirements follow `CLAUDE.md` and the epic.
 
 ### 14.2 Screenshot fixture
 
-The fixture is `e2e/fixtures/event-log-data.ts` *(new)*.
+The synthetic fixture is `e2e/fixtures/event-log-data.ts`.
 
 - **Generator:** a TypeScript port of the mockup generator (`wbBuild` in `Workbench.dc.html`): a seeded PRNG (seed 1337), 25 templates, about 1,331 events across System, Application, AAD/Operational and DeviceManagement/Admin, plus Security reported as an `accessDenied` coverage gap.
-- **Injection:** the payloads are injected through `window.__e2e_ipc_overrides__` in `e2e/screenshots/capture.spec.ts`. The shim checks per-test overrides first **[Verified]**.
+- **Injection:** `e2e/screenshots/event-logs.spec.ts` registers per-test replies with `window.__e2e_ipc_overrides__`. The shared screenshot fixture blocks the local IPC bridge and checks the visible page and input values for host identifiers before writing screenshots.
 - **Commands to override:**
-  - `evtx_parse_files`;
-  - `evtx_create_analysis_session`, `evtx_append_analysis_chunk`, `evtx_finalize_analysis_session`, `evtx_query_analysis_timeline`, `evtx_diagnose_analysis_session` and `evtx_close_analysis_session` **[Verified command names]**.
+  - `evtx_expand_sources` and `evtx_parse_manifest` use the fixture's synthetic source selections and parsed records.
+  - `evtx_create_analysis_session`, `evtx_append_analysis_chunk`, `evtx_finalize_analysis_session`, `evtx_query_analysis_timeline` and `evtx_diagnose_analysis_session` replay `e2e/fixtures/event-log-engine-replies.json`. `evtx_close_analysis_session` and `load_markers` return empty results.
+- **Replay verification:** Playwright verifies the fixture input hash and the records sent to the analysis session. The Rust test `committed_engine_replies_match_the_engine` checks the committed replies against the engine. Use `node e2e/fixtures/capture-event-log-replies.mjs --check` to check the recorded provenance.
 - **Contents:** synthetic only. No real machine names, SIDs, tenant IDs or user names.
 - **Real exports:** any real `.evtx` used for manual validation stays in a git-ignored local folder and is never committed.
 
@@ -1021,7 +1022,7 @@ These checks run before the epic closes. Each is a real-machine run whose screen
 | 0a | DSRegCmd MDM visibility consistency | `dsregcmd/dsregcmd-formatters.ts`, `dsregcmd/dsregcmd-formatters.test.ts`, `dsregcmd/DsregcmdSidebar.tsx`, `e2e/fixtures/screenshot-data.ts` | — |
 | 0b | Global status bar aligned to the design system (all workspaces) | `src/components/layout/StatusBar.tsx`, `src/components/layout/StatusBar.workspace-label.test.tsx`, `esp-diagnostics/EspStatusBarContent.tsx`, `e2e/screenshots/capture.spec.ts` (status-bar captures in three themes) | — |
 | 1 | Event Logs visual token map | `evtx-visual-tokens.ts`*, `evtx-visual-tokens.test.ts`*, `src/lib/constants.ts`, `src/lib/themes/palettes.ts`, `src/lib/color-contrast.ts`* | none |
-| 2 | Event Logs screenshot harness | `e2e/fixtures/event-log-data.ts`*, `e2e/screenshots/capture.spec.ts` | — |
+| 2 | Event Logs screenshot harness | `e2e/fixtures/event-log-data.ts`*, `e2e/fixtures/event-log-engine-replies.json`, `e2e/screenshots/event-logs.spec.ts`, `e2e/screenshots/helpers.ts` | — |
 | 3 | Layout state, view bar, three-column shell | `evtx-layout-store.ts`*, `evtx-layout-store.test.ts`*, `EvtxViewBar.tsx`*, `EvtxViewBar.test.tsx`*, `EventLogWorkspace.tsx` | 1, 2 |
 | 4 | Insights rail (Insights / Details) | `EvtxInsightsRail.tsx`*, `EvtxInsightsRail.test.tsx`*, `EventDiagnosisPanel.tsx`, `EvtxDetailPane.tsx`, `EventLogWorkspace.tsx` | 3 |
 | 4b | Coverage note with Elevate action in the rail | `EvtxCoverageBanner.tsx`, `EvtxCoverageBanner.test.tsx`, `EventDiagnosisPanel.tsx`, `EventLogWorkspace.tsx` | 4 |
@@ -1296,12 +1297,11 @@ Spec: §6, §7.3
 ```markdown
 Spec: §14.2
 
-### Scope (2 files)
-- `e2e/fixtures/event-log-data.ts` (new): TS port of the mockup generator (seed 1337, 25 templates,
-  ~1,331 events; Security as an accessDenied coverage gap); synthetic analysis-session and diagnosis payloads.
-  Placeholder user names only.
-- `e2e/screenshots/capture.spec.ts`: `event-logs` captures (table, selected + dock, grouped, timeline,
-  charts, correlation) using `window.__e2e_ipc_overrides__` for the evtx_* commands listed in §14.2.
+### Scope
+- `e2e/fixtures/event-log-data.ts`: seeded synthetic events and source coverage using placeholder user names.
+- `e2e/fixtures/event-log-engine-replies.json`: replies captured from the engine for the synthetic input.
+- `e2e/screenshots/event-logs.spec.ts`: initial table and selected-record captures using the commands listed in §14.2.
+- `e2e/screenshots/helpers.ts`: bridge isolation, screenshot paths, and the host-identifier guard shared with the main capture suite.
 
 ### Acceptance
 - `npm run screenshots -- -g event-logs` produces deterministic PNGs at 1440×900 @2x.
