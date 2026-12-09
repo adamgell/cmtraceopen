@@ -668,8 +668,8 @@ interface LogState {
   autoCorrelate: boolean;
   correlatedEntries: CorrelatedEntry[];
   diffState: DiffState | null;
-  /** Pending scroll target set by deployment workspace — consumed by LogListView after load. */
-  pendingScrollTarget: { filePath: string; lineNumber: number } | null;
+  /** One navigation request against the loaded entries at the time it was submitted. */
+  pendingScrollTarget: { filePath: string; lineNumber: number; entries: LogEntry[] } | null;
 
   firewallSources: Record<string, FirewallSourceState>;
   registerFirewallSource: (snapshot: ParseResult) => void;
@@ -825,6 +825,11 @@ function recomputeAndSetMatches(): void {
   });
 }
 
+function carryPendingScrollTarget(state: LogState, entries: LogEntry[]): LogState["pendingScrollTarget"] {
+  const target = state.pendingScrollTarget;
+  return target?.entries === state.entries ? { ...target, entries } : null;
+}
+
 export const useLogStore = create<LogState>((set, get) => ({
   firewallSources: {},
   registerFirewallSource: (snapshot) => set(state => {
@@ -872,6 +877,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       applied = true;
       acceptedSource = reconciled.source;
       return { entries, aggregateFiles,
+        pendingScrollTarget: payload.reset ? null : carryPendingScrollTarget(state, entries),
         firewallSources: { ...state.firewallSources, [payload.filePath]: reconciled.source },
         totalLines: aggregate ? aggregateFiles.reduce((sum, file) => sum + file.totalLines, 0) : payload.reset ? observed : Math.max(state.totalLines, observed),
         guidNameMap: buildGuidNameMap(entries),
@@ -881,13 +887,18 @@ export const useLogStore = create<LogState>((set, get) => ({
       const state = get();
       const cached = getCachedTabSnapshot(payload.filePath);
       const source = state.firewallSources[payload.filePath];
-      const ownsView = state.sourceOpenMode === "aggregate-folder"
+      const aggregate = state.sourceOpenMode === "aggregate-folder";
+      const ownsView = aggregate
         ? state.aggregateFiles.some(file => file.filePath === payload.filePath)
         : state.openFilePath === payload.filePath;
       // Subscribers can replace the source or active view during publication.
       if (cached && source && source === acceptedSource && ownsView) {
-        const entries = state.entries.filter(row => row.filePath === payload.filePath).map(row => ({ ...row, id: source.sourceIds[row.lineNumber] }));
-        const totalLines = state.sourceOpenMode === "aggregate-folder"
+        const entries = state.entries
+          .filter(row => row.filePath === payload.filePath)
+          .map(row => ({ ...row, id: source.sourceIds[row.lineNumber] }));
+        // The cached tab reopens as a single file, where rows follow their source lines.
+        if (aggregate) entries.sort((left, right) => left.lineNumber - right.lineNumber);
+        const totalLines = aggregate
           ? state.aggregateFiles.find(file => file.filePath === payload.filePath)?.totalLines ?? cached.totalLines
           : state.totalLines;
         setCachedTabSnapshot(payload.filePath, { ...cached, entries, totalLines });
@@ -960,11 +971,15 @@ export const useLogStore = create<LogState>((set, get) => ({
     recomputeAndSetMatches();
   },
   appendEntries: (newEntries) => {
-    set((state) => ({
-      entries: [...state.entries, ...newEntries],
-      totalLines: state.totalLines + newEntries.length,
-      guidNameMap: mergeGuidNameMap(state.guidNameMap, newEntries),
-    }));
+    set((state) => {
+      const entries = [...state.entries, ...newEntries];
+      return {
+        entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries),
+        totalLines: state.totalLines + newEntries.length,
+        guidNameMap: mergeGuidNameMap(state.guidNameMap, newEntries),
+      };
+    });
     recomputeAndSetMatches();
   },
   amendEntry: (amendment) => {
@@ -984,6 +999,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       entries[entryIndex] = applyTailAmendment(entries[entryIndex], amendment);
       return {
         entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries),
         totalLines: Math.max(
           state.totalLines,
           amendment.continuationEndLine,
@@ -1045,6 +1061,7 @@ export const useLogStore = create<LogState>((set, get) => ({
 
       return {
         entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries),
         aggregateFiles,
         totalLines:
           aggregateFiles.length > 0
@@ -1092,6 +1109,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         : state.aggregateFiles;
       return {
         entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries),
         aggregateFiles,
         totalLines: isTrackedFile
           ? aggregateFiles.reduce((sum, file) => sum + file.totalLines, 0)
@@ -1347,7 +1365,9 @@ export const useLogStore = create<LogState>((set, get) => ({
             folderLoadRequestId: null,
           }
     ),
-  setPendingScrollTarget: (target) => set({ pendingScrollTarget: target }),
+  setPendingScrollTarget: (target) => set((state) => ({
+    pendingScrollTarget: target ? { ...target, entries: state.entries } : null,
+  })),
 
   createMergedTab: (sourceFilePaths) => {
     const entriesByFile: Record<string, LogEntry[]> = {};
@@ -1527,3 +1547,16 @@ export const useLogStore = create<LogState>((set, get) => ({
     });
   },
 }));
+
+// Navigation belongs to one view of the source, even while the list is unmounted.
+useLogStore.subscribe((state, previous) => {
+  if (!state.pendingScrollTarget || state.pendingScrollTarget !== previous.pendingScrollTarget) return;
+  if (
+    state.entries !== previous.entries ||
+    state.activeSource !== previous.activeSource ||
+    state.openFilePath !== previous.openFilePath ||
+    state.sourceOpenMode !== previous.sourceOpenMode
+  ) {
+    state.setPendingScrollTarget(null);
+  }
+});

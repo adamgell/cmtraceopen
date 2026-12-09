@@ -14,6 +14,7 @@
 //! previous entry's time would invent a sequence the evidence does not support.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -137,7 +138,7 @@ pub enum TimelineOrigin {
         /// Process start evidence paired with `process_id`, when present in event data.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         process_start_time: Option<String>,
-        /// Explicit identity aliases that disagreed in the source event.
+        /// Identity fields that conflict or cannot identify this occurrence uniquely.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         identity_conflicts: Vec<String>,
         /// Event ID, which identifies the event only in combination with the provider.
@@ -489,6 +490,91 @@ fn validated_process_start(value: Option<&str>) -> Option<String> {
     normalized_process_start(&timestamp)
 }
 
+/// The native record number identifies multiple occurrences within the same source scope.
+pub const REUSED_EVENT_RECORD_ID: &str = "recordId";
+
+/// Coverage when a record number cannot identify one occurrence in the loaded data.
+pub fn event_record_reuse_gap() -> TimelineCoverageGap {
+    TimelineCoverageGap {
+        source: "timeline-record-id-collision".to_string(),
+        reason: "reused event record numbers were excluded as exact correlation evidence"
+            .to_string(),
+    }
+}
+
+/// Checks record reuse across loaded origins, including rows left out of correlation.
+pub fn has_reused_event_record_numbers<'a>(
+    origins: impl IntoIterator<Item = &'a TimelineOrigin>,
+) -> bool {
+    let mut seen_by_scope = HashMap::<_, HashSet<_>>::new();
+    for origin in origins {
+        let TimelineOrigin::Event {
+            source,
+            machine,
+            channel,
+            record_id,
+            record_id_text,
+            identity_conflicts,
+            ..
+        } = origin
+        else {
+            continue;
+        };
+        if identity_conflicts
+            .iter()
+            .any(|field| field == REUSED_EVENT_RECORD_ID)
+        {
+            return true;
+        }
+        let record = usable_record_text(record_id_text.as_deref())
+            .map(|value| {
+                if value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    value.trim_start_matches('0').to_owned()
+                } else {
+                    value
+                }
+            })
+            .or_else(|| (*record_id != 0).then(|| record_id.to_string()));
+        let (Some(source), Some(machine), Some(channel), Some(record)) = (
+            source_identity(source),
+            normalize_machine_identity(machine.as_deref()),
+            normalized_identity(channel),
+            record,
+        ) else {
+            continue;
+        };
+        if !seen_by_scope
+            .entry((source, machine, channel))
+            .or_default()
+            .insert(record)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The event origin key before its decimal occurrence suffix.
+pub fn event_origin_base_id(stable_id: &str) -> &str {
+    stable_id
+        .rsplit_once('-')
+        .filter(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map_or(stable_id, |(base, _)| base)
+}
+
+fn event_origin_order_id<'a>(stable_id: &'a str, identity_conflicts: &[String]) -> &'a str {
+    if identity_conflicts
+        .iter()
+        .any(|field| field == REUSED_EVENT_RECORD_ID)
+    {
+        event_origin_base_id(stable_id)
+    } else {
+        stable_id
+    }
+}
+
 fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObservation {
     let (origin_id, machine, exact_keys, secondary_keys, coverage_gaps) = match origin {
         TimelineOrigin::Log { .. } => {
@@ -517,6 +603,7 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
             let mut exact_keys = Vec::new();
             let mut coverage_gaps = identity_conflicts
                 .iter()
+                .filter(|field| field.as_str() != REUSED_EVENT_RECORD_ID)
                 .map(|field| TimelineCoverageGap {
                     source: stable_id.clone(),
                     reason: format!("conflicting explicit identity aliases for {field}"),
@@ -564,8 +651,12 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
                 user_id.as_deref(),
                 "userId",
             );
-            let record = usable_record_text(record_id_text.as_deref())
-                .or_else(|| (*record_id != 0).then(|| record_id.to_string()));
+            let record = if is_conflicted(REUSED_EVENT_RECORD_ID) {
+                None
+            } else {
+                usable_record_text(record_id_text.as_deref())
+                    .or_else(|| (*record_id != 0).then(|| record_id.to_string()))
+            };
             if let (Some(source), Some(provider), Some(channel), Some(record)) = (
                 source_identity(source),
                 normalized_identity(provider),
@@ -744,6 +835,14 @@ fn disambiguate_observation_ids(
 pub fn correlate_observations(
     observations: &[TimelineCorrelationObservation],
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
+    correlate_observations_inner(observations, false, false)
+}
+
+fn correlate_observations_inner(
+    observations: &[TimelineCorrelationObservation],
+    quarantine_reused_record_keys: bool,
+    mut reused_record_key: bool,
+) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
     use std::collections::{BTreeMap, BTreeSet};
 
     let disambiguated = disambiguate_observation_ids(observations);
@@ -784,46 +883,53 @@ pub fn correlate_observations(
     let mut exact_candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut relation_keys: BTreeMap<Relation, BTreeSet<TimelineCorrelationKey>> = BTreeMap::new();
     let mut fanout_gaps = BTreeSet::new();
+    let mut skipped_exact_peers: BTreeMap<&str, Vec<(&str, String)>> = BTreeMap::new();
     let mut relation_budget = MAX_CORRELATION_RELATIONS;
     for ((_, kind, value), ids) in &exact_groups {
         if ids.len() < 2 {
             continue;
         }
-        if ids.len() > MAX_CORRELATION_GROUP_MEMBERS {
-            let reason = format!(
-                "exact {kind:?} identity group exceeds the {MAX_CORRELATION_GROUP_MEMBERS}-member correlation limit"
-            );
-            for id in ids {
-                fanout_gaps.insert((id.clone(), reason.clone()));
-            }
-            continue;
-        }
-        if relation_budget == 0 {
-            let reason =
-                format!("correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached");
-            for id in ids {
-                fanout_gaps.insert((id.clone(), reason.clone()));
-            }
+        // Distinct observations can share this key after machine or source normalization.
+        // Such a record number cannot provide independent evidence for a relation.
+        if quarantine_reused_record_keys
+            && *kind == TimelineCorrelationKeyKind::ProviderChannelEventRecord
+        {
+            reused_record_key = true;
             continue;
         }
         let pair_count = ids.len().saturating_mul(ids.len().saturating_sub(1)) / 2;
-        if pair_count > relation_budget {
-            let reason =
-                format!("correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached");
+        let skip_reason = if ids.len() > MAX_CORRELATION_GROUP_MEMBERS {
+            Some(format!(
+                "exact {kind:?} identity group exceeds the {MAX_CORRELATION_GROUP_MEMBERS}-member correlation limit"
+            ))
+        } else if pair_count > relation_budget {
+            relation_budget = 0;
+            Some(format!(
+                "correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached"
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = skip_reason {
             for id in ids {
                 fanout_gaps.insert((id.clone(), reason.clone()));
+                let peers = skipped_exact_peers.entry(id).or_default();
+                // One witness can be the edge's known partner. Two distinct
+                // witnesses suffice to detect any skipped competing partner.
+                for peer in ids.iter().filter(|peer| *peer != id).take(2) {
+                    if peers.len() == 2 {
+                        break;
+                    }
+                    if !peers.iter().any(|(seen, _)| *seen == peer.as_str()) {
+                        peers.push((peer, reason.clone()));
+                    }
+                }
             }
-            relation_budget = 0;
             continue;
         }
         let ids: Vec<_> = ids.iter().cloned().collect();
-        let mut truncated = false;
-        'exact_pairs: for (left_index, left) in ids.iter().enumerate() {
+        for (left_index, left) in ids.iter().enumerate() {
             for right in ids.iter().skip(left_index + 1) {
-                if relation_budget == 0 {
-                    truncated = true;
-                    break 'exact_pairs;
-                }
                 relation_budget -= 1;
                 exact_candidates
                     .entry(left.clone())
@@ -847,13 +953,6 @@ pub fn correlate_observations(
                         );
                     }
                 }
-            }
-        }
-        if truncated {
-            let reason =
-                format!("correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached");
-            for id in ids {
-                fanout_gaps.insert((id, reason.clone()));
             }
         }
     }
@@ -950,7 +1049,19 @@ pub fn correlate_observations(
             .filter(|candidate| *candidate != &left && *candidate != &right)
             .cloned()
             .collect();
-        let ambiguous = exact && !conflicting_candidates.is_empty();
+        let skipped_partner = [
+            (left.as_str(), right.as_str()),
+            (right.as_str(), left.as_str()),
+        ]
+        .into_iter()
+        .find_map(|(source, partner)| {
+            skipped_exact_peers
+                .get(source)?
+                .iter()
+                .find(|(peer, _)| *peer != partner)
+                .map(|(_, reason)| (source, reason))
+        });
+        let ambiguous = exact && (!conflicting_candidates.is_empty() || skipped_partner.is_some());
         let strength = if ambiguous {
             TimelineCorrelationStrength::Ambiguous
         } else if exact {
@@ -1025,6 +1136,12 @@ pub fn correlate_observations(
                 .iter()
                 .find_map(|endpoint| by_id.get(*endpoint)?.coverage_gaps.first().cloned())
                 .or_else(|| {
+                    skipped_partner.map(|(source, reason)| TimelineCoverageGap {
+                        source: source.to_string(),
+                        reason: reason.clone(),
+                    })
+                })
+                .or_else(|| {
                     ambiguous.then(|| TimelineCoverageGap {
                         source: left.clone(),
                         reason: format!(
@@ -1090,6 +1207,10 @@ pub fn correlate_observations(
     }
 
     let mut gap_set = fanout_gaps;
+    if reused_record_key {
+        let gap = event_record_reuse_gap();
+        gap_set.insert((gap.source, gap.reason));
+    }
     for observation in ordered {
         gap_set.extend(
             observation
@@ -1159,14 +1280,22 @@ pub fn correlate_timeline(
 ///
 /// Native callers use this to project a very large timeline down to the origins that carry
 /// meaningful cross-record identity before correlation materializes its owned observations.
+/// Loaded timeline rows can reuse a native record number after source or machine normalization.
 pub fn correlate_origins<'a>(
     origins: impl IntoIterator<Item = &'a TimelineOrigin>,
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
+    let mut reused_record_key = false;
     let observations = origins
         .into_iter()
-        .map(observation_from_origin)
+        .map(|origin| {
+            reused_record_key |= matches!(origin,
+                TimelineOrigin::Event { identity_conflicts, .. }
+                if identity_conflicts.iter().any(|field| field == REUSED_EVENT_RECORD_ID)
+            );
+            observation_from_origin(origin)
+        })
         .collect::<Vec<_>>();
-    correlate_observations(&observations)
+    correlate_observations_inner(&observations, true, reused_record_key)
 }
 
 /// Validates the collector's generated bundle-directory identifier.
@@ -1338,7 +1467,7 @@ fn write_origin_sort_key(
             record_id_text,
         } => {
             output.write_str("event|")?;
-            write_key_part(output, stable_id)?;
+            write_key_part(output, event_origin_order_id(stable_id, identity_conflicts))?;
             output.write_char('|')?;
             write_key_part(output, source)?;
             output.write_char('|')?;
@@ -1512,44 +1641,45 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
                 record_id: right_record_id,
                 record_id_text: right_record_id_text,
             },
-        ) => compare_key_part(left_stable_id, right_stable_id)
-            .then_with(|| compare_key_part(left_source, right_source))
-            .then_with(|| compare_optional_text(left_machine.as_deref(), right_machine.as_deref()))
-            .then_with(|| compare_optional_text(left_bundle.as_deref(), right_bundle.as_deref()))
-            .then_with(|| compare_key_part(left_channel, right_channel))
-            .then_with(|| compare_key_part(left_provider, right_provider))
-            .then_with(|| compare_optional_number(*left_process_id, *right_process_id))
-            .then_with(|| {
-                compare_optional_text(left_activity_id.as_deref(), right_activity_id.as_deref())
-            })
-            .then_with(|| {
-                compare_optional_text(
-                    left_related_activity_id.as_deref(),
-                    right_related_activity_id.as_deref(),
-                )
-            })
-            .then_with(|| {
-                compare_optional_text(left_session_id.as_deref(), right_session_id.as_deref())
-            })
-            .then_with(|| {
-                compare_optional_text(left_device_id.as_deref(), right_device_id.as_deref())
-            })
-            .then_with(|| compare_optional_text(left_user_id.as_deref(), right_user_id.as_deref()))
-            .then_with(|| {
-                compare_optional_text(
-                    left_process_start_time.as_deref(),
-                    right_process_start_time.as_deref(),
-                )
-            })
-            .then_with(|| compare_conflicts(left_identity_conflicts, right_identity_conflicts))
-            .then_with(|| left_event_id.cmp(right_event_id))
-            .then_with(|| left_record_id.cmp(right_record_id))
-            .then_with(|| {
-                compare_optional_text(
-                    left_record_id_text.as_deref(),
-                    right_record_id_text.as_deref(),
-                )
-            }),
+        ) => compare_key_part(
+            event_origin_order_id(left_stable_id, left_identity_conflicts),
+            event_origin_order_id(right_stable_id, right_identity_conflicts),
+        )
+        .then_with(|| compare_key_part(left_source, right_source))
+        .then_with(|| compare_optional_text(left_machine.as_deref(), right_machine.as_deref()))
+        .then_with(|| compare_optional_text(left_bundle.as_deref(), right_bundle.as_deref()))
+        .then_with(|| compare_key_part(left_channel, right_channel))
+        .then_with(|| compare_key_part(left_provider, right_provider))
+        .then_with(|| compare_optional_number(*left_process_id, *right_process_id))
+        .then_with(|| {
+            compare_optional_text(left_activity_id.as_deref(), right_activity_id.as_deref())
+        })
+        .then_with(|| {
+            compare_optional_text(
+                left_related_activity_id.as_deref(),
+                right_related_activity_id.as_deref(),
+            )
+        })
+        .then_with(|| {
+            compare_optional_text(left_session_id.as_deref(), right_session_id.as_deref())
+        })
+        .then_with(|| compare_optional_text(left_device_id.as_deref(), right_device_id.as_deref()))
+        .then_with(|| compare_optional_text(left_user_id.as_deref(), right_user_id.as_deref()))
+        .then_with(|| {
+            compare_optional_text(
+                left_process_start_time.as_deref(),
+                right_process_start_time.as_deref(),
+            )
+        })
+        .then_with(|| compare_conflicts(left_identity_conflicts, right_identity_conflicts))
+        .then_with(|| left_event_id.cmp(right_event_id))
+        .then_with(|| left_record_id.cmp(right_record_id))
+        .then_with(|| {
+            compare_optional_text(
+                left_record_id_text.as_deref(),
+                right_record_id_text.as_deref(),
+            )
+        }),
         (TimelineOrigin::Event { .. }, TimelineOrigin::Log { .. }) => Ordering::Less,
         (TimelineOrigin::Log { .. }, TimelineOrigin::Event { .. }) => Ordering::Greater,
     }
@@ -2505,6 +2635,31 @@ mod tests {
 
         let (edges, _) = correlate_observations(&observations);
         assert!(edges.is_empty());
+    }
+
+    #[test]
+    fn public_correlation_reports_explicit_record_reuse_without_other_identity() {
+        let mut events = [
+            event(1_000, "first", TimelineSeverity::Info),
+            event(2_000, "second", TimelineSeverity::Info),
+        ];
+        for (index, item) in events.iter_mut().enumerate() {
+            if let TimelineOrigin::Event {
+                stable_id,
+                identity_conflicts,
+                ..
+            } = &mut item.origin
+            {
+                *stable_id = format!("reused-record-{index}");
+                identity_conflicts.push(REUSED_EVENT_RECORD_ID.to_string());
+            }
+        }
+        let expected = (Vec::new(), vec![event_record_reuse_gap()]);
+        assert_eq!(
+            correlate_origins(events.iter().map(|item| &item.origin)),
+            expected
+        );
+        assert_eq!(correlate_timeline(&events, &[]), expected);
     }
 
     #[test]
