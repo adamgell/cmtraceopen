@@ -88,6 +88,7 @@ export function eventItem(
     message,
     origin: {
       kind: "event",
+      inputOrdinal: n - 1,
       stableId: rid(n),
       source: "Live",
       machine: "DESKTOP-01",
@@ -129,6 +130,7 @@ export interface DataOptions {
   gaps?: CorrelationGaps;
   updating?: boolean;
   builtFor?: string;
+  inputRecords?: readonly EvtxRecord[];
   stage?: EvtxCorrelationData["stage"];
   scan?: Partial<EvtxCorrelationData["scan"]>;
   nextScan?: EvtxCorrelationData["nextScan"];
@@ -190,6 +192,7 @@ export function makeData(options: DataOptions): EvtxCorrelationData {
     builtFor: options.builtFor ?? "session:1",
     model,
     hasItems,
+    inputRecords: options.inputRecords ?? [],
     itemsById: itemsByOriginId(items),
     origins: originLookup(items, []),
     edges: {

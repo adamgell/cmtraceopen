@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  assertUnifiedTimelineShape,
   isEventOrigin,
   originContext,
   originDetail,
@@ -48,6 +49,32 @@ function timeline(partial: Partial<UnifiedTimeline> = {}): UnifiedTimeline {
     ...partial,
   };
 }
+
+describe("event input ordinals in timeline replies", () => {
+  it("preserves zero and unplaced ordinals and permits origins without an ordinal", () => {
+    const decoded = assertUnifiedTimelineShape(timeline({
+      items: [
+        { origin: { ...eventOrigin, inputOrdinal: 0 }, timestampMs: 1, severity: "info", message: "" },
+        { origin: eventOrigin, timestampMs: 2, severity: "info", message: "" },
+      ],
+      unplaced: [{ origin: { ...eventOrigin, inputOrdinal: 3 }, reason: "missingTimestamp" }],
+    }));
+
+    expect(decoded.items[0]?.origin).toHaveProperty("inputOrdinal", 0);
+    expect(decoded.items[1]?.origin).not.toHaveProperty("inputOrdinal");
+    expect(decoded.unplaced[0]?.origin).toHaveProperty("inputOrdinal", 3);
+  });
+
+  it.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1, null, "1"])(
+    "rejects the invalid input ordinal %s",
+    (inputOrdinal) => {
+      expect(() => assertUnifiedTimelineShape({
+        ...timeline(),
+        unplaced: [{ origin: { ...eventOrigin, inputOrdinal }, reason: "missingTimestamp" }],
+      })).toThrow("unplaced[0].origin.inputOrdinal");
+    },
+  );
+});
 
 describe("originLabel", () => {
   it("shows the log file name and component, not the whole path", () => {

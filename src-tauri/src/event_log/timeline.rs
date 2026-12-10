@@ -334,6 +334,7 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
 
     TimelineOrigin::Event {
         stable_id: stable_event_id_with_occurrence(record, occurrence),
+        input_ordinal: None,
         source: record.source_label.clone(),
         machine: machine_of(&record.computer),
         bundle: bundle_from_source(&record.source_label),
@@ -728,8 +729,20 @@ impl TimelineBuilder {
         }
     }
 
+    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord) {
+        // The append positions include archive text; standalone log entries are separate.
+        self.push_record(record, Some(self.events.len()));
+    }
+
     pub(crate) fn push_event_record(&mut self, record: &EvtxRecord) {
+        self.push_record(record, None);
+    }
+
+    fn push_record(&mut self, record: &EvtxRecord, ordinal: Option<usize>) {
         let mut origin = origin_of(record, 0);
+        if let TimelineOrigin::Event { input_ordinal, .. } = &mut origin {
+            *input_ordinal = ordinal;
+        }
         let origin_was_compacted = compact_timeline_origin(&mut origin);
         let parsed_timestamp = parsed_timestamp_epoch(record);
         let sort_timestamp = parsed_timestamp.unwrap_or(0);

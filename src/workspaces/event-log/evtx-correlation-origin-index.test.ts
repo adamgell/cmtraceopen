@@ -14,6 +14,8 @@ import vectorDocument from "./__fixtures__/engine-compaction-vectors.json";
 import { timelineReference } from "./evtx-engine-compaction-test-fixtures";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import {
+  buildOriginRecordIndex,
+  conflictingOriginOrdinals,
   originLookup,
   linkCountsByRecord,
   linkPartnerCounts,
@@ -27,7 +29,6 @@ import {
   classifyCoverageGaps,
   type CorrelationGaps,
 } from "./evtx-correlation-gaps";
-import { buildEvidenceIndex } from "./evtx-insights-data";
 import type { EvtxRecord } from "./types";
 import {
   assertUnifiedTimelineShape,
@@ -46,6 +47,14 @@ vi.mock("@tauri-apps/api/event", () => ({
 const { useEvtxStore } = await import("./evtx-store");
 
 type EventOrigin = Extract<TimelineOrigin, { kind: "event" }>;
+
+let inputRecords: EvtxRecord[] = [];
+beforeEach(() => { inputRecords = []; });
+
+function appendOrdinal(record: EvtxRecord): number {
+  const index = inputRecords.indexOf(record);
+  return index === -1 ? inputRecords.push(record) - 1 : index;
+}
 
 const bounded = (value: string) =>
   boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
@@ -102,6 +111,7 @@ function originOf(source: EvtxRecord, overrides: Partial<EventOrigin> = {}): Eve
     kind: "event",
     // Opaque on purpose: nothing may be parsed out of it.
     stableId: `opaque-${source.sourceLabel}-${source.eventRecordId}`,
+    inputOrdinal: appendOrdinal(source),
     source: bounded(source.sourceLabel),
     machine: normalizedMachine(bounded(source.computer)),
     bundle: null,
@@ -119,13 +129,47 @@ function itemOf(origin: TimelineOrigin, timestampMs = 1_000): TimelineItem {
   return { timestampMs, severity: "info", message: "m", origin };
 }
 
-const indexOf = (records: EvtxRecord[]) => buildEvidenceIndex(records);
+const indexOf = (records: EvtxRecord[]) => buildOriginRecordIndex(records, inputRecords);
 
 /** The engine reported no coverage gap and the preview shows all of them (none). */
 const CLEAR_GAPS = classifyCoverageGaps([], 0);
 const FAN_OUT = "exact UserId identity group exceeds the 256-member correlation limit";
 
-describe("resolveOriginRecords: the strict field join", () => {
+describe("session append ordinals", () => {
+  it("withholds a completed lookup group whose opaque ID names different occurrences", () => {
+    const original = originOf(record(42), { inputOrdinal: 4 });
+    const other = { ...original, inputOrdinal: 7 };
+    expect([...conflictingOriginOrdinals([original, original])]).toEqual([]);
+    expect([...conflictingOriginOrdinals([original, other])]).toEqual([original.stableId]);
+  });
+
+  it("never opens a replacement that reused the departed occurrence's record number", () => {
+    const original = record(42);
+    const replacement = { ...original, id: original.id + 1 };
+    const origin = originOf(original, { inputOrdinal: 0 });
+    expect(resolveOriginRecords(origin, buildOriginRecordIndex([replacement], [original]))).toEqual({
+      kind: "matches", records: [],
+    });
+    expect(soleRecordForOrigin(origin, buildOriginRecordIndex([replacement, original], [original]))).toBe(original);
+  });
+
+  it.each([undefined, -1, 0.5, 1])("does not use a missing or invalid ordinal (%s) as a field lookup", (inputOrdinal) => {
+    const wanted = record(42);
+    expect(resolveOriginRecords(
+      originOf(wanted, { inputOrdinal }), buildOriginRecordIndex([wanted], [wanted]),
+    )).toEqual({ kind: "noUsableIdentity" });
+  });
+
+  it("rejects a valid ordinal whose record has a different capture source", () => {
+    const wanted = record(42, { sourceLabel: "capture-a.evtx" });
+    const wrongSource = record(42, { sourceLabel: "capture-b.evtx" });
+    expect(resolveOriginRecords(
+      originOf(wanted, { inputOrdinal: 0 }), buildOriginRecordIndex([wrongSource, wanted], [wrongSource]),
+    )).toEqual({ kind: "noUsableIdentity" });
+  });
+});
+
+describe("resolveOriginRecords: the session occurrence join", () => {
   it("names the one record whose event ID, identity, provider, channel, source and machine all agree", () => {
     const wanted = record(42);
     const resolution = resolveOriginRecords(
@@ -147,9 +191,8 @@ describe("resolveOriginRecords: the strict field join", () => {
     (_label, change) => {
       const origin = originOf(record(42));
       const other = record(42, change);
-      expect(resolveOriginRecords(origin, indexOf([other]))).toEqual({
-        kind: "matches",
-        records: [],
+      expect(resolveOriginRecords({ ...origin, inputOrdinal: 0 }, buildOriginRecordIndex([other], [other]))).toEqual({
+        kind: "noUsableIdentity",
       });
     },
   );
@@ -162,7 +205,7 @@ describe("resolveOriginRecords: the strict field join", () => {
     }
   });
 
-  it("treats an origin with no usable identity as matching nothing, from its fields and not its stable id", () => {
+  it("does not resolve a numberless origin without an append ordinal", () => {
     const unnumbered = record(0, { eventRecordIdText: "0" });
     const index = indexOf([unnumbered, record(42)]);
     for (const origin of [
@@ -177,7 +220,7 @@ describe("resolveOriginRecords: the strict field join", () => {
       originOf(unnumbered, { recordId: 0, recordIdText: "" }),
       originOf(unnumbered, { recordId: 0, recordIdText: "not digits" }),
     ]) {
-      expect(resolveOriginRecords(origin, index)).toEqual({ kind: "noUsableIdentity" });
+      expect(resolveOriginRecords({ ...origin, inputOrdinal: undefined }, index)).toEqual({ kind: "noUsableIdentity" });
     }
   });
 
@@ -213,13 +256,13 @@ describe("resolveOriginRecords: the strict field join", () => {
       ["all-zero text", "000"],
       ["text that is not digits", "x7"],
       ["empty text", ""],
-    ])("reads a record with %s and number 7 as record 7, so it and a twin with text '7' are both named", (_label, text) => {
+    ])("reads a record with %s and number 7 as record 7, then selects its own occurrence", (_label, text) => {
       const odd = record(7, { eventRecordIdText: text });
       const other = twin();
       const index = indexOf([odd, other]);
       for (const wanted of [odd, other]) {
         const resolution = resolveOriginRecords(originOf(wanted), index);
-        expect(resolution).toEqual({ kind: "matches", records: [odd, other] });
+        expect(resolution).toEqual({ kind: "matches", records: [wanted] });
       }
     });
 
@@ -244,12 +287,12 @@ describe("resolveOriginRecords: the strict field join", () => {
     expect(soleRecordForOrigin(originOf(b), index)).toBe(b);
   });
 
-  it("reports identical duplicates, such as the same archive loaded twice, as one ambiguous reference with every candidate", () => {
+  it("selects only the named occurrence when the same archive is loaded twice", () => {
     const first = record(42);
     const twin = record(42);
     const resolution = resolveOriginRecords(originOf(first), indexOf([first, twin]));
-    expect(resolution).toEqual({ kind: "matches", records: [first, twin] });
-    expect(soleRecordForOrigin(originOf(first), indexOf([first, twin]))).toBeNull();
+    expect(resolution).toEqual({ kind: "matches", records: [first] });
+    expect(soleRecordForOrigin(originOf(first), indexOf([first, twin]))).toBe(first);
   });
 
   it("is not a record for a text-log origin", () => {
@@ -419,7 +462,7 @@ describe("scopeForChain", () => {
     expect(scope.counts).toMatchObject({ notLoaded: 1, ambiguous: 0 });
   });
 
-  it("keeps every candidate of an ambiguous member and counts that reference once", () => {
+  it("keeps only the original occurrence of a duplicated member", () => {
     const a = fixturePair(1);
     const twin = record(1, { eventId: 101 });
     const scope = scopeForChain(
@@ -428,14 +471,14 @@ describe("scopeForChain", () => {
       indexOf([a.source, twin]),
       { edgeInputComplete: true },
     );
-    expect(scope.records).toEqual([a.source, twin]);
-    expect(scope.references).toEqual([[a.source, twin]]);
-    expect(scope.counts).toMatchObject({ ambiguous: 1, notLoaded: 0 });
+    expect(scope.records).toEqual([a.source]);
+    expect(scope.references).toEqual([[a.source]]);
+    expect(scope.counts).toMatchObject({ ambiguous: 0, notLoaded: 0 });
   });
 
   it("counts a member with no usable identity apart and gives it no reference", () => {
     const unnumbered = record(0, { eventRecordIdText: "0", eventId: 100 });
-    const origin = originOf(unnumbered, { stableId: "u", recordId: 0, recordIdText: null });
+    const origin = originOf(unnumbered, { stableId: "u", inputOrdinal: undefined, recordId: 0, recordIdText: null });
     const b = fixturePair(2);
     const scope = scopeForChain(
       { memberIds: ["u", rid(2)], unresolvedMemberIds: [] },
@@ -575,17 +618,16 @@ describe("a chain scope applied to the store keeps its by-reference counts (6a r
     return { a, b, twin };
   }
 
-  it("passes references to setRecordScope, so a record that leaves is not a not-loaded reference when its twin stays", () => {
+  it("counts a departed scoped occurrence even when its twin remains loaded", () => {
     const { a, b, twin } = setup();
-    // The scope is made while a third record of reference 2 is still loaded, then it is not.
-    const ghost = record(2, { eventId: 102, sourceLabel: "Live" });
     const scope = scopeForChain(
       { memberIds: [rid(1), rid(2)], unresolvedMemberIds: [] },
       originLookup([a.item, b.item], []),
-      indexOf([a.source, b.source, twin, ghost]),
+      indexOf([a.source, b.source, twin]),
       { edgeInputComplete: true },
     );
-    expect(scope.references[1]).toHaveLength(3);
+    expect(scope.references).toEqual([[a.source], [b.source]]);
+    useEvtxStore.setState({ records: [a.source, twin] });
     const applied = useEvtxStore.getState().setRecordScope({
       kind: "chain",
       title: "Chain",
@@ -595,28 +637,25 @@ describe("a chain scope applied to the store keeps its by-reference counts (6a r
     });
     expect(applied).toBe(true);
     const held = useEvtxStore.getState().recordScope;
-    // `ghost` is not in the store's records, so it leaves the scope on apply. Both loaded
-    // candidates of reference 2 remain: it is still ambiguous, and nothing is "not loaded".
-    expect(held?.references?.[1]).toEqual([b.source, twin]);
-    expect(held?.counts).toMatchObject({ notLoaded: 0, ambiguous: 1 });
+    expect(held?.references).toEqual([[a.source], []]);
+    expect(held?.counts).toMatchObject({ notLoaded: 1, ambiguous: 0 });
   });
 
-  it("without references the same prune would count a record that left as one not-loaded reference", () => {
+  it("prunes a departed scoped record without references", () => {
     const { a, b, twin } = setup();
-    const ghost = record(2, { eventId: 102 });
     const scope = scopeForChain(
       { memberIds: [rid(1), rid(2)], unresolvedMemberIds: [] },
       originLookup([a.item, b.item], []),
-      indexOf([a.source, b.source, twin, ghost]),
+      indexOf([a.source, b.source, twin]),
       { edgeInputComplete: true },
     );
+    useEvtxStore.setState({ records: [a.source, twin] });
     useEvtxStore.getState().setRecordScope({
       kind: "chain",
       title: "Chain",
       records: new Set(scope.records),
       counts: scope.counts,
     });
-    // The contrast that makes the references field load-bearing.
     expect(useEvtxStore.getState().recordScope?.counts.notLoaded).toBe(1);
   });
 });
@@ -787,8 +826,7 @@ describe("linkCountsByRecord", () => {
     expect(recordLinkStatus(result, quiet.source)).toEqual({ kind: "none" });
   });
 
-  it("never gives the Links cell an empty answer for the copies of an origin that names several: both are unknown, not zero", () => {
-    // The same archive loaded twice: each linked origin resolves to two identical records.
+  it("counts links on the original occurrences when an archive is loaded twice", () => {
     const a = fixturePair(1);
     const aCopy = record(1, { eventId: 101 });
     const b = fixturePair(2);
@@ -800,38 +838,14 @@ describe("linkCountsByRecord", () => {
       indexOf(loaded),
       complete(loaded),
     );
-    expect(result.counts.size).toBe(0);
-    expect(result.ambiguousOrigins).toBe(2);
+    expect(result.ambiguousOrigins).toBe(0);
     expect(result.complete).toBe(true);
-    for (const copy of loaded) {
-      expect(result.unknownRecords.has(copy)).toBe(true);
-      expect(recordLinkStatus(result, copy)).toEqual({ kind: "unknown" });
+    for (const original of [a.source, b.source]) {
+      expect(recordLinkStatus(result, original)).toEqual({ kind: "linked", count: 1, atLeast: false });
     }
-  });
-
-  it("marks a record that has a count but is also a candidate of an ambiguous origin as at least that count", () => {
-    const a = fixturePair(1);
-    const twin = record(1, { eventId: 101 });
-    const c = fixturePair(3);
-    const loaded = [a.source, twin, c.source];
-    const result = linkCountsByRecord(
-      linkPartnerCounts([
-        { left: rid(1), right: rid(3) },
-      ]),
-      originLookup([a.item, c.item], []),
-      indexOf(loaded),
-      complete(loaded),
-    );
-    // c names one record and gets its count of 1; a's origin names two, so neither copy is counted.
-    expect(recordLinkStatus(result, c.source)).toEqual({ kind: "linked", count: 1, atLeast: false });
-    expect(recordLinkStatus(result, a.source)).toEqual({ kind: "unknown" });
-    const both = linkCountsByRecord(
-      linkPartnerCounts([{ left: rid(3), right: rid(1) }, { left: rid(3), right: rid(9) }]),
-      originLookup([a.item, c.item, fixturePair(9).item], []),
-      indexOf([...loaded, fixturePair(9).source]),
-      complete([...loaded, fixturePair(9).source]),
-    );
-    expect(both.counts.get(c.source)).toBe(2);
+    for (const copy of [aCopy, bCopy]) {
+      expect(recordLinkStatus(result, copy)).toEqual({ kind: "none" });
+    }
   });
 
   it.each([
@@ -872,7 +886,7 @@ describe("linkCountsByRecord", () => {
   it("marks every record of the source and channel an identity-less origin could be in as unknown, and no other", () => {
     const a = fixturePair(1);
     const unnumbered = record(0, { eventRecordIdText: "0", eventId: 150 });
-    const noIdentity = itemOf(originOf(unnumbered, { stableId: "no-id", recordId: 0, recordIdText: null }));
+    const noIdentity = itemOf(originOf(unnumbered, { stableId: "no-id", inputOrdinal: undefined, recordId: 0, recordIdText: null }));
     const sameChannel = record(30, { eventId: 140 });
     const otherChannel = record(31, { eventId: 141, channel: "Application" });
     const otherSource = record(32, { eventId: 142, sourceLabel: "b.evtx" });
@@ -1030,19 +1044,19 @@ describe("linkCountsByRecord", () => {
       expect(recordLinkStatus(result, quiet.source)).toEqual({ kind: "none" });
     });
 
-    it("names both copies of a duplicated record when a gap names their origin", () => {
+    it("marks only the named occurrence when a gap names its origin", () => {
       const { uncorrelated, loaded, origins, partners } = setup();
       const copy = record(5, { eventId: 105 });
       const gaps = classifyCoverageGaps([gapOn(rid(5))], 1);
       const result = linkCountsByRecord(partners, origins, indexOf([...loaded, copy]), complete([...loaded, copy], gaps));
       expect(recordLinkStatus(result, uncorrelated.source)).toEqual({ kind: "unknown" });
-      expect(recordLinkStatus(result, copy)).toEqual({ kind: "unknown" });
+      expect(recordLinkStatus(result, copy)).toEqual({ kind: "none" });
     });
 
     it("marks the source and channel unknown for a gap on an origin with no usable identity", () => {
       const { linked, partner, quiet, loaded, partners } = setup();
       const unnumbered = record(0, { eventRecordIdText: "0", eventId: 150 });
-      const noIdentity = itemOf(originOf(unnumbered, { stableId: "no-id", recordId: 0, recordIdText: null }));
+      const noIdentity = itemOf(originOf(unnumbered, { stableId: "no-id", inputOrdinal: undefined, recordId: 0, recordIdText: null }));
       const otherChannel = record(40, { eventId: 140, channel: "Application" });
       const all = [...loaded, unnumbered, otherChannel];
       const gaps = classifyCoverageGaps([gapOn("no-id", "machine identity unavailable; exact correlation is restricted")], 1);
@@ -1213,7 +1227,7 @@ describe("an origin the engine compacted (a record that reached the engine whole
     const compacted = engineOriginOf(wanted).source;
     expect(compacted).toContain("[300 bytes;");
     const forged = engineOriginOf(wanted, { source: compacted.replace("[300 bytes;", "[301 bytes;") });
-    expect(resolveOriginRecords(forged, indexOf([wanted]))).toEqual({ kind: "matches", records: [] });
+    expect(resolveOriginRecords(forged, indexOf([wanted]))).toEqual({ kind: "noUsableIdentity" });
   });
 
   it("finds the record through a short source label that stays exact", () => {
@@ -1322,7 +1336,7 @@ describe("an origin the engine compacted (a record that reached the engine whole
     const unidentified = record(7, { sourceLabel: label, channel, eventRecordId: 0, eventRecordIdText: null });
     const sameLane = record(8, { sourceLabel: label, channel });
     const otherLane = record(9, { sourceLabel: `${label}z`, channel });
-    const origin = engineOriginOf(unidentified, { recordId: 0, recordIdText: null, stableId: rid(7) });
+    const origin = engineOriginOf(unidentified, { inputOrdinal: undefined, recordId: 0, recordIdText: null, stableId: rid(7) });
     const partner = fixturePair(1);
     const loaded = [sameLane, otherLane, partner.source];
     const result = linkCountsByRecord(
@@ -1359,12 +1373,7 @@ describe("an origin the engine rewrote because it refused the record's identity"
       const wanted = loadedRecord(c);
       const origin = engineOrigin(c, wanted);
       const resolution = resolveOriginRecords(origin, indexOf([wanted, record(3_000)]));
-      if (originIdentityText(origin) === null) {
-        // The engine left the origin no identity: it is counted as having none, never as not loaded.
-        expect(resolution).toEqual({ kind: "noUsableIdentity" });
-      } else {
-        expect(resolution).toEqual({ kind: "matches", records: [wanted] });
-      }
+      expect(resolution).toEqual({ kind: "matches", records: [wanted] });
     },
   );
 
@@ -1373,26 +1382,28 @@ describe("an origin the engine rewrote because it refused the record's identity"
     expect(rewritten).toMatchObject({ text: "5", id: 9, originRecordIdText: "9" });
     const wanted = loadedRecord(rewritten);
     // An origin for a record whose identity really is 5 does not name it, and one for 9 does.
-    const askingForFive = engineOriginOf(record(5));
-    expect(resolveOriginRecords(askingForFive, indexOf([wanted]))).toEqual({ kind: "matches", records: [] });
-    expect(resolveOriginRecords(engineOriginOf(record(9)), indexOf([wanted]))).toEqual({
+    const index = buildOriginRecordIndex([wanted], [wanted]);
+    const askingForFive = engineOriginOf(record(5), { inputOrdinal: 0 });
+    const rewrittenOrigin = { ...engineOrigin(rewritten, wanted), inputOrdinal: 0 };
+    expect(resolveOriginRecords(askingForFive, index)).toEqual({ kind: "noUsableIdentity" });
+    expect(resolveOriginRecords(rewrittenOrigin, index)).toEqual({
       kind: "matches",
       records: [wanted],
     });
   });
 
-  it("counts a chain member the engine left no identity as having none, not as not loaded", () => {
+  it("scopes a numberless chain member by its original occurrence", () => {
     const refused = vectors.find((c) => c.name === "conflict-zero-number") as IdentityVector;
     const source = loadedRecord(refused, { eventId: 101 });
-    const origin = engineOrigin(refused, { ...source, eventId: 101 });
+    const origin = engineOrigin(refused, source);
     const scope = scopeForChain(
       { memberIds: [rid(1)], unresolvedMemberIds: [] },
       originLookup([itemOf({ ...origin, stableId: rid(1) })], []),
       indexOf([source]),
       { edgeInputComplete: true },
     );
-    expect(scope.counts).toMatchObject({ noUsableIdentity: 1, notLoaded: 0 });
-    expect(scope.records).toEqual([]);
+    expect(scope.counts).toMatchObject({ noUsableIdentity: 0, notLoaded: 0 });
+    expect(scope.records).toEqual([source]);
   });
 
   it("does not count an origin with a rewritten identity as an origin whose record is not here", () => {
@@ -1467,7 +1478,7 @@ describe("timeline text is never redacted: a label shaped like a redaction token
     const result = linkCountsByRecord(
       linkPartnerCounts([{ left: rid(7), right: rid(1) }]),
       originLookup(
-        [itemOf(engineOriginOf(unidentified, { recordId: 0, recordIdText: null, stableId: rid(7) })), partner.item],
+        [itemOf(engineOriginOf(unidentified, { inputOrdinal: undefined, recordId: 0, recordIdText: null, stableId: rid(7) })), partner.item],
         [],
       ),
       indexOf(loaded),
@@ -1491,6 +1502,6 @@ describe("timeline text is never redacted: a label shaped like a redaction token
       source: projected.source.replace("0f1e2d3c4b5a6978", "8a7b6c5d4e3f2a1b"),
     });
     expect(forged.source).not.toBe(projected.source);
-    expect(resolveOriginRecords(forged, indexOf([wanted, twin]))).toEqual({ kind: "matches", records: [] });
+    expect(resolveOriginRecords(forged, indexOf([wanted, twin]))).toEqual({ kind: "noUsableIdentity" });
   });
 });

@@ -1,9 +1,8 @@
 import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { EventLogAnalysisSessionStatus, EventLogAnalysisTimelinePage } from "../../lib/commands";
-import { linkCountsByRecord, recordLinkStatus } from "./evtx-correlation-origin-index";
+import { buildOriginRecordIndex, linkCountsByRecord, recordLinkStatus } from "./evtx-correlation-origin-index";
 import { eventItem, recordFor, rid, T0 } from "./evtx-correlation-test-fixtures";
-import { buildEvidenceIndex } from "./evtx-insights-data";
 import { useEvtxCorrelation } from "./useEvtxCorrelation";
 
 const SESSION_ID = "00000000-0000-4000-8000-0000000008a1";
@@ -41,6 +40,7 @@ function session(size: number, totalCoverageGaps: number, overrides: Partial<Wir
   const props = {
     status,
     initialPage: wirePage as EventLogAnalysisTimelinePage,
+    inputRecords: records,
     pending: false,
     scope: null,
     needItems: true,
@@ -52,10 +52,10 @@ function session(size: number, totalCoverageGaps: number, overrides: Partial<Wir
 async function linkStatuses({ props, records }: ReturnType<typeof session>) {
   const { result } = renderHook(() => useEvtxCorrelation(props));
   await waitFor(() => expect(result.current.stage).toBe("ready"));
-  const { linkPartners, origins, edges, scan, gaps } = result.current;
+  const { inputRecords, linkPartners, origins, edges, scan, gaps } = result.current;
   expect(edges.complete).toBe(true);
   expect(scan.state).toBe("complete");
-  const index = linkCountsByRecord(linkPartners, origins, buildEvidenceIndex(records), {
+  const index = linkCountsByRecord(linkPartners, origins, buildOriginRecordIndex(records, inputRecords), {
     records,
     edgeInputComplete: edges.complete,
     scanComplete: scan.state === "complete",

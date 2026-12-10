@@ -328,14 +328,14 @@ impl EventLogAnalysisSession {
                     self.builder
                         .as_mut()
                         .expect("active builder checked above")
-                        .push_event_record(&record);
+                        .push_analysis_record(&record);
                     continue;
                 }
             }
             self.builder
                 .as_mut()
                 .expect("active builder checked above")
-                .push_event_record(&record);
+                .push_analysis_record(&record);
 
             match record.origin_kind {
                 EvtxOriginKind::Event => {
@@ -2266,6 +2266,83 @@ mod tests {
         assert!(items
             .windows(2)
             .all(|pair| pair[0].timestamp_ms <= pair[1].timestamp_ms));
+    }
+
+    #[test]
+    fn timeline_replies_keep_record_append_ordinals_across_chunks_and_placement() {
+        let mut session = EventLogAnalysisSession::new("duplicate-archive".into());
+        let mut archived = record(42, 200, "event from archive");
+        archived.source_label = "archive.zip/System.evtx".into();
+        let mut archive_text = record(2, 300, "line from archive");
+        archive_text.origin_kind = EvtxOriginKind::Log;
+        archive_text.source_label = "archive.zip/setup.log".into();
+        session
+            .append(vec![archived.clone(), archive_text], Vec::new())
+            .unwrap();
+        session
+            .append(
+                Vec::new(),
+                vec![LogEntry {
+                    timestamp: Some(400),
+                    line_number: 1,
+                    file_path: "setup.log".into(),
+                    ..LogEntry::default()
+                }],
+            )
+            .unwrap();
+        let mut unplaced = record(
+            49,
+            0,
+            "event with an unreadable timestamp and record identity",
+        );
+        unplaced.timestamp.clear();
+        unplaced.event_record_id_text = Some("invalid".into());
+        session
+            .append(
+                vec![
+                    record(70, 100, "earlier event"),
+                    archived,
+                    unplaced,
+                    record(71, 500, "later event"),
+                ],
+                Vec::new(),
+            )
+            .unwrap();
+        session.finalize().unwrap();
+
+        let page = serde_json::to_value(session.page(0, 10).unwrap()).unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items[0]["origin"]["inputOrdinal"], 2);
+        let mut duplicates = items[1..3]
+            .iter()
+            .map(|item| item["origin"]["inputOrdinal"].as_u64())
+            .collect::<Vec<_>>();
+        duplicates.sort_unstable();
+        assert_eq!(duplicates, [Some(0), Some(3)]);
+        assert_ne!(
+            items[1]["origin"]["stableId"],
+            items[2]["origin"]["stableId"]
+        );
+        assert!(items[3]["origin"].get("inputOrdinal").is_none());
+        assert!(items[4]["origin"].get("inputOrdinal").is_none());
+        assert_eq!(page["unplacedPreview"][0]["origin"]["inputOrdinal"], 4);
+        assert_eq!(items[5]["origin"]["inputOrdinal"], 5);
+
+        let ids: Vec<_> = items[1..3]
+            .iter()
+            .map(|item| item["origin"]["stableId"].as_str().unwrap().to_owned())
+            .collect();
+        let lookup = session
+            .timeline_origins(session.revision, &ids, 0, 0)
+            .unwrap();
+        assert!(lookup.not_found_ids.is_empty());
+        assert_eq!(lookup.next_offset, None);
+        assert_eq!(
+            serde_json::to_value(&lookup.items).unwrap(),
+            serde_json::json!(items[1..3])
+        );
+        let window = serde_json::to_value(session.window(100, 200, 10).unwrap()).unwrap();
+        assert_eq!(window["items"], serde_json::json!(items[..3]));
     }
 
     #[test]

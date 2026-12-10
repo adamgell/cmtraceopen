@@ -41,6 +41,7 @@ import {
 } from "./evtx-correlation-copy";
 import type { CorrelationChain, CorrelationChainStrength } from "./evtx-correlation-chains";
 import {
+  buildOriginRecordIndex,
   resolveOriginRecords,
   scopeForChain,
 } from "./evtx-correlation-origin-index";
@@ -64,7 +65,7 @@ import {
 import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import type { EvtxRecordScopeCounts } from "./evtx-filter";
-import { buildEvidenceIndex, describeScopeCounts, type EvidenceIndex } from "./evtx-insights-data";
+import { describeScopeCounts } from "./evtx-insights-data";
 import { useRailTextColors } from "./evtx-rail-text";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
@@ -72,6 +73,7 @@ import { formatEventTime, timeZoneLabel } from "./evtx-time";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 import { useThrottledValue } from "./evtx-throttle";
 import type { TimelineItem } from "./unified-timeline";
+import type { EvtxRecord } from "./types";
 
 /** Spec 10: a polite announcement at most once every 5 s. */
 export const CORRELATION_ANNOUNCE_MS = 5_000;
@@ -113,13 +115,10 @@ const useStyles = makeStyles({
 });
 
 /**
- * The index of the records loaded NOW, built when a click needs it and not before. Loaded records
- * change with every live-tail batch while this view is open, and nothing reads the index until a
- * marker is clicked or the table is filtered, so a memo over the records would rebuild it (tens of
- * milliseconds at 100,000 events) for nothing, on every batch.
+ * Check loaded membership when the operator acts. The ordinal still addresses the session input.
  */
-function loadedEvidenceIndex(): EvidenceIndex {
-  return buildEvidenceIndex(useEvtxStore.getState().records);
+function loadedOriginIndex(inputRecords: readonly EvtxRecord[]) {
+  return buildOriginRecordIndex(useEvtxStore.getState().records, inputRecords);
 }
 
 /**
@@ -343,6 +342,7 @@ function linkPhrase(chain: CorrelationChain, id: string, summary: ReturnType<typ
 export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelationViewProps = {}) {
   const styles = useStyles();
   const data = useEvtxCorrelationData();
+  const { inputRecords } = data;
   const uid = useId();
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const sizes = useMemo(() => correlationSizes(logListFontSize), [logListFontSize]);
@@ -515,7 +515,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     (marker: PlotMarker) => {
       const item = itemsById.get(marker.id);
       if (item === undefined) return;
-      const resolution = resolveOriginRecords(item.origin, loadedEvidenceIndex());
+      const resolution = resolveOriginRecords(item.origin, loadedOriginIndex(inputRecords));
       if (resolution.kind === "notEvent") {
         reply("A text-log line is not an event record, so there is no record to select.");
       } else if (resolution.kind === "noUsableIdentity") {
@@ -529,12 +529,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         reply(`${resolution.records.length.toLocaleString()} loaded events match this entry, so none is selected.`);
       }
     },
-    [itemsById, reply],
+    [inputRecords, itemsById, reply],
   );
 
   const filterToChain = () => {
     if (chain === null || model === null || !hasItems) return;
-    const chainScope = scopeForChain(chain, origins, loadedEvidenceIndex(), {
+    const chainScope = scopeForChain(chain, origins, loadedOriginIndex(inputRecords), {
       edgeInputComplete: model.edgeInputComplete,
     });
     const applied = useEvtxStore.getState().setRecordScope({

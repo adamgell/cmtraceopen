@@ -5,10 +5,8 @@
  * disagree: the chain's record scope ("Filter table to chain"), selecting a marker's record, and
  * the per-record links count.
  *
- * Nothing in the engine's reply names the record an origin came from. The join therefore compares
- * the ORIGIN'S OWN FIELDS with the record's. It never reads, parses or rebuilds a stable id
- * string: an origin whose record has no usable identity is recognised from `recordIdText` and
- * `recordId`, not from the `|missing` marker the stable id would carry.
+ * An event origin's ordinal names a row in that session's append snapshot. Its source fields
+ * must agree with the row. A row left behind by a refresh cannot be replaced by a field match.
  *
  * The origin is what the ENGINE made of the record, and the engine changes three things on the way
  * (event_log/timeline.rs, analysis_session.rs): it compacts every identity text over 256 UTF-8 bytes
@@ -21,10 +19,7 @@
  * - A record names the origin only when the event ID, the record identity (the engine's order, as
  *   the engine left it on the origin), the provider, the channel, the source label and the
  *   normalized machine ALL agree.
- * - Several matching records are ONE ambiguous reference. Every candidate is kept and counted, and
- *   none is guessed. Identical duplicates, such as the same archive loaded twice, are therefore
- *   reported as ambiguous.
- * - An origin with no usable identity matches nothing.
+ * - An origin with no usable ordinal matches nothing. Identical copies remain distinct.
  * - A text-log origin is not a grid record and is never counted, as finding evidence is.
  * - Nothing here holds a record id: `EvtxRecord.id` is renumbered on every merge, so a result is
  *   held by record OBJECT and resolved at use time.
@@ -35,9 +30,8 @@ import type { CorrelationChain } from "./evtx-correlation-chains";
 import { countScopeReferences, type EvtxRecordScopeCounts } from "./evtx-filter";
 import {
   engineRecordIdentity,
-  recordsForOriginIdentity,
+  engineTimelineRecordIdentity,
   timelineTextMatches,
-  type EvidenceIndex,
 } from "./evtx-insights-data";
 import { gapsClearCompleteness, type CorrelationGaps } from "./evtx-correlation-gaps";
 import type { EvtxRecord } from "./types";
@@ -82,6 +76,20 @@ export function originLookup(
   }
   for (const item of items) byId.set(timelineOriginId(item.origin), item.origin);
   return byId;
+}
+
+/** Opaque IDs shared by different append occurrences cannot drive row actions. */
+export function conflictingOriginOrdinals(origins: readonly TimelineOrigin[]): Set<string> {
+  const ordinals = new Map<string, number>();
+  const conflicts = new Set<string>();
+  for (const origin of origins) {
+    if (origin.kind !== "event" || origin.inputOrdinal === undefined) continue;
+    const id = timelineOriginId(origin);
+    const previous = ordinals.get(id);
+    if (previous === undefined) ordinals.set(id, origin.inputOrdinal);
+    else if (previous !== origin.inputOrdinal) conflicts.add(id);
+  }
+  return conflicts;
 }
 
 /** The words the engine treats as "no machine" (`normalized_provenance` in event_log/timeline.rs). */
@@ -154,34 +162,45 @@ function fieldsAgree(origin: EventOrigin, record: EvtxRecord): boolean {
 export type OriginResolution =
   /** A text-log origin. It is not a grid record. */
   | { kind: "notEvent" }
-  /** The record carried no identity a record can be matched on. */
+  /** The origin does not identify an occurrence in this analysis snapshot. */
   | { kind: "noUsableIdentity" }
-  /** The loaded records the origin names: none (not loaded), one, or several (ambiguous). */
+  /** The occurrence is known. The loaded set contains zero or one exact record. */
   | { kind: "matches"; records: readonly EvtxRecord[] };
 
-/**
- * The loaded records one timeline origin names. `index` is `buildEvidenceIndex(records)`; build it
- * once per record set and resolve many origins against it.
- */
+interface OriginRecordIndex {
+  inputRecords: readonly EvtxRecord[];
+  loaded: ReadonlySet<EvtxRecord>;
+}
+
+export function buildOriginRecordIndex(
+  loaded: readonly EvtxRecord[],
+  inputRecords: readonly EvtxRecord[],
+): OriginRecordIndex {
+  return { inputRecords, loaded: new Set(loaded) };
+}
+
+/** The loaded occurrence named by the analysis origin. */
 export function resolveOriginRecords(
   origin: TimelineOrigin,
-  index: EvidenceIndex,
+  index: OriginRecordIndex,
 ): OriginResolution {
   if (origin.kind !== "event") return { kind: "notEvent" };
-  const identity = originIdentityText(origin);
-  if (identity === null) return { kind: "noUsableIdentity" };
-  return {
-    kind: "matches",
-    records: recordsForOriginIdentity(index, origin.eventId, identity).filter((record) =>
-      fieldsAgree(origin, record),
-    ),
-  };
+  const ordinal = origin.inputOrdinal;
+  if (ordinal === undefined || !Number.isSafeInteger(ordinal) || ordinal < 0) {
+    return { kind: "noUsableIdentity" };
+  }
+  const record = index.inputRecords[ordinal];
+  if (record === undefined || record.originKind === "log" || !fieldsAgree(origin, record) ||
+      originIdentityText(origin) !== engineTimelineRecordIdentity(record)) {
+    return { kind: "noUsableIdentity" };
+  }
+  return { kind: "matches", records: index.loaded.has(record) ? [record] : [] };
 }
 
 /** The one record an origin names, or null when it names none or several (never a guess). */
 export function soleRecordForOrigin(
   origin: TimelineOrigin,
-  index: EvidenceIndex,
+  index: OriginRecordIndex,
 ): EvtxRecord | null {
   const resolution = resolveOriginRecords(origin, index);
   return resolution.kind === "matches" && resolution.records.length === 1
@@ -224,7 +243,7 @@ export interface ChainScopeOptions {
 export function scopeForChain(
   chain: Pick<CorrelationChain, "memberIds" | "unresolvedMemberIds">,
   origins: OriginLookup,
-  index: EvidenceIndex,
+  index: OriginRecordIndex,
   options: ChainScopeOptions,
 ): ChainScope {
   const records = new Set<EvtxRecord>();
@@ -349,7 +368,7 @@ export type RecordLinkStatus =
 export function linkCountsByRecord(
   partnerCounts: ReadonlyMap<string, number>,
   origins: OriginLookup,
-  index: EvidenceIndex,
+  index: OriginRecordIndex,
   options: LinkIndexOptions,
 ): RecordLinkCounts {
   const counts = new Map<EvtxRecord, number>();

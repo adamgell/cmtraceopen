@@ -79,6 +79,8 @@ export type TimelineOrigin =
       kind: "event";
       /** Stable source/channel identity plus EventRecordID; unaffected by live UI reindexing. */
       stableId: string;
+      /** Zero-based append position for an event from an analysis session. */
+      inputOrdinal?: number;
       source: string;
       machine: string | null;
       bundle: string | null;
@@ -277,6 +279,13 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
   if (kind !== "event")
     throw new Error(`Invalid unified timeline: ${path}.kind`);
 
+  const inputOrdinal = origin.inputOrdinal === undefined
+    ? undefined
+    : timelineNumber(origin.inputOrdinal, `${path}.inputOrdinal`);
+  if (inputOrdinal !== undefined && (!Number.isSafeInteger(inputOrdinal) || inputOrdinal < 0)) {
+    throw new Error(`Invalid unified timeline: ${path}.inputOrdinal`);
+  }
+
   const identityConflicts = origin.identityConflicts;
   const decodedIdentityConflicts =
     identityConflicts === undefined
@@ -307,6 +316,7 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
   return {
     kind,
     stableId: timelineString(origin.stableId, `${path}.stableId`),
+    ...(inputOrdinal === undefined ? {} : { inputOrdinal }),
     source: timelineString(origin.source, `${path}.source`),
     machine: timelineNullableString(origin.machine, `${path}.machine`),
     bundle: timelineNullableString(origin.bundle, `${path}.bundle`),

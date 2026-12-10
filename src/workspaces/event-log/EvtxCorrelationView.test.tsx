@@ -15,13 +15,13 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 const indexBuilds = vi.hoisted(() => vi.fn());
-vi.mock("./evtx-insights-data", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./evtx-insights-data")>();
+vi.mock("./evtx-correlation-origin-index", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./evtx-correlation-origin-index")>();
   return {
     ...actual,
-    buildEvidenceIndex: (...args: Parameters<typeof actual.buildEvidenceIndex>) => {
+    buildOriginRecordIndex: (...args: Parameters<typeof actual.buildOriginRecordIndex>) => {
       indexBuilds();
-      return actual.buildEvidenceIndex(...args);
+      return actual.buildOriginRecordIndex(...args);
     },
   };
 });
@@ -83,7 +83,10 @@ function mixedData(extra: Partial<DataOptions> = {}): EvtxCorrelationData {
 
 function pairData(extra: Partial<DataOptions> = {}): EvtxCorrelationData {
   const edges = fixtureEdges("exactPair");
+  const loaded = useEvtxStore.getState().records;
+  const inputRecords = [1, 2].map((n) => loaded.find((record) => record.id === n) ?? recordFor(n));
   return makeData({
+    inputRecords,
     items: [eventItem(1, T0, "error", "first failed"), eventItem(2, T0 + 6_000, "info", "second ok")],
     edges,
     ...extra,
@@ -727,9 +730,10 @@ describe("the evidence index (P8)", () => {
   });
 
   it("is built once for a marker click, from the records loaded at that moment", () => {
-    seedStore([recordFor(1)]);
-    show(pairData());
-    act(() => useEvtxStore.setState({ records: [recordFor(1), recordFor(2)] }));
+    const inputRecords = [recordFor(1), recordFor(2)];
+    seedStore(inputRecords.slice(0, 1));
+    show(pairData({ inputRecords }));
+    act(() => useEvtxStore.setState({ records: inputRecords }));
     expect(indexBuilds).not.toHaveBeenCalled();
     fireEvent.click(document.querySelector(`[data-marker="${rid(2)}"]`)!);
     expect(indexBuilds).toHaveBeenCalledTimes(1);
@@ -738,9 +742,10 @@ describe("the evidence index (P8)", () => {
   });
 
   it("is built once for Filter table to chain, from the records loaded at that moment", () => {
-    seedStore([recordFor(1)]);
-    show(pairData());
-    act(() => useEvtxStore.setState({ records: [recordFor(1), recordFor(2)] }));
+    const inputRecords = [recordFor(1), recordFor(2)];
+    seedStore(inputRecords.slice(0, 1));
+    show(pairData({ inputRecords }));
+    act(() => useEvtxStore.setState({ records: inputRecords }));
     fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
     expect(indexBuilds).toHaveBeenCalledTimes(1);
     expect([...(useEvtxStore.getState().recordScope?.records ?? [])].map((r) => r.eventRecordId).sort()).toEqual([1, 2]);
@@ -757,7 +762,7 @@ describe("selecting an entry's record from the plot", () => {
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
   });
 
-  it("selects nothing and says why when no loaded record matches, or several do", () => {
+  it("does not select a replacement that reused a departed occurrence's record number", () => {
     seedStore([]);
     show(pairData());
     fireEvent.click(document.querySelector(`[data-marker="${rid(1)}"]`)!);
@@ -766,7 +771,7 @@ describe("selecting an entry's record from the plot", () => {
     act(() => seedStore([recordFor(1), { ...recordFor(1), id: 77 }]));
     fireEvent.click(document.querySelector(`[data-marker="${rid(1)}"]`)!);
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
-    expect(status()).toHaveTextContent("2 loaded events match this entry, so none is selected.");
+    expect(status()).toHaveTextContent("No loaded event matches this entry, so no record is selected.");
   });
 
   it("moves focus back to the chain list on Escape, without clearing a time range", () => {

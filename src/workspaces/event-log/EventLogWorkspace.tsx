@@ -213,6 +213,8 @@ function useClearTimeRangeOnEscape(): void {
   }, []);
 }
 
+const NO_ANALYSIS_RECORDS: readonly EvtxRecord[] = [];
+
 function hasSameRecordMembership(
   left: readonly EvtxRecord[],
   right: readonly EvtxRecord[],
@@ -357,6 +359,8 @@ export function EventLogWorkspace() {
   // What the published session was built from, set in the same batch as its status and page so
   // the correlation hook stores it with the models it builds from them.
   const [analysisScope, setAnalysisScope] = useState<ScopeDisclosureInput | null>(null);
+  const [analysisInputRecords, setAnalysisInputRecords] =
+    useState<readonly EvtxRecord[]>(NO_ANALYSIS_RECORDS);
   const [timelinePending, setTimelinePending] = useState(false);
   const [timelineError, setTimelineError] = useState<string | null>(null);
   const analysisPumpRef = useRef<EventLogAnalysisPump>({
@@ -427,6 +431,7 @@ export function EventLogWorkspace() {
     setAnalysisStatus(null);
     setInitialTimelinePage(null);
     setAnalysisScope(null);
+    setAnalysisInputRecords(NO_ANALYSIS_RECORDS);
     setTimelineError(null);
 
     if (isLoading) {
@@ -489,6 +494,7 @@ export function EventLogWorkspace() {
           pump.publishedSessionId = result.status.sessionId;
           setAnalysisStatus(result.status);
           setInitialTimelinePage(result.initialPage);
+          setAnalysisInputRecords(snapshot.records);
           // The one scope of this session, for the Correlation view and the Insights rail alike.
           // visible and the text logs are what the session was BUILT from (the snapshot); loaded is
           // what the store holds NOW, at the publish, in the same batch as the status and the page:
@@ -545,6 +551,7 @@ export function EventLogWorkspace() {
     initialPage: initialTimelinePage,
     pending: timelinePending,
     scope: analysisScope,
+    inputRecords: analysisInputRecords,
     needItems: activeView === "correlation",
   });
 

@@ -212,6 +212,7 @@ class FakeSession {
     return {
       status: this.status(),
       initialPage: this.page(),
+      inputRecords: [],
       pending: false,
       scope: null,
       needItems: false,
@@ -225,6 +226,7 @@ class FakeSession {
 const NONE: UseEvtxCorrelationOptions = {
   status: null,
   initialPage: null,
+  inputRecords: [],
   pending: false,
   scope: null,
   needItems: false,

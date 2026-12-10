@@ -69,6 +69,7 @@ import {
   type CorrelationGaps,
 } from "./evtx-correlation-gaps";
 import {
+  conflictingOriginOrdinals,
   itemsByOriginId,
   linkPartnerCounts,
   originLookup,
@@ -76,6 +77,7 @@ import {
 } from "./evtx-correlation-origin-index";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import type { UnplacedEvidence } from "./evtx-correlation-view-model";
+import type { EvtxRecord } from "./types";
 import { timelineOriginId, type TimelineItem } from "./unified-timeline";
 
 /** Wait before any IPC, so a session that is replaced inside it costs nothing. */
@@ -176,6 +178,8 @@ export interface EvtxCorrelationData {
   itemsById: ReadonlyMap<string, TimelineItem>;
   /** The placed items' origins and the unplaced origins `model` was built from: the join's input. */
   origins: OriginLookup;
+  /** Append order for the session that produced these origins. */
+  inputRecords: readonly EvtxRecord[];
   /** The edges `model` was built from. */
   edges: CorrelationEdgeState;
   /**
@@ -230,6 +234,7 @@ const NO_EDGES: CorrelationEdgeState = {
 };
 const NO_ITEMS: ReadonlyMap<string, TimelineItem> = new Map();
 const NO_ORIGINS: OriginLookup = new Map();
+const NO_INPUT_RECORDS: readonly EvtxRecord[] = [];
 const NO_PARTNERS: ReadonlyMap<string, number> = new Map();
 
 export const UNAVAILABLE_CORRELATION: EvtxCorrelationData = {
@@ -239,6 +244,7 @@ export const UNAVAILABLE_CORRELATION: EvtxCorrelationData = {
   hasItems: false,
   itemsById: NO_ITEMS,
   origins: NO_ORIGINS,
+  inputRecords: NO_INPUT_RECORDS,
   edges: NO_EDGES,
   gaps: UNKNOWN_CORRELATION_GAPS,
   scope: null,
@@ -259,6 +265,7 @@ interface ModelState {
   hasItems: boolean;
   itemsById: ReadonlyMap<string, TimelineItem>;
   origins: OriginLookup;
+  inputRecords: readonly EvtxRecord[];
   edges: CorrelationEdgeState;
   gaps: CorrelationGaps;
   scope: ScopeDisclosureInput | null;
@@ -318,6 +325,8 @@ export interface UseEvtxCorrelationOptions {
    * hook can store it with the models it builds. Null when there is no session or it is not known.
    */
   scope: ScopeDisclosureInput | null;
+  /** The record snapshot published with this session. */
+  inputRecords: readonly EvtxRecord[];
   /**
    * Whether a consumer needs titles, spans and positions (the Correlation view, the Chains tab).
    * Counts do not, so the Insights card alone never causes a scan.
@@ -332,7 +341,7 @@ function sessionKeyOf(status: EventLogAnalysisSessionStatus | null): string | nu
 }
 
 export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorrelationData {
-  const { status, initialPage, pending, needItems, scope } = options;
+  const { status, initialPage, pending, needItems, scope, inputRecords } = options;
   const settleMs = options.settleMs ?? CORRELATION_SETTLE_MS;
   const depsRef = useRef(options.deps);
   depsRef.current = options.deps;
@@ -462,6 +471,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             hasItems: false,
             itemsById: NO_ITEMS,
             origins: originLookup([], initialPage.unplacedPreview),
+            inputRecords,
             edges: edgeState(loadedEdges),
             gaps,
             scope,
@@ -505,11 +515,15 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         await deps.sleep(0);
         if (cancelled()) return;
         // A stopped lookup can have read only part of an origin's duplicate group.
-        const pendingIds = new Set(linked.pendingIds);
-        const resolvedItems = linked.items.filter(({ origin }) => !pendingIds.has(timelineOriginId(origin)));
-        const resolvedUnplaced = initialPage.unplacedPreview.filter(
-          ({ origin }) => !pendingIds.has(timelineOriginId(origin)),
-        );
+        const unavailableIds = conflictingOriginOrdinals([
+          ...linked.items.map(({ origin }) => origin),
+          ...initialPage.unplacedPreview.map(({ origin }) => origin),
+        ]);
+        for (const id of linked.pendingIds) unavailableIds.add(id);
+        const hasUniqueOrigin = ({ origin }: Pick<TimelineItem, "origin">) =>
+          !unavailableIds.has(timelineOriginId(origin));
+        const resolvedItems = linked.items.filter(hasUniqueOrigin);
+        const resolvedUnplaced = initialPage.unplacedPreview.filter(hasUniqueOrigin);
         const full = build(loadedEdges, resolvedItems);
         const detail: ModelState = {
           builtFor: sessionKey,
@@ -517,6 +531,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           hasItems: true,
           itemsById: itemsByOriginId(resolvedItems),
           origins: originLookup(resolvedItems, resolvedUnplaced),
+          inputRecords,
           edges: edgeState(loadedEdges),
           gaps,
           scope,
@@ -563,6 +578,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       hasItems: primary?.hasItems ?? false,
       itemsById: primary?.itemsById ?? NO_ITEMS,
       origins: primary?.origins ?? NO_ORIGINS,
+      inputRecords: primary?.inputRecords ?? NO_INPUT_RECORDS,
       edges: primary?.edges ?? NO_EDGES,
       gaps: primary?.gaps ?? UNKNOWN_CORRELATION_GAPS,
       scope: primary?.scope ?? null,

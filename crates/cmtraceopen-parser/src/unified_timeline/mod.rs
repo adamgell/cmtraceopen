@@ -109,6 +109,9 @@ pub enum TimelineOrigin {
         /// `EvtxRecord.id` is a mutable UI index and must not be used here: live appends can
         /// reorder records and renumber it.
         stable_id: String,
+        /// Zero-based position in the analysis session's appended records.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_ordinal: Option<usize>,
         source: String,
         /// Machine that emitted the event, when the source records one.
         machine: Option<String>,
@@ -1512,6 +1515,7 @@ fn write_origin_sort_key(
             event_id,
             record_id,
             record_id_text,
+            ..
         } => {
             output.write_str("event|")?;
             write_key_part(output, event_origin_order_id(stable_id, identity_conflicts))?;
@@ -1668,6 +1672,7 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
                 event_id: left_event_id,
                 record_id: left_record_id,
                 record_id_text: left_record_id_text,
+                ..
             },
             TimelineOrigin::Event {
                 stable_id: right_stable_id,
@@ -1687,6 +1692,7 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
                 event_id: right_event_id,
                 record_id: right_record_id,
                 record_id_text: right_record_id_text,
+                ..
             },
         ) => compare_key_part(
             event_origin_order_id(left_stable_id, left_identity_conflicts),
@@ -1796,6 +1802,7 @@ mod tests {
             origin: TimelineOrigin::Event {
                 stable_id: "Live/Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin#1"
                     .to_string(),
+                input_ordinal: None,
                 source: "Live".to_string(),
                 machine: Some("TESTHOST".to_string()),
                 bundle: None,
@@ -1982,6 +1989,7 @@ mod tests {
     fn an_event_origin_preserves_all_cross_source_provenance() {
         let origin = TimelineOrigin::Event {
             stable_id: "capture.evtx/Application#42".into(),
+            input_ordinal: None,
             source: "capture.evtx".into(),
             machine: Some("HOST-A".into()),
             bundle: Some("bundle-123".into()),
