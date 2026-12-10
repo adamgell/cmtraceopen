@@ -585,6 +585,19 @@ impl TailReader {
             let decoded = self.decode_tail_bytes(buffer, encoding, false)?;
             batch = self.apply_decoded_tail(decoded, encoding, end, now, batch);
         }
+        // A verified archived file has reached a terminal boundary even when
+        // its last physical line has no newline. The logical framers flush below.
+        if !self.pending_fragment.is_empty()
+            && !company_portal_logical_framing(&self.parser_selection)
+            && inventory_logical_dialect(&self.parser_selection).is_none()
+        {
+            let fragment = std::mem::take(&mut self.pending_fragment);
+            let physical_line_count = u32::try_from(fragment.lines().count()).unwrap_or(u32::MAX);
+            batch.append(self.parse_physical_tail_lines(
+                &[fragment.trim_end_matches('\r')],
+                physical_line_count,
+            ));
+        }
         batch.append(self.finalize_pending_input());
         if self.pending_byte.take().is_some() {
             batch.parse_errors = batch.parse_errors.saturating_add(1);
@@ -720,11 +733,6 @@ impl TailReader {
             return batch;
         }
 
-        // Parse the new complete records through the same dispatch path as initial parsing.
-        let path_str = self.path.to_string_lossy().to_string();
-        let (mut entries, parse_errors) =
-            parser::parse_lines_with_selection(&lines, &path_str, &self.parser_selection);
-
         let physical_lines = if matches!(
             self.parser_selection.specialization,
             Some(ParserSpecialization::Ime)
@@ -737,20 +745,27 @@ impl TailReader {
             lines.len()
         };
         let physical_line_count = u32::try_from(physical_lines).unwrap_or(u32::MAX);
-        self.assign_physical_entry_identity(&mut entries, physical_line_count);
-        batch.append(TailBatch {
-            entries,
-            amendments: Vec::new(),
-            parse_errors,
-            observed_through_line: self.next_line.checked_sub(1).filter(|line| *line > 0),
-            ..TailBatch::empty(false)
-        });
+        batch.append(self.parse_physical_tail_lines(&lines, physical_line_count));
 
         // We already keep incomplete text in pending_fragment. Advance to the
         // actual file size so the same bytes are not read and prepended again.
         self.byte_offset = file_size;
 
         batch
+    }
+
+    fn parse_physical_tail_lines(&mut self, lines: &[&str], physical_lines: u32) -> TailBatch {
+        let path_str = self.path.to_string_lossy().to_string();
+        let (mut entries, parse_errors) =
+            parser::parse_lines_with_selection(lines, &path_str, &self.parser_selection);
+        self.assign_physical_entry_identity(&mut entries, physical_lines);
+        TailBatch {
+            entries,
+            amendments: Vec::new(),
+            parse_errors,
+            observed_through_line: self.next_line.checked_sub(1).filter(|line| *line > 0),
+            ..TailBatch::empty(false)
+        }
     }
 
     fn decode_tail_bytes(
