@@ -451,9 +451,10 @@ fn raw_token_lookalikes_are_scrubbed_through_every_public_export() {
     );
     assert!(capture.contains("DomainName : deadbeef"));
     assert!(capture.contains(&format!("Server Message : {raw_message}")));
+    let evaluated_at = "2025-01-01T00:00:00Z".parse().expect("valid fixture time");
     let analyses = [
-        analyze_text(&capture, Utc::now()).expect("capture parses"),
-        analyze_text_with_evidence(&capture, DsregcmdBundleEvidence::default(), Utc::now())
+        analyze_text(&capture, evaluated_at).expect("capture parses"),
+        analyze_text_with_evidence(&capture, DsregcmdBundleEvidence::default(), evaluated_at)
             .expect("capture with evidence parses"),
     ];
     for analysis in analyses {
@@ -502,9 +503,10 @@ fn generated_tokens_survive_beside_identical_raw_lookalikes() {
         "AADSTS50126 Invalid username or password for adele.vance@contoso.onmicrosoft.com",
         &message,
     );
+    let evaluated_at = "2025-01-01T00:00:00Z".parse().expect("valid fixture time");
     for analysis in [
-        analyze_text(&capture, Utc::now()).expect("capture parses"),
-        analyze_text_with_evidence(&capture, DsregcmdBundleEvidence::default(), Utc::now())
+        analyze_text(&capture, evaluated_at).expect("capture parses"),
+        analyze_text_with_evidence(&capture, DsregcmdBundleEvidence::default(), evaluated_at)
             .expect("capture with evidence parses"),
     ] {
         let domain = analysis
