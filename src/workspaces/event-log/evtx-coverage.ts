@@ -21,6 +21,12 @@ const COVERAGE_GAP_KINDS: Record<EvtxCoverageGapKind, true> = {
   missing: true,
   invalidPattern: true,
   limitReached: true,
+  tailDelivery: true,
+  tailReceiptMissing: true,
+  tailStart: true,
+  tailStop: true,
+  tailPollingFallback: true,
+  tailDiagnosticsCoalesced: true,
   empty: true,
   file: true,
   chunk: true,
@@ -39,8 +45,9 @@ const ARCHIVE_MEMBER_OUTCOMES = [
   "limit",
 ] as const;
 const MAX_U64 = 18_446_744_073_709_551_615n;
+const MAX_U128_TEXT = "340282366920938463463374607431768211455";
 
-function parseU64Text(value: unknown): bigint | null {
+export function parseU64Text(value: unknown): bigint | null {
   if (typeof value !== "string" || !/^\d+$/.test(value)) return null;
   try {
     const parsed = BigInt(value);
@@ -99,9 +106,39 @@ function parseOptionalArray<T>(
   return value as T[];
 }
 
-function isCoverageGap(value: unknown): value is EvtxCoverageGap {
-  if (typeof value !== "object" || value === null) return false;
+export function isCoverageGap(value: unknown): value is EvtxCoverageGap {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const gap = value as Partial<EvtxCoverageGap>;
+  if (
+    typeof gap.source !== "string" ||
+    typeof gap.reason !== "string" ||
+    typeof gap.kind !== "string" ||
+    COVERAGE_GAP_KINDS[gap.kind] !== true ||
+    (gap.remoteMachine !== undefined &&
+      (typeof gap.remoteMachine !== "string" || gap.remoteMachine.trim().length === 0))
+  ) {
+    return false;
+  }
+  const count = gap.coalescedCount;
+  if (gap.kind === "tailDiagnosticsCoalesced") {
+    return (
+      typeof count === "string" &&
+      count.length > 0 &&
+      count.length <= MAX_U128_TEXT.length &&
+      count[0] !== "0" &&
+      !/[^0-9]/.test(count) &&
+      (count.length < MAX_U128_TEXT.length || count <= MAX_U128_TEXT) &&
+      Object.keys(gap).every((key) =>
+        key === "source" || key === "kind" || key === "reason" || key === "coalescedCount" || key === "remoteMachine"
+      )
+    );
+  }
+  const delivery = gap.kind === "tailDelivery" || gap.kind === "tailReceiptMissing";
+  const tailOnly = delivery || gap.kind === "tailStart" || gap.kind === "tailStop" ||
+    gap.kind === "tailPollingFallback";
+  const generation = gap.tailWatchGeneration;
+  const first = gap.tailSequence;
+  const last = gap.tailLastSequence;
   const recordIdText =
     gap.eventRecordIdText === undefined
       ? null
@@ -128,10 +165,12 @@ function isCoverageGap(value: unknown): value is EvtxCoverageGap {
       Number.isSafeInteger(providerMessage.errorCode) &&
       providerMessage.errorCode >= 0);
   return (
-    typeof gap.source === "string" &&
-    typeof gap.reason === "string" &&
-    typeof gap.kind === "string" &&
-    COVERAGE_GAP_KINDS[gap.kind as EvtxCoverageGapKind] === true &&
+    count === undefined &&
+    (generation === undefined || (delivery && Number.isSafeInteger(generation) && generation > 0)) &&
+    (first === undefined || (delivery && isSequence(first))) &&
+    (last === undefined || (first !== undefined && isSequence(last) && last > first)) &&
+    (gap.unreadChannel === undefined ||
+      (!tailOnly && typeof gap.unreadChannel === "string" && gap.unreadChannel.trim().length > 0)) &&
     (gap.chunkId === undefined ||
       (typeof gap.chunkId === "number" && Number.isSafeInteger(gap.chunkId) && gap.chunkId >= 0)) &&
     recordIdIsValid &&
@@ -140,8 +179,20 @@ function isCoverageGap(value: unknown): value is EvtxCoverageGap {
   );
 }
 
+function isSequence(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+export function isNativeCoverageGap(value: unknown): value is EvtxCoverageGap {
+  return isCoverageGap(value) && value.remoteMachine === undefined &&
+    value.tailWatchGeneration === undefined && value.kind !== "tailReceiptMissing";
+}
+
 /** Formats structured parser coverage for the existing operator-facing banner. */
 export function formatCoverageGap(gap: EvtxCoverageGap): string {
+  if (isTailOmissionSummary(gap)) {
+    return `${gap.source}: ${tailOmissionReason(gap.coalescedCount)}`;
+  }
   const location =
     gap.chunkId !== undefined
       ? ` chunk ${gap.chunkId}`
@@ -163,8 +214,14 @@ function coverageGapKey(gap: EvtxCoverageGap): string {
         : BigInt(gap.eventRecordId).toString();
   return JSON.stringify([
     gap.source,
+    gap.remoteMachine,
     gap.kind,
     gap.reason,
+    gap.unreadChannel,
+    gap.coalescedCount,
+    gap.tailWatchGeneration,
+    gap.tailSequence,
+    gap.tailLastSequence,
     gap.chunkId,
     recordIdentity,
     gap.providerMessage?.provider,
@@ -191,28 +248,50 @@ export function mergeStructuredCoverageGaps(
 }
 
 const MAX_DIAGNOSIS_COVERAGE_GAPS = 256;
+function tailOmissionReason(count: string): string {
+  return `${count} additional live tail diagnostics were coalesced`;
+}
 
-function legacyGapKind(reason: string): EvtxCoverageGapKind {
-  const lower = reason.toLowerCase();
-  if (/(access denied|permission denied|\bdenied\b)/.test(lower)) return "accessDenied";
-  if (/(empty|no events?|no records?)/.test(lower)) return "empty";
-  if (/(malformed|invalid)/.test(lower)) return "invalidPattern";
-  if (/(unavailable|unsupported)/.test(lower)) return "unsupported";
-  if (
-    /\breader\s+stopped\s+at\s+\d[\d,]*\s+events?\b[\s,;:()-]*the\s+source\s+may\s+contain\s+more\b/.test(
-      lower
-    ) ||
-    /\bstopped\s+after\s+\d[\d,]*\s+events?\b[\s,;:()-]*the\s+channel\s+could\s+not\s+be\s+read\s+further\b/.test(
-      lower
-    ) ||
-    /(shortfall|not reached|not received|not delivered|delivery|limit|capped|truncat|maximum)/.test(
-      lower
-    )
-  ) {
-    return "limitReached";
+export function isTailOmissionSummary(
+  gap: EvtxCoverageGap,
+): gap is EvtxCoverageGap & { coalescedCount: string } {
+  return gap.kind === "tailDiagnosticsCoalesced" && gap.coalescedCount !== undefined;
+}
+
+/** Apply an accepted delivery, keeping exact omission totals for each live source. */
+export function mergeTailCoverageDelivery(
+  existing: readonly EvtxCoverageGap[],
+  incoming: readonly EvtxCoverageGap[],
+): EvtxCoverageGap[] {
+  const scopeKey = (gap: EvtxCoverageGap) => JSON.stringify([gap.source, gap.remoteMachine]);
+  const totals = new Map<string, { gap: EvtxCoverageGap; count: bigint }>();
+  const details: EvtxCoverageGap[] = [];
+  for (const gap of incoming) {
+    if (isTailOmissionSummary(gap)) {
+      const key = scopeKey(gap);
+      totals.set(key, { gap, count: (totals.get(key)?.count ?? 0n) + BigInt(gap.coalescedCount) });
+    } else {
+      details.push(gap);
+    }
   }
-  if (/(missing|does not exist|not found)/.test(lower)) return "missing";
-  return "record";
+  if (totals.size === 0) return mergeStructuredCoverageGaps(existing, details);
+
+  const retained = existing.filter((gap) => {
+    if (!isTailOmissionSummary(gap)) return true;
+    const received = totals.get(scopeKey(gap));
+    if (received === undefined) return true;
+    received.count += BigInt(gap.coalescedCount);
+    return false;
+  });
+  const summaries = [...totals.values()].map(({ gap, count }) => {
+    const coalescedCount = count.toString();
+    return {
+      ...gap,
+      coalescedCount,
+      reason: tailOmissionReason(coalescedCount),
+    };
+  });
+  return mergeStructuredCoverageGaps(retained, [...details, ...summaries]);
 }
 
 function legacyCoverageGap(value: string, fallbackSource: string): EvtxCoverageGap {
@@ -222,7 +301,7 @@ function legacyCoverageGap(value: string, fallbackSource: string): EvtxCoverageG
   const reason = separator > 0 ? message.slice(separator + 2) : message;
   return {
     source: source || fallbackSource,
-    kind: legacyGapKind(reason),
+    kind: "record",
     reason,
   };
 }
@@ -230,34 +309,36 @@ function legacyCoverageGap(value: string, fallbackSource: string): EvtxCoverageG
 /**
  * Builds the bounded coverage contract sent to operational diagnosis.
  *
- * Structured parser and manifest gaps retain their exact kinds. Legacy stream strings are
- * classified into non-healthy kinds so delivery, shortfall, and unavailable states cannot be
- * mistaken for a complete source. The synthetic final gap makes the frontend bound explicit; the
- * backend applies its own independent diagnosis bound after this conversion.
+ * Structured parser, manifest, and Live Tail gaps retain their exact kinds. The synthetic
+ * final gap makes the frontend bound explicit before the backend applies its own limits.
  */
 export function mergeDiagnosisCoverageGaps(
   coverageDetails: readonly EvtxCoverageGap[],
   manifestCoverage: readonly EventLogSourceCoverage[],
   legacyCoverageGaps: readonly string[],
-  tailCoverageGaps: readonly string[]
+  tailCoverageGaps: readonly EvtxCoverageGap[]
 ): EvtxCoverageGap[] {
   const typedManifestGaps: EvtxCoverageGap[] = manifestCoverage.map((gap) => ({
     source: gap.path,
     kind: gap.kind,
     reason: gap.reason,
   }));
+  const tailGaps = tailCoverageGaps.filter((gap) => gap.kind !== "tailPollingFallback");
   const formattedCoverageGaps = new Set(
-    [...coverageDetails, ...typedManifestGaps].map(formatCoverageGap)
+    [...coverageDetails, ...typedManifestGaps, ...tailGaps].map(formatCoverageGap)
   );
   const legacyGaps = legacyCoverageGaps
     .filter((gap) => !formattedCoverageGaps.has(gap.trim()))
     .map((gap) => legacyCoverageGap(gap, "event-log"));
-  const tailGaps = tailCoverageGaps
-    .filter((gap) => !formattedCoverageGaps.has(gap.trim()))
-    .map((gap) => legacyCoverageGap(gap, "live-tail"));
   const merged = mergeStructuredCoverageGaps(
     [],
-    [...coverageDetails, ...typedManifestGaps, ...legacyGaps, ...tailGaps]
+    [
+      ...tailGaps.filter(isTailOmissionSummary),
+      ...coverageDetails,
+      ...typedManifestGaps,
+      ...tailGaps.filter((gap) => !isTailOmissionSummary(gap)),
+      ...legacyGaps,
+    ],
   );
   if (merged.length <= MAX_DIAGNOSIS_COVERAGE_GAPS) return merged;
 
@@ -345,7 +426,7 @@ export function assertParseResultShape(value: unknown): {
     "errorMessages",
     (entry): entry is string => typeof entry === "string"
   );
-  const coverageGaps = parseOptionalArray(reply.coverageGaps, "coverageGaps", isCoverageGap);
+  const coverageGaps = parseOptionalArray(reply.coverageGaps, "coverageGaps", isNativeCoverageGap);
   const coverage = parseOptionalArray(reply.coverage, "coverage", isEventLogSourceCoverage);
   const totalRecords = reply.totalRecords;
   if (

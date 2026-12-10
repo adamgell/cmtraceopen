@@ -1,11 +1,55 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { Button, tokens } from "@fluentui/react-components";
 import { useEvtxStore } from "./evtx-store";
 import { useUiStore } from "../../stores/ui-store";
 import { LOG_UI_FONT_FAMILY, getLogListMetrics } from "../../lib/log-accessibility";
-import { formatCoverageGap, summarizeCoverageGaps } from "./evtx-coverage";
+import { formatCoverageGap, isTailOmissionSummary, summarizeCoverageGaps } from "./evtx-coverage";
 const MAX_DISPLAYED_ARCHIVE_MEMBERS = 4_096;
 const MAX_DISPLAYED_COVERAGE_GAPS = 100;
+const TAIL_TOTALS_PAGE_SIZE = 100;
+
+function TailOmissionTotals({ totals }: { totals: readonly string[] }) {
+  const labelId = useId();
+  const [selectedPage, setSelectedPage] = useState(0);
+  const pageCount = Math.ceil(totals.length / TAIL_TOTALS_PAGE_SIZE);
+  const page = Math.min(selectedPage, pageCount - 1);
+  const first = page * TAIL_TOTALS_PAGE_SIZE;
+
+  return (
+    <>
+      <div id={labelId}>Live Tail omission totals</div>
+      {pageCount > 1 && (
+        <nav aria-label="Live Tail totals pages" style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <Button
+            size="small"
+            appearance="transparent"
+            aria-label="Previous Live Tail totals page"
+            disabledFocusable={page === 0}
+            onClick={() => setSelectedPage(Math.max(0, page - 1))}
+          >
+            Previous
+          </Button>
+          <span>{`Page ${page + 1} of ${pageCount}`}</span>
+          <Button
+            size="small"
+            appearance="transparent"
+            aria-label="Next Live Tail totals page"
+            disabledFocusable={page + 1 === pageCount}
+            onClick={() => setSelectedPage(Math.min(pageCount - 1, page + 1))}
+          >
+            Next
+          </Button>
+        </nav>
+      )}
+      <ul aria-labelledby={labelId} style={{ margin: 0, paddingInlineStart: "20px" }}>
+        {totals.slice(first, first + TAIL_TOTALS_PAGE_SIZE).map((total) => (
+          <li key={total} style={{ wordBreak: "break-word" }}>{total}</li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
 /**
  * Shows what is missing from the loaded events.
  *
@@ -25,10 +69,19 @@ export function EvtxCoverageBanner() {
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const [collapsed, setCollapsed] = useState(false);
 
-  const gaps = useMemo(
-    () => [...new Set([...legacyGaps, ...tailGaps, ...structuredGaps.map(formatCoverageGap)])],
-    [legacyGaps, tailGaps, structuredGaps]
-  );
+  const { gaps, tailTotals } = useMemo(() => {
+    const tailDetails = tailGaps.filter(
+      (gap) => !isTailOmissionSummary(gap) && gap.kind !== "tailPollingFallback",
+    );
+    return {
+      gaps: [...new Set([
+        ...legacyGaps,
+        ...tailDetails.map(formatCoverageGap),
+        ...structuredGaps.map(formatCoverageGap),
+      ])],
+      tailTotals: tailGaps.filter(isTailOmissionSummary).map(formatCoverageGap).sort(),
+    };
+  }, [legacyGaps, tailGaps, structuredGaps]);
   const displayedGaps = useMemo(
     () => gaps.slice(0, MAX_DISPLAYED_COVERAGE_GAPS),
     [gaps],
@@ -52,14 +105,15 @@ export function EvtxCoverageBanner() {
     [displayedArchiveMembers, omittedArchiveMembers]
   );
   const { fontSize, rowLineHeight } = getLogListMetrics(logListFontSize);
+  const hasCoverageGaps = gaps.length + tailTotals.length > 0;
   const summary =
-    gaps.length > 0
-      ? summarizeCoverageGaps(gaps)
+    hasCoverageGaps
+      ? summarizeCoverageGaps([...gaps, ...tailTotals])
       : `${archiveMembers.length} archive member${archiveMembers.length === 1 ? "" : "s"} in this view`;
 
   // The live region remains mounted so screen readers announce newly loaded gaps and member
   // provenance. An empty region stays unstyled and carries no children.
-  const empty = gaps.length === 0 && archiveMemberMessages.length === 0;
+  const empty = !hasCoverageGaps && archiveMemberMessages.length === 0;
 
   return (
     <div
@@ -99,13 +153,16 @@ export function EvtxCoverageBanner() {
           {!collapsed && (
             <>
               <div style={{ maxHeight: "200px", overflowY: "auto" }}>
-                <ul style={{ margin: 0, paddingInlineStart: "20px" }}>
-                  {displayedGaps.map((gap, index) => (
-                    <li key={`${index}:${gap}`} style={{ wordBreak: "break-word" }}>
-                      {gap}
-                    </li>
-                  ))}
-                </ul>
+                {tailTotals.length > 0 && <TailOmissionTotals totals={tailTotals} />}
+                {displayedGaps.length > 0 && (
+                  <ul style={{ margin: 0, paddingInlineStart: "20px" }}>
+                    {displayedGaps.map((gap) => (
+                      <li key={gap} style={{ wordBreak: "break-word" }}>
+                        {gap}
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 {omittedGaps > 0 && (
                   <div>{`<coverage gaps: ${omittedGaps} omitted by display limit>`}</div>
                 )}

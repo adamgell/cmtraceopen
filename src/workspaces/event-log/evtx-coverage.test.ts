@@ -5,6 +5,7 @@ import {
   mergeCoverageGaps,
   mergeDiagnosisCoverageGaps,
   mergeStructuredCoverageGaps,
+  mergeTailCoverageDelivery,
   summarizeCoverageGaps,
 } from "./evtx-coverage";
 
@@ -465,7 +466,88 @@ describe("structured recovery gaps", () => {
   });
 
 });
+describe("typed tail coverage", () => {
+  const total = (source: string, coalescedCount: string) => ({
+    kind: "tailDiagnosticsCoalesced" as const,
+    source,
+    reason: `${coalescedCount} additional live tail diagnostics were coalesced`,
+    coalescedCount,
+  });
+
+  it("adds exact counts independently per delivered live source", () => {
+    const system = total("System", "3");
+    const unread = {
+      kind: "accessDenied" as const,
+      source: "Host/Security",
+      reason: "Localized Event Log response",
+      unreadChannel: "Security",
+    };
+    const combined = mergeTailCoverageDelivery(
+      [total("Application", "9007199254740993"), system],
+      [total("Application", "11"), unread],
+    );
+    expect(combined).toEqual([system, unread, total("Application", "9007199254741004")]);
+    expect(formatCoverageGap(combined[2])).toBe(
+      "Application: 9007199254741004 additional live tail diagnostics were coalesced",
+    );
+  });
+
+  it("keeps qualified omission counts separate from the same unqualified label", () => {
+    const source = "LAB-A/Application";
+    const unqualified = total(source, "3");
+    const qualified = { ...total(source, "9007199254740993"), remoteMachine: "LAB-A" };
+    const combined = mergeTailCoverageDelivery(
+      [unqualified, qualified],
+      [{ ...total(source, "11"), remoteMachine: "LAB-A" }],
+    );
+    const remote = { ...total(source, "9007199254741004"), remoteMachine: "LAB-A" };
+    expect(combined).toEqual([unqualified, remote]);
+    expect(mergeDiagnosisCoverageGaps([total(source, "9007199254741004")], [], [], combined))
+      .toEqual([unqualified, remote, total(source, "9007199254741004")]);
+  });
+
+  it("keeps a successful polling fallback out of diagnosis gaps", () => {
+    expect(mergeDiagnosisCoverageGaps([], [], [], [{
+      kind: "tailPollingFallback",
+      source: "Application",
+      reason: "using polling after subscription was unsupported",
+    }])).toEqual([]);
+  });
+
+  it("keeps typed refusals and prioritizes omission totals in bounded diagnosis", () => {
+    const summary = total("Application", "17");
+    const unread = {
+      kind: "accessDenied" as const,
+      source: "Host/Security",
+      reason: "Localized Event Log response",
+      unreadChannel: "Security",
+    };
+    const combined = mergeDiagnosisCoverageGaps(
+      [],
+      [],
+      [formatCoverageGap(unread), ...Array.from({ length: 260 }, (_, i) => `source-${i}: unavailable`)],
+      [unread, summary],
+    );
+    expect(combined.slice(0, 2)).toEqual([summary, unread]);
+    expect(combined).toHaveLength(256);
+    expect(combined.filter((gap) => gap.source === unread.source)).toEqual([unread]);
+  });
+});
+
 describe("diagnosis coverage gaps", () => {
+  it("does not infer a coverage kind from untyped reasons", () => {
+    const refusal = { source: "Security", kind: "accessDenied" as const, reason: "Read refused" };
+    expect(mergeDiagnosisCoverageGaps(
+      [refusal], [],
+      ["System: Could not verify whether access was denied", "Application: Not known whether there are no events"],
+      [],
+    )).toEqual([
+      refusal,
+      { source: "System", kind: "record", reason: "Could not verify whether access was denied" },
+      { source: "Application", kind: "record", reason: "Not known whether there are no events" },
+    ]);
+  });
+
   it("merges typed, manifest, legacy, and tail gaps deterministically", () => {
     expect(
       mergeDiagnosisCoverageGaps(
@@ -477,15 +559,15 @@ describe("diagnosis coverage gaps", () => {
           "Parser: malformed XML",
           "Application: live batch 1 was not delivered",
         ],
-        ["Tail: 2 records shortfall"]
+        [{ source: "Tail", kind: "limitReached", reason: "2 records shortfall" }]
       )
     ).toEqual([
       { source: "parser.evtx", kind: "chunk", reason: "incomplete chunk", chunkId: 4 },
       { source: "manifest.evtx", kind: "missing", reason: "source path does not exist" },
-      { source: "Application", kind: "limitReached", reason: "live batch 1 was not delivered" },
-      { source: "Remote", kind: "unsupported", reason: "remote source unavailable" },
-      { source: "Parser", kind: "invalidPattern", reason: "malformed XML" },
       { source: "Tail", kind: "limitReached", reason: "2 records shortfall" },
+      { source: "Application", kind: "record", reason: "live batch 1 was not delivered" },
+      { source: "Remote", kind: "record", reason: "remote source unavailable" },
+      { source: "Parser", kind: "record", reason: "malformed XML" },
     ]);
   });
   it("keeps one canonical typed gap when its formatted copy is also legacy coverage", () => {
@@ -504,28 +586,22 @@ describe("diagnosis coverage gaps", () => {
           "parser.evtx record 99: reader stopped at 100 events; the source may contain more",
           "Application: live batch 1 was not delivered",
         ],
-        ["Tail: unrelated live gap"]
+        [{ source: "Tail", kind: "record", reason: "unrelated live gap" }]
       )
     ).toEqual([
       typedGap,
-      { source: "Application", kind: "limitReached", reason: "live batch 1 was not delivered" },
       { source: "Tail", kind: "record", reason: "unrelated live gap" },
+      { source: "Application", kind: "record", reason: "live batch 1 was not delivered" },
     ]);
   });
 
   it.each([
-    "Application: reader stopped at 100 events; the source may contain more",
-    "Application: stopped after 100 events, the channel could not be read further (EvtNext failed)",
-  ])("classifies backend reader truncation as limitReached: %s", (message) => {
-    expect(mergeDiagnosisCoverageGaps([], [], [message], [])).toEqual([
-      {
-        source: "Application",
-        kind: "limitReached",
-        reason: message.slice("Application: ".length),
-      },
-    ]);
+    ["limit", "reader stopped at 100 events; the source may contain more"],
+    ["limitReached", "stopped after 100 events, the channel could not be read further (EvtNext failed)"],
+  ] as const)("preserves typed backend truncation as %s", (kind, reason) => {
+    const gap = { source: "Application", kind, reason };
+    expect(mergeDiagnosisCoverageGaps([gap], [], [formatCoverageGap(gap)], [])).toEqual([gap]);
   });
-
 
   it("makes the frontend bound explicit instead of silently dropping gaps", () => {
     const gaps = mergeDiagnosisCoverageGaps(

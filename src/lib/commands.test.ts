@@ -17,6 +17,10 @@ import {
   appendEventLogAnalysisChunk,
   appendEventLogExportChunk,
   clearEventLogChannel,
+  isEventLogTailBatch,
+  isInvalidEventLogTailResponse,
+  startEventLogTail,
+  stopEventLogTail,
   closeEventLogExportSession,
   createEventLogExportSession,
   openLogFile,
@@ -1309,6 +1313,116 @@ describe("event-log manifest commands", () => {
     sourceLabel: "Application.evtx",
   };
 
+  describe("typed event log tail IPC", () => {
+    const owner = { requestId: "fixture-tail", channel: "Application" };
+    const startArgs = { ...owner, filter: {}, remoteMachine: null };
+    const delivery = {
+      source: owner.channel, kind: "tailDelivery", reason: "Batch send failed",
+      tailSequence: 1, tailLastSequence: 2,
+    };
+    const notice = {
+      source: owner.channel, kind: "tailDiagnosticsCoalesced", reason: "",
+      coalescedCount: "340282366920938463463374607431768211455",
+    };
+    const unread = {
+      source: owner.channel, kind: "accessDenied", reason: "Channel could not be read",
+      unreadChannel: owner.channel,
+    };
+    const status = {
+      ...owner, mode: "polling", active: false, nextSequence: Number.MAX_SAFE_INTEGER,
+      coverageGaps: [delivery, notice, unread],
+    };
+    const batch = {
+      ...owner, mode: "polling", sequence: 1,
+      records: [validEventRecord], coverageGaps: [delivery, notice, unread],
+    };
+
+    it("preserves structured diagnostics in a batch and in both status replies", async () => {
+      const starting = { ...status, active: true, nextSequence: 0 };
+      invokeMock.mockResolvedValueOnce(starting).mockResolvedValueOnce(status);
+
+      expect(isEventLogTailBatch(batch)).toBe(true);
+      await expect(startEventLogTail(startArgs)).resolves.toBe(starting);
+      await expect(stopEventLogTail(owner.requestId, owner.channel)).resolves.toBe(status);
+      expect(invokeMock).toHaveBeenNthCalledWith(1, "evtx_start_tail", startArgs);
+      expect(invokeMock).toHaveBeenNthCalledWith(2, "evtx_stop_tail", owner);
+    });
+
+    it.each([
+      undefined, "0", "01", "1\n", "+1", 1,
+      "340282366920938463463374607431768211456",
+    ])("rejects a missing or noncanonical omission count (%s)", (coalescedCount) => {
+      expect(isEventLogTailBatch({ ...batch, coverageGaps: [{ ...notice, coalescedCount }] })).toBe(false);
+    });
+
+    it.each([
+      "Application: old string diagnostic",
+      { ...notice, unreadChannel: "Application" },
+      { ...notice, remoteMachine: "foreign-owner" },
+      { ...delivery, remoteMachine: "foreign-owner" },
+      { ...delivery, tailWatchGeneration: 1 },
+      { ...notice, eventRecordId: 0 },
+      { ...notice, tailSequence: 0 },
+      { ...delivery, coalescedCount: "1" },
+      { ...delivery, unreadChannel: "Application" },
+      { ...delivery, tailSequence: undefined },
+      { ...delivery, tailSequence: -1 },
+      { ...delivery, tailSequence: 0.5 },
+      { ...delivery, tailLastSequence: 1 },
+      { ...delivery, tailLastSequence: Number.MAX_SAFE_INTEGER + 1 },
+      { ...delivery, kind: "tailStart" },
+      { ...delivery, kind: "tailReceiptMissing" },
+      { ...unread, unreadChannel: " " },
+    ])("rejects diagnostics with invalid or unrelated provenance (%s)", (gap) => {
+      expect(isEventLogTailBatch({ ...batch, coverageGaps: [gap] })).toBe(false);
+    });
+
+    it("accepts native single-sequence delivery without a range end", async () => {
+      const singleDelivery = {
+        source: owner.channel, kind: "tailDelivery", reason: "Batch send failed", tailSequence: 1,
+      };
+      const singleStatus = { ...status, coverageGaps: [singleDelivery] };
+      invokeMock.mockResolvedValueOnce(singleStatus);
+
+      expect(isEventLogTailBatch({ ...batch, coverageGaps: [singleDelivery] })).toBe(true);
+      await expect(stopEventLogTail(owner.requestId, owner.channel)).resolves.toBe(singleStatus);
+    });
+
+    it("rejects malformed records before the batch can count as received, and accepts their retry", () => {
+      expect(isEventLogTailBatch({ ...batch, records: [{}] })).toBe(false);
+      expect(isEventLogTailBatch({ ...batch, sequence: Number.MAX_SAFE_INTEGER })).toBe(false);
+      expect(isEventLogTailBatch({ ...batch, records: [{ ...validEventRecord, eventRecordIdText: "0042" }] })).toBe(false);
+      expect(isEventLogTailBatch({ ...batch, records: [{ ...validEventRecord, eventRecordIdText: "42" }] })).toBe(true);
+    });
+
+    it("rejects a mismatched Start owner and invalid or mismatched Stop receipts", async () => {
+      invokeMock.mockResolvedValueOnce({ ...status, requestId: "another-tail" });
+      await expect(startEventLogTail(startArgs)).rejects.toThrow("evtx_start_tail");
+      for (const reply of [
+        { ...status, channel: "System" },
+        { ...status, active: true },
+        { ...status, coverageGaps: ["old string diagnostic"] },
+        { ...status, coverageGaps: [{ ...delivery, kind: "tailReceiptMissing" }] },
+      ]) {
+        invokeMock.mockResolvedValueOnce(reply);
+        await expect(stopEventLogTail(owner.requestId, owner.channel)).rejects.toThrow("evtx_stop_tail");
+      }
+    });
+
+    it("distinguishes an invalid Start reply from a native rejection with the same wording", async () => {
+      const message = "Command 'evtx_start_tail' returned an invalid response.";
+      invokeMock.mockResolvedValueOnce({ ...status, requestId: "another-tail" });
+      const malformed = await captureRejection(startEventLogTail(startArgs));
+      invokeMock.mockRejectedValueOnce(message);
+      const rejected = await captureRejection(startEventLogTail(startArgs));
+
+      expect(malformed).toHaveProperty("message", message);
+      expect(rejected).toHaveProperty("message", message);
+      expect(isInvalidEventLogTailResponse(malformed)).toBe(true);
+      expect(isInvalidEventLogTailResponse(rejected)).toBe(false);
+    });
+  });
+
   it.each([
     ["absent", {}],
     ["null", { eventRecordIdText: null }],
@@ -1589,6 +1703,34 @@ describe("event-log analysis diagnosis IPC boundary", () => {
         reason: "The provider description was unavailable.",
       },
     ]);
+  });
+
+  it("cuts before a qualified remote host rather than exposing part of it", async () => {
+    const remoteMachine = "Lab-[A].example";
+    const label = "LAB-[A].EXAMPLE";
+    const suffix = /…\[truncated:[0-9a-f]{16}\]$/u;
+    const limit = EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT;
+    const earlier = "Earlier refusal from " + label + "; ";
+    const retainedPrefix = earlier + "🙂".repeat(3);
+    const padding = "x".repeat(limit - 31 - 4 - 2 - new TextEncoder().encode(retainedPrefix).byteLength);
+    const prefix = retainedPrefix + padding + ": ";
+    const reason = prefix + label + ". " + "y".repeat(100);
+    const ordinary: EvtxCoverageGap = {
+      source: remoteMachine + "/Application", kind: "tailStart", reason,
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(makeValidDiagnosisSummary());
+
+    const distinctHost = { ...ordinary, remoteMachine, reason: prefix + label + ".different-network" + "y".repeat(100) };
+    await diagnoseEventLogAnalysisSession("analysis-session", [ordinary, { ...ordinary, remoteMachine }, distinctHost]);
+
+    const { coverageGaps } = vi.mocked(invoke).mock.calls[0][1] as { coverageGaps: EvtxCoverageGap[] };
+    expect(coverageGaps[0]?.reason.replace(suffix, "")).toBe(prefix + label.slice(0, 4));
+    expect(coverageGaps[1]).toMatchObject({
+      source: ordinary.source, remoteMachine, reason: prefix + coverageGaps[0]?.reason.match(suffix)?.[0],
+    });
+    expect(coverageGaps[1]?.reason).toContain(earlier);
+    expect(coverageGaps[2]?.reason.replace(suffix, "").endsWith(label.slice(0, 4))).toBe(true);
+    expect(new TextEncoder().encode(coverageGaps[1]?.reason).byteLength).toBeLessThanOrEqual(limit);
   });
 
   it("bounds oversized coverage fields and reports exact projection accounting", async () => {
