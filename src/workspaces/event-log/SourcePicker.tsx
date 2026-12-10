@@ -3,7 +3,7 @@ import { Button, Input, Spinner, tokens } from "@fluentui/react-components";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openEventLogSource, openEventLogSources } from "./open-event-log-source";
 import { getLogListMetrics } from "../../lib/log-accessibility";
-import { useEvtxStore } from "./evtx-store";
+import { normalizeRemoteEventLogMachine, useEvtxStore } from "./evtx-store";
 import { useUiStore } from "../../stores/ui-store";
 
 const EVTX_FILE_DIALOG_FILTERS = [
@@ -101,8 +101,9 @@ export function SourcePicker() {
     try {
       await enumerateRemoteChannels(remoteTarget);
       const completed = useEvtxStore.getState();
-      const normalizedTarget = remoteTarget.trim().replace(/^[/\\]+/, "");
+      const normalizedTarget = normalizeRemoteEventLogMachine(remoteTarget);
       if (
+        normalizedTarget !== null &&
         completed.remoteMachine === normalizedTarget &&
         completed.loadError === null
       ) {

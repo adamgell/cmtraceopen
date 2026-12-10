@@ -281,6 +281,12 @@ function tailSequenceReceipts(key: string): TailReceipts {
 
 type LiveCoverageSource = Pick<EvtxCoverageGap, "source" | "remoteMachine">;
 
+export function normalizeRemoteEventLogMachine(machine: string): string | null {
+  const unprefixed = machine.trim().replace(/^[/\\]+/, "");
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(unprefixed)) return null;
+  return unprefixed.trim() || null;
+}
+
 function liveCoverageSource(machine: string | null | undefined, channel: string): LiveCoverageSource {
   return machine ? { source: `${machine}/${channel}`, remoteMachine: machine } : { source: channel };
 }
@@ -1562,8 +1568,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       isLoading: false,
       loadError: null,
     });
-    const normalized = machine.trim().replace(/^[/\\]+/, "");
-    if (!normalized || /[\u0000-\u001f\u007f]/.test(normalized)) {
+    const normalized = normalizeRemoteEventLogMachine(machine);
+    if (normalized === null) {
       set({
         isLoading: false,
         loadError: "Enter a valid remote computer name.",

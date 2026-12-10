@@ -1914,13 +1914,16 @@ describe("remote event sources", () => {
     ]);
   });
 
-  it("rejects control characters before sending a remote machine name", async () => {
-    await useEvtxStore.getState().enumerateRemoteChannels("lab\0host");
+  it.each(["lab\0host", "\\\\\tlab-host", "\\\\\u0085lab-host", "\\\\  "])(
+    "rejects a control character or empty remote machine before IPC (%j)",
+    async (machine) => {
+      await useEvtxStore.getState().enumerateRemoteChannels(machine);
 
-    expect(invoke).not.toHaveBeenCalled();
-    expect(useEvtxStore.getState().remoteMachine).toBeNull();
-    expect(useEvtxStore.getState().loadError).toBe("Enter a valid remote computer name.");
-  });
+      expect(invoke).not.toHaveBeenCalled();
+      expect(useEvtxStore.getState().remoteMachine).toBeNull();
+      expect(useEvtxStore.getState().loadError).toBe("Enter a valid remote computer name.");
+    },
+  );
 
   it("clears local data before a failed remote source switch", async () => {
     useEvtxStore.setState({
