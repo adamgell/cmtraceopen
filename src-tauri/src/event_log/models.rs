@@ -26,6 +26,13 @@ pub enum EvtxCoverageGapKind {
     /// The operator stopped an in-flight live channel read. The records fetched before the stop
     /// are real and are shown; the rest of the channel was deliberately not read.
     Cancelled,
+    TailDelivery,
+    /// The frontend has not received a numbered delivery yet.
+    TailReceiptMissing,
+    /// The service is delivering events by polling because subscription is unavailable.
+    TailPollingFallback,
+    TailStart,
+    TailStop,
 }
 
 /// Native Windows API stage that could not produce a provider message.
@@ -71,6 +78,13 @@ pub struct EvtxCoverageGap {
     /// Requested live channel that the Event Log service could not read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread_channel: Option<String>,
+    /// A canonical decimal count preserves precision through JavaScript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesced_count: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_last_sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,11 +106,34 @@ impl EvtxCoverageGap {
             kind,
             reason: reason.into(),
             unread_channel: None,
+            coalesced_count: None,
+            tail_sequence: None,
+            tail_last_sequence: None,
             chunk_id: None,
             event_record_id: None,
             event_record_id_text: None,
             provider_message: None,
         }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn tail_diagnostics_summary(source: &str, count: u128) -> Self {
+        let mut gap = Self::new(
+            source,
+            EvtxCoverageGapKind::TailDiagnosticsCoalesced,
+            format!("{count} additional live tail diagnostics were coalesced"),
+        );
+        gap.coalesced_count = Some(count.to_string());
+        gap
+    }
+
+    pub(crate) fn tail_diagnostics_count(&self) -> Option<u128> {
+        if self.kind != EvtxCoverageGapKind::TailDiagnosticsCoalesced {
+            return None;
+        }
+        let text = self.coalesced_count.as_deref()?;
+        let count = text.parse::<u128>().ok()?;
+        (count > 0 && count.to_string() == text).then_some(count)
     }
 
     pub fn set_event_record_id(&mut self, event_record_id: u64) {
@@ -364,7 +401,7 @@ pub struct EvtxTailStatus {
     pub mode: EvtxLiveMode,
     pub active: bool,
     pub next_sequence: u64,
-    pub coverage_gaps: Vec<String>,
+    pub coverage_gaps: Vec<EvtxCoverageGap>,
 }
 
 /// Structured result for a destructive channel clear request.
@@ -394,7 +431,7 @@ pub struct EvtxTailBatch {
     pub sequence: u64,
     pub mode: EvtxLiveMode,
     pub records: Vec<EvtxRecord>,
-    pub coverage_gaps: Vec<String>,
+    pub coverage_gaps: Vec<EvtxCoverageGap>,
 }
 
 #[cfg(test)]

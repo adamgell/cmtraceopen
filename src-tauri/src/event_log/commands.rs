@@ -148,29 +148,15 @@ impl QueryAggregation {
         scan: super::live::ChannelScan,
     ) {
         // Record-conversion gaps also account for reads that produced no usable records.
-        let entirely_unread = scan.delivered == 0
-            && !scan.cancelled
-            && scan.gaps.iter().all(|gap| gap.read_failure_path.is_some());
+        let entirely_unread = scan.is_entirely_unread();
         self.parse_errors = self.parse_errors.saturating_add(scan.gaps.len() as u32);
         self.error_messages
             .extend(scan.gaps.iter().map(|gap| gap.message.clone()));
-        self.coverage_gaps.extend(scan.gaps.into_iter().map(|gap| {
-            let reason = gap
-                .message
-                .strip_prefix(&format!("{coverage_source}: "))
-                .unwrap_or(&gap.message)
-                .to_string();
-            let mut coverage = EvtxCoverageGap::new(coverage_source, gap.kind, reason);
-            if entirely_unread
-                && gap
-                    .read_failure_path
-                    .as_deref()
-                    .is_some_and(|path| path.eq_ignore_ascii_case(coverage_source))
-            {
-                coverage.unread_channel = Some(channel.to_string());
-            }
-            coverage
-        }));
+        self.coverage_gaps.extend(
+            scan.gaps
+                .iter()
+                .map(|gap| gap.to_coverage(coverage_source, channel, entirely_unread)),
+        );
         self.error_messages.extend(
             scan.provider_gaps
                 .iter()
@@ -669,12 +655,16 @@ pub async fn evtx_start_tail(
     {
         let _ = (filter, remote_machine, app, state);
         Ok(EvtxTailStatus {
+            coverage_gaps: vec![EvtxCoverageGap::new(
+                &channel,
+                EvtxCoverageGapKind::Unsupported,
+                "Live event log tails are only available on Windows.",
+            )],
             request_id,
             channel,
             mode: EvtxLiveMode::Unsupported,
             active: false,
             next_sequence: 0,
-            coverage_gaps: vec!["Live event log tails are only available on Windows.".to_string()],
         })
     }
 }
@@ -697,12 +687,16 @@ pub async fn evtx_stop_tail(request_id: String, channel: String) -> Result<EvtxT
     #[cfg(not(target_os = "windows"))]
     {
         Ok(EvtxTailStatus {
+            coverage_gaps: vec![EvtxCoverageGap::new(
+                &channel,
+                EvtxCoverageGapKind::Unsupported,
+                "Live event log tails are only available on Windows.",
+            )],
             request_id,
             channel,
             mode: EvtxLiveMode::Unsupported,
             active: false,
             next_sequence: 0,
-            coverage_gaps: vec!["Live event log tails are only available on Windows.".to_string()],
         })
     }
 }
@@ -1280,24 +1274,40 @@ pub(crate) fn validate_diagnosis_coverage_gaps(
         if gap.reason.trim().is_empty() {
             return Err("coverage reason must not be empty".to_string());
         }
+        if gap.kind == EvtxCoverageGapKind::TailPollingFallback {
+            return Err(
+                "successful live tail polling fallback is not a diagnosis coverage gap".to_string(),
+            );
+        }
         if gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced {
-            let count = gap
-                .reason
-                .strip_suffix(" additional live tail diagnostics were coalesced")
-                .filter(|value| {
-                    value
-                        .parse::<u128>()
-                        .is_ok_and(|count| count > 0 && count.to_string() == *value)
-                });
-            if count.is_none()
+            if gap.tail_diagnostics_count().is_none()
                 || gap.chunk_id.is_some()
                 || gap.event_record_id.is_some()
                 || gap.event_record_id_text.is_some()
                 || gap.provider_message.is_some()
                 || gap.unread_channel.is_some()
+                || gap.tail_sequence.is_some()
+                || gap.tail_last_sequence.is_some()
             {
                 return Err("live tail coverage summary must carry only a positive omission count for its source".to_string());
             }
+        } else if gap.coalesced_count.is_some() {
+            return Err("only live tail coverage summaries may carry omission counts".to_string());
+        }
+        let is_delivery = matches!(
+            gap.kind,
+            EvtxCoverageGapKind::TailDelivery | EvtxCoverageGapKind::TailReceiptMissing
+        );
+        if gap
+            .tail_sequence
+            .is_some_and(|sequence| !is_delivery || sequence > MAX_SAFE_EVENT_RECORD_ID)
+            || gap.tail_last_sequence.is_some_and(|last| {
+                last > MAX_SAFE_EVENT_RECORD_ID
+                    || gap.tail_sequence.is_none_or(|first| last <= first)
+            })
+            || (gap.kind == EvtxCoverageGapKind::TailReceiptMissing && gap.tail_sequence.is_none())
+        {
+            return Err("invalid live tail coverage sequence".to_string());
         }
         bounded_diagnosis_string(
             &gap.source,
@@ -1315,6 +1325,14 @@ pub(crate) fn validate_diagnosis_coverage_gaps(
             bounded_diagnosis_string(
                 unread_channel,
                 "coverage unread channel",
+                MAX_DIAGNOSIS_STRING_BYTES,
+                &mut total_bytes,
+            )?;
+        }
+        if let Some(coalesced_count) = gap.coalesced_count.as_deref() {
+            bounded_diagnosis_string(
+                coalesced_count,
+                "coverage coalesced count",
                 MAX_DIAGNOSIS_STRING_BYTES,
                 &mut total_bytes,
             )?;
@@ -1415,18 +1433,17 @@ pub(crate) fn diagnosis_finding_for_gap(
         .event_record_id_text
         .clone()
         .or_else(|| gap.event_record_id.map(|value| value.to_string()));
+    let reason = gap
+        .tail_diagnostics_count()
+        .map(|count| format!("{count} additional live tail diagnostics were coalesced"))
+        .unwrap_or(gap.reason);
     let detail = match (gap.chunk_id, event_record_id) {
         (Some(chunk_id), Some(event_record_id)) => {
-            format!(
-                "{} (chunk {chunk_id}, event record {event_record_id})",
-                gap.reason
-            )
+            format!("{reason} (chunk {chunk_id}, event record {event_record_id})")
         }
-        (Some(chunk_id), None) => format!("{} (chunk {chunk_id})", gap.reason),
-        (None, Some(event_record_id)) => {
-            format!("{} (event record {event_record_id})", gap.reason)
-        }
-        (None, None) => gap.reason,
+        (Some(chunk_id), None) => format!("{reason} (chunk {chunk_id})"),
+        (None, Some(event_record_id)) => format!("{reason} (event record {event_record_id})"),
+        (None, None) => reason,
     };
     let mut finding = cmtraceopen_parser::diagnosis::finding_for_coverage(
         gap.source,
@@ -1520,8 +1537,11 @@ pub(crate) fn diagnosis_coverage_state(
     kind: EvtxCoverageGapKind,
 ) -> cmtraceopen_parser::diagnosis::CoverageState {
     match kind {
-        EvtxCoverageGapKind::Unsupported => {
+        EvtxCoverageGapKind::Unsupported | EvtxCoverageGapKind::TailStart => {
             cmtraceopen_parser::diagnosis::CoverageState::Unsupported
+        }
+        EvtxCoverageGapKind::TailPollingFallback => {
+            cmtraceopen_parser::diagnosis::CoverageState::Covered
         }
         EvtxCoverageGapKind::AccessDenied => {
             cmtraceopen_parser::diagnosis::CoverageState::AccessDenied
@@ -1531,7 +1551,9 @@ pub(crate) fn diagnosis_coverage_state(
         }
         EvtxCoverageGapKind::LimitReached
         | EvtxCoverageGapKind::Limit
-        | EvtxCoverageGapKind::TailDiagnosticsCoalesced => {
+        | EvtxCoverageGapKind::TailDiagnosticsCoalesced
+        | EvtxCoverageGapKind::TailDelivery
+        | EvtxCoverageGapKind::TailReceiptMissing => {
             cmtraceopen_parser::diagnosis::CoverageState::Capped
         }
         EvtxCoverageGapKind::InvalidPattern => {
@@ -1540,7 +1562,10 @@ pub(crate) fn diagnosis_coverage_state(
         EvtxCoverageGapKind::File
         | EvtxCoverageGapKind::Chunk
         | EvtxCoverageGapKind::Record
-        | EvtxCoverageGapKind::Xml => cmtraceopen_parser::diagnosis::CoverageState::ParseFailed,
+        | EvtxCoverageGapKind::Xml
+        | EvtxCoverageGapKind::TailStop => {
+            cmtraceopen_parser::diagnosis::CoverageState::ParseFailed
+        }
         EvtxCoverageGapKind::Provider => {
             cmtraceopen_parser::diagnosis::CoverageState::ProviderDescriptionUnavailable
         }
@@ -2012,6 +2037,7 @@ mod tests {
             read_failure_path: Some("Security".to_string()),
             message: "Security: stopped after 3 events, the channel could not be read further"
                 .to_string(),
+            coalesced_count: 0,
         };
         let unparsable = super::super::live::ScanGap::record(
             "Application: 1 events could not be read and are missing from this view".to_string(),
@@ -2157,6 +2183,50 @@ mod tests {
             cmtraceopen_parser::diagnosis::CoverageState::Capped
         );
     }
+    #[test]
+    fn diagnosis_validates_typed_tail_metadata() {
+        let mut summary =
+            super::EvtxCoverageGap::tail_diagnostics_summary("fixture/Security", u128::MAX);
+        summary.reason = "Localized display text".to_string();
+        super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&summary))
+            .expect("an exact u128 count is independent of display wording");
+
+        for invalid in [
+            None,
+            Some("0"),
+            Some("01"),
+            Some("340282366920938463463374607431768211456"),
+        ] {
+            let mut invalid_summary = summary.clone();
+            invalid_summary.coalesced_count = invalid.map(str::to_string);
+            assert!(super::validate_diagnosis_coverage_gaps(&[invalid_summary]).is_err());
+        }
+
+        let mut ordinary = summary.clone();
+        ordinary.kind = super::EvtxCoverageGapKind::Record;
+        assert!(super::validate_diagnosis_coverage_gaps(&[ordinary]).is_err());
+
+        let mut missing = super::EvtxCoverageGap::new(
+            "fixture/Security",
+            super::EvtxCoverageGapKind::TailReceiptMissing,
+            "Live tail batches 4–6 were not received",
+        );
+        assert!(super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&missing)).is_err());
+        missing.tail_sequence = Some(4);
+        missing.tail_last_sequence = Some(6);
+        super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&missing))
+            .expect("a structured inferred receipt range is valid Diagnosis input");
+        missing.tail_last_sequence = Some(super::MAX_SAFE_EVENT_RECORD_ID + 1);
+        assert!(super::validate_diagnosis_coverage_gaps(&[missing]).is_err());
+
+        let fallback = super::EvtxCoverageGap::new(
+            "fixture/Security",
+            super::EvtxCoverageGapKind::TailPollingFallback,
+            "polling is active",
+        );
+        assert!(super::validate_diagnosis_coverage_gaps(&[fallback]).is_err());
+    }
+
     #[test]
     fn diagnosis_rejects_empty_and_whitespace_coverage_identity_fields() {
         for (source, reason, field) in [
