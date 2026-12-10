@@ -2,6 +2,7 @@ import { create } from "zustand";
 import {
   assertParseResultShape,
   formatCoverageGap,
+  isTailOmissionSummary,
   mergeCoverageGaps,
   mergeStructuredCoverageGaps,
   mergeTailCoverageDelivery,
@@ -334,9 +335,25 @@ function isInferredTailGap(gap: EvtxCoverageGap, source: LiveCoverageSource): bo
   return gap.kind === "tailReceiptMissing" && matchesLiveCoverageSource(gap, source);
 }
 
-function isSequenceTailCoverage(gap: EvtxCoverageGap): boolean {
-  return gap.kind === "tailReceiptMissing" ||
-    (gap.kind === "tailDelivery" && gap.tailSequence !== undefined);
+function isTailDeliveryLoss(gap: EvtxCoverageGap): boolean {
+  return gap.kind === "tailReceiptMissing" || gap.kind === "tailDelivery";
+}
+
+/** Retire the sequence space while keeping evidence for rows that are still loaded. */
+function carryLoadedTailCoverage(
+  state: Pick<EvtxState, "remoteMachine" | "loadedChannels" | "coverageDetails" | "tailCoverageGaps">,
+): Pick<EvtxState, "coverageDetails" | "tailCoverageGaps"> {
+  const remoteMachine = state.remoteMachine;
+  const loadedSources = new Set(
+    [...state.loadedChannels].map((channel) => liveCoverageSource(remoteMachine, channel).source),
+  );
+  const retained = state.tailCoverageGaps.filter(
+    (gap) => gap.remoteMachine === (remoteMachine ?? undefined) && loadedSources.has(gap.source),
+  );
+  return {
+    coverageDetails: mergeStructuredCoverageGaps(state.coverageDetails, retained.filter(isTailDeliveryLoss)),
+    tailCoverageGaps: retained.filter(isTailOmissionSummary),
+  };
 }
 
 function reportedTailRanges(
@@ -622,7 +639,7 @@ function retryPendingTailStops(): void {
   }
 }
 
-function beginRequest(): string {
+function beginRequest({ preserveLoadedTailCoverage = false }: { preserveLoadedTailCoverage?: boolean } = {}): string {
   const cleanupRequests = new Map<string, Set<string>>();
   for (const [requestId, channels] of pendingTailStops) {
     cleanupRequests.set(requestId, new Set(channels));
@@ -654,7 +671,9 @@ function beginRequest(): string {
     tailMode: null,
     tailRequestId: null,
     tailChannels: new Set<string>(),
-    tailCoverageGaps: [],
+    ...(preserveLoadedTailCoverage
+      ? carryLoadedTailCoverage(useEvtxStore.getState())
+      : { tailCoverageGaps: [] }),
   });
   for (const [requestId, channels] of cleanupRequests) {
     for (const channel of channels) observeStaleTailStop(requestId, channel);
@@ -978,7 +997,7 @@ function coverageDetailBelongsToChannel(
   channel: string,
   remoteMachine: string | null,
 ): boolean {
-  if (remoteMachine !== null || detail.remoteMachine !== undefined || isSequenceTailCoverage(detail)) {
+  if (remoteMachine !== null || detail.remoteMachine !== undefined || isTailDeliveryLoss(detail)) {
     return matchesLiveCoverageSource(detail, liveCoverageSource(remoteMachine, channel));
   }
   return coverageBelongsToChannel(detail.source, channel, null);
@@ -1482,7 +1501,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
 
   queryChannels: async (channels, maxEvents) => {
     const generation = get().loadGeneration + 1;
-    const requestId = beginRequest();
+    const requestId = beginRequest({ preserveLoadedTailCoverage: true });
     captureSelectedRecord(get().records, get().selectedRecordId);
     set({
       isLoading: true,
@@ -1494,7 +1513,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       tailMode: null,
       tailRequestId: null,
       tailChannels: new Set<string>(),
-      tailCoverageGaps: [],
     });
     const remoteMachine = get().remoteMachine;
     const filterSnapshot = snapshotFilterInputs(
@@ -1599,6 +1617,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     // repeatedly restart its external-store subscribers and eventually trip its maximum-update
     // guard when "All channels" was used.
     const processedChannelNames = [...processedChannels];
+    const processedLiveSources = processedChannelNames.map((channel) => liveCoverageSource(remoteMachine, channel));
     clearVisibleRequestPublication(requestId);
     set((state) => {
       const merged = mergeRecordsPreservingSelection(
@@ -1635,6 +1654,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
               )
           ),
           reportedDetails
+        ),
+        tailCoverageGaps: state.tailCoverageGaps.filter(
+          (gap) => !processedLiveSources.some((source) => matchesLiveCoverageSource(gap, source)),
         ),
         isLoading: false,
         loadError,
@@ -1844,8 +1866,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (state.sourceMode !== "live") return [];
     const channels = [...state.loadedChannels];
     if (channels.length === 0) return [];
+    const remoteMachine = state.remoteMachine;
     tailStopGapOwners.clear();
-    set({ tailCoverageGaps: [] });
+    set(carryLoadedTailCoverage(state));
 
     const sourceRequestId = activeRequestId;
     const filterSnapshot = snapshotFilterInputs(
@@ -1857,7 +1880,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     retryPendingTailStops();
 
     const requestId = `event-log-tail-${++tailGeneration}`;
-    const remoteMachine = state.remoteMachine;
     tailMachines.set(requestId, remoteMachine);
     activeTailRequestId = requestId;
     activeTailSourceRequestId = sourceRequestId;
@@ -2162,10 +2184,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         wasTailing &&
         canMutateCurrentTail
       ) {
-        // Previously reported sequences belong to the stopped watch. Keep that evidence
-        // alongside its retained rows while the replacement starts its own sequence space.
+        // Delivery losses belong to the stopped watch and its retained rows. The replacement
+        // starts its own sequence space and can only repair receipts in that space.
         const source = liveCoverageSource(state.remoteMachine, channel);
-        const historical = (gap: EvtxCoverageGap) => matchesLiveCoverageSource(gap, source) && isSequenceTailCoverage(gap);
+        const historical = (gap: EvtxCoverageGap) => matchesLiveCoverageSource(gap, source) && isTailDeliveryLoss(gap);
         set((current) => ({
           coverageDetails: mergeStructuredCoverageGaps(
             current.coverageDetails, current.tailCoverageGaps.filter(historical),
@@ -2670,9 +2692,11 @@ function reconcileStreamedResult(
   source: LiveCoverageSource,
   cappedAt?: number
 ): StreamReconciliation {
-  const context = source.source;
   const checked = assertParseResultShape(result);
   checked.coverageGaps = tagLiveCoverageGaps(checked.coverageGaps, source);
+  const addReadLimit = (reason: string) => {
+    checked.coverageGaps.push({ ...source, kind: "limitReached", reason });
+  };
   const streamed = drainStreamedRecords(channel, requestId);
   const appended =
     result.records.length === 0
@@ -2681,11 +2705,8 @@ function reconcileStreamedResult(
           deduplicateProducerless: true,
         });
   const records = appended.records;
-  const gaps = [...checked.errorMessages, ...checked.coverageGaps.map(formatCoverageGap)];
   if (streamed.missingSequences.length > 0) {
-    gaps.push(
-      `${context}: ${streamed.missingSequences.length} batches of events were not received`
-    );
+    addReadLimit(`${streamed.missingSequences.length} batches of events were not received`);
   }
   const pending = pendingFor(channel, requestId);
   const expectedRaw =
@@ -2703,13 +2724,13 @@ function reconcileStreamedResult(
       : Math.max(records.length, expectedRaw - duplicateRecordCount);
   const recordShortfall = expected !== null && records.length < expected;
   if (recordShortfall) {
-    gaps.push(`${context}: ${expected - records.length} of ${expected} events did not reach the view`);
+    addReadLimit(`${expected - records.length} of ${expected} events did not reach the view`);
   }
   if (cappedAt !== undefined && records.length >= cappedAt) {
     // A channel that came back at the bound may hold more, and this side cannot tell: the read
     // stopped at the bound rather than counting the channel. Saying what was not read is the
     // difference between a partial view and a view that claims to be whole.
-    gaps.push(`${context}: newest ${cappedAt} events shown (the channel may hold more)`);
+    addReadLimit(`newest ${cappedAt} events shown (the channel may hold more)`);
   }
   return {
     checked,
@@ -2717,7 +2738,7 @@ function reconcileStreamedResult(
     records,
     missingSequences: streamed.missingSequences,
     recordShortfall,
-    gaps,
+    gaps: [...checked.errorMessages, ...checked.coverageGaps.map(formatCoverageGap)],
   };
 }
 

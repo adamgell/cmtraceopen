@@ -290,29 +290,6 @@ export function mergeTailCoverageDelivery(
   return mergeStructuredCoverageGaps(retained, [...details, ...summaries]);
 }
 
-function legacyGapKind(reason: string): EvtxCoverageGapKind {
-  const lower = reason.toLowerCase();
-  if (/(access denied|permission denied|\bdenied\b)/.test(lower)) return "accessDenied";
-  if (/(empty|no events?|no records?)/.test(lower)) return "empty";
-  if (/(malformed|invalid)/.test(lower)) return "invalidPattern";
-  if (/(unavailable|unsupported)/.test(lower)) return "unsupported";
-  if (
-    /\breader\s+stopped\s+at\s+\d[\d,]*\s+events?\b[\s,;:()-]*the\s+source\s+may\s+contain\s+more\b/.test(
-      lower
-    ) ||
-    /\bstopped\s+after\s+\d[\d,]*\s+events?\b[\s,;:()-]*the\s+channel\s+could\s+not\s+be\s+read\s+further\b/.test(
-      lower
-    ) ||
-    /(shortfall|not reached|not received|not delivered|delivery|limit|capped|truncat|maximum)/.test(
-      lower
-    )
-  ) {
-    return "limitReached";
-  }
-  if (/(missing|does not exist|not found)/.test(lower)) return "missing";
-  return "record";
-}
-
 function legacyCoverageGap(value: string, fallbackSource: string): EvtxCoverageGap {
   const message = value.trim();
   const separator = message.indexOf(": ");
@@ -320,7 +297,7 @@ function legacyCoverageGap(value: string, fallbackSource: string): EvtxCoverageG
   const reason = separator > 0 ? message.slice(separator + 2) : message;
   return {
     source: source || fallbackSource,
-    kind: legacyGapKind(reason),
+    kind: "record",
     reason,
   };
 }

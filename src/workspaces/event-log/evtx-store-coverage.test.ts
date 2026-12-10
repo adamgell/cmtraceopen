@@ -597,6 +597,11 @@ describe("live batch delivery through initial and refresh loads", () => {
     expect(useEvtxStore.getState().coverageGaps).toContain(
       "Application: 1 of 2 events did not reach the view"
     );
+    expect(useEvtxStore.getState().coverageDetails).toContainEqual({
+      source: "Application",
+      kind: "limitReached",
+      reason: "1 of 2 events did not reach the view",
+    });
   });
   it("keeps streamed records while reporting enumeration parse gaps", async () => {
     invoke.mockImplementation(async (name: string) => {
