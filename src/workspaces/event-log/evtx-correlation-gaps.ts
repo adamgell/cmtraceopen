@@ -24,6 +24,8 @@
  * - `"event-record-identity"`, for records with a malformed EventRecordID, which the engine
  *   strips of every identity field so they are never correlated (analysis_session.rs:444-451,
  *   :830-845);
+ * - `"timeline-record-id-collision"`, when reused EventRecordIDs were excluded as
+ *   exact evidence without naming a single affected origin.
  * - `"timeline-item-projection"` and `"timeline-message-projection"`, for list-view compaction.
  *   They are about display, not correlation (timeline.rs:25-26).
  *
@@ -33,7 +35,7 @@
 import type { TimelineCoverageGap } from "./unified-timeline";
 
 /**
- * Sources of gaps about the whole correlation, not one origin. Each means origins went
+ * Sources of gaps about the whole correlation, not one origin. Each means evidence went
  * uncorrelated. evtx-correlation-gaps-engine.test.ts reads the engine's Rust source, so a source
  * the engine adds fails there until it is classified here.
  */
@@ -42,6 +44,7 @@ export const GLOBAL_CORRELATION_GAP_SOURCES: ReadonlySet<string> = new Set([
   "timeline-correlation-projection",
   "timeline-transport-projection",
   "event-record-identity",
+  "timeline-record-id-collision",
 ]);
 
 /** Sources of gaps about list-view compaction. They say nothing about correlation. */
@@ -56,7 +59,7 @@ export interface CorrelationGaps {
    * about display. Each makes its origin's records unknown once the origin is found.
    */
   originIds: ReadonlySet<string>;
-  /** A gap about the whole correlation exists (a limit or a truncation): some origins were never correlated. */
+  /** A gap cannot be attributed to one origin: some correlation evidence was not considered. */
   global: boolean;
   /**
    * The bounded source list is missing, incomplete, or inconsistent. A missing source

@@ -19,8 +19,8 @@
  * Only the code above each file's `#[cfg(test)] mod` is read, so test fixtures never count.
  *
  * What the scan does not prove, as text-scan limits:
- * - the per-origin expressions below are pinned by name, not followed; their file:line pins say
- *   where the engine computes the origin id;
+ * - direct per-origin expressions are pinned by name; indirect sources also pin their producers
+ *   below so a global source cannot pass as an origin;
  * - a construction written reason-first (`{ reason, source }`) is not matched;
  * - production code placed after a file's first `#[cfg(test)] mod` is cut;
  * - a gap built in a file other than the three above is not scanned (a grep of src-tauri and
@@ -29,7 +29,7 @@
  *   a tuple fails the lookup; one used some other way is not seen;
  * - the gap sets are followed by name. What the last test checks is that every `insert` into them
  *   is one of the scanned `insert((` tuples (a tuple built first and inserted whole fails), that
- *   the only `extend` is the one pinned form, that no other method is called, and that exactly one
+ *   only the two pinned `extend` calls can supply sources, that no other method is called, and exactly one
  *   shorthand `{ source, reason }` construction turns the pairs into gaps. It does not see an
  *   iterator chain built from `into_iter()` into a new set.
  */
@@ -41,6 +41,7 @@ import {
   DISPLAY_GAP_SOURCES,
   GLOBAL_CORRELATION_GAP_SOURCES,
   classifyCoverageGaps,
+  gapsClearCompleteness,
 } from "./evtx-correlation-gaps";
 
 const ENGINE_FILES = {
@@ -74,14 +75,13 @@ const DIAGNOSIS_ONLY_CONSTANTS = [
  *   below (per-origin ids and the fixed truncation source) and from the observations' own gaps
  *   (the constructions above). Its contents are checked at their inserts, not here.
  */
-const PER_ORIGIN_EXPRESSIONS = ["stable_id.clone()", "origin_id", "left.clone()", "source"];
+const PINNED_CONSTRUCTION_SOURCES = ["stable_id.clone()", "origin_id", "left.clone()", "source"];
 
 /**
  * First elements of the reducer's `.insert((source, reason))` calls that are ORIGIN IDS. Each is
  * pinned by name; the fixed ones are named constants and are classified instead.
- * - `id.clone()` and `id`: unified_timeline/mod.rs:797, :805, :814, :856, :872, :880, :918, where
- *   `id` iterates the member origin ids of an identity group that hit the member limit or the
- *   relation budget;
+ * - `id.clone()` and `id` iterate the member origin ids of an exact or secondary identity group
+ *   that hit the member limit or relation budget;
  * - `observation.origin_id.clone()`: mod.rs:1106 (machine identity unavailable) and :1114
  *   (secondary identity only).
  * The fixed source the tuples carry is CORRELATION_GAP_TRUNCATION_SOURCE, at :996 and :1072.
@@ -89,7 +89,11 @@ const PER_ORIGIN_EXPRESSIONS = ["stable_id.clone()", "origin_id", "left.clone()"
 const PER_ORIGIN_TUPLE_SOURCES = ["id.clone()", "id", "observation.origin_id.clone()"];
 
 /** The one way an observation's own gaps enter `gap_set` (mod.rs:1094-1100); see the extend pin. */
-const PINNED_EXTEND = /gap_set\s*\.extend\(\s*observation\s*\.coverage_gaps\s*\.iter\(\)\s*\.cloned\(\)\s*\.map\(\|gap\|\s*\(gap\.source,\s*gap\.reason\)\)\s*,?\s*\)/g;
+const PINNED_OBSERVATION_EXTEND = /gap_set\s*\.extend\(\s*observation\s*\.coverage_gaps\s*\.iter\(\)\s*\.cloned\(\)\s*\.map\(\|gap\|\s*\(gap\.source,\s*gap\.reason\)\)\s*,?\s*\)/g;
+const PINNED_OMITTED_PEER_EXTEND = /gap_set\s*\.extend\(\s*origins_with_omitted_peers\s*\.into_iter\(\)\s*\.map\(\|id\|\s*\(id\.to_string\(\),\s*CORRELATION_INPUT_PEER_REASON\.to_string\(\)\)\)\s*,?\s*\)/g;
+const PINNED_REUSE_INSERT = /let gap = event_record_reuse_gap\(\);\s*gap_set\.insert\(\(gap\.source, gap\.reason\)\)/g;
+const PINNED_SKIPPED_PARTNER_GAP = /skipped_partner\.map\(\|\(source, reason\)\| TimelineCoverageGap \{\s*source: source\.to_string\(\),\s*reason: reason\.to_string\(\),\s*\}\)/g;
+const RECORD_REUSE_SOURCE = "timeline-record-id-collision";
 /** What the reducer may do with its two gap sets: feed them, count them, and read them out. */
 const GAP_SET_METHODS = ["insert", "extend", "len", "into_iter"];
 
@@ -166,9 +170,9 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
     ...constructions.map(({ file, expression }) => ({ file, expression, path: "construction" as const })),
     ...tuples.map(({ file, expression }) => ({ file, expression, path: "insert" as const })),
   ];
-  const PINNED_ORIGIN_EXPRESSIONS = {
-    construction: PER_ORIGIN_EXPRESSIONS,
-    insert: PER_ORIGIN_TUPLE_SOURCES,
+  const pinnedSourceExpressions = {
+    construction: [...PINNED_CONSTRUCTION_SOURCES, "source.to_string()"],
+    insert: [...PER_ORIGIN_TUPLE_SOURCES, "gap.source"],
   };
 
   it("finds the engine's source constants and gap constructions, so the scan is not vacuous", () => {
@@ -186,11 +190,13 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
     expect(constructions.map((entry) => entry.file)).toEqual(
       expect.arrayContaining(Object.keys(ENGINE_FILES)),
     );
-    // Seven group-member inserts, two truncation inserts, two per-observation inserts.
-    expect(tuples.length).toBeGreaterThanOrEqual(11);
-    expect(tuples.map((entry) => entry.expression)).toEqual(
-      expect.arrayContaining(["id.clone()", "CORRELATION_GAP_TRUNCATION_SOURCE.to_string()", "observation.origin_id.clone()"]),
-    );
+    // Four group-member sites, two truncations, two observation sites, and one fixed reuse gap.
+    expect(tuples.map((entry) => entry.expression).sort()).toEqual([
+      "id.clone()", "id.clone()", "id.clone()", "id",
+      "CORRELATION_GAP_TRUNCATION_SOURCE.to_string()",
+      "CORRELATION_GAP_TRUNCATION_SOURCE.to_string()",
+      "observation.origin_id.clone()", "observation.origin_id.clone()", "gap.source",
+    ].sort());
   });
 
   it("classifies every fixed source a timeline gap can carry as global or display, never as an origin", () => {
@@ -206,7 +212,7 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
         fixedSources.push(literal[1] ?? "");
       } else {
         expect(
-          PINNED_ORIGIN_EXPRESSIONS[path],
+          pinnedSourceExpressions[path],
           `${file}: a gap source of "${expression}" (${path}) is not classified. Pin it if it is an origin id, or give it a *_SOURCE constant and classify that.`,
         ).toContain(expression);
       }
@@ -228,8 +234,16 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
       "timeline-correlation-projection",
       "timeline-item-projection",
       "timeline-message-projection",
+      RECORD_REUSE_SOURCE,
       "timeline-transport-projection",
     ]);
+  });
+
+  it("withholds a no-link claim when record reuse quarantines exact evidence", () => {
+    const gaps = classifyCoverageGaps([{ source: RECORD_REUSE_SOURCE }], 1);
+    expect(gaps.originIds.size).toBe(0);
+    expect(gaps.previewCut).toBe(false);
+    expect(gapsClearCompleteness(gaps)).toBe(true);
   });
 
   it("lists exactly the fixed sources the engine writes, with nothing stale", () => {
@@ -281,6 +295,8 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
         fixed.push(constant?.value ?? "");
       } else if (literal !== null) {
         fixed.push(literal[1] ?? "");
+      } else if (expression === "gap.source") {
+        fixed.push(RECORD_REUSE_SOURCE);
       } else {
         expect(
           PER_ORIGIN_TUPLE_SOURCES,
@@ -296,18 +312,38 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
       ).toBe(0);
       expect(classified.global || DISPLAY_GAP_SOURCES.has(source), `"${source}" is neither global nor display`).toBe(true);
     }
-    expect([...new Set(fixed)]).toEqual(["correlation"]);
+    expect([...new Set(fixed)].sort()).toEqual(["correlation", RECORD_REUSE_SOURCE]);
   });
 
-  it("feeds the reducer's gap sets only by tuple insert and the one pinned extend", () => {
-    // Without this, a third way in (another extend, a merge) would add sources the scans above
-    // never see.
+  it("pins the sources of indirect reducer gaps", () => {
+    const code = productionCode(reducerSource);
+
+    // Record reuse is a fixed session-level gap. The reducer forwards the helper unchanged.
+    expect(code).toMatch(new RegExp(
+      `fn event_record_reuse_gap\\(\\) -> TimelineCoverageGap \\{\\s*TimelineCoverageGap \\{\\s*source: "${RECORD_REUSE_SOURCE}"\\.to_string\\(\\)`,
+    ));
+    expect([...code.matchAll(PINNED_REUSE_INSERT)]).toHaveLength(1);
+    expect(tuples.filter(({ expression }) => expression === "gap.source")).toHaveLength(1);
+
+    // An edge gap names a retained endpoint, not the omitted peer or a global marker.
+    const selection = /let skipped_partner = ([\s\S]+?);/.exec(code)?.[1]?.replace(/\s+/g, " ");
+    expect(selection).toContain("(left.as_str(), right.as_str()), (right.as_str(), left.as_str()),");
+    expect(selection).toContain(".map(|(_, reason)| (source, reason.as_str()))");
+    expect(selection).toContain("[left.as_str(), right.as_str()] .into_iter() .find(|source| origins_with_omitted_peers.contains(source)) .map(|source| (source, CORRELATION_INPUT_PEER_REASON))");
+    expect([...code.matchAll(PINNED_SKIPPED_PARTNER_GAP)]).toHaveLength(1);
+    expect(constructions.filter(({ expression }) => expression === "source.to_string()")).toHaveLength(1);
+
+    // The output gaps for omitted peers name retained exact-group members.
+    expect(code).toMatch(/exact_groups\.get_key_value\(&group_key\)[^{]*\{\s*if groups_with_omitted_peers\.insert\(group\) \{\s*origins_with_omitted_peers\.extend\(members\.iter\(\)\.map\(String::as_str\)\)/);
+  });
+
+  it("feeds the reducer gap sets only by tuple inserts and the two pinned extensions", () => {
     const code = productionCode(reducerSource);
     const methods = [...code.matchAll(GAP_SET_CALL)].map((match) => match[1] ?? "");
     expect(methods.filter((method) => !GAP_SET_METHODS.includes(method))).toEqual([]);
-    const extended = methods.filter((method) => method === "extend").length;
-    expect([...code.matchAll(PINNED_EXTEND)].length, "the observations' gaps no longer enter gap_set by the pinned extend").toBe(1);
-    expect(extended, "gap_set or fanout_gaps is extended some other way").toBe(1);
+    expect([...code.matchAll(PINNED_OBSERVATION_EXTEND)]).toHaveLength(1);
+    expect([...code.matchAll(PINNED_OMITTED_PEER_EXTEND)]).toHaveLength(1);
+    expect(methods.filter((method) => method === "extend"), "an unscanned gap set extension").toHaveLength(2);
     // Every insert is a tuple whose first element was classified above: one built first and
     // inserted whole (`insert(pair)`) is a source nothing has classified.
     expect(
@@ -322,15 +358,16 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
     ).toBe(1);
   });
 
-  it("pins the global and display sets against the engine's constants and its one literal", () => {
+  it("pins the global and display sets against the engine's constants and literals", () => {
     const byName = new Map(constants.map((entry) => [entry.name, entry.value]));
     expect([...GLOBAL_CORRELATION_GAP_SOURCES].sort()).toEqual(
       [
         byName.get("CORRELATION_GAP_TRUNCATION_SOURCE"),
         byName.get("TIMELINE_CORRELATION_PROJECTION_SOURCE"),
         byName.get("TIMELINE_TRANSPORT_PROJECTION_SOURCE"),
-        // Not a constant: the literal at analysis_session.rs:448.
+        // These two fixed sources are Rust literals, not *_SOURCE constants.
         "event-record-identity",
+        RECORD_REUSE_SOURCE,
       ].sort(),
     );
     expect([...DISPLAY_GAP_SOURCES].sort()).toEqual(

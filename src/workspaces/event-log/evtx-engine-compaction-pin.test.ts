@@ -8,9 +8,8 @@
  * - timeline.rs: `MAX_TIMELINE_IDENTITY_TEXT_BYTES`, `compact_text_digest` (the two FNV lanes and
  *   their constants), `compact_timeline_text` (the suffix format, the prefix budget, the cut back
  *   to a character boundary), `normalized_provenance` (the placeholder words), which fields
- *   `compact_timeline_origin` compacts, that `origin_of` normalizes machine and component and copies
- *   the full source label, channel and provider, and that `push_event_record` compacts AFTER
- *   `origin_of`;
+ *   `compact_timeline_origin` compacts, the separate stable ID budget, and that `push_record`
+ *   builds the origin and assigns the analysis ordinal before it compacts the identity;
  * - analysis_session.rs: `MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES`, `display_text_digest` (the first
  *   lane), `compact_display_text`, which evidence fields `compact_evidence` compacts, and
  *   `sanitize_malformed_timeline_record` with the append branch that calls it for event records;
@@ -121,7 +120,7 @@ describe("timeline.rs: identity text compaction", () => {
     );
   });
 
-  it("compacts the source label, channel and provider of an event origin, and the file and source of a log origin, at the identity limit", () => {
+  it("compacts event and log origin text and reserves room in the stable ID for an occurrence suffix", () => {
     const text = squash(itemText(timelineSource, "fn compact_timeline_origin("));
     expect(text).toContain(
       squash(`for value in [file, source] {
@@ -129,13 +128,30 @@ describe("timeline.rs: identity text compaction", () => {
                     compact_timeline_text(value, MAX_TIMELINE_IDENTITY_TEXT_BYTES);`),
     );
     expect(text).toContain(
-      squash(`for value in [stable_id, source, channel, provider] {
+      squash(`changed |= compact_event_stable_id(stable_id);
+            for value in [source, channel, provider] {
                 let (compacted, value_changed) =
                     compact_timeline_text(value, MAX_TIMELINE_IDENTITY_TEXT_BYTES);`),
     );
   });
 
-  it("compacts a machine and a component, as optional text at the same limit", () => {
+  it("compacts stable IDs at their own budget and optional identity fields at the text limit", () => {
+    expect(squash(itemText(timelineSource, "fn compact_event_stable_id("))).toBe(
+      squash(`fn compact_event_stable_id(stable_id: &mut String) -> bool {
+        // Leave room for an occurrence suffix without changing the existing base on append.
+        let limit = if event_origin_base_id(stable_id) == stable_id {
+            MAX_TIMELINE_IDENTITY_TEXT_BYTES.saturating_sub(32)
+        } else {
+            MAX_TIMELINE_IDENTITY_TEXT_BYTES
+        };
+        if stable_id.len() <= limit {
+            return false;
+        }
+        *stable_id = compact_timeline_text(stable_id, limit).0;
+        true
+      }`),
+    );
+
     const text = squash(itemText(timelineSource, "fn compact_timeline_origin("));
     expect(text).toContain("changed|=compact_optional_timeline_text(component);");
     expect(text).toContain("changed|=compact_optional_timeline_text(machine);");
@@ -182,12 +198,21 @@ describe("timeline.rs: identity text compaction", () => {
     expect(text).toContain("provider:record.provider.clone()");
   });
 
-  it("compacts an event origin after origin_of has normalized it, not before", () => {
-    const text = squash(itemText(timelineSource, "pub(crate) fn push_event_record("));
-    expect(text.indexOf(squash("let mut origin = origin_of(record, 0);"))).toBeGreaterThanOrEqual(0);
-    expect(text.indexOf(squash("let mut origin = origin_of(record, 0);"))).toBeLessThan(
-      text.indexOf(squash("compact_timeline_origin(&mut origin)")),
+  it("builds the origin and assigns its append ordinal before compacting it", () => {
+    expect(squash(itemText(timelineSource, "pub(crate) fn push_analysis_record("))).toContain(
+      "self.push_record(record,Some(self.events.len()));",
     );
+    expect(squash(itemText(timelineSource, "pub(crate) fn push_event_record("))).toContain(
+      "self.push_record(record,None);",
+    );
+    const text = squash(itemText(timelineSource, "fn push_record("));
+    const build = text.indexOf(squash("let mut origin = origin_of(record, 0);"));
+    expect(build).toBeGreaterThanOrEqual(0);
+    const ordinal = text.indexOf(squash("*input_ordinal = ordinal;"));
+    expect(ordinal).toBeGreaterThan(build);
+    const compact = text.indexOf(squash("compact_timeline_origin(&mut origin)"));
+    expect(compact).toBeGreaterThan(ordinal);
+    expect(text.indexOf(squash("from_event_with_timestamp(record, origin, parsed_timestamp)"))).toBeGreaterThan(compact);
   });
 });
 
@@ -268,18 +293,20 @@ describe("analysis_session.rs: diagnosis display compaction and the malformed-id
     );
   });
 
-  it("applies the rewrite to event records only, before the timeline origin is built", () => {
-    const text = squash(itemText(analysisSessionSource, "fn append_inputs("));
-    const branch = text.indexOf(squash("if matches!(record.origin_kind, EvtxOriginKind::Event) {"));
-    expect(branch).toBeGreaterThanOrEqual(0);
-    const malformed = text.indexOf(
-      squash("if let DiagnosisRecordIdentity::Malformed { detail } = &identity {"),
-      branch,
+  it("pushes the rewritten event once and skips diagnosis for its refused identity", () => {
+    const append = itemText(analysisSessionSource, "fn append_inputs(");
+    const eventBranch = itemText(append, "if matches!(record.origin_kind, EvtxOriginKind::Event) {");
+    expect(squash(eventBranch)).toContain(
+      squash(`if let DiagnosisRecordIdentity::Malformed { detail } = &identity {
+        *self.identity_gap_counts.entry(detail.clone()).or_default() += 1;
+        sanitize_malformed_timeline_record(&mut record);
+        self.builder
+            .as_mut()
+            .expect("active builder checked above")
+            .push_analysis_record(&record);
+        continue;
+      }`),
     );
-    expect(malformed).toBeGreaterThan(branch);
-    const rewrite = text.indexOf(squash("sanitize_malformed_timeline_record(&mut record);"), malformed);
-    expect(rewrite).toBeGreaterThan(malformed);
-    expect(text.indexOf(squash(".push_event_record(&record);"), rewrite)).toBeGreaterThan(rewrite);
   });
 });
 

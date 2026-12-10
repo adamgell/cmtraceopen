@@ -44,6 +44,7 @@ describe("classifyCoverageGaps", () => {
       "correlation",
       "timeline-transport-projection",
       "event-record-identity",
+      "timeline-record-id-collision",
     ]) {
       const classified = classifyCoverageGaps([{ source, reason: "anything" }], 1);
       expect(classified.global, source).toBe(true);
@@ -54,6 +55,7 @@ describe("classifyCoverageGaps", () => {
       "correlation",
       "event-record-identity",
       "timeline-correlation-projection",
+      "timeline-record-id-collision",
       "timeline-transport-projection",
     ]);
   });
