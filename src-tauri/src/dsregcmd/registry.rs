@@ -259,6 +259,11 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
     let content = read_registry_export(&path)?;
     if !reg_key_headers(&content)
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
+        || content.lines().any(|line| {
+            let line = line.trim();
+            line.strip_prefix('[')
+                .is_some_and(|key| !line.ends_with(']') && enrollment_child_key(key).is_some())
+        })
     {
         return None;
     }
@@ -289,6 +294,28 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
         }
     }
 
+    // A malformed value is evidence that the state could not be read.
+    // Collect it before the generic snapshot parser discards invalid values.
+    let mut states = HashMap::new();
+    for (key_path, name, value) in reg_named_values(&content) {
+        if !name.eq_ignore_ascii_case("EnrollmentState") {
+            continue;
+        }
+        let Some((first_level_key, _, guid)) = enrollment_key_of(key_path) else {
+            continue;
+        };
+        if first_level_key.len() != key_path.len() {
+            continue;
+        }
+        let vote = parse_registry_value(value)
+            .as_ref()
+            .and_then(registry_dword);
+        let current = states.entry(guid.to_ascii_lowercase()).or_insert(vote);
+        if *current != vote {
+            *current = None;
+        }
+    }
+
     let enrollments = guids
         .into_iter()
         .map(|(canonical, segment)| {
@@ -300,11 +327,7 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 guid: Some(segment.to_string()),
                 upn: agreed(values.iter().map(|v| extract_string_value(v, "UPN"))),
                 provider_id: agreed(values.iter().map(|v| extract_string_value(v, "ProviderID"))),
-                enrollment_state: agreed(
-                    values
-                        .iter()
-                        .map(|v| extract_dword_value(v, "EnrollmentState")),
-                ),
+                enrollment_state: states.get(&canonical).copied().flatten(),
             }
         })
         .collect::<Vec<_>>();
@@ -338,24 +361,31 @@ const ENROLLMENTS_ROOT_KEY: &str = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enr
 /// the segment as written, and its unbraced GUID. `None` for the root itself,
 /// a non-GUID child, or any key outside the root.
 fn enrollment_key_of(key_path: &str) -> Option<(&str, &str, &str)> {
-    let root_len = ENROLLMENTS_ROOT_KEY.len();
-    let below_root = key_path
-        .get(..root_len)
-        .filter(|root| root.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
-        .and_then(|_| key_path[root_len..].strip_prefix('\\'))?;
+    let below_root = enrollment_child_key(key_path)?;
     let segment = below_root.split('\\').next()?;
     let guid = unbraced_guid(segment)?;
-    Some((&key_path[..root_len + 1 + segment.len()], segment, guid))
+    let first_level_end = ENROLLMENTS_ROOT_KEY.len() + 1 + segment.len();
+    Some((&key_path[..first_level_end], segment, guid))
+}
+
+fn enrollment_child_key(key_path: &str) -> Option<&str> {
+    let root_len = ENROLLMENTS_ROOT_KEY.len();
+    key_path
+        .get(..root_len)
+        .filter(|root| root.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
+        .and_then(|_| key_path[root_len..].strip_prefix('\\'))
 }
 
 /// Every `[...]` key header of a `.reg` export, in file order, including keys
 /// that hold no named values (which `parse_reg_snapshot` leaves out).
 fn reg_key_headers(content: &str) -> impl Iterator<Item = &str> {
-    content.lines().filter_map(|line| {
-        let line = line.trim();
-        (line.starts_with('[') && line.ends_with(']') && line.len() >= 2)
-            .then(|| line[1..line.len() - 1].trim())
-    })
+    content
+        .lines()
+        .filter_map(|line| reg_key_header(line.trim()))
+}
+
+fn reg_key_header(line: &str) -> Option<&str> {
+    Some(line.strip_prefix('[')?.strip_suffix(']')?.trim())
 }
 
 fn extract_string_value(
@@ -371,7 +401,11 @@ fn extract_string_value(
 
 fn extract_dword_value(values: &HashMap<String, RegistryValue>, value_name: &str) -> Option<u32> {
     let key = value_name.to_ascii_lowercase();
-    values.get(&key).and_then(|v| match v {
+    values.get(&key).and_then(registry_dword)
+}
+
+fn registry_dword(value: &RegistryValue) -> Option<u32> {
+    match value {
         RegistryValue::Dword(d) => Some(*d),
         RegistryValue::String(s) => {
             let trimmed = s.trim();
@@ -381,7 +415,7 @@ fn extract_dword_value(values: &HashMap<String, RegistryValue>, value_name: &str
                 trimmed.parse().ok()
             }
         }
-    })
+    }
 }
 
 fn annotate_missing_policy_evidence(evidence: &mut DsregcmdWhfbPolicyEvidence) {
@@ -672,44 +706,34 @@ fn format_bool(value: bool) -> &'static str {
 
 fn parse_reg_snapshot(content: &str) -> RegistryKeyMap {
     let mut registry = HashMap::new();
-    let mut current_key: Option<String> = None;
-
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with(';') || line.starts_with("Windows Registry Editor") {
-            continue;
+    for (key_path, name, value) in reg_named_values(content) {
+        if let Some(value) = parse_registry_value(value) {
+            registry
+                .entry(key_path.to_string())
+                .or_insert_with(HashMap::new)
+                .insert(name.to_ascii_lowercase(), value);
         }
-
-        if line.starts_with('[') && line.ends_with(']') {
-            current_key = Some(line[1..line.len() - 1].trim().to_string());
-            continue;
-        }
-
-        let Some(key_path) = current_key.as_ref() else {
-            continue;
-        };
-        let Some((value_name, value)) = parse_reg_value(line) else {
-            continue;
-        };
-
-        registry
-            .entry(key_path.clone())
-            .or_insert_with(HashMap::new)
-            .insert(value_name.to_ascii_lowercase(), value);
     }
 
     registry
 }
 
-fn parse_reg_value(line: &str) -> Option<(String, RegistryValue)> {
-    let (name, value) = line.split_once('=')?;
-    let normalized_name = name.trim().trim_matches('"');
-    if normalized_name.is_empty() || normalized_name == "@" {
-        return None;
-    }
-
-    let value = parse_registry_value(value.trim())?;
-    Some((normalized_name.to_string(), value))
+fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    let mut current_key = None;
+    content.lines().filter_map(move |line| {
+        let line = line.trim();
+        if line.starts_with('[') {
+            current_key = reg_key_header(line);
+            return None;
+        }
+        if line.starts_with(';') || line.starts_with("Windows Registry Editor") {
+            return None;
+        }
+        let key = current_key?;
+        let (name, value) = line.split_once('=')?;
+        let name = name.trim().trim_matches('"');
+        (!name.is_empty() && name != "@").then_some((key, name, value.trim()))
+    })
 }
 
 fn parse_registry_value(value: &str) -> Option<RegistryValue> {
@@ -866,6 +890,7 @@ mod tests {
     fn enrollments_export_root_without_guid_subkeys_is_zero() {
         for export in [
             export_with_root(""),
+            export_with_root("").trim_end().to_string(),
             export_with_root(
                 "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments\\Context]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments\\Status]\r\n",
             ),
@@ -874,6 +899,18 @@ mod tests {
             let evidence = collected(&export);
             assert_eq!(evidence.enrollment_count, 0);
             assert!(evidence.enrollments.is_empty());
+        }
+    }
+
+    #[test]
+    fn enrollments_export_unfinished_child_header_is_not_collected() {
+        for key in [
+            r"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB",
+            r"[hkey_local_machine\software\microsoft\enrollments\aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb",
+        ] {
+            let export = utf16le_export(&export_with_root(key));
+            let bundle = bundle_with_enrollments_export(&export);
+            assert_eq!(load_enrollment_evidence(bundle.path()), None, "{key}");
         }
     }
 
@@ -1012,6 +1049,24 @@ mod tests {
             let evidence = collected(&export_with_root(&body));
             assert_eq!(evidence.enrollment_count, 1, "{body}");
             assert_eq!(evidence.enrollments[0].enrollment_state, Some(1), "{body}");
+        }
+    }
+
+    #[test]
+    fn enrollments_export_malformed_duplicate_state_is_unknown() {
+        let known =
+            "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments\\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB]\r\n\"EnrollmentState\"=dword:00000001\r\n\"ProviderID\"=\"MS DM Server\"\r\n";
+        let malformed =
+            "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments\\{aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb}]\r\n\"EnrollmentState\"=dword:0000000G\r\n\"ProviderID\"=\"MS DM Server\"\r\n";
+        for body in [format!("{known}{malformed}"), format!("{malformed}{known}")] {
+            let evidence = collected(&export_with_root(&body));
+            assert_eq!(evidence.enrollment_count, 1, "{body}");
+            assert_eq!(evidence.enrollments[0].enrollment_state, None, "{body}");
+            assert_eq!(
+                evidence.enrollments[0].provider_id.as_deref(),
+                Some("MS DM Server"),
+                "{body}"
+            );
         }
     }
 

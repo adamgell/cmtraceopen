@@ -2106,8 +2106,8 @@ mod tests {
 
     /// Any listed task entry blocks the negative, even one that is not
     /// GUID-shaped (the capture never writes one, but a hand-made bundle can):
-    /// only absent or empty task evidence lets an empty registry read as "not
-    /// enrolled".
+    /// only a successfully observed empty list lets an empty registry read
+    /// as "not enrolled".
     #[test]
     fn mdm_enrollment_rule_registry_empty_task_list_with_any_entry_is_unknown() {
         for task_guids in [&["not-a-guid"][..], &["", "Schedule #1"]] {
@@ -2121,7 +2121,7 @@ mod tests {
         }
     }
 
-    /// Case (b): an empty task capture is absence, not a contradiction.
+    /// Case (b): a successful task query found no tasks.
     #[test]
     fn mdm_enrollment_rule_registry_empty_task_list_empty_is_not_enrolled() {
         for urls in [true, false] {
@@ -2135,32 +2135,16 @@ mod tests {
         }
     }
 
-    /// Case (c): no task evidence at all.
+    /// Case (c): missing task evidence leaves the enrollment state unknown.
     #[test]
-    fn mdm_enrollment_rule_registry_empty_task_evidence_absent_is_not_enrolled() {
-        for urls in [true, false] {
-            let (result, ids) =
-                analyze_mdm(&mdm_status(Join::Joined, urls), registry(vec![]), None);
-            assert_eq!(result.derived.mdm_enrolled, Some(false), "urls={urls}");
-            assert!(has(&ids, MISSING_WARNING), "urls={urls}");
-        }
-    }
-
-    #[test]
-    fn mdm_enrollment_rule_empty_and_absent_task_evidence_are_equivalent() {
+    fn mdm_enrollment_rule_registry_empty_task_evidence_absent_is_unknown() {
         for join in [Join::Joined, Join::NotJoined, Join::Unreported] {
             for urls in [true, false] {
                 let status = mdm_status(join, urls);
-                for enrollment in [
-                    registry(vec![]),
-                    registry(vec![entry(Some(MDM_GUID), Some(1))]),
-                    None,
-                ] {
-                    let (empty, empty_ids) = analyze_mdm(&status, enrollment.clone(), tasks(&[]));
-                    let (absent, absent_ids) = analyze_mdm(&status, enrollment, None);
-                    assert_eq!(empty.derived.mdm_enrolled, absent.derived.mdm_enrolled);
-                    assert_eq!(empty_ids, absent_ids, "{join:?} urls={urls}");
-                }
+                let (result, ids) = analyze_mdm(&status, registry(vec![]), None);
+                assert_eq!(result.derived.mdm_enrolled, None, "{join:?} urls={urls}");
+                assert_eq!(result.derived.confirmed_enrollment_count, None);
+                assert!(!has(&ids, MISSING_WARNING), "{join:?} urls={urls}");
             }
         }
     }
@@ -2169,7 +2153,8 @@ mod tests {
     fn mdm_enrollment_rule_not_joined_negative_has_no_warning() {
         for join in [Join::NotJoined, Join::Unreported] {
             for urls in [true, false] {
-                let (result, ids) = analyze_mdm(&mdm_status(join, urls), registry(vec![]), None);
+                let (result, ids) =
+                    analyze_mdm(&mdm_status(join, urls), registry(vec![]), tasks(&[]));
                 assert_eq!(
                     result.derived.mdm_enrolled,
                     Some(false),
@@ -2323,8 +2308,8 @@ mod tests {
                 }
             }
         }
-        // Empty registry with no or empty task evidence, for each join x urls.
-        assert_eq!(negatives, 3 * 2 * 2);
+        // Empty registry with an observed empty task list, for each join x urls.
+        assert_eq!(negatives, 3 * 2);
     }
 
     /// GUID identity is the unbraced form, compared ignoring case, on both sides.
@@ -2462,7 +2447,7 @@ mod tests {
             )
         };
         let unknown = || (None, None);
-        let negative = || (registry(vec![]), None);
+        let negative = || (registry(vec![]), tasks(&[]));
         for (join, joined) in [(Join::Joined, true), (Join::NotJoined, false)] {
             for urls in [true, false] {
                 for (expected, (enrollment, task_evidence)) in [

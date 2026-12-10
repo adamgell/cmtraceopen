@@ -239,12 +239,10 @@ pub struct DsregcmdDerived {
     /// Registry-confirmed enrollment:
     /// - Some(true) when at least one enrollment is confirmed by its
     ///   reconciled registry state and matching EnterpriseMgmt task GUID.
-    /// - `Some(false)` only when the Enrollments export was read, holds no
-    ///   enrollment, and the EnterpriseMgmt task evidence is absent or lists
-    ///   no task.
-    /// - `None` otherwise: the export is missing, unreadable or lacks its root
-    ///   key; an enrollment exists that no task confirms; or an empty registry
-    ///   sits beside a listed task (conflicting evidence).
+    /// - `Some(false)` only when the Enrollments export has no enrollments
+    ///   and a successful EnterpriseMgmt query lists no tasks.
+    /// - `None` when either collection is missing, an enrollment exists that
+    ///   no task confirms, or a listed task conflicts with an empty registry.
     ///
     /// URL presence never sets it; see `mdm_urls_present`.
     pub mdm_enrolled: Option<bool>,

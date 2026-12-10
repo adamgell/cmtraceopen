@@ -19,7 +19,7 @@ use std::ptr::{null, null_mut};
 #[cfg(any(target_os = "windows", debug_assertions, test))]
 use std::time::Duration;
 #[cfg(target_os = "windows")]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -788,16 +788,18 @@ fn path_ends_with_directory(path: &Path, directory_name: &str) -> bool {
 #[cfg(target_os = "windows")]
 fn create_capture_bundle_root() -> Result<PathBuf, crate::error::AppError> {
     let temp_root = std::env::temp_dir();
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|_| Duration::from_secs(0))
-        .as_millis();
     let bundle_path = temp_root.join(format!(
-        "cmtraceopen-dsregcmd-capture-{}-{}",
-        std::process::id(),
-        timestamp
+        "cmtraceopen-dsregcmd-capture-{}",
+        uuid::Uuid::new_v4()
     ));
-    fs::create_dir_all(&bundle_path).map_err(|error| {
+    reserve_capture_bundle_root(bundle_path)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn reserve_capture_bundle_root(
+    bundle_path: std::path::PathBuf,
+) -> Result<std::path::PathBuf, crate::error::AppError> {
+    std::fs::create_dir(&bundle_path).map_err(|error| {
         crate::error::AppError::Internal(format!(
             "Failed to create the live capture bundle root '{}': {}",
             bundle_path.display(),
@@ -1423,6 +1425,21 @@ extern "system" {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_existing_capture_root_cannot_be_reserved_again() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().join("cmtraceopen-dsregcmd-capture-test");
+        assert_eq!(
+            super::reserve_capture_bundle_root(root.clone()).unwrap(),
+            root
+        );
+        let marker = root.join("owner.txt");
+        std::fs::write(&marker, b"first capture").expect("write first capture marker");
+
+        assert!(super::reserve_capture_bundle_root(root).is_err());
+        assert_eq!(std::fs::read(marker).unwrap(), b"first capture");
+    }
+
     /// #760: a write that cannot succeed must report it, not return a bundle.
     #[cfg(target_os = "windows")]
     #[test]
@@ -1721,7 +1738,7 @@ mod tests {
             .lock()
             .expect("lock dsregcmd env guard");
         let status = "\n AzureAdJoined : YES\n DomainJoined : NO\n TenantId : 11111111-2222-3333-4444-555555555555\n DeviceId : abcdefab-1111-2222-3333-abcdefabcdef\n MdmUrl : https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc\n MdmComplianceUrl : https://portal.manage.microsoft.com/?portalAction=Compliance\n";
-        let analyze = |export: Option<&[u8]>, unreadable: bool| {
+        let analyze_with_tasks = |export: Option<&[u8]>, unreadable: bool, tasks| {
             let temp_dir = tempfile::tempdir().expect("create temp dir");
             let registry_dir = temp_dir.path().join("evidence").join("registry");
             std::fs::create_dir_all(&registry_dir).expect("create registry dir");
@@ -1737,11 +1754,14 @@ mod tests {
             }
             #[cfg(not(unix))]
             let _ = unreadable;
+            super::write_scheduled_task_evidence(temp_dir.path(), tasks)
+                .expect("write task evidence");
             let evidence =
                 super::load_bundle_evidence(temp_dir.path().to_str().expect("utf8 path"));
             crate::dsregcmd::analyze_text_with_evidence(status, evidence, jiff::Timestamp::now())
                 .expect("analysis succeeds")
         };
+        let analyze = |export, unreadable| analyze_with_tasks(export, unreadable, None);
         let missing = |result: &crate::dsregcmd::DsregcmdAnalysisResult| {
             result
                 .diagnostics
@@ -1812,8 +1832,20 @@ mod tests {
         let read_empty = analyze(Some(root_only), false);
         assert_eq!(read_empty.derived.mdm_urls_present, Some(true));
         assert!(read_empty.scheduled_task_evidence.is_none());
-        assert_eq!(read_empty.derived.mdm_enrolled, Some(false));
-        assert!(missing(&read_empty));
+        assert_eq!(read_empty.derived.mdm_enrolled, None);
+        assert_eq!(read_empty.derived.confirmed_enrollment_count, None);
+        assert!(!missing(&read_empty));
+
+        for code in [0, 1] {
+            let tasks = super::classify_enterprise_mgmt_tasks(native_task_output(code, b"[]"));
+            let result = analyze_with_tasks(Some(root_only), false, tasks.as_ref());
+            assert_eq!(result.derived.mdm_enrolled, (code == 0).then_some(false));
+            assert_eq!(
+                result.derived.confirmed_enrollment_count,
+                (code == 0).then_some(0)
+            );
+            assert_eq!(missing(&result), code == 0);
+        }
     }
 
     fn native_task_output(code: i32, stdout: &[u8]) -> std::io::Result<std::process::Output> {

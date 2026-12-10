@@ -55,13 +55,13 @@ function seedReady(
   result.derived.complianceUrlPresent = urls ? true : null;
   result.derived.missingComplianceUrl = urls ? false : null;
   result.derived.mdmEnrolled = mdmEnrolled;
-  result.derived.confirmedEnrollmentCount = mdmEnrolled === true ? 1 : null;
+  result.derived.confirmedEnrollmentCount = mdmEnrolled === null ? null : Number(mdmEnrolled);
   if (mdmEnrolled === null) {
     result.enrollmentEvidence = null;
     result.scheduledTaskEvidence = null;
   } else if (mdmEnrolled === false) {
     result.enrollmentEvidence = { enrollmentCount: 0, enrollments: [] };
-    result.scheduledTaskEvidence = null;
+    result.scheduledTaskEvidence = { enterpriseMgmtGuids: [] };
     result.diagnostics.push({
       id: "enrollment-missing-on-joined",
       severity: "Warning",

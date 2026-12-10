@@ -76,16 +76,16 @@ pub fn apply_enrollment_cross_reference(result: &mut DsregcmdAnalysisResult) {
         .is_some_and(|enrollment| {
             enrollment.enrollment_count == 0 && enrollment.enrollments.is_empty()
         });
-    let no_observed_task = result
+    let task_list_empty = result
         .scheduled_task_evidence
         .as_ref()
-        .is_none_or(|tasks| tasks.enterprise_mgmt_guids.is_empty());
+        .is_some_and(|tasks| tasks.enterprise_mgmt_guids.is_empty());
 
     result.derived.confirmed_enrollment_count = confirmed_count;
     result.derived.mdm_enrolled = if confirmed_count.is_some_and(|count| count > 0) {
         Some(true)
     } else {
-        (registry_empty && no_observed_task).then_some(false)
+        (registry_empty && task_list_empty).then_some(false)
     };
 }
 
