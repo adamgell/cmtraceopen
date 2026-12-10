@@ -143,7 +143,6 @@ async function writeStatusBarComposite(
   strips: StatusBarStrip[],
   fileName: string,
 ): Promise<void> {
-  const sheet = await page.context().newPage();
   const rows = strips
     .map(
       (strip) => `
@@ -153,7 +152,7 @@ async function writeStatusBarComposite(
         </div>`,
     )
     .join("");
-  await sheet.setContent(`
+  const html = `
     <html>
       <body style="margin:0;padding:16px;background:#d0d0d0;font:13px 'Segoe UI',sans-serif;color:#000000">
         <h1 style="font-size:15px;margin:0 0 12px">Global status bar: ${themeLabel}</h1>
@@ -164,12 +163,21 @@ async function writeStatusBarComposite(
         </style>
         ${rows}
       </body>
-    </html>`);
-  await captureScreenshot(sheet, fileName, {
-    ready: sheet.locator(".row img").last(),
-    fullPage: true,
-  });
-  await sheet.close();
+    </html>`;
+  const sheet = await page.context().newPage();
+  try {
+    await sheet.setContent(html);
+    const images = sheet.locator(".row img");
+    await images.evaluateAll((elements) =>
+      Promise.all(elements.map((element) => (element as HTMLImageElement).decode())),
+    );
+    await captureScreenshot(sheet, fileName, {
+      ready: images.last(),
+      fullPage: true,
+    });
+  } finally {
+    await sheet.close();
+  }
 }
 
 test("missing fixture readiness prevents screenshot output", async ({ page }) => {
