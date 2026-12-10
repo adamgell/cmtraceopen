@@ -1080,7 +1080,7 @@ fn open_no_follow_components(path: &Path) -> Result<File, VerifiedFileOpenFailur
     let file = options
         .open(path)
         .map_err(|error| VerifiedFileOpenFailure::from_io("open verified file", error))?;
-    let opened_path = windows_final_path(&file)
+    let opened_path = crate::fs_identity::windows_final_path(&file)
         .map_err(|error| VerifiedFileOpenFailure::from_io("resolve opened file handle", error))?;
     if !opened_path_matches_expected_for_platform(path, &opened_path, true) {
         return Err(VerifiedFileOpenFailure {
@@ -1093,39 +1093,6 @@ fn open_no_follow_components(path: &Path) -> Result<File, VerifiedFileOpenFailur
         });
     }
     Ok(file)
-}
-
-#[cfg(target_os = "windows")]
-fn windows_final_path(file: &File) -> std::io::Result<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{
-        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS,
-        VOLUME_NAME_DOS,
-    };
-
-    let mut buffer = vec![0u16; 512];
-    loop {
-        // SAFETY: the handle is borrowed from the live `File`, and `buffer`
-        // remains valid and writable for the duration of the call.
-        let length = unsafe {
-            GetFinalPathNameByHandleW(
-                HANDLE(file.as_raw_handle()),
-                &mut buffer,
-                GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0),
-            )
-        };
-        if length == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let length = length as usize;
-        if length < buffer.len() {
-            return Ok(PathBuf::from(OsString::from_wide(&buffer[..length])));
-        }
-        buffer.resize(length.saturating_add(1), 0);
-    }
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]

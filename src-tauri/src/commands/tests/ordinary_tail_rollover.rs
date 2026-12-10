@@ -1,0 +1,232 @@
+use super::TailPayload;
+use crate::fs_identity::{file_identity, FileIdentity};
+use crate::parser::ResolvedParser;
+use crate::watcher::tail::{start_tail_session, TailSession, TailStart, VerifiedRetiredSource};
+use serde_json::Value;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct WatchedEvent {
+    payload: Value,
+    retired_source: Option<Arc<VerifiedRetiredSource>>,
+}
+
+struct WatchedSource {
+    session: TailSession,
+    events: Receiver<WatchedEvent>,
+}
+
+impl WatchedSource {
+    fn start(path: &Path, epoch: u64) -> Self {
+        Self::start_at(path, epoch, 0, Some(identity(path)))
+    }
+
+    fn start_at(path: &Path, epoch: u64, byte_offset: u64, seed: Option<FileIdentity>) -> Self {
+        let (send, events) = mpsc::channel();
+        let event_path = path.to_str().unwrap().to_owned();
+        let session = start_tail_session(
+            path.to_path_buf(),
+            TailStart {
+                byte_offset,
+                parser_selection: ResolvedParser::plain_text(),
+                next_id: 0,
+                next_line: 1,
+                initial_logical_record: None,
+                file_identity: seed,
+            },
+            move |batch, first_id| {
+                let retired_source = batch.retired_source.clone();
+                let payload = TailPayload::ordinary(event_path.clone(), epoch, batch, first_id);
+                let _ = send.send(WatchedEvent {
+                    payload: serde_json::to_value(payload).unwrap(),
+                    retired_source,
+                });
+            },
+        )
+        .unwrap();
+        Self { session, events }
+    }
+
+    fn event(&self, matches: impl Fn(&Value) -> bool) -> WatchedEvent {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let payload = self
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("real watcher did not report the expected batch");
+            if matches(&payload.payload) {
+                return payload;
+            }
+        }
+    }
+}
+
+impl Drop for WatchedSource {
+    fn drop(&mut self) {
+        self.session.stop();
+    }
+}
+
+const CORPUS: &str = include_str!("../../../tests/corpus/simple/clean/basic.log");
+
+fn write_line(path: &Path, line: &str) {
+    fs::write(path, format!("{line}\n")).unwrap();
+}
+
+fn identity(path: &Path) -> FileIdentity {
+    let file = File::open(path).unwrap();
+    file_identity(&file, &file.metadata().unwrap()).expect("fixture requires native file identity")
+}
+
+#[test]
+fn ordinary_watcher_reports_verified_retired_path_and_replacement_line_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("A.log");
+    let untouched = dir.path().join("B.log");
+    let retired = dir.path().join("explicit-archive.lo_");
+    let staged = dir.path().join("incoming.tmp");
+    let lines: Vec<_> = CORPUS.lines().collect();
+    write_line(&active, lines[0]);
+    write_line(&untouched, lines[1]);
+    write_line(&staged, lines[2]);
+    let original = identity(&active);
+    let original_b = identity(&untouched);
+
+    let watch_a = WatchedSource::start(&active, 1);
+    let watch_b = WatchedSource::start(&untouched, 2);
+    let initial_a = watch_a.event(|event| event["entries"][0]["message"] == lines[0]);
+    let initial_b = watch_b.event(|event| event["entries"][0]["message"] == lines[1]);
+
+    fs::rename(&active, &retired).unwrap();
+    fs::rename(&staged, &active).unwrap();
+    assert_eq!(identity(&retired), original);
+    assert_ne!(identity(&active), original);
+
+    let reset = watch_a.event(|event| event["reset"] == true);
+    let replacement = &reset.payload["entries"][0];
+    assert_eq!(replacement["message"], lines[2]);
+    assert_eq!(replacement["lineNumber"], 1);
+    assert_eq!(
+        replacement["sourceRecordId"],
+        initial_a.payload["entries"][0]["sourceRecordId"]
+    );
+    assert_eq!(initial_b.payload["entries"][0]["lineNumber"], 1);
+    assert_eq!(identity(&untouched), original_b);
+    assert!(matches!(
+        watch_b.events.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    assert_eq!(fs::read_to_string(&untouched).unwrap().trim_end(), lines[1]);
+    let reported = reset.payload["retiredSource"]["path"]
+        .as_str()
+        .expect("replacement must report the explicitly renamed and verified source");
+    assert_eq!(
+        fs::canonicalize(reported).unwrap(),
+        fs::canonicalize(&retired).unwrap()
+    );
+    assert_eq!(
+        reset.payload["replacedIdentity"],
+        initial_a.payload["sourceIdentity"]
+    );
+    assert_ne!(
+        reset.payload["sourceIdentity"],
+        initial_a.payload["sourceIdentity"]
+    );
+
+    let source = reset
+        .retired_source
+        .expect("retired path must have a live native proof");
+    let verified_file = source.open().unwrap();
+    fs::rename(&retired, dir.path().join("moved-again.tmp")).unwrap();
+    write_line(&retired, lines[1]);
+    assert_ne!(identity(&retired), original);
+    assert!(source.open().is_err());
+    let physical_line_index = usize::try_from(
+        initial_a.payload["entries"][0]["lineNumber"]
+            .as_u64()
+            .unwrap(),
+    )
+    .unwrap()
+        - 1;
+    assert_eq!(
+        BufReader::new(verified_file)
+            .lines()
+            .nth(physical_line_index)
+            .unwrap()
+            .unwrap(),
+        lines[0]
+    );
+
+    if let Some(path) = std::env::var_os("CMTRACE_ROLLOVER_TRACE") {
+        let trace = serde_json::json!({
+            "initialA": initial_a.payload,
+            "initialB": initial_b.payload,
+            "resetA": reset.payload,
+        });
+        fs::write(path, serde_json::to_vec_pretty(&trace).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn ordinary_watcher_truncation_has_no_retired_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("A.log");
+    let lines: Vec<_> = CORPUS.lines().collect();
+    fs::write(&active, CORPUS).unwrap();
+    let original = identity(&active);
+    let watch = WatchedSource::start(&active, 1);
+    watch.event(|event| event["observedThroughLine"] == 3);
+
+    write_line(&active, lines[2]);
+    let reset = watch.event(|event| event["reset"] == true);
+    assert_eq!(identity(&active), original);
+    assert!(reset.payload["retiredSource"].is_null());
+    assert!(reset.retired_source.is_none());
+}
+
+#[test]
+fn ordinary_watcher_does_not_claim_a_retired_path_without_the_old_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("A.log");
+    let retired = dir.path().join("explicit-archive.log_");
+    let lines: Vec<_> = CORPUS.lines().collect();
+    write_line(&active, lines[0]);
+    let original = identity(&active);
+    fs::rename(&active, &retired).unwrap();
+    write_line(&active, lines[2]);
+
+    let watch = WatchedSource::start_at(&active, 1, 0, Some(original));
+    let reset = watch.event(|event| event["reset"] == true);
+    assert_eq!(reset.payload["entries"][0]["lineNumber"], 1);
+    assert_eq!(reset.payload["entries"][0]["message"], lines[2]);
+    assert!(reset.payload["retiredSource"].is_null());
+    assert!(reset.retired_source.is_none());
+}
+
+#[test]
+fn ordinary_watcher_does_not_retire_a_snapshot_with_unknown_provenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("A.log");
+    let retired = dir.path().join("explicit-archive.log_");
+    let staged = dir.path().join("incoming.tmp");
+    let lines: Vec<_> = CORPUS.lines().collect();
+    write_line(&active, lines[0]);
+    let offset = fs::metadata(&active).unwrap().len();
+    fs::write(&active, format!("{}\n{}\n", lines[0], lines[1])).unwrap();
+    write_line(&staged, lines[2]);
+
+    let watch = WatchedSource::start_at(&active, 1, offset, None);
+    // The watcher reads an append before rotation, but no accepted parse
+    // identity connects the snapshot rows to that first opened generation.
+    watch.event(|event| event["entries"][0]["message"] == lines[1]);
+    fs::rename(&active, &retired).unwrap();
+    fs::rename(&staged, &active).unwrap();
+
+    let reset = watch.event(|event| event["reset"] == true);
+    assert_eq!(reset.payload["entries"][0]["message"], lines[2]);
+    assert!(reset.payload["retiredSource"].is_null());
+}

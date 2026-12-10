@@ -185,7 +185,9 @@ function isLogEntry(value: unknown): value is LogEntry {
 
   if (
     (value.firewall === undefined || value.firewall === null || isFirewallRecord(value.firewall)) &&
+    value.retiredSource === undefined &&
     isSafeInteger(value.id, 0) &&
+    (value.sourceRecordId === undefined || isSafeInteger(value.sourceRecordId, 0)) &&
     isSafeInteger(value.lineNumber, 1, 4_294_967_295) &&
     isNullableString(value.component) &&
     (value.timestamp === null ||
@@ -288,6 +290,12 @@ function isParserSelection(value: unknown): value is ParserSelectionInfo {
   );
 }
 
+const FILE_IDENTITY_TOKEN = /^[0-9a-f]{16}:[0-9a-f]{32}$/;
+
+function isFileIdentityToken(value: unknown): value is string {
+  return typeof value === "string" && FILE_IDENTITY_TOKEN.test(value);
+}
+
 /** Validate the Tauri event boundary before any payload reaches application state. */
 export function parseTailPayload(value: unknown): TailPayload | null {
   if (
@@ -310,7 +318,10 @@ export function parseTailPayload(value: unknown): TailPayload | null {
 
   const hasFirewall = ["firewallControl", "firewallReplacements", "firewallCoverage", "firewallDecoding"].some(key => value[key] !== undefined);
   if (hasFirewall) {
-    if (!isFirewallControl(value.firewallControl) || !isFirewallCoverage(value.firewallCoverage) ||
+    if (value.ordinaryWatchEpoch !== undefined ||
+      value.ordinaryTailSequence !== undefined || value.sourceIdentity !== undefined ||
+      value.replacedIdentity !== undefined || value.retiredSource !== undefined ||
+      !isFirewallControl(value.firewallControl) || !isFirewallCoverage(value.firewallCoverage) ||
       !isFirewallDecoding(value.firewallDecoding) || !Array.isArray(value.firewallReplacements) || value.amendments.length !== 0 ||
       !value.entries.every(entry => entry.firewall && entry.filePath === value.filePath)) return null;
     const replacementKeys = new Set<string>();
@@ -324,7 +335,22 @@ export function parseTailPayload(value: unknown): TailPayload | null {
       if (replacementKeys.has(key)) return null;
       replacementKeys.add(key);
     }
-  } else if (value.entries.some(entry => entry.firewall)) return null;
+  } else if (
+    !isSafeInteger(value.ordinaryWatchEpoch, 1) ||
+    (value.ordinaryTailSequence !== undefined && !isSafeInteger(value.ordinaryTailSequence, 1)) ||
+    (value.sourceIdentity !== undefined && !isFileIdentityToken(value.sourceIdentity)) ||
+    (value.replacedIdentity !== undefined &&
+      (!value.reset || !isFileIdentityToken(value.replacedIdentity) ||
+        value.replacedIdentity === value.sourceIdentity)) ||
+    (value.retiredSource !== undefined &&
+      (!isRecord(value.retiredSource) || !isSafeInteger(value.ordinaryTailSequence, 1) ||
+        !value.reset || value.replacedIdentity === undefined || value.sourceIdentity === undefined ||
+        typeof value.retiredSource.path !== "string" || value.retiredSource.path.length === 0 ||
+        value.retiredSource.path === value.filePath)) ||
+    value.entries.some(entry => entry.firewall)
+  ) {
+    return null;
+  }
 
   const payload = value as unknown as TailPayload;
   let highestObservedLine: number | null = null;

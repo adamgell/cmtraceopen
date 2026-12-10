@@ -33,7 +33,7 @@ function formatLine(entry: LogEntry): string {
   return parts.join("\t");
 }
 
-export function useContextMenu() {
+export function useContextMenu(fromMergedTab: boolean) {
   const addQuickFilter = useFilterStore((s) => s.addQuickFilter);
 
   const showContextMenu = useCallback(
@@ -219,13 +219,20 @@ export function useContextMenu() {
         );
       }
 
-      if (entry.sourceFile) {
+      const sourceFile = entry.retiredSource ? null : entry.sourceFile;
+      const canOpenSource = () => {
+        if (!fromMergedTab) return true;
+        const state = useLogStore.getState();
+        return state.sourceOpenMode === "merged" && state.mergedTabState?.mergedEntries.includes(entry);
+      };
+      if (sourceFile && canOpenSource()) {
         items.push(
           await MenuItem.new({
             id: "open-source-file",
-            text: `Open Source File`,
+            text: "Open Source File",
             action: () => {
-              invoke("reveal_in_file_manager", { path: entry.sourceFile! }).catch(console.error);
+              if (!canOpenSource()) return;
+              invoke("reveal_in_file_manager", { path: sourceFile }).catch(console.error);
             },
           })
         );
@@ -234,7 +241,7 @@ export function useContextMenu() {
       const menu = await Menu.new({ items });
       await menu.popup();
     },
-    [addQuickFilter]
+    [addQuickFilter, fromMergedTab]
   );
 
   return { showContextMenu };

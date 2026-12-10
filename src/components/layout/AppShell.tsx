@@ -49,20 +49,6 @@ import { useUpdateChecker } from "../../hooks/use-update-checker";
 import { QuickStatsPanel } from "../panels/QuickStatsPanel";
 import { useEspSessionUpdates } from "../../workspaces/esp-diagnostics/use-esp-session-updates";
 
-function buildFilterRunSignature(
-  entries: LogEntry[],
-  clauses: FilterClause[],
-  entriesRevision: number
-): string {
-  const lastId = entries.length > 0 ? entries[entries.length - 1].id : -1;
-  const lastLineNumber = entries.length > 0 ? entries[entries.length - 1].lineNumber : -1;
-  const clauseSignature = clauses
-    .map((clause) => `${clause.field}:${clause.op}:${clause.value}`)
-    .join("|");
-
-  return `${clauseSignature}:${entriesRevision}:${entries.length}:${lastId}:${lastLineNumber}`;
-}
-
 export function shouldRenderWorkspaceSidebar(
   workspace: WorkspaceDefinition,
 ): boolean {
@@ -200,52 +186,36 @@ export function AppShell() {
     };
   }, [setInfoPaneHeight]);
 
-  const filterRequestIdRef = useRef(0);
-  const inFlightSignatureRef = useRef<string | null>(null);
-  const lastAppliedSignatureRef = useRef<string | null>(null);
-  const entriesRevisionRef = useRef<{ entries: LogEntry[] | null; revision: number }>({
-    entries: null,
-    revision: 0,
-  });
-
-  const getEntriesRevision = useCallback((entriesSnapshot: LogEntry[]) => {
-    if (entriesRevisionRef.current.entries !== entriesSnapshot) {
-      entriesRevisionRef.current = {
-        entries: entriesSnapshot,
-        revision: entriesRevisionRef.current.revision + 1,
-      };
-    }
-
-    return entriesRevisionRef.current.revision;
-  }, []);
+  const inFlightFilter = useRef<{ entries: LogEntry[]; clauses: FilterClause[] } | null>(null);
 
   const runFilter = useCallback(
     async (clauses: FilterClause[], entriesSnapshot: LogEntry[], trigger: string) => {
+      const matchesLiveInput = () => useLogStore.getState().entries === entriesSnapshot &&
+        useFilterStore.getState().clauses === clauses;
+      if (!matchesLiveInput()) return;
+
       if (clauses.length === 0) {
-        inFlightSignatureRef.current = null;
-        lastAppliedSignatureRef.current = null;
+        inFlightFilter.current = null;
         setFilteredIds(null);
         setIsFiltering(false);
         setFilterError(null);
         return;
       }
 
-      const signature = buildFilterRunSignature(
-        entriesSnapshot,
-        clauses,
-        getEntriesRevision(entriesSnapshot)
-      );
-
-      if (
-        signature === inFlightSignatureRef.current ||
-        signature === lastAppliedSignatureRef.current
-      ) {
+      const matchesInput = (input: typeof inFlightFilter.current) =>
+        input?.entries === entriesSnapshot && input.clauses === clauses;
+      if (matchesInput(inFlightFilter.current)) return;
+      const { filteredInput, filterErrorInput } = useFilterStore.getState();
+      if (matchesInput(filteredInput)) {
+        inFlightFilter.current = null;
+        setIsFiltering(false);
+        if (filterErrorInput && !matchesInput(filterErrorInput)) setFilterError(null);
         return;
       }
 
-      inFlightSignatureRef.current = signature;
-      const requestId = filterRequestIdRef.current + 1;
-      filterRequestIdRef.current = requestId;
+      const request = { entries: entriesSnapshot, clauses };
+      inFlightFilter.current = request;
+      const ownsResult = () => inFlightFilter.current === request && matchesLiveInput();
 
       setFilterError(null);
       setIsFiltering(true);
@@ -256,21 +226,14 @@ export function AppShell() {
           clauses,
         });
 
-        if (filterRequestIdRef.current !== requestId) {
-          return;
-        }
-
-        setFilteredIds(new Set(ids));
-        lastAppliedSignatureRef.current = signature;
+        if (ownsResult()) setFilteredIds(new Set(ids), request);
       } catch (err) {
-        if (filterRequestIdRef.current !== requestId) {
-          return;
-        }
+        if (!ownsResult()) return;
 
         const errorMessage =
           err instanceof Error ? err.message : "Unknown filter error";
 
-        setFilterError(errorMessage);
+        setFilterError(errorMessage, request);
         console.error("[app-shell] failed to apply filter", {
           trigger,
           error: err,
@@ -280,28 +243,20 @@ export function AppShell() {
 
         throw err;
       } finally {
-        if (filterRequestIdRef.current === requestId) {
-          inFlightSignatureRef.current = null;
+        if (inFlightFilter.current === request) {
+          inFlightFilter.current = null;
           setIsFiltering(false);
         }
       }
     },
-    [getEntriesRevision, setFilterError, setFilteredIds, setIsFiltering]
+    [setFilterError, setFilteredIds, setIsFiltering]
   );
 
   useEffect(() => {
-    if (filterClauses.length === 0) {
-      inFlightSignatureRef.current = null;
-      lastAppliedSignatureRef.current = null;
-      setFilteredIds(null);
-      setIsFiltering(false);
-      return;
-    }
-
     runFilter(filterClauses, entries, "live-tail-update").catch((error) => {
       console.warn("[app-shell] live filter refresh failed", { error });
     });
-  }, [entries, filterClauses, runFilter, setFilteredIds, setIsFiltering]);
+  }, [entries, filterClauses, runFilter]);
 
   useFileWatcher();
   useIntuneAnalysisProgress();
@@ -507,7 +462,7 @@ export function AppShell() {
       <GlobalWorkspaceListeners />
       <Toolbar />
       {getWorkspace(activeView).capabilities?.tabStrip && <TabStrip />}
-      {showFindBar && getWorkspace(activeView).capabilities?.findBar && (
+      {showFindBar && sourceOpenMode !== "diff" && getWorkspace(activeView).capabilities?.findBar && (
         <FindBar onClose={() => setShowFindBar(false)} />
       )}
 
