@@ -14,3 +14,26 @@ it("models collected WHfB policy as a machine policy export", () => {
   }
   expect(artifactPaths).toEqual([`${sourceContext().bundlePath}\\evidence\\registry\\hklm-policies.reg`]);
 });
+
+it.each([true, false])("matches native hybrid-join evidence with bundle details %s", (withBundleEvidence) => {
+  const { derived, diagnostics } = analysisResult(withBundleEvidence);
+
+  expect(derived).toMatchObject({
+    joinType: "HybridEntraIdJoined",
+    joinTypeLabel: "Hybrid Entra ID Joined",
+  });
+  expect(diagnostics).toEqual(expect.arrayContaining([
+    expect.objectContaining({
+      id: "onprem-domain-joined",
+      severity: "Info",
+      category: "configuration",
+      evidence: ["DomainJoined: YES"],
+    }),
+    expect.objectContaining({
+      id: "join-type-hybrid",
+      severity: "Info",
+      category: "configuration",
+      evidence: ["JoinType: Hybrid Entra ID Joined"],
+    }),
+  ]));
+});

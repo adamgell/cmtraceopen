@@ -14,6 +14,7 @@ const MDM_COMPLIANCE_URL = "https://portal.manage.microsoft.com/?portalAction=Co
 const ENROLLMENT_GUID = "11111111-1111-1111-1111-111111111111";
 const CAPTURED_AT = "2026-01-15T12:00:00.000Z";
 const PRT_UPDATED_AT = "2026-01-15T06:00:00Z";
+const JOIN_TYPE_LABEL = "Hybrid Entra ID Joined";
 const BUNDLE_PATH = "C:\\temp\\dsregcmd-capture";
 
 function machinePolicyValue(displayValue: boolean): DsregcmdPolicyEvidenceValue {
@@ -238,7 +239,7 @@ export function analysisResult(withBundleEvidence = true): DsregcmdAnalysisResul
     facts: fixtureFacts(),
     derived: {
       joinType: "HybridEntraIdJoined",
-      joinTypeLabel: "Hybrid Entra ID joined",
+      joinTypeLabel: JOIN_TYPE_LABEL,
       dominantPhase: "post_join",
       phaseSummary: "Current evidence points to a post-join token, session, or refresh problem.",
       captureConfidence: "high",
@@ -273,6 +274,28 @@ export function analysisResult(withBundleEvidence = true): DsregcmdAnalysisResul
         evidence: [`AzureAdPrtUpdateTime: ${PRT_UPDATED_AT}`, `Client Time: ${CAPTURED_AT}`],
         nextChecks: ["dsregcmd /status"],
         suggestedFixes: ["Sign out and sign in again"],
+        relatedErrorCodes: [],
+      },
+      {
+        id: "onprem-domain-joined",
+        severity: "Info",
+        category: "configuration",
+        title: "Device is joined to on-premises Active Directory",
+        summary: "DomainJoined is YES.",
+        evidence: ["DomainJoined: YES"],
+        nextChecks: ["Use this together with AzureAdJoined to understand whether the device is hybrid joined."],
+        suggestedFixes: [],
+        relatedErrorCodes: [],
+      },
+      {
+        id: "join-type-hybrid",
+        severity: "Info",
+        category: "configuration",
+        title: "Join type is " + JOIN_TYPE_LABEL,
+        summary: "AzureAdJoined is YES and DomainJoined is YES.",
+        evidence: ["JoinType: " + JOIN_TYPE_LABEL],
+        nextChecks: ["Hybrid join scenarios depend on both AD connectivity and Entra registration health."],
+        suggestedFixes: [],
         relatedErrorCodes: [],
       },
     ],

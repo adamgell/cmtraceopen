@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -136,10 +136,14 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.getAllByText("Certificate").length).toBeGreaterThan(0);
     expect(screen.getByText("90 days")).toBeInTheDocument();
     expect(screen.getByText("Issues Overview")).toBeInTheDocument();
-    expect(screen.getByText("Evidence")).toBeInTheDocument();
-    expect(screen.getByText("Next checks")).toBeInTheDocument();
-    expect(screen.getByText("Suggested fixes")).toBeInTheDocument();
-    expect(screen.getAllByText("Azure AD PRT appears stale").length).toBeGreaterThan(0);
+    const stalePrtCard = screen.getAllByRole("article").find(
+      (card) => within(card).queryByText("Azure AD PRT appears stale") !== null,
+    );
+    expect(stalePrtCard).toBeDefined();
+    const stalePrtContent = within(stalePrtCard!);
+    expect(stalePrtContent.getByText("Evidence")).toBeInTheDocument();
+    expect(stalePrtContent.getByText("Next checks")).toBeInTheDocument();
+    expect(stalePrtContent.getByText("Suggested fixes")).toBeInTheDocument();
   });
 
   it("DSREG-004 shows fact groups including Policy Evidence, timeline, and flows", () => {
