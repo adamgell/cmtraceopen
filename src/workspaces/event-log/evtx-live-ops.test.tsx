@@ -80,6 +80,7 @@ describe("event-log live operations", () => {
       selectedChannels: new Set(["Application", "System"]),
       selectedRecordId: null,
       coverageGaps: [],
+      coverageDetails: [],
       tailCoverageGaps: [],
       tailMode: null,
       tailRequestId: null,
@@ -1098,6 +1099,182 @@ describe("event-log live operations", () => {
 
     expect(useEvtxStore.getState().coverageDetails.some((gap) => gap.source === source)).toBe(false);
     expect(useEvtxStore.getState().tailCoverageGaps.some((gap) => gap.source === source)).toBe(false);
+  });
+
+  it.each([
+    { scenario: "an unrelated query", secondChannel: "Setup" },
+    { scenario: "a successful reread", secondChannel: "Application" },
+    { scenario: "a failed Stop and retry", secondChannel: "Setup", retryStop: true },
+    { scenario: "a delayed Start", secondChannel: "Setup", delayedStart: true },
+  ])(
+    "applies a retained watch's terminal coverage only while its rows survive $scenario",
+    async ({ secondChannel, retryStop, delayedStart }) => {
+      const remoteMachine = "LAB-A";
+      const owner = { source: "LAB-A/Application", remoteMachine };
+      useEvtxStore.setState({
+        remoteMachine,
+        coverageDetails: [],
+        loadedChannels: new Set(["Application", "System"]),
+      });
+      const stopReply = deferred<unknown>();
+      const applicationStart = deferred<unknown>();
+      const systemStart = deferred<unknown>();
+      let stopAttempts = 0;
+      let testedRequestId: unknown;
+      const stoppedSystem: EvtxCoverageGap = { source: "LAB-A/System", kind: "tailDelivery", reason: "System loss" };
+      const nativeLoss: EvtxCoverageGap = {
+        source: owner.source,
+        kind: "tailDelivery",
+        reason: "Native delivery failed",
+        tailSequence: 1,
+      };
+      const defaultInvoke = invoke.getMockImplementation()!;
+      invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+        if (name === "evtx_start_tail") {
+          testedRequestId = args.requestId;
+          if (delayedStart) {
+            return args.channel === "Application" ? applicationStart.promise : systemStart.promise;
+          }
+        }
+        if (name === "evtx_stop_tail" && args.requestId === testedRequestId) {
+          if (args.channel === "Application") {
+            stopAttempts += 1;
+            if (retryStop && stopAttempts === 1) throw new Error("temporary stop failure");
+            return stopReply.promise;
+          }
+          return { ...args, mode: "polling", active: false, nextSequence: 0, coverageGaps: [stoppedSystem] };
+        }
+        if (name !== "evtx_query_remote_channels") return defaultInvoke(name, args);
+        const [channel] = args.channels as string[];
+        listeners.get("evtx-record-stream-complete")!({
+          payload: { channel, requestId: args.requestId, sequenceCount: 0, totalRecords: 0 },
+        });
+        return { records: [], channels: [], coverageGaps: [] };
+      });
+
+      const starting = useEvtxStore.getState().startLiveTail();
+      const requestId = await waitFor(() => {
+        const start = invoke.mock.calls.find(([name, args]) =>
+          name === "evtx_start_tail" && args.channel === "Application",
+        );
+        expect(start).toBeDefined();
+        return start![1].requestId as string;
+      });
+      if (!delayedStart) await starting;
+      const emit = listeners.get("evtx-tail-batch")!;
+      emit({ payload: {
+        requestId, channel: "Application", sequence: 0, mode: "subscription",
+        records: [tailRecord(10)], coverageGaps: [tailOmission(owner.source, 9)],
+      } });
+      emit({ payload: {
+        requestId, channel: "Application", sequence: 2, mode: "subscription",
+        records: [], coverageGaps: [],
+      } });
+
+      await useEvtxStore.getState().queryChannels(["System"]);
+      if (delayedStart) {
+        expect(stopAttempts).toBe(0);
+        applicationStart.resolve({
+          requestId, channel: "Application", mode: "subscription", active: true,
+          nextSequence: 3, coverageGaps: [],
+        });
+      }
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { requestId, channel: "Application" }));
+      if (retryStop) {
+        await waitFor(() => expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(
+          expect.objectContaining({ ...owner, kind: "tailStop" }),
+        ));
+      }
+      expect(useEvtxStore.getState().coverageDetails).toContainEqual(expect.objectContaining({
+        ...owner, kind: "tailReceiptMissing", tailSequence: 1,
+      }));
+      await useEvtxStore.getState().queryChannels([secondChannel]);
+
+      await act(async () => {
+        stopReply.resolve({
+          requestId, channel: "Application", mode: "subscription", active: false,
+          nextSequence: 4, coverageGaps: [nativeLoss, tailOmission(owner.source, 4)],
+        });
+        await stopReply.promise;
+      });
+      if (delayedStart) {
+        await act(async () => {
+          systemStart.resolve({
+            requestId, channel: "System", mode: "polling", active: true,
+            nextSequence: 0, coverageGaps: [],
+          });
+          await starting;
+        });
+      }
+
+      const state = useEvtxStore.getState();
+      expect(stopAttempts).toBe(retryStop ? 2 : 1);
+      expect(state.tailCoverageGaps.some((gap) => gap.kind === "tailStop")).toBe(false);
+      expect(state.loadedChannels.has("Application")).toBe(true);
+      expect(state.coverageDetails.some((gap) => gap.source === stoppedSystem.source)).toBe(false);
+      if (secondChannel === "Application") {
+        expect(state.coverageDetails.some((gap) => gap.source === owner.source)).toBe(false);
+        expect(state.tailCoverageGaps.some((gap) => gap.source === owner.source)).toBe(false);
+      } else {
+        expect(state.records).toContainEqual(expect.objectContaining({ eventRecordId: 10 }));
+        expect(state.coverageDetails.filter((gap) => gap.source === owner.source)).toEqual([
+          { ...nativeLoss, remoteMachine },
+          { ...owner, kind: "tailReceiptMissing", reason: "live tail batch 3 was not received", tailSequence: 3 },
+        ]);
+        expect(state.tailCoverageGaps).toContainEqual({ ...tailOmission(owner.source, 13), remoteMachine });
+      }
+    },
+  );
+
+  it("reuses a completed Stop when an incremental query interrupts its pending sibling", async () => {
+    useEvtxStore.setState({ coverageDetails: [] });
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = useEvtxStore.getState().tailRequestId!;
+    const applicationStop = deferred<unknown>();
+    const systemStop = deferred<unknown>();
+    const terminalLoss: EvtxCoverageGap = {
+      source: "Application", kind: "tailDelivery", reason: "Terminal delivery failed", tailSequence: 0,
+    };
+    const defaultInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_stop_tail" && args.requestId === requestId) {
+        if (args.channel === "System") return systemStop.promise;
+        const stops = invoke.mock.calls.filter(([command, parameters]) =>
+          command === "evtx_stop_tail" && parameters.requestId === requestId && parameters.channel === "Application",
+        );
+        if (stops.length > 1) throw new Error("watch was not found");
+        return applicationStop.promise;
+      }
+      if (name !== "evtx_query_channels") return defaultInvoke(name, args);
+      const [channel] = args.channels as string[];
+      listeners.get("evtx-record-stream-complete")!({
+        payload: { channel, requestId: args.requestId, sequenceCount: 0, totalRecords: 0 },
+      });
+      return { records: [], channels: [], coverageGaps: [] };
+    });
+
+    const stopping = useEvtxStore.getState().stopLiveTail();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { requestId, channel: "System" }));
+    await act(async () => {
+      applicationStop.resolve({
+        requestId, channel: "Application", mode: "subscription", active: false,
+        nextSequence: 1, coverageGaps: [terminalLoss, tailOmission("Application", 4)],
+      });
+      await applicationStop.promise;
+    });
+    await useEvtxStore.getState().queryChannels(["System"]);
+    systemStop.resolve({
+      requestId, channel: "System", mode: "polling", active: false, nextSequence: 0, coverageGaps: [],
+    });
+    await stopping;
+
+    const state = useEvtxStore.getState();
+    expect(invoke.mock.calls.filter(([name, args]) =>
+      name === "evtx_stop_tail" && args.requestId === requestId && args.channel === "Application",
+    )).toHaveLength(1);
+    expect(state.coverageDetails).toContainEqual(terminalLoss);
+    expect(state.tailCoverageGaps).toContainEqual(tailOmission("Application", 4));
+    expect(state.tailCoverageGaps.some((gap) => gap.kind === "tailStop")).toBe(false);
   });
 
   it("counts a shared terminal delivery once while a sibling stop fails", async () => {
