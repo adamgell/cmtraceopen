@@ -19,7 +19,7 @@ use std::ptr::{null, null_mut};
 #[cfg(any(target_os = "windows", debug_assertions, test))]
 use std::time::Duration;
 #[cfg(target_os = "windows")]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -638,21 +638,10 @@ fn stage_live_capture_bundle(stdout: &str) -> Result<LiveCaptureBundle, crate::e
         write_evidence_json(&evidence_event_logs.join("dsregcmd-events.json"), analysis)?;
     }
 
-    // Phase 5: Scheduled task evidence (EnterpriseMgmt GUIDs)
+    // Phase 5: Scheduled task evidence (EnterpriseMgmt GUIDs), written only for
+    // an assessable capture.
     simulate_bundle_io_delay("capture-scheduled-task-evidence");
-    let scheduled_task_evidence = collect_enterprise_mgmt_task_guids();
-    let evidence_scheduled_tasks = bundle_path.join("evidence").join("scheduled-tasks");
-    fs::create_dir_all(&evidence_scheduled_tasks).map_err(|error| {
-        crate::error::AppError::Internal(format!(
-            "Failed to create the live capture's scheduled-task evidence directory '{}': {}",
-            evidence_scheduled_tasks.display(),
-            error
-        ))
-    })?;
-    write_evidence_json(
-        &evidence_scheduled_tasks.join("enterprise-mgmt-tasks.json"),
-        &scheduled_task_evidence,
-    )?;
+    write_scheduled_task_evidence(&bundle_path, collect_enterprise_mgmt_task_guids().as_ref())?;
 
     Ok(LiveCaptureBundle {
         bundle_path,
@@ -663,7 +652,7 @@ fn stage_live_capture_bundle(stdout: &str) -> Result<LiveCaptureBundle, crate::e
 /// Serialize and write one evidence value, propagating either failure so an
 /// incomplete capture is not reported as successful. The manifest write above
 /// already propagates its own failure.
-#[cfg(target_os = "windows")]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn write_evidence_json<T: serde::Serialize>(
     path: &std::path::Path,
     value: &T,
@@ -675,13 +664,40 @@ fn write_evidence_json<T: serde::Serialize>(
             error
         ))
     })?;
-    fs::write(path, json).map_err(|error| {
+    std::fs::write(path, json).map_err(|error| {
         crate::error::AppError::Internal(format!(
             "Failed to write the live capture evidence '{}': {}",
             path.display(),
             error
         ))
     })
+}
+
+/// Write the EnterpriseMgmt task evidence of a live capture, and return
+/// whether it was written.
+///
+/// Only an assessable capture (`Some`, see `classify_enterprise_mgmt_tasks`) is
+/// written, and its list may be empty. A missing, failed or unrecognized query
+/// (`None`) writes nothing, so the bundle reads it as not collected rather than
+/// as "no tasks".
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn write_scheduled_task_evidence(
+    bundle_path: &Path,
+    evidence: Option<&crate::dsregcmd::DsregcmdScheduledTaskEvidence>,
+) -> Result<bool, crate::error::AppError> {
+    let Some(evidence) = evidence else {
+        return Ok(false);
+    };
+    let directory = bundle_path.join("evidence").join("scheduled-tasks");
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to create the live capture's scheduled-task evidence directory '{}': {}",
+            directory.display(),
+            error
+        ))
+    })?;
+    write_evidence_json(&directory.join("enterprise-mgmt-tasks.json"), evidence)?;
+    Ok(true)
 }
 
 #[cfg(target_os = "windows")]
@@ -772,16 +788,18 @@ fn path_ends_with_directory(path: &Path, directory_name: &str) -> bool {
 #[cfg(target_os = "windows")]
 fn create_capture_bundle_root() -> Result<PathBuf, crate::error::AppError> {
     let temp_root = std::env::temp_dir();
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|_| Duration::from_secs(0))
-        .as_millis();
     let bundle_path = temp_root.join(format!(
-        "cmtraceopen-dsregcmd-capture-{}-{}",
-        std::process::id(),
-        timestamp
+        "cmtraceopen-dsregcmd-capture-{}",
+        uuid::Uuid::new_v4()
     ));
-    fs::create_dir_all(&bundle_path).map_err(|error| {
+    reserve_capture_bundle_root(bundle_path)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn reserve_capture_bundle_root(
+    bundle_path: std::path::PathBuf,
+) -> Result<std::path::PathBuf, crate::error::AppError> {
+    std::fs::create_dir(&bundle_path).map_err(|error| {
         crate::error::AppError::Internal(format!(
             "Failed to create the live capture bundle root '{}': {}",
             bundle_path.display(),
@@ -803,111 +821,172 @@ fn export_live_registry_evidence(registry_root: &Path) {
 
     for export in LIVE_CAPTURE_REGISTRY_EXPORTS {
         let output_path = registry_root.join(export.file_name);
-        match crate::process_util::hidden_command(&reg_path)
+        let outcome = crate::process_util::hidden_command(&reg_path)
             .args([
                 "export",
                 export.key_path,
                 &output_path.to_string_lossy(),
                 "/y",
             ])
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                log::info!(
-                    "event=dsregcmd_registry_export_complete key={} file={}",
-                    export.key_path,
-                    output_path.display()
-                );
-            }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                log::error!(
-                    "event=dsregcmd_registry_export_failed key={} file={} exit_code={} stderr={}",
-                    export.key_path,
-                    output_path.display(),
-                    output.status.code().unwrap_or_default(),
-                    stderr
-                );
-            }
-            Err(error) => {
-                log::error!(
-                    "event=dsregcmd_registry_export_failed key={} file={} error={}",
-                    export.key_path,
-                    output_path.display(),
-                    error
-                );
-            }
+            .output();
+        settle_registry_export(export.key_path, &output_path, outcome);
+    }
+}
+
+/// Keep or discard one `reg export` output file from the command's outcome,
+/// and return whether it was kept.
+///
+/// Only a successful exit keeps the file. A non-zero exit or a failure to start
+/// discards it: a failed export can leave a partial file, and a partial
+/// Enrollments export would parse as "no enrollment". With the file gone, the
+/// registry readers see the artifact as not collected (`None`, #883). The live
+/// capture calls this for every export, so this is the whole decision and the
+/// tests exercise it on every host.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn settle_registry_export(
+    key_path: &str,
+    output_path: &Path,
+    outcome: std::io::Result<std::process::Output>,
+) -> bool {
+    match outcome {
+        Ok(output) if output.status.success() => {
+            log::info!(
+                "event=dsregcmd_registry_export_complete key={} file={}",
+                key_path,
+                output_path.display()
+            );
+            true
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            log::error!(
+                "event=dsregcmd_registry_export_failed key={} file={} exit_code={} stderr={}",
+                key_path,
+                output_path.display(),
+                output.status.code().unwrap_or_default(),
+                stderr
+            );
+            discard_failed_registry_export(output_path);
+            false
+        }
+        Err(error) => {
+            log::error!(
+                "event=dsregcmd_registry_export_failed key={} file={} error={}",
+                key_path,
+                output_path.display(),
+                error
+            );
+            discard_failed_registry_export(output_path);
+            false
         }
     }
 }
 
+/// Remove what a failed `reg export` left behind (see `settle_registry_export`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn discard_failed_registry_export(output_path: &Path) {
+    match std::fs::remove_file(output_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log::error!(
+            "event=dsregcmd_registry_export_discard_failed file={} error={}",
+            output_path.display(),
+            error
+        ),
+    }
+}
+
+/// Observe registered tasks in the immediate GUID folders under EnterpriseMgmt.
+/// The inbox Task Scheduler provider reports tasks visible within this scope.
 #[cfg(target_os = "windows")]
-fn collect_enterprise_mgmt_task_guids() -> crate::dsregcmd::DsregcmdScheduledTaskEvidence {
-    use regex::Regex;
+fn collect_enterprise_mgmt_task_guids() -> Option<crate::dsregcmd::DsregcmdScheduledTaskEvidence> {
+    const QUERY: &str = r#"
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$paths = @(ScheduledTasks\Get-ScheduledTask -TaskPath '\Microsoft\Windows\EnterpriseMgmt\*' |
+    Microsoft.PowerShell.Utility\Select-Object -ExpandProperty TaskPath -Unique)
+Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $paths -Compress
+"#;
 
-    let mut evidence = crate::dsregcmd::DsregcmdScheduledTaskEvidence::default();
-
-    let schtasks_path = match resolve_system32_binary("schtasks.exe") {
-        Ok(p) => p,
-        Err(e) => {
-            log::warn!("event=dsregcmd_schtasks_skipped reason={e}");
-            return evidence;
+    let powershell = match resolve_system32_binary(r"WindowsPowerShell\v1.0\powershell.exe") {
+        Ok(path) => path,
+        Err(error) => {
+            log::warn!("event=dsregcmd_task_scheduler_skipped reason={error}");
+            return None;
         }
     };
 
-    let output = match crate::process_util::hidden_command(&schtasks_path)
-        .args([
-            "/query",
-            "/TN",
-            r"\Microsoft\Windows\EnterpriseMgmt",
-            "/FO",
-            "LIST",
-        ])
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            log::error!("event=dsregcmd_schtasks_failed error={e}");
-            return evidence;
+    classify_enterprise_mgmt_tasks(
+        crate::process_util::hidden_command(&powershell)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                QUERY,
+            ])
+            .output(),
+    )
+}
+
+/// A failed process or unrecognized result is missing task evidence.
+/// An explicit empty array is collected evidence from an assessed folder.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn classify_enterprise_mgmt_tasks(
+    outcome: std::io::Result<std::process::Output>,
+) -> Option<crate::dsregcmd::DsregcmdScheduledTaskEvidence> {
+    let output = match outcome {
+        Ok(output) => output,
+        Err(error) => {
+            log::error!("event=dsregcmd_task_scheduler_failed error={error}");
+            return None;
         }
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        log::error!(
-            "event=dsregcmd_schtasks_failed exit_code={} stderr={}",
-            output.status.code().unwrap_or_default(),
-            stderr
+    if !output.status.success() || !output.stderr.iter().all(u8::is_ascii_whitespace) {
+        log::warn!(
+            "event=dsregcmd_task_scheduler_unavailable exit_code={:?}",
+            output.status.code()
         );
-        return evidence;
+        return None;
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let guid_re = Regex::new(
-        r"\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}",
-    )
-    .expect("valid GUID regex");
+    let Some(enterprise_mgmt_guids) = parse_enterprise_mgmt_task_guids(&output.stdout) else {
+        log::warn!("event=dsregcmd_task_scheduler_unrecognized_output");
+        return None;
+    };
+    log::info!(
+        "event=dsregcmd_task_scheduler_complete guid_count={}",
+        enterprise_mgmt_guids.len()
+    );
+    Some(crate::dsregcmd::DsregcmdScheduledTaskEvidence {
+        enterprise_mgmt_guids,
+    })
+}
 
-    let mut seen = std::collections::HashSet::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with("TaskName:") {
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_enterprise_mgmt_task_guids(stdout: &[u8]) -> Option<Vec<String>> {
+    const PREFIX: &str = "\\Microsoft\\Windows\\EnterpriseMgmt\\";
+    let paths: Vec<String> = serde_json::from_slice(stdout).ok()?;
+    let mut guids = std::collections::BTreeSet::new();
+    for path in paths {
+        let prefix = path.get(..PREFIX.len())?;
+        if !prefix.eq_ignore_ascii_case(PREFIX) || !path.ends_with('\\') {
+            return None;
+        }
+        let rest = &path[PREFIX.len()..];
+        let Some(folder) = rest.strip_suffix('\\') else {
+            continue;
+        };
+        if folder.contains('\\') {
             continue;
         }
-        for cap in guid_re.find_iter(trimmed) {
-            let guid = cap.as_str().to_string();
-            if seen.insert(guid.to_ascii_uppercase()) {
-                evidence.enterprise_mgmt_guids.push(guid);
-            }
+        if let Some(guid) = crate::dsregcmd::extended::unbraced_guid(folder) {
+            guids.insert(guid.to_ascii_lowercase());
         }
     }
-
-    log::info!(
-        "event=dsregcmd_schtasks_complete guid_count={}",
-        evidence.enterprise_mgmt_guids.len()
-    );
-
-    evidence
+    Some(guids.into_iter().collect())
 }
 
 #[cfg(target_os = "windows")]
@@ -1346,6 +1425,21 @@ extern "system" {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_existing_capture_root_cannot_be_reserved_again() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path().join("cmtraceopen-dsregcmd-capture-test");
+        assert_eq!(
+            super::reserve_capture_bundle_root(root.clone()).unwrap(),
+            root
+        );
+        let marker = root.join("owner.txt");
+        std::fs::write(&marker, b"first capture").expect("write first capture marker");
+
+        assert!(super::reserve_capture_bundle_root(root).is_err());
+        assert_eq!(std::fs::read(marker).unwrap(), b"first capture");
+    }
+
     /// #760: a write that cannot succeed must report it, not return a bundle.
     #[cfg(target_os = "windows")]
     #[test]
@@ -1510,6 +1604,8 @@ mod tests {
             registry_dir.join("enrollments.reg"),
             r#"Windows Registry Editor Version 5.00
 
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments]
+
 [HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\{11111111-2222-3333-4444-555555555555}]
     "UPN"="user@contoso.com"
     "ProviderID"="MS DM Server"
@@ -1630,6 +1726,347 @@ mod tests {
             Some(0)
         );
         assert!(missing(&genuine));
+    }
+
+    /// End to end through `load_bundle_evidence` with a status that shows MDM
+    /// URLs. The URLs never decide enrollment: an export that was not read
+    /// leaves `mdm_enrolled` unknown, and a read root-only export with no task
+    /// evidence is the registry negative.
+    #[test]
+    fn enrollments_export_end_to_end_with_mdm_urls_shown() {
+        let _env_guard = dsregcmd_test_env_lock()
+            .lock()
+            .expect("lock dsregcmd env guard");
+        let status = "\n AzureAdJoined : YES\n DomainJoined : NO\n TenantId : 11111111-2222-3333-4444-555555555555\n DeviceId : abcdefab-1111-2222-3333-abcdefabcdef\n MdmUrl : https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc\n MdmComplianceUrl : https://portal.manage.microsoft.com/?portalAction=Compliance\n";
+        let analyze_with_tasks = |export: Option<&[u8]>, unreadable: bool, tasks| {
+            let temp_dir = tempfile::tempdir().expect("create temp dir");
+            let registry_dir = temp_dir.path().join("evidence").join("registry");
+            std::fs::create_dir_all(&registry_dir).expect("create registry dir");
+            let file = registry_dir.join("enrollments.reg");
+            if let Some(bytes) = export {
+                std::fs::write(&file, bytes).expect("write export");
+            }
+            #[cfg(unix)]
+            if unreadable {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
+                    .expect("remove permissions");
+            }
+            #[cfg(not(unix))]
+            let _ = unreadable;
+            super::write_scheduled_task_evidence(temp_dir.path(), tasks)
+                .expect("write task evidence");
+            let evidence =
+                super::load_bundle_evidence(temp_dir.path().to_str().expect("utf8 path"));
+            crate::dsregcmd::analyze_text_with_evidence(status, evidence, jiff::Timestamp::now())
+                .expect("analysis succeeds")
+        };
+        let analyze = |export, unreadable| analyze_with_tasks(export, unreadable, None);
+        let missing = |result: &crate::dsregcmd::DsregcmdAnalysisResult| {
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "enrollment-missing-on-joined")
+        };
+        let root_only: &[u8] = b"Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\r\n";
+
+        let mut not_read = vec![
+            ("missing", analyze(None, false)),
+            ("empty", analyze(Some(b""), false)),
+            (
+                "undecodable",
+                analyze(Some(&[0x80, 0x81, 0x9D, 0xFF, 0x00, 0xC3]), false),
+            ),
+        ];
+        let root = std::str::from_utf8(root_only).expect("UTF-8 fixture");
+        let prefix = format!("{root}[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments\\");
+        let malformed_key = prefix
+            .encode_utf16()
+            .chain([0xD800])
+            .chain("1111111-2222-3333-4444-555555555555]\r\n".encode_utf16());
+        for (surrogate_label, odd_label, bom, encode) in [
+            (
+                "invalid UTF-16LE surrogate",
+                "incomplete UTF-16LE unit",
+                [0xFF, 0xFE],
+                u16::to_le_bytes as fn(u16) -> [u8; 2],
+            ),
+            (
+                "invalid UTF-16BE surrogate",
+                "incomplete UTF-16BE unit",
+                [0xFE, 0xFF],
+                u16::to_be_bytes,
+            ),
+        ] {
+            let invalid_surrogate: Vec<u8> = bom
+                .into_iter()
+                .chain(malformed_key.clone().flat_map(encode))
+                .collect();
+            not_read.push((surrogate_label, analyze(Some(&invalid_surrogate), false)));
+
+            let incomplete_unit: Vec<u8> = bom
+                .into_iter()
+                .chain(root.encode_utf16().flat_map(encode))
+                .chain([0x00])
+                .collect();
+            not_read.push((odd_label, analyze(Some(&incomplete_unit), false)));
+        }
+        // A privileged runner can still read a 0o000 file, which is not a gap.
+        let probe = tempfile::NamedTempFile::new().expect("probe file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o000))
+                .expect("remove probe permissions");
+        }
+        if std::fs::read(probe.path()).is_err() {
+            not_read.push(("unreadable", analyze(Some(root_only), true)));
+        }
+        for (name, result) in &not_read {
+            assert_eq!(result.derived.mdm_urls_present, Some(true), "{name}");
+            assert!(result.enrollment_evidence.is_none(), "{name}");
+            assert_eq!(result.derived.mdm_enrolled, None, "{name}");
+            assert!(!missing(result), "{name}");
+        }
+
+        let read_empty = analyze(Some(root_only), false);
+        assert_eq!(read_empty.derived.mdm_urls_present, Some(true));
+        assert!(read_empty.scheduled_task_evidence.is_none());
+        assert_eq!(read_empty.derived.mdm_enrolled, None);
+        assert_eq!(read_empty.derived.confirmed_enrollment_count, None);
+        assert!(!missing(&read_empty));
+
+        for code in [0, 1] {
+            let tasks = super::classify_enterprise_mgmt_tasks(native_task_output(code, b"[]"));
+            let result = analyze_with_tasks(Some(root_only), false, tasks.as_ref());
+            assert_eq!(result.derived.mdm_enrolled, (code == 0).then_some(false));
+            assert_eq!(
+                result.derived.confirmed_enrollment_count,
+                (code == 0).then_some(0)
+            );
+            assert_eq!(missing(&result), code == 0);
+        }
+    }
+
+    fn native_task_output(code: i32, stdout: &[u8]) -> std::io::Result<std::process::Output> {
+        Ok(std::process::Output {
+            status: exit_status(code),
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn enterprise_mgmt_task_guids_normalize_direct_guid_folders() {
+        let folders = [
+            r"\Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB\",
+            r"\microsoft\windows\enterprisemgmt\{aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb}\",
+            r"\Microsoft\Windows\EnterpriseMgmt\11111111-2222-3333-4444-555555555555\",
+            r"\Microsoft\Windows\EnterpriseMgmt\ソフト\",
+            r"\Microsoft\Windows\EnterpriseMgmt\{44444444-2222-3333-4444-555555555555\",
+            r"\Microsoft\Windows\EnterpriseMgmt\",
+            r"\Microsoft\Windows\EnterpriseMgmt\NotAGuid\aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb\",
+        ];
+        let stdout = serde_json::to_vec(&folders).unwrap();
+        let evidence =
+            super::classify_enterprise_mgmt_tasks(native_task_output(0, &stdout)).unwrap();
+        assert_eq!(
+            evidence.enterprise_mgmt_guids,
+            [
+                "11111111-2222-3333-4444-555555555555",
+                "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb",
+            ],
+        );
+    }
+
+    #[test]
+    fn an_observed_empty_enterprise_mgmt_folder_is_collected() {
+        assert_eq!(
+            super::classify_enterprise_mgmt_tasks(native_task_output(0, b"[]")),
+            Some(crate::dsregcmd::DsregcmdScheduledTaskEvidence::default()),
+        );
+    }
+
+    #[test]
+    fn failed_or_unrecognized_task_output_is_missing_evidence() {
+        let outside = [r"\Other\EnterpriseMgmt\aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb\"];
+        let json = serde_json::to_vec(&outside).unwrap();
+        assert!(super::classify_enterprise_mgmt_tasks(native_task_output(0, &json)).is_none());
+
+        let malformed: &[&[u8]] = &[
+            b"",
+            b"Permission denied",
+            br#"{"paths":[]}"#,
+            b"[\"\\\\Microsoft\\\\Windows\\\\EnterpriseMgmt\\\\\x83\"]",
+        ];
+        for stdout in malformed {
+            assert!(super::classify_enterprise_mgmt_tasks(native_task_output(0, stdout)).is_none());
+        }
+
+        assert!(super::classify_enterprise_mgmt_tasks(native_task_output(1, b"[]")).is_none());
+        let mut warning = native_task_output(0, b"[]").unwrap();
+        warning.stderr = b"partial listing warning".to_vec();
+        assert!(super::classify_enterprise_mgmt_tasks(Ok(warning)).is_none());
+        let denied = Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "task query denied",
+        ));
+        assert!(super::classify_enterprise_mgmt_tasks(denied).is_none());
+    }
+
+    #[test]
+    fn an_imported_task_artifact_requires_an_explicit_guid_list() {
+        let bundle = tempfile::tempdir().unwrap();
+        let folder = bundle.path().join("evidence").join("scheduled-tasks");
+        std::fs::create_dir_all(&folder).unwrap();
+        let artifact = folder.join("enterprise-mgmt-tasks.json");
+        std::fs::write(&artifact, "{}").unwrap();
+        assert!(super::load_scheduled_task_evidence_from_bundle(bundle.path()).is_none());
+        std::fs::write(&artifact, r#"{"enterpriseMgmtGuids":[]}"#).unwrap();
+        let observed = super::load_scheduled_task_evidence_from_bundle(bundle.path()).unwrap();
+        assert!(observed.enterprise_mgmt_guids.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires an accessible EnterpriseMgmt folder on a live Windows host"]
+    fn live_enterprise_mgmt_scope_is_assessable() {
+        let evidence = super::collect_enterprise_mgmt_task_guids()
+            .expect("EnterpriseMgmt task folder is accessible on this lab host");
+        println!(
+            "EnterpriseMgmt scope observed, {} GUID folders with registered tasks",
+            evidence.enterprise_mgmt_guids.len()
+        );
+    }
+
+    /// Only an assessable capture is written. Not assessable writes nothing,
+    /// so the bundle reads the task evidence as not collected, never as an
+    /// empty list.
+    #[test]
+    fn enterprise_mgmt_task_guids_are_written_only_when_assessable() {
+        let assessable_empty = crate::dsregcmd::DsregcmdScheduledTaskEvidence::default();
+        let assessable_one = crate::dsregcmd::DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: vec!["AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB".to_string()],
+        };
+        for evidence in [None, Some(&assessable_empty), Some(&assessable_one)] {
+            let bundle = tempfile::tempdir().expect("create temp dir");
+
+            let written = super::write_scheduled_task_evidence(bundle.path(), evidence)
+                .expect("write succeeds");
+
+            assert_eq!(written, evidence.is_some(), "{evidence:?}");
+            assert_eq!(
+                super::load_scheduled_task_evidence_from_bundle(bundle.path()).as_ref(),
+                evidence,
+                "{evidence:?}"
+            );
+        }
+    }
+
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(u32::try_from(code).expect("exit code"))
+        }
+    }
+
+    fn reg_output(code: i32) -> std::io::Result<std::process::Output> {
+        Ok(std::process::Output {
+            status: exit_status(code),
+            stdout: Vec::new(),
+            stderr: b"ERROR: The system was unable to find the specified registry key or value."
+                .to_vec(),
+        })
+    }
+
+    /// What an interrupted export can leave: the root key header only. Left in
+    /// place it would read as zero enrollments.
+    fn bundle_with_partial_enrollments_export() -> (tempfile::TempDir, std::path::PathBuf) {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let registry_dir = temp_dir.path().join("evidence").join("registry");
+        std::fs::create_dir_all(&registry_dir).expect("create registry dir");
+        let output = registry_dir.join("enrollments.reg");
+        std::fs::write(
+            &output,
+            "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\r\n",
+        )
+        .expect("write partial export");
+        assert_eq!(
+            super::registry::load_enrollment_evidence(temp_dir.path())
+                .map(|evidence| evidence.enrollment_count),
+            Some(0)
+        );
+        (temp_dir, output)
+    }
+
+    /// A `reg export` that exits non-zero or fails to start must leave the
+    /// artifact uncollected, never a partial file that reads as "no
+    /// enrollment". This is the decision the live capture makes for every
+    /// export.
+    #[test]
+    fn enrollments_export_failed_reg_export_is_not_collected() {
+        type RegRun = fn() -> std::io::Result<std::process::Output>;
+        let outcomes: [(&str, RegRun); 3] = [
+            ("exit 1", || reg_output(1)),
+            ("exit 5", || reg_output(5)),
+            ("failed to start", || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "reg.exe not found",
+                ))
+            }),
+        ];
+        for (name, outcome) in outcomes {
+            let (bundle, output) = bundle_with_partial_enrollments_export();
+
+            let kept = super::settle_registry_export(
+                r"HKLM\SOFTWARE\Microsoft\Enrollments",
+                &output,
+                outcome(),
+            );
+
+            assert!(!kept, "{name}");
+            assert!(!output.exists(), "{name}");
+            assert_eq!(
+                super::registry::load_enrollment_evidence(bundle.path()),
+                None,
+                "{name}"
+            );
+        }
+
+        // A failed export that wrote nothing has nothing to discard.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let missing = temp_dir.path().join("enrollments.reg");
+        assert!(!super::settle_registry_export(
+            r"HKLM\SOFTWARE\Microsoft\Enrollments",
+            &missing,
+            reg_output(1),
+        ));
+    }
+
+    #[test]
+    fn enrollments_export_successful_reg_export_is_kept() {
+        let (bundle, output) = bundle_with_partial_enrollments_export();
+
+        let kept = super::settle_registry_export(
+            r"HKLM\SOFTWARE\Microsoft\Enrollments",
+            &output,
+            reg_output(0),
+        );
+
+        assert!(kept);
+        assert!(output.exists());
+        assert_eq!(
+            super::registry::load_enrollment_evidence(bundle.path())
+                .map(|evidence| evidence.enrollment_count),
+            Some(0)
+        );
     }
 
     #[test]

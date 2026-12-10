@@ -1,9 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
   buildEndpointConnectivityGroup,
+  buildEnrollmentStatusGroup,
+  buildEnterpriseMgmtTasksGroup,
   buildProxyConfigGroup,
 } from "./fact-group-builders";
-import type { DsregcmdAnalysisResult } from "./types";
+import {
+  buildAnalysisResult,
+  buildDerived,
+  buildDiagnostic,
+  buildEnrollmentEntry,
+  buildFacts,
+} from "./dsregcmd-test-builders";
+import type { DsregcmdAnalysisResult, DsregcmdEnrollmentEntry } from "./types";
 
 function resultWith(
   overrides: Partial<DsregcmdAnalysisResult>,
@@ -84,5 +93,224 @@ describe("buildProxyConfigGroup", () => {
     expect(
       groups[0].rows.some((row) => row.label === "WinHTTP Proxy"),
     ).toBe(false);
+  });
+});
+
+/// GUID identity ignores braces and case, as the parser compares it (ruling on
+/// #924): Windows writes the Enrollments subkey unbraced, while a task GUID can
+/// arrive braced. GUIDs are synthetic.
+describe("enrollment and task GUID cross-reference", () => {
+  const unbracedRegistryGuid = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
+  const bracedTaskGuid = "{AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB}";
+  const result = buildAnalysisResult({
+    facts: buildFacts(),
+    enrollmentEvidence: {
+      enrollmentCount: 1,
+      enrollments: [
+        buildEnrollmentEntry({
+          guid: unbracedRegistryGuid,
+          upn: "user@contoso.test",
+          enrollmentState: 1,
+        }),
+      ],
+    },
+    scheduledTaskEvidence: { enterpriseMgmtGuids: [bracedTaskGuid] },
+  });
+
+  it("marks an unbraced registry enrollment as matched by a braced task GUID", () => {
+    const [group] = buildEnrollmentStatusGroup(result);
+    const row = group.rows.find((candidate) => candidate.label === "Registry entry 1");
+    expect(row?.value).toContain("task-matched");
+    expect(row?.tone ?? "neutral").toBe("neutral");
+  });
+
+  it("finds the registry match for a braced task GUID", () => {
+    const [group] = buildEnterpriseMgmtTasksGroup(result);
+    const row = group.rows.find((candidate) => candidate.label === bracedTaskGuid);
+    expect(row?.value).toContain("Registry match");
+    expect(row?.value).toContain("user@contoso.test");
+    expect(row?.tone ?? "neutral").toBe("neutral");
+  });
+
+  it("does not match a different GUID", () => {
+    const other = buildAnalysisResult({
+      ...result,
+      scheduledTaskEvidence: {
+        enterpriseMgmtGuids: ["{99999999-8888-7777-6666-555555555555}"],
+      },
+    });
+    const [enrollmentGroup] = buildEnrollmentStatusGroup(other);
+    expect(
+      enrollmentGroup.rows.find((row) => row.label === "Registry entry 1")?.value,
+    ).not.toContain("task-matched");
+    const [taskGroup] = buildEnterpriseMgmtTasksGroup(other);
+    expect(taskGroup.rows[1]?.value).toBe("No matching enrollment registry entry");
+  });
+});
+
+const KEY_ROW = "Distinct enrollment registry GUIDs";
+const CONFIRMED_ROW = "Confirmed enrollments in this capture";
+const MDM_GUID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+const MDM_GUID_VARIANT = "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+const GUID_B = "BBBBBBBB-2222-3333-4444-CCCCCCCCCCCC";
+
+const keyed = (
+  guid: string | null,
+  enrollmentState: number | null,
+  providerId: string | null = "MS DM Server",
+): DsregcmdEnrollmentEntry => buildEnrollmentEntry({ guid, enrollmentState, providerId });
+
+function enrollmentRows(result: DsregcmdAnalysisResult) {
+  const [group] = buildEnrollmentStatusGroup(result);
+  const row = (label: string) => group.rows.find((candidate) => candidate.label === label);
+  return { group, keyRow: row(KEY_ROW), confirmedRow: row(CONFIRMED_ROW) };
+}
+
+describe("Confirmed enrollment Facts", () => {
+  it.each([
+    [null, "Not Reported", "neutral"],
+    [0, "0", "neutral"],
+    [1, "1", "neutral"],
+    [2, "2", "warn"],
+  ] as const)("displays analyzer count %s and its associated tone", (count, label, tone) => {
+    const { confirmedRow } = enrollmentRows(
+      buildAnalysisResult({
+        derived: buildDerived({ confirmedEnrollmentCount: count }),
+        enrollmentEvidence: {
+          enrollmentCount: 2,
+          enrollments: [keyed(MDM_GUID, 1), keyed(GUID_B, 1)],
+        },
+        scheduledTaskEvidence: count === null
+          ? null
+          : { enterpriseMgmtGuids: [MDM_GUID_VARIANT, GUID_B].slice(0, count) },
+      }),
+    );
+    expect(confirmedRow).toMatchObject({ value: label, tone });
+  });
+});
+
+/// The registry-key row reads the parser's `enrollment-missing-on-joined`
+/// diagnostic and never re-derives it: it warns exactly when the diagnostic is
+/// raised.
+describe("Enrollment Status rows", () => {
+  const missingOnJoined = buildDiagnostic({
+    id: "enrollment-missing-on-joined",
+    severity: "Warning",
+  });
+
+  it("keeps registry keys informational when an observed task list is empty", () => {
+    const enrollments = Array.from({ length: 33 }, (_, index) =>
+      keyed("aaaaaaaa-1111-2222-3333-" + (index + 1).toString(16).padStart(12, "0"), 1, null),
+    );
+    const { keyRow, confirmedRow } = enrollmentRows(
+      buildAnalysisResult({
+        facts: buildFacts(),
+        derived: buildDerived({ confirmedEnrollmentCount: 0 }),
+        enrollmentEvidence: { enrollmentCount: enrollments.length, enrollments },
+        scheduledTaskEvidence: { enterpriseMgmtGuids: [] },
+      }),
+    );
+    expect(keyRow?.value).toBe("33");
+    expect(confirmedRow?.value).toBe("0");
+    expect(confirmedRow?.tone).toBe("neutral");
+  });
+
+  /** Analyses the parser produces, with registry evidence read. */
+  function parserState(
+    joined: boolean,
+    state: "confirmed" | "unconfirmed" | "negative" | "case-a",
+  ): DsregcmdAnalysisResult {
+    const facts = buildFacts();
+    facts.joinState.azureAdJoined = joined;
+    facts.joinState.domainJoined = false;
+    const enrollments =
+      state === "confirmed"
+        ? [keyed(MDM_GUID, 1)]
+        : state === "unconfirmed"
+          ? [keyed(MDM_GUID, 6)]
+          : [];
+    const mdmEnrolled =
+      state === "confirmed" ? true : state === "negative" ? false : null;
+    return buildAnalysisResult({
+      facts,
+      derived: buildDerived({
+        joinType: joined ? "EntraIdJoined" : "NotJoined",
+        mdmEnrolled,
+        confirmedEnrollmentCount: state === "confirmed" ? 1 : state === "case-a" ? 0 : null,
+      }),
+      diagnostics: state === "negative" && joined ? [missingOnJoined] : [],
+      enrollmentEvidence: { enrollmentCount: enrollments.length, enrollments },
+      scheduledTaskEvidence:
+        state === "confirmed" || state === "case-a"
+          ? { enterpriseMgmtGuids: [MDM_GUID_VARIANT] }
+          : null,
+    });
+  }
+
+  const STATES = ["confirmed", "unconfirmed", "negative", "case-a"] as const;
+  const CASES = [true, false].flatMap((joined) =>
+    STATES.map((state) => ({ joined, state })),
+  );
+
+  it.each(CASES)(
+    "joined=$joined $state: the key row warns exactly with the diagnostic",
+    ({ joined, state }) => {
+      const result = parserState(joined, state);
+      const { keyRow } = enrollmentRows(result);
+      const diagnosed = result.diagnostics.some(
+        (item) => item.id === "enrollment-missing-on-joined",
+      );
+      expect(keyRow?.tone === "warn").toBe(diagnosed);
+      expect(keyRow?.tone).toBe(
+        joined && state === "negative" ? "warn" : "neutral",
+      );
+    },
+  );
+
+  /// Fixtures where the diagnostic and the raw fields disagree, which the
+  /// parser never produces: the row follows the diagnostic, so rebuilding the
+  /// predicate from `mdmEnrolled` and the join state fails here.
+  it("follows the diagnostic, not the raw fields, when they disagree", () => {
+    const rawNegativeWithoutDiagnostic = parserState(true, "negative");
+    rawNegativeWithoutDiagnostic.diagnostics = [];
+    expect(enrollmentRows(rawNegativeWithoutDiagnostic).keyRow?.tone).toBe("neutral");
+
+    const diagnosticWithoutRawNegative = parserState(false, "case-a");
+    diagnosticWithoutRawNegative.diagnostics = [missingOnJoined];
+    expect(enrollmentRows(diagnosticWithoutRawNegative).keyRow?.tone).toBe("warn");
+  });
+
+  it("keeps the key row neutral for an empty registry beside a task GUID (case a)", () => {
+    const { keyRow } = enrollmentRows(parserState(true, "case-a"));
+    expect(keyRow?.value).toBe("0");
+    expect(keyRow?.tone).toBe("neutral");
+  });
+
+  it("never marks a count row good", () => {
+    const fixtures = CASES.map(({ joined, state }) => parserState(joined, state));
+    for (const result of fixtures) {
+      const { keyRow, confirmedRow } = enrollmentRows(result);
+      expect(keyRow?.tone).not.toBe("good");
+      expect(confirmedRow?.tone).not.toBe("good");
+    }
+  });
+
+  it("shows one registry key and an unreported confirmation count without task evidence", () => {
+    const { group, keyRow, confirmedRow } = enrollmentRows(
+      buildAnalysisResult({
+        facts: buildFacts(),
+        enrollmentEvidence: {
+          enrollmentCount: 1,
+          enrollments: [buildEnrollmentEntry({ guid: MDM_GUID })],
+        },
+      }),
+    );
+    expect(keyRow?.value).toBe("1");
+    expect(confirmedRow?.value).toBe("Not Reported");
+    expect(group.caption).not.toMatch(/MDM enrollment entries/);
+  });
+
+  it("renders no rows when the export was not read", () => {
+    expect(buildEnrollmentStatusGroup(buildAnalysisResult({ facts: buildFacts() }))).toEqual([]);
   });
 });
