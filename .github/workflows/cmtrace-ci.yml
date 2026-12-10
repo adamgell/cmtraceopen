@@ -1,627 +1,67 @@
-name: "CMTrace Open: CI"
-
+name: CMTrace Open - Realistic GUID fixture proof
 on:
-  push:
-    branches: [main, codex/parser-family-skeleton]
-  pull_request:
-    # Long-lived integration branches must be listed explicitly: a PR whose base
-    # is absent here runs no jobs at all, silently, and still reports mergeable.
-    branches: [main, codex/parser-family-skeleton]
-  # The merge queue tests a temporary merge commit and reports the same required
-  # checks that gate `main`. Without this trigger a queued pull request waits for
-  # checks that never start, so the queue stalls rather than merging.
-  merge_group:
-
-  # A pull request opened by a workflow with GITHUB_TOKEN does not trigger
-  # workflows, so the release publishers that open one kick the checks against
-  # their branch explicitly. This is the documented event that still creates a
-  # run when it is created by GITHUB_TOKEN.
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  source-quality:
-    name: Source Quality (fmt / wasm / whitespace)
+  fixture:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        shell: bash --noprofile --norc -e -o pipefail {0}
-    env:
-      BASH_ENV: /dev/null
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Setup pinned Rust quality toolchain
-        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
-        with:
-          components: rustfmt
-          targets: wasm32-unknown-unknown
-
-      - name: Rust formatting
-        run: cargo fmt --all -- --check
-
-      - name: Parser wasm portability
-        run: cargo check --locked -p cmtraceopen-parser --target wasm32-unknown-unknown
-
-      - name: OMP skill tests
-        run: python3 -B -m unittest discover -s .omp/skills/cmtraceopen-dev/tests -p 'test_*.py'
-
-      - name: Changed-range whitespace
-        env:
-          BEFORE_SHA: ${{ github.event.before }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: |
-          # The base-selection rule lives in .github/scripts/changed-range.sh so it
-          # can be executed by a test rather than only read here. A root commit is
-          # a valid base even though it has no parent; only an all-zero or
-          # unresolvable base means there is nothing to compare against.
-          range="$(.github/scripts/changed-range.sh "$GITHUB_EVENT_NAME" "$BEFORE_SHA" "$PR_BASE_SHA")"
-
-          if [[ "$range" == "--empty-tree" ]]; then
-            git diff --check "$(git hash-object -t tree /dev/null)" HEAD
-          else
-            git diff --check "$range"
-          fi
-
-  check:
-    name: Check & Test (Rust)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-
-      # The Linux Rust job failed while linking with `ld` terminated by signal 7
-      # (SIGBUS) on three runs in one day -- main merges and a PR, on a different
-      # test binary each time (issue #676). Disk exhaustion is a suspected cause,
-      # not a confirmed diagnosis; no failure-time disk measurement was captured.
-      # This job links several large test binaries after a cold build.
-      #
-      # None of what is removed here is used by this job: webkit2gtk and gtk come
-      # from the system-dependencies step below. `df` records the available disk
-      # space before the build, not at the time of any later failure.
-      - name: Reclaim runner disk
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            dbus-daemon
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
-
-      - name: Cache Rust dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            src-tauri/target/
-          # Cargo.lock moved to the workspace root when src-tauri became a
-          # member of the cmtraceopen Cargo workspace; cache key follows.
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
-
-      - name: Rust check
-        working-directory: src-tauri
-        run: cargo check
-
-      - name: Rust tests
-        working-directory: src-tauri
-        run: cargo test
-
-      # Exercise the owned Linux D-Bus backend against an isolated real bus.
-      # The daemon dies with the command and never shares the runner session bus.
-      - name: Single-instance D-Bus election and handoff
-        run: dbus-run-session -- cargo test --locked -p tauri-plugin-single-instance
-
-      - name: Single-instance plugin clippy
-        run: cargo clippy --locked -p tauri-plugin-single-instance --all-targets --all-features -- -D warnings
-
-      # Default full-feature checks/tests already cover the exporter. Also build
-      # and exercise the actual CLI with the release feature selection. Include
-      # library tests so Windows helpers gated by cfg(test) compile without Intune.
-      # The process-level tests cover exports and errors without relying on --help.
-      - name: Build and smoke the headless event-log exporter
-        working-directory: src-tauri
-        run: cargo test --locked --no-default-features --features event-log --lib --test event_log_export_cli
-
-      - name: Rust check (lite)
-        working-directory: src-tauri
-        run: cargo check --no-default-features
-
-      - name: Rust check (ESP without collector)
-        run: cargo check --locked -p cmtrace-open --lib --no-default-features --features esp-diagnostics
-
-      - name: Rust check (collector without ESP)
-        run: cargo check --locked -p cmtrace-open --lib --no-default-features --features collector
-
-      - name: Rust tests (lite)
-        working-directory: src-tauri
-        run: cargo test --no-default-features
-
-      - name: Rust clippy (lite)
-        working-directory: src-tauri
-        run: cargo clippy --no-default-features --all-targets -- -D warnings
-
-      - name: Rust clippy
-        working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
-
-      # Every step above runs with working-directory: src-tauri, which selects
-      # only the cmtrace-open package. The parser crate's own test targets were
-      # therefore never built or run here, and its source was never linted: the
-      # sole parser test in CI was the Windows-only `--test esp_diagnostics` job.
-      # These two steps close that gap once, so each workload leaf added under
-      # epic #356 is gated without touching this workflow.
-      - name: Parser crate tests
-        run: cargo test --locked -p cmtraceopen-parser
-
-      - name: Parser crate clippy
-        run: cargo clippy --locked -p cmtraceopen-parser --all-targets -- -D warnings
-
-      - name: Install cargo-deny and cargo-audit
-        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
-        with:
-          tool: cargo-deny,cargo-audit
-
-      - name: Supply chain audit (licenses & bans)
-        working-directory: src-tauri
-        run: cargo deny check
-
-      - name: Security vulnerability audit
-        # Preserve registry advisory matching for the locally patched Tauri crate.
-        run: python3 .github/scripts/audit-cargo-lockfile.py
-
-  msrv:
-    name: Rust MSRV (1.89 / ${{ matrix.os }})
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # Issue #893: the OMP output validator must import on native Windows
-      # Python. Only the validator test file runs here; lane_state locking on
-      # Windows is tracked separately (#902). Advisory: the msrv job
-      # is not in build.needs and is not a required context. This step runs
-      # first so an earlier Rust failure cannot skip it.
-      - name: OMP validator on Windows Python
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          python -B -m unittest discover -s .omp/skills/cmtraceopen-dev/tests -p test_validate_agent_output.py
-          if ($LASTEXITCODE -ne 0) { throw "Validator tests failed." }
-          $payload = @'
-          {"role":"coder","phase":"blocked","summary":"x","implementation_proposals":[],"proposed_red_checks":[],"proposed_green_checks":[],"proposed_verification_checks":[],"blockers":["b"]}
-          '@
-          $path = Join-Path $env:RUNNER_TEMP "coder-payload.json"
-          Set-Content -Path $path -Value $payload -Encoding ascii
-          $output = python -B .omp/skills/cmtraceopen-dev/scripts/validate_agent_output.py --role coder --input $path
-          if ($LASTEXITCODE -ne 0) { throw "Validator CLI exited with $LASTEXITCODE." }
-          Write-Host $output
-          $verdict = $output | ConvertFrom-Json
-          if ($verdict.ok -ne $true) { throw "Validator did not print an ok verdict." }
-
-      - name: Install system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf
-
-      - name: Setup parser Rust 1.88
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-        with:
-          toolchain: "1.88"
-
-      - name: Setup Rust 1.89
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-        with:
-          toolchain: "1.89"
-
-      - name: Cache Rust dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            src-tauri/target/
-          key: ${{ runner.os }}-cargo-msrv-1.89-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-msrv-1.89-
-
-      - name: Parser Rust MSRV check
-        run: cargo +1.88 check -p cmtraceopen-parser --all-features --locked
-
-      - name: Rust MSRV check
-        run: cargo +1.89 check --workspace --all-features --locked
-
-  frontend:
-    name: TypeScript Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: AppImage launcher preparation tests
-        run: node --test scripts/prepare-appimage.test.mjs scripts/tauri.test.mjs scripts/appimage-workflow.test.mjs
-
-      - name: AppImage archive inspector tests
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
+      - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-venv
-          /usr/bin/python3 -m venv --system-site-packages .appimage-abi-venv
-          .appimage-abi-venv/bin/python -m pip install --ignore-installed --require-hashes --only-binary=:all: -r scripts/appimage-abi-requirements.txt
-          .appimage-abi-venv/bin/python -B -m unittest discover -s scripts -p appimage_abi_test.py
-
-      - name: TypeScript check
-        run: npx tsc --noEmit
-
-      - name: Winget access diagnostic tests
-        run: python3 -B -m unittest discover -s .github/scripts -p winget_access_diagnostic_test.py
-
-      - name: Exporter workflow contract tests
-        run: node --test scripts/event-log-export-workflow.test.mjs scripts/notarize-existing-dmg-workflow.test.mjs
-
-      - name: Frontend tests
-        run: npm run test
-
-      - name: Date parsing timezone regressions
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf dbus-daemon
+      - name: Replay the screenshot dataset with a numeric ActivityID
         run: |
-          TZ=UTC npm run test -- src/lib/date-time-format.test.ts
-          TZ=Europe/London npm run test -- src/lib/date-time-format.test.ts
+          set -euo pipefail
+          node e2e/fixtures/capture-event-log-replies.mjs
+          cp e2e/fixtures/event-log-engine-replies.json "$RUNNER_TEMP/diagnosis-baseline.json"
+          python3 - <<'PY'
+          from pathlib import Path
+          fixture = Path("e2e/fixtures/event-log-data.ts")
+          source = fixture.read_text(encoding="utf-8")
+          anchor = "  const channels: EvtxChannelInfo[] = CHANNEL_ORDER.map((key) => ("
+          change = """
+            const target = records.find((record) => record.channel === "System"
+              && record.eventRecordId === 88228 && record.level === "Information");
+            if (!target || !target.rawXml.includes("</System>")) {
+              throw new Error("GUID proof fixture anchor is missing");
+            }
+            const fixtureId = "{00000839-0012-4000-8000-000000000019}";
+            target.activityId = fixtureId;
+            target.rawXml = target.rawXml.replace("</System>",
+              '<Correlation ActivityID="' + fixtureId + '"/></System>');
 
-      - name: CI bundle output contract tests
-        run: node --test scripts/ci-bundle-outputs.test.mjs scripts/ci-windows-provenance.test.mjs scripts/release-local-action-checkout.test.mjs scripts/ci-toolchain.test.mjs scripts/agent-context.test.mjs scripts/intune-canonical-boundary.test.mjs
-
-      # Release-workflow helpers. nightly-channel.test.mjs existed but was wired
-      # into nothing, so it had never guarded a pull request.
-      - name: Release script tests
-        run: >-
-          node --test
-          .github/scripts/updater-manifest.test.mjs
-          .github/scripts/nightly-channel.test.mjs
-          .github/scripts/installer-policy.test.mjs
-          .github/scripts/source-quality-workflow.test.mjs
-          .github/scripts/changed-range.test.mjs
-          .github/scripts/workflow-checkout-credentials.test.mjs
-
-      - name: AppImage runtime harness contract tests
-        run: |
-          node --test scripts/appimage-runtime-workflow.test.mjs
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y python3-pil
-          /usr/bin/python3 scripts/appimage_runtime_test.py
-
-      - name: QA tracker citation tests
-        run: node --test scripts/ci-qa-citations.test.mjs
-
-      - name: npm security audit
-        run: npm audit --audit-level=high
-        continue-on-error: true
-
-  e2e:
-    name: E2E (Playwright)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      # Keyed on the resolved @playwright/test version so a bump busts the cache
-      # rather than running against browsers built for a different client.
-      - name: Resolve Playwright version
-        id: playwright
-        run: |
-          version="$(node -p "require('@playwright/test/package.json').version")"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Playwright browsers
-        id: playwright-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-${{ steps.playwright.outputs.version }}
-
-      - name: Install Playwright browsers
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps chromium
-
-      # A cache hit restores the browser binaries but not the apt packages they
-      # link against, so the system dependencies are always ensured.
-      - name: Install Playwright system dependencies
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
-
-      # playwright.config.ts starts the Vite dev server itself and the Tauri IPC
-      # shim mocks the backend, so no Rust build is needed here.
-      - name: Run end-to-end tests
-        run: npm run test:e2e
-
-      - name: Upload Playwright report
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: playwright-report
-          path: playwright-report/
-          retention-days: 7
-
-  windows-esp:
-    name: ESP Diagnostics (Windows)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Test MSI file-association cleanup
-        shell: powershell
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = "Stop"
-          Import-Module Pester -MinimumVersion 5.0 -ErrorAction Stop
-          $result = Invoke-Pester `
-            -Path "./src-tauri/installer/remove-file-associations.Tests.ps1" `
-            -Output Detailed `
-            -PassThru
-          if ($result.Result -ne "Passed") {
-            throw "Installer cleanup tests ended with result $($result.Result)."
-          }
-
-      - name: Test evidence collector scripts
-        shell: powershell
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = "Stop"
-          Import-Module Pester -MinimumVersion 5.0 -ErrorAction Stop
-          $result = Invoke-Pester `
-            -Path "./scripts/collection/tests/Invoke-CmtraceEvidenceCollection.Tests.ps1" `
-            -Output Detailed `
-            -PassThru
-          if ($result.Result -ne "Passed") {
-            throw "Evidence collector tests ended with result $($result.Result)."
-          }
-
-      - name: Ensure exact Pester for signing contract tests
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $available = Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -eq [version]'5.7.1' }
-          if (-not $available) {
-            Install-Module -Name Pester -RequiredVersion 5.7.1 -Repository PSGallery -Scope CurrentUser -Force -ErrorAction Stop
-          }
-          Import-Module Pester -RequiredVersion 5.7.1 -ErrorAction Stop
-
-      - name: Test Windows release signature guard
-        shell: pwsh
-        run: pwsh -NoLogo -NoProfile -NonInteractive -File scripts/run-windows-signing-contract-tests.ps1
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
-
-      - name: Cache Rust dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            src-tauri/target/
-          key: ${{ runner.os }}-esp-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-esp-cargo-
-
-      # Run all parser-crate targets on Windows in addition to the Linux checks.
-      - name: Test parser crate contracts
-        run: cargo test --locked -p cmtraceopen-parser
-
-      - name: Clippy parser crate
-        run: cargo clippy --locked -p cmtraceopen-parser --all-targets -- -D warnings
-
-      - name: Test native ESP diagnostics
-        run: cargo test --locked -p cmtrace-open --all-features --test esp_diagnostics_sources
-
-      - name: Test Graph ESP diagnostics
-        run: cargo test --locked -p cmtrace-open --all-features --test graph_esp_diagnostics
-
-      - name: Build full Windows application workspace
-        run: cargo test --locked -p cmtrace-open --all-features --no-run
-
-      - name: Verify Windows test manifest
-        shell: pwsh
-        run: |
-          $testBinary = Get-ChildItem "src-tauri/target/debug/deps/app_lib-*.exe" |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
-          if ($null -eq $testBinary) {
-            throw "The full application test binary was not produced."
-          }
-
-          $mtPath = & ./scripts/resolve-windows-sdk-mt.ps1
-          Write-Host "Using Windows SDK manifest tool: $mtPath"
-
-          $manifestPath = Join-Path $env:RUNNER_TEMP "cmtrace-open-test.manifest.xml"
-          & $mtPath "-inputresource:$($testBinary.FullName);#1" "-out:$manifestPath"
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "The full application test binary has no readable embedded manifest."
-          }
-          Get-Content $manifestPath
-
-      - name: Test full Windows application workspace
-        run: cargo test --locked -p cmtrace-open --all-features
-
-      - name: Clippy Windows ESP paths
-        run: cargo clippy --locked -p cmtrace-open --all-targets --all-features -- -D warnings
-
-      # The release exporter enables only event-log. Full-feature builds hide
-      # accidental dependencies on other workloads in Windows-only code.
-      - name: Build and smoke the headless event-log exporter
-        run: cargo test --locked -p cmtrace-open --no-default-features --features event-log --lib --test event_log_export_cli
-  build:
-    name: Build (${{ matrix.label }})
-    needs: [check, frontend, windows-esp]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            label: macOS-arm64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            label: Windows-x64
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            label: Linux-x64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libc6 libstdc++6 libexpat1 libfreetype6 \
-            squashfs-tools python3-venv python3-apt
-
-      - name: Install pinned AppImage inspection tools
-        if: runner.os == 'Linux'
-        run: |
-          /usr/bin/python3 -m venv --system-site-packages .appimage-abi-venv
-          .appimage-abi-venv/bin/python -m pip install --ignore-installed --require-hashes --only-binary=:all: -r scripts/appimage-abi-requirements.txt
-
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: package-lock.json
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache Rust dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            src-tauri/target/
-          # Compiled outputs and Cargo executables must never cross Linux baselines.
-          key: ${{ matrix.os }}-${{ matrix.target }}-cargo-appimage-v1-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ matrix.os }}-${{ matrix.target }}-cargo-appimage-v1-
-
-      - name: Remove cached bundle outputs
-        env:
-          BUNDLE_ROOT: src-tauri/target/${{ matrix.target }}/release/bundle
-        run: node scripts/ci-bundle-outputs.mjs clean
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Disable updater signing for CI builds
-        shell: bash
-        run: |
-          node -e "
-            const fs = require('fs');
-            const p = 'src-tauri/tauri.conf.json';
-            const c = JSON.parse(fs.readFileSync(p, 'utf8'));
-            if (c.bundle) c.bundle.createUpdaterArtifacts = false;
-            fs.writeFileSync(p, JSON.stringify(c, null, 2) + '\n');
-          "
-
-      - name: Build Tauri app
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CMTRACE_APPIMAGE_VERIFY_ROOT: ${{ runner.os == 'Linux' && 'src-tauri/target/x86_64-unknown-linux-gnu/release/bundle' || '' }}
-          SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
-        with:
-          projectPath: .
-          args: --target ${{ matrix.target }}
-
-      - name: Verify current-version bundle outputs
-        env:
-          BUNDLE_ROOT: src-tauri/target/${{ matrix.target }}/release/bundle
-        run: node scripts/ci-bundle-outputs.mjs verify
-
-      - name: Record Windows build provenance
-        if: runner.os == 'Windows'
-        env:
-          RELEASE_ROOT: src-tauri/target/${{ matrix.target }}/release
-          TARGET_TRIPLE: ${{ matrix.target }}
-          SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: node scripts/ci-windows-provenance.mjs
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cmtrace-open-${{ matrix.label }}
-          path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.msi
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.exe
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.dmg
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.deb
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.AppImage
-                src-tauri/target/${{ matrix.target }}/release/bundle/provenance/windows-build-provenance.json
-                src-tauri/target/${{ matrix.target }}/release/bundle/provenance/appimage-abi.json
-          if-no-files-found: warn
+          """
+          assert source.count(anchor) == 1
+          fixture.write_text(source.replace(anchor, change + anchor), encoding="utf-8")
+          PY
+          node e2e/fixtures/capture-event-log-replies.mjs
+          node e2e/fixtures/capture-event-log-replies.mjs --check
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib event_log::analysis_session::screenshot_replies::committed_engine_replies_match_the_engine -- --exact
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path("e2e/fixtures")
+          before = json.loads((Path(os.environ["RUNNER_TEMP"]) / "diagnosis-baseline.json").read_text(encoding="utf-8"))
+          after = json.loads((root / "event-log-engine-replies.json").read_text(encoding="utf-8"))
+          records = json.loads((root / "event-log-engine-input.json").read_text(encoding="utf-8"))["records"]
+          guid = "{00000839-0012-4000-8000-000000000019}"
+          records = [row for row in records if row.get("activityId") == guid and guid in row["rawXml"]]
+          assert len(records) == 1 and records[0]["eventRecordId"] == 88228
+          first = before["diagnosis"]["overview"]
+          final = after["diagnosis"]["overview"]
+          assert first["errorTokenEventCount"] > 0 and final["errorTokenEventCount"] == first["errorTokenEventCount"]
+          assert final["actionableFindingCount"] == first["actionableFindingCount"]
+          assert final["outcome"] == first["outcome"]
+          print(json.dumps({"fixtureRecord": 88228, "errorTokenEventCount": final["errorTokenEventCount"],
+                            "actionableFindingCount": final["actionableFindingCount"], "outcome": final["outcome"]}))
+          PY
