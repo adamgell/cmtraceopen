@@ -274,6 +274,37 @@ describe("the Timeline view in the workspace", () => {
     expect(lanesRegion()!.querySelector('[data-evtx-layer="wash"]')).toBeNull();
   });
 
+  it("preserves the range when Escape cancels a pending pointer press", async () => {
+    const records = twelve();
+    seed(records);
+    render(<EventLogWorkspace />);
+    await showTimeline();
+    const histogram = buildHistogram(records, "utc", undefined, Date.now());
+    const range = { startMs: histogram.edges[2], endMs: histogram.edges[5] };
+    act(() => useEvtxStore.setState({ timeRange: range }));
+
+    const slider = lanesSlider();
+    const setPointerCapture = vi.fn();
+    const releasePointerCapture = vi.fn();
+    Object.assign(slider, { setPointerCapture, hasPointerCapture: () => true, releasePointerCapture });
+    const press = { clientX: LEFT + 50, clientY: 18, pointerId: 3 };
+    fireEvent.pointerDown(slider, { ...press, button: 0, buttons: 1, isPrimary: true });
+    fireEvent.pointerMove(slider, { ...press, clientX: press.clientX + 1, buttons: 1 });
+    expect(setPointerCapture).toHaveBeenCalledExactlyOnceWith(press.pointerId);
+
+    fireEvent.keyDown(slider, { key: "Escape" });
+    expect(storeRange()).toEqual(range);
+    expect(releasePointerCapture).toHaveBeenCalledExactlyOnceWith(press.pointerId);
+    const selected = useEvtxStore.getState().selectedRecordId;
+    fireEvent.pointerUp(slider, press);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(selected);
+    expect(releasePointerCapture).toHaveBeenCalledTimes(1);
+    expect(storeRange()).toEqual(range);
+
+    fireEvent.keyDown(slider, { key: "Escape" });
+    expect(storeRange()).toBeNull();
+  });
+
   it("still clears the range with Escape while the pointer rests on a dot and its tooltip shows", async () => {
     const records = twelve();
     seed(records);

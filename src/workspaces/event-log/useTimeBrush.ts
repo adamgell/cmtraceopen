@@ -252,8 +252,8 @@ export function useTimeBrush<Plot>({
     if (!ready || event.ctrlKey || event.metaKey || event.altKey) return;
     setKeyboardMode(true);
     if (event.key === "Escape") {
-      // Spend Escape only on a draft. Otherwise the workspace can clear the applied range.
-      if (dragging || key?.anchor != null) {
+      // Spend Escape on an owned press or keyboard draft. Otherwise the workspace can clear the applied range.
+      if (hasPress || key?.anchor != null) {
         event.preventDefault();
         setKeys(key === null ? null : { cursor: key.cursor, anchor: null });
       }
