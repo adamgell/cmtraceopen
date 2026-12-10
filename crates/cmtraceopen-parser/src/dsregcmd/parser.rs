@@ -6,9 +6,22 @@ use std::sync::OnceLock;
 fn field_line_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"(?m)^\s*([^\r\n:=][^\r\n:=]*?)\s*[:=]\s*([^\r\n]*)\s*$")
+        Regex::new(r"(?m)^[^\S\r\n]*([^\r\n:=][^\r\n:=]*?)[^\S\r\n]*[:=][^\S\r\n]*([^\r\n]*)\r?$")
             .expect("valid dsregcmd field regex")
     })
+}
+
+/// Byte range of the present DomainName value on one physical status line.
+pub(super) fn status_domain_name_range(line: &str) -> Option<std::ops::Range<usize>> {
+    let fields = field_line_re().captures(line)?;
+    if normalize_key(fields.get(1)?.as_str()) != "domainname" {
+        return None;
+    }
+    let raw = fields.get(2)?;
+    let value = normalize_absent(raw.as_str())?;
+    let leading_whitespace = raw.as_str().len() - raw.as_str().trim_start().len();
+    let start = raw.start() + leading_whitespace;
+    Some(start..start + value.len())
 }
 
 /// Parse `dsregcmd /status` text into its typed facts.
@@ -243,7 +256,7 @@ fn normalize_key(key: &str) -> String {
         .collect()
 }
 
-fn normalize_absent(value: &str) -> Option<String> {
+fn normalize_absent(value: &str) -> Option<&str> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
@@ -253,11 +266,11 @@ fn normalize_absent(value: &str) -> Option<String> {
         return None;
     }
 
-    Some(trimmed.to_string())
+    Some(trimmed)
 }
 
 fn set_string(slot: &mut Option<String>, value: &str) -> bool {
-    *slot = normalize_absent(value);
+    *slot = normalize_absent(value).map(str::to_owned);
     true
 }
 
