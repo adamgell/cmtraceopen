@@ -127,6 +127,29 @@ describe("cancelling an in-flight channel load", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it("stops a Load waiting for Clear before any query starts", async () => {
+    const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
+    useEvtxStore.setState({ sourceMode: "live", loadedChannels: new Set(["Application"]) });
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "evtx_clear_channel") return pendingClear.promise;
+      if (name === "evtx_query_channels") throw new Error("query started after Stop");
+      return undefined;
+    });
+
+    const clear = useEvtxStore.getState().clearChannel("Application", true);
+    const load = useEvtxStore.getState().queryChannels(["System"]);
+    const loadingBeforeStop = useEvtxStore.getState().isLoading;
+    await cancelActiveLoad();
+    const loadingAfterStop = useEvtxStore.getState().isLoading;
+    pendingClear.resolve({ channel: "Application", result: { status: "cleared" } });
+    await expect(clear).resolves.toEqual({ status: "cleared" });
+    await load;
+
+    expect(loadingBeforeStop).toBe(true);
+    expect(loadingAfterStop).toBe(false);
+    expect(invoke).not.toHaveBeenCalledWith("evtx_query_channels", expect.anything());
+  });
+
   it("keeps the partial records, says the load was stopped, and leaves Load available", async () => {
     // A deliberately stopped read is a partial read. The rows that did arrive are real and stay
     // on screen; the gap says what was not fetched; and the channel must not count as loaded,

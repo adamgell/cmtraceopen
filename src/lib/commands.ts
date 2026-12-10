@@ -27,11 +27,13 @@ import type {
   EventLogSourceManifest,
   EventLogSourceManifestEntry,
   EventLogSourceSelection,
+  EventQueryFilterSubset,
   DiagnosisOverview,
   EvtxCoverageGap,
   EvtxChannelInfo,
   EvtxParseResult,
   EvtxRecord,
+  EvtxTailStatus,
 } from "../workspaces/event-log/types";
 import { assertParseResultShape } from "../workspaces/event-log/evtx-coverage";
 import {
@@ -827,8 +829,10 @@ function decodeTimelineBundle(
   return value;
 }
 
+export class InvalidCommandResponseError extends Error {}
+
 function invalidCommandResponse(commandName: string): never {
-  throw new Error(`Command '${commandName}' returned an invalid response.`);
+  throw new InvalidCommandResponseError(`Command '${commandName}' returned an invalid response.`);
 }
 
 type CommandFieldValidator = (value: unknown) => boolean;
@@ -1377,6 +1381,21 @@ function decodeEventLogClearResponse(
   return invalidCommandResponse(commandName);
 }
 
+function decodeEventLogTailStatus(value: unknown, commandName: string): EvtxTailStatus {
+  const status = decodeRecordResponse<EvtxTailStatus>(value, commandName, {
+    requestId: (field) => typeof field === "string",
+    channel: (field) => typeof field === "string",
+    mode: (field) => field === "subscription" || field === "polling" || field === "unsupported",
+    active: (field) => typeof field === "boolean",
+    nextSequence: isNonNegativeCommandCount,
+    coverageGaps: isStringArray,
+  });
+  if (status.mode === "unsupported" && status.active) {
+    return invalidCommandResponse(commandName);
+  }
+  return status;
+}
+
 export async function expandEventLogSources(
   sources: EventLogSourceSelection[],
 ): Promise<EventLogSourceManifest> {
@@ -1403,6 +1422,19 @@ export async function clearEventLogChannel(
   });
   if (response.channel !== channel) {
     return invalidCommandResponse("evtx_clear_channel");
+  }
+  return response;
+}
+
+export async function startEventLogTail(args: {
+  channel: string;
+  requestId: string;
+  filter: EventQueryFilterSubset;
+  remoteMachine: string | null;
+}): Promise<EvtxTailStatus> {
+  const response = await invokeCommand("evtx_start_tail", args);
+  if (response.channel !== args.channel || response.requestId !== args.requestId) {
+    return invalidCommandResponse("evtx_start_tail");
   }
   return response;
 }
@@ -3251,6 +3283,7 @@ const COMMAND_DECODERS = {
   evtx_expand_sources: decodeEventLogSourceManifest,
   evtx_parse_manifest: decodeEventLogParseResult,
   evtx_clear_channel: decodeEventLogClearResponse,
+  evtx_start_tail: decodeEventLogTailStatus,
   evtx_create_export_session: decodeEventLogExportSessionStatus,
   evtx_append_export_chunk: decodeEventLogExportSessionStatus,
   evtx_finalize_export_session: decodeEventLogExportResult,
