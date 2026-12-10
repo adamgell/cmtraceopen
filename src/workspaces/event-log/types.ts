@@ -84,6 +84,11 @@ export type EvtxCoverageGapKind =
   | "missing"
   | "invalidPattern"
   | "limitReached"
+  | "tailDelivery"
+  | "tailReceiptMissing"
+  | "tailStart"
+  | "tailStop"
+  | "tailPollingFallback"
   | "tailDiagnosticsCoalesced"
   | "empty"
   | "file"
@@ -106,6 +111,14 @@ export interface EvtxCoverageGap {
   source: string;
   kind: EvtxCoverageGapKind;
   reason: string;
+  /** Exact requested channel whose native scan could not read it. */
+  unreadChannel?: string;
+  /** Positive canonical decimal u128, present only on a coalesced tail diagnostic. */
+  coalescedCount?: string;
+  /** Tail delivery sequence or first missing receipt. */
+  tailSequence?: number;
+  /** Last missing sequence, inclusive, on a multi-batch range. */
+  tailLastSequence?: number;
   chunkId?: number;
   eventRecordId?: number;
   /** Exact decimal u64 identity when the JSON number is outside JavaScript's safe range. */
@@ -170,7 +183,7 @@ export interface EvtxTailStatus {
   mode: EvtxLiveMode;
   active: boolean;
   nextSequence: number;
-  coverageGaps: string[];
+  coverageGaps: EvtxCoverageGap[];
 }
 
 export interface EvtxTailBatch {
@@ -179,7 +192,7 @@ export interface EvtxTailBatch {
   sequence: number;
   mode: EvtxLiveMode;
   records: EvtxRecord[];
-  coverageGaps: string[];
+  coverageGaps: EvtxCoverageGap[];
 }
 
 export type EvtxClearResult =

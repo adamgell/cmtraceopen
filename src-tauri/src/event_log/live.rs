@@ -19,16 +19,16 @@ use std::time::Duration;
 #[cfg(any(target_os = "windows", test))]
 use super::event_node::{extract_event_data, extract_system_fields, parse_event_xml};
 #[cfg(target_os = "windows")]
-use super::models::{
-    ChannelEnabledState, ChannelSourceType, EvtxClearResult, EvtxClearStatus, EvtxTailStatus,
-};
+use super::models::{ChannelEnabledState, ChannelSourceType, EvtxClearResult, EvtxClearStatus};
 use super::models::{EvtxChannelInfo, EvtxCoverageGap, EvtxCoverageGapKind, EvtxRecord};
 // Only the Windows-only provider-message recovery path and its tests name this type, so it is
 // imported under the same gate: importing it unconditionally warns on macOS and Linux builds.
 #[cfg(any(target_os = "windows", test))]
 use super::models::EvtxField;
 #[cfg(any(target_os = "windows", test))]
-use super::models::{EvtxLiveMode, EvtxTailBatch, ProviderMessageCoverage, ProviderMessageStage};
+use super::models::{
+    EvtxLiveMode, EvtxTailBatch, EvtxTailStatus, ProviderMessageCoverage, ProviderMessageStage,
+};
 #[cfg(any(target_os = "windows", test))]
 use super::parser::DescriptionOutcome;
 use super::provider_db::ProviderStore;
@@ -109,6 +109,14 @@ pub struct ChannelScan {
     pub cancelled: bool,
 }
 
+impl ChannelScan {
+    pub fn is_entirely_unread(&self) -> bool {
+        self.delivered == 0
+            && !self.cancelled
+            && self.gaps.iter().all(|gap| gap.read_failure_path.is_some())
+    }
+}
+
 /// One reason part of a channel is missing from a scan, with the coverage kind it reports.
 ///
 /// The kind is decided where the Windows error code is still in hand. Recovering it later from the
@@ -120,6 +128,7 @@ pub struct ScanGap {
     pub read_failure_path: Option<String>,
     /// Operator-facing explanation, prefixed with the channel path it describes.
     pub message: String,
+    pub coalesced_count: u128,
 }
 
 impl ScanGap {
@@ -129,6 +138,7 @@ impl ScanGap {
             kind: EvtxCoverageGapKind::Record,
             read_failure_path: None,
             message,
+            coalesced_count: 0,
         }
     }
 
@@ -142,7 +152,30 @@ impl ScanGap {
             }),
             read_failure_path: failure.code.map(|_| source.to_string()),
             message: failure.message,
+            coalesced_count: 0,
         }
+    }
+
+    pub fn to_coverage(
+        &self,
+        source: &str,
+        channel: &str,
+        entirely_unread: bool,
+    ) -> EvtxCoverageGap {
+        let reason = self
+            .message
+            .strip_prefix(&format!("{source}: "))
+            .unwrap_or(&self.message);
+        let mut coverage = EvtxCoverageGap::new(source, self.kind, reason);
+        if entirely_unread
+            && self
+                .read_failure_path
+                .as_deref()
+                .is_some_and(|path| path.eq_ignore_ascii_case(source))
+        {
+            coverage.unread_channel = Some(channel.to_string());
+        }
+        coverage
     }
 }
 
@@ -175,6 +208,7 @@ pub(super) fn append_query_status_gaps(scan: &mut ChannelScan, inspection: &Quer
                             status.path,
                             describe_query_status(status.status)
                         ),
+                        coalesced_count: 0,
                     },
                 );
             }
@@ -452,9 +486,8 @@ struct TailDelivery {
 
 #[cfg(any(target_os = "windows", test))]
 impl TailDelivery {
-    fn into_pending_parts(self) -> (EvtxRecord, Vec<String>) {
-        let gaps = self.provider_gaps.iter().map(format_provider_gap).collect();
-        (self.record, gaps)
+    fn into_pending_parts(self) -> (EvtxRecord, Vec<EvtxCoverageGap>) {
+        (self.record, self.provider_gaps)
     }
 }
 
@@ -462,7 +495,7 @@ impl TailDelivery {
 #[derive(Debug)]
 struct PollingTailProjection {
     records: Vec<EvtxRecord>,
-    coverage_gaps: Vec<String>,
+    coverage_gaps: Vec<EvtxCoverageGap>,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -562,16 +595,28 @@ fn project_tail_delivery(
 
 #[cfg(any(target_os = "windows", test))]
 fn project_polling_tail_scan(
+    channel: &str,
+    source: &str,
     scan: ChannelScan,
     dedup: &mut ProviderGapDedup,
 ) -> PollingTailProjection {
-    // A tail batch carries its gaps as text. The scan's gaps are already bounded by the same rule,
-    // so they are taken as they are: bounding them again would reset the summary's count to 1.
-    let mut coverage_gaps: Vec<String> = scan.gaps.into_iter().map(|gap| gap.message).collect();
-    for gap in scan.provider_gaps {
-        if dedup.keep(&gap) {
-            push_bounded_tail_coverage_gap(&mut coverage_gaps, format_provider_gap(&gap));
-        }
+    let entirely_unread = scan.is_entirely_unread();
+    let mut coverage_gaps = Vec::new();
+    for gap in scan.gaps {
+        let coverage = if gap.coalesced_count > 0 {
+            EvtxCoverageGap::tail_diagnostics_summary(source, gap.coalesced_count)
+        } else {
+            let gap_source = gap.read_failure_path.as_deref().unwrap_or(source);
+            gap.to_coverage(
+                gap_source,
+                channel,
+                entirely_unread && gap_source.eq_ignore_ascii_case(source),
+            )
+        };
+        push_bounded_tail_coverage_gap(&mut coverage_gaps, coverage, source);
+    }
+    for gap in scan.provider_gaps.into_iter().filter(|gap| dedup.keep(gap)) {
+        push_bounded_tail_coverage_gap(&mut coverage_gaps, gap, source);
     }
     PollingTailProjection {
         records: scan.records,
@@ -1081,11 +1126,7 @@ fn query_channel_inner(
     mut on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
 ) -> Result<ChannelScan, ChannelQueryError> {
     let remote = source_label.starts_with("Remote:");
-    let coverage_channel = if let Some(machine) = source_label.strip_prefix("Remote: ") {
-        format!("{machine}/{channel}")
-    } else {
-        channel.to_string()
-    };
+    let coverage_channel = live_channel_source(channel, source_label.strip_prefix("Remote: "));
     let limit = max_events.map(|n| n as usize).unwrap_or(usize::MAX);
     let channel_hstring = HSTRING::from(channel);
     // A filter that cannot be expressed is refused here rather than silently degraded to "*",
@@ -1392,62 +1433,69 @@ const TAIL_COVERAGE_SUMMARY_PREFIX: &str = "<live tail coverage>: ";
 const TAIL_COVERAGE_SUMMARY_SUFFIX: &str = " additional live tail diagnostics were coalesced";
 
 #[cfg(any(target_os = "windows", test))]
-fn push_bounded_tail_coverage_gap(gaps: &mut Vec<String>, gap: String) {
-    push_bounded_gap(gaps, gap, |gap| gap, |summary| summary);
+fn push_bounded_tail_coverage_gap(
+    gaps: &mut Vec<EvtxCoverageGap>,
+    gap: EvtxCoverageGap,
+    source: &str,
+) {
+    push_bounded_gap(
+        gaps,
+        gap,
+        |gap| gap.tail_diagnostics_count().unwrap_or(0),
+        |count| EvtxCoverageGap::tail_diagnostics_summary(source, count),
+    );
 }
 
 /// Bounds a scan's gaps by the same rule as a tail's. The summary entry stands for gaps of any
 /// kind, so it claims no particular one and reports as a record gap.
 #[cfg(any(target_os = "windows", test))]
 fn push_bounded_scan_gap(gaps: &mut Vec<ScanGap>, gap: ScanGap) {
-    push_bounded_gap(gaps, gap, |gap| &mut gap.message, ScanGap::record);
+    push_bounded_gap(
+        gaps,
+        gap,
+        |gap| gap.coalesced_count,
+        |count| {
+            let mut summary = ScanGap::record(format!(
+                "{TAIL_COVERAGE_SUMMARY_PREFIX}{count}{TAIL_COVERAGE_SUMMARY_SUFFIX}"
+            ));
+            summary.coalesced_count = count;
+            summary
+        },
+    );
 }
 
 /// Appends `gap`, coalescing everything past [`MAX_TAIL_COVERAGE_GAPS`] into one trailing summary.
-///
-/// `message` reaches an entry's text and `summary` builds the summary entry, so plain-text tail
-/// gaps and typed scan gaps share one bound and one counting rule.
 #[cfg(any(target_os = "windows", test))]
 fn push_bounded_gap<T>(
     gaps: &mut Vec<T>,
     gap: T,
-    message: fn(&mut T) -> &mut String,
-    summary: fn(String) -> T,
+    coalesced_count: fn(&T) -> u128,
+    summary: impl FnOnce(u128) -> T,
 ) {
-    if gaps.len() < MAX_TAIL_COVERAGE_GAPS - 1 {
+    let mut omitted = gaps.last().map_or(0, coalesced_count);
+    if omitted > 0 {
+        gaps.pop();
+    }
+    let incoming_count = coalesced_count(&gap);
+    if incoming_count == 0 && gaps.len() < MAX_TAIL_COVERAGE_GAPS - 1 {
         gaps.push(gap);
-        return;
+    } else {
+        omitted = omitted.saturating_add(incoming_count.max(1));
     }
-    if gaps.len() == MAX_TAIL_COVERAGE_GAPS - 1 {
-        gaps.push(summary(format!(
-            "{TAIL_COVERAGE_SUMMARY_PREFIX}1{TAIL_COVERAGE_SUMMARY_SUFFIX}"
-        )));
-        return;
+    while gaps.len() > MAX_TAIL_COVERAGE_GAPS - 1 {
+        let dropped = gaps.pop().expect("coverage exceeded its concrete limit");
+        omitted = omitted.saturating_add(coalesced_count(&dropped).max(1));
     }
-
-    let Some(last) = gaps.last_mut() else {
-        return;
-    };
-    let summary = message(last);
-    let Some(omitted) = summary
-        .strip_prefix(TAIL_COVERAGE_SUMMARY_PREFIX)
-        .and_then(|summary| summary.strip_suffix(TAIL_COVERAGE_SUMMARY_SUFFIX))
-        .and_then(|count| count.parse::<usize>().ok())
-    else {
-        *summary = format!("{TAIL_COVERAGE_SUMMARY_PREFIX}2{TAIL_COVERAGE_SUMMARY_SUFFIX}");
-        return;
-    };
-    *summary = format!(
-        "{TAIL_COVERAGE_SUMMARY_PREFIX}{}{TAIL_COVERAGE_SUMMARY_SUFFIX}",
-        omitted.saturating_add(1)
-    );
+    if omitted > 0 {
+        gaps.push(summary(omitted));
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]
 #[derive(Default)]
 struct PendingTailBatch {
     records: Vec<EvtxRecord>,
-    coverage_gaps: Vec<String>,
+    coverage_gaps: Vec<EvtxCoverageGap>,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1460,15 +1508,20 @@ impl PendingTailBatch {
         self.is_full()
     }
 
-    fn push_rendered(&mut self, record: EvtxRecord, gaps: Vec<String>) -> bool {
+    fn push_rendered(
+        &mut self,
+        record: EvtxRecord,
+        gaps: Vec<EvtxCoverageGap>,
+        source: &str,
+    ) -> bool {
         self.records.push(record);
         for gap in gaps {
-            push_bounded_tail_coverage_gap(&mut self.coverage_gaps, gap);
+            push_bounded_tail_coverage_gap(&mut self.coverage_gaps, gap, source);
         }
         self.is_ready()
     }
 
-    fn take(&mut self) -> (Vec<EvtxRecord>, Vec<String>) {
+    fn take(&mut self) -> (Vec<EvtxRecord>, Vec<EvtxCoverageGap>) {
         (
             std::mem::take(&mut self.records),
             std::mem::take(&mut self.coverage_gaps),
@@ -1481,15 +1534,16 @@ struct TailBatcher {
     app: AppHandle,
     request_id: String,
     channel: String,
+    coverage_source: String,
     sequence: Arc<AtomicU64>,
-    coverage_gaps: Arc<Mutex<Vec<String>>>,
+    coverage_gaps: Arc<Mutex<Vec<EvtxCoverageGap>>>,
     pending: Mutex<PendingTailBatch>,
     emission: Mutex<()>,
 }
 
 #[cfg(target_os = "windows")]
 impl TailBatcher {
-    fn push_rendered(&self, record: EvtxRecord, gaps: Vec<String>) {
+    fn push_rendered(&self, record: EvtxRecord, gaps: Vec<EvtxCoverageGap>) {
         loop {
             let mut pending = self
                 .pending
@@ -1500,7 +1554,7 @@ impl TailBatcher {
                 self.flush();
                 continue;
             }
-            let should_flush = pending.push_rendered(record, gaps);
+            let should_flush = pending.push_rendered(record, gaps, &self.coverage_source);
             drop(pending);
             if should_flush {
                 self.flush();
@@ -1509,12 +1563,13 @@ impl TailBatcher {
         }
     }
 
-    fn push_gap(&self, gap: String) {
+    fn push_gap(&self, kind: EvtxCoverageGapKind, reason: String) {
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        push_bounded_tail_coverage_gap(&mut pending.coverage_gaps, gap);
+        let gap = EvtxCoverageGap::new(&self.coverage_source, kind, reason);
+        push_bounded_tail_coverage_gap(&mut pending.coverage_gaps, gap, &self.coverage_source);
     }
 
     fn flush(&self) {
@@ -1540,6 +1595,7 @@ impl TailBatcher {
         emit_tail_event(
             &self.app,
             self.coverage_gaps.as_ref(),
+            &self.coverage_source,
             EvtxTailBatch {
                 request_id: self.request_id.clone(),
                 channel: self.channel.clone(),
@@ -1587,7 +1643,7 @@ struct ActiveTail {
     mode: EvtxLiveMode,
     stop: Arc<AtomicBool>,
     sequence: Arc<AtomicU64>,
-    coverage_gaps: Arc<Mutex<Vec<String>>>,
+    coverage_gaps: Arc<Mutex<Vec<EvtxCoverageGap>>>,
     subscription: Option<OwnedEvtHandle>,
     context: Option<Box<TailContext>>,
     session: Option<OwnedEvtHandle>,
@@ -1622,7 +1678,7 @@ fn active_tails() -> &'static Mutex<HashMap<String, ActiveTail>> {
     &ACTIVE_TAILS
 }
 #[cfg(target_os = "windows")]
-fn has_pending_tail_coverage(stored: &Mutex<Vec<String>>) -> bool {
+fn has_pending_tail_coverage(stored: &Mutex<Vec<EvtxCoverageGap>>) -> bool {
     !stored
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1630,22 +1686,18 @@ fn has_pending_tail_coverage(stored: &Mutex<Vec<String>>) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn tail_coverage_summary_count(gap: &str) -> Option<usize> {
-    gap.strip_prefix(TAIL_COVERAGE_SUMMARY_PREFIX)?
-        .strip_suffix(TAIL_COVERAGE_SUMMARY_SUFFIX)?
-        .parse()
-        .ok()
-}
-
-#[cfg(target_os = "windows")]
-fn append_tail_coverage(gaps: &mut Vec<String>, pending: Vec<String>) {
+fn append_tail_coverage(
+    gaps: &mut Vec<EvtxCoverageGap>,
+    pending: Vec<EvtxCoverageGap>,
+    source: &str,
+) {
     if pending.is_empty() {
         return;
     }
-    let mut omitted = 0usize;
+    let mut omitted = 0u128;
     // Preserve source order for concrete messages and always keep one trailing summary.
     for gap in std::mem::take(gaps).into_iter().chain(pending) {
-        if let Some(count) = tail_coverage_summary_count(&gap) {
+        if let Some(count) = gap.tail_diagnostics_count() {
             omitted = omitted.saturating_add(count);
         } else if !gaps.contains(&gap) {
             if gaps.len() < MAX_TAIL_COVERAGE_GAPS - 1 {
@@ -1656,15 +1708,14 @@ fn append_tail_coverage(gaps: &mut Vec<String>, pending: Vec<String>) {
         }
     }
     if omitted > 0 {
-        gaps.push(format!(
-            "{TAIL_COVERAGE_SUMMARY_PREFIX}{omitted}{TAIL_COVERAGE_SUMMARY_SUFFIX}"
-        ));
+        gaps.push(EvtxCoverageGap::tail_diagnostics_summary(source, omitted));
     }
 }
 
 #[cfg(target_os = "windows")]
 fn deliver_tail_batch<E: std::fmt::Display>(
-    stored_gaps: &Mutex<Vec<String>>,
+    stored_gaps: &Mutex<Vec<EvtxCoverageGap>>,
+    source: &str,
     mut batch: EvtxTailBatch,
     emit: impl FnOnce(&EvtxTailBatch) -> Result<(), E>,
 ) {
@@ -1674,13 +1725,17 @@ fn deliver_tail_batch<E: std::fmt::Display>(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
     );
-    append_tail_coverage(&mut batch.coverage_gaps, pending);
+    append_tail_coverage(&mut batch.coverage_gaps, pending, source);
     if let Err(error) = emit(&batch) {
         let sequence = batch.sequence;
         let channel = batch.channel;
-        let delivery_gap =
-            format!("{channel}: live tail batch {sequence} was not delivered ({error})");
-        append_tail_coverage(&mut batch.coverage_gaps, vec![delivery_gap]);
+        let mut delivery_gap = EvtxCoverageGap::new(
+            source,
+            EvtxCoverageGapKind::TailDelivery,
+            format!("live tail batch {sequence} was not delivered ({error})"),
+        );
+        delivery_gap.tail_sequence = Some(sequence);
+        append_tail_coverage(&mut batch.coverage_gaps, vec![delivery_gap], source);
         *stored_gaps
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = batch.coverage_gaps;
@@ -1694,8 +1749,13 @@ fn deliver_tail_batch<E: std::fmt::Display>(
 }
 
 #[cfg(target_os = "windows")]
-fn emit_tail_event(app: &AppHandle, stored_gaps: &Mutex<Vec<String>>, batch: EvtxTailBatch) {
-    deliver_tail_batch(stored_gaps, batch, |batch| {
+fn emit_tail_event(
+    app: &AppHandle,
+    stored_gaps: &Mutex<Vec<EvtxCoverageGap>>,
+    source: &str,
+    batch: EvtxTailBatch,
+) {
+    deliver_tail_batch(stored_gaps, source, batch, |batch| {
         app.emit("evtx-tail-batch", batch)
     });
 }
@@ -1827,15 +1887,15 @@ unsafe extern "system" fn evt_subscribe_callback(
                 let (record, gaps) = delivery.into_pending_parts();
                 context.batcher.push_rendered(record, gaps);
             }
-            Err(error) => context
-                .batcher
-                .push_gap(format!("{}: {error}", context.channel)),
+            Err(error) => context.batcher.push_gap(EvtxCoverageGapKind::Xml, error),
         }
     } else if action == EvtSubscribeActionError {
-        context.batcher.push_gap(format!(
-            "{}: subscription callback reported an error",
-            context.channel
-        ));
+        // The event argument of this callback action contains a Win32 status.
+        let code = event.0 as u32;
+        context.batcher.push_gap(
+            channel_failure_kind(code, EvtxCoverageGapKind::TailDelivery),
+            "subscription callback reported an error".to_string(),
+        );
     }
     0
 }
@@ -1952,6 +2012,15 @@ fn start_polling_tail(
     let worker_providers = Arc::clone(&providers);
     let worker_request = request_id.clone();
     let worker_channel = channel.clone();
+    let coverage_source = live_channel_source(
+        &channel,
+        remote_session.as_ref().map(|(_, machine)| machine.as_str()),
+    );
+    let fallback_gap = EvtxCoverageGap::new(
+        &coverage_source,
+        EvtxCoverageGapKind::TailPollingFallback,
+        fallback_gap,
+    );
     let worker_fallback_gap = fallback_gap.clone();
     let worker_session = remote_session
         .as_ref()
@@ -1999,21 +2068,31 @@ fn start_polling_tail(
                             seen.remove(&identity);
                         }
                     }
-                    let mut projected = project_polling_tail_scan(scan, &mut provider_gap_dedup);
+                    let mut projected = project_polling_tail_scan(
+                        &worker_channel,
+                        &coverage_source,
+                        scan,
+                        &mut provider_gap_dedup,
+                    );
                     if saturated {
                         push_bounded_tail_coverage_gap(
                             &mut projected.coverage_gaps,
-                            format!(
-                                "{}: the polling window returned its full {EVENT_FETCH_BATCH}-record \
-                                 batch; events written between polls may be missing",
-                                worker_channel
+                            EvtxCoverageGap::new(
+                                &coverage_source,
+                                EvtxCoverageGapKind::LimitReached,
+                                format!(
+                                    "the polling window returned its full {EVENT_FETCH_BATCH}-record \
+                                     batch; events written between polls may be missing"
+                                ),
                             ),
+                            &coverage_source,
                         );
                     }
-                    if first_poll && !worker_fallback_gap.is_empty() {
+                    if first_poll {
                         push_bounded_tail_coverage_gap(
                             &mut projected.coverage_gaps,
                             worker_fallback_gap.clone(),
+                            &coverage_source,
                         );
                     }
                     first_poll = false;
@@ -2022,22 +2101,32 @@ fn start_polling_tail(
                         emit_tail_event(
                             &app,
                             worker_coverage_gaps.as_ref(),
+                            &coverage_source,
                             projected.into_batch(&worker_request, &worker_channel, sequence_number),
                         );
                     }
                 }
                 Err(error) => {
                     let sequence_number = worker_sequence.fetch_add(1, Ordering::AcqRel);
+                    let mut gap = EvtxCoverageGap::new(
+                        &coverage_source,
+                        error.coverage_kind(),
+                        error.message,
+                    );
+                    if error.code.is_some() {
+                        gap.unread_channel = Some(worker_channel.clone());
+                    }
                     emit_tail_event(
                         &app,
                         worker_coverage_gaps.as_ref(),
+                        &coverage_source,
                         EvtxTailBatch {
                             request_id: worker_request.clone(),
                             channel: worker_channel.clone(),
                             sequence: sequence_number,
                             mode: EvtxLiveMode::Polling,
                             records: Vec::new(),
-                            coverage_gaps: vec![format!("{}: {error}", worker_channel)],
+                            coverage_gaps: vec![gap],
                         },
                     );
                 }
@@ -2084,6 +2173,34 @@ fn start_polling_tail(
     Ok(status)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn unavailable_tail_start(
+    request_id: String,
+    channel: String,
+    source: &str,
+    failure: ChannelQueryError,
+) -> EvtxTailStatus {
+    let kind = failure.code.map_or(EvtxCoverageGapKind::TailStart, |code| {
+        channel_failure_kind(code, EvtxCoverageGapKind::TailStart)
+    });
+    let mut gap = EvtxCoverageGap::new(
+        source,
+        kind,
+        format!("live tail unavailable ({})", failure.message),
+    );
+    if kind == EvtxCoverageGapKind::AccessDenied {
+        gap.unread_channel = Some(channel.clone());
+    }
+    EvtxTailStatus {
+        request_id,
+        channel,
+        mode: EvtxLiveMode::Unsupported,
+        active: false,
+        next_sequence: 0,
+        coverage_gaps: vec![gap],
+    }
+}
+
 /// Start a push subscription, falling back to polling only when the service does not expose
 /// EvtSubscribe on this Windows build.
 #[cfg(target_os = "windows")]
@@ -2100,19 +2217,40 @@ pub fn start_channel_tail(
     let fallback_app = app.clone();
     let fallback_maps = maps.clone();
     let fallback_providers = providers.clone();
-    let remote_session = remote_machine
+    let remote_session = match remote_machine
         .as_deref()
         .map(open_remote_session)
         .transpose()
-        .map_err(|error| error.message)?;
+    {
+        Ok(session) => session,
+        Err(failure) => {
+            let source = live_channel_source(&channel, remote_machine.as_deref());
+            return Ok(unavailable_tail_start(
+                request_id, channel, &source, failure,
+            ));
+        }
+    };
     let remote = remote_session.is_some();
     let session_handle = remote_session.as_ref().map(|(session, _)| session.raw());
     let source_label = remote_session
         .as_ref()
         .map(|(_, machine)| format!("Remote: {machine}"))
         .unwrap_or_else(|| "Live".to_string());
-    let compiled = build_query(&filter)
-        .map_err(|error| format!("cannot compile event query for {channel}: {error}"))?;
+    let coverage_source = live_channel_source(&channel, source_label.strip_prefix("Remote: "));
+    let compiled = match build_query(&filter) {
+        Ok(compiled) => compiled,
+        Err(error) => {
+            let failure = ChannelQueryError::from(format!(
+                "cannot compile event query for {channel}: {error}"
+            ));
+            return Ok(unavailable_tail_start(
+                request_id,
+                channel,
+                &coverage_source,
+                failure,
+            ));
+        }
+    };
     let channel_hstring = HSTRING::from(channel.as_str());
     let query_hstring = HSTRING::from(compiled.as_str());
     let sequence = Arc::new(AtomicU64::new(0));
@@ -2122,6 +2260,7 @@ pub fn start_channel_tail(
         app,
         request_id: request_id.clone(),
         channel: channel.clone(),
+        coverage_source: coverage_source.clone(),
         sequence: Arc::clone(&sequence),
         coverage_gaps: Arc::clone(&coverage_gaps),
         pending: Mutex::new(PendingTailBatch::default()),
@@ -2185,8 +2324,7 @@ pub fn start_channel_tail(
         }
         Err(error) if subscription_unavailable(&error) => {
             let fallback_gap = format!(
-                "{}: EvtSubscribe unavailable; polling fallback is active ({})",
-                channel,
+                "EvtSubscribe unavailable; polling fallback is active ({})",
                 format_source_error("EvtSubscribe", &error, remote),
             );
             drop(context);
@@ -2203,7 +2341,14 @@ pub fn start_channel_tail(
         }
         Err(error) => {
             drop(context);
-            Err(format_source_error("EvtSubscribe", &error, remote))
+            let failure =
+                channel_query_error(&error, format_source_error("EvtSubscribe", &error, remote));
+            Ok(unavailable_tail_start(
+                request_id,
+                channel,
+                &coverage_source,
+                failure,
+            ))
         }
     }
 }
@@ -2237,6 +2382,14 @@ pub fn stop_channel_tail(request_id: &str, channel: &str) -> Result<EvtxTailStat
         coverage_gaps,
     })
 }
+#[cfg(target_os = "windows")]
+fn live_channel_source(channel: &str, remote_machine: Option<&str>) -> String {
+    match remote_machine {
+        Some(machine) => format!("{machine}/{channel}"),
+        None => channel.to_string(),
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn tail_key(request_id: &str, channel: &str) -> String {
     format!("{request_id}\u{0}{channel}")
@@ -3041,13 +3194,11 @@ mod portable_tests {
         );
         let (queued_record, queued_gaps) = projected.into_pending_parts();
         assert_eq!(queued_record.message, "raw fallback");
+        assert_eq!(queued_gaps[0].kind, EvtxCoverageGapKind::Provider);
         assert_eq!(
-            queued_gaps,
-            vec![
-                "Application: provider message for Example.Provider could not be rendered at \
-                 EvtFormatMessage (Windows error 15027); raw event data is shown instead"
-                    .to_string()
-            ]
+            format_provider_gap(&queued_gaps[0]),
+            "Application: provider message for Example.Provider could not be rendered at \
+             EvtFormatMessage (Windows error 15027); raw event data is shown instead"
         );
     }
 
@@ -3152,13 +3303,11 @@ mod portable_tests {
         assert_eq!(record.provider, "Example.Provider");
         assert_eq!(record.message, "Payload: raw fallback");
         assert_eq!(record.source_label, "Live");
+        assert_eq!(diagnostics.len(), 1);
         assert_eq!(
-            diagnostics,
-            vec![
-                "Application: provider message for Example.Provider could not be rendered at \
-                 EvtFormatMessage (Windows error 15027); raw event data is shown instead"
-                    .to_string()
-            ]
+            format_provider_gap(&diagnostics[0]),
+            "Application: provider message for Example.Provider could not be rendered at \
+             EvtFormatMessage (Windows error 15027); raw event data is shown instead"
         );
     }
 
@@ -3174,12 +3323,12 @@ mod portable_tests {
             records: vec![test_record("raw fallback")],
             delivered: 1,
             gaps: Vec::new(),
-            provider_gaps: vec![gap],
+            provider_gaps: vec![gap.clone()],
             cancelled: false,
         };
         let mut dedup = ProviderGapDedup::persistent_tail();
 
-        let projected = project_polling_tail_scan(scan, &mut dedup);
+        let projected = project_polling_tail_scan("Application", "Application", scan, &mut dedup);
         assert!(!projected.is_empty());
         let batch = projected.into_batch("tail-request", "Application", 7);
 
@@ -3189,14 +3338,7 @@ mod portable_tests {
         assert_eq!(batch.mode, super::super::models::EvtxLiveMode::Polling);
         assert_eq!(batch.records.len(), 1);
         assert_eq!(batch.records[0].message, "raw fallback");
-        assert_eq!(
-            batch.coverage_gaps,
-            vec![
-                "Application: provider message for Example.Provider could not be rendered at \
-                 EvtOpenPublisherMetadata (Windows error 15002); raw event data is shown instead"
-                    .to_string()
-            ]
-        );
+        assert_eq!(batch.coverage_gaps, vec![gap]);
     }
 
     #[test]
@@ -3306,7 +3448,7 @@ mod portable_tests {
     fn subscription_batch_keeps_boundary_record_and_provider_diagnostic_together() {
         let mut pending = PendingTailBatch::default();
         for _ in 0..EVENT_FETCH_BATCH - 1 {
-            assert!(!pending.push_rendered(test_record("raw fallback"), Vec::new()));
+            assert!(!pending.push_rendered(test_record("raw fallback"), Vec::new(), "Application"));
         }
         let gap = provider_message_gap(
             "Application",
@@ -3315,13 +3457,15 @@ mod portable_tests {
             15027,
         );
 
-        assert!(
-            pending.push_rendered(test_record("raw fallback"), vec![format_provider_gap(&gap)],)
-        );
+        assert!(pending.push_rendered(
+            test_record("raw fallback"),
+            vec![gap.clone()],
+            "Application"
+        ));
         let (records, gaps) = pending.take();
 
         assert_eq!(records.len(), EVENT_FETCH_BATCH);
-        assert_eq!(gaps, vec![format_provider_gap(&gap)]);
+        assert_eq!(gaps, vec![gap]);
     }
 
     #[test]
@@ -3388,11 +3532,13 @@ mod portable_tests {
                     kind: EvtxCoverageGapKind::AccessDenied,
                     read_failure_path: Some("Security".to_string()),
                     message: "Security: the Event Log service refused the channel query (Windows error 5: Access is denied)".to_string(),
+                    coalesced_count: 0,
                 },
                 ScanGap {
                     kind: EvtxCoverageGapKind::AccessDenied,
                     read_failure_path: Some("System".to_string()),
                     message: "System: the Event Log service refused the channel query (Windows error 1314: A required privilege is not held by the client)".to_string(),
+                    coalesced_count: 0,
                 },
             ]
         );
@@ -3602,7 +3748,6 @@ mod portable_tests {
 
     #[test]
     fn polling_tail_keeps_a_refused_channel_visible() {
-        // A tail batch carries text, so the refusal must survive the projection as its message.
         let mut scan = ChannelScan {
             records: Vec::new(),
             delivered: 0,
@@ -3618,15 +3763,85 @@ mod portable_tests {
             }]),
         );
 
-        let projected = project_polling_tail_scan(scan, &mut ProviderGapDedup::persistent_tail());
-
-        assert_eq!(
-            projected.coverage_gaps,
-            vec![
-                "Security: the Event Log service refused the channel query (Windows error 5: Access is denied)"
-                    .to_string()
-            ]
+        let projected = project_polling_tail_scan(
+            "Security",
+            "Security",
+            scan,
+            &mut ProviderGapDedup::persistent_tail(),
         );
+
+        let [gap] = projected.coverage_gaps.as_slice() else {
+            panic!("expected a single refused channel");
+        };
+        assert_eq!(gap.kind, EvtxCoverageGapKind::AccessDenied);
+        assert_eq!(gap.unread_channel.as_deref(), Some("Security"));
+        assert_eq!(
+            format_provider_gap(gap),
+            "Security: the Event Log service refused the channel query (Windows error 5: Access is denied)"
+        );
+    }
+
+    #[test]
+    fn tail_start_refusal_returns_an_inactive_typed_status() {
+        for code in [5, 1314] {
+            let status = unavailable_tail_start(
+                "request".to_string(),
+                "Security".to_string(),
+                "fixture/Security",
+                ChannelQueryError::win32(code, "lecture refusée".to_string()),
+            );
+            assert!(!status.active);
+            assert_eq!(status.next_sequence, 0);
+            let gap = &status.coverage_gaps[0];
+            assert_eq!(gap.kind, EvtxCoverageGapKind::AccessDenied);
+            assert_eq!(gap.unread_channel.as_deref(), Some("Security"));
+            assert_eq!(gap.reason, "live tail unavailable (lecture refusée)");
+        }
+        let unavailable = unavailable_tail_start(
+            "request".to_string(),
+            "Security".to_string(),
+            "fixture/Security",
+            ChannelQueryError::win32(15007, "lease unavailable".to_string()),
+        );
+        assert_eq!(
+            unavailable.coverage_gaps[0].kind,
+            EvtxCoverageGapKind::TailStart
+        );
+        assert_eq!(unavailable.coverage_gaps[0].unread_channel, None);
+    }
+
+    #[test]
+    fn polling_refusals_preserve_typed_wire_coverage_without_matching_the_message() {
+        for status in [5, 1314] {
+            let mut scan = ChannelScan {
+                records: Vec::new(),
+                delivered: 0,
+                gaps: Vec::new(),
+                provider_gaps: Vec::new(),
+                cancelled: false,
+            };
+            append_query_status_gaps(
+                &mut scan,
+                &QueryStatusInspection::Available(vec![QueryPathStatus {
+                    path: "fixture/Security".to_string(),
+                    status,
+                }]),
+            );
+            scan.gaps[0].message = "fixture/Security: Lecture refusée".to_string();
+            let projected = project_polling_tail_scan(
+                "Security",
+                "fixture/Security",
+                scan,
+                &mut ProviderGapDedup::persistent_tail(),
+            );
+            let wire = serde_json::to_value(projected.into_batch("request", "Security", 0))
+                .expect("serialize polling batch");
+            let gap = &wire["coverageGaps"][0];
+            assert_eq!(gap["kind"], "accessDenied");
+            assert_eq!(gap["source"], "fixture/Security");
+            assert_eq!(gap["unreadChannel"], "Security");
+            assert_eq!(gap["reason"], "Lecture refusée");
+        }
     }
 
     #[test]
@@ -3644,15 +3859,18 @@ mod portable_tests {
             push_bounded_scan_gap(&mut scan.gaps, ScanGap::record(format!("gap-{index}")));
         }
 
-        let projected = project_polling_tail_scan(scan, &mut ProviderGapDedup::persistent_tail());
+        let projected = project_polling_tail_scan(
+            "Application",
+            "Application",
+            scan,
+            &mut ProviderGapDedup::persistent_tail(),
+        );
 
         assert_eq!(projected.coverage_gaps.len(), MAX_TAIL_COVERAGE_GAPS);
-        assert_eq!(projected.coverage_gaps[0], "gap-0");
+        assert_eq!(projected.coverage_gaps[0].reason, "gap-0");
         assert_eq!(
             projected.coverage_gaps.last(),
-            Some(&format!(
-                "{TAIL_COVERAGE_SUMMARY_PREFIX}6{TAIL_COVERAGE_SUMMARY_SUFFIX}"
-            ))
+            Some(&EvtxCoverageGap::tail_diagnostics_summary("Application", 6))
         );
     }
 
@@ -3665,6 +3883,7 @@ mod portable_tests {
             kind: EvtxCoverageGapKind::AccessDenied,
             read_failure_path: Some("Security".to_string()),
             message: "Security: refused".to_string(),
+            coalesced_count: 0,
         }];
         for index in 1..MAX_TAIL_COVERAGE_GAPS {
             push_bounded_scan_gap(&mut gaps, ScanGap::record(format!("gap-{index}")));
@@ -3672,7 +3891,11 @@ mod portable_tests {
 
         assert_eq!(gaps.len(), MAX_TAIL_COVERAGE_GAPS);
         assert_eq!(gaps[0].kind, EvtxCoverageGapKind::AccessDenied);
-        assert_eq!(gaps.last(), Some(&ScanGap::record(summary(1))));
+        assert_eq!(
+            gaps.last()
+                .map(|gap| (gap.message.clone(), gap.coalesced_count)),
+            Some((summary(1), 1))
+        );
 
         push_bounded_scan_gap(
             &mut gaps,
@@ -3680,19 +3903,31 @@ mod portable_tests {
                 kind: EvtxCoverageGapKind::AccessDenied,
                 read_failure_path: Some("Security".to_string()),
                 message: "overflow".to_string(),
+                coalesced_count: 0,
             },
         );
         assert_eq!(gaps.len(), MAX_TAIL_COVERAGE_GAPS);
-        assert_eq!(gaps.last(), Some(&ScanGap::record(summary(2))));
+        assert_eq!(
+            gaps.last()
+                .map(|gap| (gap.message.clone(), gap.coalesced_count)),
+            Some((summary(2), 2))
+        );
 
-        // Text gaps are bounded by the same rule.
-        let mut text = Vec::new();
+        let mut tail = Vec::new();
         for index in 0..=MAX_TAIL_COVERAGE_GAPS {
-            push_bounded_tail_coverage_gap(&mut text, format!("gap-{index}"));
+            let gap = EvtxCoverageGap::new(
+                "Application",
+                EvtxCoverageGapKind::Record,
+                format!("gap-{index}"),
+            );
+            push_bounded_tail_coverage_gap(&mut tail, gap, "Application");
         }
-        assert_eq!(text.len(), MAX_TAIL_COVERAGE_GAPS);
-        assert_eq!(text[0], "gap-0");
-        assert_eq!(text.last(), Some(&summary(2)));
+        assert_eq!(tail.len(), MAX_TAIL_COVERAGE_GAPS);
+        assert_eq!(tail[0].reason, "gap-0");
+        assert_eq!(
+            tail.last(),
+            Some(&EvtxCoverageGap::tail_diagnostics_summary("Application", 2))
+        );
     }
 
     #[test]
@@ -3862,7 +4097,11 @@ mod tests {
             .expect_err("missing tails must not report a clean stop");
         assert!(error.contains("was not found"));
     }
-    fn tail_test_batch(sequence: u64, coverage_gaps: Vec<String>) -> EvtxTailBatch {
+    fn tail_test_gap(reason: impl Into<String>) -> EvtxCoverageGap {
+        EvtxCoverageGap::new("Application", EvtxCoverageGapKind::Record, reason)
+    }
+
+    fn tail_test_batch(sequence: u64, coverage_gaps: Vec<EvtxCoverageGap>) -> EvtxTailBatch {
         EvtxTailBatch {
             request_id: "tail-request".into(),
             channel: "Application".into(),
@@ -3875,28 +4114,43 @@ mod tests {
 
     #[test]
     fn tail_delivery_gaps_are_replayed_and_cleared() {
-        let stored = Mutex::new(vec!["previous gap".into(), "current gap".into()]);
-        let batch = tail_test_batch(0, vec!["current gap".into()]);
-        deliver_tail_batch(&stored, batch, |attempt| {
-            assert_eq!(attempt.coverage_gaps, ["current gap", "previous gap"]);
+        let stored = Mutex::new(vec![
+            tail_test_gap("previous gap"),
+            tail_test_gap("current gap"),
+        ]);
+        let batch = tail_test_batch(0, vec![tail_test_gap("current gap")]);
+        deliver_tail_batch(&stored, "Application", batch, |attempt| {
+            assert_eq!(
+                attempt.coverage_gaps,
+                [tail_test_gap("current gap"), tail_test_gap("previous gap")]
+            );
             Err("test emit failure")
         });
         assert!(has_pending_tail_coverage(&stored));
-        deliver_tail_batch(&stored, tail_test_batch(1, Vec::new()), |replay| {
-            assert_eq!(replay.request_id, "tail-request");
-            assert_eq!(replay.channel, "Application");
-            assert_eq!(replay.sequence, 1);
-            assert!(replay.records.is_empty());
-            assert_eq!(
-                replay.coverage_gaps,
-                [
-                    "current gap",
-                    "previous gap",
-                    "Application: live tail batch 0 was not delivered (test emit failure)",
-                ]
-            );
-            Ok::<_, &str>(())
-        });
+        deliver_tail_batch(
+            &stored,
+            "Application",
+            tail_test_batch(1, Vec::new()),
+            |replay| {
+                assert_eq!(replay.request_id, "tail-request");
+                assert_eq!(replay.channel, "Application");
+                assert_eq!(replay.sequence, 1);
+                assert!(replay.records.is_empty());
+                assert_eq!(replay.coverage_gaps.len(), 3);
+                assert_eq!(
+                    replay.coverage_gaps[..2],
+                    [tail_test_gap("current gap"), tail_test_gap("previous gap")]
+                );
+                let loss = &replay.coverage_gaps[2];
+                assert_eq!(loss.kind, EvtxCoverageGapKind::TailDelivery);
+                assert_eq!(loss.tail_sequence, Some(0));
+                assert_eq!(
+                    loss.reason,
+                    "live tail batch 0 was not delivered (test emit failure)"
+                );
+                Ok::<_, &str>(())
+            },
+        );
         assert!(!has_pending_tail_coverage(&stored));
     }
 
@@ -3904,87 +4158,153 @@ mod tests {
     fn failed_tail_delivery_replays_coalesced_gap_count() {
         let stored = Mutex::new(Vec::new());
         let mut gaps = (0..255)
-            .map(|index| format!("gap-{index}"))
+            .map(|index| tail_test_gap(format!("gap-{index}")))
             .collect::<Vec<_>>();
-        gaps.push("<live tail coverage>: 7 additional live tail diagnostics were coalesced".into());
-        deliver_tail_batch(&stored, tail_test_batch(0, gaps.clone()), |_| {
-            Err("test emit failure")
-        });
-        deliver_tail_batch(&stored, tail_test_batch(1, Vec::new()), |replay| {
-            assert_eq!(replay.coverage_gaps.len(), 256);
-            assert_eq!(replay.coverage_gaps[..255], gaps[..255]);
-            assert_eq!(
-                replay.coverage_gaps[255],
-                "<live tail coverage>: 8 additional live tail diagnostics were coalesced"
-            );
-            Err("test emit failure")
-        });
-        deliver_tail_batch(&stored, tail_test_batch(2, Vec::new()), |replay| {
-            assert_eq!(replay.coverage_gaps.len(), 256);
-            assert_eq!(replay.coverage_gaps[..255], gaps[..255]);
-            assert_eq!(
-                replay.coverage_gaps[255],
-                "<live tail coverage>: 9 additional live tail diagnostics were coalesced"
-            );
-            Ok::<_, &str>(())
-        });
+        let coalesced = 9_007_199_254_740_993u128;
+        gaps.push(EvtxCoverageGap::tail_diagnostics_summary(
+            "Application",
+            coalesced,
+        ));
+        deliver_tail_batch(
+            &stored,
+            "Application",
+            tail_test_batch(0, gaps.clone()),
+            |_| Err("test emit failure"),
+        );
+        deliver_tail_batch(
+            &stored,
+            "Application",
+            tail_test_batch(1, Vec::new()),
+            |replay| {
+                assert_eq!(replay.coverage_gaps.len(), 256);
+                assert_eq!(replay.coverage_gaps[..255], gaps[..255]);
+                assert_eq!(
+                    replay.coverage_gaps[255].tail_diagnostics_count(),
+                    Some(coalesced + 1)
+                );
+                Err("test emit failure")
+            },
+        );
+        deliver_tail_batch(
+            &stored,
+            "Application",
+            tail_test_batch(2, Vec::new()),
+            |replay| {
+                assert_eq!(replay.coverage_gaps.len(), 256);
+                assert_eq!(replay.coverage_gaps[..255], gaps[..255]);
+                assert_eq!(
+                    replay.coverage_gaps[255].tail_diagnostics_count(),
+                    Some(coalesced + 2)
+                );
+                Ok::<_, &str>(())
+            },
+        );
         assert!(!has_pending_tail_coverage(&stored));
+    }
+
+    #[test]
+    fn failed_polling_refusal_remains_typed_in_stop_payload() {
+        let source = "fixture/Security";
+        let stored = Mutex::new(Vec::new());
+        let mut scan = ChannelScan {
+            records: Vec::new(),
+            delivered: 0,
+            gaps: Vec::new(),
+            provider_gaps: Vec::new(),
+            cancelled: false,
+        };
+        append_query_status_gaps(
+            &mut scan,
+            &QueryStatusInspection::Available(vec![QueryPathStatus {
+                path: source.to_string(),
+                status: 1314,
+            }]),
+        );
+        let projected = project_polling_tail_scan(
+            "Security",
+            source,
+            scan,
+            &mut ProviderGapDedup::persistent_tail(),
+        );
+        let batch = projected.into_batch("request", "Security", 4);
+        deliver_tail_batch(&stored, source, batch, |_| Err("disconnected"));
+
+        let wire = serde_json::to_value(EvtxTailStatus {
+            request_id: "request".to_string(),
+            channel: "Security".to_string(),
+            mode: EvtxLiveMode::Polling,
+            active: false,
+            next_sequence: 5,
+            coverage_gaps: stored.into_inner().expect("stored Stop coverage"),
+        })
+        .expect("serialize Stop response");
+        let gaps = wire["coverageGaps"]
+            .as_array()
+            .expect("typed Stop coverage");
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(gaps[0]["kind"], "accessDenied");
+        assert_eq!(gaps[0]["source"], source);
+        assert_eq!(gaps[0]["unreadChannel"], "Security");
+        assert_eq!(gaps[1]["kind"], "tailDelivery");
+        assert_eq!(gaps[1]["source"], source);
+        assert_eq!(gaps[1]["tailSequence"], 4);
     }
 
     #[test]
     fn replay_adds_both_summary_counts_and_new_overflow() {
         let mut fresh = (0..255)
-            .map(|index| format!("fresh-{index}"))
+            .map(|index| tail_test_gap(format!("fresh-{index}")))
             .collect::<Vec<_>>();
-        let summary = "<live tail coverage>: 3 additional live tail diagnostics were coalesced";
+        let summary = EvtxCoverageGap::tail_diagnostics_summary("Application", 3);
         let mut pending = fresh.clone();
-        pending[254] = "pending-only".into();
-        fresh.insert(0, summary.into());
-        pending.insert(5, summary.into());
+        pending[254] = tail_test_gap("pending-only");
+        fresh.insert(0, summary.clone());
+        pending.insert(5, summary);
 
-        append_tail_coverage(&mut fresh, pending);
+        append_tail_coverage(&mut fresh, pending, "Application");
 
         assert_eq!(fresh.len(), 256);
-        assert_eq!(fresh[254], "fresh-254");
-        assert_eq!(
-            fresh[255],
-            "<live tail coverage>: 7 additional live tail diagnostics were coalesced"
-        );
+        assert_eq!(fresh[254], tail_test_gap("fresh-254"));
+        assert_eq!(fresh[255].tail_diagnostics_count(), Some(7));
     }
 
     #[test]
     fn repeated_gaps_keep_their_summary_through_two_failed_deliveries() {
         let stored = Mutex::new(Vec::new());
-        let mut repeated = vec!["repeated diagnostic".to_string(); 255];
-        repeated
-            .push("<live tail coverage>: 7 additional live tail diagnostics were coalesced".into());
-        deliver_tail_batch(&stored, tail_test_batch(0, repeated), |_| {
+        let mut repeated = vec![tail_test_gap("repeated diagnostic"); 255];
+        repeated.push(EvtxCoverageGap::tail_diagnostics_summary("Application", 7));
+        deliver_tail_batch(&stored, "Application", tail_test_batch(0, repeated), |_| {
             Err("test emit failure")
         });
-        deliver_tail_batch(&stored, tail_test_batch(1, Vec::new()), |_| {
-            Err("test emit failure")
-        });
+        deliver_tail_batch(
+            &stored,
+            "Application",
+            tail_test_batch(1, Vec::new()),
+            |_| Err("test emit failure"),
+        );
         assert_eq!(
             stored
                 .lock()
                 .expect("stored coverage")
                 .last()
-                .map(String::as_str),
-            Some("<live tail coverage>: 7 additional live tail diagnostics were coalesced")
+                .and_then(EvtxCoverageGap::tail_diagnostics_count),
+            Some(7)
         );
 
         let fresh = (0..255)
-            .map(|index| format!("fresh-{index}"))
+            .map(|index| tail_test_gap(format!("fresh-{index}")))
             .collect::<Vec<_>>();
-        deliver_tail_batch(&stored, tail_test_batch(2, fresh.clone()), |replay| {
-            assert_eq!(replay.coverage_gaps.len(), 256);
-            assert_eq!(replay.coverage_gaps[..255], fresh);
-            assert_eq!(
-                replay.coverage_gaps[255],
-                "<live tail coverage>: 10 additional live tail diagnostics were coalesced"
-            );
-            Ok::<_, &str>(())
-        });
+        deliver_tail_batch(
+            &stored,
+            "Application",
+            tail_test_batch(2, fresh.clone()),
+            |replay| {
+                assert_eq!(replay.coverage_gaps.len(), 256);
+                assert_eq!(replay.coverage_gaps[..255], fresh);
+                assert_eq!(replay.coverage_gaps[255].tail_diagnostics_count(), Some(10));
+                Ok::<_, &str>(())
+            },
+        );
         assert!(!has_pending_tail_coverage(&stored));
     }
 
@@ -4000,28 +4320,35 @@ mod tests {
     fn subscription_coverage_gaps_are_bounded_and_coalesced() {
         let mut gaps = Vec::new();
         for index in 0..MAX_TAIL_COVERAGE_GAPS {
-            push_bounded_tail_coverage_gap(&mut gaps, format!("gap-{index}"));
+            push_bounded_tail_coverage_gap(
+                &mut gaps,
+                tail_test_gap(format!("gap-{index}")),
+                "Application",
+            );
         }
 
         assert_eq!(gaps.len(), MAX_TAIL_COVERAGE_GAPS);
-        assert_eq!(gaps[0], "gap-0");
+        assert_eq!(gaps[0], tail_test_gap("gap-0"));
         assert_eq!(
-            gaps.last().expect("coalesced gap"),
-            "<live tail coverage>: 1 additional live tail diagnostics were coalesced"
+            gaps.last()
+                .and_then(EvtxCoverageGap::tail_diagnostics_count),
+            Some(1)
         );
 
-        push_bounded_tail_coverage_gap(&mut gaps, "overflow".to_string());
+        push_bounded_tail_coverage_gap(&mut gaps, tail_test_gap("overflow"), "Application");
         assert_eq!(
-            gaps.last().expect("updated coalesced gap"),
-            "<live tail coverage>: 2 additional live tail diagnostics were coalesced"
+            gaps.last()
+                .and_then(EvtxCoverageGap::tail_diagnostics_count),
+            Some(2)
         );
         let mut full = (0..MAX_TAIL_COVERAGE_GAPS)
-            .map(|index| format!("raw-{index}"))
+            .map(|index| tail_test_gap(format!("raw-{index}")))
             .collect();
-        push_bounded_tail_coverage_gap(&mut full, "raw-overflow".to_string());
+        push_bounded_tail_coverage_gap(&mut full, tail_test_gap("raw-overflow"), "Application");
         assert_eq!(
-            full.last().expect("raw coalesced gap"),
-            "<live tail coverage>: 2 additional live tail diagnostics were coalesced"
+            full.last()
+                .and_then(EvtxCoverageGap::tail_diagnostics_count),
+            Some(2)
         );
     }
 
@@ -4034,6 +4361,7 @@ mod tests {
             let should_flush = pending.push_rendered(
                 identity_test_record(event_record_id as u64, None, "<Event/>"),
                 Vec::new(),
+                "Application",
             );
             assert_eq!(should_flush, event_record_id + 1 == EVENT_FETCH_BATCH);
         }
@@ -4054,6 +4382,7 @@ mod tests {
             pending.push_rendered(
                 identity_test_record(event_record_id as u64, None, "<Event/>"),
                 Vec::new(),
+                "Application",
             );
         }
 
@@ -4063,7 +4392,7 @@ mod tests {
         assert_eq!(records.len(), EVENT_FETCH_BATCH);
         assert!(gaps.is_empty());
         assert!(!pending.is_full());
-        assert!(!pending.push_rendered(next_record, Vec::new()));
+        assert!(!pending.push_rendered(next_record, Vec::new(), "Application"));
         assert_eq!(pending.records.len(), 1);
     }
 

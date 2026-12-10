@@ -22,12 +22,15 @@ import type {
   EventLogSourceManifest,
   EventQueryFilterSubset,
   EvtxLiveMode,
-  EvtxTailBatch,
   EvtxTailStatus,
 } from "./types";
 import { EVTX_TIME_WINDOW_MS } from "./types";
 import {
   clearEventLogChannel,
+  isEventLogTailBatch,
+  isInvalidEventLogTailResponse,
+  startEventLogTail,
+  stopEventLogTail,
   type EvtxClearStatusResult,
 } from "../../lib/commands";
 
@@ -258,19 +261,33 @@ function appendRecords(target: EvtxRecord[], incoming: readonly EvtxRecord[]): v
 }
 let preservedSelectedRecordKey: string | null = null;
 
-const tailSequences = new Map<string, Set<number>>();
+type TailReceipts = { received: Set<number>; nextSequence: number };
+const tailSequences = new Map<string, TailReceipts>();
+const tailMachines = new Map<string, string | null>();
 
 function tailSequenceKey(requestId: string, channel: string): string {
   return `${requestId}\u0000${channel}`;
 }
 
-function tailSequenceReceipts(key: string): Set<number> {
-  let received = tailSequences.get(key);
-  if (!received) {
-    received = new Set<number>();
-    tailSequences.set(key, received);
+function tailSequenceReceipts(key: string): TailReceipts {
+  let receipts = tailSequences.get(key);
+  if (!receipts) {
+    receipts = { received: new Set(), nextSequence: 0 };
+    tailSequences.set(key, receipts);
   }
-  return received;
+  return receipts;
+}
+
+function tailSource(machine: string | null | undefined, channel: string): string {
+  return machine ? `${machine}/${channel}` : channel;
+}
+
+function tailStopGap(outcome: TailStopOutcome, error: string): EvtxCoverageGap {
+  return { source: outcome.source, kind: "tailStop", reason: `live tail stop failed (${error})` };
+}
+
+function tailStopGapKey(gap: EvtxCoverageGap): string {
+  return JSON.stringify([gap.source, gap.kind, gap.reason]);
 }
 
 function aggregateTailMode(modes: EvtxLiveMode[]): EvtxLiveMode {
@@ -285,32 +302,102 @@ type TailStopOutcome = {
   channel: string;
   attempt: number;
   status?: EvtxTailStatus;
-  received?: Set<number>;
+  source: string;
+  received?: ReadonlySet<number>;
   error?: string;
 };
 
 const appliedTailStops = new WeakSet<TailStopOutcome>();
 
-function mergeTailStopCoverage(
-  existing: string[],
-  outcome: TailStopOutcome,
-  remoteMachine: string | null,
-): string[] {
-  if (!outcome.status || appliedTailStops.has(outcome)) return existing;
-  appliedTailStops.add(outcome);
-  const { channel, status, received } = outcome;
-  const missing = Array.from({ length: status.nextSequence }, (_, sequence) =>
-    received?.has(sequence) ? null : missingTailBatch(channel, sequence),
-  ).filter((gap): gap is string => gap !== null);
-  return mergeTailCoverageDelivery(
-    existing,
-    [...status.coverageGaps, ...missing],
-    remoteMachine ? `${remoteMachine}/${channel}` : channel,
+type TailSequenceRange = { first: number; last: number };
+
+function missingTailRange(source: string, first: number, last: number): EvtxCoverageGap {
+  const sequence = first === last
+    ? { reason: `live tail batch ${first} was not received` }
+    : { reason: `live tail batches ${first}–${last} were not received`, tailLastSequence: last };
+  return { source, kind: "tailReceiptMissing", tailSequence: first, ...sequence };
+}
+
+function isInferredTailGap(gap: EvtxCoverageGap, source: string): boolean {
+  return gap.kind === "tailReceiptMissing" && gap.source === source;
+}
+
+function reportedTailRanges(
+  coverage: readonly EvtxCoverageGap[],
+  source: string,
+): TailSequenceRange[] {
+  return coverage.flatMap((gap) =>
+    gap.source === source && gap.kind === "tailDelivery" && gap.tailSequence !== undefined
+      ? [{ first: gap.tailSequence, last: gap.tailLastSequence ?? gap.tailSequence }]
+      : [],
   );
 }
 
-function missingTailBatch(channel: string, sequence: number): string {
-  return `${channel}: live tail batch ${sequence} was not received`;
+/** Subtract sorted receipt and native-report ranges without enumerating missing sequences. */
+function inferTailHoles(
+  source: string,
+  first: number,
+  last: number,
+  accounted: readonly TailSequenceRange[],
+): EvtxCoverageGap[] {
+  const gaps: EvtxCoverageGap[] = [];
+  let cursor = first;
+  for (const range of accounted) {
+    if (range.last < cursor) continue;
+    if (range.first > last) break;
+    if (range.first > cursor) gaps.push(missingTailRange(source, cursor, range.first - 1));
+    if (range.last >= last) return gaps;
+    cursor = range.last + 1;
+  }
+  if (cursor <= last) gaps.push(missingTailRange(source, cursor, last));
+  return gaps;
+}
+
+function repairTailReceipt(
+  coverage: readonly EvtxCoverageGap[],
+  batchCoverage: readonly EvtxCoverageGap[],
+  source: string,
+  previousNextSequence: number,
+  sequence: number,
+): EvtxCoverageGap[] {
+  const reported = reportedTailRanges(batchCoverage, source);
+  if (reported.length === 0 && previousNextSequence === sequence) {
+    return mergeTailCoverageDelivery(coverage, batchCoverage);
+  }
+  const accounted = [...reported, { first: sequence, last: sequence }]
+    .sort((left, right) => left.first - right.first);
+  const retained = coverage.flatMap((gap) =>
+    isInferredTailGap(gap, source) && gap.tailSequence !== undefined
+      ? inferTailHoles(source, gap.tailSequence, gap.tailLastSequence ?? gap.tailSequence, accounted)
+      : [gap],
+  );
+  // Existing native reports can arrive before a later sequence opens an inferred interval.
+  // They affect only this newly inferred interval and are never discarded by a late receipt.
+  const newHole = previousNextSequence < sequence
+    ? inferTailHoles(source, previousNextSequence, sequence - 1, [
+      ...reportedTailRanges(coverage, source), ...accounted,
+    ].sort((left, right) => left.first - right.first))
+    : [];
+  return mergeTailCoverageDelivery(retained, [...newHole, ...batchCoverage]);
+}
+
+function mergeTailStopCoverage(
+  existing: EvtxCoverageGap[],
+  outcome: TailStopOutcome,
+): EvtxCoverageGap[] {
+  if (!outcome.status || appliedTailStops.has(outcome)) return existing;
+  appliedTailStops.add(outcome);
+  const { source, status, received } = outcome;
+  const accounted = [
+    ...reportedTailRanges(existing, source),
+    ...reportedTailRanges(status.coverageGaps, source),
+    ...Array.from(received ?? [], (sequence) => ({ first: sequence, last: sequence })),
+  ].sort((left, right) => left.first - right.first);
+  const missing = inferTailHoles(source, 0, status.nextSequence - 1, accounted);
+  return mergeTailCoverageDelivery(
+    existing.filter((gap) => !isInferredTailGap(gap, source)),
+    [...status.coverageGaps, ...missing],
+  );
 }
 
 // A stale cleanup failure stays visible until that exact request/channel stop succeeds. The key is
@@ -346,18 +433,20 @@ function reportStaleTailStopOutcome(outcome: TailStopOutcome): void {
   if (!isLatestTailStop(outcome)) return;
   const failureKey = tailSequenceKey(outcome.requestId, outcome.channel);
   if (outcome.error) {
-    const gap = `${outcome.channel}: live tail stop failed (${outcome.error})`;
+    const gap = tailStopGap(outcome, outcome.error);
+    const key = tailStopGapKey(gap);
     const previousGap = staleTailStopFailures.get(failureKey);
-    if (previousGap !== undefined && previousGap !== gap) {
+    const removePrevious = previousGap !== undefined && previousGap !== key &&
       forgetTailStopGapOwner(previousGap, failureKey);
-    }
-    staleTailStopFailures.set(failureKey, gap);
-    rememberTailStopGapOwner(gap, failureKey);
+    staleTailStopFailures.set(failureKey, key);
+    rememberTailStopGapOwner(key, failureKey);
     if (!canUpdateStaleTailGap(outcome.requestId)) return;
     useEvtxStore.setState((state) => ({
-      tailCoverageGaps: mergeCoverageGaps(
-        state.tailCoverageGaps.filter((currentGap) => currentGap !== previousGap),
-        [gap]
+      tailCoverageGaps: mergeStructuredCoverageGaps(
+        removePrevious
+          ? state.tailCoverageGaps.filter((currentGap) => tailStopGapKey(currentGap) !== previousGap)
+          : state.tailCoverageGaps,
+        [gap],
       ),
     }));
     return;
@@ -369,7 +458,7 @@ function reportStaleTailStopOutcome(outcome: TailStopOutcome): void {
   if (!forgetTailStopGapOwner(gap, failureKey)) return;
   if (!canUpdateStaleTailGap(outcome.requestId)) return;
   useEvtxStore.setState((state) => ({
-    tailCoverageGaps: state.tailCoverageGaps.filter((currentGap) => currentGap !== gap),
+    tailCoverageGaps: state.tailCoverageGaps.filter((currentGap) => tailStopGapKey(currentGap) !== gap),
   }));
 }
 
@@ -408,16 +497,12 @@ function stopTailRequest(requestId: string, channel: string): Promise<TailStopOu
 
   const attempt = ++tailStopGeneration;
   tailStopLatestAttempts.set(key, attempt);
+  const source = tailSource(tailMachines.get(requestId), channel);
   const operation = Promise.resolve()
-    .then(() =>
-      invoke<EvtxTailStatus>("evtx_stop_tail", {
-        requestId,
-        channel,
-      })
-    )
+    .then(() => stopEventLogTail(requestId, channel))
     .then(
       (status) => {
-        const received = tailSequences.get(key);
+        const received = tailSequences.get(key)?.received;
         if (tailStopLatestAttempts.get(key) === attempt) {
           tailStopInFlight.delete(key);
           forgetTailStop(requestId, channel);
@@ -425,7 +510,8 @@ function stopTailRequest(requestId: string, channel: string): Promise<TailStopOu
             tailSequences.delete(key);
           }
         }
-        return { requestId, channel, attempt, status, received };
+        pruneTailMachine(requestId);
+        return { requestId, channel, attempt, source, status, received };
       },
       (error: unknown) => {
         if (tailStopLatestAttempts.get(key) === attempt) {
@@ -436,6 +522,7 @@ function stopTailRequest(requestId: string, channel: string): Promise<TailStopOu
           requestId,
           channel,
           attempt,
+          source,
           error: error instanceof Error ? error.message : String(error),
         };
       }
@@ -455,6 +542,12 @@ let activeTailRequestId: string | null = null;
 let activeTailSourceRequestId: string | null = null;
 let activeTailChannels = new Set<string>();
 const pendingTailStarts = new Map<string, Set<string>>();
+
+function pruneTailMachine(requestId: string): void {
+  if (activeTailRequestId !== requestId && !pendingTailStarts.has(requestId) && !pendingTailStops.has(requestId)) {
+    tailMachines.delete(requestId);
+  }
+}
 
 function resolveTailStart(requestId: string, channel: string): void {
   const channels = pendingTailStarts.get(requestId);
@@ -500,6 +593,7 @@ function supersedeActiveTailStart(): void {
     if (pendingTailStarts.get(staleRequestId)?.has(channel)) continue;
     observeStaleTailStop(staleRequestId, channel);
   }
+  pruneTailMachine(staleRequestId);
 }
 
 function retryPendingTailStops(): void {
@@ -559,6 +653,7 @@ function beginRequest(): string {
   for (const [requestId, channels] of cleanupRequests) {
     for (const channel of channels) observeStaleTailStop(requestId, channel);
   }
+  if (staleTailRequestId) pruneTailMachine(staleTailRequestId);
   // A superseded load can be waiting for a terminal event that will never arrive. Resolve those
   // waiters before dropping the map so stale callers can observe the new request and return.
   cancelAllPendingStreams();
@@ -795,7 +890,7 @@ loadGeneration: number;
   tailMode: EvtxLiveMode | null;
   tailRequestId: string | null;
   tailChannels: Set<string>;
-  tailCoverageGaps: string[];
+  tailCoverageGaps: EvtxCoverageGap[];
   supersedePendingLoad: () => number;
   parseFiles: (paths: string[]) => Promise<void>;
   parseManifest: (manifest: EventLogSourceManifest) => Promise<void>;
@@ -1747,6 +1842,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
 
     const requestId = `event-log-tail-${++tailGeneration}`;
     const remoteMachine = state.remoteMachine;
+    tailMachines.set(requestId, remoteMachine);
     activeTailRequestId = requestId;
     activeTailSourceRequestId = sourceRequestId;
     activeTailChannels = new Set(channels);
@@ -1755,7 +1851,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const statuses = await Promise.all(
       channels.map(async (channel) => {
         try {
-          const status = await invoke<EvtxTailStatus>("evtx_start_tail", {
+          const status = await startEventLogTail({
             channel,
             requestId,
             filter: buildServerFilter(
@@ -1773,6 +1869,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           return status;
         } catch (error) {
           resolveTailStart(requestId, channel);
+          if (isCurrentTailStart(requestId, sourceRequestId)) activeTailChannels.delete(channel);
+          if (isInvalidEventLogTailResponse(error)) observeStaleTailStop(requestId, channel);
           const message = error instanceof Error ? error.message : String(error);
           return {
             requestId,
@@ -1780,7 +1878,11 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             mode: "unsupported" as const,
             active: false,
             nextSequence: 0,
-            coverageGaps: [`${channel}: live tail unavailable (${message})`],
+            coverageGaps: [{
+              source: tailSource(remoteMachine, channel),
+              kind: "tailStart" as const,
+              reason: `live tail unavailable (${message})`,
+            }],
           };
         }
       })
@@ -1788,6 +1890,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (!isCurrentTailStart(requestId, sourceRequestId)) {
       cleanupStaleTailStart(requestId, sourceRequestId, startedChannels);
       pendingTailStarts.delete(requestId);
+      pruneTailMachine(requestId);
       return [];
     }
     const modes = statuses.map((status) => status.mode);
@@ -1801,7 +1904,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       tailMode: aggregateTailMode(modes),
       tailRequestId: requestId,
       tailChannels: new Set(currentTailChannels),
-      tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, gaps),
+      tailCoverageGaps: mergeTailCoverageDelivery(current.tailCoverageGaps, gaps),
     }));
     return statuses;
   },
@@ -1830,13 +1933,13 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
 
     const successfulChannels = new Set<string>();
     const clearedGaps: string[] = [];
-    const finalGaps: string[] = [];
+    const finalGaps: EvtxCoverageGap[] = [];
     const completedStops: TailStopOutcome[] = [];
     for (const outcome of outcomes) {
       if (!isLatestTailStop(outcome)) continue;
       if (outcome.error) {
-        const gap = `${outcome.channel}: live tail stop failed (${outcome.error})`;
-        rememberTailStopGapOwner(gap, tailSequenceKey(requestId, outcome.channel));
+        const gap = tailStopGap(outcome, outcome.error);
+        rememberTailStopGapOwner(tailStopGapKey(gap), tailSequenceKey(requestId, outcome.channel));
         finalGaps.push(gap);
         continue;
       }
@@ -1875,14 +1978,15 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         activeTailChannels = new Set<string>();
       }
     }
+    pruneTailMachine(requestId);
     set((current) => ({
       tailMode: remainingChannels.size > 0 ? current.tailMode : null,
       tailRequestId: remainingChannels.size > 0 ? requestId : null,
       tailChannels: remainingChannels,
       tailCoverageGaps: completedStops.reduce(
-        (gaps, outcome) => mergeTailStopCoverage(gaps, outcome, current.remoteMachine),
-        mergeCoverageGaps(
-          current.tailCoverageGaps.filter((gap) => !clearedGapSet.has(gap)),
+        mergeTailStopCoverage,
+        mergeStructuredCoverageGaps(
+          current.tailCoverageGaps.filter((gap) => !clearedGapSet.has(tailStopGapKey(gap))),
           finalGaps,
         ),
       ),
@@ -1899,8 +2003,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       if (activeTailRequestId === requestId) activeTailChannels.delete(channel);
       const outcome = await stopTailRequest(requestId, channel);
       if (outcome.error) {
-        const gap = `${channel}: live tail stop failed (${outcome.error})`;
-        rememberTailStopGapOwner(gap, tailSequenceKey(requestId, channel));
+        const gap = tailStopGap(outcome, outcome.error);
+        rememberTailStopGapOwner(tailStopGapKey(gap), tailSequenceKey(requestId, channel));
         if (
           isLatestTailStop(outcome) &&
           get().tailRequestId === requestId &&
@@ -1909,7 +2013,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           activeTailSourceRequestId === sourceRequestId
         ) {
           set((current) => ({
-            tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, [gap]),
+            tailCoverageGaps: mergeStructuredCoverageGaps(current.tailCoverageGaps, [gap]),
           }));
         }
         if (
@@ -1932,7 +2036,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           activeTailSourceRequestId === sourceRequestId
         ) {
           set((current) => ({
-            tailCoverageGaps: mergeTailStopCoverage(current.tailCoverageGaps, outcome, current.remoteMachine),
+            tailCoverageGaps: mergeTailStopCoverage(current.tailCoverageGaps, outcome),
           }));
         }
       }
@@ -1981,12 +2085,13 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         activeTailRequestId = null;
         activeTailSourceRequestId = null;
         activeTailChannels = new Set<string>();
+        pruneTailMachine(requestId);
       }
       set((current) => {
         const tailChannels = new Set(
           [...current.tailChannels].filter((name) => name !== channel)
         );
-        const remoteTailSource = current.remoteMachine ? `${current.remoteMachine}/${channel}` : null;
+        const clearedTailSource = tailSource(current.remoteMachine, channel);
         return {
           records: current.records.filter((record) => record.channel !== channel),
           loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
@@ -2000,12 +2105,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           coverageDetails: current.coverageDetails.filter(
             (detail) => !coverageBelongsToChannel(detail.source, channel, current.remoteMachine)
           ),
-          tailCoverageGaps: current.tailCoverageGaps.filter((gap) => {
-            // Live-tail gaps name a channel, even when its name ends in .evtx.
-            const separator = gap.indexOf(": ");
-            const source = separator === -1 ? gap : gap.slice(0, separator);
-            return source !== channel && source !== remoteTailSource;
-          }),
+          tailCoverageGaps: current.tailCoverageGaps.filter((gap) => gap.source !== clearedTailSource),
           tailMode: tailChannels.size > 0 ? current.tailMode : null,
           tailRequestId: tailChannels.size > 0 ? current.tailRequestId : null,
           tailChannels,
@@ -2561,9 +2661,10 @@ listen<{ channel: string; requestId: string; sequenceCount: number; totalRecords
   }
 );
 
-listen<EvtxTailBatch>("evtx-tail-batch", (event) => {
+listen<unknown>("evtx-tail-batch", (event) => {
   const payload = event.payload;
   if (
+    !isEventLogTailBatch(payload) ||
     activeTailSourceRequestId === null ||
     !isCurrentRequest(activeTailSourceRequestId) ||
     activeTailRequestId !== payload.requestId ||
@@ -2572,19 +2673,13 @@ listen<EvtxTailBatch>("evtx-tail-batch", (event) => {
     return;
   }
   const key = tailSequenceKey(payload.requestId, payload.channel);
-  const sequences = tailSequenceReceipts(key);
-  if (sequences.has(payload.sequence)) return;
+  const receipts = tailSequenceReceipts(key);
+  if (receipts.received.has(payload.sequence)) return;
 
-  const missing: string[] = [];
-  let highest = -1;
-  for (const sequence of sequences) highest = Math.max(highest, sequence);
-  for (let sequence = highest + 1; sequence < payload.sequence; sequence++) {
-    if (!sequences.has(sequence)) {
-      missing.push(missingTailBatch(payload.channel, sequence));
-    }
-  }
-  sequences.add(payload.sequence);
-  const inferredGap = missingTailBatch(payload.channel, payload.sequence);
+  const previousNextSequence = receipts.nextSequence;
+  receipts.received.add(payload.sequence);
+  receipts.nextSequence = Math.max(previousNextSequence, payload.sequence + 1);
+  const source = tailSource(tailMachines.get(payload.requestId), payload.channel);
 
   useEvtxStore.setState((state) => {
     const merged = mergeRecordsPreservingSelection(
@@ -2604,10 +2699,12 @@ listen<EvtxTailBatch>("evtx-tail-batch", (event) => {
       tailMode: mode,
       tailRequestId: payload.requestId,
       tailChannels: new Set([...state.tailChannels, payload.channel]),
-      tailCoverageGaps: mergeTailCoverageDelivery(
-        state.tailCoverageGaps.filter((gap) => gap !== inferredGap),
-        [...missing, ...payload.coverageGaps],
-        state.remoteMachine ? `${state.remoteMachine}/${payload.channel}` : payload.channel,
+      tailCoverageGaps: repairTailReceipt(
+        state.tailCoverageGaps,
+        payload.coverageGaps,
+        source,
+        previousNextSequence,
+        payload.sequence,
       ),
     };
   });

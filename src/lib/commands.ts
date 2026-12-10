@@ -27,13 +27,20 @@ import type {
   EventLogSourceManifest,
   EventLogSourceManifestEntry,
   EventLogSourceSelection,
+  EventQueryFilterSubset,
   DiagnosisOverview,
   EvtxCoverageGap,
   EvtxChannelInfo,
   EvtxParseResult,
   EvtxRecord,
+  EvtxTailBatch,
+  EvtxTailStatus,
 } from "../workspaces/event-log/types";
-import { assertParseResultShape } from "../workspaces/event-log/evtx-coverage";
+import {
+  assertParseResultShape,
+  isNativeCoverageGap,
+  parseU64Text,
+} from "../workspaces/event-log/evtx-coverage";
 import {
   assertUnifiedTimelineShape,
   type TimelineCorrelationEdge,
@@ -1377,6 +1384,70 @@ function decodeEventLogClearResponse(
   return invalidCommandResponse(commandName);
 }
 
+function isEventLogTailMode(value: unknown): value is EvtxTailStatus["mode"] {
+  return value === "subscription" || value === "polling" || value === "unsupported";
+}
+
+function isTailCoverage(value: unknown): value is EvtxCoverageGap[] {
+  return Array.isArray(value) && value.length <= 256 && value.every((gap) =>
+    isNativeCoverageGap(gap) && gap.source.trim().length > 0 &&
+    (gap.reason.trim().length > 0 || gap.kind === "tailDiagnosticsCoalesced" || gap.tailSequence !== undefined)
+  );
+}
+
+function isEventLogTailRecord(value: unknown): value is EvtxRecord {
+  if (
+    !isEvtxRecordResponse(value) || !isNonNegativeCommandCount(value.id) ||
+    !isNonNegativeCommandCount(value.eventId) || value.eventId > 0xffff_ffff ||
+    !Number.isSafeInteger(value.timestampEpoch) ||
+    !Number.isInteger(value.eventRecordId) || value.eventRecordId < 0
+  ) {
+    return false;
+  }
+  if (value.eventRecordIdText == null) return Number.isSafeInteger(value.eventRecordId);
+  if (value.eventRecordIdText.length > 20) return false;
+  const exactId = parseU64Text(value.eventRecordIdText);
+  return exactId !== null && exactId.toString() === value.eventRecordIdText &&
+    Number(exactId) === value.eventRecordId;
+}
+
+export function isEventLogTailBatch(value: unknown): value is EvtxTailBatch {
+  return isCommandRecord(value) &&
+    typeof value.requestId === "string" && value.requestId.trim().length > 0 &&
+    typeof value.channel === "string" && value.channel.trim().length > 0 &&
+    isNonNegativeCommandCount(value.sequence) && value.sequence < Number.MAX_SAFE_INTEGER &&
+    (value.mode === "subscription" || value.mode === "polling") &&
+    Array.isArray(value.records) && value.records.every(isEventLogTailRecord) &&
+    isTailCoverage(value.coverageGaps);
+}
+
+class InvalidEventLogTailResponseError extends Error {
+  constructor(commandName: string) {
+    super(`Command '${commandName}' returned an invalid response.`);
+  }
+}
+
+/** A native invocation replied, but the reply could not establish tail ownership. */
+export function isInvalidEventLogTailResponse(error: unknown): boolean {
+  return error instanceof InvalidEventLogTailResponseError;
+}
+
+function isEventLogTailStatus(value: unknown): value is EvtxTailStatus {
+  return isCommandRecord(value) &&
+    typeof value.requestId === "string" && value.requestId.trim().length > 0 &&
+    typeof value.channel === "string" && value.channel.trim().length > 0 &&
+    isEventLogTailMode(value.mode) && typeof value.active === "boolean" &&
+    isNonNegativeCommandCount(value.nextSequence) && isTailCoverage(value.coverageGaps);
+}
+
+function decodeEventLogTailStatus(value: unknown, commandName: string): EvtxTailStatus {
+  if (!isEventLogTailStatus(value) ||
+      (value.active && (value.mode === "unsupported" || commandName === "evtx_stop_tail"))) {
+    throw new InvalidEventLogTailResponseError(commandName);
+  }
+  return value;
+}
+
 export async function expandEventLogSources(
   sources: EventLogSourceSelection[],
 ): Promise<EventLogSourceManifest> {
@@ -1405,6 +1476,29 @@ export async function clearEventLogChannel(
     return invalidCommandResponse("evtx_clear_channel");
   }
   return response;
+}
+
+export async function startEventLogTail(args: {
+  channel: string;
+  requestId: string;
+  filter: EventQueryFilterSubset;
+  remoteMachine: string | null;
+}): Promise<EvtxTailStatus> {
+  const commandName = "evtx_start_tail";
+  const status = await invokeCommand(commandName, args);
+  if (status.channel !== args.channel || status.requestId !== args.requestId) {
+    throw new InvalidEventLogTailResponseError(commandName);
+  }
+  return status;
+}
+
+export async function stopEventLogTail(requestId: string, channel: string): Promise<EvtxTailStatus> {
+  const commandName = "evtx_stop_tail";
+  const status = await invokeCommand(commandName, { requestId, channel });
+  if (status.channel !== channel || status.requestId !== requestId) {
+    throw new InvalidEventLogTailResponseError(commandName);
+  }
+  return status;
 }
 
 const DIAGNOSIS_COVERAGE_STATES = new Set([
@@ -3251,6 +3345,8 @@ const COMMAND_DECODERS = {
   evtx_expand_sources: decodeEventLogSourceManifest,
   evtx_parse_manifest: decodeEventLogParseResult,
   evtx_clear_channel: decodeEventLogClearResponse,
+  evtx_start_tail: decodeEventLogTailStatus,
+  evtx_stop_tail: decodeEventLogTailStatus,
   evtx_create_export_session: decodeEventLogExportSessionStatus,
   evtx_append_export_chunk: decodeEventLogExportSessionStatus,
   evtx_finalize_export_session: decodeEventLogExportResult,

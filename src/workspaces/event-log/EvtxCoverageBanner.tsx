@@ -70,11 +70,16 @@ export function EvtxCoverageBanner() {
   const [collapsed, setCollapsed] = useState(false);
 
   const { gaps, tailTotals } = useMemo(() => {
-    const totals = new Set(tailGaps.filter(isTailOmissionSummary));
+    const tailDetails = tailGaps.filter(
+      (gap) => !isTailOmissionSummary(gap) && gap.kind !== "tailPollingFallback",
+    );
     return {
-      gaps: [...new Set([...legacyGaps, ...tailGaps, ...structuredGaps.map(formatCoverageGap)])]
-        .filter((gap) => !totals.has(gap)),
-      tailTotals: [...totals].sort(),
+      gaps: [...new Set([
+        ...legacyGaps,
+        ...tailDetails.map(formatCoverageGap),
+        ...structuredGaps.map(formatCoverageGap),
+      ])],
+      tailTotals: tailGaps.filter(isTailOmissionSummary).map(formatCoverageGap).sort(),
     };
   }, [legacyGaps, tailGaps, structuredGaps]);
   const displayedGaps = useMemo(
