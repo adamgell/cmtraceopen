@@ -272,8 +272,11 @@ export function analysisResult(withBundleEvidence = true): DsregcmdAnalysisResul
         title: "Azure AD PRT appears stale",
         summary: "AzureAdPrtUpdateTime is older than the 4-hour threshold (6.0 hours).",
         evidence: [`AzureAdPrtUpdateTime: ${PRT_UPDATED_AT}`, `Client Time: ${CAPTURED_AT}`],
-        nextChecks: ["dsregcmd /status"],
-        suggestedFixes: ["Sign out and sign in again"],
+        nextChecks: [
+          "Check whether token renewal is being blocked by sign-in, network, or device auth issues.",
+          "Review the last PRT acquisition attempt and any AADSTS codes.",
+        ],
+        suggestedFixes: ["Refresh the user sign-in session after fixing the root cause."],
         relatedErrorCodes: [],
       },
       {
@@ -348,7 +351,19 @@ export function analysisResult(withBundleEvidence = true): DsregcmdAnalysisResul
     scheduledTaskEvidence: { enterpriseMgmtGuids: [`{${ENROLLMENT_GUID}}`] },
     eventLogAnalysis: eventLogAnalysis(),
   };
-  if (!withBundleEvidence) {
+  if (withBundleEvidence) {
+    result.diagnostics.push({
+      id: "event-log-aad-errors",
+      severity: "Info",
+      category: "authentication",
+      title: "AAD operational event log errors present",
+      summary: "The AAD Operational event log contains 1 error(s) that may provide additional context for authentication or join issues.",
+      evidence: ["AAD Operational error count: 1"],
+      nextChecks: ["Review the AAD Operational event log entries for additional diagnostic detail."],
+      suggestedFixes: [],
+      relatedErrorCodes: [],
+    });
+  } else {
     result.derived.mdmEnrolled = null;
     result.derived.confirmedEnrollmentCount = null;
     result.policyEvidence = buildPolicyEvidence();

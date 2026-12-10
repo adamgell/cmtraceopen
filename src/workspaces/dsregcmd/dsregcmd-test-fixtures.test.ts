@@ -37,3 +37,22 @@ it.each([true, false])("matches native hybrid-join evidence with bundle details 
     }),
   ]));
 });
+
+it.each([true, false])("reports AAD event errors only with bundle evidence %s", (withBundleEvidence) => {
+  const { eventLogAnalysis, diagnostics } = analysisResult(withBundleEvidence);
+  const aadFinding = diagnostics.find((item) => item.id === "event-log-aad-errors");
+
+  if (withBundleEvidence) {
+    expect(eventLogAnalysis?.entries).toContainEqual(
+      expect.objectContaining({ channel: "AadOperational", severity: "Error" }),
+    );
+    expect(aadFinding).toMatchObject({
+      severity: "Info",
+      category: "authentication",
+      evidence: ["AAD Operational error count: 1"],
+    });
+  } else {
+    expect(eventLogAnalysis).toBeNull();
+    expect(aadFinding).toBeUndefined();
+  }
+});
