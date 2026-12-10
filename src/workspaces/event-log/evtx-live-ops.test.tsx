@@ -131,6 +131,102 @@ describe("event-log live operations", () => {
     });
   });
 
+  it.each([
+    { entry: "reopen", sameEndpoint: true, status: "cleared", expected: [] },
+    { entry: "query", sameEndpoint: true, status: "cleared", expected: [] },
+    { entry: "query", sameEndpoint: true, status: "denied", expected: [11] },
+    { entry: "reopen", sameEndpoint: false, status: "cleared", expected: [22] },
+  ] as const)(
+    "$entry waits for Clear ($status, same endpoint: $sameEndpoint)",
+    async ({ entry, sameEndpoint, status, expected }) => {
+      const channel = "Application";
+      const clearName = "clear-target";
+      const readName = "reopen-target";
+      // Both fixtures report the same Event Computer. The mock binds routes to endpoints.
+      const first = { records: [tailRecord(11)] };
+      const second = { records: [tailRecord(22)] };
+      const endpoints = new Map([
+        [clearName, first],
+        [readName, sameEndpoint ? first : second],
+      ]);
+      const result = status === "cleared"
+        ? { status: "cleared" as const }
+        : { status: "denied" as const, detail: "Access denied" };
+      const held = deferred<{ channel: string; result: typeof result }>();
+      const reads: Array<[string, string]> = [];
+      const enumerate = "evtx_enumerate_remote_channels";
+      const query = "evtx_query_remote_channels";
+      const terminal = listeners.get("evtx-record-stream-complete");
+      if (!terminal) throw new Error("Event Logs stream listener is missing");
+
+      const channelInfo = (machine: string, eventCount: number) => ({
+        name: channel,
+        eventCount,
+        sourceType: { remote: { machine } },
+        enabledState: "enabled" as const,
+      });
+
+      useEvtxStore.getState().reset();
+      useEvtxStore.setState({
+        sourceMode: "live",
+        remoteMachine: clearName,
+        channels: [channelInfo(clearName, 1)],
+        records: first.records,
+        selectedChannels: new Set([channel]),
+        loadedChannels: new Set([channel]),
+      });
+      invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+        if (name === "evtx_clear_channel") return held.promise;
+        if (name !== enumerate && name !== query) return undefined;
+
+        const machine = String(args.machine);
+        const endpoint = endpoints.get(machine);
+        if (!endpoint) throw new Error(`Unexpected mock route ${machine}`);
+        reads.push([name, machine]);
+        const { records } = endpoint;
+        const channels = [channelInfo(machine, records.length)];
+        if (name === enumerate) return channels;
+
+        queueMicrotask(() => terminal({
+          payload: {
+            channel,
+            requestId: args.requestId,
+            sequenceCount: 0,
+            totalRecords: records.length,
+          },
+        }));
+        return { records, channels, totalRecords: records.length, parseErrors: 0, errorMessages: [] };
+      });
+
+      const clearing = useEvtxStore.getState().clearChannel(channel, true);
+      if (entry === "query") {
+        // Select the route directly so the automatic reopen cannot mask a missing query guard.
+        useEvtxStore.setState({
+          remoteMachine: readName,
+          channels: [channelInfo(readName, 1)],
+          records: [],
+          loadedChannels: new Set<string>(),
+        });
+      }
+      const reading = entry === "reopen"
+        ? useEvtxStore.getState().enumerateRemoteChannels(readName)
+        : useEvtxStore.getState().queryChannels([channel]);
+
+      await Promise.resolve();
+      const readsBeforeClear = reads.slice();
+      if (status === "cleared") first.records = [];
+      held.resolve({ channel, result });
+      const [settled] = await Promise.all([clearing, reading]);
+
+      expect(readsBeforeClear).toEqual([]);
+      const commands = entry === "reopen" ? [enumerate, query] : [query];
+      expect(reads).toEqual(commands.map((name) => [name, readName]));
+      expect(settled).toEqual(result);
+      expect(useEvtxStore.getState().records.map((record) => record.eventRecordId))
+        .toEqual(expected);
+    },
+  );
+
   it("blocks Stop during Clear and retains the unaffected watch after success", async () => {
     const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
     const defaultInvoke = invoke.getMockImplementation()!;

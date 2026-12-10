@@ -1157,7 +1157,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const run = (async () => {
       const generation = get().loadGeneration + 1;
       const remoteMachine = get().remoteMachine;
-      const pendingClear = get().clearingMachines.get(clearMachineKey(remoteMachine));
+      // A pending Clear can reach this source through a different remote name.
+      const clears = get().clearingMachines;
+      const pendingClear = clears.size > 0 ? Promise.all(clears.values()) : undefined;
       if (pendingClear) waitingForClearRequestId = requestId;
       captureSelectedRecord(get().records, get().selectedRecordId);
       invalidateAllStreamedRecords(requestId);
@@ -1435,7 +1437,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const generation = get().loadGeneration + 1;
     const requestId = beginRequest();
     const remoteMachine = get().remoteMachine;
-    const pendingClear = get().clearingMachines.get(clearMachineKey(remoteMachine));
+    const clears = get().clearingMachines;
+    const pendingClear = clears.size > 0 ? Promise.all(clears.values()) : undefined;
     if (pendingClear) waitingForClearRequestId = requestId;
     captureSelectedRecord(get().records, get().selectedRecordId);
     set({
