@@ -166,6 +166,15 @@ fn ordinary_watcher_reports_verified_retired_path_and_replacement_line_one() {
 
 #[test]
 fn verified_rollover_preserves_lines_written_between_reads() {
+    assert_verified_rollover_preserves_retired_tail(false);
+}
+
+#[test]
+fn verified_rollover_finalizes_buffered_line_without_newline() {
+    assert_verified_rollover_preserves_retired_tail(true);
+}
+
+fn assert_verified_rollover_preserves_retired_tail(poll_before_rollover: bool) {
     use std::io::Write;
 
     let dir = tempfile::tempdir().unwrap();
@@ -192,10 +201,18 @@ fn verified_rollover_preserves_lines_written_between_reads() {
         initial_first_id,
     );
 
-    // No read occurs between this append and the verified replacement.
     {
         let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
-        writeln!(file, "{}", lines[1]).unwrap();
+        if poll_before_rollover {
+            file.write_all(lines[1].as_bytes()).unwrap();
+        } else {
+            writeln!(file, "{}", lines[1]).unwrap();
+        }
+    }
+    if poll_before_rollover {
+        // Consume the bytes without publishing the incomplete physical line.
+        let buffered = reader.read_new_entries().unwrap();
+        assert!(buffered.entries.is_empty());
     }
     fs::rename(&active, &retired).unwrap();
     fs::rename(&staged, &active).unwrap();
@@ -230,6 +247,9 @@ fn verified_rollover_preserves_lines_written_between_reads() {
     assert_eq!(retired_batch["observedThroughLine"], 2);
     assert!(reader.read_new_entries().unwrap().entries.is_empty());
 
+    if poll_before_rollover {
+        return;
+    }
     if let Some(path) = std::env::var_os("CMTRACE_ROLLOVER_TRACE") {
         let sibling = dir.path().join("B.log");
         let sibling_line = format!("Sibling: {}", lines[0]);
