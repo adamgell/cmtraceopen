@@ -50,12 +50,43 @@ pub struct TailPayload {
     pub firewall_decoding: Option<FirewallDecodingStatus>,
 }
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RetiredSourcePath {
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_batch: Option<RetiredTailPayload>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RetiredTailPayload {
+    entries: Vec<TailPayloadEntry>,
+    amendments: Vec<TailEntryAmendment>,
+    observed_through_line: Option<u32>,
+    parse_errors: u32,
+    read_incomplete: bool,
+}
+
+fn ordinary_payload_entries(entries: Vec<LogEntry>, first_id: u64) -> Vec<TailPayloadEntry> {
+    entries
+        .into_iter()
+        .map(|entry| TailPayloadEntry {
+            source_record_id: Some(entry.id - first_id),
+            entry,
+        })
+        .collect()
 }
 
 impl TailPayload {
     pub(crate) fn ordinary(path: String, epoch: u64, batch: TailBatch, first_id: u64) -> Self {
+        #[cfg(windows)]
+        let final_batch = batch.retired_final_batch.map(|retired| RetiredTailPayload {
+            entries: ordinary_payload_entries(retired.batch.entries, retired.first_id),
+            amendments: retired.batch.amendments,
+            observed_through_line: retired.batch.observed_through_line,
+            parse_errors: retired.batch.parse_errors,
+            read_incomplete: retired.read_incomplete,
+        });
         #[cfg(windows)]
         let retired_source = batch
             .retired_source
@@ -63,18 +94,12 @@ impl TailPayload {
             .and_then(|source| source.path().to_str())
             .map(|path| RetiredSourcePath {
                 path: path.to_owned(),
+                final_batch,
             });
         #[cfg(not(windows))]
         let retired_source = None;
         Self {
-            entries: batch
-                .entries
-                .into_iter()
-                .map(|entry| TailPayloadEntry {
-                    source_record_id: Some(entry.id - first_id),
-                    entry,
-                })
-                .collect(),
+            entries: ordinary_payload_entries(batch.entries, first_id),
             amendments: batch.amendments,
             file_path: path,
             parse_errors: batch.parse_errors,

@@ -205,22 +205,27 @@ fn verified_rollover_preserves_lines_written_between_reads() {
     let reset = reader.read_new_entries().unwrap();
     assert!(reset.reset);
     assert!(reset.retired_source.is_some());
+    let fresh_first_id = reset.entries[0].id;
     let receipt = serde_json::to_value(TailPayload::ordinary(
         active.to_str().unwrap().to_owned(),
         1,
         reset,
-        0,
+        fresh_first_id,
     ))
     .unwrap();
     assert_eq!(receipt["entries"][0]["message"], lines[2]);
     assert_eq!(receipt["entries"][0]["lineNumber"], 1);
+    assert_eq!(receipt["entries"][0]["sourceRecordId"], 0);
     let retired_batch = &receipt["retiredSource"]["finalBatch"];
+    assert_eq!(retired_batch["readIncomplete"], false);
+    assert_eq!(retired_batch["parseErrors"], 0);
     let entries = retired_batch["entries"]
         .as_array()
         .expect("the verified reset must carry the unread retired rows");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["message"], lines[1]);
     assert_eq!(entries[0]["lineNumber"], 2);
+    assert_eq!(entries[0]["sourceRecordId"], 1);
     assert_eq!(retired_batch["observedThroughLine"], 2);
     assert!(reader.read_new_entries().unwrap().entries.is_empty());
 }
