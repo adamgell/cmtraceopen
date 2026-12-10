@@ -1847,11 +1847,18 @@ fn subscription_unavailable(error: &Error) -> bool {
     matches!(win32_code(error), 1 | 50 | 120 | 127)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_remote_credential_refusal(code: u32) -> bool {
+    // ERROR_LOGON_FAILURE, ERROR_INVALID_PASSWORD, ERROR_ACCOUNT_RESTRICTION,
+    // ERROR_LOGON_TYPE_NOT_GRANTED.
+    matches!(code, 1326 | 86 | 1327 | 1385)
+}
+
 /// Whether a clear that failed with Windows error `code` was refused, as opposed to the channel
 /// being unavailable. Decided apart from the Windows call so it is tested on every platform.
 #[cfg(any(target_os = "windows", test))]
 fn clear_refused(code: u32, remote: bool) -> bool {
-    is_access_refusal(code) || (remote && remote_error_kind(code) == "credentials rejected")
+    is_access_refusal(code) || (remote && is_remote_credential_refusal(code))
 }
 
 #[cfg(target_os = "windows")]
@@ -2570,9 +2577,7 @@ fn format_channel_code(context: &str, code: u32, remote: bool) -> String {
 #[cfg(any(target_os = "windows", test))]
 fn remote_error_kind(code: u32) -> &'static str {
     match code {
-        // ERROR_LOGON_FAILURE, ERROR_INVALID_PASSWORD, ERROR_ACCOUNT_RESTRICTION,
-        // ERROR_LOGON_TYPE_NOT_GRANTED.
-        1326 | 86 | 1327 | 1385 => "credentials rejected",
+        code if is_remote_credential_refusal(code) => "credentials rejected",
         // ERROR_ACCESS_DENIED and ERROR_PRIVILEGE_NOT_HELD.
         code if is_access_refusal(code) => "access denied",
         // Network/path failures indicate an unavailable computer or Event Log service, not an
@@ -3691,11 +3696,17 @@ mod portable_tests {
     }
 
     #[test]
-    fn remote_errors_name_both_refusals_access_denied() {
+    fn remote_errors_distinguish_access_and_credential_refusals() {
         for code in [5, 1314] {
             assert_eq!(remote_error_kind(code), "access denied", "code {code}");
         }
-        assert_eq!(remote_error_kind(1326), "credentials rejected");
+        for code in [1326, 86, 1327, 1385] {
+            assert_eq!(
+                remote_error_kind(code),
+                "credentials rejected",
+                "code {code}"
+            );
+        }
         assert_eq!(remote_error_kind(53), "remote source unavailable");
         assert_eq!(remote_error_kind(15007), "remote source query failed");
     }
