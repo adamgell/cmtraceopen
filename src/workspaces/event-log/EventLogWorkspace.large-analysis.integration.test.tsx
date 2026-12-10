@@ -13,12 +13,13 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("./SourcePicker", () => ({ SourcePicker: () => null }));
 vi.mock("./ChannelPicker", () => ({ ChannelPicker: () => null }));
 vi.mock("./EvtxFilterBar", () => ({ EvtxFilterBar: () => null }));
+vi.mock("./EvtxViewBar", () => ({ EvtxViewBar: () => null }));
 vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
 vi.mock("./EvtxTimeline", () => ({
   EvtxTimeline: () => <div role="grid" aria-label="Loaded event grid" />,
 }));
 vi.mock("./EvtxDetailPane", () => ({ EvtxDetailPane: () => null }));
-vi.mock("./EventDiagnosisPanel", () => ({ EventDiagnosisPanel: () => null }));
+vi.mock("./EvtxInsightsRail", () => ({ EvtxInsightsRail: () => null }));
 vi.mock("./UnifiedTimelineView", () => ({ UnifiedTimelineView: () => null }));
 
 import { useLogStore } from "../../stores/log-store";
@@ -58,6 +59,7 @@ const EMPTY_TIMELINE_PAGE = {
   unplacedPreview: [],
   edgesPreview: [],
   coverageGapsPreview: [],
+  coverageGapSources: { sources: [], totalSources: 0 },
 };
 
 const NEUTRAL_DIAGNOSIS = {

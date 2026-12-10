@@ -34,6 +34,7 @@ import {
   EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
   createEventLogAnalysisSession,
   queryEventLogAnalysisTimeline,
+  queryEventLogAnalysisTimelineOrigins,
   queryEventLogAnalysisTimelineWindow,
   queryEventLogAnalysisEdges,
   finalizeEventLogExportSession,
@@ -2185,7 +2186,45 @@ describe("event-log analysis timeline IPC boundary", () => {
     unplacedPreview: [],
     edgesPreview: [],
     coverageGapsPreview: [],
+    coverageGapSources: null,
   };
+
+  it("decodes the first timeline page's structural gap sources", async () => {
+    const coverageGapSources = {
+      sources: [{ source: "correlation" }, { source: "event-257" }],
+      totalSources: 257,
+    };
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page,
+      offset: 0,
+      nextOffset: 1,
+      totalCoverageGaps: 257,
+      coverageGapSources,
+    });
+
+    await expect(queryEventLogAnalysisTimeline("analysis-session", 0, 100)).resolves.toMatchObject({
+      coverageGapSources,
+    });
+  });
+
+  it.each([
+    undefined,
+    { sources: [{ source: "" }], totalSources: 1 },
+    { sources: [{ source: "event-257" }, { source: "event-257" }], totalSources: 2 },
+    { sources: [], totalSources: -1 },
+  ])("keeps the timeline usable when structural gap sources are missing or invalid (%j)", async (coverageGapSources) => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page,
+      offset: 0,
+      nextOffset: 1,
+      coverageGapSources,
+    });
+
+    await expect(queryEventLogAnalysisTimeline("analysis-session", 0, 100)).resolves.toMatchObject({
+      items: page.items,
+      coverageGapSources: null,
+    });
+  });
 
   it("accepts a variable-size page with an exact next offset", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(page);
@@ -2236,6 +2275,34 @@ describe("event-log analysis window and edge IPC boundary", () => {
       recordId,
     },
   });
+  it("sends the revision and cursor and keeps explicit missing origin IDs", async () => {
+    const item = eventItem(100, 11);
+    const reply = {
+      sessionId: "analysis-session",
+      revision: 4,
+      offset: 0,
+      occurrenceOffset: 0,
+      nextOffset: null,
+      nextOccurrenceOffset: 0,
+      omittedBy: null,
+      items: [item],
+      notFoundIds: ["absent"],
+      serializedBytes: 2_048,
+    };
+    const originIds = [item.origin.stableId, "absent"];
+    vi.mocked(invoke).mockResolvedValueOnce(reply);
+    await expect(
+      queryEventLogAnalysisTimelineOrigins("analysis-session", 4, originIds, 0, 0),
+    ).resolves.toMatchObject(reply);
+    expect(invoke).toHaveBeenCalledWith("evtx_query_analysis_timeline_origins", {
+      sessionId: "analysis-session",
+      revision: 4,
+      originIds,
+      offset: 0,
+      occurrenceOffset: 0,
+    });
+  });
+
   const windowReply = {
     sessionId: "analysis-session",
     revision: 4,
