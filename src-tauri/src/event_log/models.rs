@@ -13,6 +13,8 @@ pub enum EvtxCoverageGapKind {
     Missing,
     InvalidPattern,
     LimitReached,
+    /// A per-source total of diagnostics coalesced by the Live Tail coverage bound.
+    TailDiagnosticsCoalesced,
     Empty,
     File,
     /// A rejected, truncated, or zero-filled EVTX chunk. `chunk_id` identifies its region.

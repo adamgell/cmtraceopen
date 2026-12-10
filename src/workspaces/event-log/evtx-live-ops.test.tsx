@@ -1,4 +1,4 @@
-import { act, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { deferred } from "../../test-utils/deferred";
 import type { EvtxRecord } from "./types";
@@ -16,6 +16,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 const { useEvtxStore } = await import("./evtx-store");
 const { ChannelPicker } = await import("./ChannelPicker");
+const { EvtxCoverageBanner } = await import("./EvtxCoverageBanner");
 const { AboutDialog } = await import("../../components/dialogs/AboutDialog");
 const { useUiStore } = await import("../../stores/ui-store");
 
@@ -605,6 +606,188 @@ describe("event-log live operations", () => {
     });
 
     expect(useEvtxStore.getState().records.map((record) => record.eventRecordId)).toContain(12);
+  });
+
+  it("keeps live-tail coverage accurate through a buffered stop", async () => {
+    const { mergeDiagnosisCoverageGaps } = await import("./evtx-coverage");
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = useEvtxStore.getState().tailRequestId!;
+    const handler = listeners.get("evtx-tail-batch");
+    expect(handler).toBeDefined();
+
+    function emit(channel: "Application" | "System", sequence: number) {
+      handler!({
+        payload: {
+          requestId,
+          channel,
+          sequence,
+          mode: channel === "Application" ? "subscription" : "polling",
+          records: [],
+          coverageGaps: [
+            ...Array.from({ length: 255 }, (_, index) => `${channel}: gap-${index}`),
+            "<live tail coverage>: 9 additional live tail diagnostics were coalesced",
+          ],
+        },
+      });
+    }
+
+    emit("Application", 2);
+    emit("Application", 2);
+    emit("System", 2);
+
+    const stopReply = deferred<unknown>();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_stop_tail" && args.requestId === requestId) {
+        if (args.channel === "Application") return stopReply.promise;
+        return {
+          requestId,
+          channel: "System",
+          mode: "polling",
+          active: false,
+          nextSequence: 3,
+          coverageGaps: [],
+        };
+      }
+      return defaultInvoke(name, args);
+    });
+
+    const stopping = useEvtxStore.getState().stopLiveTail();
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", {
+        requestId,
+        channel: "Application",
+      });
+    });
+    emit("Application", 5);
+    stopReply.resolve({
+      requestId,
+      channel: "Application",
+      mode: "subscription",
+      active: false,
+      nextSequence: 6,
+      coverageGaps: [],
+    });
+    await stopping;
+
+    const { coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps } =
+      useEvtxStore.getState();
+    const diagnosisGaps = mergeDiagnosisCoverageGaps(
+      coverageDetails,
+      sourceManifest?.coverage ?? [],
+      coverageGaps,
+      tailCoverageGaps,
+    );
+    const omissionsByChannel = new Map<string, number>();
+    for (const { source, reason } of diagnosisGaps) {
+      const match = /\b(\d+) additional live tail diagnostics were coalesced\b/.exec(reason);
+      if (match) {
+        omissionsByChannel.set(source, (omissionsByChannel.get(source) ?? 0) + Number(match[1]));
+      }
+    }
+    expect(diagnosisGaps.filter((gap) => gap.kind === "tailDiagnosticsCoalesced")).toEqual([
+      { source: "System", kind: "tailDiagnosticsCoalesced", reason: "9 additional live tail diagnostics were coalesced" },
+      { source: "Application", kind: "tailDiagnosticsCoalesced", reason: "18 additional live tail diagnostics were coalesced" },
+    ]);
+    expect.soft(omissionsByChannel).toEqual(new Map([["Application", 18], ["System", 9]]));
+    const banner = render(<EvtxCoverageBanner />);
+    expect.soft(banner.queryByText("Application: 18 additional live tail diagnostics were coalesced")).not.toBeNull();
+    expect.soft(banner.queryByText("System: 9 additional live tail diagnostics were coalesced")).not.toBeNull();
+
+    expect.soft(tailCoverageGaps.find((gap) =>
+      gap === "Application: live tail batch 5 was not received"
+    )).toBeUndefined();
+    expect(tailCoverageGaps.includes("Application: live tail batch 4 was not received")).toBe(true);
+  });
+
+  it("counts a shared terminal delivery once while a sibling stop fails", async () => {
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = useEvtxStore.getState().tailRequestId!;
+    const summary = "<live tail coverage>: 9 additional live tail diagnostics were coalesced";
+    listeners.get("evtx-tail-batch")!({
+      payload: {
+        requestId,
+        channel: "Application",
+        sequence: 0,
+        mode: "subscription",
+        records: [],
+        coverageGaps: [summary],
+      },
+    });
+
+    const stopReply = deferred<unknown>();
+    invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
+      expect(name).toBe("evtx_stop_tail");
+      if (args.channel === "Application") return stopReply.promise;
+      return Promise.reject(new Error("stop unavailable"));
+    });
+
+    const firstStop = useEvtxStore.getState().stopLiveTail();
+    const secondStop = useEvtxStore.getState().stopLiveTail();
+    stopReply.resolve({
+      requestId,
+      channel: "Application",
+      mode: "subscription",
+      active: false,
+      nextSequence: 1,
+      coverageGaps: [summary],
+    });
+    await Promise.all([firstStop, secondStop]);
+
+    const state = useEvtxStore.getState();
+    expect(state.tailChannels).toEqual(new Set(["System"]));
+    expect(state.tailCoverageGaps.filter((gap) => gap.includes("coalesced"))).toEqual([
+      "Application: 18 additional live tail diagnostics were coalesced",
+    ]);
+  });
+
+  it("pages every source total from 257 live receipts and removes only the cleared source", async () => {
+    const channels = Array.from({ length: 257 }, (_, index) => `Tail-${String(index).padStart(3, "0")}`);
+    const ordinaryGaps = Array.from({ length: 102 }, (_, index) => `ordinary coverage ${index}`);
+    useEvtxStore.setState({ loadedChannels: new Set(channels), coverageGaps: ordinaryGaps });
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = useEvtxStore.getState().tailRequestId!;
+    const emit = listeners.get("evtx-tail-batch")!;
+    const totals = channels.map((channel, index) => {
+      const reason = `${index + 1} additional live tail diagnostics were coalesced`;
+      emit({ payload: {
+        requestId,
+        channel,
+        sequence: 0,
+        mode: "polling",
+        records: [],
+        coverageGaps: [`<live tail coverage>: ${reason}`],
+      } });
+      return `${channel}: ${reason}`;
+    });
+
+    const banner = render(<EvtxCoverageBanner />);
+    expect(banner.queryByText(totals[256])).not.toBeInTheDocument();
+    const displayedTotals = () => within(banner.getByRole("list", {
+      name: "Live Tail omission totals",
+    })).getAllByRole("listitem").map((row) => row.textContent);
+    const seen = displayedTotals();
+    const next = banner.getByRole("button", { name: "Next Live Tail totals page" });
+    const previous = banner.getByRole("button", { name: "Previous Live Tail totals page" });
+    expect(next.tagName).toBe("BUTTON");
+    expect(previous.tagName).toBe("BUTTON");
+    act(() => next.focus());
+    fireEvent.click(next);
+    seen.push(...displayedTotals());
+    fireEvent.click(next);
+    seen.push(...displayedTotals());
+    expect(next).toHaveFocus();
+    expect(next).toHaveAttribute("aria-disabled", "true");
+    expect(seen).toEqual(totals);
+    expect(banner.getByText("<coverage gaps: 2 omitted by display limit>")).toBeInTheDocument();
+    expect(banner.queryByText(ordinaryGaps[101])).not.toBeInTheDocument();
+
+    await act(async () => { await useEvtxStore.getState().clearChannel(channels[256], true); });
+    expect(banner.queryByText(totals[256])).not.toBeInTheDocument();
+    expect(banner.getByText(totals[255])).toBeInTheDocument();
+    fireEvent.click(previous);
+    expect(banner.getByText(totals[150])).toBeInTheDocument();
+    expect(banner.queryByText(totals[255])).not.toBeInTheDocument();
   });
 
   it("records final sequence gaps reported when stopping a live tail", async () => {

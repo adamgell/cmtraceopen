@@ -4,7 +4,7 @@
 //! serialized back again for diagnosis. Sessions accept bounded record chunks, immediately project
 //! them into compact timeline and diagnosis models, and expose the finalized timeline by page.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,9 @@ use super::commands::{
     DiagnosisRecordIdentity, MAX_DIAGNOSIS_ARCHIVE_TEXT_RECORDS, MAX_DIAGNOSIS_EVENT_RECORDS,
     MAX_DIAGNOSIS_TEXT_ENTRIES, MAX_DIAGNOSIS_TIMELINE_EDGES,
 };
-use super::models::{EvtxCoverageGap, EvtxOriginKind, EvtxRecord, MAX_SAFE_EVENT_RECORD_ID};
+use super::models::{
+    EvtxCoverageGap, EvtxCoverageGapKind, EvtxOriginKind, EvtxRecord, MAX_SAFE_EVENT_RECORD_ID,
+};
 use super::timeline::{
     TimelineBuilder, MAX_SERIALIZED_TIMELINE_ITEM_BYTES, TIMELINE_ITEM_PROJECTION_SOURCE,
     TIMELINE_MESSAGE_PROJECTION_SOURCE,
@@ -769,7 +771,15 @@ struct DiagnosisSnapshot {
 impl DiagnosisSnapshot {
     fn summarize(self, coverage_gaps: Vec<EvtxCoverageGap>) -> DiagnosisSummary {
         let mut findings = self.text_findings;
-        findings.extend(coverage_gaps.into_iter().map(diagnosis_finding_for_gap));
+        let mut tail_summary_ids = HashSet::new();
+        for gap in coverage_gaps {
+            let is_tail_summary = gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced;
+            let finding = diagnosis_finding_for_gap(gap);
+            if is_tail_summary {
+                tail_summary_ids.extend(finding.coverage_gaps.iter().map(|gap| gap.id.clone()));
+            }
+            findings.push(finding);
+        }
         findings.extend(self.identity_findings);
         findings.extend(self.diagnosis_input_findings);
         findings.extend(self.timeline_coverage_gaps.iter().map(|gap| {
@@ -820,8 +830,15 @@ impl DiagnosisSnapshot {
             .iter()
             .map(cmtraceopen_parser::diagnosis::adapt_timeline_edge)
             .collect();
-        let summary = self.event_projection.into_summary(findings, correlations);
-        bound_diagnosis_response(summary)
+        let mut summary = self.event_projection.into_summary(findings, correlations);
+        if !tail_summary_ids.is_empty() {
+            // Keep already-bounded source totals ahead of detail rows while preserving the
+            // parser's stable order in both groups. The response bounds still apply to both.
+            summary
+                .coverage_gaps
+                .sort_by_key(|gap| !tail_summary_ids.contains(&gap.id));
+        }
+        bound_diagnosis_response(summary, &tail_summary_ids)
     }
 }
 
@@ -1193,7 +1210,10 @@ fn pop_largest_detail_row(summary: &mut DiagnosisSummary) -> Option<usize> {
     Some(bytes.saturating_add(1))
 }
 
-fn bound_diagnosis_response(mut summary: DiagnosisSummary) -> DiagnosisSummary {
+fn bound_diagnosis_response(
+    mut summary: DiagnosisSummary,
+    tail_summary_ids: &HashSet<String>,
+) -> DiagnosisSummary {
     let actionable_finding_count = summary
         .findings
         .iter()
@@ -1216,8 +1236,39 @@ fn bound_diagnosis_response(mut summary: DiagnosisSummary) -> DiagnosisSummary {
     summary.coverage_gaps.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
     summary.correlations.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
     summary.events.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
+
+    // Validated totals contain a decimal count and fixed wording only. Keep them exact even
+    // when the count collides with a machine label that must be masked in source fields.
+    let tail_details = summary
+        .coverage_gaps
+        .iter()
+        .take_while(|gap| tail_summary_ids.contains(&gap.id))
+        .map(|gap| gap.detail.clone())
+        .collect::<Vec<_>>();
+    let tail_finding_details = summary
+        .findings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, finding)| {
+            let [gap] = finding.coverage_gaps.as_slice() else {
+                return None;
+            };
+            (finding.class == FindingClass::CoverageGap
+                && tail_summary_ids.contains(&gap.id)
+                && finding.summary == gap.detail)
+                .then(|| (index, gap.detail.clone()))
+        })
+        .collect::<Vec<_>>();
     let display_stats = compact_diagnosis_details(&mut summary);
     summary = cmtraceopen_parser::diagnosis::redacted_display_projection(summary);
+    for (gap, detail) in summary.coverage_gaps.iter_mut().zip(tail_details) {
+        gap.detail = detail;
+    }
+    for (index, detail) in tail_finding_details {
+        let finding = &mut summary.findings[index];
+        finding.summary.clone_from(&detail);
+        finding.coverage_gaps[0].detail = detail;
+    }
     let row_projection = original_totals
         .into_iter()
         .any(|count| count > MAX_DIAGNOSIS_RESPONSE_ROWS);
@@ -2600,7 +2651,7 @@ mod tests {
         summary.events[0].findings[0].recommended_checks =
             (0..10).map(|index| format!("check {index}")).collect();
 
-        let bounded = bound_diagnosis_response(summary);
+        let bounded = bound_diagnosis_response(summary, &HashSet::new());
 
         assert_eq!(
             bounded.events[0].findings[0].recommended_checks.len(),
@@ -2686,6 +2737,155 @@ mod tests {
                 && gap.detail.contains("were omitted")
         }));
         assert!(serialized_len(&summary).unwrap() <= MAX_DIAGNOSIS_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn diagnosis_response_retains_tail_omission_totals_under_row_pressure() {
+        let tail_totals = [("Application", 18), ("System", 9)];
+        let mut coverage = tail_totals
+            .map(|(source, count)| {
+                EvtxCoverageGap::new(
+                    source,
+                    EvtxCoverageGapKind::TailDiagnosticsCoalesced,
+                    format!("{count} additional live tail diagnostics were coalesced"),
+                )
+            })
+            .to_vec();
+        coverage.extend((0..100).map(|index| {
+            EvtxCoverageGap::new(
+                "A-ordinary",
+                EvtxCoverageGapKind::Record,
+                format!("ordinary input gap {index:03}"),
+            )
+        }));
+        coverage.push(EvtxCoverageGap::new(
+            "A-text-lookalike",
+            EvtxCoverageGapKind::LimitReached,
+            "9 additional live tail diagnostics were coalesced",
+        ));
+        validate_diagnosis_coverage_gaps(&coverage).unwrap();
+
+        let mut event_projection = EventDiagnosisAccumulator::new(0, 0).finish();
+        event_projection.events.push(EventDiagnosis {
+            family: cmtraceopen_parser::diagnosis::EventFamily::Other,
+            evidence: vec![EvidenceRef::Event(
+                cmtraceopen_parser::diagnosis::EventEvidenceRef {
+                    source: "18/Application".into(),
+                    provider: "Test.Provider".into(),
+                    event_id: 100,
+                    record_id: 3,
+                    record_id_text: None,
+                    fallback_identity: None,
+                    machine: Some("18".into()),
+                    channel: Some("Application".into()),
+                    activity_id: None,
+                },
+            )],
+            findings: Vec::new(),
+            error_tokens: Vec::new(),
+        });
+        let summary = DiagnosisSnapshot {
+            event_projection,
+            text_findings: Vec::new(),
+            identity_findings: Vec::new(),
+            diagnosis_input_findings: Vec::new(),
+            timeline_edges: Vec::new(),
+            timeline_edge_count: 0,
+            timeline_coverage_gaps: Vec::new(),
+            omitted_archive_text_records: 0,
+            omitted_text_entries: 0,
+            retained_text_finding_count: 0,
+            retained_text_finding_bytes: 0,
+            omitted_text_finding_count: 0,
+            omitted_text_finding_bytes: 0,
+        }
+        .summarize(coverage);
+
+        assert_eq!(summary.coverage_gaps.len(), MAX_DIAGNOSIS_RESPONSE_ROWS);
+        assert_eq!(summary.overview.coverage_gap_count, 104);
+        assert_eq!(summary.overview.actionable_finding_count, 0);
+        assert!(!serde_json::to_string(&summary.evidence)
+            .unwrap()
+            .contains("18/Application"));
+        assert_eq!(
+            summary.coverage_gaps[0].source,
+            DIAGNOSIS_RESPONSE_PROJECTION_SOURCE
+        );
+        assert!(summary.coverage_gaps[0]
+            .detail
+            .contains("4 of 104 coverage gaps"));
+        assert!(serialized_len(&summary).unwrap() <= MAX_DIAGNOSIS_RESPONSE_BYTES);
+        assert!(!summary
+            .coverage_gaps
+            .iter()
+            .any(|gap| gap.source == "A-text-lookalike"));
+        for (source, count) in tail_totals {
+            let detail = format!("{count} additional live tail diagnostics were coalesced");
+            assert!(
+                summary.coverage_gaps.iter().any(|gap| {
+                    gap.source == source
+                        && gap.state == CoverageState::Capped
+                        && gap.detail == detail
+                }),
+                "missing exact total for {source}"
+            );
+            assert!(summary.findings.iter().any(|finding| {
+                finding.summary == detail
+                    && finding
+                        .coverage_gaps
+                        .iter()
+                        .any(|gap| gap.source == source && gap.detail == detail)
+            }));
+        }
+    }
+
+    #[test]
+    fn diagnosis_rejects_an_invalid_typed_tail_summary() {
+        let kind = EvtxCoverageGapKind::TailDiagnosticsCoalesced;
+        assert_eq!(
+            serde_json::to_value(kind).unwrap(),
+            "tailDiagnosticsCoalesced"
+        );
+        let mut summary = EvtxCoverageGap::new(
+            "Application",
+            kind,
+            "018 additional live tail diagnostics were coalesced",
+        );
+        assert!(validate_diagnosis_coverage_gaps(&[summary.clone()]).is_err());
+
+        summary.reason = "18 additional live tail diagnostics were coalesced".into();
+        summary.set_event_record_id(3);
+        assert!(validate_diagnosis_coverage_gaps(&[summary]).is_err());
+    }
+
+    #[test]
+    fn diagnosis_preserves_same_field_tail_and_ordinary_gap_identities() {
+        let reason = "18 additional live tail diagnostics were coalesced";
+        let gaps = [
+            EvtxCoverageGap::new("Application", EvtxCoverageGapKind::LimitReached, reason),
+            EvtxCoverageGap::new(
+                "Application",
+                EvtxCoverageGapKind::TailDiagnosticsCoalesced,
+                reason,
+            ),
+        ];
+        validate_diagnosis_coverage_gaps(&gaps).unwrap();
+        let findings = gaps.into_iter().map(diagnosis_finding_for_gap).collect();
+        let summary =
+            cmtraceopen_parser::diagnosis::summarize_cross_source(Vec::new(), findings, Vec::new());
+
+        assert_eq!(summary.overview.coverage_gap_count, 2);
+        assert_eq!(summary.coverage_gaps.len(), 2);
+        assert_ne!(summary.coverage_gaps[0].id, summary.coverage_gaps[1].id);
+        assert_ne!(
+            summary.findings[0].finding_id,
+            summary.findings[1].finding_id
+        );
+        assert!(summary.coverage_gaps.iter().all(|gap| {
+            gap.source == "Application"
+                && gap.state == CoverageState::Capped
+                && gap.detail == reason
+        }));
     }
 
     #[test]

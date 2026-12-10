@@ -21,6 +21,7 @@ const COVERAGE_GAP_KINDS: Record<EvtxCoverageGapKind, true> = {
   missing: true,
   invalidPattern: true,
   limitReached: true,
+  tailDiagnosticsCoalesced: true,
   empty: true,
   file: true,
   chunk: true,
@@ -191,6 +192,47 @@ export function mergeStructuredCoverageGaps(
 }
 
 const MAX_DIAGNOSIS_COVERAGE_GAPS = 256;
+const TAIL_OMISSION_REASON = /^(\d+) additional live tail diagnostics were coalesced$/;
+const NATIVE_TAIL_SUMMARY_SOURCE = "<live tail coverage>";
+
+function tailOmissionCount(message: string, source: string): bigint | undefined {
+  const prefix = `${source}: `;
+  if (!message.startsWith(prefix)) return undefined;
+  const match = TAIL_OMISSION_REASON.exec(message.slice(prefix.length));
+  return match ? BigInt(match[1]) : undefined;
+}
+
+export function isTailOmissionSummary(message: string): boolean {
+  const separator = message.indexOf(": ");
+  return separator > 0 && tailOmissionCount(message, message.slice(0, separator)) !== undefined;
+}
+
+/** Apply an accepted native delivery, folding its omissions into the source's running total. */
+export function mergeTailCoverageDelivery(
+  existing: readonly string[],
+  incoming: readonly string[],
+  source: string,
+): string[] {
+  const details: string[] = [];
+  let omitted = 0n;
+  for (const gap of incoming) {
+    const count = tailOmissionCount(gap, NATIVE_TAIL_SUMMARY_SOURCE);
+    if (count === undefined) details.push(gap);
+    else omitted += count;
+  }
+  if (omitted === 0n) return mergeCoverageGaps(existing, details);
+
+  const retained = existing.filter((gap) => {
+    const count = tailOmissionCount(gap, source);
+    if (count === undefined) return true;
+    omitted += count;
+    return false;
+  });
+  return mergeCoverageGaps(retained, [
+    ...details,
+    `${source}: ${omitted} additional live tail diagnostics were coalesced`,
+  ]);
+}
 
 function legacyGapKind(reason: string): EvtxCoverageGapKind {
   const lower = reason.toLowerCase();
@@ -252,12 +294,22 @@ export function mergeDiagnosisCoverageGaps(
   const legacyGaps = legacyCoverageGaps
     .filter((gap) => !formattedCoverageGaps.has(gap.trim()))
     .map((gap) => legacyCoverageGap(gap, "event-log"));
-  const tailGaps = tailCoverageGaps
-    .filter((gap) => !formattedCoverageGaps.has(gap.trim()))
-    .map((gap) => legacyCoverageGap(gap, "live-tail"));
+  const tailSummaries = tailCoverageGaps.filter(isTailOmissionSummary);
+  const tailGaps = tailCoverageGaps.filter(
+    (gap) => !isTailOmissionSummary(gap) && !formattedCoverageGaps.has(gap.trim()),
+  );
   const merged = mergeStructuredCoverageGaps(
     [],
-    [...coverageDetails, ...typedManifestGaps, ...legacyGaps, ...tailGaps]
+    [
+      ...tailSummaries.map((gap): EvtxCoverageGap => ({
+        ...legacyCoverageGap(gap, "live-tail"),
+        kind: "tailDiagnosticsCoalesced",
+      })),
+      ...coverageDetails,
+      ...typedManifestGaps,
+      ...legacyGaps,
+      ...tailGaps.map((gap) => legacyCoverageGap(gap, "live-tail")),
+    ],
   );
   if (merged.length <= MAX_DIAGNOSIS_COVERAGE_GAPS) return merged;
 

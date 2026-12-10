@@ -1280,6 +1280,25 @@ pub(crate) fn validate_diagnosis_coverage_gaps(
         if gap.reason.trim().is_empty() {
             return Err("coverage reason must not be empty".to_string());
         }
+        if gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced {
+            let count = gap
+                .reason
+                .strip_suffix(" additional live tail diagnostics were coalesced")
+                .filter(|value| {
+                    value
+                        .parse::<u128>()
+                        .is_ok_and(|count| count > 0 && count.to_string() == *value)
+                });
+            if count.is_none()
+                || gap.chunk_id.is_some()
+                || gap.event_record_id.is_some()
+                || gap.event_record_id_text.is_some()
+                || gap.provider_message.is_some()
+                || gap.unread_channel.is_some()
+            {
+                return Err("live tail coverage summary must carry only a positive omission count for its source".to_string());
+            }
+        }
         bounded_diagnosis_string(
             &gap.source,
             "coverage source",
@@ -1401,11 +1420,16 @@ pub(crate) fn diagnosis_finding_for_gap(
         }
         (None, None) => gap.reason,
     };
-    cmtraceopen_parser::diagnosis::finding_for_coverage(
+    let mut finding = cmtraceopen_parser::diagnosis::finding_for_coverage(
         gap.source,
         diagnosis_coverage_state(gap.kind),
         detail,
-    )
+    );
+    if gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced {
+        finding.finding_id.insert_str(0, "live-tail-");
+        finding.coverage_gaps[0].id.insert_str(0, "live-tail-");
+    }
+    finding
 }
 
 pub(crate) fn evtx_log_entry(
@@ -1497,7 +1521,9 @@ pub(crate) fn diagnosis_coverage_state(
         EvtxCoverageGapKind::Missing | EvtxCoverageGapKind::Empty => {
             cmtraceopen_parser::diagnosis::CoverageState::Absent
         }
-        EvtxCoverageGapKind::LimitReached | EvtxCoverageGapKind::Limit => {
+        EvtxCoverageGapKind::LimitReached
+        | EvtxCoverageGapKind::Limit
+        | EvtxCoverageGapKind::TailDiagnosticsCoalesced => {
             cmtraceopen_parser::diagnosis::CoverageState::Capped
         }
         EvtxCoverageGapKind::InvalidPattern => {

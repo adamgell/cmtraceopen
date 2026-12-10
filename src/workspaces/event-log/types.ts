@@ -84,6 +84,7 @@ export type EvtxCoverageGapKind =
   | "missing"
   | "invalidPattern"
   | "limitReached"
+  | "tailDiagnosticsCoalesced"
   | "empty"
   | "file"
   | "chunk"
