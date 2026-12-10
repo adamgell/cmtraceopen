@@ -6,7 +6,7 @@
 //! source-specific evidence that produced a conclusion.
 
 use crate::error_db::lookup::{detect_error_code_spans, lookup_error_code, ErrorLookupResult};
-use crate::intune::apps::windows::common::redact_text;
+use crate::intune::apps::windows::common::{redact_text, split_leading_token};
 use crate::intune::apps::windows::ime::models::{EventLogChannel, EventLogEntry, EventLogSeverity};
 use crate::intune::enrollment::windows::esp::{
     EspDiagnosticFinding, EspEvidenceRef, EspFindingConfidence, EspFindingSeverity,
@@ -1991,7 +1991,21 @@ fn redact_identifier(value: &str, machines: &BTreeMap<String, String>) -> String
             .then_with(|| left.0.cmp(right.0))
     });
     for (machine, replacement) in ordered {
-        redacted = redacted.replace(machine, replacement);
+        if !redacted.contains(machine) {
+            continue;
+        }
+        let mut projected = String::with_capacity(redacted.len());
+        let mut copied_until = 0;
+        for (start, _) in redacted.match_indices('[') {
+            let Some((token, _)) = split_leading_token(&redacted[start..]) else {
+                continue;
+            };
+            projected.push_str(&redacted[copied_until..start].replace(machine, replacement));
+            projected.push_str(token);
+            copied_until = start + token.len();
+        }
+        projected.push_str(&redacted[copied_until..].replace(machine, replacement));
+        redacted = projected;
     }
     redacted
 }

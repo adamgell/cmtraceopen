@@ -278,16 +278,28 @@ function tailSequenceReceipts(key: string): TailReceipts {
   return receipts;
 }
 
-function tailSource(machine: string | null | undefined, channel: string): string {
-  return machine ? `${machine}/${channel}` : channel;
+type LiveCoverageSource = Pick<EvtxCoverageGap, "source" | "remoteMachine">;
+
+function liveCoverageSource(machine: string | null | undefined, channel: string): LiveCoverageSource {
+  return machine ? { source: `${machine}/${channel}`, remoteMachine: machine } : { source: channel };
+}
+
+function tagLiveCoverageGaps(gaps: EvtxCoverageGap[], owner: LiveCoverageSource): EvtxCoverageGap[] {
+  return owner.remoteMachine === undefined ? gaps : gaps.map((gap) =>
+    gap.source === owner.source ? { ...gap, ...owner } : gap,
+  );
+}
+
+function matchesLiveCoverageSource(gap: EvtxCoverageGap, owner: LiveCoverageSource): boolean {
+  return gap.source === owner.source && gap.remoteMachine === owner.remoteMachine;
 }
 
 function tailStopGap(outcome: TailStopOutcome, error: string): EvtxCoverageGap {
-  return { source: outcome.source, kind: "tailStop", reason: `live tail stop failed (${error})` };
+  return { ...outcome.source, kind: "tailStop", reason: `live tail stop failed (${error})` };
 }
 
 function tailStopGapKey(gap: EvtxCoverageGap): string {
-  return JSON.stringify([gap.source, gap.kind, gap.reason]);
+  return JSON.stringify([gap.source, gap.remoteMachine, gap.kind, gap.reason]);
 }
 
 function aggregateTailMode(modes: EvtxLiveMode[]): EvtxLiveMode {
@@ -302,7 +314,7 @@ type TailStopOutcome = {
   channel: string;
   attempt: number;
   status?: EvtxTailStatus;
-  source: string;
+  source: LiveCoverageSource;
   received?: ReadonlySet<number>;
   error?: string;
 };
@@ -311,15 +323,15 @@ const appliedTailStops = new WeakSet<TailStopOutcome>();
 
 type TailSequenceRange = { first: number; last: number };
 
-function missingTailRange(source: string, first: number, last: number): EvtxCoverageGap {
+function missingTailRange(source: LiveCoverageSource, first: number, last: number): EvtxCoverageGap {
   const sequence = first === last
     ? { reason: `live tail batch ${first} was not received` }
     : { reason: `live tail batches ${first}–${last} were not received`, tailLastSequence: last };
-  return { source, kind: "tailReceiptMissing", tailSequence: first, ...sequence };
+  return { ...source, kind: "tailReceiptMissing", tailSequence: first, ...sequence };
 }
 
-function isInferredTailGap(gap: EvtxCoverageGap, source: string): boolean {
-  return gap.kind === "tailReceiptMissing" && gap.source === source;
+function isInferredTailGap(gap: EvtxCoverageGap, source: LiveCoverageSource): boolean {
+  return gap.kind === "tailReceiptMissing" && matchesLiveCoverageSource(gap, source);
 }
 
 function isSequenceTailCoverage(gap: EvtxCoverageGap): boolean {
@@ -329,10 +341,10 @@ function isSequenceTailCoverage(gap: EvtxCoverageGap): boolean {
 
 function reportedTailRanges(
   coverage: readonly EvtxCoverageGap[],
-  source: string,
+  source: LiveCoverageSource,
 ): TailSequenceRange[] {
   return coverage.flatMap((gap) =>
-    gap.source === source && gap.kind === "tailDelivery" && gap.tailSequence !== undefined
+    matchesLiveCoverageSource(gap, source) && gap.kind === "tailDelivery" && gap.tailSequence !== undefined
       ? [{ first: gap.tailSequence, last: gap.tailLastSequence ?? gap.tailSequence }]
       : [],
   );
@@ -340,7 +352,7 @@ function reportedTailRanges(
 
 /** Subtract sorted receipt and native-report ranges without enumerating missing sequences. */
 function inferTailHoles(
-  source: string,
+  source: LiveCoverageSource,
   first: number,
   last: number,
   accounted: readonly TailSequenceRange[],
@@ -361,7 +373,7 @@ function inferTailHoles(
 function repairTailReceipt(
   coverage: readonly EvtxCoverageGap[],
   batchCoverage: readonly EvtxCoverageGap[],
-  source: string,
+  source: LiveCoverageSource,
   previousNextSequence: number,
   sequence: number,
 ): EvtxCoverageGap[] {
@@ -393,15 +405,16 @@ function mergeTailStopCoverage(
   if (!outcome.status || appliedTailStops.has(outcome)) return existing;
   appliedTailStops.add(outcome);
   const { source, status, received } = outcome;
+  const reported = tagLiveCoverageGaps(status.coverageGaps, source);
   const accounted = [
     ...reportedTailRanges(existing, source),
-    ...reportedTailRanges(status.coverageGaps, source),
+    ...reportedTailRanges(reported, source),
     ...Array.from(received ?? [], (sequence) => ({ first: sequence, last: sequence })),
   ].sort((left, right) => left.first - right.first);
   const missing = inferTailHoles(source, 0, status.nextSequence - 1, accounted);
   return mergeTailCoverageDelivery(
     existing.filter((gap) => !isInferredTailGap(gap, source)),
-    [...status.coverageGaps, ...missing],
+    [...reported, ...missing],
   );
 }
 
@@ -502,7 +515,7 @@ function stopTailRequest(requestId: string, channel: string): Promise<TailStopOu
 
   const attempt = ++tailStopGeneration;
   tailStopLatestAttempts.set(key, attempt);
-  const source = tailSource(tailMachines.get(requestId), channel);
+  const source = liveCoverageSource(tailMachines.get(requestId), channel);
   const operation = Promise.resolve()
     .then(() => stopEventLogTail(requestId, channel))
     .then(
@@ -960,6 +973,17 @@ function coverageBelongsToChannel(
   return hasStructuredEvtxBasename(value, channel);
 }
 
+function coverageDetailBelongsToChannel(
+  detail: EvtxCoverageGap,
+  channel: string,
+  remoteMachine: string | null,
+): boolean {
+  if (remoteMachine !== null || detail.remoteMachine !== undefined || isSequenceTailCoverage(detail)) {
+    return matchesLiveCoverageSource(detail, liveCoverageSource(remoteMachine, channel));
+  }
+  return coverageBelongsToChannel(detail.source, channel, null);
+}
+
 function applyParseResult(
   result: EvtxParseResult,
   sourceMode: EvtxSourceMode,
@@ -1326,7 +1350,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
                 ch,
                 requestId,
                 result,
-                context,
+                liveCoverageSource(remoteMachine, ch),
                 AUTO_LOAD_MAX_EVENTS
               );
               if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
@@ -1540,7 +1564,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         }
         await waitForStreamReconciliation(channel, requestId);
         if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
-        const reconciliation = reconcileStreamedResult(channel, requestId, result, context);
+        const reconciliation = reconcileStreamedResult(channel, requestId, result, liveCoverageSource(remoteMachine, channel));
         if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
         const { checked, records } = reconciliation;
         appendRecords(recordsToMerge, records);
@@ -1607,7 +1631,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           state.coverageDetails.filter(
             (detail) =>
               !processedChannelNames.some((channel) =>
-                coverageBelongsToChannel(detail.source, channel, remoteMachine)
+                coverageDetailBelongsToChannel(detail, channel, remoteMachine)
               )
           ),
           reportedDetails
@@ -1634,7 +1658,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         coverageDetails: s.coverageDetails.filter(
           (detail) =>
             !refreshChannels.some((channel) =>
-              coverageBelongsToChannel(detail.source, channel, s.remoteMachine)
+              coverageDetailBelongsToChannel(detail, channel, s.remoteMachine)
             )
         ),
       }));
@@ -1744,7 +1768,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           channel,
           requestId,
           result,
-          context,
+          liveCoverageSource(remoteMachine, channel),
           AUTO_LOAD_MAX_EVENTS
         );
         if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
@@ -1853,12 +1877,16 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             ),
             remoteMachine,
           });
-          startedChannels.add(channel);
           resolveTailStart(requestId, channel);
-          if (!isCurrentTailStart(requestId, sourceRequestId)) {
+          if (status.active) {
+            startedChannels.add(channel);
             cleanupStaleTailStart(requestId, sourceRequestId, [channel]);
+          } else if (activeTailOwners.get(channel) === requestId) {
+            // A refused Start has no watcher to stop, even while sibling Starts are pending.
+            activeTailOwners.delete(channel);
+            activeTailModes.delete(channel);
           }
-          return status;
+          return { ...status, coverageGaps: tagLiveCoverageGaps(status.coverageGaps, liveCoverageSource(remoteMachine, channel)) };
         } catch (error) {
           resolveTailStart(requestId, channel);
           if (isCurrentTailStart(requestId, sourceRequestId)) activeTailOwners.delete(channel);
@@ -1871,7 +1899,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             active: false,
             nextSequence: 0,
             coverageGaps: [{
-              source: tailSource(remoteMachine, channel),
+              ...liveCoverageSource(remoteMachine, channel),
               kind: "tailStart" as const,
               reason: `live tail unavailable (${message})`,
             }],
@@ -2109,7 +2137,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           const tailChannels = new Set(
             [...current.tailChannels].filter((name) => name !== channel)
           );
-          const clearedTailSource = tailSource(current.remoteMachine, channel);
+          const clearedTailSource = liveCoverageSource(current.remoteMachine, channel);
           return {
             records: current.records.filter((record) => record.channel !== channel),
             loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
@@ -2121,11 +2149,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
               (gap) => !coverageBelongsToChannel(gap, channel, current.remoteMachine)
             ),
             coverageDetails: current.coverageDetails.filter(
-              (detail) => isSequenceTailCoverage(detail)
-                ? detail.source !== clearedTailSource
-                : !coverageBelongsToChannel(detail.source, channel, current.remoteMachine)
+              (detail) => !coverageDetailBelongsToChannel(detail, channel, current.remoteMachine)
             ),
-            tailCoverageGaps: current.tailCoverageGaps.filter((gap) => gap.source !== clearedTailSource),
+            tailCoverageGaps: current.tailCoverageGaps.filter((gap) => !matchesLiveCoverageSource(gap, clearedTailSource)),
             tailMode: tailChannels.size > 0 ? aggregateTailMode([...activeTailModes.values()]) : null,
             tailRequestId: tailChannels.size > 0 ? current.tailRequestId : null,
             tailChannels,
@@ -2138,8 +2164,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       ) {
         // Previously reported sequences belong to the stopped watch. Keep that evidence
         // alongside its retained rows while the replacement starts its own sequence space.
-        const source = tailSource(state.remoteMachine, channel);
-        const historical = (gap: EvtxCoverageGap) => gap.source === source && isSequenceTailCoverage(gap);
+        const source = liveCoverageSource(state.remoteMachine, channel);
+        const historical = (gap: EvtxCoverageGap) => matchesLiveCoverageSource(gap, source) && isSequenceTailCoverage(gap);
         set((current) => ({
           coverageDetails: mergeStructuredCoverageGaps(
             current.coverageDetails, current.tailCoverageGaps.filter(historical),
@@ -2160,11 +2186,11 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             remoteMachine: state.remoteMachine,
             filter: buildServerFilter(state.timeWindow, state.filterEventIds, state.filterLevels),
           });
-          gaps = status.coverageGaps;
+          gaps = tagLiveCoverageGaps(status.coverageGaps, source);
         } catch (error) {
           if (isInvalidEventLogTailResponse(error)) observeStaleTailStop(replacementId, channel);
           const message = error instanceof Error ? error.message : String(error);
-          gaps = [{ source, kind: "tailStart", reason: `live tail unavailable (${message})` }];
+          gaps = [{ ...source, kind: "tailStart", reason: `live tail unavailable (${message})` }];
         } finally {
           resolveTailStart(replacementId, channel);
         }
@@ -2641,10 +2667,12 @@ function reconcileStreamedResult(
   channel: string,
   requestId: string,
   result: EvtxParseResult,
-  context: string,
+  source: LiveCoverageSource,
   cappedAt?: number
 ): StreamReconciliation {
+  const context = source.source;
   const checked = assertParseResultShape(result);
+  checked.coverageGaps = tagLiveCoverageGaps(checked.coverageGaps, source);
   const streamed = drainStreamedRecords(channel, requestId);
   const appended =
     result.records.length === 0
@@ -2759,7 +2787,7 @@ listen<unknown>("evtx-tail-batch", (event) => {
   const previousNextSequence = receipts.nextSequence;
   receipts.received.add(payload.sequence);
   receipts.nextSequence = Math.max(previousNextSequence, payload.sequence + 1);
-  const source = tailSource(tailMachines.get(payload.requestId), payload.channel);
+  const source = liveCoverageSource(tailMachines.get(payload.requestId), payload.channel);
 
   useEvtxStore.setState((state) => {
     const merged = mergeRecordsPreservingSelection(
@@ -2781,7 +2809,7 @@ listen<unknown>("evtx-tail-batch", (event) => {
       tailChannels: new Set([...state.tailChannels, payload.channel]),
       tailCoverageGaps: repairTailReceipt(
         state.tailCoverageGaps,
-        payload.coverageGaps,
+        tagLiveCoverageGaps(payload.coverageGaps, source),
         source,
         previousNextSequence,
         payload.sequence,

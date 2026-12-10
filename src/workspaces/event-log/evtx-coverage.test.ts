@@ -492,6 +492,20 @@ describe("typed tail coverage", () => {
     );
   });
 
+  it("keeps qualified omission counts separate from the same unqualified label", () => {
+    const source = "LAB-A/Application";
+    const unqualified = total(source, "3");
+    const qualified = { ...total(source, "9007199254740993"), remoteMachine: "LAB-A" };
+    const combined = mergeTailCoverageDelivery(
+      [unqualified, qualified],
+      [{ ...total(source, "11"), remoteMachine: "LAB-A" }],
+    );
+    const remote = { ...total(source, "9007199254741004"), remoteMachine: "LAB-A" };
+    expect(combined).toEqual([unqualified, remote]);
+    expect(mergeDiagnosisCoverageGaps([total(source, "9007199254741004")], [], [], combined))
+      .toEqual([unqualified, remote, total(source, "9007199254741004")]);
+  });
+
   it("keeps a successful polling fallback out of diagnosis gaps", () => {
     expect(mergeDiagnosisCoverageGaps([], [], [], [{
       kind: "tailPollingFallback",

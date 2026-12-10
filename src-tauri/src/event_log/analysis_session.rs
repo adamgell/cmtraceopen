@@ -2834,6 +2834,99 @@ mod tests {
     }
 
     #[test]
+    fn diagnosis_response_redacts_remote_coverage_without_event_evidence() {
+        use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+
+        let mut session = EventLogAnalysisSession::new("remote-coverage-only".into());
+        session.finalize().unwrap();
+
+        let machines = ["LAB-TAIL-A", "LAB-TAIL-B"];
+        let mut refusal = EvtxCoverageGap::new(
+            format!("{}/Security", machines[0]),
+            EvtxCoverageGapKind::AccessDenied,
+            format!(
+                "live tail unavailable (cannot open remote session to {}: Windows error 5)",
+                machines[0]
+            ),
+        );
+        refusal.remote_machine = Some(machines[0].into());
+
+        let count = 9_007_199_254_740_993;
+        let tail_totals = machines.map(|machine| {
+            let mut gap =
+                EvtxCoverageGap::tail_diagnostics_summary(&format!("{machine}/Security"), count);
+            gap.remote_machine = Some(machine.into());
+            gap
+        });
+        let local_sources = [
+            "Microsoft-Windows-AAD/Operational",
+            "D:/case.zip::logs/System.evtx",
+        ];
+        let coverage = [refusal]
+            .into_iter()
+            .chain(tail_totals)
+            .chain(local_sources.map(|source| {
+                EvtxCoverageGap::new(source, EvtxCoverageGapKind::Record, "could not read")
+            }))
+            .collect::<Vec<_>>();
+
+        validate_diagnosis_coverage_gaps(&coverage).unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(coverage);
+        assert!(summary.events.is_empty());
+
+        let json = serde_json::to_string(&summary).unwrap();
+        let detail = format!("{count} additional live tail diagnostics were coalesced");
+        for machine in machines {
+            assert!(!json.contains(machine));
+            let source = format!("{}/Security", redact_field_value("host", machine));
+            let gap = summary
+                .coverage_gaps
+                .iter()
+                .find(|gap| gap.source == source && gap.detail == detail)
+                .expect("each remote source keeps its exact omission total");
+            assert!(summary.findings.iter().any(|finding| {
+                finding.summary == detail
+                    && finding
+                        .coverage_gaps
+                        .iter()
+                        .any(|nested| nested.id == gap.id)
+            }));
+        }
+        let redacted_refusal = format!(
+            "live tail unavailable (cannot open remote session to {}: Windows error 5)",
+            redact_field_value("host", machines[0])
+        );
+        assert!(summary
+            .findings
+            .iter()
+            .any(|finding| finding.summary == redacted_refusal));
+        for source in local_sources {
+            assert!(summary.coverage_gaps.iter().any(|gap| gap.source == source));
+        }
+    }
+
+    #[test]
+    fn diagnosis_response_preserves_a_remote_token_during_event_projection() {
+        use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+
+        let mut session = EventLogAnalysisSession::new("remote-coverage-marker".into());
+        let machine = "host";
+        let mut event = mdm_success_record(1);
+        event.computer = machine.into();
+        session.append(vec![event], Vec::new()).unwrap();
+        session.finalize().unwrap();
+
+        let mut gap = EvtxCoverageGap::tail_diagnostics_summary("host/Security", 18);
+        gap.remote_machine = Some(machine.into());
+        validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+
+        let summary = session.diagnosis_snapshot().unwrap().summarize(vec![gap]);
+        assert_eq!(summary.events.len(), 1);
+        let source = format!("{}/Security", redact_field_value("host", machine));
+        assert!(summary.coverage_gaps.iter().any(|gap| gap.source == source));
+    }
+
+    #[test]
     fn diagnosis_rejects_an_invalid_typed_tail_summary() {
         let kind = EvtxCoverageGapKind::TailDiagnosticsCoalesced;
         assert_eq!(

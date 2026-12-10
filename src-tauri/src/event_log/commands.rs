@@ -1226,6 +1226,22 @@ pub(crate) fn validate_diagnosis_log_entry(
     Ok(())
 }
 
+fn remote_coverage_channel<'a>(source: &'a str, machine: &str) -> Option<&'a str> {
+    // The qualifier comes from the normalized remote route. Local channels and archive paths
+    // also contain slashes, so only an explicit, matching qualifier authorizes masking.
+    if machine.is_empty()
+        || machine.trim() != machine
+        || machine.contains(['/', '\\'])
+        || machine.chars().any(char::is_control)
+    {
+        return None;
+    }
+    source
+        .strip_prefix(machine)?
+        .strip_prefix('/')
+        .filter(|channel| !channel.trim().is_empty())
+}
+
 pub(crate) fn validate_diagnosis_coverage_gaps(
     coverage_gaps: &[EvtxCoverageGap],
 ) -> Result<(), String> {
@@ -1321,6 +1337,17 @@ pub(crate) fn validate_diagnosis_coverage_gaps(
             MAX_DIAGNOSIS_STRING_BYTES,
             &mut total_bytes,
         )?;
+        if let Some(machine) = gap.remote_machine.as_deref() {
+            bounded_diagnosis_string(
+                machine,
+                "coverage remote machine",
+                MAX_DIAGNOSIS_STRING_BYTES,
+                &mut total_bytes,
+            )?;
+            if remote_coverage_channel(&gap.source, machine).is_none() {
+                return Err("coverage remote machine must qualify the live source".to_string());
+            }
+        }
         if let Some(unread_channel) = gap.unread_channel.as_deref() {
             bounded_diagnosis_string(
                 unread_channel,
@@ -1426,6 +1453,41 @@ pub(crate) fn diagnosis_event_input(
     })
 }
 
+fn redact_remote_coverage_reason(reason: String, machine: &str, token: &str) -> String {
+    let is_name_character =
+        |character: char| character.is_alphanumeric() || matches!(character, '-' | '_');
+    // ASCII case folding keeps byte offsets valid for the original UTF-8 reason.
+    let matching_reason = reason.to_ascii_lowercase();
+    let machine = machine.to_ascii_lowercase();
+    let mut redacted = String::new();
+    let mut copied_until = 0;
+    for (start, matched) in matching_reason.match_indices(machine.as_str()) {
+        let end = start + matched.len();
+        let follows_name = reason[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|character| is_name_character(character) || character == '.');
+        let tail = &reason[end..];
+        let precedes_name = tail
+            .strip_prefix('.')
+            .unwrap_or(tail)
+            .chars()
+            .next()
+            .is_some_and(is_name_character);
+        if follows_name || precedes_name {
+            continue;
+        }
+        redacted.push_str(&reason[copied_until..start]);
+        redacted.push_str(token);
+        copied_until = end;
+    }
+    if copied_until == 0 {
+        return reason;
+    }
+    redacted.push_str(&reason[copied_until..]);
+    redacted
+}
+
 pub(crate) fn diagnosis_finding_for_gap(
     gap: EvtxCoverageGap,
 ) -> cmtraceopen_parser::diagnosis::DiagnosisFinding {
@@ -1437,6 +1499,23 @@ pub(crate) fn diagnosis_finding_for_gap(
         .tail_diagnostics_count()
         .map(|count| format!("{count} additional live tail diagnostics were coalesced"))
         .unwrap_or(gap.reason);
+    let (source, reason) = match gap.remote_machine.as_deref().and_then(|machine| {
+        remote_coverage_channel(&gap.source, machine).map(|channel| (machine, channel))
+    }) {
+        Some((machine, channel)) => {
+            use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+
+            let token = redact_field_value("host", machine);
+            // The omission reason came from a validated decimal count, which may resemble a host.
+            let reason = if gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced {
+                reason
+            } else {
+                redact_remote_coverage_reason(reason, machine, &token)
+            };
+            (format!("{token}/{channel}"), reason)
+        }
+        None => (gap.source, reason),
+    };
     let detail = match (gap.chunk_id, event_record_id) {
         (Some(chunk_id), Some(event_record_id)) => {
             format!("{reason} (chunk {chunk_id}, event record {event_record_id})")
@@ -1446,7 +1525,7 @@ pub(crate) fn diagnosis_finding_for_gap(
         (None, None) => reason,
     };
     let mut finding = cmtraceopen_parser::diagnosis::finding_for_coverage(
-        gap.source,
+        source,
         diagnosis_coverage_state(gap.kind),
         detail,
     );
@@ -2319,6 +2398,78 @@ mod tests {
 
             assert!(error.contains("coverage event ID text"));
         }
+    }
+
+    #[test]
+    fn diagnosis_validates_the_remote_coverage_qualifier() {
+        let kind = super::EvtxCoverageGapKind::TailDelivery;
+        let machine = "LAB-TAIL-A";
+        let mut gap = super::EvtxCoverageGap::new(
+            "LAB-TAIL-A/Microsoft-Windows-AAD/Operational",
+            kind,
+            "live tail delivery failed",
+        );
+        gap.remote_machine = Some(machine.into());
+        super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+
+        for (machine, source) in [
+            ("", "/Security"),
+            (" LAB-TAIL-A", " LAB-TAIL-A/Security"),
+            ("LAB-TAIL-A", "lab-tail-a/Security"),
+            ("LAB-TAIL-A", "LAB-TAIL-AB/Security"),
+            ("LAB-TAIL-A", "LAB-TAIL-A/"),
+            ("LAB-TAIL-A/Other", "LAB-TAIL-A/Other/Security"),
+            ("\\LAB-TAIL-A", "\\LAB-TAIL-A/Security"),
+            ("LAB\nTAIL-A", "LAB\nTAIL-A/Security"),
+        ] {
+            gap.remote_machine = Some(machine.into());
+            gap.source = source.into();
+            assert!(super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).is_err());
+        }
+
+        gap.remote_machine = Some("x".repeat(super::MAX_DIAGNOSIS_STRING_BYTES + 1));
+        gap.source = format!("{}/Security", gap.remote_machine.as_deref().unwrap());
+        assert!(super::validate_diagnosis_coverage_gaps(&[gap]).is_err());
+    }
+
+    #[test]
+    fn diagnosis_keeps_a_count_equal_to_the_remote_machine_name() {
+        let mut gap = super::EvtxCoverageGap::tail_diagnostics_summary("18/Security", 18);
+        gap.remote_machine = Some("18".into());
+        super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+
+        let finding = super::diagnosis_finding_for_gap(gap);
+        assert_eq!(
+            finding.summary,
+            "18 additional live tail diagnostics were coalesced"
+        );
+        assert_eq!(
+            finding.coverage_gaps[0].detail,
+            "18 additional live tail diagnostics were coalesced"
+        );
+        assert_ne!(finding.coverage_gaps[0].source, "18/Security");
+    }
+
+    #[test]
+    fn diagnosis_masks_an_ascii_case_variant_at_the_end_of_a_sentence() {
+        use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+
+        let machine = "LAB-TAIL-A";
+        let mut gap = super::EvtxCoverageGap::new(
+            "LAB-TAIL-A/Security",
+            super::EvtxCoverageGapKind::AccessDenied,
+            "Could not reach lab-tail-a. LAB-TAIL-AX and LAB-TAIL-A.example are separate.",
+        );
+        gap.remote_machine = Some(machine.into());
+        super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+        let finding = super::diagnosis_finding_for_gap(gap);
+        assert_eq!(
+            finding.summary,
+            format!(
+                "Could not reach {}. LAB-TAIL-AX and LAB-TAIL-A.example are separate.",
+                redact_field_value("host", machine)
+            )
+        );
     }
 
     #[test]

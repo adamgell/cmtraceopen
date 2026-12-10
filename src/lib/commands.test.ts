@@ -1358,6 +1358,8 @@ describe("event-log manifest commands", () => {
     it.each([
       "Application: old string diagnostic",
       { ...notice, unreadChannel: "Application" },
+      { ...notice, remoteMachine: "foreign-owner" },
+      { ...delivery, remoteMachine: "foreign-owner" },
       { ...notice, eventRecordId: 0 },
       { ...notice, tailSequence: 0 },
       { ...delivery, coalescedCount: "1" },
@@ -1372,6 +1374,17 @@ describe("event-log manifest commands", () => {
       { ...unread, unreadChannel: " " },
     ])("rejects diagnostics with invalid or unrelated provenance (%s)", (gap) => {
       expect(isEventLogTailBatch({ ...batch, coverageGaps: [gap] })).toBe(false);
+    });
+
+    it("accepts native single-sequence delivery without a range end", async () => {
+      const singleDelivery = {
+        source: owner.channel, kind: "tailDelivery", reason: "Batch send failed", tailSequence: 1,
+      };
+      const singleStatus = { ...status, coverageGaps: [singleDelivery] };
+      invokeMock.mockResolvedValueOnce(singleStatus);
+
+      expect(isEventLogTailBatch({ ...batch, coverageGaps: [singleDelivery] })).toBe(true);
+      await expect(stopEventLogTail(owner.requestId, owner.channel)).resolves.toBe(singleStatus);
     });
 
     it("rejects malformed records before the batch can count as received, and accepts their retry", () => {
@@ -1689,6 +1702,34 @@ describe("event-log analysis diagnosis IPC boundary", () => {
         reason: "The provider description was unavailable.",
       },
     ]);
+  });
+
+  it("cuts before a qualified remote host rather than exposing part of it", async () => {
+    const remoteMachine = "Lab-[A].example";
+    const label = "LAB-[A].EXAMPLE";
+    const suffix = /…\[truncated:[0-9a-f]{16}\]$/u;
+    const limit = EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT;
+    const earlier = "Earlier refusal from " + label + "; ";
+    const retainedPrefix = earlier + "🙂".repeat(3);
+    const padding = "x".repeat(limit - 31 - 4 - 2 - new TextEncoder().encode(retainedPrefix).byteLength);
+    const prefix = retainedPrefix + padding + ": ";
+    const reason = prefix + label + ". " + "y".repeat(100);
+    const ordinary: EvtxCoverageGap = {
+      source: remoteMachine + "/Application", kind: "tailStart", reason,
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(makeValidDiagnosisSummary());
+
+    const distinctHost = { ...ordinary, remoteMachine, reason: prefix + label + ".different-network" + "y".repeat(100) };
+    await diagnoseEventLogAnalysisSession("analysis-session", [ordinary, { ...ordinary, remoteMachine }, distinctHost]);
+
+    const { coverageGaps } = vi.mocked(invoke).mock.calls[0][1] as { coverageGaps: EvtxCoverageGap[] };
+    expect(coverageGaps[0]?.reason.replace(suffix, "")).toBe(prefix + label.slice(0, 4));
+    expect(coverageGaps[1]).toMatchObject({
+      source: ordinary.source, remoteMachine, reason: prefix + coverageGaps[0]?.reason.match(suffix)?.[0],
+    });
+    expect(coverageGaps[1]?.reason).toContain(earlier);
+    expect(coverageGaps[2]?.reason.replace(suffix, "").endsWith(label.slice(0, 4))).toBe(true);
+    expect(new TextEncoder().encode(coverageGaps[1]?.reason).byteLength).toBeLessThanOrEqual(limit);
   });
 
   it("bounds oversized coverage fields and reports exact projection accounting", async () => {

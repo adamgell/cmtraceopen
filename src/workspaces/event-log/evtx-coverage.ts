@@ -113,7 +113,9 @@ export function isCoverageGap(value: unknown): value is EvtxCoverageGap {
     typeof gap.source !== "string" ||
     typeof gap.reason !== "string" ||
     typeof gap.kind !== "string" ||
-    COVERAGE_GAP_KINDS[gap.kind] !== true
+    COVERAGE_GAP_KINDS[gap.kind] !== true ||
+    (gap.remoteMachine !== undefined &&
+      (typeof gap.remoteMachine !== "string" || gap.remoteMachine.trim().length === 0))
   ) {
     return false;
   }
@@ -127,7 +129,7 @@ export function isCoverageGap(value: unknown): value is EvtxCoverageGap {
       !/[^0-9]/.test(count) &&
       (count.length < MAX_U128_TEXT.length || count <= MAX_U128_TEXT) &&
       Object.keys(gap).every((key) =>
-        key === "source" || key === "kind" || key === "reason" || key === "coalescedCount"
+        key === "source" || key === "kind" || key === "reason" || key === "coalescedCount" || key === "remoteMachine"
       )
     );
   }
@@ -180,7 +182,7 @@ function isSequence(value: number): boolean {
 }
 
 export function isNativeCoverageGap(value: unknown): value is EvtxCoverageGap {
-  return isCoverageGap(value) && value.kind !== "tailReceiptMissing";
+  return isCoverageGap(value) && value.remoteMachine === undefined && value.kind !== "tailReceiptMissing";
 }
 
 /** Formats structured parser coverage for the existing operator-facing banner. */
@@ -209,6 +211,7 @@ function coverageGapKey(gap: EvtxCoverageGap): string {
         : BigInt(gap.eventRecordId).toString();
   return JSON.stringify([
     gap.source,
+    gap.remoteMachine,
     gap.kind,
     gap.reason,
     gap.unreadChannel,
@@ -256,11 +259,13 @@ export function mergeTailCoverageDelivery(
   existing: readonly EvtxCoverageGap[],
   incoming: readonly EvtxCoverageGap[],
 ): EvtxCoverageGap[] {
-  const totals = new Map<string, bigint>();
+  const scopeKey = (gap: EvtxCoverageGap) => JSON.stringify([gap.source, gap.remoteMachine]);
+  const totals = new Map<string, { gap: EvtxCoverageGap; count: bigint }>();
   const details: EvtxCoverageGap[] = [];
   for (const gap of incoming) {
     if (isTailOmissionSummary(gap)) {
-      totals.set(gap.source, (totals.get(gap.source) ?? 0n) + BigInt(gap.coalescedCount));
+      const key = scopeKey(gap);
+      totals.set(key, { gap, count: (totals.get(key)?.count ?? 0n) + BigInt(gap.coalescedCount) });
     } else {
       details.push(gap);
     }
@@ -269,16 +274,15 @@ export function mergeTailCoverageDelivery(
 
   const retained = existing.filter((gap) => {
     if (!isTailOmissionSummary(gap)) return true;
-    const received = totals.get(gap.source);
+    const received = totals.get(scopeKey(gap));
     if (received === undefined) return true;
-    totals.set(gap.source, received + BigInt(gap.coalescedCount));
+    received.count += BigInt(gap.coalescedCount);
     return false;
   });
-  const summaries: EvtxCoverageGap[] = [...totals].map(([source, total]) => {
-    const coalescedCount = total.toString();
+  const summaries = [...totals.values()].map(({ gap, count }) => {
+    const coalescedCount = count.toString();
     return {
-      source,
-      kind: "tailDiagnosticsCoalesced",
+      ...gap,
       coalescedCount,
       reason: tailOmissionReason(coalescedCount),
     };

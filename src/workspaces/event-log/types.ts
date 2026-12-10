@@ -111,6 +111,8 @@ export interface EvtxCoverageGap {
   source: string;
   kind: EvtxCoverageGapKind;
   reason: string;
+  /** Remote machine proved by the owning live request, only for that request's source. */
+  remoteMachine?: string;
   /** Exact requested channel whose native scan could not read it. */
   unreadChannel?: string;
   /** Positive canonical decimal u128, present only on a coalesced tail diagnostic. */

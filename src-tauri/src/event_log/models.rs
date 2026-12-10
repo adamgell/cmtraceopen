@@ -78,6 +78,9 @@ pub struct EvtxCoverageGap {
     /// Requested live channel that the Event Log service could not read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread_channel: Option<String>,
+    /// The normalized machine qualifying this live coverage source at Diagnosis input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_machine: Option<String>,
     /// A canonical decimal count preserves precision through JavaScript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coalesced_count: Option<String>,
@@ -106,6 +109,7 @@ impl EvtxCoverageGap {
             kind,
             reason: reason.into(),
             unread_channel: None,
+            remote_machine: None,
             coalesced_count: None,
             tail_sequence: None,
             tail_last_sequence: None,

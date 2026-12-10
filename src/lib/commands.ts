@@ -2376,6 +2376,28 @@ function canonicalCoverageRecordIdText(value: string): string {
   return canonical;
 }
 
+function boundDiagnosisCoverageReason(reason: string, remoteMachine?: string): string {
+  const bounded = boundUtf8WithDigest(reason, EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT);
+  if (remoteMachine === undefined || bounded === reason) return bounded;
+
+  const marker = /…\[truncated:[0-9a-f]{16}\]$/u.exec(bounded);
+  if (marker === null) return bounded;
+  // Keep the original digest and complete earlier occurrences for the native redactor.
+  const start = Math.max(0, marker.index - remoteMachine.length + 1);
+  const end = marker.index + remoteMachine.length - 1;
+  const contextStart = Math.max(0, start - 2);
+  const asciiLowercase = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  const alias = asciiLowercase(remoteMachine).replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
+  // A sentence period ends a hostname, while a dot followed by a label does not.
+  const labelChar = "[\\p{Alphabetic}\\p{Number}_-]";
+  const leftChar = "[\\p{Alphabetic}\\p{Number}_.-]";
+  const pattern = new RegExp("(?<!" + leftChar + ")" + alias + "(?!" + labelChar + "|\\." + labelChar + ")", "gu");
+  pattern.lastIndex = start - contextStart;
+  const occurrence = pattern.exec(asciiLowercase(reason.slice(contextStart, end + 3)));
+  const occurrenceStart = occurrence === null ? marker.index : contextStart + occurrence.index;
+  return occurrenceStart < marker.index ? bounded.slice(0, occurrenceStart) + marker[0] : bounded;
+}
+
 function diagnosisCoverageGapsForTransport(
   coverageGaps: EvtxCoverageGap[],
 ): EvtxCoverageGap[] {
@@ -2386,10 +2408,7 @@ function diagnosisCoverageGapsForTransport(
       gap.source,
       EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
     );
-    const reason = boundUtf8WithDigest(
-      gap.reason,
-      EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
-    );
+    const reason = boundDiagnosisCoverageReason(gap.reason, gap.remoteMachine);
     const provider =
       gap.providerMessage === undefined
         ? undefined
