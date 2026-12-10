@@ -261,8 +261,9 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
         || content.lines().any(|line| {
             let line = line.trim();
-            line.strip_prefix('[')
-                .is_some_and(|key| !line.ends_with(']') && enrollment_child_key(key).is_some())
+            line.strip_prefix('[').is_some_and(|key| {
+                !line.ends_with(']') && enrollment_child_key(key.trim_start()).is_some()
+            })
         })
     {
         return None;
@@ -730,7 +731,7 @@ fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, &str)> {
             return None;
         }
         let key = current_key?;
-        let (name, value) = line.split_once('=')?;
+        let (name, value) = line.split_once('=').unwrap_or((line, ""));
         let name = name.trim().trim_matches('"');
         (!name.is_empty() && name != "@").then_some((key, name, value.trim()))
     })
@@ -907,6 +908,7 @@ mod tests {
         for key in [
             r"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB",
             r"[hkey_local_machine\software\microsoft\enrollments\aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb",
+            r"[ HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB",
         ] {
             let export = utf16le_export(&export_with_root(key));
             let bundle = bundle_with_enrollments_export(&export);
@@ -1058,7 +1060,12 @@ mod tests {
             "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments\\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB]\r\n\"EnrollmentState\"=dword:00000001\r\n\"ProviderID\"=\"MS DM Server\"\r\n";
         let malformed =
             "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments\\{aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb}]\r\n\"EnrollmentState\"=dword:0000000G\r\n\"ProviderID\"=\"MS DM Server\"\r\n";
-        for body in [format!("{known}{malformed}"), format!("{malformed}{known}")] {
+        let cut_off = "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments\\{aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb}]\r\n\"EnrollmentState\"";
+        for body in [
+            format!("{known}{malformed}"),
+            format!("{malformed}{known}"),
+            format!("{known}{cut_off}"),
+        ] {
             let evidence = collected(&export_with_root(&body));
             assert_eq!(evidence.enrollment_count, 1, "{body}");
             assert_eq!(evidence.enrollments[0].enrollment_state, None, "{body}");

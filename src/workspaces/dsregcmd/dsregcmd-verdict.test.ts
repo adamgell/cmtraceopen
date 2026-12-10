@@ -363,6 +363,7 @@ describe("MDM surfaces for the six MDM states, joined and not joined", () => {
       derived: buildDerived({
         joinType: joined ? "EntraIdJoined" : "NotJoined",
         mdmEnrolled: enrolled,
+        confirmedEnrollmentCount: enrolled === null ? null : Number(enrolled),
         mdmUrlsPresent: urls ? true : null,
         missingMdm: urls ? false : null,
         complianceUrlPresent: urls ? true : null,
@@ -378,7 +379,8 @@ describe("MDM surfaces for the six MDM states, joined and not joined", () => {
                 ? [buildEnrollmentEntry({ guid: GUID, enrollmentState: 1 })]
                 : [],
             },
-      scheduledTaskEvidence: enrolled ? { enterpriseMgmtGuids: [GUID] } : null,
+      scheduledTaskEvidence:
+        enrolled === null ? null : { enterpriseMgmtGuids: enrolled ? [GUID] : [] },
     });
   }
 
