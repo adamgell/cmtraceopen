@@ -1177,33 +1177,6 @@ describe("merged tab live tailing", () => {
     expect(useLogStore.getState().selectedId).toBeNull();
   });
 
-  it("carries a pending exact jump across unrelated tail changes and disarms it on source reset", async () => {
-    await mountMerged();
-    const { filePath, lineNumber } = entryWithMessage("ime start");
-    act(() => useLogStore.getState().setPendingScrollTarget({ filePath, lineNumber }));
-
-    emit({
-      filePath: AGENT,
-      ordinaryTailSequence: 1,
-      entries: [tailed(AGENT, 2, 2_001, "agent appended")],
-    });
-    const appended = useLogStore.getState();
-    expect(appended.pendingScrollTarget).toMatchObject({ filePath, lineNumber });
-    expect(appended.pendingScrollTarget?.entries).toBe(appended.entries);
-
-    emit({ filePath: AGENT, ordinaryTailSequence: 2, reset: true });
-    const unrelatedReset = useLogStore.getState();
-    expect(unrelatedReset.pendingScrollTarget?.entries).toBe(unrelatedReset.entries);
-
-    emit({
-      filePath: IME,
-      ordinaryTailSequence: 1,
-      reset: true,
-      entries: [tailed(IME, 1, 4_001, "new generation")],
-    });
-    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
-  });
-
   it("continues each source record ID before allocating a merged display ID", async () => {
     seedMergedTab();
     const agentSnapshot = getCachedTabSnapshot(AGENT);

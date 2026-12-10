@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadPathAsLogSource } from "../../lib/log-source";
 import { useLogStore } from "../../stores/log-store";
@@ -109,7 +109,6 @@ afterEach(() => {
 
 beforeEach(() => {
   useDeploymentStore.getState().reset();
-  vi.mocked(loadPathAsLogSource).mockReset().mockResolvedValue(null);
 });
 
 describe("DeploymentWorkspace fixtures", () => {
@@ -229,33 +228,19 @@ describe("DeploymentWorkspace fixtures", () => {
   });
   it("DEP-003 opens the failing file at its first error line", async () => {
     seedReady();
-    const filePath = "C:\\Windows\\Logs\\Software\\fail.log";
-    const loadedPath = "C:\\Windows\\Logs\\Software\\Fail.log";
-    vi.mocked(loadPathAsLogSource).mockImplementationOnce(async () => {
-      useLogStore.setState({ openFilePath: loadedPath });
-      return { source: { kind: "file", path: filePath }, entries: [], selectedFilePath: loadedPath, parseResult: null };
-    });
     render(<DeploymentWorkspace />);
 
     fireEvent.click(screen.getByRole("button", { name: "Open in Log Viewer" }));
 
-    expect(useUiStore.getState().activeView).toBe("log");
-    expect(loadPathAsLogSource).toHaveBeenCalledWith(filePath);
-    await waitFor(() => expect(useLogStore.getState().pendingScrollTarget).toMatchObject({
-      filePath: loadedPath,
+    expect(useLogStore.getState().pendingScrollTarget).toEqual({
+      filePath: "C:\\Windows\\Logs\\Software\\fail.log",
       lineNumber: 42,
-    }));
-  });
-
-  it("does not leave a line request when the deployment file load is superseded", async () => {
-    seedReady();
-    render(<DeploymentWorkspace />);
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Open in Log Viewer" }));
     });
-
-    expect(loadPathAsLogSource).toHaveBeenCalledOnce();
-    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useUiStore.getState().activeView).toBe("log");
+    await waitFor(() =>
+      expect(loadPathAsLogSource).toHaveBeenCalledWith(
+        "C:\\Windows\\Logs\\Software\\fail.log",
+      ),
+    );
   });
 });

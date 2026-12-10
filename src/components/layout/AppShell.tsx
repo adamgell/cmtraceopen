@@ -49,6 +49,20 @@ import { useUpdateChecker } from "../../hooks/use-update-checker";
 import { QuickStatsPanel } from "../panels/QuickStatsPanel";
 import { useEspSessionUpdates } from "../../workspaces/esp-diagnostics/use-esp-session-updates";
 
+function buildFilterRunSignature(
+  entries: LogEntry[],
+  clauses: FilterClause[],
+  entriesRevision: number
+): string {
+  const lastId = entries.length > 0 ? entries[entries.length - 1].id : -1;
+  const lastLineNumber = entries.length > 0 ? entries[entries.length - 1].lineNumber : -1;
+  const clauseSignature = clauses
+    .map((clause) => `${clause.field}:${clause.op}:${clause.value}`)
+    .join("|");
+
+  return `${clauseSignature}:${entriesRevision}:${entries.length}:${lastId}:${lastLineNumber}`;
+}
+
 export function shouldRenderWorkspaceSidebar(
   workspace: WorkspaceDefinition,
 ): boolean {
@@ -186,36 +200,52 @@ export function AppShell() {
     };
   }, [setInfoPaneHeight]);
 
-  const inFlightFilter = useRef<{ entries: LogEntry[]; clauses: FilterClause[] } | null>(null);
+  const filterRequestIdRef = useRef(0);
+  const inFlightSignatureRef = useRef<string | null>(null);
+  const lastAppliedSignatureRef = useRef<string | null>(null);
+  const entriesRevisionRef = useRef<{ entries: LogEntry[] | null; revision: number }>({
+    entries: null,
+    revision: 0,
+  });
+
+  const getEntriesRevision = useCallback((entriesSnapshot: LogEntry[]) => {
+    if (entriesRevisionRef.current.entries !== entriesSnapshot) {
+      entriesRevisionRef.current = {
+        entries: entriesSnapshot,
+        revision: entriesRevisionRef.current.revision + 1,
+      };
+    }
+
+    return entriesRevisionRef.current.revision;
+  }, []);
 
   const runFilter = useCallback(
     async (clauses: FilterClause[], entriesSnapshot: LogEntry[], trigger: string) => {
-      const matchesLiveInput = () => useLogStore.getState().entries === entriesSnapshot &&
-        useFilterStore.getState().clauses === clauses;
-      if (!matchesLiveInput()) return;
-
       if (clauses.length === 0) {
-        inFlightFilter.current = null;
+        inFlightSignatureRef.current = null;
+        lastAppliedSignatureRef.current = null;
         setFilteredIds(null);
         setIsFiltering(false);
         setFilterError(null);
         return;
       }
 
-      const matchesInput = (input: typeof inFlightFilter.current) =>
-        input?.entries === entriesSnapshot && input.clauses === clauses;
-      if (matchesInput(inFlightFilter.current)) return;
-      const { filteredInput, filterErrorInput } = useFilterStore.getState();
-      if (matchesInput(filteredInput)) {
-        inFlightFilter.current = null;
-        setIsFiltering(false);
-        if (filterErrorInput && !matchesInput(filterErrorInput)) setFilterError(null);
+      const signature = buildFilterRunSignature(
+        entriesSnapshot,
+        clauses,
+        getEntriesRevision(entriesSnapshot)
+      );
+
+      if (
+        signature === inFlightSignatureRef.current ||
+        signature === lastAppliedSignatureRef.current
+      ) {
         return;
       }
 
-      const request = { entries: entriesSnapshot, clauses };
-      inFlightFilter.current = request;
-      const ownsResult = () => inFlightFilter.current === request && matchesLiveInput();
+      inFlightSignatureRef.current = signature;
+      const requestId = filterRequestIdRef.current + 1;
+      filterRequestIdRef.current = requestId;
 
       setFilterError(null);
       setIsFiltering(true);
@@ -226,14 +256,21 @@ export function AppShell() {
           clauses,
         });
 
-        if (ownsResult()) setFilteredIds(new Set(ids), request);
+        if (filterRequestIdRef.current !== requestId) {
+          return;
+        }
+
+        setFilteredIds(new Set(ids));
+        lastAppliedSignatureRef.current = signature;
       } catch (err) {
-        if (!ownsResult()) return;
+        if (filterRequestIdRef.current !== requestId) {
+          return;
+        }
 
         const errorMessage =
           err instanceof Error ? err.message : "Unknown filter error";
 
-        setFilterError(errorMessage, request);
+        setFilterError(errorMessage);
         console.error("[app-shell] failed to apply filter", {
           trigger,
           error: err,
@@ -243,20 +280,28 @@ export function AppShell() {
 
         throw err;
       } finally {
-        if (inFlightFilter.current === request) {
-          inFlightFilter.current = null;
+        if (filterRequestIdRef.current === requestId) {
+          inFlightSignatureRef.current = null;
           setIsFiltering(false);
         }
       }
     },
-    [setFilterError, setFilteredIds, setIsFiltering]
+    [getEntriesRevision, setFilterError, setFilteredIds, setIsFiltering]
   );
 
   useEffect(() => {
+    if (filterClauses.length === 0) {
+      inFlightSignatureRef.current = null;
+      lastAppliedSignatureRef.current = null;
+      setFilteredIds(null);
+      setIsFiltering(false);
+      return;
+    }
+
     runFilter(filterClauses, entries, "live-tail-update").catch((error) => {
       console.warn("[app-shell] live filter refresh failed", { error });
     });
-  }, [entries, filterClauses, runFilter]);
+  }, [entries, filterClauses, runFilter, setFilteredIds, setIsFiltering]);
 
   useFileWatcher();
   useIntuneAnalysisProgress();

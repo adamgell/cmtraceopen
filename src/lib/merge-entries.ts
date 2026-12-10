@@ -10,7 +10,6 @@ export interface MergedTabState {
   colorAssignments: Record<string, string>;
   fileVisibility: Record<string, boolean>;
   mergedEntries: LogEntry[];
-  /** Display IDs increase for the life of the tab, including after source resets. */
   nextEntryId: number;
   cacheKey: string;
   /**

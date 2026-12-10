@@ -316,7 +316,7 @@ export function useFileWatcher() {
         const applyMergedTail = (update: () => void) => {
           applyWhileCurrent(() => {
             const applied = useLogStore.getState().mergedTabState?.tailEvents?.[filePath];
-            if (applied?.sequence === admitted.sequence) {
+            if (payload.ordinaryTailSequence === undefined || applied?.sequence === payload.ordinaryTailSequence) {
               update();
             }
           });
