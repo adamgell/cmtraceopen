@@ -308,7 +308,8 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
         if first_level_key.len() != key_path.len() {
             continue;
         }
-        let vote = parse_registry_value(value)
+        let vote = value
+            .and_then(parse_registry_value)
             .as_ref()
             .and_then(registry_dword);
         let current = states.entry(guid.to_ascii_lowercase()).or_insert(vote);
@@ -708,7 +709,7 @@ fn format_bool(value: bool) -> &'static str {
 fn parse_reg_snapshot(content: &str) -> RegistryKeyMap {
     let mut registry = HashMap::new();
     for (key_path, name, value) in reg_named_values(content) {
-        if let Some(value) = parse_registry_value(value) {
+        if let Some(value) = value.and_then(parse_registry_value) {
             registry
                 .entry(key_path.to_string())
                 .or_insert_with(HashMap::new)
@@ -719,7 +720,7 @@ fn parse_reg_snapshot(content: &str) -> RegistryKeyMap {
     registry
 }
 
-fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
     let mut current_key = None;
     content.lines().filter_map(move |line| {
         let line = line.trim();
@@ -731,9 +732,11 @@ fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, &str)> {
             return None;
         }
         let key = current_key?;
-        let (name, value) = line.split_once('=').unwrap_or((line, ""));
+        let (name, value) = line
+            .split_once('=')
+            .map_or((line, None), |(name, value)| (name, Some(value.trim())));
         let name = name.trim().trim_matches('"');
-        (!name.is_empty() && name != "@").then_some((key, name, value.trim()))
+        (!name.is_empty() && name != "@").then_some((key, name, value))
     })
 }
 
@@ -1308,6 +1311,7 @@ mod tests {
 "ProductName"="Windows 11 Enterprise"
 "UBR"=dword:00000FA0
 "EditionID"="Enterprise"
+"ProductName"
 "#,
         )
         .expect("write os version sample");
