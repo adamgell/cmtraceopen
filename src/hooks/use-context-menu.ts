@@ -10,6 +10,7 @@ import { useFilterStore } from "../stores/filter-store";
 import { useLogStore } from "../stores/log-store";
 import { useUiStore } from "../stores/ui-store";
 import { useMarkerStore } from "../stores/marker-store";
+import { findMergedActiveLine } from "../lib/merge-entries";
 import type { LogEntry } from "../types/log";
 
 function truncate(text: string, max: number): string {
@@ -39,6 +40,20 @@ export function useContextMenu(fromMergedTab: boolean) {
   const showContextMenu = useCallback(
     async (entry: LogEntry, event: React.MouseEvent) => {
       event.preventDefault();
+
+      const initialMerge = fromMergedTab ? useLogStore.getState().mergedTabState : null;
+      const sourcePaths = !entry.retiredSource && initialMerge?.mergedEntries.includes(entry)
+        ? initialMerge.sourceFilePaths
+        : undefined;
+      const currentMergedRow = (state: ReturnType<typeof useLogStore.getState>) => {
+        const merged = state.mergedTabState;
+        if (!sourcePaths || state.sourceOpenMode !== "merged" || merged?.sourceFilePaths !== sourcePaths) {
+          return undefined;
+        }
+        return merged.mergedEntries.find(
+          (row) => row.id === entry.id && row.filePath === entry.filePath && !row.retiredSource,
+        );
+      };
 
       const errorCode = findErrorCode(entry);
       const messagePreview = truncate(entry.message, 40);
@@ -131,9 +146,11 @@ export function useContextMenu(fromMergedTab: boolean) {
               const targetLine = parseInt(input, 10);
               if (isNaN(targetLine)) return;
               const logState = useLogStore.getState();
+              if (fromMergedTab && !currentMergedRow(logState)) return;
               const entries = logState.entries;
-              const target = entries.find((e) => e.lineNumber >= targetLine)
-                ?? entries[entries.length - 1];
+              const target = fromMergedTab
+                ? findMergedActiveLine(entries, entry.filePath, targetLine)
+                : entries.find((e) => e.lineNumber >= targetLine) ?? entries[entries.length - 1];
               if (target) {
                 logState.selectEntry(target.id);
               }
@@ -220,11 +237,8 @@ export function useContextMenu(fromMergedTab: boolean) {
       }
 
       const sourceFile = entry.retiredSource ? null : entry.sourceFile;
-      const canOpenSource = () => {
-        if (!fromMergedTab) return true;
-        const state = useLogStore.getState();
-        return state.sourceOpenMode === "merged" && state.mergedTabState?.mergedEntries.includes(entry);
-      };
+      const canOpenSource = () =>
+        !fromMergedTab || currentMergedRow(useLogStore.getState())?.sourceFile === sourceFile;
       if (sourceFile && canOpenSource()) {
         items.push(
           await MenuItem.new({

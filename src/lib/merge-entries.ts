@@ -182,6 +182,23 @@ export function maxEntryEndLine(entries: LogEntry[], floor: number): number {
   return max;
 }
 
+/** Resolve a physical line in the active generation of one merged file. */
+export function findMergedActiveLine(
+  entries: LogEntry[],
+  filePath: string,
+  lineNumber: number,
+): LogEntry | undefined {
+  let next: LogEntry | undefined;
+  let last: LogEntry | undefined;
+  for (const entry of entries) {
+    if (entry.filePath !== filePath || entry.retiredSource) continue;
+    if (entry.lineNumber === lineNumber) return entry;
+    if (entry.lineNumber > lineNumber && (!next || entry.lineNumber < next.lineNumber)) next = entry;
+    if (!last || entry.lineNumber > last.lineNumber) last = entry;
+  }
+  return next ?? last;
+}
+
 export function filterByVisibility(
   entries: LogEntry[],
   visibility: Record<string, boolean>

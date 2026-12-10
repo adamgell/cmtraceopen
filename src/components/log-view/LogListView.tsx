@@ -21,6 +21,7 @@ import { useMarkerStore } from "../../stores/marker-store";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { formatLogEntryTimestamp } from "../../lib/date-time-format";
 import { useContextMenu } from "../../hooks/use-context-menu";
+import { findMergedActiveLine } from "../../lib/merge-entries";
 import {
   ArrowBidirectionalLeftRightRegular,
   ArrowDownRegular,
@@ -468,11 +469,9 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     if (openFilePath !== pendingScrollTarget.filePath) return;
 
     const targetLine = pendingScrollTarget.lineNumber;
-    const activeRows = isMerged
-      ? displayEntries.filter((entry) => !entry.retiredSource && entry.filePath === pendingScrollTarget.filePath)
-      : displayEntries;
-    const targetEntry = activeRows.find((entry) => entry.lineNumber >= targetLine)
-      ?? activeRows[activeRows.length - 1];
+    const targetEntry = isMerged
+      ? findMergedActiveLine(displayEntries, pendingScrollTarget.filePath, targetLine)
+      : displayEntries.find((entry) => entry.lineNumber >= targetLine) ?? displayEntries[displayEntries.length - 1];
 
     if (targetEntry) {
       selectEntry(targetEntry.id);
