@@ -9,7 +9,7 @@ import {
   useLayoutEffect,
 } from "react";
 import { Button, tokens } from "@fluentui/react-components";
-import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
+import { measureElement as measureVirtualElement, useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
 import { getActiveSourcePath, useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import { useFilterStore } from "../../stores/filter-store";
@@ -418,6 +418,8 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     (index: number) => displayEntries[index]?.id ?? index,
     [displayEntries]
   );
+  const firstEntry = entries[0];
+  const previousWrapLayout = useRef({ wrapsLogText: false, firstEntry });
   const wrapRowEstimates = useRef(new Map<VirtualItem["key"], number>());
   const virtualizer = useVirtualizer({
     count: displayEntries.length,
@@ -426,14 +428,20 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
       ? wrapRowEstimates.current.get(getRowKey(index)) ?? listMetrics.rowHeight
       : listMetrics.rowHeight,
     getItemKey: getRowKey,
+    measureElement: (element, entry, instance) => {
+      // Keep the flat layout until the layout effect captures its anchor.
+      if (!entry && wrapsLogText && !previousWrapLayout.current.wrapsLogText) {
+        const index = instance.indexFromElement(element);
+        return instance.measurementsCache[index]?.size ?? listMetrics.rowHeight;
+      }
+      return measureVirtualElement(element, entry, instance);
+    },
     anchorTo: wrapsLogText && !isPaused ? "end" : "start",
     scrollEndThreshold: 50,
     useAnimationFrameWithResizeObserver: wrapsLogText,
     overscan: 20,
   });
 
-  const firstEntry = entries[0];
-  const previousWrapLayout = useRef({ wrapsLogText: false, firstEntry });
   const wrapScrollAnchor = useRef<(Pick<VirtualItem, "index" | "key"> & { offset: number }) | "end" | null>(null);
   useLayoutEffect(() => {
     const anchor = wrapScrollAnchor.current;
@@ -463,7 +471,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
       const distanceFromEnd = spacerHeight - scrollTop - element.clientHeight;
       if (virtualizer.options.anchorTo === "end" && distanceFromEnd < virtualizer.options.scrollEndThreshold) {
         wrapScrollAnchor.current = "end";
-      } else if (previous.wrapsLogText) {
+      } else {
         const row = virtualizer.getVirtualItemForOffset(scrollTop);
         if (row) wrapScrollAnchor.current = { index: row.index, key: row.key, offset: scrollTop - row.start };
       }
