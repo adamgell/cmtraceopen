@@ -9,7 +9,8 @@ import type {
 const expandEventLogSources = vi.hoisted(() => vi.fn());
 const invoke = vi.hoisted(() => vi.fn());
 
-vi.mock("../../lib/commands", () => ({
+vi.mock("../../lib/commands", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../lib/commands")>(),
   clearEventLogChannel: vi.fn(),
   expandEventLogSources,
 }));

@@ -2743,13 +2743,7 @@ mod tests {
     fn diagnosis_response_retains_tail_omission_totals_under_row_pressure() {
         let tail_totals = [("Application", 18), ("System", 9)];
         let mut coverage = tail_totals
-            .map(|(source, count)| {
-                EvtxCoverageGap::new(
-                    source,
-                    EvtxCoverageGapKind::TailDiagnosticsCoalesced,
-                    format!("{count} additional live tail diagnostics were coalesced"),
-                )
-            })
+            .map(|(source, count)| EvtxCoverageGap::tail_diagnostics_summary(source, count))
             .to_vec();
         coverage.extend((0..100).map(|index| {
             EvtxCoverageGap::new(
@@ -2846,16 +2840,18 @@ mod tests {
             serde_json::to_value(kind).unwrap(),
             "tailDiagnosticsCoalesced"
         );
-        let mut summary = EvtxCoverageGap::new(
-            "Application",
-            kind,
-            "018 additional live tail diagnostics were coalesced",
-        );
-        assert!(validate_diagnosis_coverage_gaps(&[summary.clone()]).is_err());
+        let summary = EvtxCoverageGap::tail_diagnostics_summary("Application", 18);
+        validate_diagnosis_coverage_gaps(&[summary.clone()]).unwrap();
 
-        summary.reason = "18 additional live tail diagnostics were coalesced".into();
-        summary.set_event_record_id(3);
-        assert!(validate_diagnosis_coverage_gaps(&[summary]).is_err());
+        let mut invalid_count = summary.clone();
+        invalid_count.coalesced_count = None;
+        assert!(validate_diagnosis_coverage_gaps(&[invalid_count.clone()]).is_err());
+        invalid_count.coalesced_count = Some("018".into());
+        assert!(validate_diagnosis_coverage_gaps(&[invalid_count]).is_err());
+
+        let mut event_bound = summary;
+        event_bound.set_event_record_id(3);
+        assert!(validate_diagnosis_coverage_gaps(&[event_bound]).is_err());
     }
 
     #[test]
@@ -2863,11 +2859,7 @@ mod tests {
         let reason = "18 additional live tail diagnostics were coalesced";
         let gaps = [
             EvtxCoverageGap::new("Application", EvtxCoverageGapKind::LimitReached, reason),
-            EvtxCoverageGap::new(
-                "Application",
-                EvtxCoverageGapKind::TailDiagnosticsCoalesced,
-                reason,
-            ),
+            EvtxCoverageGap::tail_diagnostics_summary("Application", 18),
         ];
         validate_diagnosis_coverage_gaps(&gaps).unwrap();
         let findings = gaps.into_iter().map(diagnosis_finding_for_gap).collect();
