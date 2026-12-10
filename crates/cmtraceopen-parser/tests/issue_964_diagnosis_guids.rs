@@ -86,6 +86,13 @@ fn complete_spaced_assignment_names_exclude_only_identity_values() {
 }
 
 #[test]
+fn leading_prose_preserves_an_inline_identity_assignment() {
+    assert_access_denied_only(&enrich_error_tokens(
+        "Operation failed for ActivityId: 0x80070002; ErrorCode=0x80070005",
+    ));
+}
+
+#[test]
 fn incomplete_identity_element_excludes_only_its_value() {
     assert!(enrich_error_tokens("<SessionId>-2147024891").is_empty());
     assert_access_denied_only(&enrich_error_tokens(

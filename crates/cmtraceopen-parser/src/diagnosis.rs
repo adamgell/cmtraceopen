@@ -444,14 +444,13 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
             })
             .collect::<Vec<_>>()
             .join("|");
-        // The native fallback renderer writes complete labels in semicolon-delimited name: value pairs.
+        // Recognize complete known labels without consuming prose before an inline assignment.
         Regex::new(&format!(
             r#"(?ix)
                 (?P<cdata><!\[(?-i:CDATA)\[(?s:.*?)(?:\]\]>|\z))
                 | <(?P<element>(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*))
                     (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
-                | (?:^|[;\r\n])[\t\x20]*(?P<summary>[^=:;<>"'\r\n]+):
-                | (?:^|[;\r\n])[\t\x20]*(?P<equals_field>{spaced_names})[\t\x20]*=
+                | (?:^|[;\r\n])[\t\x20]*(?P<delimited>{spaced_names})[\t\x20]*[:=]
                 | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>[a-z_][a-z0-9_.-]*))[\t\x20]*[:=]
             "#,
         ))
@@ -486,8 +485,7 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
         if let Some(assignment) = captures
             .name("assignment")
             .or_else(|| captures.name("quoted"))
-            .or_else(|| captures.name("summary"))
-            .or_else(|| captures.name("equals_field"))
+            .or_else(|| captures.name("delimited"))
         {
             if is_correlation_id_name(assignment.as_str()) {
                 if let Some(value) = ASSIGNMENT_VALUE_RE.find(&message[value_start..]) {

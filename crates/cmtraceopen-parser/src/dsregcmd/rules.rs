@@ -2272,6 +2272,32 @@ mod tests {
             "bracket-adjacent 1312 token should fire the replication rule"
         );
     }
+
+    #[test]
+    fn ad_replication_rule_sees_error_labels_without_matching_ports_or_signs() {
+        for (message, expected) in [
+            ("(see https://mdm.example)error:1355", true),
+            ("error:0x0520", true),
+            ("https://mdm.example:1355", false),
+            ("error:-1355", false),
+            ("error:-0x0520", false),
+        ] {
+            let sample = format!(
+                "\n AzureAdJoined : NO\n DomainJoined : YES\n AzureAdPrt : NO\n Server Message : {message}\n"
+            );
+            let facts = parse_dsregcmd(&sample).expect("parse sample");
+            let analysis = analyze_facts(facts, &sample, Timestamp::now());
+            assert_eq!(
+                analysis
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.id == "ad-replication-issue"),
+                expected,
+                "server message: {message}"
+            );
+        }
+    }
+
     #[test]
     fn ad_replication_rule_matches_zero_padded_hex_form() {
         let sample = r#"

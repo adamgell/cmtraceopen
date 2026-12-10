@@ -6,7 +6,7 @@ use crate::dsregcmd::models::{
     DsregcmdCaptureConfidence, DsregcmdDerived, DsregcmdDiagnosticInsight, DsregcmdDiagnosticPhase,
     DsregcmdFacts, DsregcmdJoinType,
 };
-use crate::error_db::lookup::{contains_code_token, is_code_token_char};
+use crate::error_db::lookup::{contains_code_token, is_code_token_at};
 use crate::intune::apps::windows::ime::models::IntuneDiagnosticSeverity;
 use std::sync::OnceLock;
 
@@ -509,22 +509,15 @@ pub(super) fn coded(
 pub(super) fn has_any_code(facts: &DsregcmdFacts, codes: &[&str]) -> bool {
     codes.iter().any(|code| has_code(facts, code))
 }
-/// Match a standalone decimal or lowercase hex Win32 code. Whitespace, slashes,
-/// and commas separate candidates. Keep punctuation inside a candidate so a URL
-/// port or part of a larger number cannot become evidence.
+/// Match a standalone decimal or lowercase hex Win32 code, including padded hex.
 pub(super) fn contains_win32_code(aggregated: &str, decimal: u32) -> bool {
-    let decimal_text = decimal.to_string();
-    aggregated
-        .split(|c: char| c.is_whitespace() || matches!(c, '/' | ','))
-        .any(|part| {
-            let part = part
-                .trim_start_matches(|c| !is_code_token_char(c) && !matches!(c, '+' | '-'))
-                .trim_end_matches(|c| !is_code_token_char(c));
-            part == decimal_text
-                || part
-                    .strip_prefix("0x")
-                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                    .is_some_and(|value| value == decimal)
+    contains_code_token(aggregated, &decimal.to_string())
+        || aggregated.match_indices("0x").any(|(start, prefix)| {
+            let digits_start = start + prefix.len();
+            let remaining = &aggregated[digits_start..];
+            let length = remaining.bytes().take_while(u8::is_ascii_hexdigit).count();
+            u32::from_str_radix(&remaining[..length], 16) == Ok(decimal)
+                && is_code_token_at(aggregated, start, digits_start + length, true)
         })
 }
 

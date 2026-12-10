@@ -18,18 +18,22 @@ pub fn contains_code_token(text_lower: &str, code_lower: &str) -> bool {
     }
     let digits = code_lower.strip_prefix(['+', '-']).unwrap_or(code_lower);
     let decimal = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
-    text_lower.match_indices(code_lower).any(|(start, _)| {
-        let prefix = &text_lower[..start];
-        let before_ok = prefix
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_code_token_char(c) && (!decimal || !matches!(c, '+' | '-')));
-        let after_ok = text_lower[start + code_lower.len()..]
-            .chars()
-            .next()
-            .is_none_or(|c| !is_code_token_char(c));
-        before_ok && after_ok && (!decimal || !follows_url_authority(prefix))
-    })
+    text_lower
+        .match_indices(code_lower)
+        .any(|(start, code)| is_code_token_at(text_lower, start, start + code.len(), decimal))
+}
+
+pub(crate) fn is_code_token_at(text: &str, start: usize, end: usize, numeric: bool) -> bool {
+    let prefix = &text[..start];
+    let before_ok = prefix
+        .chars()
+        .next_back()
+        .is_none_or(|c| !is_code_token_char(c) && (!numeric || !matches!(c, '+' | '-')));
+    let after_ok = text[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| !is_code_token_char(c));
+    before_ok && after_ok && (!numeric || !follows_url_authority(prefix))
 }
 
 fn follows_url_authority(prefix: &str) -> bool {
