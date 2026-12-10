@@ -2278,6 +2278,11 @@ mod tests {
         for (message, expected) in [
             ("(see https://mdm.example)error:1355", true),
             ("error:0x0520", true),
+            ("error:0x0520. Retry after checking the account.", true),
+            ("Error 1355. Retry after checking the domain.", true),
+            ("Proxy agent version 2.1355 failed", false),
+            ("Proxy agent version 1355.2 failed", false),
+            ("Request went to https://asset.1355.example/", false),
             ("https://mdm.example:1355", false),
             ("error:-1355", false),
             ("error:-0x0520", false),
