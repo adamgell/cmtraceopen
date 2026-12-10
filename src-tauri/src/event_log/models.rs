@@ -84,6 +84,9 @@ pub struct EvtxCoverageGap {
     /// A canonical decimal count preserves precision through JavaScript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coalesced_count: Option<String>,
+    /// Watch lifetime, assigned after frontend ownership validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_watch_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail_sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +114,7 @@ impl EvtxCoverageGap {
             unread_channel: None,
             remote_machine: None,
             coalesced_count: None,
+            tail_watch_generation: None,
             tail_sequence: None,
             tail_last_sequence: None,
             chunk_id: None,

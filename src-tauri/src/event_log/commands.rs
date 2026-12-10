@@ -1314,6 +1314,11 @@ pub(crate) fn validate_diagnosis_coverage_gaps(
             gap.kind,
             EvtxCoverageGapKind::TailDelivery | EvtxCoverageGapKind::TailReceiptMissing
         );
+        if gap.tail_watch_generation.is_some_and(|generation| {
+            !is_delivery || generation == 0 || generation > MAX_SAFE_EVENT_RECORD_ID
+        }) {
+            return Err("invalid live tail coverage watch generation".to_string());
+        }
         if gap
             .tail_sequence
             .is_some_and(|sequence| !is_delivery || sequence > MAX_SAFE_EVENT_RECORD_ID)
@@ -1532,6 +1537,11 @@ pub(crate) fn diagnosis_finding_for_gap(
     if gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced {
         finding.finding_id.insert_str(0, "live-tail-");
         finding.coverage_gaps[0].id.insert_str(0, "live-tail-");
+    } else if let Some(generation) = gap.tail_watch_generation {
+        // Keep this opaque ID component intact through the display redaction pass.
+        let scope = format!("[tailwatch:{generation:016x}]/");
+        finding.finding_id.insert_str(0, &scope);
+        finding.coverage_gaps[0].id.insert_str(0, &scope);
     }
     finding
 }
@@ -2263,6 +2273,47 @@ mod tests {
         );
     }
     #[test]
+    fn diagnosis_keeps_matching_delivery_losses_from_different_watches() {
+        use cmtraceopen_parser::diagnosis::{redacted_display_projection, summarize_cross_source};
+
+        let mut first = super::EvtxCoverageGap::new(
+            "LAB-A/Application",
+            super::EvtxCoverageGapKind::TailDelivery,
+            "live tail batch 0 was not delivered",
+        );
+        first.remote_machine = Some("LAB-A".into());
+        first.tail_sequence = Some(0);
+        first.tail_watch_generation = Some(1);
+        let mut second = first.clone();
+        second.tail_watch_generation = Some(2);
+        super::validate_diagnosis_coverage_gaps(&[first.clone(), second.clone()]).unwrap();
+
+        let summary = redacted_display_projection(summarize_cross_source(
+            Vec::new(),
+            vec![
+                super::diagnosis_finding_for_gap(first),
+                super::diagnosis_finding_for_gap(second),
+            ],
+            Vec::new(),
+        ));
+        assert_eq!(summary.coverage_gaps.len(), 2);
+        assert_eq!(
+            summary.coverage_gaps[0].source,
+            summary.coverage_gaps[1].source
+        );
+        assert_eq!(
+            summary.coverage_gaps[0].detail,
+            summary.coverage_gaps[1].detail
+        );
+        assert_ne!(summary.coverage_gaps[0].id, summary.coverage_gaps[1].id);
+        assert_ne!(
+            summary.findings[0].finding_id,
+            summary.findings[1].finding_id
+        );
+        assert!(!serde_json::to_string(&summary).unwrap().contains("LAB-A"));
+    }
+
+    #[test]
     fn diagnosis_validates_typed_tail_metadata() {
         let mut summary =
             super::EvtxCoverageGap::tail_diagnostics_summary("fixture/Security", u128::MAX);
@@ -2293,8 +2344,17 @@ mod tests {
         assert!(super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&missing)).is_err());
         missing.tail_sequence = Some(4);
         missing.tail_last_sequence = Some(6);
+        missing.tail_watch_generation = Some(1);
         super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&missing))
             .expect("a structured inferred receipt range is valid Diagnosis input");
+        for generation in [0, super::MAX_SAFE_EVENT_RECORD_ID + 1] {
+            let mut invalid = missing.clone();
+            invalid.tail_watch_generation = Some(generation);
+            assert!(super::validate_diagnosis_coverage_gaps(&[invalid]).is_err());
+        }
+        let mut invalid_summary = summary.clone();
+        invalid_summary.tail_watch_generation = Some(1);
+        assert!(super::validate_diagnosis_coverage_gaps(&[invalid_summary]).is_err());
         missing.tail_last_sequence = Some(super::MAX_SAFE_EVENT_RECORD_ID + 1);
         assert!(super::validate_diagnosis_coverage_gaps(&[missing]).is_err());
 

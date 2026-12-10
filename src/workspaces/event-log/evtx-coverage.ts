@@ -136,6 +136,7 @@ export function isCoverageGap(value: unknown): value is EvtxCoverageGap {
   const delivery = gap.kind === "tailDelivery" || gap.kind === "tailReceiptMissing";
   const tailOnly = delivery || gap.kind === "tailStart" || gap.kind === "tailStop" ||
     gap.kind === "tailPollingFallback";
+  const generation = gap.tailWatchGeneration;
   const first = gap.tailSequence;
   const last = gap.tailLastSequence;
   const recordIdText =
@@ -165,6 +166,7 @@ export function isCoverageGap(value: unknown): value is EvtxCoverageGap {
       providerMessage.errorCode >= 0);
   return (
     count === undefined &&
+    (generation === undefined || (delivery && Number.isSafeInteger(generation) && generation > 0)) &&
     (first === undefined || (delivery && isSequence(first))) &&
     (last === undefined || (first !== undefined && isSequence(last) && last > first)) &&
     (gap.unreadChannel === undefined ||
@@ -182,7 +184,8 @@ function isSequence(value: number): boolean {
 }
 
 export function isNativeCoverageGap(value: unknown): value is EvtxCoverageGap {
-  return isCoverageGap(value) && value.remoteMachine === undefined && value.kind !== "tailReceiptMissing";
+  return isCoverageGap(value) && value.remoteMachine === undefined &&
+    value.tailWatchGeneration === undefined && value.kind !== "tailReceiptMissing";
 }
 
 /** Formats structured parser coverage for the existing operator-facing banner. */
@@ -216,6 +219,7 @@ function coverageGapKey(gap: EvtxCoverageGap): string {
     gap.reason,
     gap.unreadChannel,
     gap.coalescedCount,
+    gap.tailWatchGeneration,
     gap.tailSequence,
     gap.tailLastSequence,
     gap.chunkId,

@@ -1360,6 +1360,7 @@ describe("event-log manifest commands", () => {
       { ...notice, unreadChannel: "Application" },
       { ...notice, remoteMachine: "foreign-owner" },
       { ...delivery, remoteMachine: "foreign-owner" },
+      { ...delivery, tailWatchGeneration: 1 },
       { ...notice, eventRecordId: 0 },
       { ...notice, tailSequence: 0 },
       { ...delivery, coalescedCount: "1" },

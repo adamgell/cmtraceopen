@@ -117,6 +117,8 @@ export interface EvtxCoverageGap {
   unreadChannel?: string;
   /** Positive canonical decimal u128, present only on a coalesced tail diagnostic. */
   coalescedCount?: string;
+  /** Watch lifetime, assigned by the frontend after checking ownership. */
+  tailWatchGeneration?: number;
   /** Tail delivery sequence or first missing receipt. */
   tailSequence?: number;
   /** Last missing sequence, inclusive, on a multi-batch range. */

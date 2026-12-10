@@ -43,6 +43,10 @@ function tailOmission(source: string, count: number): EvtxCoverageGap {
   };
 }
 
+function watchGeneration(requestId: string): number {
+  return Number(requestId.slice("event-log-tail-".length));
+}
+
 function stopGap(reason: string): EvtxCoverageGap {
   return { source: "Application", kind: "tailStop", reason: `live tail stop failed (${reason})` };
 }
@@ -233,6 +237,7 @@ describe("event-log live operations", () => {
     expect(tailCoverageGaps).toEqual([
       {
         source: siblingSource, kind: "tailDelivery", reason: "delivery detail",
+        tailWatchGeneration: watchGeneration(requestId),
         ...(remoteMachine === null ? {} : { remoteMachine }),
       },
       { ...tailOmission(siblingSource, 18), ...(remoteMachine === null ? {} : { remoteMachine }) },
@@ -260,7 +265,7 @@ describe("event-log live operations", () => {
     // A malformed receipt must not reserve sequence 3 or repair the hole.
     emit(3, ["legacy malformed detail"]);
     const gaps = useEvtxStore.getState().tailCoverageGaps;
-    expect(gaps).toContainEqual({ ...nativeLoss, remoteMachine: "LAB-A" });
+    expect(gaps).toContainEqual({ ...nativeLoss, remoteMachine: "LAB-A", tailWatchGeneration: watchGeneration(requestId) });
     expect(gaps).toContainEqual(archiveLike);
     expect(gaps.filter((gap) => gap.kind === "tailReceiptMissing").map((gap) =>
       [gap.source, gap.remoteMachine, gap.tailSequence, gap.tailLastSequence],
@@ -310,8 +315,8 @@ describe("event-log live operations", () => {
     expect(result).toEqual({ status: "unavailable", detail: "Access denied" });
     const view = useEvtxStore.getState();
     expect(view.tailCoverageGaps).toContainEqual({ ...tailOmission(source("System"), 9), ...provenance });
-    expect(view.coverageDetails).toContainEqual({ ...callbackLoss, ...provenance });
-    expect([...view.coverageDetails, ...view.tailCoverageGaps]).toContainEqual({ ...nativeLoss, ...provenance });
+    expect(view.coverageDetails).toContainEqual({ ...callbackLoss, ...provenance, tailWatchGeneration: watchGeneration(requestId) });
+    expect([...view.coverageDetails, ...view.tailCoverageGaps]).toContainEqual({ ...nativeLoss, ...provenance, tailWatchGeneration: watchGeneration(requestId) });
     expect(view.tailChannels).toEqual(new Set(["Application", "System"]));
     expect(invoke).not.toHaveBeenCalledWith("evtx_stop_tail", { requestId, channel: "System" });
     expect(invoke).not.toHaveBeenCalledWith("evtx_start_tail", expect.objectContaining({ channel: "System" }));
@@ -329,7 +334,7 @@ describe("event-log live operations", () => {
     } });
     expect(useEvtxStore.getState().records.map((entry) => entry.eventRecordId)).toEqual([102]);
     expect([...useEvtxStore.getState().coverageDetails, ...useEvtxStore.getState().tailCoverageGaps])
-      .toContainEqual({ ...nativeLoss, ...provenance });
+      .toContainEqual({ ...nativeLoss, ...provenance, tailWatchGeneration: watchGeneration(requestId) });
 
     invoke.mockImplementation(defaultInvoke);
     await useEvtxStore.getState().stopLiveTail();
@@ -381,7 +386,7 @@ describe("event-log live operations", () => {
 
     await useEvtxStore.getState().stopLiveTail();
     const gaps = useEvtxStore.getState().tailCoverageGaps;
-    expect(gaps).toContainEqual(nativeLoss);
+    expect(gaps).toContainEqual({ ...nativeLoss, tailWatchGeneration: watchGeneration(requestId) });
     expect(gaps.filter((gap) => gap.kind === "tailReceiptMissing").map((gap) =>
       [gap.tailSequence, gap.tailLastSequence],
     )).toEqual([[0, undefined], [3, Number.MAX_SAFE_INTEGER - 1]]);
@@ -943,18 +948,28 @@ describe("event-log live operations", () => {
     };
 
     await useEvtxStore.getState().startLiveTail();
+    const firstRequestId = useEvtxStore.getState().tailRequestId!;
     reportLoss(11);
     await useEvtxStore.getState().stopLiveTail();
     await useEvtxStore.getState().startLiveTail();
+    const secondRequestId = useEvtxStore.getState().tailRequestId!;
+    const firstLoss = { ...delivery, tailWatchGeneration: watchGeneration(firstRequestId) };
+    const secondLoss = { ...delivery, tailWatchGeneration: watchGeneration(secondRequestId) };
 
-    expect(useEvtxStore.getState().coverageDetails).toContainEqual(delivery);
+    expect(useEvtxStore.getState().coverageDetails).toContainEqual(firstLoss);
     expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(tailOmission("Application", 9));
     reportLoss(12);
     expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(tailOmission("Application", 18));
     expect(useEvtxStore.getState().records.map((record) => record.eventRecordId)).toEqual([11, 12]);
+    const { mergeDiagnosisCoverageGaps } = await import("./evtx-coverage");
+    const state = useEvtxStore.getState();
+    const diagnosisGaps = mergeDiagnosisCoverageGaps(
+      state.coverageDetails, [], state.coverageGaps, state.tailCoverageGaps,
+    );
+    expect(diagnosisGaps.filter((gap) => gap.kind === "tailDelivery")).toEqual([firstLoss, secondLoss]);
 
     expect(await useEvtxStore.getState().clearChannel("Application", true)).toEqual({ status: "cleared" });
-    expect(useEvtxStore.getState().coverageDetails).not.toContainEqual(delivery);
+    expect(useEvtxStore.getState().coverageDetails.some((gap) => gap.source === "Application")).toBe(false);
     expect(useEvtxStore.getState().tailCoverageGaps.some((gap) => gap.source === "Application")).toBe(false);
   });
 
@@ -1077,9 +1092,10 @@ describe("event-log live operations", () => {
     const lost: EvtxCoverageGap = { source, kind: "tailDelivery", reason: "Subscription callback failed" };
     const total = tailOmission(source, 9);
     await useEvtxStore.getState().startLiveTail();
+    const requestId = useEvtxStore.getState().tailRequestId!;
     listeners.get("evtx-tail-batch")!({
       payload: {
-        requestId: useEvtxStore.getState().tailRequestId,
+        requestId,
         channel: retainedChannel,
         sequence: 0,
         mode: "subscription",
@@ -1091,7 +1107,7 @@ describe("event-log live operations", () => {
     await useEvtxStore.getState().queryChannels([queriedChannel]);
 
     expect(useEvtxStore.getState().loadedChannels.has(retainedChannel)).toBe(true);
-    expect(useEvtxStore.getState().coverageDetails).toContainEqual({ ...lost, ...qualifier });
+    expect(useEvtxStore.getState().coverageDetails).toContainEqual({ ...lost, ...qualifier, tailWatchGeneration: watchGeneration(requestId) });
     expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual({ ...total, ...qualifier });
     expect(useEvtxStore.getState().coverageDetails.some((gap) => gap.kind === "tailStart")).toBe(false);
 
@@ -1218,8 +1234,14 @@ describe("event-log live operations", () => {
       } else {
         expect(state.records).toContainEqual(expect.objectContaining({ eventRecordId: 10 }));
         expect(state.coverageDetails.filter((gap) => gap.source === owner.source)).toEqual([
-          { ...nativeLoss, remoteMachine },
-          { ...owner, kind: "tailReceiptMissing", reason: "live tail batch 3 was not received", tailSequence: 3 },
+          { ...nativeLoss, remoteMachine, tailWatchGeneration: watchGeneration(requestId) },
+          {
+            ...owner,
+            kind: "tailReceiptMissing",
+            reason: "live tail batch 3 was not received",
+            tailSequence: 3,
+            tailWatchGeneration: watchGeneration(requestId),
+          },
         ]);
         expect(state.tailCoverageGaps).toContainEqual({ ...tailOmission(owner.source, 13), remoteMachine });
       }
@@ -1272,7 +1294,7 @@ describe("event-log live operations", () => {
     expect(invoke.mock.calls.filter(([name, args]) =>
       name === "evtx_stop_tail" && args.requestId === requestId && args.channel === "Application",
     )).toHaveLength(1);
-    expect(state.coverageDetails).toContainEqual(terminalLoss);
+    expect(state.coverageDetails).toContainEqual({ ...terminalLoss, tailWatchGeneration: watchGeneration(requestId) });
     expect(state.tailCoverageGaps).toContainEqual(tailOmission("Application", 4));
     expect(state.tailCoverageGaps.some((gap) => gap.kind === "tailStop")).toBe(false);
   });
