@@ -136,6 +136,13 @@ function isCoverageGap(value: unknown): value is EvtxCoverageGap {
       (typeof gap.chunkId === "number" && Number.isSafeInteger(gap.chunkId) && gap.chunkId >= 0)) &&
     recordIdIsValid &&
     (gap.eventRecordIdText === undefined || recordIdText !== null) &&
+    (gap.unreadChannel === undefined ||
+      (typeof gap.unreadChannel === "string" &&
+        gap.unreadChannel.trim().length > 0 &&
+        (gap.kind === "file" || gap.kind === "record" || gap.kind === "accessDenied") &&
+        gap.chunkId === undefined &&
+        gap.eventRecordId === undefined &&
+        gap.eventRecordIdText === undefined)) &&
     providerMessageIsValid
   );
 }
@@ -165,6 +172,7 @@ function coverageGapKey(gap: EvtxCoverageGap): string {
     gap.source,
     gap.kind,
     gap.reason,
+    gap.unreadChannel,
     gap.chunkId,
     recordIdentity,
     gap.providerMessage?.provider,
@@ -293,6 +301,19 @@ export function mergeCoverageGaps(
 /** Wording for the legacy string banner summary. */
 export function summarizeCoverageGaps(gaps: readonly string[]): string {
   return gaps.length === 1 ? "1 gap in this view" : `${gaps.length} gaps in this view`;
+}
+
+/**
+ * How many distinct gaps a view reports: the legacy messages, the live-tail messages and the
+ * structured gaps (as the banner words them), counted once each. The histogram and the swimlanes
+ * both say "N gaps in this view may hide events", so they count the same way.
+ */
+export function countCoverageGapMessages(
+  legacy: readonly string[],
+  tail: readonly string[],
+  structured: readonly EvtxCoverageGap[]
+): number {
+  return new Set([...legacy, ...tail, ...structured.map(formatCoverageGap)]).size;
 }
 
 /**
