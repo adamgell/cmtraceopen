@@ -86,7 +86,7 @@ function effectiveTimestamps(fileEntries: LogEntry[]): (number | null)[] {
   return keys;
 }
 
-/** Merge order: sort time (untimestamped files last), then file, then line. */
+/** Merge order: sort time (untimestamped files last), then file, generation, and line. */
 export function compareMergedEntries(a: LogEntry, b: LogEntry): number {
   const at = a.mergeTimestamp ?? null;
   const bt = b.mergeTimestamp ?? null;
@@ -98,6 +98,10 @@ export function compareMergedEntries(a: LogEntry, b: LogEntry): number {
   }
   const fileCmp = a.filePath.localeCompare(b.filePath);
   if (fileCmp !== 0) return fileCmp;
+  // Keep continuations with their generation when logical file and sort time match.
+  const aRetired = a.retiredSource !== undefined;
+  const bRetired = b.retiredSource !== undefined;
+  if (aRetired !== bRetired) return aRetired ? -1 : 1;
   return a.lineNumber - b.lineNumber;
 }
 

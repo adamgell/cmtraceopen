@@ -979,6 +979,57 @@ describe("merged tab live tailing", () => {
   const fileIdentity = (generation: number) =>
     "0000000000000001:" + generation.toString(16).padStart(32, "0");
 
+  it("keeps equal-time continuations with their generation after a verified rollover", async () => {
+    await mountMerged();
+    const unaffected = entryWithMessage("agent start");
+    emit({
+      filePath: IME,
+      ordinaryTailSequence: 1,
+      entries: [tailed(IME, 3, null, "retired continuation")],
+    });
+    expect(messages()).toEqual(["ime start", "agent start", "ime later", "retired continuation"]);
+
+    emit({
+      filePath: IME,
+      ordinaryTailSequence: 2,
+      reset: true,
+      replacedIdentity: fileIdentity(0),
+      sourceIdentity: fileIdentity(1),
+      retiredSource: { path: "/logs/ime-archive.lo_" },
+      entries: [
+        tailed(IME, 1, 3_500, "earlier replacement record"),
+        tailed(IME, 2, 4_000, "replacement header"),
+        tailed(IME, 3, null, "replacement continuation"),
+      ],
+    });
+    expect(messages()).toEqual([
+      "ime start",
+      "agent start",
+      "earlier replacement record",
+      "ime later",
+      "retired continuation",
+      "replacement header",
+      "replacement continuation",
+    ]);
+    expect(entryWithMessage("retired continuation").retiredSource).toMatchObject({
+      identity: fileIdentity(0),
+    });
+    expect(entryWithMessage("agent start")).toBe(unaffected);
+
+    emit({
+      filePath: IME,
+      ordinaryTailSequence: 3,
+      sourceIdentity: fileIdentity(1),
+      entries: [tailed(IME, 4, null, "another replacement continuation")],
+    });
+    expect(messages().slice(-4)).toEqual([
+      "retired continuation",
+      "replacement header",
+      "replacement continuation",
+      "another replacement continuation",
+    ]);
+  });
+
   it("keeps the latest proven retired generation per source and clears an evicted selection", async () => {
     await mountMerged();
     const initial = entryWithMessage("ime start");
