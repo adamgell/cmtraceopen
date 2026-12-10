@@ -9,7 +9,7 @@ import {
   useLayoutEffect,
 } from "react";
 import { Button, tokens } from "@fluentui/react-components";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { measureElement as measureVirtualElement, useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
 import { getActiveSourcePath, useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import { useFilterStore } from "../../stores/filter-store";
@@ -86,6 +86,8 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
   const openFilePath = useLogStore((s) => s.openFilePath);
 
   const logListFontSize = useUiStore((s) => s.logListFontSize);
+  const logTextLineLimit = useUiStore((s) => s.logTextLineLimit);
+  const fontFamily = useUiStore((s) => s.fontFamily);
   const themeId = useUiStore((s) => s.themeId);
   const severityPalette = useMemo(
     () => getThemeById(themeId).severityPalette,
@@ -196,6 +198,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     () => buildGridTemplateColumns(visibleColumns, columnWidths),
     [visibleColumns, columnWidths]
   );
+  const wrapsLogText = logTextLineLimit > 1 && visibleColumns.some((column) => column.id === "message");
   const listMetrics = useMemo(
     () => getLogListMetrics(logListFontSize),
     [logListFontSize]
@@ -411,12 +414,80 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     });
   }, []);
 
+  const getRowKey = useCallback(
+    (index: number) => displayEntries[index]?.id ?? index,
+    [displayEntries]
+  );
+  const firstEntry = entries[0];
+  const previousWrapLayout = useRef({ wrapsLogText: false, firstEntry });
+  const wrapRowEstimates = useRef(new Map<VirtualItem["key"], number>());
   const virtualizer = useVirtualizer({
     count: displayEntries.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => listMetrics.rowHeight,
+    estimateSize: (index) => wrapsLogText
+      ? wrapRowEstimates.current.get(getRowKey(index)) ?? listMetrics.rowHeight
+      : listMetrics.rowHeight,
+    getItemKey: getRowKey,
+    measureElement: (element, entry, instance) => {
+      // Keep the flat layout until the layout effect captures its anchor.
+      if (!entry && wrapsLogText && !previousWrapLayout.current.wrapsLogText) {
+        const index = instance.indexFromElement(element);
+        return instance.measurementsCache[index]?.size ?? listMetrics.rowHeight;
+      }
+      return measureVirtualElement(element, entry, instance);
+    },
+    anchorTo: wrapsLogText && !isPaused ? "end" : "start",
+    scrollEndThreshold: 50,
+    useAnimationFrameWithResizeObserver: wrapsLogText,
     overscan: 20,
   });
+
+  const wrapScrollAnchor = useRef<(Pick<VirtualItem, "index" | "key"> & { offset: number }) | "end" | null>(null);
+  useLayoutEffect(() => {
+    const anchor = wrapScrollAnchor.current;
+    wrapScrollAnchor.current = null;
+    if (anchor === "end") {
+      virtualizer.scrollToEnd();
+    } else if (anchor) {
+      // The new spacer height is committed now, so scrolling won't use the old limit.
+      const row = virtualizer.measurementsCache[anchor.index];
+      if (row?.key === anchor.key) {
+        const offset = Math.max(0, Math.min(anchor.offset, row.size - 1));
+        virtualizer.scrollToOffset(row.start + offset);
+      }
+    }
+  });
+
+  useLayoutEffect(() => {
+    const previous = previousWrapLayout.current;
+    previousWrapLayout.current = { wrapsLogText, firstEntry };
+    if (!wrapsLogText && !previous.wrapsLogText) return;
+
+    const element = parentRef.current;
+    if (element && previous.firstEntry === firstEntry) {
+      const scrollTop = element.scrollTop;
+      // The current spacer still represents the layout before invalidation.
+      const spacerHeight = element.firstElementChild?.clientHeight ?? element.scrollHeight;
+      const distanceFromEnd = spacerHeight - scrollTop - element.clientHeight;
+      if (virtualizer.options.anchorTo === "end" && distanceFromEnd < virtualizer.options.scrollEndThreshold) {
+        wrapScrollAnchor.current = "end";
+      } else {
+        const row = virtualizer.getVirtualItemForOffset(scrollTop);
+        if (row) wrapScrollAnchor.current = { index: row.index, key: row.key, offset: scrollTop - row.start };
+      }
+    }
+
+    // Give the rebuilt layout current sizes for mounted rows. ResizeObserver
+    // will measure rows as they mount and when their size changes.
+    wrapRowEstimates.current.clear();
+    if (wrapsLogText) {
+      element?.querySelectorAll<HTMLElement>("[data-index]").forEach((row) => {
+        const index = virtualizer.indexFromElement(row);
+        wrapRowEstimates.current.set(virtualizer.options.getItemKey(index), row.offsetHeight);
+      });
+    }
+    virtualizer.measure();
+  }, [virtualizer, wrapsLogText, logTextLineLimit, columnWidths.message, logListFontSize, fontFamily, firstEntry]);
 
   const handleScroll = useCallback(() => {
     const element = parentRef.current;
@@ -887,6 +958,8 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
         style={{
           flex: 1,
           overflow: "auto",
+          // The virtualizer already adjusts scroll when wrapped row heights change.
+          overflowAnchor: wrapsLogText ? "none" : undefined,
           outline: "none",
           boxShadow: hasKeyboardFocus ? `inset 0 0 0 1px ${tokens.colorBrandStroke1}` : "none",
           scrollbarGutter: "stable",
@@ -903,6 +976,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
             const entry = displayEntries[virtualRow.index];
             const isSectionDivider =
               entry.entryKind === "Section" || entry.entryKind === "Iteration";
+            const measureRow = wrapsLogText && !isSectionDivider;
 
             // Resolve section band color for regular rows
             const sectionBandColor = !isSectionDivider && entry.sectionName
@@ -918,13 +992,15 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
             return (
               <div
                 key={entry.id}
+                ref={measureRow ? virtualizer.measureElement : undefined}
+                data-index={isSectionDivider ? undefined : virtualRow.index}
                 data-highlighted={isInHighlightedRange ? "true" : undefined}
                 style={{
                   position: "absolute",
                   top: 0,
                   left: 0,
                   width: "100%",
-                  height: `${virtualRow.size}px`,
+                  height: measureRow ? undefined : `${virtualRow.size}px`,
                   transform: `translateY(${virtualRow.start}px)`,
                   boxShadow: isInHighlightedRange
                     ? `inset 3px 0 0 ${tokens.colorBrandStroke1}`
@@ -954,6 +1030,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
                     gridTemplateColumns={gridTemplateColumns}
                     listFontSize={listMetrics.fontSize}
                     rowLineHeight={listMetrics.rowLineHeight}
+                    logTextLineLimit={logTextLineLimit}
                     severityPalette={severityPalette}
                     highlightText={highlightText}
                     highlightCaseSensitive={highlightCaseSensitive}
