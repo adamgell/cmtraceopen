@@ -6,6 +6,7 @@ import type {
   ParseResult,
   TailPayload,
   RetiredLogSource,
+  RetiredTailFinalBatch,
   AggregateSourceFile,
   EvidenceBundleMetadata,
   FolderEntry,
@@ -774,12 +775,18 @@ interface LogState {
   /** Apply a tailed continuation to a multi-line record in the merged timeline. */
   amendMergedEntry: (filePath: string, amendment: TailEntryAmendment) => void;
   /** One merged source was truncated/rotated: replace its lines with the fresh read. */
-  admitMergedTail: (payload: TailPayload) => { sequence: number; reset: boolean; retiredSource?: RetiredLogSource } | null;
+  admitMergedTail: (payload: TailPayload) => {
+    sequence: number;
+    reset: boolean;
+    retiredSource?: RetiredLogSource;
+    retiredFinalBatch?: RetiredTailFinalBatch;
+  } | null;
   resetMergedEntries: (
     filePath: string,
     entries: LogEntry[],
     observedThroughLine?: number | null,
     retiredSource?: RetiredLogSource,
+    retiredFinalBatch?: RetiredTailFinalBatch,
   ) => void;
   setFileVisibility: (filePath: string, visible: boolean) => void;
   setAllFileVisibility: (visible: boolean) => void;
@@ -1578,12 +1585,12 @@ export const useLogStore = create<LogState>((set, get) => ({
     }
     const proofMatches = replacedIdentity !== undefined &&
       (previous?.sourceIdentity === undefined || previous.sourceIdentity === replacedIdentity);
+    const verifiedReset = retiredSource && proofMatches && payload.reset && !replay;
     return {
       sequence,
       reset: payload.reset && !replay,
-      retiredSource: retiredSource && proofMatches
-        ? { path: retiredSource.path, identity: replacedIdentity }
-        : undefined,
+      retiredSource: verifiedReset ? { path: retiredSource.path, identity: replacedIdentity } : undefined,
+      retiredFinalBatch: verifiedReset ? retiredSource.finalBatch : undefined,
     };
   },
 
@@ -1661,29 +1668,43 @@ export const useLogStore = create<LogState>((set, get) => ({
     }
   },
 
-  resetMergedEntries: (filePath, newEntries, observedThroughLine = null, retiredSource) => {
+  resetMergedEntries: (filePath, newEntries, observedThroughLine = null, retiredSource, retiredFinalBatch) => {
     set((state) => {
       const merged = state.mergedTabState;
       if (!merged || !merged.sourceFilePaths.includes(filePath)) return state;
 
       const isLiveSourceRow = (entry: LogEntry) => entry.filePath === filePath && !entry.retiredSource;
-      // Keep one proven retired generation per source. Without rollover proof,
-      // remove the old live rows and leave previously retired rows intact.
-      const remaining = retiredSource
-        ? merged.mergedEntries
-          .filter((entry) => entry.filePath !== filePath || !entry.retiredSource)
-          .map((entry) => isLiveSourceRow(entry) ? { ...entry, retiredSource } : entry)
-        : merged.mergedEntries.filter((entry) => !isLiveSourceRow(entry));
+      // Keep one proven retired generation per source, alongside its replacement.
+      let remaining = merged.mergedEntries.filter((entry) => !isLiveSourceRow(entry));
+      let nextId = merged.nextEntryId;
+      if (retiredSource) {
+        const retiredRows = merged.mergedEntries.filter(isLiveSourceRow);
+        let oldCursor = merged.tailCursors?.[filePath] ?? 0;
+        for (const amendment of retiredFinalBatch?.amendments ?? []) {
+          const index = retiredRows.findIndex((entry) => canApplyTailAmendment(entry, amendment));
+          if (index === -1) continue;
+          retiredRows[index] = applyTailAmendment(retiredRows[index], amendment);
+          oldCursor = Math.max(oldCursor, amendment.continuationEndLine);
+        }
+        for (const entry of retiredFinalBatch?.entries ?? []) {
+          if (entry.lineNumber > oldCursor) retiredRows.push({ ...entry, filePath, id: nextId++ });
+        }
+        remaining = replaceFileInMerge(
+          remaining.filter((entry) => entry.filePath !== filePath),
+          filePath,
+          retiredRows.map((entry) => ({ ...entry, retiredSource })),
+        );
+      }
       const fresh = newEntries.map((entry, index) => ({
         ...entry,
         filePath,
-        id: merged.nextEntryId + index,
+        id: nextId + index,
       }));
       // The file restarted from line 1, so the cursor restarts with it.
       const cursor = maxEntryEndLine(fresh, observedThroughLine ?? 0);
       const mergedEntries = replaceFileInMerge(remaining, filePath, fresh);
       const updated = withMergedEntries(
-        withTailCursor({ ...merged, nextEntryId: merged.nextEntryId + fresh.length }, filePath, cursor),
+        withTailCursor({ ...merged, nextEntryId: nextId + fresh.length }, filePath, cursor),
         mergedEntries,
       );
       const selectionWasRemoved = state.selectedId !== null &&

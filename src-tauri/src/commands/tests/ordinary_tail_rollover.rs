@@ -162,15 +162,6 @@ fn ordinary_watcher_reports_verified_retired_path_and_replacement_line_one() {
             .unwrap(),
         lines[0]
     );
-
-    if let Some(path) = std::env::var_os("CMTRACE_ROLLOVER_TRACE") {
-        let trace = serde_json::json!({
-            "initialA": initial_a.payload,
-            "initialB": initial_b.payload,
-            "resetA": reset.payload,
-        });
-        fs::write(path, serde_json::to_vec_pretty(&trace).unwrap()).unwrap();
-    }
 }
 
 #[test]
@@ -188,9 +179,18 @@ fn verified_rollover_preserves_lines_written_between_reads() {
     let original = identity(&active);
     let mut reader = TailReader::new(active.clone(), 0, ResolvedParser::plain_text(), 0, 1);
     reader.seed_file_identity(Some(original));
-    let initial = reader.read_new_entries().unwrap();
+    let mut initial = reader.read_new_entries().unwrap();
     assert_eq!(initial.entries.len(), 1);
     assert_eq!(initial.entries[0].message, lines[0]);
+    // The controlled polls replace the background scheduler for this fixture.
+    initial.sequence = Some(1);
+    let initial_first_id = initial.entries[0].id;
+    let initial_a = TailPayload::ordinary(
+        active.to_str().unwrap().into(),
+        1,
+        initial,
+        initial_first_id,
+    );
 
     // No read occurs between this append and the verified replacement.
     {
@@ -202,9 +202,10 @@ fn verified_rollover_preserves_lines_written_between_reads() {
     assert_eq!(identity(&retired), original);
     assert_ne!(identity(&active), original);
 
-    let reset = reader.read_new_entries().unwrap();
+    let mut reset = reader.read_new_entries().unwrap();
     assert!(reset.reset);
     assert!(reset.retired_source.is_some());
+    reset.sequence = Some(2);
     let fresh_first_id = reset.entries[0].id;
     let receipt = serde_json::to_value(TailPayload::ordinary(
         active.to_str().unwrap().to_owned(),
@@ -228,6 +229,20 @@ fn verified_rollover_preserves_lines_written_between_reads() {
     assert_eq!(entries[0]["sourceRecordId"], 1);
     assert_eq!(retired_batch["observedThroughLine"], 2);
     assert!(reader.read_new_entries().unwrap().entries.is_empty());
+
+    if let Some(path) = std::env::var_os("CMTRACE_ROLLOVER_TRACE") {
+        let sibling = dir.path().join("B.log");
+        let sibling_line = format!("Sibling: {}", lines[0]);
+        write_line(&sibling, &sibling_line);
+        let watcher = WatchedSource::start(&sibling, 2);
+        let initial_b = watcher.event(|event| event["entries"][0]["message"] == sibling_line);
+        let trace = serde_json::json!({
+            "initialA": initial_a,
+            "initialB": initial_b.payload,
+            "resetA": receipt,
+        });
+        fs::write(path, serde_json::to_vec_pretty(&trace).unwrap()).unwrap();
+    }
 }
 
 #[test]

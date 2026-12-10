@@ -322,9 +322,18 @@ export function useFileWatcher() {
           });
         };
         if (admitted.reset) {
-          applyMergedTail(() =>
-            resetMergedEntries(filePath, newEntries, observedThroughLine, admitted.retiredSource),
-          );
+          applyMergedTail(() => {
+            const { retiredSource, retiredFinalBatch } = admitted;
+            resetMergedEntries(filePath, newEntries, observedThroughLine, retiredSource, retiredFinalBatch);
+            if (retiredFinalBatch?.readIncomplete) {
+              console.warn(`Could not read all retired log rows for ${filePath}`);
+            }
+            if (retiredFinalBatch && retiredFinalBatch.parseErrors > 0) {
+              console.warn(
+                `Retired log parsing reported ${retiredFinalBatch.parseErrors} coverage gap(s) for ${filePath}`,
+              );
+            }
+          });
           return;
         }
 

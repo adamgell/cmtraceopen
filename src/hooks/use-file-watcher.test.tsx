@@ -935,6 +935,15 @@ describe("merged tab live tailing", () => {
     const live = entryWithMessage(replacement.message);
     expect(live).toMatchObject({ filePath: a, lineNumber: 1, sourceRecordId: oldA.sourceRecordId });
     expect(live.id).not.toBe(retained.id);
+    const finalBatch = resetA.retiredSource?.finalBatch;
+    expect(finalBatch?.entries).toHaveLength(1);
+    expect(entryWithMessage(finalBatch!.entries[0].message)).toMatchObject({
+      filePath: a,
+      lineNumber: 2,
+      sourceRecordId: 1,
+      retiredSource: { identity: initialA.sourceIdentity },
+    });
+    expect(useLogStore.getState().mergedTabState?.tailCursors?.[a]).toBe(1);
     expect(entryWithMessage(oldB.message)).toBe(oldB);
 
     const afterRollover = useLogStore.getState().entries;
@@ -1028,6 +1037,67 @@ describe("merged tab live tailing", () => {
       "replacement continuation",
       "another replacement continuation",
     ]);
+  });
+
+  it.each([true, false])("keeps unread retired rows only for the verified old owner (%s)", async (proofMatches) => {
+    await mountMerged();
+    const unaffected = entryWithMessage("agent start");
+    const oldHeader = entryWithMessage("ime later");
+    emit({ filePath: IME, ordinaryTailSequence: 1, sourceIdentity: fileIdentity(0), observedThroughLine: 2 });
+    const reset = {
+      filePath: IME,
+      ordinaryTailSequence: 2,
+      reset: true,
+      replacedIdentity: fileIdentity(proofMatches ? 0 : 8),
+      sourceIdentity: fileIdentity(1),
+      retiredSource: {
+        path: "/logs/ime-archive.lo_",
+        finalBatch: {
+          entries: [tailed(IME, 4, null, "unread retired trailer")],
+          amendments: [{
+            entryId: 10,
+            entryLineNumber: 2,
+            continuationStartLine: 3,
+            continuationEndLine: 3,
+            messageUtf16Start: "ime later".length,
+            messageSuffix: "\nold continuation",
+            errorCodeSpans: [],
+          }],
+          observedThroughLine: 4,
+          parseErrors: 0,
+          readIncomplete: false,
+        },
+      },
+      entries: [
+        tailed(IME, 1, 4_000, "replacement header"),
+        tailed(IME, 2, null, "replacement continuation"),
+      ],
+    };
+
+    emit(reset);
+    if (proofMatches) {
+      expect(messages()).toEqual([
+        "ime start",
+        "agent start",
+        "ime later\nold continuation",
+        "unread retired trailer",
+        "replacement header",
+        "replacement continuation",
+      ]);
+      expect(entryWithMessage("ime later\nold continuation").id).toBe(oldHeader.id);
+      const trailer = entryWithMessage("unread retired trailer");
+      expect(trailer.retiredSource).toEqual({ path: "/logs/ime-archive.lo_", identity: fileIdentity(0) });
+      expect(trailer.id).toBeGreaterThan(oldHeader.id);
+      expect(entryWithMessage("replacement header").id).toBeGreaterThan(trailer.id);
+    } else {
+      expect(messages()).toEqual(["agent start", "replacement header", "replacement continuation"]);
+    }
+
+    const state = useLogStore.getState();
+    expect(state.mergedTabState?.tailCursors?.[IME]).toBe(2);
+    expect(entryWithMessage("agent start")).toBe(unaffected);
+    emit(reset);
+    expect(useLogStore.getState().entries).toBe(state.entries);
   });
 
   it("keeps the latest proven retired generation per source and clears an evicted selection", async () => {

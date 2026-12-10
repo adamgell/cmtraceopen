@@ -70,6 +70,32 @@ describe("parseTailPayload", () => {
     }))).toBeNull();
   });
 
+  it("validates retired rows against their own source and line bound", () => {
+    const value = payload({
+      reset: true,
+      ordinaryTailSequence: 2,
+      replacedIdentity: "0000000000000001:00000000000000000000000000000001",
+      sourceIdentity: "0000000000000001:00000000000000000000000000000002",
+      entries: [entry()],
+      observedThroughLine: 1,
+    });
+    const finalBatch = {
+      entries: [entry({ lineNumber: 3 })],
+      amendments: [amendment()],
+      observedThroughLine: 3,
+      parseErrors: 0,
+      readIncomplete: false,
+    };
+    const receipt = (batch: unknown) => ({
+      ...value, retiredSource: { path: "/logs/explicit-archive.lo_", finalBatch: batch },
+    });
+    expect(parseTailPayload(receipt(finalBatch))).toEqual(receipt(finalBatch));
+    expect(parseTailPayload(receipt({ ...finalBatch, observedThroughLine: 2 }))).toBeNull();
+    expect(parseTailPayload(receipt({
+      ...finalBatch, entries: [entry({ filePath: "/logs/another.log" })],
+    }))).toBeNull();
+  });
+
   it("rejects competing ordinary and firewall controls", () => {
     expect(parseTailPayload({ ...firewallPayload(), ordinaryWatchEpoch: 1 })).toBeNull();
   });

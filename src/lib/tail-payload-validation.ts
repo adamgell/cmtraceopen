@@ -7,6 +7,7 @@ import type {
   ParserImplementation,
   ParserKind,
   ParserSelectionInfo,
+  RetiredTailFinalBatch,
   Severity,
   TailEntryAmendment,
   TailPayload,
@@ -296,6 +297,38 @@ function isFileIdentityToken(value: unknown): value is string {
   return typeof value === "string" && FILE_IDENTITY_TOKEN.test(value);
 }
 
+function hasObservedLineBound(
+  entries: LogEntry[],
+  amendments: TailEntryAmendment[],
+  observedThroughLine: number | null,
+): boolean {
+  let highestObservedLine = 0;
+  for (const entry of entries) {
+    const endLine = physicalEndLine(entry);
+    if (endLine === null) return false;
+    highestObservedLine = Math.max(highestObservedLine, endLine);
+  }
+  for (const amendment of amendments) {
+    highestObservedLine = Math.max(highestObservedLine, amendment.continuationEndLine);
+  }
+  return highestObservedLine <= (observedThroughLine ?? 0);
+}
+
+function isRetiredTailFinalBatch(value: unknown, filePath: string): value is RetiredTailFinalBatch {
+  if (!isRecord(value) ||
+      !Array.isArray(value.entries) ||
+      !value.entries.every((entry): entry is LogEntry =>
+        isLogEntry(entry) && !entry.firewall && entry.filePath === filePath) ||
+      !Array.isArray(value.amendments) ||
+      !value.amendments.every(isTailEntryAmendment) ||
+      !isSafeInteger(value.parseErrors, 0) ||
+      typeof value.readIncomplete !== "boolean" ||
+      (value.observedThroughLine !== null && !isSafeInteger(value.observedThroughLine, 1, 4_294_967_295))) {
+    return false;
+  }
+  return hasObservedLineBound(value.entries, value.amendments, value.observedThroughLine);
+}
+
 /** Validate the Tauri event boundary before any payload reaches application state. */
 export function parseTailPayload(value: unknown): TailPayload | null {
   if (
@@ -346,39 +379,16 @@ export function parseTailPayload(value: unknown): TailPayload | null {
       (!isRecord(value.retiredSource) || !isSafeInteger(value.ordinaryTailSequence, 1) ||
         !value.reset || value.replacedIdentity === undefined || value.sourceIdentity === undefined ||
         typeof value.retiredSource.path !== "string" || value.retiredSource.path.length === 0 ||
-        value.retiredSource.path === value.filePath)) ||
+        value.retiredSource.path === value.filePath ||
+        (value.retiredSource.finalBatch !== undefined &&
+          !isRetiredTailFinalBatch(value.retiredSource.finalBatch, value.filePath)))) ||
     value.entries.some(entry => entry.firewall)
   ) {
     return null;
   }
 
   const payload = value as unknown as TailPayload;
-  let highestObservedLine: number | null = null;
-  for (const entry of payload.entries) {
-    const endLine = physicalEndLine(entry);
-    if (endLine === null) {
-      return null;
-    }
-    highestObservedLine =
-      highestObservedLine === null
-        ? endLine
-        : Math.max(highestObservedLine, endLine);
-  }
-
-  for (const amendment of payload.amendments) {
-    highestObservedLine =
-      highestObservedLine === null
-        ? amendment.continuationEndLine
-        : Math.max(highestObservedLine, amendment.continuationEndLine);
-  }
-
-  if (
-    highestObservedLine !== null &&
-    (payload.observedThroughLine === null ||
-      payload.observedThroughLine < highestObservedLine)
-  ) {
-    return null;
-  }
-
-  return payload;
+  return hasObservedLineBound(payload.entries, payload.amendments, payload.observedThroughLine)
+    ? payload
+    : null;
 }

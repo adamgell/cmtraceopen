@@ -351,13 +351,22 @@ export interface TailEntryAmendment {
   errorCodeSpans: ErrorCodeSpan[];
 }
 
+/** Final content read from the verified old handle as part of a rollover. */
+export interface RetiredTailFinalBatch {
+  entries: LogEntry[];
+  amendments: TailEntryAmendment[];
+  observedThroughLine: number | null;
+  parseErrors: number;
+  readIncomplete: boolean;
+}
+
 /** Payload emitted by the Rust tail watcher */
 export interface TailPayload {
   ordinaryWatchEpoch?: number;
   ordinaryTailSequence?: number;
   sourceIdentity?: string;
   replacedIdentity?: string;
-  retiredSource?: { path: string };
+  retiredSource?: { path: string; finalBatch?: RetiredTailFinalBatch };
   firewallControl?: FirewallControlToken;
   firewallReplacements?: FirewallRowReplacement[];
   firewallCoverage?: FirewallCoverage;
