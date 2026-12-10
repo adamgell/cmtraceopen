@@ -105,10 +105,11 @@ fn ordinary_start_uses_the_accepted_read_after_a_discarded_same_path_parse() {
 fn ordinary_tail_seed_round_trips_native_identifiers_and_binds_the_path() {
     let (_state, _dir, path, encoded) = portal_state();
     let mut start = OrdinaryTailSeed::decode_for_path(&encoded, &path).unwrap();
+    let index = (1u128 << 96) | 9_007_199_254_740_993u128;
     start.file_identity = Some(
         serde_json::from_value(serde_json::json!({
             "volume": u64::MAX,
-            "index": 9_007_199_254_740_993u64
+            "index": index.to_le_bytes()
         }))
         .unwrap(),
     );
@@ -123,6 +124,10 @@ fn ordinary_tail_seed_round_trips_native_identifiers_and_binds_the_path() {
     let returned = serde_json::from_str::<String>(&wire).unwrap();
     let restored = OrdinaryTailSeed::decode_for_path(&returned, &path).unwrap();
     assert_eq!(restored.file_identity, expected_identity);
+    assert_eq!(
+        restored.file_identity.unwrap().wire_token(),
+        format!("{:016x}:{index:032x}", u64::MAX),
+    );
     assert!(OrdinaryTailSeed::decode_for_path(&returned, &path.with_extension("other")).is_err());
 }
 
