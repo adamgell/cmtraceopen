@@ -106,7 +106,7 @@ export const TAURI_SHIM_SCRIPT = `
 (function () {
   if (window.__TAURI_INTERNALS__) return; // Already set by a real Tauri WebView
 
-  window.__e2e_ipc_overrides__ = {};
+  window.__e2e_ipc_overrides__ ??= {};
 
   const defaults = ${JSON.stringify(DEFAULT_RESPONSES)};
   const rejectedCommands = new Set(${JSON.stringify(REJECTED_COMMANDS)});

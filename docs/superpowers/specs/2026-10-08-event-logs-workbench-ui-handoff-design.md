@@ -209,7 +209,7 @@ The light-theme hexes below are informative only. They were checked against `src
 | Row tint, Critical / Error | `#fde7e9` / `#fff5f5` | `severityPalette.error.background` (`#FEE2E2`) / `.text` (`#7F1D1D`) |
 | Row tint, Warning | none | `severityPalette.warning.background` (`#FEF3C7`) / `.text` (`#78350F`) |
 | Finding callout (`#fee2e2` / `#d13438` / `#7f1d1d`) | — | `severityPalette.error.background`, `colorPaletteRedBorder2`, `severityPalette.error.text` (exact match) |
-| Ambiguous badge (`#fffef0` / `#78350f` / `#e8d44d`) | none | `severityPalette.warning.background` / `.text`, border `colorPaletteMarigoldBorder2`. #876 deviates in two places: the label falls back through `readableOn` to black or white when `.text` misses 4.5:1 (solarized-dark), and the border is `severityPalette.warning.text` (the marigold border is 2.16:1 on the light surface). |
+| Ambiguous badge (`#fffef0` / `#78350f` / `#e8d44d`) | none | The badge uses `severityPalette.warning.background` and a `severityPalette.warning.text` border. The label uses `readableOn` with a 4.5:1 minimum against the badge background. Every registered theme retains its warning text color. Solarized Dark has the lowest contrast at 4.63:1. |
 | Candidate badge, connector | `#f0f0f0` / `#424242` | bg `colorNeutralBackground3`, text and dashed line `colorNeutralForeground2` |
 | Not-linked marker | `#8a8f98` dotted | `colorNeutralStrokeAccessible`, 1 px dotted outline, no connector. #876 deviates from `colorNeutralForeground3`, which is 2.92:1 on the solarized-dark rail and 2.16 to 2.28:1 on the selection background. |
 | Running bar / Retrying (v2) | `#2a78d6` | Designed in the v2 phases (#855), not Phase 1 (owner decision 2026-10-09). Intent: see the #855 hue bands (a cool blue or indigo). |
@@ -223,7 +223,7 @@ The light-theme hexes below are informative only. They were checked against `src
 The level rules below are stated once and apply to all five levels. Components read the token map fields named here, never a palette or a phrase such as "the level color".
 
 - **Level marks (bars, dots):** `levels.<L>.barColor` / `dotColor`, which are `severityPalette.eventLog.<level>`.
-- **Level icons:** the grid icon is `levels.<L>.iconColor` (the mark, black or white below 3:1 on the row tint). Rail icons (the §8.13 Details header) and §8.8 group-row icons are `levels.<L>.railIconColor` (the mark). The selected row uses `levels.<L>.selectedIconColor` (`colorPaletteBlueForeground2`).
+- **Level icons:** the grid icon is `levels.<L>.iconColor` (the mark, black or white below 3:1 on the row tint). The Classic CMTrace Error grid icon uses white on `#DD0000`. Rail icons (the §8.13 Details header) and §8.8 group-row icons are `levels.<L>.railIconColor` (the mark). The selected row uses `levels.<L>.selectedIconColor` (`colorPaletteBlueForeground2`).
 - **Marks on a non-neutral background:** a dot or swatch on a row tint, the selection background or a pressed toggle draws a 1 px outline in `markOutline(<level> | "selected" | "pressed")`. A sparkline on a selected row uses `selectedDataColor`.
 - **Level text, all five levels:** `levels.<L>.textColor`, which is `severityPalette.eventLog.text.*`. Information and Verbose text are neutral grays, Verbose the dimmer.
 - **Text on a level's own row tint:** uses `levels.<L>.rowText` on `levels.<L>.rowBackground` (D3's pairing, `severityPalette.<kind>.text` on `.background`). Classic Error rows stay yellow on red, because their red identity is the background.
@@ -993,13 +993,14 @@ These requirements follow `CLAUDE.md` and the epic.
 
 ### 14.2 Screenshot fixture
 
-The fixture is `e2e/fixtures/event-log-data.ts` *(new)*.
+The synthetic fixture is `e2e/fixtures/event-log-data.ts`.
 
 - **Generator:** a TypeScript port of the mockup generator (`wbBuild` in `Workbench.dc.html`): a seeded PRNG (seed 1337), 25 templates, about 1,331 events across System, Application, AAD/Operational and DeviceManagement/Admin, plus Security reported as an `accessDenied` coverage gap.
-- **Injection:** the payloads are injected through `window.__e2e_ipc_overrides__` in `e2e/screenshots/capture.spec.ts`. The shim checks per-test overrides first **[Verified]**.
+- **Injection:** `e2e/screenshots/event-logs.spec.ts` registers per-test replies with `window.__e2e_ipc_overrides__`. The shared screenshot fixture blocks the local IPC bridge and checks the visible page and input values for host identifiers before writing screenshots.
 - **Commands to override:**
-  - `evtx_parse_files`;
-  - `evtx_create_analysis_session`, `evtx_append_analysis_chunk`, `evtx_finalize_analysis_session`, `evtx_query_analysis_timeline`, `evtx_diagnose_analysis_session` and `evtx_close_analysis_session` **[Verified command names]**.
+  - `evtx_expand_sources` and `evtx_parse_manifest` use the fixture's synthetic source selections and parsed records.
+  - `evtx_create_analysis_session`, `evtx_append_analysis_chunk`, `evtx_finalize_analysis_session`, `evtx_query_analysis_timeline` and `evtx_diagnose_analysis_session` replay `e2e/fixtures/event-log-engine-replies.json`. `evtx_close_analysis_session` and `load_markers` return empty results.
+- **Replay verification:** Playwright verifies the fixture input hash and the records sent to the analysis session. The Rust test `committed_engine_replies_match_the_engine` checks the committed replies against the engine. Use `node e2e/fixtures/capture-event-log-replies.mjs --check` to check the recorded provenance.
 - **Contents:** synthetic only. No real machine names, SIDs, tenant IDs or user names.
 - **Real exports:** any real `.evtx` used for manual validation stays in a git-ignored local folder and is never committed.
 
@@ -1021,7 +1022,7 @@ These checks run before the epic closes. Each is a real-machine run whose screen
 | 0a | DSRegCmd MDM visibility consistency | `dsregcmd/dsregcmd-formatters.ts`, `dsregcmd/dsregcmd-formatters.test.ts`, `dsregcmd/DsregcmdSidebar.tsx`, `e2e/fixtures/screenshot-data.ts` | — |
 | 0b | Global status bar aligned to the design system (all workspaces) | `src/components/layout/StatusBar.tsx`, `src/components/layout/StatusBar.workspace-label.test.tsx`, `esp-diagnostics/EspStatusBarContent.tsx`, `e2e/screenshots/capture.spec.ts` (status-bar captures in three themes) | — |
 | 1 | Event Logs visual token map | `evtx-visual-tokens.ts`*, `evtx-visual-tokens.test.ts`*, `src/lib/constants.ts`, `src/lib/themes/palettes.ts`, `src/lib/color-contrast.ts`* | none |
-| 2 | Event Logs screenshot harness | `e2e/fixtures/event-log-data.ts`*, `e2e/screenshots/capture.spec.ts` | — |
+| 2 | Event Logs screenshot harness | `e2e/fixtures/event-log-data.ts`*, `e2e/fixtures/event-log-engine-replies.json`, `e2e/screenshots/event-logs.spec.ts`, `e2e/screenshots/helpers.ts` | — |
 | 3 | Layout state, view bar, three-column shell | `evtx-layout-store.ts`*, `evtx-layout-store.test.ts`*, `EvtxViewBar.tsx`*, `EvtxViewBar.test.tsx`*, `EventLogWorkspace.tsx` | 1, 2 |
 | 4 | Insights rail (Insights / Details) | `EvtxInsightsRail.tsx`*, `EvtxInsightsRail.test.tsx`*, `EventDiagnosisPanel.tsx`, `EvtxDetailPane.tsx`, `EventLogWorkspace.tsx` | 3 |
 | 4b | Coverage note with Elevate action in the rail | `EvtxCoverageBanner.tsx`, `EvtxCoverageBanner.test.tsx`, `EventDiagnosisPanel.tsx`, `EventLogWorkspace.tsx` | 4 |
@@ -1296,12 +1297,11 @@ Spec: §6, §7.3
 ```markdown
 Spec: §14.2
 
-### Scope (2 files)
-- `e2e/fixtures/event-log-data.ts` (new): TS port of the mockup generator (seed 1337, 25 templates,
-  ~1,331 events; Security as an accessDenied coverage gap); synthetic analysis-session and diagnosis payloads.
-  Placeholder user names only.
-- `e2e/screenshots/capture.spec.ts`: `event-logs` captures (table, selected + dock, grouped, timeline,
-  charts, correlation) using `window.__e2e_ipc_overrides__` for the evtx_* commands listed in §14.2.
+### Scope
+- `e2e/fixtures/event-log-data.ts`: seeded synthetic events and source coverage using placeholder user names.
+- `e2e/fixtures/event-log-engine-replies.json`: replies captured from the engine for the synthetic input.
+- `e2e/screenshots/event-logs.spec.ts`: initial table and selected-record captures using the commands listed in §14.2.
+- `e2e/screenshots/helpers.ts`: bridge isolation, screenshot paths, and the host-identifier guard shared with the main capture suite.
 
 ### Acceptance
 - `npm run screenshots -- -g event-logs` produces deterministic PNGs at 1440×900 @2x.
