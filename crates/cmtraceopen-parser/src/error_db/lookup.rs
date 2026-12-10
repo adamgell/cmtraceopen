@@ -40,8 +40,10 @@ fn follows_url_authority(prefix: &str) -> bool {
         .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
         .next()
         .and_then(|token| token.rsplit_once("://"))
-        .filter(|(leading, authority)| {
-            !authority.contains(['/', '?', '#']) && !closes_url_wrapper(leading, authority)
+        .filter(|(_, authority)| {
+            let leading_end = before_port.len() - authority.len() - "://".len();
+            !authority.contains(['/', '?', '#'])
+                && !closes_url_wrapper(&before_port[..leading_end], authority)
         })
         .and_then(|(_, authority)| authority.rsplit('@').next())
         .is_some_and(|host| {
@@ -54,23 +56,6 @@ fn follows_url_authority(prefix: &str) -> bool {
 }
 
 fn closes_url_wrapper(leading: &str, authority: &str) -> bool {
-    let before_scheme = leading.trim_end_matches(|character: char| {
-        character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
-    });
-    let Some((_, wrapper_content)) = before_scheme.rsplit_once('(') else {
-        return false;
-    };
-    // Log wrappers can open with either the URL or a field assignment like "(url=".
-    let has_label = wrapper_content.strip_suffix('=').is_some_and(|label| {
-        !label.is_empty()
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-    });
-    if !wrapper_content.is_empty() && !has_label {
-        return false;
-    }
-
     // Parentheses inside a registered name can balance without closing the log wrapper.
     let mut depth = 1;
     for character in authority.bytes() {
@@ -79,7 +64,20 @@ fn closes_url_wrapper(leading: &str, authority: &str) -> bool {
             b')' => {
                 depth -= 1;
                 if depth == 0 {
-                    return true;
+                    // An earlier closed wrapper is unrelated to the nearest URL.
+                    let mut closed = 0;
+                    return leading.bytes().rev().any(|character| match character {
+                        b')' => {
+                            closed += 1;
+                            false
+                        }
+                        b'(' if closed == 0 => true,
+                        b'(' => {
+                            closed -= 1;
+                            false
+                        }
+                        _ => false,
+                    });
                 }
             }
             _ => {}
@@ -475,6 +473,30 @@ mod tests {
         ));
         assert!(!contains_code_token(
             "(endpoint_name=https://mdm(edge).example:1355/)",
+            "1355"
+        ));
+    }
+
+    #[test]
+    fn prose_wrapped_urls_do_not_hide_following_decimal_errors() {
+        assert!(contains_code_token(
+            "(see https://mdm.example)error:1355",
+            "1355"
+        ));
+    }
+
+    #[test]
+    fn ports_keep_their_host_parentheses() {
+        assert!(!contains_code_token(
+            "(see https://mdm(edge).example:1355/)",
+            "1355"
+        ));
+        assert!(!contains_code_token(
+            "https://mdm)edge.example:1355/",
+            "1355"
+        ));
+        assert!(!contains_code_token(
+            "(https://first.example/),https://mdm)edge.example:1355/",
             "1355"
         ));
     }

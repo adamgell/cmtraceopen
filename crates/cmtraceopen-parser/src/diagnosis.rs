@@ -386,6 +386,8 @@ const DIAGNOSIS_IDENTIFIER_FIELDS: &str = concat!(
     "SessionId|DeviceId|AADDeviceId|ManagedDeviceId|UserId|UserSid|AccountSid|",
     "EnrollmentId|TenantId|AADTenantId|RequestId"
 );
+const ERROR_CONTEXT_MARKERS: [&str; 6] =
+    ["error", "hresult", "code", "status", "failed", "failure"];
 
 fn utf16_slice(value: &str, start: usize, end: usize) -> Option<&str> {
     if start >= end {
@@ -417,7 +419,7 @@ fn has_error_context(message: &str, start: usize, end: usize) -> bool {
         .get(context_start..context_end)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    ["error", "hresult", "code", "status", "failed", "failure"]
+    ERROR_CONTEXT_MARKERS
         .iter()
         .any(|marker| context.contains(marker))
 }
@@ -432,7 +434,7 @@ pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
             concat!(
                 r#"(?i)\b{guid}\b|\b(?:{fields})["']?[ \t]*[:=][ \t]*(?:"#,
                 r#"(?:"[^"]*"|'[^']*'|0x[0-9a-z]+|[+-]?[0-9]+|[0-9a-f]{{8}})(?P<colon>:)|"#,
-                r#"(?:"[^"]*"|'[^']*'|[^\s,;:=<>()\[\]"']+?)(?P<period>\.*)(?P<delimiter>[\s,;<>()\[\]"']|$))"#,
+                r#"(?:"[^"]*"|'[^']*'|(?P<bare>[^\s,;:=<>()\[\]"']+?))(?P<period>\.*)(?P<delimiter>[\s,;<>()\[\]"']|$))"#,
             ),
             guid = GUID_PATTERN,
             fields = DIAGNOSIS_IDENTIFIER_FIELDS,
@@ -441,7 +443,23 @@ pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
     });
     // Mask identifiers before either token scan. The original text still supplies
     // event classification and correlation evidence.
-    let token_input = IDENTIFIER_VALUES_RE.replace_all(message, "${colon}${period}${delimiter} ");
+    let token_input =
+        IDENTIFIER_VALUES_RE.replace_all(message, |captures: &regex::Captures<'_>| {
+            // An empty field can be followed by an error label or sentence punctuation.
+            if captures.name("bare").is_some_and(|value| {
+                let value = value.as_str();
+                value.bytes().all(|byte| byte == b'.')
+                    || value.eq_ignore_ascii_case("errorcode")
+                    || ERROR_CONTEXT_MARKERS
+                        .iter()
+                        .any(|marker| value.eq_ignore_ascii_case(marker))
+            }) {
+                return captures[0].to_owned();
+            }
+            let mut replacement = String::new();
+            captures.expand("${colon}${period}${delimiter} ", &mut replacement);
+            replacement
+        });
     let message = token_input.as_ref();
     let mut candidates = detect_error_code_spans(message)
         .into_iter()

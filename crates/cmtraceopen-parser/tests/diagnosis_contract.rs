@@ -727,6 +727,19 @@ fn error_code_label_after_empty_session_id_still_provides_context() {
 }
 
 #[test]
+fn hresult_label_after_empty_session_id_still_provides_context() {
+    let tokens = enrich_error_tokens("SessionId= HRESULT DEADBEEF");
+    let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(codes, ["DEADBEEF"]);
+}
+
+#[test]
+fn period_after_empty_session_id_ends_error_context() {
+    let tokens = enrich_error_tokens("Operation failed for SessionId= . 12345");
+    assert!(tokens.is_empty(), "{tokens:?}");
+}
+
+#[test]
 fn period_after_session_id_ends_error_context() {
     let tokens = enrich_error_tokens(
         "Operation failed with ErrorCode=0x80070005 for SessionId=87654321. Policy version DEADBEEF",
