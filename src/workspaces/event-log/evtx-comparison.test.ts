@@ -1854,6 +1854,7 @@ describe("a live comparison", () => {
       anchorEpoch: ANCHOR,
       remote: false,
       notes: [],
+      hasTailForComparedChannels: false,
       currentPeriodHoleChannels: [],
       currentPeriodGaps: [],
       channels,
@@ -2112,7 +2113,8 @@ describe("a live comparison", () => {
   it("carries the caller's notes after the remote one, without calling any of them a gap", () => {
     const session = begin({
       remote: true,
-      notes: ["2 events the live tail appended to the compared channels are not counted in the current period."],
+      hasTailForComparedChannels: true,
+      notes: ["ForwardedEvents may receive late deliveries."],
     });
     deliver(session, "System", systemEvents(1));
     deliver(session, "Application", []);
@@ -2121,8 +2123,9 @@ describe("a live comparison", () => {
     if (outcome.status === "complete") {
       expect(outcome.result.notes).toEqual([
         "Periods are computed on this computer's clock",
-        "2 events the live tail appended to the compared channels are not counted in the current period.",
+        "ForwardedEvents may receive late deliveries.",
       ]);
+      expect(outcome.result.hasTailForComparedChannels).toBe(true);
       expect(outcome.result.gaps).toEqual([]);
     }
   });
@@ -2344,6 +2347,7 @@ describe("a live comparison", () => {
       anchorEpoch: ANCHOR,
       remote: false,
       notes: [],
+      hasTailForComparedChannels: false,
       currentPeriodHoleChannels: [],
       currentPeriodGaps: [],
       channels: ["System"],
@@ -2604,6 +2608,7 @@ describe("a live comparison", () => {
         anchorEpoch: ANCHOR,
         remote: false,
         notes: [],
+        hasTailForComparedChannels: false,
         currentPeriodHoleChannels: [],
         currentPeriodGaps: [],
         channels,
@@ -2622,6 +2627,7 @@ describe("a live comparison", () => {
         anchorEpoch: ANCHOR,
         remote: false,
         notes: [],
+        hasTailForComparedChannels: false,
         currentPeriodHoleChannels: [],
         currentPeriodGaps: [],
         channels: [],
@@ -2686,6 +2692,7 @@ describe("publishing a files comparison", () => {
       anchorEpoch: ANCHOR,
       remote: false,
       notes: [],
+      hasTailForComparedChannels: false,
       currentPeriodHoleChannels: [],
       currentPeriodGaps: [],
       channels: ["System"],

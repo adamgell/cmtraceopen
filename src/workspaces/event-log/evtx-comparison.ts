@@ -368,6 +368,8 @@ export interface ComparisonResult {
   gaps: string[];
   /** Context the reader should see that is not a shortfall, such as whose clock cut the periods. */
   notes: string[];
+  /** The live comparison began with watched channels or retained rows from their tails. */
+  hasTailForComparedChannels: boolean;
   unplacedRecords: number;
   /**
    * Queried channels that could not be read. Absent from `counts.channels`, never counted as 0. A
@@ -909,6 +911,7 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
       counts: { ...tally.counts, channels: counted },
       gaps,
       notes: [],
+      hasTailForComparedChannels: false,
       unplacedRecords: tally.unplacedRecords,
       unreadChannels: [],
       comparedChannels,
@@ -1029,6 +1032,7 @@ export interface LiveComparisonInput {
   remote: boolean;
   /** Context for the reader that is not a shortfall, such as events deliberately left out. */
   notes: readonly string[];
+  hasTailForComparedChannels: boolean;
   /** The channels to read, each queried under the session's request ID. */
   channels: readonly string[];
   visibility: ComparisonVisibility;
@@ -1078,6 +1082,7 @@ interface ActiveSession {
   requestId: string;
   prior: PriorWindow;
   notes: string[];
+  hasTailForComparedChannels: boolean;
   currentPeriodGaps: string[][];
   currentPeriodHoleChannels: Set<string>;
   /** Whether provider-description gaps can change a count, fixed when the comparison starts. */
@@ -1217,6 +1222,7 @@ function finishIfSettled(session: ActiveSession): void {
             counts: { ...tally.counts, channels: counted },
             gaps,
             notes: session.notes,
+            hasTailForComparedChannels: session.hasTailForComparedChannels,
             unplacedRecords: tally.unplacedRecords,
             unreadChannels,
             comparedChannels: session.channels,
@@ -1307,6 +1313,7 @@ export function beginLiveComparison(input: LiveComparisonInput): LiveComparisonS
       ...(input.remote ? ["Periods are computed on this computer's clock"] : []),
       ...input.notes,
     ],
+    hasTailForComparedChannels: input.hasTailForComparedChannels,
     currentPeriodGaps: input.currentPeriodGaps.map((cause) => [...cause]),
     currentPeriodHoleChannels: new Set(input.currentPeriodHoleChannels),
     providerGapsMatter: messageTextCriterionActive(input.visibility),

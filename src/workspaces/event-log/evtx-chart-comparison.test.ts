@@ -229,6 +229,31 @@ describe("complete and current", () => {
     ).not.toContain("Left out");
   });
 
+  it.each(["complete", "partial"] as const)(
+    "keeps the generic tail notice for a %s result without a count to display",
+    (status) => {
+      const base = filesOutcome();
+      if (base.status !== "complete") throw new Error("expected a comparison result");
+      const outcome: ComparisonOutcome = {
+        status,
+        result: {
+          ...base.result,
+          mode: "live",
+          hasTailForComparedChannels: true,
+          notes: ["Periods are computed on this computer's clock"],
+          gaps: status === "partial" ? ["System could not be read in full."] : [],
+        },
+      };
+      const countCurrent = vi.fn(() => TALLY);
+      const view = buildComparisonPresentation(input({ state: settledState(outcome), countCurrent }));
+      expect(view.notes).toEqual([
+        "Periods are computed on this computer's clock",
+        "Events the live tail appends to the compared channels are not counted in the current period.",
+      ]);
+      expect(countCurrent).toHaveBeenCalledTimes(status === "partial" ? 0 : 1);
+    },
+  );
+
   it("counts the current period once", () => {
     const countCurrent = vi.fn(() => TALLY);
     buildComparisonPresentation(input({ state: settledState(filesOutcome()), countCurrent }));

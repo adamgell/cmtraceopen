@@ -32,6 +32,7 @@ import {
   useComparisonStore,
   type ComparisonOutcome,
 } from "./evtx-comparison";
+import { buildComparisonPresentation } from "./evtx-chart-comparison";
 import { DEFAULT_QUICK_FILTER, selectVisibleRecords } from "./evtx-filter";
 import type { EvtxChannelInfo, EvtxLevel, EvtxRecord } from "./types";
 
@@ -360,6 +361,7 @@ describe("routing comparison batches", () => {
       anchorEpoch: ANCHOR,
       remote: false,
       notes: [],
+      hasTailForComparedChannels: false,
       currentPeriodGaps: [],
       currentPeriodHoleChannels: [],
       channels: ["System"],
@@ -1825,10 +1827,6 @@ describe("the anchor of a live comparison", () => {
   });
 
   describe("with a live tail", () => {
-    /** The note: it carries no number, which would drift while the tail keeps appending. */
-    const tailNote = () =>
-      "Events the live tail appends to the compared channels are not counted in the current period.";
-
     it("stays at the load when the tail starts after it, and does not claim the span the tail never read", async () => {
       // The tail subscribes to events that have not happened yet. Two hours after the load it
       // starts, so nothing between the load and the tail's start is in the records or in a gap.
@@ -1847,7 +1845,7 @@ describe("the anchor of a live comparison", () => {
       if (outcome.status !== "complete") return;
       expect(outcome.result.prior.anchorEpoch).toBe(ANCHOR);
       expect(outcome.result.anchorBasis).toBe("load");
-      expect(outcome.result.notes).toEqual([tailNote()]);
+      expect(outcome.result.hasTailForComparedChannels).toBe(true);
       // The tail's event is on the grid and in `records`, and outside the period compared.
       expect(useEvtxStore.getState().records).toContain(tailEvent);
       const current = countCurrentPeriod(
@@ -1890,7 +1888,7 @@ describe("the anchor of a live comparison", () => {
         quickFilter: DEFAULT_QUICK_FILTER,
       });
       expect(current.counts.total).toBe(0);
-      expect(outcome.result.notes).toEqual([tailNote()]);
+      expect(outcome.result.hasTailForComparedChannels).toBe(true);
     });
 
     it("keeps saying so after the tail is stopped, since its events remain on the grid", async () => {
@@ -1908,7 +1906,7 @@ describe("the anchor of a live comparison", () => {
       const outcome = settled();
       expect(outcome.status).toBe("complete");
       if (outcome.status === "complete") {
-        expect(outcome.result.notes).toEqual([tailNote()]);
+        expect(outcome.result.hasTailForComparedChannels).toBe(true);
       }
     });
 
@@ -1933,7 +1931,7 @@ describe("the anchor of a live comparison", () => {
 
       const outcome = settled();
       expect(outcome.status).toBe("complete");
-      if (outcome.status === "complete") expect(outcome.result.notes).toEqual([tailNote()]);
+      if (outcome.status === "complete") expect(outcome.result.hasTailForComparedChannels).toBe(true);
     });
 
     it("notes a tail that is running on a compared channel before it has appended anything", async () => {
@@ -1947,7 +1945,7 @@ describe("the anchor of a live comparison", () => {
 
       const outcome = settled();
       expect(outcome.status).toBe("complete");
-      if (outcome.status === "complete") expect(outcome.result.notes).toEqual([tailNote()]);
+      if (outcome.status === "complete") expect(outcome.result.hasTailForComparedChannels).toBe(true);
     });
 
     it("notes the tail for a compared channel that holds its rows or is tailed, and for no other", async () => {
@@ -1980,7 +1978,7 @@ describe("the anchor of a live comparison", () => {
       await held;
       const withRows = settled();
       expect(withRows.status).toBe("complete");
-      if (withRows.status === "complete") expect(withRows.result.notes).toEqual([tailNote()]);
+      if (withRows.status === "complete") expect(withRows.result.hasTailForComparedChannels).toBe(true);
     });
 
     it("does not note a tail that runs only on channels that are not compared", async () => {
@@ -1999,11 +1997,11 @@ describe("the anchor of a live comparison", () => {
 
       const outcome = settled();
       expect(outcome.status).toBe("complete");
-      if (outcome.status === "complete") expect(outcome.result.notes).toEqual([]);
+      if (outcome.status === "complete") expect(outcome.result.hasTailForComparedChannels).toBe(false);
     });
 
     it("counts, from the records it is given, the tail rows it set aside, as the counts do", async () => {
-      // The note carries no number; the consumer states it from the same records as the counts.
+      // The presenter states the exclusion count from the same rows as the comparison figures.
       installTailBridge();
       vi.setSystemTime(ANCHOR + HOUR);
       await useEvtxStore.getState().startLiveTail();
@@ -2019,19 +2017,34 @@ describe("the anchor of a live comparison", () => {
         filterSearch: "",
         quickFilter: DEFAULT_QUICK_FILTER,
       };
-      expect(
-        countCurrentPeriod(useEvtxStore.getState().records, outcome.result, visibility).tailExcluded
-      ).toBe(1);
+      const presentation = () => buildComparisonPresentation({
+        state: getComparisonState(),
+        availability: { available: true },
+        timeZoneMode: "utc",
+        snapshotEpoch: ANCHOR,
+        cleared: false,
+        countCurrent: () => {
+          const tally = countCurrentPeriod(useEvtxStore.getState().records, outcome.result, visibility);
+          return {
+            errors: tally.counts.levels.Critical + tally.counts.levels.Error,
+            distinctIds: tally.counts.distinctEvents,
+            tailExcluded: tally.tailExcluded,
+            unplacedRecords: tally.unplacedRecords,
+          };
+        },
+      });
+      expect(presentation().notes).toEqual([
+        "Left out of the current period: 1 event appended by the live tail.",
+      ]);
 
-      // The tail keeps appending after the result is on show. The note is unchanged and still true;
-      // a recount over the records now on the grid sets aside every row, from the same snapshot.
+      // The same result remains on show while the next chart snapshot counts new exclusions.
       tailBatch("System", [record("System"), record("System"), record("System")], 1);
       expect(getComparisonState()).toMatchObject({ phase: "settled" });
       const after = settled();
-      if (after.status === "complete") expect(after.result.notes).toEqual([tailNote()]);
-      expect(
-        countCurrentPeriod(useEvtxStore.getState().records, outcome.result, visibility).tailExcluded
-      ).toBe(4);
+      if (after.status === "complete") expect(after.result.hasTailForComparedChannels).toBe(true);
+      expect(presentation().notes).toEqual([
+        "Left out of the current period: 4 events appended by the live tail.",
+      ]);
     });
 
     describe("starting a tail", () => {

@@ -3063,19 +3063,13 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
   // Tail gaps are not among these: the comparison never counts the tail's events, so what the tail
   // did or did not deliver does not bear on its completeness. The note below covers it.
 
-  // What the tail appends to the compared channels is on the grid and never counted, whatever its
-  // timestamp. The note says so without a number: the tail keeps appending after the result is on
-  // show, and a count taken here would drift from the rows then on the grid (a consumer states the
-  // number from `countCurrentPeriod`, over the same records as its counts). It is given when a
-  // compared channel already holds the tail's rows, which a later load keeps for the channels it
-  // does not read, or is being tailed now, so the rows that are about to arrive are announced too.
+  // Keep the exclusion policy in the comparison result. Charts count excluded rows
+  // from the displayed snapshot because the tail can append after this comparison starts.
   const comparedChannels = new Set(channels);
-  const tailTouchesCompared =
+  const hasTailForComparedChannels =
     state.records.some((record) => comparedChannels.has(record.channel) && isTailAppended(record)) ||
     (state.tailRequestId !== null && channels.some((channel) => state.tailChannels.has(channel)));
-  const notes = tailTouchesCompared
-    ? ["Events the live tail appends to the compared channels are not counted in the current period."]
-    : [];
+  const notes: string[] = [];
   // A collector's forwarded events arrive through subscriptions, in batches, after they were
   // written. The current period was read once; the previous period is read later and includes its
   // own late arrivals, so the current side can be low against it.
@@ -3090,6 +3084,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
     anchorEpoch,
     remote: state.remoteMachine !== null,
     notes,
+    hasTailForComparedChannels,
     currentPeriodGaps: [[...missingStarts], [...possibleStarts], [...reportedGaps]],
     currentPeriodHoleChannels: [...currentPeriodHoleChannels],
     channels,

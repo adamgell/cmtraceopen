@@ -135,6 +135,9 @@ const NOTHING = {
   deltas: null,
 } as const;
 
+const LIVE_TAIL_EXCLUSION_NOTICE =
+  "Events the live tail appends to the compared channels are not counted in the current period.";
+
 function onShow(
   outcome: Exclude<ComparisonOutcome, { status: "unavailable" }>,
   input: ComparisonPresentationInput,
@@ -168,7 +171,9 @@ function onShow(
           ? "Partial. No change is shown, because the counts for these periods are not complete:"
           : "Partial. No change is shown.",
       reasons: result.gaps,
-      notes: result.notes,
+      notes: result.hasTailForComparedChannels
+        ? [...result.notes, LIVE_TAIL_EXCLUSION_NOTICE]
+        : result.notes,
       canClear: true,
     };
   }
@@ -178,6 +183,8 @@ function onShow(
     notes.push(
       `Left out of the current period: ${plural(current.tailExcluded, "event", "events")} appended by the live tail.`,
     );
+  } else if (result.hasTailForComparedChannels) {
+    notes.push(LIVE_TAIL_EXCLUSION_NOTICE);
   }
   if (current.unplacedRecords > 0) {
     // A count that left entries out may be low, and "unknown is never zero": no delta, and the
