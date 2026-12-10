@@ -1265,8 +1265,9 @@ mod tests {
             "{}\n Server Message : seen at [host:deadbeefdeadbeef] here\n",
             IDENTITY_CAPTURE.replace("corp.contoso.com", "deadbeef"),
         );
+        let evaluated_at = "2025-01-01T00:00:00Z".parse().expect("valid fixture time");
         let raw =
-            analyze_text_preserving_local_values(&capture, Utc::now()).expect("capture parses");
+            analyze_text_preserving_local_values(&capture, evaluated_at).expect("capture parses");
         assert_eq!(
             raw.facts.tenant_details.domain_name.as_deref(),
             Some("deadbeef")
