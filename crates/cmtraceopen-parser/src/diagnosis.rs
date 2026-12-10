@@ -8,6 +8,7 @@
 use crate::error_db::lookup::{detect_error_code_spans, lookup_error_code, ErrorLookupResult};
 use crate::intune::apps::windows::common::redact_text;
 use crate::intune::apps::windows::ime::models::{EventLogChannel, EventLogEntry, EventLogSeverity};
+use crate::intune::common::identity::GUID_PATTERN;
 use crate::intune::enrollment::windows::esp::{
     EspDiagnosticFinding, EspEvidenceRef, EspFindingConfidence, EspFindingSeverity,
 };
@@ -380,6 +381,12 @@ fn error_token_re() -> &'static Regex {
     &CELL
 }
 
+const DIAGNOSIS_IDENTIFIER_FIELDS: &str = concat!(
+    "ActivityId|RelatedActivityId|ParentActivityId|CorrelationActivityId|CorrelationId|",
+    "SessionId|DeviceId|AADDeviceId|ManagedDeviceId|UserId|UserSid|AccountSid|",
+    "EnrollmentId|TenantId|AADTenantId|RequestId"
+);
+
 fn utf16_slice(value: &str, start: usize, end: usize) -> Option<&str> {
     if start >= end {
         return None;
@@ -418,6 +425,24 @@ fn has_error_context(message: &str, start: usize, end: usize) -> bool {
 /// Enrich every plausible error token in a message. Known spans are consulted first through the
 /// shared detector; the wider token scan then keeps unknown and malformed forms lossless too.
 pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
+    static IDENTIFIER_VALUES_RE: LazyLock<Regex> = LazyLock::new(|| {
+        // An unquoted value before a colon must look like a code, so an empty
+        // identifier field cannot consume the next field's label.
+        Regex::new(&format!(
+            concat!(
+                r#"(?i)\b{guid}\b|\b(?:{fields})["']?[ \t]*[:=][ \t]*(?:"#,
+                r#"(?:"[^"]*"|'[^']*'|0x[0-9a-z]+|[+-]?[0-9]+|[0-9a-f]{{8}})(?P<colon>:)|"#,
+                r#"(?:"[^"]*"|'[^']*'|[^\s,;:=<>()\[\]"']+?)(?P<period>\.*)(?P<delimiter>[\s,;<>()\[\]"']|$))"#,
+            ),
+            guid = GUID_PATTERN,
+            fields = DIAGNOSIS_IDENTIFIER_FIELDS,
+        ))
+        .expect("diagnosis error-token identifier regex")
+    });
+    // Mask identifiers before either token scan. The original text still supplies
+    // event classification and correlation evidence.
+    let token_input = IDENTIFIER_VALUES_RE.replace_all(message, "${colon}${period}${delimiter} ");
+    let message = token_input.as_ref();
     let mut candidates = detect_error_code_spans(message)
         .into_iter()
         .filter_map(|span| {
@@ -1407,37 +1432,47 @@ fn redact_diagnostic_xml(value: &str) -> String {
         "HardwareHash|UserName|UserId|UserPrincipalName|RunAsUser|RunAsAccount|",
         "ComputerName|MachineName|HostName|DeviceName|RemoteHost"
     );
+    static EXCLUDED_FIELDS: LazyLock<String> =
+        LazyLock::new(|| format!("{SENSITIVE_FIELDS}|{DIAGNOSIS_IDENTIFIER_FIELDS}"));
     static SENSITIVE_ELEMENT_SELF_CLOSING_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r#"(?is)<(?P<tag>(?:{SENSITIVE_FIELDS}))\b[^>]*/>"#
+            r#"(?is)<(?P<tag>(?:{fields}))\b[^>]*/>"#,
+            fields = EXCLUDED_FIELDS.as_str()
         ))
         .expect("diagnosis self-closing sensitive XML element regex")
     });
     static SENSITIVE_ELEMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r#"(?is)(<(?:{SENSITIVE_FIELDS})\b[^>]*>).*?(</[^>]+>)"#
+            r#"(?is)(<(?:{fields})\b[^>]*>).*?(</[^>]+>)"#,
+            fields = EXCLUDED_FIELDS.as_str()
         ))
         .expect("diagnosis sensitive XML element regex")
     });
     static SENSITIVE_ELEMENT_OPEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"(?is)<(?P<tag>(?:{SENSITIVE_FIELDS}))\b[^>]*>"#))
-            .expect("diagnosis sensitive XML opening element regex")
+        Regex::new(&format!(
+            r#"(?is)<(?P<tag>(?:{fields}))\b[^>]*>"#,
+            fields = EXCLUDED_FIELDS.as_str()
+        ))
+        .expect("diagnosis sensitive XML opening element regex")
     });
     static SENSITIVE_NAMED_ELEMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r#"(?is)(<[^>]+\b(?:name|key|id)\s*=\s*["'](?:{SENSITIVE_FIELDS})["'][^>]*>).*?(</[^>]+>)"#
+            r#"(?is)(<[^>]+\b(?:name|key|id)\s*=\s*["'](?:{fields})["'][^>]*>).*?(</[^>]+>)"#,
+            fields = EXCLUDED_FIELDS.as_str()
         ))
         .expect("diagnosis named XML element regex")
     });
     static SENSITIVE_NAMED_ELEMENT_OPEN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r#"(?is)<(?P<tag>[A-Za-z_][A-Za-z0-9_.:-]*)\b[^>]*\b(?:name|key|id)\s*=\s*["'](?:{SENSITIVE_FIELDS})["'][^>]*>"#
+            r#"(?is)<(?P<tag>[A-Za-z_][A-Za-z0-9_.:-]*)\b[^>]*\b(?:name|key|id)\s*=\s*["'](?:{fields})["'][^>]*>"#,
+            fields = EXCLUDED_FIELDS.as_str()
         ))
         .expect("diagnosis named sensitive XML opening element regex")
     });
     static SENSITIVE_ATTRIBUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r#"(?is)<(?P<tag>[A-Za-z_][A-Za-z0-9_.:-]*)\b[^>]*\b(?:name|key|id)\s*=\s*["'](?:{SENSITIVE_FIELDS})["'][^>]*/>"#
+            r#"(?is)<(?P<tag>[A-Za-z_][A-Za-z0-9_.:-]*)\b[^>]*\b(?:name|key|id)\s*=\s*["'](?:{fields})["'][^>]*/>"#,
+            fields = EXCLUDED_FIELDS.as_str()
         ))
         .expect("diagnosis sensitive XML attribute regex")
     });
