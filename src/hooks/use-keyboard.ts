@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { useLogStore } from "../stores/log-store";
+import { getSelectedLogEntry, useLogStore } from "../stores/log-store";
 import { useUiStore } from "../stores/ui-store";
 import { useFilterStore } from "../stores/filter-store";
 import { useAppActions } from "./use-app-actions";
@@ -319,21 +319,15 @@ export function useKeyboard() {
         // copy takes the selection. The clipboard-history mirror re-writes it
         // through the clipboard plugin so it still reaches Windows clipboard
         // history (#520).
-        const selectionText = window.getSelection()?.toString().trim() ?? "";
-        if (selectionText.length > 0) {
+        const state = useLogStore.getState();
+        const selectionText = window.getSelection()?.toString() ?? "";
+        const nativeSelection = state.sourceOpenMode === "diff" ? selectionText : selectionText.trim();
+        if (nativeSelection.length > 0) {
           return;
         }
 
         event.preventDefault();
-        const state = useLogStore.getState();
-
-        if (state.selectedId === null) {
-          return;
-        }
-
-        const entry = state.entries.find(
-          (entryItem) => entryItem.id === state.selectedId
-        );
+        const entry = getSelectedLogEntry(state);
 
         if (!entry) {
           return;

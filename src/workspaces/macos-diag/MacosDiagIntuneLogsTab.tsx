@@ -9,9 +9,9 @@ import {
 } from "@fluentui/react-components";
 import { useMacosDiagStore } from "./macos-diag-store";
 import { useUiStore } from "../../stores/ui-store";
-import { macosScanIntuneLogs, openLogFile } from "../../lib/commands";
+import { macosScanIntuneLogs } from "../../lib/commands";
 import { getLogListMetrics } from "../../lib/log-accessibility";
-import { useLogStore } from "../../stores/log-store";
+import { loadLogSource } from "../../lib/log-source";
 import type { MacosLogFileEntry } from "./types";
 
 const useStyles = makeStyles({
@@ -184,14 +184,9 @@ export function MacosDiagIntuneLogsTab() {
 
   const handleOpenInLogViewer = async (file: MacosLogFileEntry) => {
     try {
-      const result = await openLogFile(file.path);
-      const logState = useLogStore.getState();
-      logState.setEntries(result.entries);
-      logState.setSourceStatus({
-        kind: "loaded",
-        message: `Loaded ${file.fileName}`,
-      });
-      setActiveView("log");
+      if (await loadLogSource({ kind: "file", path: file.path }, { preserveViewerOnFailure: true })) {
+        setActiveView("log");
+      }
     } catch (err) {
       console.error("[macos-diag] failed to open log file", err);
     }

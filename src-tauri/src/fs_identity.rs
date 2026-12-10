@@ -13,10 +13,20 @@
 
 use std::fs::{File, Metadata};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileIdentity {
     volume: u64,
-    index: u64,
+    index: [u8; 16],
+}
+
+impl FileIdentity {
+    pub(crate) fn wire_token(self) -> String {
+        format!(
+            "{:016x}:{:032x}",
+            self.volume,
+            u128::from_le_bytes(self.index)
+        )
+    }
 }
 
 #[cfg(unix)]
@@ -24,7 +34,7 @@ pub fn file_identity(_file: &File, metadata: &Metadata) -> Option<FileIdentity> 
     use std::os::unix::fs::MetadataExt;
     Some(FileIdentity {
         volume: metadata.dev(),
-        index: metadata.ino(),
+        index: u128::from(metadata.ino()).to_le_bytes(),
     })
 }
 
@@ -33,24 +43,65 @@ pub fn file_identity(file: &File, _metadata: &Metadata) -> Option<FileIdentity> 
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
     };
 
-    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    let mut information = FILE_ID_INFO::default();
     // SAFETY: the handle is borrowed from the live `File`, and the output
     // points to a valid initialized structure for the duration of the call.
     unsafe {
-        GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information).ok()?;
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileIdInfo,
+            std::ptr::from_mut(&mut information).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+        .ok()?;
     }
     Some(FileIdentity {
-        volume: information.dwVolumeSerialNumber as u64,
-        index: ((information.nFileIndexHigh as u64) << 32) | information.nFileIndexLow as u64,
+        volume: information.VolumeSerialNumber,
+        index: information.FileId.Identifier,
     })
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]
 pub fn file_identity(_file: &File, _metadata: &Metadata) -> Option<FileIdentity> {
     None
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_final_path(file: &File) -> std::io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS,
+        VOLUME_NAME_DOS,
+    };
+
+    let mut buffer = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle is borrowed from the live `File`, and `buffer`
+        // remains valid and writable for the duration of the call.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                HANDLE(file.as_raw_handle()),
+                &mut buffer,
+                GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0),
+            )
+        };
+        if length == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let length = length as usize;
+        if length < buffer.len() {
+            return Ok(std::path::PathBuf::from(OsString::from_wide(
+                &buffer[..length],
+            )));
+        }
+        buffer.resize(length.saturating_add(1), 0);
+    }
 }
 
 /// True only when both identities are known and differ. An unknown identity on
@@ -65,11 +116,11 @@ mod tests {
 
     const FIRST: FileIdentity = FileIdentity {
         volume: 1,
-        index: 2,
+        index: 2u128.to_le_bytes(),
     };
     const SECOND: FileIdentity = FileIdentity {
         volume: 1,
-        index: 3,
+        index: 3u128.to_le_bytes(),
     };
 
     #[test]

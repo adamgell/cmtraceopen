@@ -911,7 +911,7 @@ describe("Windows Firewall source state", () => {
     const snapshot = install(); const state = useLogStore.getState();
     useLogStore.setState({ sourceOpenMode: "aggregate-folder", aggregateFiles: [snapshot] });
     setCachedTabSnapshot(snapshot.filePath, { entries: snapshot.entries, totalLines: 4, byteOffset: 256, formatDetected: snapshot.formatDetected, parserSelection: snapshot.parserSelection, sourceOpenMode: "single-file", selectedSourceFilePath: snapshot.filePath, activeColumns: ["message"] });
-    const control = state.beginFirewallWatch(snapshot.filePath);
+    const control = state.beginFirewallWatch(snapshot.filePath, 1);
     const unsubscribe = useLogStore.subscribe(current => {
       if (current.totalLines === 5 && current.aggregateFiles.length) useLogStore.setState({ aggregateFiles: [] });
     });
@@ -924,7 +924,7 @@ describe("Windows Firewall source state", () => {
     const snapshot = install(); const state = useLogStore.getState();
     const cached = { entries: snapshot.entries, totalLines: 4, byteOffset: 256, formatDetected: snapshot.formatDetected, parserSelection: snapshot.parserSelection, sourceOpenMode: "single-file" as const, selectedSourceFilePath: snapshot.filePath, activeColumns: ["message" as const] };
     setCachedTabSnapshot(snapshot.filePath, cached);
-    const control = state.beginFirewallWatch(snapshot.filePath);
+    const control = state.beginFirewallWatch(snapshot.filePath, 1);
     const replacement = { ...cached, entries: [firewallEntry({ id: 12, lineNumber: 10, message: "new generation" })], totalLines: 10, byteOffset: 900 };
     let transitioned = false;
     const unsubscribe = useLogStore.subscribe(current => {
@@ -947,9 +947,9 @@ describe("Windows Firewall source state", () => {
   });
   it("keeps epochs in source state and rejects stopped, stale and reopened sessions", () => {
     const snapshot = install(); const state = useLogStore.getState();
-    const first = state.beginFirewallWatch(snapshot.filePath)!;
+    const first = state.beginFirewallWatch(snapshot.filePath, 1)!;
     state.endFirewallWatch(snapshot.filePath, first);
-    const second = state.beginFirewallWatch(snapshot.filePath)!;
+    const second = state.beginFirewallWatch(snapshot.filePath, 2)!;
     expect(second.watchEpoch).toBe(first.watchEpoch + 1);
     state.applyFirewallTail(firewallPayload({ reset: true, entries: [], firewallControl: first }));
     expect(useLogStore.getState().entries).toHaveLength(1);
@@ -961,7 +961,7 @@ describe("Windows Firewall source state", () => {
     const snapshot = install(); const state = useLogStore.getState();
     state.registerFirewallSource({ ...snapshot, firewallSessionId: "provisional", firewallCoverage: firewallCoverage({ malformed: { count: "1", lines: [4] } }) });
     expect(useLogStore.getState().firewallSources[snapshot.filePath].parseErrors).toBe(1);
-    const control = state.beginFirewallWatch(snapshot.filePath)!;
+    const control = state.beginFirewallWatch(snapshot.filePath, 1)!;
     const repaired = firewallEntry({ message: "repaired", severity: "Warning" });
     const payload = firewallPayload({ firewallControl: control, firewallReplacements: [{ expectedId: 0, expectedLineNumber: 4, entry: repaired }], firewallCoverage: firewallCoverage() });
     state.applyFirewallTail(payload); state.applyFirewallTail(payload);
@@ -973,8 +973,8 @@ describe("Windows Firewall source state", () => {
     const state = useLogStore.getState(); state.registerFirewallSource(a); state.registerFirewallSource(b);
     useLogStore.setState({ sourceOpenMode: "aggregate-folder", entries: [{ ...a.entries[0], id: 10 }, { ...b.entries[0], id: 11 }],
       aggregateFiles: [a, b].map(r => ({ filePath: r.filePath, totalLines: r.totalLines, parseErrors: 0, fileSize: r.fileSize, byteOffset: r.byteOffset, formatDetected: r.formatDetected, parserSelection: r.parserSelection })) });
-    const control = state.beginFirewallWatch(a.filePath)!; const untouched = useLogStore.getState().entries[1];
-    state.beginFirewallWatch(b.filePath);
+    const control = state.beginFirewallWatch(a.filePath, 1)!; const untouched = useLogStore.getState().entries[1];
+    state.beginFirewallWatch(b.filePath, 1);
     setCachedTabSnapshot(a.filePath, { entries: a.entries, totalLines: a.totalLines, byteOffset: a.byteOffset, formatDetected: a.formatDetected, parserSelection: a.parserSelection, sourceOpenMode: "single-file", selectedSourceFilePath: a.filePath, activeColumns: ["message"] });
     const coverage = firewallCoverage({ malformed: { count: "1", lines: [4] } });
     const payload = firewallPayload({ filePath: a.filePath, firewallControl: control, firewallCoverage: coverage,

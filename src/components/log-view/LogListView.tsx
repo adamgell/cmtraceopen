@@ -21,6 +21,7 @@ import { useMarkerStore } from "../../stores/marker-store";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { formatLogEntryTimestamp } from "../../lib/date-time-format";
 import { useContextMenu } from "../../hooks/use-context-menu";
+import { findMergedActiveLine } from "../../lib/merge-entries";
 import {
   ArrowBidirectionalLeftRightRegular,
   ArrowDownRegular,
@@ -397,7 +398,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     writeText(text).catch(console.error);
   }, [selectedIds, displayEntries]);
 
-  const { showContextMenu } = useContextMenu();
+  const { showContextMenu } = useContextMenu(!dataSource && isMerged);
 
   const handleErrorCodeClick = useCallback((span: ErrorCodeSpan) => {
     if (!useUiStore.getState().showInfoPane) {
@@ -468,9 +469,9 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     if (openFilePath !== pendingScrollTarget.filePath) return;
 
     const targetLine = pendingScrollTarget.lineNumber;
-    // Find the entry closest to the target line number
-    const targetEntry = displayEntries.find((e) => e.lineNumber >= targetLine)
-      ?? displayEntries[displayEntries.length - 1];
+    const targetEntry = isMerged
+      ? findMergedActiveLine(displayEntries, pendingScrollTarget.filePath, targetLine)
+      : displayEntries.find((entry) => entry.lineNumber >= targetLine) ?? displayEntries[displayEntries.length - 1];
 
     if (targetEntry) {
       selectEntry(targetEntry.id);
@@ -478,7 +479,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
 
     // Clear the pending target
     useLogStore.getState().setPendingScrollTarget(null);
-  }, [pendingScrollTarget, displayEntries, openFilePath, selectEntry]);
+  }, [pendingScrollTarget, displayEntries, openFilePath, isMerged, selectEntry]);
 
   useLayoutEffect(() => {
     updateScrollbarWidth();

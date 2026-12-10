@@ -24,7 +24,7 @@ const MAX_PENDING_LOGICAL_RECORD_BYTES: usize = 1024 * 1024;
 
 /// Minimal initial-parse state needed to continue the final Company Portal
 /// logical record without retaining or rereading the source file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct InitialLogicalRecord {
     entry_id: u64,
     entry_line_number: u32,
@@ -99,15 +99,18 @@ pub struct TailBatch {
     pub parse_errors: u32,
     /// Highest physical source line consumed by this batch, if any.
     pub observed_through_line: Option<u32>,
-    /// True when the file was detected as truncated/rotated during this read.
-    ///
-    /// On truncation the reader rewinds to the start of the file, so `entries`
-    /// (when non-empty) represent a fresh read from byte 0 and any entries
-    /// previously emitted for this file are now stale. Consumers must replace,
-    /// not append, their existing view for this file. A reset can also arrive
-    /// with an empty `entries` list (file truncated to empty), which still
-    /// means the prior view should be cleared.
+    /// Signals a fresh read from byte zero after truncation or replacement.
+    /// Even an empty reset ends the previous generation's live view.
     pub reset: bool,
+    pub(crate) source_identity: Option<FileIdentity>,
+    pub(crate) replaced_identity: Option<FileIdentity>,
+    pub(crate) sequence: Option<u64>,
+    #[cfg(windows)]
+    pub(crate) retired_source: Option<Arc<VerifiedRetiredSource>>,
+    #[cfg(windows)]
+    pub(crate) retired_final_batch: Option<Box<RetiredTailFinal>>,
+    /// Buffered input finalized before a same-file truncation reset.
+    before_reset: Option<Box<TailBatch>>,
 }
 
 impl TailBatch {
@@ -118,10 +121,19 @@ impl TailBatch {
             parse_errors: 0,
             observed_through_line: None,
             reset,
+            source_identity: None,
+            replaced_identity: None,
+            sequence: None,
+            #[cfg(windows)]
+            retired_source: None,
+            #[cfg(windows)]
+            retired_final_batch: None,
+            before_reset: None,
         }
     }
 
     fn append(&mut self, other: Self) {
+        debug_assert!(other.before_reset.is_none());
         self.entries.extend(other.entries);
         self.amendments.extend(other.amendments);
         self.parse_errors = self.parse_errors.saturating_add(other.parse_errors);
@@ -213,6 +225,54 @@ struct DecodedTailBytes {
     pending_utf8_selection: Option<ResolvedParser>,
 }
 
+#[cfg(windows)]
+pub(crate) struct RetiredTailFinal {
+    pub(crate) first_id: u64,
+    pub(crate) batch: TailBatch,
+    pub(crate) read_incomplete: bool,
+}
+
+/// The live old handle prevents reuse of its identity while a checked open is possible.
+#[cfg(windows)]
+pub(crate) struct VerifiedRetiredSource {
+    path: PathBuf,
+    held_file: std::fs::File,
+}
+
+#[cfg(windows)]
+impl VerifiedRetiredSource {
+    fn from_replacement(
+        held_file: std::fs::File,
+        replacement: &std::fs::File,
+        consumed: u64,
+    ) -> Option<(Self, u64)> {
+        let path = crate::fs_identity::windows_final_path(&held_file).ok()?;
+        let end = held_file.metadata().ok()?.len();
+        if path == crate::fs_identity::windows_final_path(replacement).ok()? || end < consumed {
+            return None;
+        }
+        let retired = Self { path, held_file };
+        retired.open().ok()?;
+        Some((retired, end))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn open(&self) -> std::io::Result<std::fs::File> {
+        let file = std::fs::File::open(&self.path)?;
+        let expected = file_identity(&self.held_file, &self.held_file.metadata()?);
+        let observed = file_identity(&file, &file.metadata()?);
+        if expected.is_some() && expected == observed {
+            return Ok(file);
+        }
+        Err(std::io::Error::other(
+            "Retired log path no longer identifies the watched file",
+        ))
+    }
+}
+
 /// Manages incremental reading of a log file from a tracked byte offset.
 pub struct TailReader {
     path: PathBuf,
@@ -220,11 +280,17 @@ pub struct TailReader {
     /// Identity of the file generation currently being tailed, so a replacement is
     /// detected by what the file *is* rather than how large it is.
     file_identity: Option<FileIdentity>,
+    #[cfg(windows)]
+    opened_generation: Option<std::fs::File>,
+    /// True if all displayed bytes have known generation provenance.
+    #[cfg(windows)]
+    generation_verified: bool,
     /// An observed reset remains owed to the consumer until a read succeeds,
     /// even if a truncated file regrows past the old offset before retry.
     pending_reset: Option<PendingReset>,
     parser_selection: ResolvedParser,
     next_id: u64,
+    first_generation_id: u64,
     next_line: u32,
     /// Leftover partial record fragment from the previous read.
     pending_fragment: String,
@@ -308,9 +374,14 @@ impl TailReader {
             path,
             byte_offset,
             file_identity: None,
+            #[cfg(windows)]
+            opened_generation: None,
+            #[cfg(windows)]
+            generation_verified: byte_offset == 0,
             pending_reset: None,
             parser_selection,
             next_id,
+            first_generation_id: 0,
             next_line,
             pending_fragment: String::new(),
             pending_fragment_selection: None,
@@ -338,6 +409,26 @@ impl TailReader {
     /// read is where a rotation lands in production.
     pub fn seed_file_identity(&mut self, identity: Option<FileIdentity>) {
         self.file_identity = identity;
+        #[cfg(windows)]
+        {
+            self.generation_verified = self.byte_offset == 0 || identity.is_some();
+        }
+    }
+
+    fn commit_opened_generation(
+        &mut self,
+        file: std::fs::File,
+        identity: Option<FileIdentity>,
+        reset: bool,
+    ) {
+        self.file_identity = identity;
+        #[cfg(windows)]
+        {
+            self.generation_verified = identity.is_some() && (reset || self.generation_verified);
+            self.opened_generation = self.generation_verified.then_some(file);
+        }
+        #[cfg(not(windows))]
+        let _ = (file, reset);
     }
 
     /// Read new content from the file since last read, parse into entries.
@@ -355,14 +446,20 @@ impl TailReader {
             self.pending_reset = Some(PendingReset::Replaced);
         } else if file_size < self.byte_offset && self.pending_reset.is_none() {
             self.pending_reset = Some(PendingReset::Truncated);
+            // A subsequent replacement cannot prove the truncated bytes were preserved.
+            #[cfg(windows)]
+            {
+                self.opened_generation = None;
+            }
         }
         let reset = self.pending_reset.is_some();
         let read_offset = if reset { 0 } else { self.byte_offset };
         let mut batch = TailBatch::empty(false);
+        batch.source_identity = current_identity;
 
         if !reset && self.pending_parser_selection_changed() {
             batch.append(self.finalize_pending_input());
-            self.file_identity = current_identity;
+            self.commit_opened_generation(file, current_identity, false);
             return Ok(batch);
         }
 
@@ -371,7 +468,7 @@ impl TailReader {
         }
 
         if !reset && file_size == read_offset {
-            self.file_identity = current_identity;
+            self.commit_opened_generation(file, current_identity, false);
             return Ok(batch);
         }
 
@@ -391,7 +488,35 @@ impl TailReader {
         let decoded = self.decode_tail_bytes(buffer, encoding, reset)?;
 
         if reset {
-            // Company Portal continuations are never finalized into a reset.
+            if self.pending_reset == Some(PendingReset::Replaced)
+                && identities_differ(self.file_identity, current_identity)
+            {
+                batch.replaced_identity = self.file_identity;
+                #[cfg(windows)]
+                if let Some((mut retired, end)) = self.opened_generation.take().and_then(|old| {
+                    VerifiedRetiredSource::from_replacement(old, &file, self.byte_offset)
+                }) {
+                    let first_id = self.first_generation_id;
+                    let (final_batch, read_incomplete) =
+                        match self.read_retired_input(&mut retired.held_file, end, now) {
+                            Ok(final_batch) => (final_batch, false),
+                            Err(error) => {
+                                log::warn!("Could not read the retired log suffix: {error}");
+                                (TailBatch::empty(false), true)
+                            }
+                        };
+                    if read_incomplete || final_batch.is_reportable() {
+                        batch.retired_final_batch = Some(Box::new(RetiredTailFinal {
+                            first_id,
+                            batch: final_batch,
+                            read_incomplete,
+                        }));
+                    }
+                    batch.retired_source = Some(Arc::new(retired));
+                }
+            }
+
+            // Company Portal continuations must not enter the replacement generation.
             self.pending_initial_logical_record = None;
             self.discarding_capped_initial_line = false;
             let company_portal_owner = self
@@ -409,22 +534,85 @@ impl TailReader {
                 self.pending_fragment.clear();
                 self.pending_fragment_selection = None;
             }
-            // Keep the existing truncation finalization contract, but never
-            // mix records from a replaced generation into its replacement.
+            // Same-file truncation can finalize buffered input from the old
+            // generation. Deliver it before publishing the replacement reset.
             if self.pending_reset == Some(PendingReset::Truncated) {
-                batch.append(self.finalize_pending_input());
+                let retired = self.finalize_pending_input();
+                if retired.is_reportable() {
+                    batch.before_reset = Some(Box::new(retired));
+                }
             }
             self.pending_fragment.clear();
             self.pending_fragment_selection = None;
             self.inventory_line_continuation = false;
             self.pending_logical_record = None;
+            self.first_generation_id = self.next_id;
             self.next_line = 1;
             batch.reset = true;
         }
 
-        self.file_identity = current_identity;
+        self.commit_opened_generation(file, current_identity, reset);
         self.pending_reset = None;
         self.byte_offset = read_offset;
+        Ok(self.apply_decoded_tail(decoded, encoding, file_size, now, batch))
+    }
+
+    #[cfg(windows)]
+    fn read_retired_input(
+        &mut self,
+        file: &mut std::fs::File,
+        end: u64,
+        now: Instant,
+    ) -> Result<TailBatch, crate::error::AppError> {
+        let start = self.byte_offset;
+        let mut batch = TailBatch::empty(false);
+        if end != start {
+            let len = usize::try_from(end - start).map_err(|_| {
+                std::io::Error::other("Retired log suffix exceeds addressable memory")
+            })?;
+            let mut buffer = Vec::new();
+            buffer
+                .try_reserve_exact(len)
+                .map_err(|_| std::io::Error::other("Could not allocate the retired log suffix"))?;
+            buffer.resize(len, 0);
+            file.seek(SeekFrom::Start(start))?;
+            file.read_exact(&mut buffer)?;
+            let encoding = if start == 0 {
+                parser::detect_encoding(&buffer)
+            } else {
+                self.encoding
+            };
+            let decoded = self.decode_tail_bytes(buffer, encoding, false)?;
+            batch = self.apply_decoded_tail(decoded, encoding, end, now, batch);
+        }
+        // A verified archived file has reached a terminal boundary even when
+        // its last physical line has no newline. The logical framers flush below.
+        if !self.pending_fragment.is_empty()
+            && !company_portal_logical_framing(&self.parser_selection)
+            && inventory_logical_dialect(&self.parser_selection).is_none()
+        {
+            let fragment = std::mem::take(&mut self.pending_fragment);
+            let physical_line_count = u32::try_from(fragment.lines().count()).unwrap_or(u32::MAX);
+            batch.append(self.parse_physical_tail_lines(
+                &[fragment.trim_end_matches('\r')],
+                physical_line_count,
+            ));
+        }
+        batch.append(self.finalize_pending_input());
+        if self.pending_byte.take().is_some() {
+            batch.parse_errors = batch.parse_errors.saturating_add(1);
+        }
+        Ok(batch)
+    }
+
+    fn apply_decoded_tail(
+        &mut self,
+        decoded: DecodedTailBytes,
+        encoding: FileEncoding,
+        file_size: u64,
+        now: Instant,
+        mut batch: TailBatch,
+    ) -> TailBatch {
         self.encoding = encoding;
         self.pending_byte = decoded.pending_byte;
         self.pending_utf8_bytes = decoded.pending_utf8_bytes;
@@ -439,7 +627,7 @@ impl TailReader {
                 batch.append(self.process_inventory_text(&new_text, dialect, &selection));
             }
             self.byte_offset = file_size;
-            return Ok(batch);
+            return batch;
         }
 
         // Prepend any partial record fragment from the last read.
@@ -455,7 +643,7 @@ impl TailReader {
         if self.discarding_capped_initial_line {
             let Some(newline) = full_text.find('\n') else {
                 self.byte_offset = file_size;
-                return Ok(batch);
+                return batch;
             };
             full_text = full_text[newline + 1..].to_string();
             self.discarding_capped_initial_line = false;
@@ -497,7 +685,7 @@ impl TailReader {
                         if remaining_start.is_none() {
                             batch.append(self.enforce_initial_fragment_bound(now));
                             self.byte_offset = file_size;
-                            return Ok(batch);
+                            return batch;
                         }
                         remaining_start.unwrap_or_default()
                     } else {
@@ -532,23 +720,18 @@ impl TailReader {
             if self.pending_initial_logical_record.is_some() {
                 batch.append(self.enforce_initial_fragment_bound(now));
                 self.byte_offset = file_size;
-                return Ok(batch);
+                return batch;
             }
 
             batch.append(self.enforce_unterminated_logical_bound(&selection, now));
             self.byte_offset = file_size;
-            return Ok(batch);
+            return batch;
         }
 
         if lines.is_empty() {
             self.byte_offset = file_size;
-            return Ok(batch);
+            return batch;
         }
-
-        // Parse the new complete records through the same dispatch path as initial parsing.
-        let path_str = self.path.to_string_lossy().to_string();
-        let (mut entries, parse_errors) =
-            parser::parse_lines_with_selection(&lines, &path_str, &self.parser_selection);
 
         let physical_lines = if matches!(
             self.parser_selection.specialization,
@@ -562,20 +745,27 @@ impl TailReader {
             lines.len()
         };
         let physical_line_count = u32::try_from(physical_lines).unwrap_or(u32::MAX);
-        self.assign_physical_entry_identity(&mut entries, physical_line_count);
-        batch.append(TailBatch {
-            entries,
-            amendments: Vec::new(),
-            parse_errors,
-            observed_through_line: self.next_line.checked_sub(1).filter(|line| *line > 0),
-            reset: false,
-        });
+        batch.append(self.parse_physical_tail_lines(&lines, physical_line_count));
 
         // We already keep incomplete text in pending_fragment. Advance to the
         // actual file size so the same bytes are not read and prepended again.
         self.byte_offset = file_size;
 
-        Ok(batch)
+        batch
+    }
+
+    fn parse_physical_tail_lines(&mut self, lines: &[&str], physical_lines: u32) -> TailBatch {
+        let path_str = self.path.to_string_lossy().to_string();
+        let (mut entries, parse_errors) =
+            parser::parse_lines_with_selection(lines, &path_str, &self.parser_selection);
+        self.assign_physical_entry_identity(&mut entries, physical_lines);
+        TailBatch {
+            entries,
+            amendments: Vec::new(),
+            parse_errors,
+            observed_through_line: self.next_line.checked_sub(1).filter(|line| *line > 0),
+            ..TailBatch::empty(false)
+        }
     }
 
     fn decode_tail_bytes(
@@ -1218,7 +1408,7 @@ impl TailReader {
             observed_through_line: (consumed_physical_lines > 0)
                 .then(|| self.next_line.saturating_sub(1))
                 .filter(|line| *line > 0),
-            reset: false,
+            ..TailBatch::empty(false)
         }
     }
 
@@ -1244,7 +1434,7 @@ impl TailReader {
             observed_through_line: (physical_lines > 0)
                 .then(|| self.next_line.saturating_sub(1))
                 .filter(|line| *line > 0),
-            reset: false,
+            ..TailBatch::empty(false)
         }
     }
 
@@ -1454,13 +1644,31 @@ fn collect_complete_ime_lines<'a>(text: &'a str, pending_fragment: &mut String) 
     text[..cutoff].lines().collect()
 }
 
+fn emit_read_tail_batches(
+    tail_reader: &mut TailReader,
+    mut on_new_entries: impl FnMut(TailBatch, u64),
+) {
+    let retired_first_id = tail_reader.first_generation_id;
+    let retired_identity = tail_reader.file_identity;
+    if let Ok(mut batch) = tail_reader.read_new_entries() {
+        if let Some(mut retired) = batch.before_reset.take() {
+            retired.source_identity = retired_identity;
+            on_new_entries(*retired, retired_first_id);
+        }
+        if batch.is_reportable() {
+            on_new_entries(batch, tail_reader.first_generation_id);
+        }
+    }
+}
+
 fn emit_final_tail_batch<F>(tail_reader: &mut TailReader, on_new_entries: F)
 where
-    F: FnOnce(TailBatch),
+    F: FnOnce(TailBatch, u64),
 {
-    let batch = tail_reader.finalize_pending_input();
+    let mut batch = tail_reader.finalize_pending_input();
+    batch.source_identity = tail_reader.file_identity;
     if batch.is_reportable() {
-        on_new_entries(batch);
+        on_new_entries(batch, tail_reader.first_generation_id);
     }
 }
 
@@ -1488,6 +1696,11 @@ impl TailSession {
         self.paused.store(paused, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_paused_for_test(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
     }
@@ -1500,6 +1713,7 @@ impl TailSession {
 ///
 /// These travel together: they all describe the state the initial parse reached,
 /// including the identity of the file whose bytes produced `byte_offset`.
+#[derive(Serialize, serde::Deserialize)]
 pub struct TailStart {
     pub byte_offset: u64,
     pub parser_selection: ResolvedParser,
@@ -1509,13 +1723,48 @@ pub struct TailStart {
     pub file_identity: Option<FileIdentity>,
 }
 
+/// The viewer returns this payload as a string so native file IDs and offsets
+/// never pass through JavaScript numbers.
+#[derive(Serialize, serde::Deserialize)]
+pub(crate) struct OrdinaryTailSeed {
+    pub(crate) path: PathBuf,
+    pub(crate) start: TailStart,
+}
+
+impl OrdinaryTailSeed {
+    pub(crate) fn encode(&self) -> Result<String, crate::error::AppError> {
+        serde_json::to_string(self)
+            .map_err(|error| crate::error::AppError::State(error.to_string()))
+    }
+
+    pub(crate) fn decode_for_path(
+        encoded: &str,
+        path: &Path,
+    ) -> Result<TailStart, crate::error::AppError> {
+        let seed = serde_json::from_str::<Self>(encoded).map_err(|_| {
+            crate::error::AppError::InvalidInput("Invalid ordinary tail seed".into())
+        })?;
+        if seed.path != path
+            || matches!(
+                seed.start.parser_selection.parser,
+                ParserKind::WindowsFirewall | ParserKind::Registry
+            )
+        {
+            return Err(crate::error::AppError::InvalidInput(
+                "Ordinary tail seed does not match the source".into(),
+            ));
+        }
+        Ok(seed.start)
+    }
+}
+
 pub fn start_tail_session<F>(
     path: PathBuf,
     start: TailStart,
     on_new_entries: F,
 ) -> Result<TailSession, crate::error::AppError>
 where
-    F: Fn(TailBatch) + Send + 'static,
+    F: Fn(TailBatch, u64) + Send + 'static,
 {
     let TailStart {
         byte_offset,
@@ -1579,9 +1828,16 @@ where
             Duration::from_millis(500)
         };
 
+        let mut sequence = 0;
+        let mut publish = |mut batch: TailBatch, first_id| {
+            sequence += 1;
+            batch.sequence = Some(sequence);
+            on_new_entries(batch, first_id);
+        };
+
         loop {
             if stop_flag_clone.load(Ordering::Relaxed) {
-                emit_final_tail_batch(&mut tail_reader, &on_new_entries);
+                emit_final_tail_batch(&mut tail_reader, &mut publish);
                 log::info!("Tail watcher stopped for {}", watch_path.display());
                 break;
             }
@@ -1595,11 +1851,7 @@ where
                             if event.paths.iter().any(|p| p == &watch_path)
                                 && !paused_clone.load(Ordering::Relaxed) =>
                         {
-                            if let Ok(batch) = tail_reader.read_new_entries() {
-                                if batch.is_reportable() {
-                                    on_new_entries(batch);
-                                }
-                            }
+                            emit_read_tail_batches(&mut tail_reader, &mut publish);
                         }
                         _ => {}
                     }
@@ -1610,15 +1862,11 @@ where
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     // Periodic poll — check for changes even without FS event
                     if !paused_clone.load(Ordering::Relaxed) {
-                        if let Ok(batch) = tail_reader.read_new_entries() {
-                            if batch.is_reportable() {
-                                on_new_entries(batch);
-                            }
-                        }
+                        emit_read_tail_batches(&mut tail_reader, &mut publish);
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    emit_final_tail_batch(&mut tail_reader, &on_new_entries);
+                    emit_final_tail_batch(&mut tail_reader, &mut publish);
                     log::info!("Watcher channel disconnected");
                     break;
                 }
@@ -2126,14 +2374,21 @@ mod tests {
                 reader_with_terminal_utf8_prefix(&format!("terminal-truncation-{label}"), prefix);
             fs::write(&path, []).expect("should truncate terminal UTF-8 fixture");
 
-            let finalized = reader
-                .read_new_entries()
-                .expect("truncation should finalize old decoder state");
-            assert!(finalized.reset, "{label}");
+            let mut emitted = Vec::new();
+            emit_read_tail_batches(&mut reader, |batch, _| emitted.push(batch));
+            assert_eq!(emitted.len(), 2, "{label}");
+            let finalized = &emitted[0];
+            assert!(!finalized.reset, "{label}");
             assert_eq!(finalized.parse_errors, 1, "{label}");
             assert_eq!(finalized.entries.len(), 1, "{label}");
             assert_eq!(finalized.entries[0].message, "TERMINAL-CONTENT", "{label}");
             assert!(!finalized.entries[0].message.contains('�'), "{label}");
+            let reset = &emitted[1];
+            assert!(reset.reset, "{label}");
+            assert!(reset.entries.is_empty(), "{label}");
+            assert!(reset.amendments.is_empty(), "{label}");
+            assert_eq!(reset.parse_errors, 0, "{label}");
+            assert_eq!(reset.observed_through_line, None, "{label}");
             assert!(reader.pending_utf8_bytes.is_empty(), "{label}");
             assert!(reader.pending_fragment.is_empty(), "{label}");
             assert!(reader.pending_logical_record.is_none(), "{label}");
@@ -2159,7 +2414,7 @@ mod tests {
         let (path, mut reader) = reader_with_terminal_utf8_prefix("terminal-watcher-exit", &[0xC2]);
         let mut emitted = None;
 
-        emit_final_tail_batch(&mut reader, |batch| emitted = Some(batch));
+        emit_final_tail_batch(&mut reader, |batch, _| emitted = Some(batch));
 
         let emitted = emitted.expect("terminal parse error must reach the watcher callback");
         assert_eq!(emitted.parse_errors, 1);
@@ -3710,7 +3965,7 @@ mod tests {
             amendments: Vec::new(),
             parse_errors: 1,
             observed_through_line: None,
-            reset: false,
+            ..TailBatch::empty(false)
         };
         assert!(parse_errors_only.is_reportable());
     }
@@ -3975,6 +4230,10 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "tests/tail_truncation_batches.rs"]
+mod truncation_batch_tests;
+
+#[cfg(test)]
 mod replacement_regression_tests {
     use super::*;
     use std::fs;
@@ -4041,13 +4300,12 @@ mod replacement_regression_tests {
         let replacement = INVENTORY.replace("Adapter result:", "Replacement adapter result:");
         assert!(replacement.len() as u64 > reader.byte_offset);
         replace_file(&path, replacement.as_bytes());
-        let batch = reader.read_new_entries().unwrap();
+        let mut emitted = Vec::new();
+        emit_read_tail_batches(&mut reader, |batch, _| emitted.push(batch));
+        assert_eq!(emitted.len(), 1, "replacement discards old pending content");
+        let batch = &emitted[0];
         assert!(batch.reset);
-        assert_eq!(
-            batch.entries.len(),
-            1,
-            "old-generation pending content must not enter the reset batch"
-        );
+        assert_eq!(batch.entries.len(), 1);
         assert!(batch.entries[0]
             .message
             .starts_with("Replacement adapter result:"));
@@ -4142,27 +4400,34 @@ mod replacement_regression_tests {
             .repeat(2);
         assert!(repaired.len() as u64 > old_offset);
         fs::write(&path, &repaired).unwrap();
-        let batch = reader.read_new_entries().unwrap();
+        let mut emitted = Vec::new();
+        emit_read_tail_batches(&mut reader, |batch, _| emitted.push(batch));
+        assert_eq!(emitted.len(), 2);
+        let retired = &emitted[0];
+        let reset = &emitted[1];
+        assert!(!retired.reset);
+        assert_eq!(retired.entries.len(), 1);
+        assert!(retired.entries[0]
+            .message
+            .starts_with("Old completed action"));
         assert!(
-            batch.reset,
+            reset.reset,
             "the observed truncation must survive a failed read and regrowth"
         );
-        assert!(
-            batch.entries[0].message.starts_with("Old completed action"),
-            "truncation must still finalize its old pending record exactly once"
-        );
+        assert!(reset.entries[0].message.starts_with("New adapter result:"));
+        assert_eq!(reset.entries[0].line_number, 1);
+        assert_eq!(reset.entries[0].id, retired.entries[0].id + 1);
+        assert!(!reset
+            .entries
+            .iter()
+            .any(|entry| entry.message.starts_with("Old completed action")));
+
+        emit_read_tail_batches(&mut reader, |batch, _| emitted.push(batch));
         assert_eq!(
-            batch
-                .entries
-                .iter()
-                .filter(|e| e.message.starts_with("Old completed action"))
-                .count(),
-            1
+            emitted.len(),
+            2,
+            "the next poll must not emit either batch again"
         );
-        assert_eq!(batch.entries[1].line_number, 1);
-        let again = reader.read_new_entries().unwrap();
-        assert!(!again.reset);
-        assert!(again.entries.is_empty());
     }
     #[test]
     fn replacement_empty_then_append_detects_its_encoding() {

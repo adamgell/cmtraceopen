@@ -24,12 +24,13 @@ vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({
   writeText,
 }));
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(),
-}));
+const invoke = vi.hoisted(() => vi.fn(async (_command: string, _payload: unknown) => undefined));
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 import { useContextMenu } from "./use-context-menu";
-import { renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { useLogStore } from "../stores/log-store";
 import { useFilterStore } from "../stores/filter-store";
 import { useMarkerStore } from "../stores/marker-store";
 
@@ -63,12 +64,30 @@ function entry(overrides: Partial<LogEntry> = {}): LogEntry {
   };
 }
 
+function seedMergedRows(entries: LogEntry[]) {
+  const paths = [...new Set(entries.map((row) => row.filePath))];
+  useLogStore.setState({
+    sourceOpenMode: "merged",
+    entries,
+    mergedTabState: {
+      sourceFilePaths: paths,
+      colorAssignments: {},
+      fileVisibility: Object.fromEntries(paths.map((path) => [path, true])),
+      mergedEntries: entries,
+      nextEntryId: Math.max(...entries.map((row) => row.id)) + 1,
+      cacheKey: paths.join(","),
+    },
+  });
+}
+
 describe("useContextMenu", () => {
   beforeEach(() => {
     menuItemNew.mockClear();
     predefinedNew.mockClear();
     menuNew.mockClear();
     writeText.mockClear();
+    invoke.mockClear();
+    useLogStore.getState().clear();
     useFilterStore.getState().clearFilter();
     useMarkerStore.setState({
       markersByFile: new Map(),
@@ -81,7 +100,7 @@ describe("useContextMenu", () => {
   });
 
   it("builds copy, filter, jump, marker, error lookup, and reveal items", async () => {
-    const { result } = renderHook(() => useContextMenu());
+    const { result } = renderHook(() => useContextMenu(false));
     await result.current.showContextMenu(entry(), {
       preventDefault: vi.fn(),
     } as unknown as React.MouseEvent);
@@ -105,9 +124,113 @@ describe("useContextMenu", () => {
     expect(menuNew).toHaveBeenCalled();
   });
 
+  it("withholds Open Source File for a retired row while preserving the active row's action", async () => {
+    const activePath = "C:/Windows/CCM/Logs/AppEnforce.log";
+    const active = entry({ sourceFile: activePath });
+    const retired = entry({
+      sourceFile: activePath,
+      retiredSource: { path: "C:/Windows/CCM/Logs/AppEnforce.lo_", identity: "retired-identity" },
+    });
+    const { result } = renderHook(() => useContextMenu(false));
+    const event = { preventDefault: vi.fn() } as unknown as React.MouseEvent;
+
+    await result.current.showContextMenu(retired, event);
+    expect(menuItemNew.mock.calls.map(([item]) => item.id)).not.toContain("open-source-file");
+    expect(menuItemNew.mock.calls.map(([item]) => item.id)).toContain("copy-message");
+
+    menuItemNew.mockClear();
+    await result.current.showContextMenu(active, event);
+    const open = menuItemNew.mock.calls.find(([item]) => item.id === "open-source-file")?.[0];
+    expect(open?.action).toBeTypeOf("function");
+    open?.action?.();
+    expect(invoke).toHaveBeenCalledWith("reveal_in_file_manager", { path: activePath });
+  });
+
+  it("ignores a previously opened row menu after that merged row retires", async () => {
+    const active = entry({ sourceFile: "C:/Windows/CCM/Logs/AppEnforce.log" });
+    const path = active.filePath;
+    seedMergedRows([active]);
+    const { result } = renderHook(() => useContextMenu(true));
+    await result.current.showContextMenu(active, { preventDefault: vi.fn() } as unknown as React.MouseEvent);
+    const open = menuItemNew.mock.calls.find(([item]) => item.id === "open-source-file")?.[0];
+    expect(open?.action).toBeTypeOf("function");
+
+    act(() => useLogStore.getState().resetMergedEntries(path, [], null, {
+      path: "C:/Windows/CCM/Logs/AppEnforce.lo_",
+      identity: "retired-identity",
+    }));
+    expect(useLogStore.getState().entries[0].retiredSource?.identity).toBe("retired-identity");
+    open?.action?.();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("reveals a merged source after its current row receives a continuation", async () => {
+    const active = entry({ sourceFile: "C:/Windows/CCM/Logs/AppEnforce.log" });
+    seedMergedRows([active]);
+    const { result } = renderHook(() => useContextMenu(true));
+    await result.current.showContextMenu(active, { preventDefault: vi.fn() } as unknown as React.MouseEvent);
+    const open = menuItemNew.mock.calls.find(([item]) => item.id === "open-source-file")?.[0];
+    expect(open?.action).toBeTypeOf("function");
+
+    act(() => useLogStore.getState().amendMergedEntry(active.filePath, {
+      entryId: active.id,
+      entryLineNumber: active.lineNumber,
+      continuationStartLine: active.lineNumber + 1,
+      continuationEndLine: active.lineNumber + 1,
+      messageUtf16Start: active.message.length,
+      messageSuffix: "\ncontinued",
+      errorCodeSpans: [],
+    }));
+    expect(useLogStore.getState().entries[0].message).toContain("\ncontinued");
+    open?.action?.();
+    expect(invoke).toHaveBeenCalledWith("reveal_in_file_manager", { path: active.sourceFile });
+  });
+
+  it("jumps within the current merged file when retired and sibling rows share its line", async () => {
+    const active = entry({ id: 8 });
+    const laterInFile = entry({ id: 9, lineNumber: active.lineNumber + 10 });
+    const sibling = entry({ id: 7, filePath: "C:/Windows/CCM/Logs/Other.log" });
+    const retired = entry({
+      id: 6,
+      retiredSource: { path: "C:/Windows/CCM/Logs/AppEnforce.lo_", identity: "retired-identity" },
+    });
+    seedMergedRows([retired, sibling, laterInFile, active]);
+    const { result } = renderHook(() => useContextMenu(true));
+    await result.current.showContextMenu(active, { preventDefault: vi.fn() } as unknown as React.MouseEvent);
+    const jump = menuItemNew.mock.calls.find(([item]) => item.id === "jump-to-line")?.[0];
+    expect(jump?.action).toBeTypeOf("function");
+    const prompt = vi.spyOn(window, "prompt").mockReturnValue(String(active.lineNumber));
+    try {
+      jump?.action?.();
+      await waitFor(() => expect(useLogStore.getState().selectedId).toBe(active.id));
+    } finally {
+      prompt.mockRestore();
+    }
+  });
+
+  it("ignores a pending Jump to Line prompt after the merged tab is replaced", async () => {
+    const active = entry();
+    seedMergedRows([active]);
+    const { result } = renderHook(() => useContextMenu(true));
+    await result.current.showContextMenu(active, { preventDefault: vi.fn() } as unknown as React.MouseEvent);
+    const jump = menuItemNew.mock.calls.find(([item]) => item.id === "jump-to-line")?.[0];
+    expect(jump?.action).toBeTypeOf("function");
+    const prompt = vi.spyOn(window, "prompt").mockReturnValue(String(active.lineNumber));
+    vi.useFakeTimers();
+    try {
+      jump?.action?.();
+      seedMergedRows([{ ...active, message: "Replacement tab" }]);
+      vi.runOnlyPendingTimers();
+      expect(prompt).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      prompt.mockRestore();
+    }
+  });
+
   it("runs copy and include-filter actions for the selected entry", async () => {
     const selectedEntry = entry();
-    const { result } = renderHook(() => useContextMenu());
+    const { result } = renderHook(() => useContextMenu(false));
     await result.current.showContextMenu(selectedEntry, {
       preventDefault: vi.fn(),
     } as unknown as React.MouseEvent);
