@@ -342,9 +342,9 @@ describe("LogListView selection and jump fixtures", () => {
     { source: "the target file", rotatesTarget: true },
   ])("handles aggregate rollover of $source while a jump waits for filtering", ({ rotatesTarget }) => {
     const folder = "C:/Windows/CCM/Logs";
-    const target = makeEntry(3);
+    const target = makeEntry(2);
     const otherFile = {
-      ...makeEntry(2),
+      ...makeEntry(3),
       filePath: `${folder}/Archive/AppEnforce.log`,
       lineNumber: target.lineNumber,
     };
@@ -356,6 +356,7 @@ describe("LogListView selection and jump fixtures", () => {
       openFilePath: null,
       selectedSourceFilePath: null,
       entries: [otherFile, target],
+      selectedId: rotated.id,
     });
     useFilterStore.getState().setClauses([{ field: "Message", op: "Contains", value: "Policy" }]);
     useFilterStore.getState().setIsFiltering(true);
@@ -363,7 +364,7 @@ describe("LogListView selection and jump fixtures", () => {
 
     const request = { filePath: target.filePath, lineNumber: target.lineNumber };
     act(() => useLogStore.getState().setPendingScrollTarget(request));
-    expect(useLogStore.getState().selectedId).toBeNull();
+    expect(useLogStore.getState().selectedId).toBe(rotated.id);
     expect(useLogStore.getState().pendingScrollTarget).toMatchObject(request);
 
     act(() => useLogStore.getState().resetAggregateEntries(rotated.filePath, [replacement]));
@@ -372,6 +373,11 @@ describe("LogListView selection and jump fixtures", () => {
       lineNumber: target.lineNumber,
       message: replacement.message,
     });
+    expect(useLogStore.getState().selectedId).toBeNull();
+    if (!rotatesTarget) {
+      expect(updatedRows.find((entry) => entry.filePath === rotated.filePath)?.id).toBe(rotated.id);
+      expect(useLogStore.getState().pendingScrollTarget).toMatchObject(request);
+    }
     act(() => {
       useFilterStore.getState().setFilteredIds(new Set(updatedRows.map((entry) => entry.id)));
       useFilterStore.getState().setIsFiltering(false);

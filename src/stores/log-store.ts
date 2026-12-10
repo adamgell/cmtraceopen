@@ -1209,7 +1209,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         guidNameMap: buildGuidNameMap(entries),
         selectedId:
           state.selectedId !== null &&
-          !entries.some((entry) => entry.id === state.selectedId)
+          !remaining.some((entry) => entry.id === state.selectedId)
             ? null
             : state.selectedId,
       };
