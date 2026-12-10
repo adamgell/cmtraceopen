@@ -566,25 +566,25 @@ impl TailReader {
     ) -> Result<TailBatch, crate::error::AppError> {
         let start = self.byte_offset;
         let mut batch = TailBatch::empty(false);
-        if end == start {
-            return Ok(batch);
+        if end != start {
+            let len = usize::try_from(end - start).map_err(|_| {
+                std::io::Error::other("Retired log suffix exceeds addressable memory")
+            })?;
+            let mut buffer = Vec::new();
+            buffer
+                .try_reserve_exact(len)
+                .map_err(|_| std::io::Error::other("Could not allocate the retired log suffix"))?;
+            buffer.resize(len, 0);
+            file.seek(SeekFrom::Start(start))?;
+            file.read_exact(&mut buffer)?;
+            let encoding = if start == 0 {
+                parser::detect_encoding(&buffer)
+            } else {
+                self.encoding
+            };
+            let decoded = self.decode_tail_bytes(buffer, encoding, false)?;
+            batch = self.apply_decoded_tail(decoded, encoding, end, now, batch);
         }
-        let len = usize::try_from(end - start)
-            .map_err(|_| std::io::Error::other("Retired log suffix exceeds addressable memory"))?;
-        let mut buffer = Vec::new();
-        buffer
-            .try_reserve_exact(len)
-            .map_err(|_| std::io::Error::other("Could not allocate the retired log suffix"))?;
-        buffer.resize(len, 0);
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut buffer)?;
-        let encoding = if start == 0 {
-            parser::detect_encoding(&buffer)
-        } else {
-            self.encoding
-        };
-        let decoded = self.decode_tail_bytes(buffer, encoding, false)?;
-        batch = self.apply_decoded_tail(decoded, encoding, end, now, batch);
         batch.append(self.finalize_pending_input());
         if self.pending_byte.take().is_some() {
             batch.parse_errors = batch.parse_errors.saturating_add(1);
