@@ -163,10 +163,15 @@ fn correlation_fields_leave_adjacent_fields_and_sentence_boundaries() {
 
 #[test]
 fn session_label_does_not_swallow_error_context() {
-    let tokens = enrich_error_tokens("Session: error 2147942405");
-    assert_eq!(tokens.len(), 1);
-    assert_eq!(tokens[0].raw, "2147942405");
-    assert!(tokens[0].found);
+    for message in [
+        "Session: error 2147942405",
+        "SessionId= OperationStatus: 2147942405",
+    ] {
+        let tokens = enrich_error_tokens(message);
+        assert_eq!(tokens.len(), 1, "{message}");
+        assert_eq!(tokens[0].raw, "2147942405", "{message}");
+        assert!(tokens[0].found, "{message}");
+    }
 }
 
 #[test]

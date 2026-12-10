@@ -491,7 +491,12 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
                 if let Some(value) = ASSIGNMENT_VALUE_RE.find(&message[value_start..]) {
                     // An empty assignment can be followed by an unquoted error label.
                     let spelling = value.as_str().trim_start();
-                    if spelling.eq_ignore_ascii_case("errorcode")
+                    let starts_status_field = status_field(spelling)
+                        && message[value_start + value.end()..]
+                            .trim_start()
+                            .starts_with([':', '=']);
+                    if starts_status_field
+                        || spelling.eq_ignore_ascii_case("errorcode")
                         || ERROR_CONTEXT_MARKERS
                             .iter()
                             .any(|label| spelling.eq_ignore_ascii_case(label))
