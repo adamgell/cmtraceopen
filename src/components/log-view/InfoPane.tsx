@@ -3,6 +3,7 @@ import { Badge, Button, tokens } from "@fluentui/react-components";
 import { DismissRegular } from "@fluentui/react-icons";
 import {
   getParserSelectionDisplay,
+  getSelectedLogEntry,
   useLogStore,
 } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
@@ -17,8 +18,9 @@ import { AppWorkloadScriptDetail } from "./AppWorkloadScriptDetail";
 import { fileBaseName } from "../../lib/merge-entries";
 
 export function InfoPane() {
-  const entries = useLogStore((state) => state.entries);
-  const selectedId = useLogStore((state) => state.selectedId);
+  const hasEntries = useLogStore((state) => state.entries.length > 0);
+  const isComparing = useLogStore((state) => state.sourceOpenMode === "diff");
+  const selectedEntry = useLogStore(getSelectedLogEntry);
   const parserSelection = useLogStore((state) => state.parserSelection);
   const logDetailsFontSize = useUiStore((state) => state.logDetailsFontSize);
   const focusedErrorCode = useUiStore((state) => state.focusedErrorCode);
@@ -32,18 +34,14 @@ export function InfoPane() {
   const correlatedEntries = useLogStore((state) => state.correlatedEntries);
   const selectEntry = useLogStore((state) => state.selectEntry);
 
-  const parserDisplay = getParserSelectionDisplay(parserSelection);
+  const parserDisplay = isComparing ? null : getParserSelectionDisplay(parserSelection);
   const detailLineHeight = getLogDetailsLineHeight(logDetailsFontSize);
 
-  const selectedEntry =
-    selectedId !== null
-      ? entries.find((entry) => entry.id === selectedId) ?? null
-      : null;
   const selectedTimestamp = selectedEntry
     ? formatLogEntryTimestamp(selectedEntry)
     : null;
 
-  const errorCodeBanner = focusedErrorCode ? (
+  const errorCodeBanner = !isComparing && focusedErrorCode ? (
     <div
       style={{
         padding: "6px 8px",
@@ -107,6 +105,11 @@ export function InfoPane() {
   ) : null;
 
   if (!selectedEntry) {
+    const emptyMessage = isComparing
+      ? "Select a comparison row to view details"
+      : hasEntries
+        ? "Select a log entry to view details (Arrow keys, Page Up/Down, Home/End supported when list is focused)"
+        : "No log entries loaded";
     return (
       <div
         style={{
@@ -122,9 +125,7 @@ export function InfoPane() {
         }}
       >
         {errorCodeBanner}
-        {entries.length === 0
-          ? "No log entries loaded"
-          : "Select a log entry to view details (Arrow keys, Page Up/Down, Home/End supported when list is focused)"}
+        {emptyMessage}
       </div>
     );
   }
@@ -189,6 +190,7 @@ export function InfoPane() {
         </div>
       )}
       {(() => {
+        if (isComparing) return null;
         const resolved = resolveGuidsInMessage(selectedEntry.message, guidNameMap);
         if (resolved.length === 0) return null;
         return (
@@ -225,7 +227,7 @@ export function InfoPane() {
       })()}
       {selectedEntry.firewall && <FirewallDetails key={`${selectedEntry.filePath}:${selectedEntry.id}`} record={selectedEntry.firewall} />}
       <AppWorkloadScriptDetail message={selectedEntry.message} />
-      {mergedTabState && correlatedEntries.length > 0 && (
+      {!isComparing && mergedTabState && correlatedEntries.length > 0 && (
         <div
           style={{
             marginBottom: "8px",

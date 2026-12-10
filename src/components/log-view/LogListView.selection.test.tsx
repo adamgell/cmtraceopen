@@ -153,6 +153,28 @@ describe("LogListView selection and jump fixtures", () => {
     expect(useLogStore.getState().pendingScrollTarget).toBeNull();
   });
 
+  it("selects the active file row when retired and sibling rows share its line", () => {
+    const active = makeEntry(3, "Active row");
+    useLogStore.setState({
+      sourceOpenMode: "merged",
+      entries: [
+        { ...makeEntry(1, "Retired row"), lineNumber: 30, retiredSource: {
+          path: "C:/Windows/CCM/Logs/AppEnforce.lo_",
+          identity: "retired-test-source",
+        } },
+        { ...makeEntry(2, "Sibling row"), lineNumber: 30, filePath: "C:/Windows/CCM/Logs/Other.log" },
+        active,
+      ],
+    });
+
+    render(<LogListView />);
+    act(() => {
+      useLogStore.getState().setPendingScrollTarget({ filePath: active.filePath, lineNumber: active.lineNumber });
+    });
+
+    expect(useLogStore.getState().selectedId).toBe(active.id);
+  });
+
   it("follows live tail to the last row when not paused", () => {
     render(<LogListView />);
     act(() => {

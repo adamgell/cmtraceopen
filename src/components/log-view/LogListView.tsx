@@ -397,7 +397,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     writeText(text).catch(console.error);
   }, [selectedIds, displayEntries]);
 
-  const { showContextMenu } = useContextMenu();
+  const { showContextMenu } = useContextMenu(!dataSource && isMerged);
 
   const handleErrorCodeClick = useCallback((span: ErrorCodeSpan) => {
     if (!useUiStore.getState().showInfoPane) {
@@ -468,9 +468,11 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     if (openFilePath !== pendingScrollTarget.filePath) return;
 
     const targetLine = pendingScrollTarget.lineNumber;
-    // Find the entry closest to the target line number
-    const targetEntry = displayEntries.find((e) => e.lineNumber >= targetLine)
-      ?? displayEntries[displayEntries.length - 1];
+    const activeRows = isMerged
+      ? displayEntries.filter((entry) => !entry.retiredSource && entry.filePath === pendingScrollTarget.filePath)
+      : displayEntries;
+    const targetEntry = activeRows.find((entry) => entry.lineNumber >= targetLine)
+      ?? activeRows[activeRows.length - 1];
 
     if (targetEntry) {
       selectEntry(targetEntry.id);
@@ -478,7 +480,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
 
     // Clear the pending target
     useLogStore.getState().setPendingScrollTarget(null);
-  }, [pendingScrollTarget, displayEntries, openFilePath, selectEntry]);
+  }, [pendingScrollTarget, displayEntries, openFilePath, isMerged, selectEntry]);
 
   useLayoutEffect(() => {
     updateScrollbarWidth();

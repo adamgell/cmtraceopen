@@ -44,6 +44,7 @@ function amendment(
 
 function payload(overrides: Partial<TailPayload> = {}): TailPayload {
   return {
+    ordinaryWatchEpoch: 1,
     entries: [],
     amendments: [],
     filePath: "/logs/Log_1.log",
@@ -55,6 +56,57 @@ function payload(overrides: Partial<TailPayload> = {}): TailPayload {
 }
 
 describe("parseTailPayload", () => {
+  it.each([undefined, null, 0, -1, 1.5, "1", Number.MAX_SAFE_INTEGER + 1])(
+    "rejects an ordinary watcher epoch of %s",
+    (ordinaryWatchEpoch) => {
+      expect(parseTailPayload({ ...payload(), ordinaryWatchEpoch })).toBeNull();
+    },
+  );
+
+  it("rejects a retired target embedded directly in a live row", () => {
+    expect(parseTailPayload(payload({
+      entries: [entry({ retiredSource: { path: "/logs/explicit-archive.lo_", identity: "fixture" } })],
+      observedThroughLine: 1,
+    }))).toBeNull();
+  });
+
+  it("validates retired rows against their own source and line bound", () => {
+    const value = payload({
+      reset: true,
+      ordinaryTailSequence: 2,
+      replacedIdentity: "0000000000000001:00000000000000000000000000000001",
+      sourceIdentity: "0000000000000001:00000000000000000000000000000002",
+      entries: [entry()],
+      observedThroughLine: 1,
+    });
+    const finalBatch = {
+      entries: [entry({ lineNumber: 3 })],
+      amendments: [amendment()],
+      observedThroughLine: 3,
+      parseErrors: 0,
+      readIncomplete: false,
+    };
+    const receipt = (batch: unknown) => ({
+      ...value, retiredSource: { path: "/logs/explicit-archive.lo_", finalBatch: batch },
+    });
+    expect(parseTailPayload(receipt(finalBatch))).toEqual(receipt(finalBatch));
+    expect(parseTailPayload(receipt({ ...finalBatch, observedThroughLine: 2 }))).toBeNull();
+    expect(parseTailPayload(receipt({
+      ...finalBatch, entries: [entry({ filePath: "/logs/another.log" })],
+    }))).toBeNull();
+  });
+
+  it("rejects competing ordinary and firewall controls", () => {
+    expect(parseTailPayload({ ...firewallPayload(), ordinaryWatchEpoch: 1 })).toBeNull();
+  });
+
+  it.each([-1, 0.5, Number.MAX_SAFE_INTEGER + 1])("rejects an invalid source record number %s", sourceRecordId => {
+    expect(parseTailPayload(payload({
+      entries: [entry({ sourceRecordId })],
+      observedThroughLine: 1,
+    }))).toBeNull();
+  });
+
   it.each([
     {
       name: "entry start line",
