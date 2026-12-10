@@ -141,6 +141,7 @@ export function useContextMenu(fromMergedTab: boolean) {
           text: "Jump to Line\u2026",
           action: () => {
             setTimeout(() => {
+              if (fromMergedTab && !currentMergedRow(useLogStore.getState())) return;
               const input = window.prompt("Jump to line:");
               if (!input) return;
               const targetLine = parseInt(input, 10);

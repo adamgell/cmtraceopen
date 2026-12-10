@@ -208,6 +208,26 @@ describe("useContextMenu", () => {
     }
   });
 
+  it("ignores a pending Jump to Line prompt after the merged tab is replaced", async () => {
+    const active = entry();
+    seedMergedRows([active]);
+    const { result } = renderHook(() => useContextMenu(true));
+    await result.current.showContextMenu(active, { preventDefault: vi.fn() } as unknown as React.MouseEvent);
+    const jump = menuItemNew.mock.calls.find(([item]) => item.id === "jump-to-line")?.[0];
+    expect(jump?.action).toBeTypeOf("function");
+    const prompt = vi.spyOn(window, "prompt").mockReturnValue(String(active.lineNumber));
+    vi.useFakeTimers();
+    try {
+      jump?.action?.();
+      seedMergedRows([{ ...active, message: "Replacement tab" }]);
+      vi.runOnlyPendingTimers();
+      expect(prompt).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      prompt.mockRestore();
+    }
+  });
+
   it("runs copy and include-filter actions for the selected entry", async () => {
     const selectedEntry = entry();
     const { result } = renderHook(() => useContextMenu(false));
