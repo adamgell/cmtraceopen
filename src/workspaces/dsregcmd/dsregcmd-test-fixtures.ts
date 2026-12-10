@@ -164,7 +164,7 @@ export function eventLogAnalysis(): EventLogAnalysis {
     eventId: 1098,
     severity: "Error",
     timestamp: CAPTURED_AT,
-    computer: "PC01",
+    computer: "[host:f264980de1fb7097]",
     message: "PRT refresh failed",
     correlationActivityId: null,
     sourceFile: "live-event-log/Microsoft-Windows-AAD-Operational.evtx",

@@ -44,7 +44,11 @@ it.each([true, false])("reports AAD event errors only with bundle evidence %s", 
 
   if (withBundleEvidence) {
     expect(eventLogAnalysis?.entries).toContainEqual(
-      expect.objectContaining({ channel: "AadOperational", severity: "Error" }),
+      expect.objectContaining({
+        channel: "AadOperational",
+        severity: "Error",
+        computer: expect.stringMatching(/^\[host:[a-f0-9]{16}\]$/),
+      }),
     );
     expect(aadFinding).toMatchObject({
       severity: "Info",
