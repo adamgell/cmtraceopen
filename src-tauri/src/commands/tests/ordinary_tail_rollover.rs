@@ -1,7 +1,9 @@
 use super::TailPayload;
 use crate::fs_identity::{file_identity, FileIdentity};
 use crate::parser::ResolvedParser;
-use crate::watcher::tail::{start_tail_session, TailSession, TailStart, VerifiedRetiredSource};
+use crate::watcher::tail::{
+    start_tail_session, TailReader, TailSession, TailStart, VerifiedRetiredSource,
+};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -169,6 +171,58 @@ fn ordinary_watcher_reports_verified_retired_path_and_replacement_line_one() {
         });
         fs::write(path, serde_json::to_vec_pretty(&trace).unwrap()).unwrap();
     }
+}
+
+#[test]
+fn verified_rollover_preserves_lines_written_between_reads() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("A.log");
+    let retired = dir.path().join("explicit-archive.lo_");
+    let staged = dir.path().join("incoming.tmp");
+    let lines: Vec<_> = CORPUS.lines().collect();
+    write_line(&active, lines[0]);
+    write_line(&staged, lines[2]);
+
+    let original = identity(&active);
+    let mut reader = TailReader::new(active.clone(), 0, ResolvedParser::plain_text(), 0, 1);
+    reader.seed_file_identity(Some(original));
+    let initial = reader.read_new_entries().unwrap();
+    assert_eq!(initial.entries.len(), 1);
+    assert_eq!(initial.entries[0].message, lines[0]);
+
+    // No read occurs between this append and the verified replacement.
+    {
+        let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+        writeln!(file, "{}", lines[1]).unwrap();
+    }
+    fs::rename(&active, &retired).unwrap();
+    fs::rename(&staged, &active).unwrap();
+    assert_eq!(identity(&retired), original);
+    assert_ne!(identity(&active), original);
+
+    let reset = reader.read_new_entries().unwrap();
+    assert!(reset.reset);
+    assert!(reset.retired_source.is_some());
+    let receipt = serde_json::to_value(TailPayload::ordinary(
+        active.to_str().unwrap().to_owned(),
+        1,
+        reset,
+        0,
+    ))
+    .unwrap();
+    assert_eq!(receipt["entries"][0]["message"], lines[2]);
+    assert_eq!(receipt["entries"][0]["lineNumber"], 1);
+    let retired_batch = &receipt["retiredSource"]["finalBatch"];
+    let entries = retired_batch["entries"]
+        .as_array()
+        .expect("the verified reset must carry the unread retired rows");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["message"], lines[1]);
+    assert_eq!(entries[0]["lineNumber"], 2);
+    assert_eq!(retired_batch["observedThroughLine"], 2);
+    assert!(reader.read_new_entries().unwrap().entries.is_empty());
 }
 
 #[test]
