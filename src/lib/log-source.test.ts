@@ -1,4 +1,4 @@
-import { firewallSnapshot } from "../test-utils/firewall";
+import { firewallEntry, firewallPayload, firewallSnapshot } from "../test-utils/firewall";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { deferred } from "../test-utils/deferred";
 import type {
@@ -1132,6 +1132,47 @@ describe("firewall source ownership ingestion", () => {
     for (const source of sources) {
       expect(useLogStore.getState().firewallSources[source.filePath]?.sourceIds[4]).toBe(0);
     }
+  });
+  it("reopens a tailed aggregate Firewall file in source line order", async () => {
+    const source = firewallSnapshot("/synthetic/a.log");
+    const other = firewallSnapshot("/synthetic/b.log");
+    commands.parseFilesBatch.mockResolvedValueOnce([source, other]);
+    await expect(loadFilesAsLogSource([source.filePath, other.filePath])).resolves.toBe(true);
+
+    const state = useLogStore.getState();
+    const untouched = state.entries.find((entry) => entry.filePath === other.filePath);
+    const firewallControl = state.beginFirewallWatch(source.filePath);
+    expect(firewallControl).toBeDefined();
+    state.applyFirewallTail(firewallPayload({
+      filePath: source.filePath,
+      firewallControl,
+      observedThroughLine: 5,
+      firewallCoverage: source.firewallCoverage ?? undefined,
+      entries: [firewallEntry({
+        filePath: source.filePath,
+        id: 1,
+        lineNumber: 5,
+        timestamp: Date.UTC(2042, 3, 5, 6, 7, 9),
+      })],
+    }));
+
+    const aggregate = useLogStore.getState();
+    expect(aggregate.sourceOpenMode).toBe("aggregate-folder");
+    expect(aggregate.entries.map(({ filePath, lineNumber }) => [filePath, lineNumber])).toEqual([
+      [source.filePath, 5],
+      [source.filePath, 4],
+      [other.filePath, 4],
+    ]);
+    expect(aggregate.entries[2]).toBe(untouched);
+
+    await loadSelectedLogFile(source.filePath, { kind: "folder", path: "/synthetic" });
+
+    const reopened = useLogStore.getState();
+    expect(reopened.sourceOpenMode).toBe("single-file");
+    expect(reopened.entries.map(({ lineNumber, id }) => [lineNumber, id])).toEqual([[4, 0], [5, 1]]);
+    expect(reopened.entries[0].timestamp).toBeNull();
+    expect(reopened.totalLines).toBe(5);
+    expect(commands.openLogSourceFile).not.toHaveBeenCalled();
   });
   it("installs independent sessions for folder batch loading", async () => {
     const sources = [firewallSnapshot("/synthetic/a.log"), firewallSnapshot("/synthetic/b.log")];

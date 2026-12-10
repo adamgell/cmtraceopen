@@ -1,5 +1,9 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as tauriCore from "@tauri-apps/api/core";
+import { StrictMode } from "react";
+import type { FilterClause } from "../dialogs/FilterDialog";
+import { deferred } from "../../test-utils/deferred";
 
 const logRenderer = vi.hoisted(() => ({ throws: false }));
 const diffRenderer = vi.hoisted(() => ({ throws: false }));
@@ -49,6 +53,7 @@ vi.mock("@tauri-apps/api/webviewWindow", () => ({
 
 import { AppShell } from "./AppShell";
 import { useLogStore } from "../../stores/log-store";
+import { useFilterStore } from "../../stores/filter-store";
 import { useUiStore } from "../../stores/ui-store";
 import * as logSource from "../../lib/log-source";
 import { useRegistryStore } from "../../stores/registry-store";
@@ -79,9 +84,121 @@ describe("AppShell workspace routing", () => {
       disconnect() {}
     });
     useLogStore.getState().clear();
+    useFilterStore.getState().clearFilter();
     useRegistryStore.getState().clear();
     useUiStore.setState(useUiStore.getInitialState(), true);
     useUiStore.setState({ currentPlatform: "macos" });
+  });
+
+  it("applies an identical set of fresh clauses to the current navigation snapshot", async () => {
+    const invoke = vi.spyOn(tauriCore, "invoke").mockImplementation(async (command) =>
+      command === "apply_filter" ? [7] : undefined
+    );
+    const clauses: FilterClause[] = [{ field: "Message", op: "Contains", value: "Policy" }];
+    useFilterStore.getState().setClauses(clauses);
+    await act(async () => { render(<AppShell />); });
+    expect(useFilterStore.getState().filteredInput?.clauses).toBe(clauses);
+
+    const reapplied = clauses.map((clause) => ({ ...clause }));
+    await act(async () => useFilterStore.getState().setClauses(reapplied));
+
+    expect(useFilterStore.getState().filteredInput?.clauses).toBe(reapplied);
+    expect(invoke.mock.calls.filter(([command]) => command === "apply_filter")).toHaveLength(2);
+  });
+
+  it("releases a pending filter when revisiting a completed source snapshot", async () => {
+    const firstFilter = deferred<number[]>();
+    const otherFilter = deferred<number[]>();
+    const refreshedOtherFilter = deferred<number[]>();
+    const responses = [firstFilter, otherFilter, refreshedOtherFilter];
+    let requests = 0;
+    vi.spyOn(tauriCore, "invoke").mockImplementation((command) => {
+      if (command !== "apply_filter") return Promise.resolve(undefined);
+      const response = responses[requests];
+      if (!response) throw new Error("Unexpected filter request");
+      requests += 1;
+      return response.promise;
+    });
+    const firstEntries = useLogStore.getState().entries;
+    const otherEntries: typeof firstEntries = [];
+    const clauses: FilterClause[] = [{ field: "Message", op: "Contains", value: "Policy" }];
+    useFilterStore.getState().setClauses(clauses);
+
+    await act(async () => { render(<StrictMode><AppShell /></StrictMode>); });
+    expect(requests).toBe(1);
+    await act(async () => firstFilter.resolve([]));
+    const completed = useFilterStore.getState();
+    expect(completed.filteredInput?.entries).toBe(firstEntries);
+
+    await act(async () => useLogStore.getState().setEntries(otherEntries));
+    expect(requests).toBe(2);
+    expect(useFilterStore.getState().isFiltering).toBe(true);
+
+    await act(async () => useLogStore.getState().setEntries(firstEntries));
+    expect(useFilterStore.getState().isFiltering).toBe(false);
+    expect(useFilterStore.getState().filteredInput).toBe(completed.filteredInput);
+    expect(useFilterStore.getState().filteredIds).toBe(completed.filteredIds);
+
+    await act(async () => useLogStore.getState().setEntries(otherEntries));
+    expect(requests).toBe(3);
+
+    await act(async () => otherFilter.resolve([8]));
+    expect(useFilterStore.getState().isFiltering).toBe(true);
+    expect(useFilterStore.getState().filteredInput).toBe(completed.filteredInput);
+    expect(useFilterStore.getState().filteredIds).toBe(completed.filteredIds);
+
+    await act(async () => refreshedOtherFilter.resolve([9]));
+    expect(useFilterStore.getState().isFiltering).toBe(false);
+    expect(useFilterStore.getState().filteredInput?.entries).toBe(otherEntries);
+    expect(useFilterStore.getState().filteredIds).toEqual(new Set([9]));
+  });
+
+  it("clears an unrelated filter error when revisiting a completed source snapshot", async () => {
+    const otherFilter = deferred<number[]>();
+    const responses = [Promise.resolve([7]), otherFilter.promise];
+    let requests = 0;
+    vi.spyOn(tauriCore, "invoke").mockImplementation((command) => {
+      if (command !== "apply_filter") return Promise.resolve(undefined);
+      const response = responses[requests++];
+      if (!response) throw new Error("Unexpected filter request");
+      return response;
+    });
+    const firstEntries = useLogStore.getState().entries;
+    const otherEntries: typeof firstEntries = [];
+    const clauses: FilterClause[] = [{ field: "Message", op: "Contains", value: "Policy" }];
+    useFilterStore.getState().setClauses(clauses);
+
+    await act(async () => { render(<AppShell />); });
+    const completed = useFilterStore.getState();
+    expect(completed.filteredInput?.entries).toBe(firstEntries);
+
+    await act(async () => useLogStore.getState().setEntries(otherEntries));
+    await act(async () => otherFilter.reject(new Error("Other log filter failed")));
+    expect(useFilterStore.getState().filterError).toBe("Other log filter failed");
+    expect(useFilterStore.getState().filterErrorInput?.entries).toBe(otherEntries);
+
+    await act(async () => useLogStore.getState().setEntries(firstEntries));
+    expect(useFilterStore.getState().filteredIds).toBe(completed.filteredIds);
+    expect(useFilterStore.getState().filterError).toBeNull();
+    expect(useFilterStore.getState().filterErrorInput).toBeNull();
+    expect(requests).toBe(2);
+  });
+
+  it("does not restore a filter from an IPC response that settles after Clear", async () => {
+    let finishFilter: (ids: number[]) => void = () => {};
+    const pending = new Promise<number[]>((resolve) => { finishFilter = resolve; });
+    vi.spyOn(tauriCore, "invoke").mockImplementation((command) =>
+      command === "apply_filter" ? pending : Promise.resolve(undefined)
+    );
+    useFilterStore.getState().setClauses([{ field: "Message", op: "Contains", value: "Policy" }]);
+    await act(async () => { render(<AppShell />); });
+    expect(useFilterStore.getState().isFiltering).toBe(true);
+
+    await act(async () => useFilterStore.getState().clearFilter());
+    await act(async () => finishFilter([7]));
+
+    expect(useFilterStore.getState().filteredIds).toBeNull();
+    expect(useFilterStore.getState().filteredInput).toBeNull();
   });
 
   afterEach(() => {
