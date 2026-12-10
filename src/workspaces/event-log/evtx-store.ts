@@ -1986,6 +1986,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         const tailChannels = new Set(
           [...current.tailChannels].filter((name) => name !== channel)
         );
+        const remoteTailSource = current.remoteMachine ? `${current.remoteMachine}/${channel}` : null;
         return {
           records: current.records.filter((record) => record.channel !== channel),
           loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
@@ -1999,10 +2000,12 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           coverageDetails: current.coverageDetails.filter(
             (detail) => !coverageBelongsToChannel(detail.source, channel, current.remoteMachine)
           ),
-          tailCoverageGaps: current.tailCoverageGaps.filter(
-            (gap) => !gap.startsWith(`${channel}:`) &&
-              !coverageBelongsToChannel(gap, channel, current.remoteMachine)
-          ),
+          tailCoverageGaps: current.tailCoverageGaps.filter((gap) => {
+            // Live-tail gaps name a channel, even when its name ends in .evtx.
+            const separator = gap.indexOf(": ");
+            const source = separator === -1 ? gap : gap.slice(0, separator);
+            return source !== channel && source !== remoteTailSource;
+          }),
           tailMode: tailChannels.size > 0 ? current.tailMode : null,
           tailRequestId: tailChannels.size > 0 ? current.tailRequestId : null,
           tailChannels,

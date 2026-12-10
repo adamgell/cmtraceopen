@@ -144,6 +144,39 @@ describe("event-log live operations", () => {
     expect(useEvtxStore.getState().tailCoverageGaps).toEqual(["System: keep gap"]);
   });
 
+  it.each([null, "HOST-A"])("keeps an EVTX-named sibling's live tail coverage when clearing Application on %s", async (remoteMachine) => {
+    const channels = ["Application", "Application.evtx"];
+    useEvtxStore.setState({ remoteMachine, loadedChannels: new Set(channels) });
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = useEvtxStore.getState().tailRequestId!;
+    const emit = listeners.get("evtx-tail-batch")!;
+    for (const [channel, omitted] of [["Application", 9], ["Application.evtx", 18]] as const) {
+      emit({
+        payload: {
+          requestId,
+          channel,
+          sequence: 0,
+          mode: "polling",
+          records: [],
+          coverageGaps: [
+            `${channel}: delivery detail`,
+            `<live tail coverage>: ${omitted} additional live tail diagnostics were coalesced`,
+          ],
+        },
+      });
+    }
+
+    const result = await useEvtxStore.getState().clearChannel("Application", true);
+
+    const { tailChannels, tailCoverageGaps } = useEvtxStore.getState();
+    const siblingSource = remoteMachine ? `${remoteMachine}/Application.evtx` : "Application.evtx";
+    expect(result).toEqual({ status: "cleared" });
+    expect(tailChannels).toEqual(new Set(["Application.evtx"]));
+    expect(tailCoverageGaps).toEqual([
+      "Application.evtx: delivery detail",
+      `${siblingSource}: 18 additional live tail diagnostics were coalesced`,
+    ]);
+  });
 
   it("exposes subscription and polling transitions and stops both channels", async () => {
     const statuses = await useEvtxStore.getState().startLiveTail();

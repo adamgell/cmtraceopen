@@ -1311,6 +1311,14 @@ pub(crate) fn validate_diagnosis_coverage_gaps(
             MAX_DIAGNOSIS_STRING_BYTES,
             &mut total_bytes,
         )?;
+        if let Some(unread_channel) = gap.unread_channel.as_deref() {
+            bounded_diagnosis_string(
+                unread_channel,
+                "coverage unread channel",
+                MAX_DIAGNOSIS_STRING_BYTES,
+                &mut total_bytes,
+            )?;
+        }
         if let Some(provider_message) = gap.provider_message.as_deref() {
             bounded_diagnosis_string(
                 &provider_message.provider,
@@ -2191,6 +2199,39 @@ mod tests {
 
         assert!(error.contains("coverage provider"));
         assert!(error.contains("diagnosis limit"));
+    }
+
+    #[test]
+    fn diagnosis_bounds_unread_channel_identity() {
+        let mut gap = super::super::models::EvtxCoverageGap::new(
+            "Application",
+            super::super::models::EvtxCoverageGapKind::AccessDenied,
+            "access denied",
+        );
+        gap.unread_channel = Some("x".repeat(super::MAX_DIAGNOSIS_STRING_BYTES));
+        super::validate_diagnosis_coverage_gaps(&[gap.clone()])
+            .expect("the exact per-string limit is accepted");
+        gap.unread_channel.as_mut().unwrap().push('x');
+        let error = super::validate_diagnosis_coverage_gaps(&[gap])
+            .expect_err("oversized unread channel identity must be rejected");
+        assert!(error.contains("coverage unread channel"));
+    }
+
+    #[test]
+    fn diagnosis_counts_unread_channels_toward_total_input() {
+        let mut gap = super::super::models::EvtxCoverageGap::new(
+            "Application",
+            super::super::models::EvtxCoverageGapKind::AccessDenied,
+            "access denied",
+        );
+        gap.unread_channel = Some("x".repeat(super::MAX_DIAGNOSIS_STRING_BYTES));
+        let gap_count = super::MAX_DIAGNOSIS_TOTAL_INPUT_BYTES / super::MAX_DIAGNOSIS_STRING_BYTES;
+        let gaps = vec![gap; gap_count];
+        super::validate_diagnosis_coverage_gaps(&gaps[..gap_count - 1])
+            .expect("coverage below the aggregate byte limit is accepted");
+        let error = super::validate_diagnosis_coverage_gaps(&gaps)
+            .expect_err("unread channels must count toward the aggregate byte limit");
+        assert!(error.contains("diagnosis input exceeds"));
     }
 
     #[test]
