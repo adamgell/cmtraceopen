@@ -11,7 +11,7 @@ pub(crate) fn is_code_token_char(c: char) -> bool {
 
 /// Find a whole error-code token in text. Both inputs must already be ASCII-lowercased.
 /// ASCII letters, digits, and underscores continue a token.
-/// Decimal codes include any leading sign and exclude URL authority ports.
+/// Decimal codes include any leading sign and exclude dotted components and URL authority ports.
 pub fn contains_code_token(text_lower: &str, code_lower: &str) -> bool {
     if code_lower.is_empty() {
         return false;
@@ -25,15 +25,26 @@ pub fn contains_code_token(text_lower: &str, code_lower: &str) -> bool {
 
 pub(crate) fn is_code_token_at(text: &str, start: usize, end: usize, numeric: bool) -> bool {
     let prefix = &text[..start];
+    let suffix = &text[end..];
     let before_ok = prefix
         .chars()
         .next_back()
         .is_none_or(|c| !is_code_token_char(c) && (!numeric || !matches!(c, '+' | '-')));
-    let after_ok = text[end..]
-        .chars()
-        .next()
-        .is_none_or(|c| !is_code_token_char(c));
-    before_ok && after_ok && (!numeric || !follows_url_authority(prefix))
+    let after_ok = suffix.chars().next().is_none_or(|c| !is_code_token_char(c));
+    before_ok
+        && after_ok
+        && (!numeric || (!is_dotted_component(prefix, suffix) && !follows_url_authority(prefix)))
+}
+
+fn is_dotted_component(prefix: &str, suffix: &str) -> bool {
+    prefix
+        .strip_suffix('.')
+        .and_then(|before_dot| before_dot.chars().next_back())
+        .is_some_and(is_code_token_char)
+        || suffix
+            .strip_prefix('.')
+            .and_then(|after_dot| after_dot.chars().next())
+            .is_some_and(is_code_token_char)
 }
 
 fn follows_url_authority(prefix: &str) -> bool {
@@ -416,6 +427,18 @@ mod tests {
         assert!(contains_code_token("exit code: -1355", "-1355"));
         assert!(!contains_code_token("exit code:-1355", "1355"));
         assert!(!contains_code_token("exit code:+1355", "1355"));
+    }
+
+    #[test]
+    fn decimal_codes_exclude_dotted_components_and_keep_sentence_punctuation() {
+        for input in [
+            "version 2.1355",
+            "version 1355.2",
+            "https://asset.1355.example/",
+        ] {
+            assert!(!contains_code_token(input, "1355"), "{input}");
+        }
+        assert!(contains_code_token("error:1355. check the domain", "1355"));
     }
 
     #[test]
