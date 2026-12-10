@@ -82,7 +82,7 @@
 
 use crate::intune::apps::windows::common::{
     caseless_equal, find_ignore_case, fold_with_offsets, redact_field_value, redact_text,
-    redact_text_with_spans, FoldedChar,
+    redact_text_with_field_spans, redact_text_with_spans, FoldedChar,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
@@ -110,32 +110,57 @@ const KIND_THUMBPRINT: &str = "thumbprint";
 const KIND_UPN: &str = "upn";
 const KIND_HOST: &str = "host";
 
-/// Shortest *display name* scrubbed out of free text.
+/// Minimum length for unbounded matching and for classifying a display name.
 ///
 /// A tenant display name can be a short ordinary word, and a value that short
 /// cannot be told apart from prose once it sits unlabelled in a sentence.
 /// Scrubbing it would mangle readable evidence without protecting anything the
 /// typed field does not already cover.
 ///
-const MIN_SCRUBBED_LITERAL_BYTES: usize = 6;
+const MIN_UNBOUNDED_LITERAL_BYTES: usize = 6;
 
-/// Shortest *identifier* scrubbed out of free text.
-///
-/// Identifiers are held to the same rule with a lower bar, because a field
-/// holding a domain, tenant id, device id, thumbprint, UPN or host name holds a
-/// value whose shape *is* the identity: a short one is short because the identity
-/// is short, not because it might be prose. Applying the display-name floor to
-/// those left the typed field masked while the narrative naming the same value
-/// kept it verbatim -- one export contradicting itself.
-///
-/// The bar is four bytes because two independent anchors put the boundary between
-/// four and two: a live capture whose on-premises NetBIOS domain is four bytes
-/// published that domain in its status text while its typed field was masked,
-/// and [`tests::a_short_identifier_below_the_identifier_floor_keeps_the_floor`]
-/// requires a two-character value in any field to stay out of the scrub. Values
-/// shorter than this still escape, and that remainder is stated rather than
-/// hidden: nothing here can tell a three-byte domain from a three-letter word.
+/// Shortest typed identifier admitted to the generic scrub. Four- and five-byte
+/// identities require token boundaries. Shorter values can be masked in explicit fields.
 const MIN_SCRUBBED_IDENTIFIER_BYTES: usize = 4;
+
+struct ClassifiedLiteral {
+    canonical: String,
+    token: String,
+    requires_boundary: bool,
+}
+
+impl ClassifiedLiteral {
+    fn next_match(
+        &self,
+        haystack: &str,
+        folded: &[FoldedChar],
+        mut from: usize,
+    ) -> Option<(usize, usize)> {
+        while let Some((start, end)) = find_ignore_case(haystack, &self.canonical, folded, from) {
+            if !self.requires_boundary || on_token_boundary(haystack, start, end) {
+                return Some((start, end));
+            }
+            // The next occurrence can overlap the rejected one.
+            from = start + haystack[start..].chars().next()?.len_utf8();
+        }
+        None
+    }
+}
+
+fn on_token_boundary(haystack: &str, start: usize, end: usize) -> bool {
+    fn continues_identifier(mut neighbors: impl Iterator<Item = char>) -> bool {
+        // A dot joins adjacent identifier components but can also end a sentence.
+        let adjacent = match neighbors.next() {
+            Some('.') => neighbors.next(),
+            character => character,
+        };
+        adjacent
+            .is_some_and(|character| character.is_alphanumeric() || matches!(character, '-' | '_'))
+    }
+
+    !continues_identifier(haystack[..start].chars().rev())
+        && !continues_identifier(haystack[end..].chars())
+}
 
 /// Every identity value this lane classified, paired with the token that
 /// replaces it.
@@ -158,61 +183,52 @@ struct IdentityLiterals {
     /// still cannot cut the longer one in half — but the table is left in the
     /// order it has always held rather than reshuffled for no observable
     /// difference.
-    values: Vec<(String, String)>,
+    values: Vec<ClassifiedLiteral>,
 }
 
 impl IdentityLiterals {
-    /// Classify one identifier: a domain, tenant id, device id, thumbprint,
-    /// UPN or host name.
-    ///
-    /// Held to [`MIN_SCRUBBED_IDENTIFIER_BYTES`] rather than the display-name
-    /// floor: the field states that the value is an identity, so a short value is
-    /// a short identity, but the bar still exists so a two-character value cannot
-    /// rewrite every occurrence of those two characters in the capture.
+    /// Classify an identifier using its original trimmed length. Canonical case
+    /// mapping can expand a spelling past the boundary threshold.
     fn push_identifier(&mut self, value: &str, kind: &str) {
-        if value.trim().len() < MIN_SCRUBBED_IDENTIFIER_BYTES {
-            return;
-        }
-        self.insert(value, kind);
-    }
-
-    /// Classify one display name, which may be a short ordinary word.
-    ///
-    /// Keeps the floor ([`MIN_SCRUBBED_LITERAL_BYTES`]): the field says a value is
-    /// an identity but not that its shape is one.
-    fn push_display_name(&mut self, value: &str, kind: &str) {
-        if value.trim().len() < MIN_SCRUBBED_LITERAL_BYTES {
-            return;
-        }
-        self.insert(value, kind);
-    }
-
-    /// Record one classified value, unless the table already represents it.
-    fn insert(&mut self, value: &str, kind: &str) {
         let literal = value.trim();
-        if literal.is_empty() {
+        if literal.len() < MIN_SCRUBBED_IDENTIFIER_BYTES {
             return;
         }
+        self.insert(literal, kind, literal.len() < MIN_UNBOUNDED_LITERAL_BYTES);
+    }
 
-        // The table is keyed by, holds, and mints from the canonical form, so a
-        // second spelling of an identity already classified cannot reach a
-        // second token.
+    /// Classify a display name, which may be a short ordinary word.
+    fn push_display_name(&mut self, value: &str, kind: &str) {
+        let literal = value.trim();
+        if literal.len() < MIN_UNBOUNDED_LITERAL_BYTES {
+            return;
+        }
+        self.insert(literal, kind, false);
+    }
+
+    /// Preserve the first token and the more conservative rule for equal spellings.
+    fn insert(&mut self, literal: &str, kind: &str, requires_boundary: bool) {
         let canonical = canonical_identity(literal);
-        if self
+        if let Some(classified) = self
             .values
-            .iter()
-            .any(|(classified, _)| caseless_equal(classified, &canonical))
+            .iter_mut()
+            .find(|classified| caseless_equal(&classified.canonical, &canonical))
         {
+            classified.requires_boundary |= requires_boundary;
             return;
         }
 
-        self.values.push((canonical, identity_token(literal, kind)));
+        self.values.push(ClassifiedLiteral {
+            canonical,
+            token: identity_token(literal, kind),
+            requires_boundary,
+        });
         self.values.sort_by(|left, right| {
             right
-                .0
+                .canonical
                 .len()
-                .cmp(&left.0.len())
-                .then_with(|| left.0.cmp(&right.0))
+                .cmp(&left.canonical.len())
+                .then_with(|| left.canonical.cmp(&right.canonical))
         });
     }
 
@@ -223,8 +239,8 @@ impl IdentityLiterals {
         let canonical = canonical_identity(value);
         self.values
             .iter()
-            .find(|(classified, _)| caseless_equal(classified, &canonical))
-            .map(|(_, token)| token.as_str())
+            .find(|classified| caseless_equal(&classified.canonical, &canonical))
+            .map(|classified| classified.token.as_str())
     }
 
     /// Replace every occurrence of a classified literal, whatever its case.
@@ -268,15 +284,15 @@ impl IdentityLiterals {
         cursor: usize,
     ) -> Option<(usize, usize, &'a str)> {
         let mut best: Option<(usize, usize, &'a str)> = None;
-        for (literal, token) in &self.values {
-            let Some((start, end)) = find_ignore_case(haystack, literal, folded, cursor) else {
+        for literal in &self.values {
+            let Some((start, end)) = literal.next_match(haystack, folded, cursor) else {
                 continue;
             };
             let replaces = best.is_none_or(|(best_start, best_end, _)| {
                 start < best_start || (start == best_start && end > best_end)
             });
             if replaces {
-                best = Some((start, end, token.as_str()));
+                best = Some((start, end, literal.token.as_str()));
             }
         }
         best
@@ -408,10 +424,22 @@ pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisRes
 /// read it back from a bundle, so masking where it is *stored* would change what
 /// they conclude rather than what they publish.
 pub fn redacted_status_text(input: &str) -> String {
-    Projection {
-        literals: capture_literals(input),
-    }
-    .text(input)
+    let literals = capture_literals(input);
+    let mut offset = 0;
+    let short_domains = input.split_inclusive('\n').filter_map(|line| {
+        let line_start = offset;
+        offset += line.len();
+        // Mask each explicit short field, including occurrences superseded in the facts.
+        let range = super::parser::status_domain_name_range(line)
+            .filter(|range| range.len() < MIN_UNBOUNDED_LITERAL_BYTES)?;
+        let value = &line[range.clone()];
+        let token = literals
+            .token_for(value)
+            .map_or_else(|| identity_token(value, KIND_TENANT), str::to_owned);
+        Some((line_start + range.start..line_start + range.end, token))
+    });
+    redact_text_with_field_spans(input, short_domains)
+        .map_source_text(|source| literals.scrub(source))
 }
 
 impl Projection {
@@ -1168,7 +1196,7 @@ mod tests {
     #[test]
     fn a_span_with_uppercase_hex_is_not_a_token() {
         let mut literals = IdentityLiterals::default();
-        literals.push_identifier("dead", KIND_HOST);
+        literals.push_identifier("deadbeef", KIND_HOST);
 
         let scrubbed = literals.scrub("seen at [host:DEADBEEFDEADBEEF] here");
 
@@ -1185,12 +1213,12 @@ mod tests {
     #[test]
     fn a_span_the_grammar_would_not_mint_is_scrubbed() {
         let mut literals = IdentityLiterals::default();
-        literals.push_identifier("dead", KIND_HOST);
+        literals.push_identifier("deadbeef", KIND_HOST);
 
         let scrubbed = literals.scrub("seen at [_:deadbeefdeadbeef] here");
 
         assert!(
-            !scrubbed.contains("dead"),
+            !scrubbed.contains("deadbeef"),
             "a spelling the grammar would not mint is not a token: {scrubbed}"
         );
     }

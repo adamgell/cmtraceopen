@@ -31,6 +31,7 @@ use cmtraceopen_parser::dsregcmd::{
     analyze_text, analyze_text_with_evidence, redacted_status_text, DsregcmdActiveEvidence,
     DsregcmdBundleEvidence, DsregcmdConnectivityResult, DsregcmdScpQueryResult,
 };
+use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
 use cmtraceopen_parser::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogAnalysisSource, EventLogChannel, EventLogEntry, EventLogSeverity,
 };
@@ -251,6 +252,73 @@ fn a_short_value_does_not_scrub_unrelated_narrative() {
     assert!(
         projected.contains("ad"),
         "a two-character value was scrubbed out of the capture: {projected:?}"
+    );
+}
+
+#[test]
+fn short_typed_domains_scrub_only_bounded_status_mentions() {
+    for (domain, ordinary_word) in [("PORT", "support"), ("CACHE", "cacheable")] {
+        let variant = domain.to_ascii_lowercase();
+        let token = redact_field_value("tenant", &variant);
+        let continuations = format!(
+            "{ordinary_word}, {domain}2, {domain}-02, {domain}_02, {domain}.local and peer.{domain}"
+        );
+        let capture = format!(
+            " DomainName : {domain}\r\n Server Message : {continuations} ({variant}), {variant}\\fixture-account for {variant}. Next: {variant}.\r\n"
+        );
+        let expected = format!(
+            " DomainName : {token}\r\n Server Message : {continuations} ({token}), {token}\\fixture-account for {token}. Next: {token}.\r\n"
+        );
+        assert_eq!(redacted_status_text(&capture), expected);
+    }
+}
+
+#[test]
+fn below_floor_domains_are_redacted_only_in_the_explicit_status_field() {
+    for domain in ["ZX", "QZX"] {
+        let token = redact_field_value("tenant", &domain.to_ascii_lowercase());
+        let capture =
+            format!(" DomainName : {domain}\n Server Message : discovery failed for {domain}\n");
+        let expected =
+            format!(" DomainName : {token}\n Server Message : discovery failed for {domain}\n");
+        assert_eq!(redacted_status_text(&capture), expected);
+    }
+}
+
+#[test]
+fn short_domain_boundaries_survive_case_folding_and_deduplication() {
+    let token = redact_field_value("tenant", "i\u{307}abc");
+    let input = " TenantName : i\u{307}abc\n DomainName : İABC\n \
+                 Server Message : éİABCx then (İABC)\n";
+    let expected = format!(
+        " TenantName : {token}\n DomainName : {token}\n Server Message : éİABCx then ({token})\n"
+    );
+    assert_eq!(redacted_status_text(input), expected);
+}
+
+#[test]
+fn short_domain_fields_preserve_physical_lines_and_missing_values() {
+    let display_name = redact_field_value("tenant", "domainname");
+    let domain = redact_field_value("tenant", "zx");
+    let input = " TenantName : DomainName\r\n DomainName = ZX  \r\n";
+    assert_eq!(
+        redacted_status_text(input),
+        format!(" TenantName : {display_name}\r\n {display_name} = {domain}  \r\n")
+    );
+
+    let missing = " DomainName :\r\n Server Message : proof row\r\n DomainName : n/a\r\n";
+    assert_eq!(redacted_status_text(missing), missing);
+
+    let after_blank_tenant = redacted_status_text(" TenantId :\r\n DomainName : ZX\r\n");
+    assert!(after_blank_tenant.contains(&domain));
+    assert!(!after_blank_tenant.contains("ZX"));
+
+    let earlier = redact_field_value("tenant", "port");
+    let later = redact_field_value("tenant", "cache");
+    let repeated = " DomainName : PORT\n DomainName : CACHE\n DomainName : n/a\n";
+    assert_eq!(
+        redacted_status_text(repeated),
+        format!(" DomainName : {earlier}\n DomainName : {later}\n DomainName : n/a\n")
     );
 }
 

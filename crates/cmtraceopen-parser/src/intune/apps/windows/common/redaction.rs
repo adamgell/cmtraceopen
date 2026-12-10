@@ -45,6 +45,7 @@ pub(crate) struct RedactedText {
 }
 
 impl RedactedText {
+    #[cfg(test)]
     fn source(value: &str) -> Self {
         Self {
             text: value.to_owned(),
@@ -1064,10 +1065,29 @@ pub fn redact_text(value: &str) -> String {
 }
 
 pub(crate) fn redact_text_with_spans(value: &str) -> RedactedText {
+    redact_text_with_field_spans(value, std::iter::empty())
+}
+
+/// Apply the shared grammar with preclassified field replacements. Ranges are
+/// ordered and disjoint byte spans in the original input.
+pub(crate) fn redact_text_with_field_spans(
+    value: &str,
+    replacements: impl Iterator<Item = (std::ops::Range<usize>, String)>,
+) -> RedactedText {
     if value.len() > MAX_REDACTION_INPUT_BYTES {
         return RedactedText::generated(REMOVED_OVERSIZE);
     }
-    let masked = RedactedText::source(value).replace_all(secret_token_re(), |source, caps| {
+
+    let mut source = RedactedText::default();
+    let mut cursor = 0;
+    for (range, token) in replacements {
+        source.text.push_str(&value[cursor..range.start]);
+        source.push_generated(&token);
+        cursor = range.end;
+    }
+    source.text.push_str(&value[cursor..]);
+
+    let masked = source.replace_all(secret_token_re(), |source, caps| {
         let matched = caps
             .get(0)
             .expect("secret token capture includes the full match");
