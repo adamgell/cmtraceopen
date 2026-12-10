@@ -5,6 +5,102 @@ use super::codes::{error_code_outcome, ErrorCode, ErrorCodeOutcome, ERROR_CODES}
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
+pub(crate) fn is_code_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Find a whole error-code token in text. Both inputs must already be ASCII-lowercased.
+/// ASCII letters, digits, and underscores continue a token.
+/// Decimal codes include any leading sign and exclude dotted components and URL authority ports.
+pub fn contains_code_token(text_lower: &str, code_lower: &str) -> bool {
+    if code_lower.is_empty() {
+        return false;
+    }
+    let digits = code_lower.strip_prefix(['+', '-']).unwrap_or(code_lower);
+    let decimal = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+    text_lower
+        .match_indices(code_lower)
+        .any(|(start, code)| is_code_token_at(text_lower, start, start + code.len(), decimal))
+}
+
+pub(crate) fn is_code_token_at(text: &str, start: usize, end: usize, numeric: bool) -> bool {
+    let prefix = &text[..start];
+    let suffix = &text[end..];
+    let before_ok = prefix
+        .chars()
+        .next_back()
+        .is_none_or(|c| !is_code_token_char(c) && (!numeric || !matches!(c, '+' | '-')));
+    let after_ok = suffix.chars().next().is_none_or(|c| !is_code_token_char(c));
+    before_ok
+        && after_ok
+        && (!numeric || (!is_dotted_component(prefix, suffix) && !follows_url_authority(prefix)))
+}
+
+fn is_dotted_component(prefix: &str, suffix: &str) -> bool {
+    prefix
+        .strip_suffix('.')
+        .and_then(|before_dot| before_dot.chars().next_back())
+        .is_some_and(is_code_token_char)
+        || suffix
+            .strip_prefix('.')
+            .and_then(|after_dot| after_dot.chars().next())
+            .is_some_and(is_code_token_char)
+}
+
+fn follows_url_authority(prefix: &str) -> bool {
+    let Some(before_port) = prefix.strip_suffix(':') else {
+        return false;
+    };
+    before_port
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+        .next()
+        .and_then(|token| token.rsplit_once("://"))
+        .filter(|(_, authority)| {
+            let leading_end = before_port.len() - authority.len() - "://".len();
+            !authority.contains(['/', '?', '#'])
+                && !closes_url_wrapper(&before_port[..leading_end], authority)
+        })
+        .and_then(|(_, authority)| authority.rsplit('@').next())
+        .is_some_and(|host| {
+            !host.is_empty()
+                && ((host.starts_with('[') && host.ends_with(']'))
+                    || host
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || ".-_%~!$&'()*+,;=".contains(c)))
+        })
+}
+
+fn closes_url_wrapper(leading: &str, authority: &str) -> bool {
+    // Parentheses inside a registered name can balance without closing the log wrapper.
+    let mut depth = 1;
+    for character in authority.bytes() {
+        match character {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    // An earlier closed wrapper is unrelated to the nearest URL.
+                    let mut closed = 0;
+                    return leading.bytes().rev().any(|character| match character {
+                        b')' => {
+                            closed += 1;
+                            false
+                        }
+                        b'(' if closed == 0 => true,
+                        b'(' => {
+                            closed -= 1;
+                            false
+                        }
+                        _ => false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Pre-built HashMap from error code values to their ErrorCode entries.
 /// Provides O(1) lookup instead of linear scan over the array.
 fn code_map() -> &'static HashMap<u32, &'static ErrorCode> {
@@ -324,6 +420,113 @@ pub fn search_error_codes(query: &str) -> Vec<ErrorSearchResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_code_tokens_keep_their_sign() {
+        assert!(contains_code_token("exit code:1355", "1355"));
+        assert!(contains_code_token("exit code: -1355", "-1355"));
+        assert!(!contains_code_token("exit code:-1355", "1355"));
+        assert!(!contains_code_token("exit code:+1355", "1355"));
+    }
+
+    #[test]
+    fn decimal_codes_exclude_dotted_components_and_keep_sentence_punctuation() {
+        for input in [
+            "version 2.1355",
+            "version 1355.2",
+            "https://asset.1355.example/",
+        ] {
+            assert!(!contains_code_token(input, "1355"), "{input}");
+        }
+        assert!(contains_code_token("error:1355. check the domain", "1355"));
+    }
+
+    #[test]
+    fn decimal_code_tokens_ignore_url_ports() {
+        assert!(!contains_code_token("https://mdm.example:1355/", "1355"));
+        assert!(!contains_code_token("https://[2001:db8::1]:1355", "1355"));
+        assert!(!contains_code_token("(https://mdm.example:1355/)", "1355"));
+        assert!(!contains_code_token(
+            "https://mdm(edge).example:1355/",
+            "1355"
+        ));
+        assert!(!contains_code_token(
+            "https://user;tag@mdm.example:1355/",
+            "1355"
+        ));
+        assert!(contains_code_token(
+            "https://mdm.example:1355/, exit code:1355",
+            "1355"
+        ));
+        assert!(contains_code_token(
+            "(https://mdm.example)error:1355",
+            "1355"
+        ));
+    }
+
+    #[test]
+    fn decimal_code_tokens_use_the_nearest_url_authority() {
+        assert!(!contains_code_token(
+            "https://first.example/,https://mdm.example:1355/",
+            "1355"
+        ));
+    }
+
+    #[test]
+    fn decimal_code_tokens_ignore_ports_on_registered_names_with_sub_delimiters() {
+        assert!(!contains_code_token(
+            "https://mdm!edge.example:1355/",
+            "1355"
+        ));
+    }
+
+    #[test]
+    fn nearest_url_defines_its_own_parenthetical_boundary() {
+        assert!(!contains_code_token(
+            "(https://first.example/),https://mdm(edge).example:1355/",
+            "1355"
+        ));
+        assert!(!contains_code_token(
+            "(https://mdm(edge).example:1355/)",
+            "1355"
+        ));
+    }
+
+    #[test]
+    fn labelled_urls_do_not_hide_following_decimal_errors() {
+        assert!(contains_code_token(
+            "(url=https://mdm.example),error:1355",
+            "1355"
+        ));
+        assert!(!contains_code_token(
+            "(endpoint_name=https://mdm(edge).example:1355/)",
+            "1355"
+        ));
+    }
+
+    #[test]
+    fn prose_wrapped_urls_do_not_hide_following_decimal_errors() {
+        assert!(contains_code_token(
+            "(see https://mdm.example)error:1355",
+            "1355"
+        ));
+    }
+
+    #[test]
+    fn ports_keep_their_host_parentheses() {
+        assert!(!contains_code_token(
+            "(see https://mdm(edge).example:1355/)",
+            "1355"
+        ));
+        assert!(!contains_code_token(
+            "https://mdm)edge.example:1355/",
+            "1355"
+        ));
+        assert!(!contains_code_token(
+            "(https://first.example/),https://mdm)edge.example:1355/",
+            "1355"
+        ));
+    }
 
     #[test]
     fn test_lookup_hex_prefix() {

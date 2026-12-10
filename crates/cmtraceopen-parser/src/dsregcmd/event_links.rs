@@ -9,17 +9,14 @@
 //!
 //! [`link_event_log_entries`] writes an `ErrorCodeMatch` correlation link for
 //! every error or warning entry whose message cites one of those codes, on a
-//! token boundary. The Intune path (`correlate_diagnostics`) uses a plain
-//! substring test, under which `0x8018000` would match inside `0x80180001`;
-//! this path does not.
+//! token boundary shared with Intune error-code correlation.
 
 use std::collections::HashSet;
-
-use super::derive::contains_code_token;
 
 use crate::dsregcmd::models::DsregcmdAnalysisResult;
 #[cfg(test)]
 use crate::dsregcmd::models::DsregcmdFacts;
+use crate::error_db::lookup::contains_code_token;
 use crate::intune::apps::windows::ime::models::{EventLogCorrelationKind, EventLogCorrelationLink};
 
 /// Replace the event-log analysis's correlation links with the analyzer's own:
@@ -553,12 +550,7 @@ mod tests {
                 "has_code misses field {index}"
             );
             let matched = matched_has_code(&facts, &["0xdeadbeef", "0x1"]);
-            assert_eq!(
-                matched.fired,
-                vec!["0xdeadbeef"],
-                "matched_has_code misses field {index}"
-            );
-            assert_eq!(matched.recorded, vec!["0xdeadbeef"], "field {index}");
+            assert_eq!(matched, vec!["0xdeadbeef"], "field {index}");
         }
         let empty = DsregcmdFacts::default();
         assert!(!has_code(&empty, "0xdeadbeef"));
@@ -591,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn substring_only_hit_fires_but_records_nothing_and_links_nothing() {
+    fn substring_only_hit_does_not_fire_or_link() {
         let sample = r#"
  AzureAdJoined : NO
  DomainJoined : YES
@@ -603,17 +595,15 @@ mod tests {
             entry(1, EventLogSeverity::Error, "status 0x801c03f21"),
         ]);
         let result = run(sample, Some(events));
-        let diagnostic = result
+        assert!(!result
             .diagnostics
             .iter()
-            .find(|d| d.id == "entra-sync-pending")
-            .expect("firing is the substring test, unchanged");
-        assert!(diagnostic.related_error_codes.is_empty());
+            .any(|d| d.id == "entra-sync-pending"));
         assert!(linked_ids(&result).is_empty());
     }
 
     #[test]
-    fn every_code_keyed_rule_fires_on_a_suffixed_code_but_records_nothing() {
+    fn code_keyed_rules_ignore_suffixed_codes() {
         for (rule_id, line, expected) in CODE_KEYED_RULES {
             let mut suffixed = line.to_string();
             for code in *expected {
@@ -623,16 +613,103 @@ mod tests {
                 "\n AzureAdJoined : NO\n DomainJoined : YES\n AzureAdPrt : NO\n {suffixed}\n"
             );
             let result = run(&sample, None);
-            let diagnostic = result
-                .diagnostics
-                .iter()
-                .find(|d| d.id == *rule_id)
-                .unwrap_or_else(|| panic!("{rule_id} must still fire for '{suffixed}'"));
             assert!(
-                diagnostic.related_error_codes.is_empty(),
-                "{rule_id}: '{suffixed}' recorded {:?}",
-                diagnostic.related_error_codes
+                !result.diagnostics.iter().any(|d| d.id == *rule_id),
+                "{rule_id} fired for '{suffixed}'"
             );
         }
+    }
+
+    #[test]
+    fn aadsts_rules_distinguish_exact_codes_from_prefixes() {
+        for (code, rule_id) in [
+            ("AADSTS50155", "aadsts50155"),
+            ("AADSTS50034", "aadsts50034"),
+            ("AADSTS90002", "tenant-uuid-not-found"),
+        ] {
+            for (message, should_fire) in [(format!("({code})"), true), (format!("{code}0"), false)]
+            {
+                let sample = format!(
+                    "\n AzureAdJoined : NO\n DomainJoined : YES\n AzureAdPrt : NO\n Server Message : {message}\n"
+                );
+                assert_eq!(
+                    run(&sample, None)
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.id == rule_id),
+                    should_fire,
+                    "{rule_id} for '{message}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aadsts_diagnostic_cites_the_field_with_the_exact_code() {
+        for (code, rule_id) in [
+            ("AADSTS50155", "aadsts50155"),
+            ("AADSTS50034", "aadsts50034"),
+            ("AADSTS90002", "tenant-uuid-not-found"),
+        ] {
+            let sample = format!(
+                "\n AzureAdJoined : NO\n DomainJoined : YES\n AzureAdPrt : NO\n Server Message : {code}0\n Attempt Status : {code}\n"
+            );
+            let result = run(&sample, None);
+            let diagnostic = result.diagnostics.iter().find(|d| d.id == rule_id).unwrap();
+            assert!(
+                diagnostic
+                    .evidence
+                    .contains(&format!("Attempt Status: {code}")),
+                "{rule_id} failed to cite its exact code: {:?}",
+                diagnostic.evidence
+            );
+            assert!(
+                !diagnostic
+                    .evidence
+                    .iter()
+                    .any(|item| item.contains(&format!("{code}0"))),
+                "{rule_id} cited the wrong code: {:?}",
+                diagnostic.evidence
+            );
+        }
+    }
+
+    #[test]
+    fn win32_replication_rule_rejects_underscore_adjacent_codes() {
+        for token in ["[_1312]", "0x0520_"] {
+            let sample = format!(
+                "\n AzureAdJoined : NO\n DomainJoined : YES\n AzureAdPrt : NO\n Server ErrorCode : {token}\n"
+            );
+            let result = run(&sample, None);
+            assert!(
+                !result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.id == "ad-replication-issue"),
+                "an underscore adjacent to '{token}' must keep it inside the larger token"
+            );
+        }
+    }
+
+    #[test]
+    fn win32_replication_rule_rejects_url_ports_in_error_text() {
+        let sample = "\n AzureAdJoined : NO\n DomainJoined : YES\n \
+            Server Message : Connection failed at https://mdm.example:1355/\n";
+        let result = run(sample, None);
+        assert!(!result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.id == "ad-replication-issue"));
+    }
+
+    #[test]
+    fn win32_replication_rule_rejects_signed_decimal_as_positive_evidence() {
+        let sample = "\n AzureAdJoined : NO\n DomainJoined : YES\n \
+            Server ErrorCode : -1355\n";
+        let result = run(sample, None);
+        assert!(!result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.id == "ad-replication-issue"));
     }
 }

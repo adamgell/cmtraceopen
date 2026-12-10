@@ -6,8 +6,11 @@
 //! source-specific evidence that produced a conclusion.
 
 use crate::error_db::lookup::{detect_error_code_spans, lookup_error_code, ErrorLookupResult};
-use crate::intune::apps::windows::common::redact_text;
+use crate::intune::apps::windows::common::{
+    blank_redaction_tokens, is_redaction_token, redact_text, redact_text_parts, split_leading_token,
+};
 use crate::intune::apps::windows::ime::models::{EventLogChannel, EventLogEntry, EventLogSeverity};
+use crate::intune::common::identity::guid_re;
 use crate::intune::enrollment::windows::esp::{
     EspDiagnosticFinding, EspEvidenceRef, EspFindingConfidence, EspFindingSeverity,
 };
@@ -19,7 +22,9 @@ use crate::sccm::{SccmConfidence, SccmEvidenceRef, SccmFinding, SccmFindingClass
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 fn redact_labeled_value(label: &str, value: &str) -> String {
@@ -380,7 +385,169 @@ fn error_token_re() -> &'static Regex {
     &CELL
 }
 
-fn utf16_slice(value: &str, start: usize, end: usize) -> Option<&str> {
+// Identity labels in rendered event data, including the native correlation aliases.
+const CORRELATION_ID_NAMES: &[&str] = &[
+    "activityid",
+    "correlationid",
+    "transactionid",
+    "relatedactivityid",
+    "parentactivityid",
+    "sessionid",
+    "session",
+    "correlationactivityid",
+    "deviceid",
+    "aaddeviceid",
+    "manageddeviceid",
+    "userid",
+    "usersid",
+    "accountsid",
+    "enrollmentid",
+    "tenantid",
+    "aadtenantid",
+    "requestid",
+];
+const ERROR_CONTEXT_MARKERS: [&str; 6] =
+    ["error", "hresult", "code", "status", "failed", "failure"];
+
+fn is_correlation_id_name(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    CORRELATION_ID_NAMES.contains(&normalized.as_str())
+}
+
+fn xml_element_text_len(text: &str, element: &str) -> Option<usize> {
+    let mut remaining = text;
+    loop {
+        let markup = &remaining[remaining.find('<')?..];
+        if let Some(cdata) = markup.strip_prefix("<![CDATA[") {
+            remaining = &cdata[cdata.find("]]>")? + 3..];
+            continue;
+        }
+        let closing = markup.strip_prefix("</")?.strip_prefix(element)?;
+        let length = text.len() - markup.len();
+        return (length > 0 && closing.trim_start().starts_with('>')).then_some(length);
+    }
+}
+
+fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
+    static FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        let spaced_names = CORRELATION_ID_NAMES
+            .iter()
+            .map(|name| {
+                name.chars()
+                    .map(|ch| ch.to_string())
+                    .collect::<Vec<_>>()
+                    .join(r"[\t\x20_.-]*")
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        // Recognize complete known labels without consuming prose before an inline assignment.
+        Regex::new(&format!(
+            r#"(?ix)
+                (?P<cdata><!\[(?-i:CDATA)\[(?s:.*?)(?:\]\]>|\z))
+                | <(?P<element>(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*))
+                    (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
+                | (?:^|[;\r\n])[\t\x20]*(?P<delimited>{spaced_names})[\t\x20]*[:=]
+                | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>[a-z_][a-z0-9_.-]*))[\t\x20]*[:=]
+            "#,
+        ))
+        .expect("diagnosis field boundary regex")
+    });
+    static ATTRIBUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?ix)\s+(?:[a-z_][a-z0-9_.-]*:)?([a-z_][a-z0-9_.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#,
+        )
+        .expect("diagnosis XML attribute regex")
+    });
+    static ASSIGNMENT_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?ix)\A[\t\x20]*(?:"[^"\r\n]*"|'[^'\r\n]*'|\{[+-]?[a-z0-9_-]+\}|[+-]?[a-z0-9_-]+)"#,
+        )
+        .expect("diagnosis identifier assignment value regex")
+    });
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for captures in FIELD_RE.captures_iter(message) {
+        let field = captures.get(0).expect("field match");
+        // Consume CDATA as one field so even an unterminated section is scanned
+        // only once for embedded markup.
+        if captures.name("cdata").is_some()
+            || ranges.last().is_some_and(|range| field.start() < range.end)
+        {
+            continue;
+        }
+        let value_start = field.end();
+        if captures.name("assignment").is_some() && message[..field.start()].ends_with(['.', '-']) {
+            continue;
+        }
+        if let Some(assignment) = captures
+            .name("assignment")
+            .or_else(|| captures.name("quoted"))
+            .or_else(|| captures.name("delimited"))
+        {
+            if is_correlation_id_name(assignment.as_str()) {
+                if let Some(value) = ASSIGNMENT_VALUE_RE.find(&message[value_start..]) {
+                    // An empty assignment can be followed by an unquoted error label.
+                    let spelling = value.as_str().trim_start();
+                    let starts_status_field = status_field(spelling)
+                        && message[value_start + value.end()..]
+                            .trim_start()
+                            .starts_with([':', '=']);
+                    if starts_status_field
+                        || spelling.eq_ignore_ascii_case("errorcode")
+                        || ERROR_CONTEXT_MARKERS
+                            .iter()
+                            .any(|label| spelling.eq_ignore_ascii_case(label))
+                    {
+                        continue;
+                    }
+                    ranges.push(value_start..value_start + value.end());
+                }
+            }
+            continue;
+        }
+
+        let tag = captures.name("tag").expect("XML tag match").as_str();
+        let mut named_identity = None;
+        if let Some(attributes) = captures.name("attributes") {
+            for attribute in ATTRIBUTE_RE.captures_iter(attributes.as_str()) {
+                let name = &attribute[1];
+                let value = attribute
+                    .get(2)
+                    .or_else(|| attribute.get(3))
+                    .expect("attribute value");
+                if name.eq_ignore_ascii_case("name") {
+                    named_identity.get_or_insert_with(|| is_correlation_id_name(value.as_str()));
+                } else if is_correlation_id_name(name) && !value.is_empty() {
+                    ranges
+                        .push(attributes.start() + value.start()..attributes.start() + value.end());
+                }
+            }
+        }
+        let identity_element = named_identity.unwrap_or_else(|| is_correlation_id_name(tag));
+        if identity_element && !field.as_str().ends_with("/>") {
+            let after_tag = &message[value_start..];
+            let value_length =
+                xml_element_text_len(after_tag, &captures["element"]).or_else(|| {
+                    // Truncated markup can only claim its first value, leaving neighboring fields searchable.
+                    let content = after_tag.trim_start();
+                    let value = content.strip_prefix("<![CDATA[").unwrap_or(content);
+                    ASSIGNMENT_VALUE_RE
+                        .find(value)
+                        .map(|matched| after_tag.len() - value.len() + matched.end())
+                });
+            if let Some(length) = value_length {
+                ranges.push(value_start..value_start + length);
+            }
+        }
+    }
+    ranges
+}
+
+/// Return the byte offset and raw slice of a span reported in UTF-16 units.
+fn utf16_slice(value: &str, start: usize, end: usize) -> Option<(usize, &str)> {
     if start >= end {
         return None;
     }
@@ -392,7 +559,7 @@ fn utf16_slice(value: &str, start: usize, end: usize) -> Option<&str> {
         }
         units += character.len_utf16();
         if units == end {
-            return start_byte.map(|begin| &value[begin..byte + character.len_utf8()]);
+            return start_byte.map(|begin| (begin, &value[begin..byte + character.len_utf8()]));
         }
     }
     None
@@ -410,7 +577,7 @@ fn has_error_context(message: &str, start: usize, end: usize) -> bool {
         .get(context_start..context_end)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    ["error", "hresult", "code", "status", "failed", "failure"]
+    ERROR_CONTEXT_MARKERS
         .iter()
         .any(|marker| context.contains(marker))
 }
@@ -418,19 +585,48 @@ fn has_error_context(message: &str, start: usize, end: usize) -> bool {
 /// Enrich every plausible error token in a message. Known spans are consulted first through the
 /// shared detector; the wider token scan then keeps unknown and malformed forms lossless too.
 pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
+    let guids = guid_re()
+        .find_iter(message)
+        .map(|matched| matched.range())
+        .collect::<Vec<_>>();
+    let identifiers = [guids, correlation_id_ranges(message)];
+    let overlaps_identifier = |start, end| {
+        identifiers.iter().any(|ranges| {
+            let index = ranges.partition_point(|range| range.end <= start);
+            ranges.get(index).is_some_and(|range| range.start < end)
+        })
+    };
+    let token_input = blank_redaction_tokens(message);
+    let message = token_input.as_ref();
+    // Exclude identifier text from context without moving byte offsets. Keep the
+    // scanner input separate so the shared detector's UTF-16 spans stay valid.
+    let context = if identifiers.iter().any(|ranges| !ranges.is_empty()) {
+        let mut bytes = message.as_bytes().to_vec();
+        for range in identifiers.iter().flatten() {
+            bytes[range.clone()].fill(b' ');
+        }
+        Cow::Owned(String::from_utf8(bytes).expect("identifier ranges are complete UTF-8 spans"))
+    } else {
+        Cow::Borrowed(message)
+    };
     let mut candidates = detect_error_code_spans(message)
         .into_iter()
         .filter_map(|span| {
-            utf16_slice(message, span.start, span.end).map(|raw| (span.start, raw.to_string()))
+            let (start, raw) = utf16_slice(message, span.start, span.end)?;
+            (!overlaps_identifier(start, start + raw.len())).then(|| (start, raw.to_string()))
         })
         .collect::<Vec<_>>();
     candidates.extend(error_token_re().find_iter(message).filter_map(|matched| {
+        // The token regex can include a sign just before a GUID's first group.
+        if overlaps_identifier(matched.start(), matched.end()) {
+            return None;
+        }
         let raw = matched.as_str();
         let explicit = raw.starts_with("0x")
             || raw.starts_with("0X")
             || raw.starts_with('+')
             || raw.starts_with('-');
-        (explicit || has_error_context(message, matched.start(), matched.end()))
+        (explicit || has_error_context(&context, matched.start(), matched.end()))
             .then(|| (matched.start(), raw.to_string()))
     }));
     candidates.sort_by_key(|(start, _)| *start);
@@ -853,12 +1049,69 @@ fn event_fallback_identity(entry: &EventLogEntry, event_data: &[String], raw_xml
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+fn split_event_data_field(field: &str) -> Option<(&str, &str)> {
+    field.split_once(['=', ':'])
+}
+
+fn blank_rendered_correlation_fields<'a>(
+    message: &'a str,
+    fields: &BTreeMap<&str, Vec<&str>>,
+) -> Cow<'a, str> {
+    if fields.is_empty() {
+        return Cow::Borrowed(message);
+    }
+
+    let mut masked = String::new();
+    let mut copied_until = 0;
+    let field_starts = std::iter::once(0).chain(
+        message
+            .match_indices([';', '\r', '\n'])
+            .map(|(index, _)| index + 1),
+    );
+    for start in field_starts {
+        if start < copied_until {
+            continue;
+        }
+        let tail = &message[start..];
+        let Some(separator) = tail.find([':', ';', '\r', '\n']) else {
+            break;
+        };
+        if tail.as_bytes()[separator] != b':' {
+            continue;
+        }
+        let Some(values) = fields.get(tail[..separator].trim()) else {
+            continue;
+        };
+        // Match the complete structured value before looking for the next
+        // field, since the native fallback can render separators in a value.
+        let value = tail[separator + 1..].trim_start_matches([' ', '\t']);
+        let end = values
+            .iter()
+            .filter_map(|&known| {
+                let rest = value.strip_prefix(known)?.trim_start_matches([' ', '\t']);
+                (rest.is_empty() || rest.starts_with([';', '\r', '\n']))
+                    .then_some(message.len() - value.len() + known.len())
+            })
+            .max();
+        if let Some(end) = end {
+            masked.push_str(&message[copied_until..start]);
+            masked.extend(std::iter::repeat_n(' ', end - start));
+            copied_until = end;
+        }
+    }
+    if copied_until == 0 {
+        return Cow::Borrowed(message);
+    }
+    masked.push_str(&message[copied_until..]);
+    Cow::Owned(masked)
+}
+
 fn event_data_pairs(event_data: &[String], raw_xml: &str) -> Vec<(String, String)> {
     let mut pairs = event_data
         .iter()
         .filter_map(|field| {
             let field = field.trim();
-            let (name, value) = field.split_once('=').or_else(|| field.split_once(':'))?;
+            let (name, value) = split_event_data_field(field)?;
             let name = name.trim();
             let value = value.trim();
             (!name.is_empty()).then(|| (name.to_string(), value.to_string()))
@@ -1494,11 +1747,24 @@ fn adapt_event_entry_for_family(
     });
     let evidence_id = evidence.stable_id();
     let mut diagnostic_text = entry.message.clone();
+    let mut token_fields = Vec::with_capacity(event_data.len());
+    let mut correlation_fields = BTreeMap::<_, Vec<_>>::new();
     for value in event_data {
         diagnostic_text.push(' ');
         diagnostic_text.push_str(value);
+        if let Some((name, value)) =
+            split_event_data_field(value).filter(|(name, _)| is_correlation_id_name(name))
+        {
+            correlation_fields
+                .entry(name.trim())
+                .or_default()
+                .push(value.trim());
+            continue;
+        }
+        token_fields.push(value.as_str());
     }
-    let mut token_text = redact_text(&diagnostic_text);
+    let message = blank_rendered_correlation_fields(&entry.message, &correlation_fields);
+    let mut token_text = redact_text_parts(&message, &token_fields);
     if !raw_xml.is_empty() {
         token_text.push(' ');
         token_text.push_str(&redact_diagnostic_xml(raw_xml));
@@ -1980,23 +2246,50 @@ pub struct DiagnosisSummary {
     pub overview: DiagnosisOverview,
 }
 
-fn redact_identifier(value: &str, machines: &BTreeMap<String, String>) -> String {
+struct MachineReplacements<'a> {
+    by_value: &'a BTreeMap<String, String>,
+    ordered: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> MachineReplacements<'a> {
+    fn new(by_value: &'a BTreeMap<String, String>) -> Self {
+        let mut ordered: Vec<_> = by_value
+            .iter()
+            .filter(|(machine, replacement)| machine != replacement)
+            .map(|(machine, replacement)| (machine.as_str(), replacement.as_str()))
+            .collect();
+        ordered.sort_unstable_by(|(left, _), (right, _)| {
+            right.len().cmp(&left.len()).then_with(|| left.cmp(right))
+        });
+        Self { by_value, ordered }
+    }
+}
+
+fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
     let mut redacted = redact_diagnostic_xml(value);
-    let mut ordered = machines.iter().collect::<Vec<_>>();
-    ordered.sort_by(|left, right| {
-        right
-            .0
-            .len()
-            .cmp(&left.0.len())
-            .then_with(|| left.0.cmp(right.0))
-    });
-    for (machine, replacement) in ordered {
-        redacted = redacted.replace(machine, replacement);
+    for &(machine, replacement) in &machines.ordered {
+        if !redacted.contains(machine) {
+            continue;
+        }
+
+        // Rescan after each replacement to protect tokens emitted earlier in this pass.
+        let mut projected = String::with_capacity(redacted.len());
+        let mut copied_until = 0;
+        for (start, _) in redacted.match_indices('[') {
+            let Some((token, _)) = split_leading_token(&redacted[start..]) else {
+                continue;
+            };
+            projected.push_str(&redacted[copied_until..start].replace(machine, replacement));
+            projected.push_str(token);
+            copied_until = start + token.len();
+        }
+        projected.push_str(&redacted[copied_until..].replace(machine, replacement));
+        redacted = projected;
     }
     redacted
 }
 
-fn redact_evidence(reference: &mut EvidenceRef, machines: &BTreeMap<String, String>) {
+fn redact_evidence(reference: &mut EvidenceRef, machines: &MachineReplacements<'_>) {
     match reference {
         EvidenceRef::Intune(value) => {
             value.source_artifact_id = redact_identifier(&value.source_artifact_id, machines);
@@ -2028,6 +2321,7 @@ fn redact_evidence(reference: &mut EvidenceRef, machines: &BTreeMap<String, Stri
                 .map(|value| redact_identifier(value, machines));
             value.machine = value.machine.as_deref().map(|machine| {
                 machines
+                    .by_value
                     .get(machine)
                     .cloned()
                     .unwrap_or_else(|| redact_labeled_value("ComputerName", machine))
@@ -2050,12 +2344,16 @@ fn collect_machines_from_evidence(
 ) {
     if let EvidenceRef::Event(value) = reference {
         if let Some(machine) = value.machine.as_deref() {
-            let (label, value) = machine.split_once('=').unwrap_or(("ComputerName", machine));
+            let labeled = machine.split_once('=');
+            if labeled.is_none() && machines.contains_key(machine) {
+                return;
+            }
+            let (label, value) = labeled.unwrap_or(("ComputerName", machine));
             let replacement = redact_labeled_value(label, value);
             machines
                 .entry(machine.to_owned())
                 .or_insert_with(|| replacement.clone());
-            if machine.contains('=') && !value.is_empty() {
+            if labeled.is_some() && !value.is_empty() {
                 let prefix = format!("{label}=");
                 let value_replacement = replacement
                     .strip_prefix(&prefix)
@@ -2087,7 +2385,7 @@ fn collect_machines_from_finding(
     }
 }
 
-fn redact_coverage_gap(gap: &mut CoverageGap, machines: &BTreeMap<String, String>) {
+fn redact_coverage_gap(gap: &mut CoverageGap, machines: &MachineReplacements<'_>) {
     gap.id = redact_identifier(&gap.id, machines);
     gap.source = redact_identifier(&gap.source, machines);
     gap.detail = redact_identifier(&gap.detail, machines);
@@ -2096,7 +2394,7 @@ fn redact_coverage_gap(gap: &mut CoverageGap, machines: &BTreeMap<String, String
     }
 }
 
-fn redact_finding(finding: &mut DiagnosisFinding, machines: &BTreeMap<String, String>) {
+fn redact_finding(finding: &mut DiagnosisFinding, machines: &MachineReplacements<'_>) {
     finding.finding_id = redact_identifier(&finding.finding_id, machines);
     finding.title = redact_identifier(&finding.title, machines);
     finding.summary = redact_identifier(&finding.summary, machines);
@@ -2113,12 +2411,18 @@ fn redact_finding(finding: &mut DiagnosisFinding, machines: &BTreeMap<String, St
     }
 }
 
-fn redact_error_token(token: &mut ErrorToken, machines: &BTreeMap<String, String>) {
+fn redact_error_token(token: &mut ErrorToken, machines: &MachineReplacements<'_>) {
     token.raw = redact_identifier(&token.raw, machines);
-    token.hex = token
-        .hex
-        .as_deref()
-        .map(|value| redact_identifier(value, machines));
+    if let Some(hex) = &mut token.hex {
+        // Preserve the lookup's canonical code only when it matches the parsed number.
+        let canonical = token
+            .decimal
+            .and_then(|decimal| i32::try_from(decimal).ok())
+            .is_some_and(|decimal| *hex == format!("0x{:08X}", decimal as u32));
+        if token.malformed || !canonical {
+            *hex = redact_identifier(hex, machines);
+        }
+    }
     token.description = token
         .description
         .as_deref()
@@ -2129,7 +2433,7 @@ fn redact_error_token(token: &mut ErrorToken, machines: &BTreeMap<String, String
         .map(|value| redact_identifier(value, machines));
 }
 
-fn redact_correlation(edge: &mut CorrelationEdge, machines: &BTreeMap<String, String>) {
+fn redact_correlation(edge: &mut CorrelationEdge, machines: &MachineReplacements<'_>) {
     edge.left = redact_identifier(&edge.left, machines);
     edge.right = edge
         .right
@@ -2142,7 +2446,6 @@ fn redact_correlation(edge: &mut CorrelationEdge, machines: &BTreeMap<String, St
         .collect();
     for evidence in &mut edge.evidence {
         evidence.origin_id = redact_identifier(&evidence.origin_id, machines);
-        evidence.field = redact_identifier(&evidence.field, machines);
         let field_label = match evidence.field.to_ascii_lowercase().as_str() {
             "deviceid" => Some("DeviceId"),
             "userid" => Some("UserId"),
@@ -2154,6 +2457,7 @@ fn redact_correlation(edge: &mut CorrelationEdge, machines: &BTreeMap<String, St
             "userprincipalname" => Some("UserPrincipalName"),
             _ => None,
         };
+        evidence.field = redact_identifier(&evidence.field, machines);
         let value = redact_identifier(&evidence.value, machines);
         evidence.value = field_label
             .map(|label| redact_labeled_value(label, &value))
@@ -2167,25 +2471,38 @@ fn redact_correlation(edge: &mut CorrelationEdge, machines: &BTreeMap<String, St
 /// identity conclusions remain lossless. Only strings in the returned
 /// presentation graph are redacted, including derived identifiers, so source
 /// paths and identity-bearing text cannot bypass the UI boundary.
-pub fn redacted_display_projection(mut summary: DiagnosisSummary) -> DiagnosisSummary {
-    let mut machines = BTreeMap::new();
+pub fn redacted_display_projection(summary: DiagnosisSummary) -> DiagnosisSummary {
+    redacted_display_projection_with(summary, |_| {})
+}
+
+/// Projects a diagnosis display after the caller removes rows from the response.
+///
+/// Collects structured machine replacements from the original summary before
+/// `retain_rows` removes rows, then redacts the retained rows.
+pub fn redacted_display_projection_with(
+    mut summary: DiagnosisSummary,
+    retain_rows: impl FnOnce(&mut DiagnosisSummary),
+) -> DiagnosisSummary {
+    let mut machine_values = BTreeMap::new();
     for evidence in &summary.evidence {
-        collect_machines_from_evidence(evidence, &mut machines);
+        collect_machines_from_evidence(evidence, &mut machine_values);
     }
     for gap in &summary.coverage_gaps {
-        collect_machines_from_gap(gap, &mut machines);
+        collect_machines_from_gap(gap, &mut machine_values);
     }
     for finding in &summary.findings {
-        collect_machines_from_finding(finding, &mut machines);
+        collect_machines_from_finding(finding, &mut machine_values);
     }
     for event in &summary.events {
         for evidence in &event.evidence {
-            collect_machines_from_evidence(evidence, &mut machines);
+            collect_machines_from_evidence(evidence, &mut machine_values);
         }
         for finding in &event.findings {
-            collect_machines_from_finding(finding, &mut machines);
+            collect_machines_from_finding(finding, &mut machine_values);
         }
     }
+    retain_rows(&mut summary);
+    let machines = MachineReplacements::new(&machine_values);
 
     for finding in &mut summary.findings {
         redact_finding(finding, &machines);
@@ -2210,9 +2527,26 @@ pub fn redacted_display_projection(mut summary: DiagnosisSummary) -> DiagnosisSu
             redact_error_token(token, &machines);
         }
     }
-    summary.overview.outcome = redact_identifier(&summary.overview.outcome, &machines);
     summary.overview.headline = redact_identifier(&summary.overview.headline, &machines);
     summary
+}
+
+/// Clip already projected diagnosis text at a UTF-8 boundary without splitting a replacement.
+pub fn diagnosis_display_text_prefix(value: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(value.len());
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(start) = value[..end].rfind('[') {
+        if let Some(closing) = value[start..].find(']') {
+            let marker_end = start + closing + 1;
+            let marker = &value[start..marker_end];
+            if end < marker_end && (marker == "[redacted]" || is_redaction_token(marker)) {
+                end = start;
+            }
+        }
+    }
+    &value[..end]
 }
 
 fn normalize_correlation(mut edge: CorrelationEdge) -> CorrelationEdge {
@@ -2378,6 +2712,7 @@ mod tests {
         machines.insert("HOST".to_string(), "<redacted>".to_string());
         machines.insert("HOST-01".to_string(), "<redacted>".to_string());
 
+        let machines = super::MachineReplacements::new(&machines);
         assert_eq!(super::redact_identifier("HOST-01", &machines), "<redacted>");
     }
 
@@ -2475,6 +2810,21 @@ mod tests {
         assert!(serialized.contains("Enrollment failed"), "{serialized}");
         assert_eq!(redacted.overview, super::DiagnosisOverview::default());
     }
+    // Synthetic structured evidence uses the source coordinates of the neighboring projection test.
+    fn display_projection_machine_fixture(machine: &str) -> super::EvidenceRef {
+        super::EvidenceRef::Event(super::EventEvidenceRef {
+            source: "Live/Application".into(),
+            provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider".into(),
+            event_id: 404,
+            record_id: 17,
+            record_id_text: None,
+            fallback_identity: None,
+            machine: Some(machine.into()),
+            channel: Some("DeviceManagement-Enterprise-Diagnostics-Provider/Admin".into()),
+            activity_id: None,
+        })
+    }
+
     #[test]
     fn display_projection_redacts_field_labeled_correlation_values() {
         let summary = super::DiagnosisSummary {
@@ -2493,9 +2843,114 @@ mod tests {
             ..Default::default()
         };
 
-        let redacted = super::redacted_display_projection(summary);
+        let redacted = super::redacted_display_projection(summary.clone());
         let serialized = serde_json::to_string(&redacted).expect("diagnosis serializes");
         assert!(!serialized.contains("device-secret-guid"), "{serialized}");
+
+        let summary = super::DiagnosisSummary {
+            evidence: vec![display_projection_machine_fixture("deviceId")],
+            ..summary
+        };
+        let redacted = super::redacted_display_projection_with(summary, |summary| {
+            summary.evidence.clear();
+        });
+        assert!(redacted.evidence.is_empty());
+        let evidence = &redacted.correlations[0].evidence[0];
+        assert_eq!(
+            evidence.field,
+            super::redact_labeled_value("ComputerName", "deviceId")
+        );
+        let serialized = serde_json::to_string(&redacted).expect("diagnosis serializes");
+        assert!(
+            !serialized.contains("device-secret-guid"),
+            "the original field label must govern redaction after its display string changes"
+        );
+        assert_eq!(
+            evidence.value,
+            super::redact_labeled_value("DeviceId", "device-secret-guid")
+        );
+    }
+
+    #[test]
+    fn display_projection_preserves_outcome_when_omitted_machine_matches() {
+        let mut summary = super::DiagnosisSummary {
+            evidence: vec![display_projection_machine_fixture("noFindings")],
+            ..Default::default()
+        };
+        summary.overview.headline = "Enrollment failed on noFindings.".into();
+
+        let redacted = super::redacted_display_projection_with(summary, |summary| {
+            summary.evidence.clear();
+        });
+        assert!(redacted.evidence.is_empty());
+        let token = super::redact_labeled_value("ComputerName", "noFindings");
+        assert_eq!(
+            redacted.overview.headline,
+            format!("Enrollment failed on {token}.")
+        );
+        assert_eq!(redacted.overview.outcome, "noFindings");
+    }
+
+    #[test]
+    fn display_projection_preserves_host_tokens_when_omitted_machine_matches() {
+        let existing = super::redact_labeled_value("ComputerName", "FIXTURE-A");
+        let emitted = super::redact_labeled_value("ComputerName", "FIXTURE-B");
+        let labeled = super::redact_labeled_value("ComputerName", "FIXTURE-C");
+        let short = super::redact_labeled_value("ComputerName", "host");
+        let mut summary = super::DiagnosisSummary {
+            evidence: vec![
+                display_projection_machine_fixture("host"),
+                display_projection_machine_fixture("FIXTURE-B"),
+            ],
+            ..Default::default()
+        };
+        summary.overview.headline =
+            format!("Compare {existing} with FIXTURE-B on host.\nComputerName=FIXTURE-C");
+
+        let projected = super::redacted_display_projection_with(summary, |summary| {
+            summary.evidence.clear();
+        });
+
+        assert!(projected.evidence.is_empty());
+        assert_eq!(
+            projected.overview.headline,
+            format!("Compare {existing} with {emitted} on {short}.\nComputerName={labeled}")
+        );
+    }
+
+    #[test]
+    fn display_projection_preserves_only_verified_canonical_error_hex() {
+        let machine = "0x80070005";
+        let parsed = super::ErrorToken::from_raw("-2147024891");
+        assert_eq!(parsed.hex.as_deref(), Some(machine));
+        let mut inconsistent = super::ErrorToken::from_raw("2");
+        assert_ne!(inconsistent.hex.as_deref(), Some(machine));
+        inconsistent.hex = Some(machine.into());
+        let mut summary = super::DiagnosisSummary {
+            evidence: vec![display_projection_machine_fixture(machine)],
+            events: vec![super::EventDiagnosis {
+                evidence: Vec::new(),
+                family: super::EventFamily::MdmEnrollment,
+                findings: Vec::new(),
+                error_tokens: vec![parsed, inconsistent],
+            }],
+            ..Default::default()
+        };
+        summary.overview.headline = format!("Enrollment failed on {machine}.");
+        let projected = super::redacted_display_projection_with(summary, |summary| {
+            summary.evidence.clear();
+        });
+
+        let masked = super::redact_labeled_value("ComputerName", machine);
+        assert!(projected.evidence.is_empty());
+        assert_eq!(
+            projected.overview.headline,
+            format!("Enrollment failed on {masked}.")
+        );
+        let tokens = &projected.events[0].error_tokens;
+        assert_eq!(tokens[0].raw, "-2147024891");
+        assert_eq!(tokens[0].hex.as_deref(), Some(machine));
+        assert_eq!(tokens[1].hex.as_deref(), Some(masked.as_str()));
     }
 
     #[test]

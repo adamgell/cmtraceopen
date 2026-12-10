@@ -328,6 +328,74 @@ fn error_tokens_are_lossless_for_known_unknown_malformed_signed_and_hex_inputs()
 }
 
 #[test]
+fn empty_correlation_assignment_does_not_consume_the_next_line() {
+    let tokens = enrich_error_tokens("ActivityID=\nSession ID=-2147024891; ErrorCode=0x80070005");
+    assert_eq!(
+        tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect::<Vec<_>>(),
+        ["0x80070005"]
+    );
+}
+
+#[test]
+fn colon_delimited_event_data_keeps_correlation_ids_out_of_error_tokens() {
+    let event = adapt_event_entry_with_data(
+        event_entry("Enrollment completed"),
+        &[
+            "Session ID: -2147024891".into(),
+            "Parent Activity ID: flag=0x80070490".into(),
+            "ErrorCode: 0x80070005".into(),
+        ],
+    );
+    assert_eq!(
+        event
+            .error_tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect::<Vec<_>>(),
+        ["0x80070005"]
+    );
+}
+
+#[test]
+fn event_data_fallback_summary_keeps_correlation_ids_out_of_error_tokens() {
+    for value in ["flag=0x80070490", "flag=0x80070490; note"] {
+        let event = adapt_event_entry_with_data(
+            event_entry(&format!(
+                "Parent Activity ID: {value}; ErrorCode: 0x80070005"
+            )),
+            &[
+                format!("Parent Activity ID={value}"),
+                "ErrorCode=0x80070005".into(),
+            ],
+        );
+        assert_eq!(
+            event
+                .error_tokens
+                .iter()
+                .map(|token| token.raw.as_str())
+                .collect::<Vec<_>>(),
+            ["0x80070005"]
+        );
+    }
+
+    let event = adapt_event_entry_with_data(
+        event_entry("Session: HRESULT=0x80070005"),
+        &["Session=12345678".into()],
+    );
+    assert_eq!(
+        event
+            .error_tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect::<Vec<_>>(),
+        ["0x80070005"]
+    );
+}
+
+#[test]
 fn bare_numeric_tokens_require_local_error_context() {
     let tokens =
         enrich_error_tokens("No error was reported. Policy version 20260818 applied deadbeef");
@@ -641,6 +709,58 @@ fn unsupported_event_family_with_failed_status_and_success_language_is_neutral()
 }
 
 #[test]
+fn security_message_preserves_status_from_separate_event_data() {
+    // Account and status from Microsoft's rendered event and XML example.
+    // https://learn.microsoft.com/windows/security/threat-protection/auditing/event-4625
+    let mut entry = event_entry("Account Name:\tAuditor");
+    entry.channel = EventLogChannel::Other("Security".into());
+    entry.channel_display = "Security".into();
+    entry.provider = "Microsoft-Windows-Security-Auditing".into();
+    entry.event_id = 4625;
+    let diagnosis = adapt_event_entry_with_data(entry, &["Status=0xc0000234".into()]);
+
+    let tokens: Vec<_> = diagnosis
+        .error_tokens
+        .iter()
+        .map(|token| token.raw.as_str())
+        .collect();
+    assert_eq!(tokens, ["0xc0000234"]);
+}
+
+#[test]
+fn error_token_enrichment_skips_only_complete_redaction_tokens() {
+    let tokens = enrich_error_tokens(concat!(
+        "Status 🧪 [[account:f8f6c6187b559895]] known [error:0x80070005] ",
+        "unknown 0xDEADBEEF malformed 0xZZZZ signed -2147024891"
+    ));
+    let raw: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(raw, ["0x80070005", "0xDEADBEEF", "0xZZZZ", "-2147024891"]);
+}
+
+#[test]
+fn event_data_keeps_the_message_context_for_bare_error_codes() {
+    let diagnosis = adapt_event_entry_with_data(event_entry("Error status"), &["20260818".into()]);
+
+    assert!(diagnosis
+        .error_tokens
+        .iter()
+        .any(|token| token.raw == "20260818"));
+}
+
+#[test]
+fn event_data_keeps_sensitive_field_masking_across_the_message_boundary() {
+    let diagnosis = adapt_event_entry_with_data(
+        event_entry("CredentialData:"),
+        &["Payload=0xDEADBEEF".into()],
+    );
+
+    assert!(diagnosis
+        .error_tokens
+        .iter()
+        .all(|token| token.raw != "0xDEADBEEF"));
+}
+
+#[test]
 fn diagnosis_projection_masks_code_shaped_secrets_from_event_data_and_xml() {
     let mut entry = event_entry("Enrollment completed");
     entry.severity = EventLogSeverity::Information;
@@ -661,4 +781,111 @@ fn diagnosis_projection_masks_code_shaped_secrets_from_event_data_and_xml() {
     assert!(!serialized.contains("0xBADC0DE"), "{serialized}");
     assert!(!serialized.contains("0xBADCAFE1"), "{serialized}");
     assert!(serialized.contains("0x80070005"), "{serialized}");
+}
+
+#[test]
+fn diagnosis_does_not_enrich_digit_runs_in_guid_values() {
+    let event = adapt_event_entry_with_data_and_raw_xml(
+        event_entry("Operation failed with trace 80070005-1234-4000-8000-123456789012"),
+        &[],
+        r#"<Event><System><Correlation ActivityID="{95d13546-0001-4000-8000-000000000001}" /></System></Event>"#,
+    );
+
+    assert!(event.error_tokens.is_empty(), "{:?}", event.error_tokens);
+    let diagnosis = summarize_cross_source(vec![event], Vec::new(), Vec::new());
+    assert_eq!(diagnosis.overview.error_token_event_count, 0);
+}
+
+#[test]
+fn diagnosis_keeps_error_codes_beside_code_shaped_identifier_fields() {
+    let event = adapt_event_entry_with_data_and_raw_xml(
+        event_entry("Operation failed for ActivityId=666666; SessionId= ErrorCode=0x80070005; SessionId=\nstatus -2147024891; HRESULT DEADBEEF"),
+        &["SessionId=87654321".into()],
+        concat!(
+            r#"<Event><System><Correlation RelatedActivityID="0x80070002" /></System>"#,
+            r#"<EventData><Data Name="SessionID">98765432</Data>"#,
+            r#"<Data Name="ErrorCode">0xZZZZ</Data></EventData></Event>"#,
+        ),
+    );
+    let codes: Vec<_> = event
+        .error_tokens
+        .iter()
+        .map(|token| token.raw.as_str())
+        .collect();
+    assert_eq!(codes, ["0x80070005", "-2147024891", "DEADBEEF", "0xZZZZ"]);
+}
+
+#[test]
+fn colon_terminated_session_id_is_excluded_from_error_tokens() {
+    let tokens =
+        enrich_error_tokens("Operation failed for SessionId=0x80070002: ErrorCode=0x80070005");
+    let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(codes, ["0x80070005"]);
+}
+
+#[test]
+fn colon_terminated_decimal_session_id_is_excluded_from_error_tokens() {
+    let tokens =
+        enrich_error_tokens("Operation failed for SessionId=87654321: ErrorCode=0x80070005");
+    let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(codes, ["0x80070005"]);
+}
+
+#[test]
+fn colon_terminated_quoted_session_id_is_excluded_from_error_tokens() {
+    let tokens =
+        enrich_error_tokens(r#"Operation failed for SessionId="0x80070002": ErrorCode=0x80070005"#);
+    let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(codes, ["0x80070005"]);
+}
+
+#[test]
+fn error_code_label_after_empty_session_id_still_provides_context() {
+    let tokens = enrich_error_tokens("SessionId= ErrorCode: DEADBEEF");
+    let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(codes, ["DEADBEEF"]);
+}
+
+#[test]
+fn hresult_label_after_empty_session_id_still_provides_context() {
+    let tokens = enrich_error_tokens("SessionId= HRESULT DEADBEEF");
+    let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(codes, ["DEADBEEF"]);
+}
+
+#[test]
+fn period_after_empty_session_id_ends_error_context() {
+    let tokens = enrich_error_tokens("Operation failed for SessionId= . 12345");
+    assert!(tokens.is_empty(), "{tokens:?}");
+}
+
+#[test]
+fn period_after_session_id_ends_error_context() {
+    let tokens = enrich_error_tokens(
+        "Operation failed with ErrorCode=0x80070005 for SessionId=87654321. Policy version DEADBEEF",
+    );
+    let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(codes, ["0x80070005"]);
+}
+
+#[test]
+fn request_and_correlation_activity_ids_are_not_error_tokens() {
+    let tokens = enrich_error_tokens(
+        "RequestId=0x80070490; CorrelationActivityId=-2147024891; ErrorCode=0x80070005",
+    );
+    let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(codes, ["0x80070005"]);
+}
+
+#[test]
+fn quoted_identity_text_cannot_qualify_a_neighboring_number() {
+    let tokens = enrich_error_tokens(r#"SessionId="error" 12345"#);
+    assert!(tokens.is_empty(), "{tokens:?}");
+}
+
+#[test]
+fn a_period_inside_a_quoted_identifier_keeps_the_outer_error_context() {
+    let tokens = enrich_error_tokens(r#"Error status SessionId="part.1" DEADBEEF"#);
+    let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(codes, ["DEADBEEF"]);
 }

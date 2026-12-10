@@ -1346,6 +1346,8 @@ extern "system" {
 
 #[cfg(test)]
 mod tests {
+    mod dsregcmd_lab;
+
     /// #760: a write that cannot succeed must report it, not return a bundle.
     #[cfg(target_os = "windows")]
     #[test]
