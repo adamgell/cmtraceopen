@@ -1073,6 +1073,13 @@ fn split_event_data_field(field: &str) -> Option<(&str, &str)> {
     field.split_once(['=', ':'])
 }
 
+fn is_event_account_field(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "account name" | "account domain" | "network account name" | "network account domain"
+    )
+}
+
 /// Display one value in the native EventData fallback summary.
 pub fn event_data_summary_value(value: &str) -> Cow<'_, str> {
     if value.chars().nth(80).is_none() {
@@ -1257,7 +1264,15 @@ fn nonzero_error_token(tokens: &[ErrorToken]) -> bool {
 fn event_data_detail(pairs: &[(String, String)]) -> String {
     pairs
         .iter()
-        .map(|(name, value)| format!("{name}={value}"))
+        .map(|(name, value)| {
+            if is_event_account_field(name) && !matches!(value.as_str(), "" | "-") {
+                let masked =
+                    crate::intune::apps::windows::common::redact_field_value("account", value);
+                format!("{name}={masked}")
+            } else {
+                format!("{name}={value}")
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1693,7 +1708,8 @@ fn mask_sensitive_xml(value: &str) -> String {
         "Access_Token|Token|Secret|ClientSecret|Client_Secret|Credential|",
         "Credentials|CredentialData|Authorization|AADTenantId|TenantId|DeviceId|",
         "HardwareHash|UserName|UserId|UserPrincipalName|RunAsUser|RunAsAccount|",
-        "ComputerName|MachineName|HostName|DeviceName|RemoteHost"
+        "ComputerName|MachineName|HostName|DeviceName|RemoteHost|SubjectDomainName|",
+        r"(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain)"
     );
     static SENSITIVE_ELEMENT_SELF_CLOSING_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
@@ -1784,11 +1800,13 @@ fn adapt_event_entry_for_family(
     let mut token_fields = Vec::with_capacity(event_data.len());
     let mut correlation_fields = BTreeMap::<_, Vec<_>>::new();
     for value in event_data {
+        let field = split_event_data_field(value);
+        if field.is_some_and(|(name, _)| is_event_account_field(name)) {
+            continue;
+        }
         diagnostic_text.push(' ');
         diagnostic_text.push_str(value);
-        if let Some((name, value)) =
-            split_event_data_field(value).filter(|(name, _)| is_correlation_id_name(name))
-        {
+        if let Some((name, value)) = field.filter(|(name, _)| is_correlation_id_name(name)) {
             let values = correlation_fields.entry(name.trim()).or_default();
             values.push(Cow::Borrowed(value));
             if let Cow::Owned(short) = event_data_summary_value(value) {
@@ -2293,7 +2311,11 @@ impl<'a> MachineReplacements<'a> {
 }
 
 fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
-    let mut redacted = redact_text(&mask_sensitive_xml(value));
+    let mut redacted = if value.contains("<![CDATA[") {
+        redact_diagnostic_xml(value)
+    } else {
+        redact_text(&mask_sensitive_xml(value))
+    };
     if redacted == crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER {
         return redacted;
     }

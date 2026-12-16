@@ -5,7 +5,7 @@ use crate::intune::apps::windows::ime::models::IntuneDiagnosticSeverity;
 use jiff::Timestamp;
 
 use super::derive::{
-    aggregated_error_text, contains_text, contains_win32_code, derive_facts, equals_text,
+    add_error_phrase_evidence, contains_text, contains_win32_code, derive_facts, equals_text,
     error_code_evidence, error_fields, field_cites_code, is_failure, is_failure_text, is_missing,
     issue, push_test_failure, render_bool, render_optional, render_phase_code_evidence,
 };
@@ -52,7 +52,6 @@ fn build_diagnostics(
     derived: &super::models::DsregcmdDerived,
 ) -> Vec<DsregcmdDiagnosticInsight> {
     let mut diagnostics = Vec::new();
-    let aggregated_errors = aggregated_error_text(facts);
 
     if facts.join_state.azure_ad_joined == Some(false) {
         diagnostics.push(issue(
@@ -110,20 +109,26 @@ fn build_diagnostics(
     }
 
     let codes = matched_in(&[(&facts.registration.client_error_code, "0x801c03f2")]);
-    if !codes.is_empty()
-        || contains_text(&facts.registration.server_error_code, "directoryerror")
-        || aggregated_errors.contains("directory sync pending")
-    {
+    let mut evidence = Vec::new();
+    if !codes.is_empty() || contains_text(&facts.registration.server_error_code, "directoryerror") {
+        evidence.push(render_optional(
+            "Client ErrorCode",
+            &facts.registration.client_error_code,
+        ));
+        evidence.push(render_optional(
+            "Server ErrorCode",
+            &facts.registration.server_error_code,
+        ));
+    }
+    add_error_phrase_evidence(facts, "directory sync pending", &mut evidence);
+    if !evidence.is_empty() {
         diagnostics.push(coded(issue(
             "entra-sync-pending",
             IntuneDiagnosticSeverity::Error,
             "sync",
             "Directory synchronization appears to be pending",
             "The registration errors match the common hybrid join state where the device object has not fully synchronized to Entra ID yet.",
-            vec![
-                render_optional("Client ErrorCode", &facts.registration.client_error_code),
-                render_optional("Server ErrorCode", &facts.registration.server_error_code),
-            ],
+            evidence,
             vec![
                 "Confirm the corresponding on-premises device object has synchronized to Entra ID.".to_string(),
                 "Check Azure AD Connect or Cloud Sync health and object writeback timing.".to_string(),
@@ -884,13 +889,8 @@ fn build_diagnostics(
     }
 
     let mut evidence = error_code_evidence(facts, "aadsts90002");
-    if !evidence.is_empty() || aggregated_errors.contains("tenant uuid not found") {
-        if evidence.is_empty() {
-            evidence.push(render_optional(
-                "Server Message",
-                &facts.registration.server_message,
-            ));
-        }
+    add_error_phrase_evidence(facts, "tenant uuid not found", &mut evidence);
+    if !evidence.is_empty() {
         evidence.insert(
             0,
             render_optional("TenantId", &facts.tenant_details.tenant_id),
@@ -900,7 +900,7 @@ fn build_diagnostics(
             IntuneDiagnosticSeverity::Error,
             "dynamic",
             "Tenant identifier could not be resolved",
-            "The aggregated dsregcmd error fields contain an AADSTS90002-style tenant lookup failure.",
+            "A dsregcmd error field reports an AADSTS90002-style tenant lookup failure.",
             evidence,
             vec![
                 "Verify the tenant ID and tenant discovery URLs in the capture.".to_string(),

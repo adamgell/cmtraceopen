@@ -56,6 +56,23 @@ fn nested_security_labels_are_masked_in_fields_and_fallback_descriptions() {
 }
 
 #[test]
+fn xml_account_boundaries_hide_the_account_and_keep_the_adjacent_error_code() {
+    let error = r#"<Data Name="ErrorCode">0x80070005</Data>"#;
+    for field in [
+        r#"<Data Name="Message">Account Name: <![CDATA[0x80070490]]></Data>"#,
+        r#"<Data Name="Message"><![CDATA[Account Name: ]]>0x80070490</Data>"#,
+        r#"<Data Name="Account Name">0x80070490</Data>"#,
+        r#"<Data Name="Account Name"><![CDATA[0x80070490]]></Data>"#,
+    ] {
+        let mut event = record("MDM enrollment event received");
+        event.raw_xml = format!("<Event><EventData>{field}{error}</EventData></Event>");
+        let xml = export_records(&[event], ExportFormat::RawXml).unwrap();
+        assert!(!xml.contains("0x80070490"), "{field} {xml}");
+        assert!(xml.contains(error), "{field} {xml}");
+    }
+}
+
+#[test]
 fn repeated_exports_keep_identity_tokens_stable_before_prose() {
     for field in ["ComputerName", "DeviceId", "TenantId"] {
         let raw = format!("{field}=FIXTURE-C");

@@ -920,10 +920,21 @@ pub(crate) fn redact_text_parts(message: &str, fields: &[&str]) -> String {
         return REDACTION_OVERSIZE_MARKER.to_owned();
     }
 
-    let mut masked = redact_security_event_fields(message).into_owned();
-    for field in fields {
-        masked.push(' ');
-        masked.push_str(&redact_security_event_fields(field));
+    let mut masked = String::with_capacity(bytes);
+    for (index, part) in std::iter::once(message)
+        .chain(fields.iter().copied())
+        .enumerate()
+    {
+        let Some(projected) = redact_split_xml_security_fields(part) else {
+            return REDACTION_OVERSIZE_MARKER.to_owned();
+        };
+        if index != 0 {
+            masked.push(' ');
+        }
+        masked.push_str(&redact_security_event_fields(&projected));
+        if masked.len() > MAX_REDACTION_TEXT_BYTES {
+            return REDACTION_OVERSIZE_MARKER.to_owned();
+        }
     }
     redact_shared_text(&masked)
 }
@@ -936,15 +947,74 @@ pub fn redact_text(value: &str) -> String {
     redact_shared_text(&redact_security_event_fields(value))
 }
 
-pub(crate) fn redact_xml_text(value: &str) -> String {
-    if value.len() > MAX_REDACTION_TEXT_BYTES {
-        return REDACTION_OVERSIZE_MARKER.to_owned();
-    }
+fn xml_markup_re() -> &'static Regex {
     static MARKUP: OnceLock<Regex> = OnceLock::new();
-    let markup = MARKUP.get_or_init(|| {
-        Regex::new(r#"(?s)<!\[CDATA\[.*?(?:\]\]>|\z)|<(?:[^<>"']|"[^"]*"|'[^']*')*>"#)
-            .expect("XML text boundary regex")
-    });
+    MARKUP.get_or_init(|| {
+        Regex::new(
+            r#"(?s)<!\[CDATA\[.*?(?:\]\]>|\z)|<!--.*?-->|<\?.*?\?>|<(?:[^<>"']|"[^"]*"|'[^']*')*>"#,
+        )
+        .expect("XML text boundary regex")
+    })
+}
+
+/// Mask rendered Security fields split between ordinary XML text and CDATA.
+/// Returns None if the input or projected XML exceeds the text limit.
+/// Callers still apply their normal per-node and attribute redaction rules.
+pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return None;
+    }
+    if !value.contains("<![CDATA[") {
+        return Some(Cow::Borrowed(value));
+    }
+
+    let mut output = String::new();
+    let mut copied = 0;
+    let mut text = String::new();
+    let mut start = 0;
+    let mut cursor = 0;
+    let spans = xml_markup_re()
+        .find_iter(value)
+        .map(|span| span.range())
+        .chain(std::iter::once(value.len()..value.len()));
+    for span in spans {
+        let tag = &value[span.clone()];
+        if let Some(body) = tag.strip_prefix("<![CDATA[") {
+            text.push_str(&decode_entity_value(&value[cursor..span.start]));
+            text.push_str(body.strip_suffix("]]>").unwrap_or(body));
+            cursor = span.end;
+            continue;
+        }
+        // A label and its value may occupy different spans of one XML text node.
+        if cursor != start {
+            text.push_str(&decode_entity_value(&value[cursor..span.start]));
+            let masked = redact_security_event_fields(&text);
+            if masked.as_ref() != text.as_str() {
+                output.push_str(&value[copied..start]);
+                output.push_str(&encode_entity_value(&masked));
+                if output.len() > MAX_REDACTION_TEXT_BYTES {
+                    return None;
+                }
+                copied = span.start;
+            }
+            text.clear();
+        }
+        start = span.end;
+        cursor = span.end;
+    }
+    if copied == 0 {
+        return Some(Cow::Borrowed(value));
+    }
+    output.push_str(&value[copied..]);
+    (output.len() <= MAX_REDACTION_TEXT_BYTES).then_some(Cow::Owned(output))
+}
+
+pub(crate) fn redact_xml_text(value: &str) -> String {
+    let Some(projected) = redact_split_xml_security_fields(value) else {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
+    };
+    let value = projected.as_ref();
+    let markup = xml_markup_re();
     let mut masked = String::with_capacity(value.len());
     let mut start = 0;
     for span in markup.find_iter(value) {

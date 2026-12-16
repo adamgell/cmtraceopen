@@ -792,6 +792,56 @@ fn event_data_keeps_sensitive_field_masking_across_the_message_boundary() {
 }
 
 #[test]
+fn structured_account_name_does_not_contradict_mdm_success() {
+    let mut entry = event_entry("MDM enrollment event received");
+    entry.severity = EventLogSeverity::Information;
+    let event = adapt_event_entry_with_data(
+        entry,
+        &["Status=Success".into(), "Account Name=0x80070490".into()],
+    );
+    assert!(event.error_tokens.is_empty(), "{:?}", event.error_tokens);
+    assert!(event.findings.iter().all(|finding| !matches!(
+        finding.class,
+        FindingClass::ContradictoryEvidence | FindingClass::ConfirmedFailure
+    )));
+}
+
+#[test]
+fn structured_account_name_is_masked_without_hiding_the_adjacent_error() {
+    let mut entry = event_entry("MDM enrollment event received");
+    entry.severity = EventLogSeverity::Information;
+    let event = adapt_event_entry_with_data(
+        entry,
+        &[
+            "Status=Success".into(),
+            "Account Name=0x80070490".into(),
+            "ErrorCode=0x80070005".into(),
+        ],
+    );
+    let codes: Vec<_> = event
+        .error_tokens
+        .iter()
+        .map(|token| token.raw.clone())
+        .collect();
+    let summary =
+        redacted_display_projection(summarize_cross_source(vec![event], Vec::new(), Vec::new()));
+    let finding = summary
+        .findings
+        .iter()
+        .find(|finding| finding.class == FindingClass::ContradictoryEvidence)
+        .expect("a genuine nonzero error contradicts successful enrollment");
+    assert!(
+        !finding.summary.contains("0x80070490"),
+        "{}",
+        finding.summary
+    );
+    assert!(finding.summary.contains("ErrorCode=0x80070005"));
+    assert_eq!(codes, ["0x80070005"]);
+    let wire = serde_json::to_string(&summary).unwrap();
+    assert!(!wire.contains("0x80070490"), "{wire}");
+}
+
+#[test]
 fn multiline_message_masks_the_account_in_tokens_and_projected_findings() {
     let message = "Account Name: 0xDEADBEEF\r\nWorkstation Name: fixture-workstation";
     let fields = [
@@ -836,6 +886,65 @@ fn multiline_message_masks_the_account_in_tokens_and_projected_findings() {
             assert!(wire.contains(code), "{case} {wire}");
         }
     }
+}
+
+#[test]
+fn xml_account_boundaries_keep_only_the_adjacent_error_code() {
+    for field in [
+        r#"<Data Name="Message">Account Name: <![CDATA[0x80070490]]></Data>"#,
+        r#"<Data Name="Message"><![CDATA[Account Name: ]]>0x80070490</Data>"#,
+        r#"<Data Name="Account Name">0x80070490</Data>"#,
+        r#"<Data Name="Account Name"><![CDATA[0x80070490]]></Data>"#,
+        r#"<Data Name="SubjectDomainName">0xBDF</Data>"#,
+    ] {
+        let xml = format!(
+            r#"<Event><EventData>{field}<Data Name="ErrorCode">0x80070005</Data></EventData></Event>"#
+        );
+        let event = adapt_event_entry_with_data_and_raw_xml(
+            event_entry("MDM enrollment event received"),
+            &[],
+            &xml,
+        );
+        let codes: Vec<_> = event
+            .error_tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect();
+        assert_eq!(codes, ["0x80070005"], "{field}");
+        let summary = redacted_display_projection(summarize_cross_source(
+            vec![event],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let wire = serde_json::to_string(&summary).unwrap();
+        assert!(!wire.contains("0x80070490"), "{field} {wire}");
+        assert!(!wire.contains("0xBDF"), "{field} {wire}");
+        assert!(wire.contains("0x80070005"), "{field} {wire}");
+    }
+}
+
+#[test]
+fn xml_account_boundaries_mask_cdata_in_a_normalized_message() {
+    let event = adapt_event_entry_with_data(
+        event_entry("Enrollment failed"),
+        &[
+            "Status=Failed".into(),
+            "Message=<Message><![CDATA[Account Domain: 0xBDF]]></Message>".into(),
+            "ErrorCode=0x80070005".into(),
+        ],
+    );
+    let codes: Vec<_> = event
+        .error_tokens
+        .iter()
+        .map(|token| token.raw.as_str())
+        .collect();
+    assert_eq!(codes, ["0x80070005"]);
+    let summary =
+        redacted_display_projection(summarize_cross_source(vec![event], Vec::new(), Vec::new()));
+    assert!(!summary.findings.is_empty());
+    let wire = serde_json::to_string(&summary).unwrap();
+    assert!(!wire.contains("0xBDF"), "{wire}");
+    assert!(wire.contains("0x80070005"), "{wire}");
 }
 
 #[test]

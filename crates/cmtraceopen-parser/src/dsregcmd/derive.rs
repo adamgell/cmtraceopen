@@ -418,13 +418,20 @@ pub(super) fn error_fields(facts: &DsregcmdFacts) -> [(&'static str, Option<&str
     ]
 }
 
-pub(super) fn aggregated_error_text(facts: &DsregcmdFacts) -> String {
-    error_fields(facts)
-        .into_iter()
-        .filter_map(|(_, value)| value)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
+pub(super) fn add_error_phrase_evidence(
+    facts: &DsregcmdFacts,
+    phrase_lower: &str,
+    evidence: &mut Vec<String>,
+) {
+    for (label, value) in error_fields(facts) {
+        let Some(value) = value else { continue };
+        if value.to_ascii_lowercase().contains(phrase_lower) {
+            let citation = format!("{label}: {value}");
+            if !evidence.contains(&citation) {
+                evidence.push(citation);
+            }
+        }
+    }
 }
 
 pub(super) fn error_code_evidence(facts: &DsregcmdFacts, code_lower: &str) -> Vec<String> {

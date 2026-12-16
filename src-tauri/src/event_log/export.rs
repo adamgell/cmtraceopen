@@ -9,7 +9,8 @@
 //! without touching the filesystem.
 
 use cmtraceopen_parser::intune::apps::windows::common::{
-    redact_text, split_leading_token, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
+    redact_split_xml_security_fields, redact_text, split_leading_token, MAX_REDACTION_TEXT_BYTES,
+    REDACTION_OVERSIZE_MARKER,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -1013,6 +1014,10 @@ fn redact_raw_xml(xml: &str) -> String {
     if xml.len() > MAX_RAW_XML_BYTES {
         return OVERSIZED_RAW_XML_MARKER.to_owned();
     }
+    let Some(projected) = redact_split_xml_security_fields(xml) else {
+        return OVERSIZED_RAW_XML_MARKER.to_owned();
+    };
+    let xml = projected.as_ref();
     let labeled = event_data_pattern().replace_all(xml, |captures: &regex::Captures<'_>| {
         let label = if captures["label"].eq_ignore_ascii_case("Computer") {
             "ComputerName"
