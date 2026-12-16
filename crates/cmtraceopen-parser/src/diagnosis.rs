@@ -1898,33 +1898,25 @@ pub struct CorrelationEdge {
 pub fn adapt_timeline_edge(
     value: &crate::unified_timeline::TimelineCorrelationEdge,
 ) -> CorrelationEdge {
+    use crate::unified_timeline::{TimelineCorrelationCoverageState, TimelineCorrelationStrength};
+
     let basis = match &value.key.kind {
         crate::unified_timeline::TimelineCorrelationKeyKind::Secondary => {
             CorrelationBasis::CandidateIdentifier
         }
         _ => CorrelationBasis::ExactIdentifier,
     };
-    let status = match value.strength {
-        crate::unified_timeline::TimelineCorrelationStrength::Exact => CorrelationStatus::Exact,
-        crate::unified_timeline::TimelineCorrelationStrength::Candidate => {
-            CorrelationStatus::Candidate
-        }
-        crate::unified_timeline::TimelineCorrelationStrength::Ambiguous => {
-            CorrelationStatus::Ambiguous
-        }
+    let status = match (value.strength, &value.coverage.state) {
+        (TimelineCorrelationStrength::Ambiguous, _) => CorrelationStatus::Ambiguous,
+        (_, TimelineCorrelationCoverageState::Gap) => CorrelationStatus::CoverageBlocked,
+        (TimelineCorrelationStrength::Exact, _) => CorrelationStatus::Exact,
+        (TimelineCorrelationStrength::Candidate, _) => CorrelationStatus::Candidate,
     };
     CorrelationEdge {
         left: value.from_id.clone(),
         right: value.to_id.clone(),
         basis,
-        status: if matches!(
-            &value.coverage.state,
-            crate::unified_timeline::TimelineCorrelationCoverageState::Gap
-        ) {
-            CorrelationStatus::CoverageBlocked
-        } else {
-            status
-        },
+        status,
         candidate_ids: value.candidate_ids.clone(),
         evidence: value
             .evidence
@@ -2331,6 +2323,74 @@ mod tests {
         EventLogSeverity, FindingClass,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn timeline_edge_status_respects_typed_strength_and_coverage() {
+        use super::{adapt_timeline_edge, CorrelationStatus};
+        use crate::unified_timeline::{
+            TimelineCorrelationConfidence, TimelineCorrelationCoverage,
+            TimelineCorrelationCoverageState as Coverage, TimelineCorrelationEdge,
+            TimelineCorrelationKey, TimelineCorrelationKeyKind,
+            TimelineCorrelationStrength as Strength, TimelineCoverageGap,
+        };
+
+        for (strength, coverage, expected) in [
+            (
+                Strength::Ambiguous,
+                Coverage::Gap,
+                CorrelationStatus::Ambiguous,
+            ),
+            (
+                Strength::Ambiguous,
+                Coverage::Covered,
+                CorrelationStatus::Ambiguous,
+            ),
+            (
+                Strength::Exact,
+                Coverage::Gap,
+                CorrelationStatus::CoverageBlocked,
+            ),
+            (
+                Strength::Candidate,
+                Coverage::Gap,
+                CorrelationStatus::CoverageBlocked,
+            ),
+            (Strength::Exact, Coverage::Covered, CorrelationStatus::Exact),
+            (
+                Strength::Candidate,
+                Coverage::Covered,
+                CorrelationStatus::Candidate,
+            ),
+        ] {
+            let gap = (coverage == Coverage::Gap).then(|| TimelineCoverageGap {
+                source: "correlation".into(),
+                reason: "multiple exact identity candidates remain".into(),
+            });
+            let edge = TimelineCorrelationEdge {
+                id: "edge".into(),
+                from_id: "first".into(),
+                to_id: Some("second".into()),
+                key: TimelineCorrelationKey {
+                    kind: TimelineCorrelationKeyKind::ActivityId,
+                    value: "activity".into(),
+                },
+                strength,
+                confidence: TimelineCorrelationConfidence::Unknown,
+                candidate_ids: Vec::new(),
+                evidence: Vec::new(),
+                coverage: TimelineCorrelationCoverage {
+                    state: coverage,
+                    gap,
+                },
+            };
+            assert_eq!(
+                adapt_timeline_edge(&edge).status,
+                expected,
+                "{strength:?} with {:?} coverage",
+                edge.coverage.state,
+            );
+        }
+    }
 
     #[test]
     fn default_overview_uses_a_valid_no_findings_outcome() {
