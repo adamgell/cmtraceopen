@@ -351,9 +351,9 @@ type TailStopOutcome = TailCoverageOwner & {
 };
 
 const appliedTailStops = new WeakSet<TailStopOutcome>();
-const retiringTailCoverage = new Map<string, {
+const retiringTailCoverage = new Map<string, TailCoverageOwner & {
   channel: string;
-  received: ReadonlySet<number>;
+  received: Set<number>;
   delivery: EvtxCoverageGap[];
 }>();
 
@@ -736,6 +736,7 @@ function beginRequest({ preserveLoadedTailCoverage = false }: { preserveLoadedTa
         (gap) => isTailDeliveryLoss(gap) && matchesTailCoverageOwner(gap, watch),
       );
       retiringTailCoverage.set(key, {
+        ...watch,
         channel,
         received: new Set(tailSequences.get(key)?.received),
         delivery,
@@ -2929,16 +2930,26 @@ listen<{ channel: string; requestId: string; sequenceCount: number; totalRecords
 
 listen<unknown>("evtx-tail-batch", (event) => {
   const payload = event.payload;
+  if (!isEventLogTailBatch(payload)) return;
+  const key = tailSequenceKey(payload.requestId, payload.channel);
   if (
-    !isEventLogTailBatch(payload) ||
     activeTailSourceRequestId === null ||
     !isCurrentRequest(activeTailSourceRequestId) ||
     activeTailRequestId === null ||
     activeTailOwners.get(payload.channel) !== payload.requestId
   ) {
+    // A successful final flush drains diagnostics that Stop cannot return again.
+    const watch = retiringTailCoverage.get(key);
+    if (!watch || watch.received.has(payload.sequence)) return;
+    const gaps = payload.coverageGaps.filter((gap) => gap.source === watch.source.source);
+    if (gaps.length === 0) return;
+    watch.received.add(payload.sequence);
+    watch.delivery = mergeTailCoverageDelivery(
+      watch.delivery,
+      tagLiveCoverageGaps(gaps, watch.source, watch.tailWatchGeneration),
+    );
     return;
   }
-  const key = tailSequenceKey(payload.requestId, payload.channel);
   const receipts = tailSequenceReceipts(key);
   if (receipts.received.has(payload.sequence)) return;
 

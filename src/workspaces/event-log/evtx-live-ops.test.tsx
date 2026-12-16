@@ -1463,6 +1463,58 @@ describe("event-log live operations", () => {
     },
   );
 
+  it("keeps omissions replayed during Stop retry for a retained watch", async () => {
+    useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = useEvtxStore.getState().tailRequestId;
+    const emit = listeners.get("evtx-tail-batch");
+    const bridge = invoke.getMockImplementation();
+    if (!requestId || !emit || !bridge) throw new Error("Expected an active tail bridge");
+    const watch = { requestId, channel: "Application", mode: "subscription" };
+    emit({ payload: {
+      ...watch, sequence: 0, records: [tailRecord(10)], coverageGaps: [tailOmission("Application", 9)],
+    } });
+    const loss: EvtxCoverageGap = {
+      source: "Application", kind: "tailDelivery", tailSequence: 1,
+      reason: "live tail batch 1 was not delivered (test emit failure)",
+    };
+    let attempts = 0;
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_stop_tail" && args.requestId === requestId && args.channel === watch.channel) {
+        if (++attempts === 1) throw new Error("Stop failed before native dispatch");
+        // The final successful flush drains the failed delivery before Stop returns.
+        emit({ payload: {
+          ...watch, sequence: 2, records: [tailRecord(11)],
+          coverageGaps: [loss, tailOmission("Application", 4)],
+        } });
+        return { ...watch, active: false, nextSequence: 3, coverageGaps: [] };
+      }
+      if (name !== "evtx_query_channels") return bridge(name, args);
+      const [channel] = args.channels as string[];
+      listeners.get("evtx-record-stream-complete")?.({
+        payload: { channel, requestId: args.requestId, sequenceCount: 0, totalRecords: 0 },
+      });
+      return { records: [], channels: [], coverageGaps: [] };
+    });
+    await useEvtxStore.getState().queryChannels(["System"]);
+    await waitFor(() => expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(
+      expect.objectContaining({ source: "Application", kind: "tailStop" }),
+    ));
+    await useEvtxStore.getState().queryChannels(["Setup"]);
+    await waitFor(() => expect(useEvtxStore.getState().coverageDetails).toContainEqual(
+      expect.objectContaining({ source: "Application", tailWatchGeneration: watchGeneration(requestId) }),
+    ));
+    const state = useEvtxStore.getState();
+    expect(attempts).toBe(2);
+    expect(state.records.map((row) => row.eventRecordId)).toEqual([10]);
+    expect(state.tailCoverageGaps.filter((gap) => gap.kind === "tailDiagnosticsCoalesced")).toEqual([
+      tailOmission("Application", 13),
+    ]);
+    expect(state.coverageDetails).toContainEqual({ ...loss, tailWatchGeneration: watchGeneration(requestId) });
+    await useEvtxStore.getState().queryChannels(["Application"]);
+    expect(useEvtxStore.getState().tailCoverageGaps.some((gap) => gap.source === "Application")).toBe(false);
+  });
+
   it("reuses a completed Stop when an incremental query interrupts its pending sibling", async () => {
     useEvtxStore.setState({ coverageDetails: [] });
     await useEvtxStore.getState().startLiveTail();
