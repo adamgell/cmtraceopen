@@ -13,7 +13,8 @@ use cmtraceopen_parser::unified_timeline::{
     origin_sort_cmp, TimelineItem, TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem,
     UnplacedReason, REUSED_EVENT_RECORD_ID,
 };
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 
 use super::event_node::extract_event_identity;
 use super::models::{EvtxLevel, EvtxOriginKind, EvtxRecord};
@@ -332,7 +333,7 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         };
     }
 
-    TimelineOrigin::Event {
+    let mut origin = TimelineOrigin::Event {
         stable_id: stable_event_id_with_occurrence(record, occurrence),
         source: record.source_label.clone(),
         machine: machine_of(&record.computer),
@@ -348,9 +349,37 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         process_start_time: record.process_start_time.clone(),
         identity_conflicts: identity_conflicts_for(record),
         event_id: record.event_id,
-        record_id: record.event_record_id,
-        record_id_text: record_id_text(record),
+        // The stable ID already identifies the record. Decimal transport spelling and
+        // the potentially rounded numeric mirror must not distinguish observations.
+        record_id: 0,
+        record_id_text: None,
+        observation_digest: None,
+    };
+    let digest = carries_meaningful_correlation_identity(&origin).then(|| {
+        let timestamp = parsed_timestamp_epoch(record);
+        let metadata = (
+            &origin,
+            timestamp,
+            timestamp.is_none().then(|| record.timestamp.trim()),
+            severity_of(record.level),
+        );
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(&metadata).expect("timeline origin is serializable"));
+        hash.update(record.message.as_bytes());
+        <[u8; 32]>::from(hash.finalize())
+    });
+    if let TimelineOrigin::Event {
+        record_id,
+        record_id_text: text,
+        observation_digest,
+        ..
+    } = &mut origin
+    {
+        *record_id = record.event_record_id;
+        *text = record_id_text(record);
+        *observation_digest = digest;
     }
+    origin
 }
 
 fn parsed_timestamp_epoch(record: &EvtxRecord) -> Option<i64> {
@@ -572,28 +601,22 @@ fn select_correlation_origins<'a>(
 /// correlation candidate. Skipping those ordinary origins is neutral and keeps an all-channel
 /// timeline from materializing hundreds of thousands of owned correlation observations.
 fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize) {
-    // merge sorts equivalent rows together. For reused event numbers origin_sort_cmp
-    // ignores the navigation suffix but still compares the other provenance fields.
-    // Count each observation once before splitting retained and omitted evidence.
+    // A preview, decimal spelling or occurrence suffix can differ between copies.
+    // Retain every navigation row but count each source observation only once.
     let origins = || {
+        let mut seen = HashSet::new();
         timeline
             .items
-            .chunk_by(|left, right| {
-                left.timestamp_ms == right.timestamp_ms
-                    && left.severity == right.severity
-                    && origin_sort_cmp(&left.origin, &right.origin).is_eq()
-                    && left.message == right.message
+            .iter()
+            .map(|item| &item.origin)
+            .chain(timeline.unplaced.iter().map(|item| &item.origin))
+            .filter(move |&origin| match origin {
+                TimelineOrigin::Event {
+                    observation_digest: Some(digest),
+                    ..
+                } => seen.insert(digest),
+                _ => true,
             })
-            .map(|rows| &rows[0].origin)
-            .chain(
-                timeline
-                    .unplaced
-                    .chunk_by(|left, right| {
-                        left.reason == right.reason
-                            && origin_sort_cmp(&left.origin, &right.origin).is_eq()
-                    })
-                    .map(|rows| &rows[0].origin),
-            )
     };
     let projection = select_correlation_origins(origins(), limit);
     let omitted_origin_count = projection.omitted_origin_count();

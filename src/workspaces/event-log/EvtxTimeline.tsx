@@ -10,7 +10,6 @@ import { useMarkerStore } from "../../stores/marker-store";
 import {
   evtxMarkerKey,
   getEvtxMarker,
-  isEvtxMarkerAddressable,
   loadEvtxMarkers,
   toggleEvtxBookmark,
   toggleEvtxTag,
@@ -66,8 +65,7 @@ function evtxRowKeys(rows: readonly EvtxRow[]): string[] {
   return rows.map((row) => {
     if (row.kind === "group") return `group:${row.key}`;
     const key = `event:${evtxMarkerKey(row.record)}`;
-    if (isEvtxMarkerAddressable(row.record)) return key;
-
+    // Identical copies share a bookmark but each needs its own keyboard stop.
     const occurrence = occurrencesByFingerprint.get(key) ?? 0;
     occurrencesByFingerprint.set(key, occurrence + 1);
     return `${key}:occurrence:${occurrence}`;

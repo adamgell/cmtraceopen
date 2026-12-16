@@ -146,6 +146,9 @@ pub enum TimelineOrigin {
         record_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         record_id_text: Option<String>,
+        /// Native observation identity before display projection and navigation suffixing.
+        #[serde(skip)]
+        observation_digest: Option<[u8; 32]>,
     },
 }
 
@@ -1512,6 +1515,7 @@ fn write_origin_sort_key(
             event_id,
             record_id,
             record_id_text,
+            ..
         } => {
             output.write_str("event|")?;
             write_key_part(output, event_origin_order_id(stable_id, identity_conflicts))?;
@@ -1668,6 +1672,7 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
                 event_id: left_event_id,
                 record_id: left_record_id,
                 record_id_text: left_record_id_text,
+                ..
             },
             TimelineOrigin::Event {
                 stable_id: right_stable_id,
@@ -1687,6 +1692,7 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
                 event_id: right_event_id,
                 record_id: right_record_id,
                 record_id_text: right_record_id_text,
+                ..
             },
         ) => compare_key_part(
             event_origin_order_id(left_stable_id, left_identity_conflicts),
@@ -1814,6 +1820,7 @@ mod tests {
                 event_id: 76,
                 record_id: 1,
                 record_id_text: Some("1".to_string()),
+                observation_digest: None,
             },
         }
     }
@@ -1998,6 +2005,7 @@ mod tests {
             event_id: 326,
             record_id: 42,
             record_id_text: Some("42".into()),
+            observation_digest: None,
         };
         let json = serde_json::to_value(&origin).expect("serializes");
 

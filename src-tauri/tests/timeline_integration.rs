@@ -127,20 +127,24 @@ fn multiple_failures_scenario_yields_two_distinct_incidents() {
 }
 
 #[cfg(feature = "event-log")]
-#[test]
-fn duplicate_event_rows_do_not_corroborate_themselves() {
-    use app_lib::event_log::models::EvtxRecord;
-    use app_lib::event_log::timeline::{append, build};
-    use cmtraceopen_parser::unified_timeline::{origin_id, TimelineCorrelationKeyKind};
-
-    let first: EvtxRecord = serde_json::from_value(serde_json::json!({
+fn activity_event() -> app_lib::event_log::models::EvtxRecord {
+    serde_json::from_value(serde_json::json!({
         "id": 0, "eventRecordId": 1234, "timestamp": "", "timestampEpoch": 1000,
         "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
         "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
         "eventId": 76, "level": "Information", "computer": "TESTHOST-01",
         "message": "first", "sourceLabel": "Live", "activityId": "{first-activity}"
     }))
-    .expect("native event fixture");
+    .expect("native event fixture")
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn duplicate_event_rows_do_not_corroborate_themselves() {
+    use app_lib::event_log::timeline::{append, build};
+    use cmtraceopen_parser::unified_timeline::{origin_id, TimelineCorrelationKeyKind};
+
+    let first = activity_event();
     let copies = [first.clone(), first.clone()];
     let built = build(&[], &copies);
     let mut appended = build(&[], &copies[..1]);
@@ -186,4 +190,86 @@ fn duplicate_event_rows_do_not_corroborate_themselves() {
     assert_eq!(edge.key.kind, TimelineCorrelationKeyKind::ActivityId);
     assert!(ids.contains(&edge.from_id));
     assert_eq!(edge.to_id.as_deref(), Some(peer_id.as_str()));
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn event_observation_is_independent_of_preview_budget() {
+    use app_lib::event_log::timeline::build;
+
+    let first = activity_event();
+    let mut filler = first.clone();
+    filler.activity_id = None;
+    filler.timestamp_epoch = 2_000;
+    filler.message = "x".repeat(8 * 1024);
+    let mut records = Vec::with_capacity(8194);
+    for index in 0..8192 {
+        filler.event_record_id = 2_000 + index;
+        if index == 8191 {
+            filler.message.truncate(8 * 1024 - first.message.len());
+        }
+        records.push(filler.clone());
+    }
+    records.extend([first.clone(), first]);
+    let timeline = build(&[], &records);
+    assert_eq!(timeline.items.len(), records.len());
+    let pair = &timeline.items[..2];
+    assert!(pair.iter().all(|row| row.timestamp_ms == 1_000));
+    assert!(pair.iter().any(|row| row.message == "first"));
+    assert!(pair.iter().any(|row| row.message.contains("digest=")));
+    assert!(timeline.edges.is_empty(), "{:?}", timeline.edges);
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn event_observation_keeps_distinct_undated_competitors() {
+    use app_lib::event_log::timeline::{append, build};
+    use cmtraceopen_parser::unified_timeline::TimelineCorrelationStrength;
+
+    let mut first = activity_event();
+    first.timestamp_epoch = 0;
+    first.message = "first record".into();
+    let mut second = first.clone();
+    second.message = "second record".into();
+    let mut peer = activity_event();
+    peer.event_record_id += 1;
+    let rows = [first, second, peer];
+    let mut split = build(&[], &rows[..1]);
+    append(&mut split, &[], &rows[1..]);
+    for timeline in [build(&[], &rows), split] {
+        assert_eq!(timeline.unplaced.len(), 2);
+        assert_eq!(timeline.items.len(), 1);
+        let wire = serde_json::to_string(&timeline).unwrap();
+        assert!(!wire.contains("first record"));
+        assert!(!wire.contains("second record"));
+        assert!(!wire.contains("observationDigest"));
+        assert!(!wire.contains("observation_digest"));
+        assert_eq!(timeline.edges.len(), 3, "{:?}", timeline.edges);
+        assert!(timeline
+            .edges
+            .iter()
+            .all(|edge| edge.strength == TimelineCorrelationStrength::Ambiguous));
+    }
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn event_observation_ignores_decimal_transport_spelling() {
+    use app_lib::event_log::timeline::{append, build};
+    use cmtraceopen_parser::unified_timeline::origin_id;
+
+    let first = activity_event();
+    let mut padded = first.clone();
+    padded.event_record_id_text = Some("0001234".into());
+    let rows = [first, padded];
+    let mut split = build(&[], &rows[..1]);
+    append(&mut split, &[], &rows[1..]);
+    for timeline in [build(&[], &rows), split] {
+        assert_eq!(timeline.items.len(), 2);
+        assert_ne!(
+            origin_id(&timeline.items[0].origin),
+            origin_id(&timeline.items[1].origin)
+        );
+        assert!(timeline.edges.is_empty(), "{:?}", timeline.edges);
+    }
 }

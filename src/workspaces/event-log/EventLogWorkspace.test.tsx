@@ -301,21 +301,24 @@ describe("event-viewer shared font metrics", () => {
     expect(flatRow.firstElementChild).toBe(flatCells[0]);
   });
 
-  it("visits each retained event with a reused record number in the flat grid", () => {
+  it.each(["distinct", "identical"] as const)("visits each retained event with a reused record number in the flat grid (%s)", (kind) => {
     seedEventLog();
     const earlier = { ...RECORD, eventRecordId: 42, timestampEpoch: 1000, message: "Earlier event" };
-    const later = { ...earlier, id: 2, timestampEpoch: 2000, message: "Later event" };
+    const next = kind === "identical"
+      ? { ...earlier, id: 2 }
+      : { ...earlier, id: 2, timestampEpoch: 2000, message: "Later event" };
     useEvtxStore.setState({
-      records: [earlier, later, { ...RECORD, id: 3, eventRecordId: 43, timestampEpoch: 3000 }],
+      records: [earlier, next, { ...RECORD, id: 3, eventRecordId: 43, timestampEpoch: 3000 }],
       groupBy: [],
       sortField: "time",
       sortDirection: "asc",
     });
     const timeline = render(<EvtxTimeline />);
     const [first, second] = recordGridRows(timeline.container);
+    expect(first.dataset.evtxMarkerKey === second.dataset.evtxMarkerKey).toBe(kind === "identical");
     act(() => first.focus());
     fireEvent.keyDown(first, { key: "ArrowDown" });
-    expect(useEvtxStore.getState().selectedRecordId).toBe(later.id);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(next.id);
     expect(second).toHaveFocus();
     expect(new Set(virtualizerState.items.map((item) => item.key)).size).toBe(3);
   });
