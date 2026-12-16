@@ -44,7 +44,6 @@ function buildTabSourceContext(source: LogSource): TabSourceContext {
 
 export interface LoadLogSourceOptions {
   selectedFilePath?: string | null;
-  preserveViewerOnFailure?: boolean;
 }
 
 export interface LoadPathAsLogSourceOptions extends LoadLogSourceOptions {
@@ -1200,7 +1199,6 @@ export async function loadPathAsLogSource(
   useLogStore.getState().setFolderLoadProgress(null);
   const loadOptions: LoadLogSourceOptions = {
     selectedFilePath: options.selectedFilePath ?? null,
-    preserveViewerOnFailure: options.preserveViewerOnFailure,
   };
 
   const primarySource = await resolveSourceForPath(
@@ -1240,7 +1238,6 @@ export async function loadLogSource(
   const loadGeneration = existingGeneration ?? ++tabSwitchGeneration;
   const state = useLogStore.getState();
   const originatingComparison = getActiveComparisonIdentity(state);
-  const preserveViewer = source.kind === "file" && options.preserveViewerOnFailure;
   state.setFolderLoadProgress(null);
 
   console.info("[log-source] loading source container", {
@@ -1249,9 +1246,7 @@ export async function loadLogSource(
   });
 
   state.setLoading(true);
-  if (!preserveViewer) {
-    state.setSourceStatus({ kind: "loading", message: "Loading source..." });
-  }
+  state.setSourceStatus({ kind: "loading", message: "Loading source..." });
 
   try {
     if (source.kind === "file") {
@@ -1401,7 +1396,6 @@ export async function loadLogSource(
     if (!isCurrentTabSwitch(loadGeneration)) {
       return null;
     }
-    if (preserveViewer) throw error;
     const { kind, message, accessDenied } = classifySourceError(error);
 
     state.setActiveSource(source);

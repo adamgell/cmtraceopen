@@ -1477,11 +1477,7 @@ describe("merged tab live tailing", () => {
     const refresh = loadLogSource(folderSource, { selectedFilePath: IME });
     expect(listLogSourceFolder).toHaveBeenCalledWith(folderSource);
 
-    act(() => {
-      const state = useLogStore.getState();
-      state.selectDiffEntry(state.diffState!.entriesA[0]);
-      state.setDiffDisplayMode("unified");
-    });
+    act(() => useLogStore.getState().setDiffDisplayMode("unified"));
 
     const parserSelection: ParserSelectionInfo = { ...PLAIN_SELECTION, dateOrder: "monthFirst" };
     emit({
@@ -1536,8 +1532,8 @@ describe("merged tab live tailing", () => {
     act(compareSources);
     const replacement = useLogStore.getState().diffState!;
     expect(replacement.entriesA).not.toBe(originalEntries);
-    const selectedEntry = replacement.entriesA[0];
-    act(() => useLogStore.getState().selectDiffEntry(selectedEntry));
+    const selectedId = replacement.entriesA[0].id;
+    act(() => useLogStore.getState().selectEntry(selectedId));
 
     listing.resolve({
       sourceKind: "folder",
@@ -1549,7 +1545,7 @@ describe("merged tab live tailing", () => {
     const current = useLogStore.getState();
     expect(current.sourceOpenMode).toBe("diff");
     expect(current.diffState?.entriesA).toBe(replacement.entriesA);
-    expect(current.diffState?.selectedEntry).toBe(selectedEntry);
+    expect(current.selectedId).toBe(selectedId);
     expect(startTailMock).toHaveBeenCalledOnce();
     expect(stopTailMock).not.toHaveBeenCalled();
   });
@@ -1613,6 +1609,21 @@ describe("merged tab live tailing", () => {
     }] });
 
     expect(useLogStore.getState()).toBe(before);
+  });
+
+  it("keeps the comparison selection when a retained merged source resets", async () => {
+    await mountMerged();
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));
+    act(compareSources);
+    const snapshot = useLogStore.getState().diffState!;
+    const selectedId = snapshot.entriesA[0].id;
+    act(() => useLogStore.getState().selectEntry(selectedId));
+
+    emit({ filePath: IME, reset: true, entries: [tailed(IME, 1, 6_000, "replacement")] });
+
+    expect(messages()).toContain("replacement");
+    expect(useLogStore.getState().diffState).toBe(snapshot);
+    expect(useLogStore.getState().selectedId).toBe(selectedId);
   });
 
   it("stops the retained tails when another source replaces the compared view", async () => {

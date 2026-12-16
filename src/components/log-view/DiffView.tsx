@@ -18,7 +18,8 @@ const CLASS_COLORS: Record<EntryClassification, { bg: string; border: string }> 
 
 export function DiffView() {
   const diffState = useLogStore((s) => s.diffState);
-  const selectDiffEntry = useLogStore((s) => s.selectDiffEntry);
+  const selectEntry = useLogStore((s) => s.selectEntry);
+  const selectedId = useLogStore((s) => s.selectedId);
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const metrics = useMemo(() => getLogListMetrics(logListFontSize), [logListFontSize]);
 
@@ -31,13 +32,15 @@ export function DiffView() {
         <SideBySideView
           diffState={diffState}
           metrics={metrics}
-          onSelect={selectDiffEntry}
+          selectedId={selectedId}
+          onSelect={selectEntry}
         />
       ) : (
         <UnifiedView
           diffState={diffState}
           metrics={metrics}
-          onSelect={selectDiffEntry}
+          selectedId={selectedId}
+          onSelect={selectEntry}
         />
       )}
     </div>
@@ -47,11 +50,13 @@ export function DiffView() {
 function SideBySideView({
   diffState,
   metrics,
+  selectedId,
   onSelect,
 }: {
   diffState: NonNullable<ReturnType<typeof useLogStore.getState>["diffState"]>;
   metrics: ReturnType<typeof getLogListMetrics>;
-  onSelect: (entry: LogEntry | null) => void;
+  selectedId: number | null;
+  onSelect: (id: number | null) => void;
 }) {
   const parentRefA = useRef<HTMLDivElement>(null);
   const parentRefB = useRef<HTMLDivElement>(null);
@@ -104,7 +109,7 @@ function SideBySideView({
                   ref={virtualizerA.measureElement}
                   style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${row.start}px)` }}
                 >
-                  <DiffRow entry={entry} classification={cls} isSelected={entry === diffState.selectedEntry} fontSize={metrics.fontSize} onSelect={onSelect} />
+                  <DiffRow entry={entry} classification={cls} isSelected={entry.id === selectedId} fontSize={metrics.fontSize} onSelect={onSelect} />
                 </div>
               );
             })}
@@ -128,7 +133,7 @@ function SideBySideView({
                   ref={virtualizerB.measureElement}
                   style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${row.start}px)` }}
                 >
-                  <DiffRow entry={entry} classification={cls} isSelected={entry === diffState.selectedEntry} fontSize={metrics.fontSize} onSelect={onSelect} />
+                  <DiffRow entry={entry} classification={cls} isSelected={entry.id === selectedId} fontSize={metrics.fontSize} onSelect={onSelect} />
                 </div>
               );
             })}
@@ -142,11 +147,13 @@ function SideBySideView({
 function UnifiedView({
   diffState,
   metrics,
+  selectedId,
   onSelect,
 }: {
   diffState: NonNullable<ReturnType<typeof useLogStore.getState>["diffState"]>;
   metrics: ReturnType<typeof getLogListMetrics>;
-  onSelect: (entry: LogEntry | null) => void;
+  selectedId: number | null;
+  onSelect: (id: number | null) => void;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
   const rowHeight = metrics.rowHeight;
@@ -188,7 +195,7 @@ function UnifiedView({
               <DiffRow
                 entry={entry}
                 classification={cls}
-                isSelected={entry === diffState.selectedEntry}
+                isSelected={entry.id === selectedId}
                 fontSize={metrics.fontSize}
                 onSelect={onSelect}
                 sourceBadge={source.toUpperCase()}
@@ -213,7 +220,7 @@ function DiffRow({
   classification: EntryClassification;
   isSelected: boolean;
   fontSize: number;
-  onSelect: (entry: LogEntry | null) => void;
+  onSelect: (id: number | null) => void;
   sourceBadge?: string;
 }) {
   const colors = CLASS_COLORS[classification];
@@ -221,7 +228,7 @@ function DiffRow({
 
   return (
     <div
-      onClick={() => onSelect(isSelected ? null : entry)}
+      onClick={() => onSelect(isSelected ? null : entry.id)}
       style={{
         display: "flex",
         alignItems: "center",

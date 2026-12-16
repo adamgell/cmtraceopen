@@ -795,7 +795,6 @@ interface LogState {
   updateCorrelation: () => void;
   createDiff: (sourceA: DiffSource, sourceB: DiffSource) => void;
   closeDiff: () => void;
-  selectDiffEntry: (entry: LogEntry | null) => void;
   setDiffDisplayMode: (mode: "side-by-side" | "unified") => void;
 }
 
@@ -805,16 +804,6 @@ export function getTailSourceOpenMode(state: {
   preDiffSourceOpenMode: Exclude<SourceOpenMode, "diff">;
 }): Exclude<SourceOpenMode, "diff"> {
   return state.sourceOpenMode === "diff" ? state.preDiffSourceOpenMode : state.sourceOpenMode;
-}
-
-export function getSelectedLogEntry(state: LogState): LogEntry | null {
-  if (state.sourceOpenMode === "diff") {
-    return state.diffState?.selectedEntry ?? null;
-  }
-
-  return state.selectedId === null
-    ? null
-    : state.entries.find((entry) => entry.id === state.selectedId) ?? null;
 }
 
 /** Debounced version of recomputeAndSetMatches for keystroke-driven updates. */
@@ -986,7 +975,8 @@ export const useLogStore = create<LogState>((set, get) => ({
         firewallSources: { ...state.firewallSources, [payload.filePath]: reconciled.source },
         totalLines: aggregate ? aggregateFiles.reduce((sum, file) => sum + file.totalLines, 0) : payload.reset ? observed : Math.max(state.totalLines, observed),
         guidNameMap: buildGuidNameMap(entries),
-        selectedId: state.selectedId !== null && !entries.some(row => row.id === state.selectedId) ? null : state.selectedId };
+        selectedId: state.sourceOpenMode !== "diff" && state.selectedId !== null &&
+          !entries.some(row => row.id === state.selectedId) ? null : state.selectedId };
     });
     if (applied) {
       const state = get();
@@ -1129,7 +1119,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       totalLines: newEntries.length,
       guidNameMap: buildGuidNameMap(newEntries),
       selectedId:
-        state.selectedId !== null &&
+        state.sourceOpenMode !== "diff" && state.selectedId !== null &&
         !newEntries.some((entry) => entry.id === state.selectedId)
           ? null
           : state.selectedId,
@@ -1310,7 +1300,7 @@ export const useLogStore = create<LogState>((set, get) => ({
             : entries.length,
         guidNameMap: buildGuidNameMap(entries),
         selectedId:
-          state.selectedId !== null &&
+          state.sourceOpenMode !== "diff" && state.selectedId !== null &&
           !remaining.some((entry) => entry.id === state.selectedId)
             ? null
             : state.selectedId,
@@ -1707,7 +1697,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         withTailCursor({ ...merged, nextEntryId: nextId + fresh.length }, filePath, cursor),
         mergedEntries,
       );
-      const selectionWasRemoved = state.selectedId !== null &&
+      const selectionWasRemoved = state.sourceOpenMode !== "diff" && state.selectedId !== null &&
         !updated.entries.some((entry) => entry.id === state.selectedId);
       return {
         ...updated,
@@ -1835,7 +1825,6 @@ export const useLogStore = create<LogState>((set, get) => ({
         sourceA,
         sourceB,
         displayMode: "side-by-side",
-        selectedEntry: null,
         entriesA,
         entriesB,
         commonKeys,
@@ -1845,6 +1834,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         stats,
       },
       sourceOpenMode: "diff" as SourceOpenMode,
+      selectedId: null,
     });
   },
 
@@ -1856,14 +1846,8 @@ export const useLogStore = create<LogState>((set, get) => ({
         ? state.preDiffSourceOpenMode
         : state.sourceOpenMode,
       preDiffSourceOpenMode: null,
+      selectedId: state.sourceOpenMode === "diff" ? null : state.selectedId,
     }));
-  },
-
-  selectDiffEntry: (entry) => {
-    set((state) => {
-      if (state.sourceOpenMode !== "diff" || !state.diffState) return state;
-      return { diffState: { ...state.diffState, selectedEntry: entry } };
-    });
   },
 
   setDiffDisplayMode: (mode) => {

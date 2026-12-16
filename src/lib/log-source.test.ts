@@ -1010,33 +1010,6 @@ describe("source loading progress ownership", () => {
     expect(useLogStore.getState().openFilePath).toBe(targetPath);
   });
 
-  it("failed path open preserves the current viewer when requested", async () => {
-    const currentPath = sourceEntries[0].path;
-    const currentSource: LogSource = { kind: "file", path: currentPath };
-    commands.openLogSourceFile.mockResolvedValueOnce({
-      ...parseResult,
-      filePath: currentPath,
-      entries: [makeEntry(1, currentPath, "AppEnforce line")],
-      totalLines: 1,
-    });
-    await loadLogSource(currentSource);
-    const { entries, sourceStatus } = useLogStore.getState();
-    commands.openLogSourceFile.mockRejectedValueOnce(new Error("missing file"));
-
-    await expect(loadPathAsLogSource("C:/Windows/CCM/Logs/Missing.log", {
-      fallbackToFolder: false,
-      preserveViewerOnFailure: true,
-    })).rejects.toThrow("missing file");
-
-    expect(useLogStore.getState()).toMatchObject({
-      openFilePath: currentPath,
-      activeSource: currentSource,
-      entries,
-      sourceStatus,
-      isLoading: false,
-    });
-  });
-
   it("clears progress when a progressive source load fails", async () => {
     commands.parseFilesBatch.mockRejectedValueOnce(new Error("batch failed"));
 

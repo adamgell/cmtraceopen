@@ -177,7 +177,6 @@ export function useAppActions(): AppActionHandlers {
   const isLoading = useLogStore((state) => state.isLoading);
   const isPaused = useLogStore((state) => state.isPaused);
   const entriesCount = useLogStore((state) => state.entries.length);
-  const isComparing = useLogStore((state) => state.sourceOpenMode === "diff");
   const activeSource = useLogStore((state) => state.activeSource);
   const openFilePath = useLogStore((state) => state.openFilePath);
   const selectedSourceFilePath = useLogStore(
@@ -276,8 +275,8 @@ export function useAppActions(): AppActionHandlers {
     const canToggleSidebar = capabilities.sidebar ?? true;
     const canToggleDetailsPane = capabilities.detailsPane ?? false;
     const canToggleInfoPane = capabilities.infoPane ?? false;
-    const canFind = (capabilities.findBar ?? false) && !isComparing && entriesCount > 0;
-    const hasFindSession = canFind && findQuery.trim().length > 0 && findMatchCount > 0;
+    const hasFindSession =
+      findQuery.trim().length > 0 && findMatchCount > 0;
 
     return {
       canOpenSources: !isSourceCommandBusy,
@@ -289,7 +288,7 @@ export function useAppActions(): AppActionHandlers {
         (capabilities.tailing ?? false) &&
         !isLoading &&
         refreshSource !== null,
-      canFind,
+      canFind: (capabilities.findBar ?? false) && entriesCount > 0,
       hasFindSession,
       canFilter:
         (capabilities.findBar ?? false) &&
@@ -354,7 +353,6 @@ export function useAppActions(): AppActionHandlers {
     findMatchCount,
     findQuery,
     intuneEvidenceBundle,
-    isComparing,
     isFiltering,
     isLoading,
     isPaused,

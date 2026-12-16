@@ -462,7 +462,7 @@ export function AppShell() {
       <GlobalWorkspaceListeners />
       <Toolbar />
       {getWorkspace(activeView).capabilities?.tabStrip && <TabStrip />}
-      {showFindBar && sourceOpenMode !== "diff" && getWorkspace(activeView).capabilities?.findBar && (
+      {showFindBar && getWorkspace(activeView).capabilities?.findBar && (
         <FindBar onClose={() => setShowFindBar(false)} />
       )}
 
