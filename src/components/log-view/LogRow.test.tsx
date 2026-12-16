@@ -37,6 +37,7 @@ function renderRow(severity: Severity, overrides: Partial<LogEntry> = {}) {
       gridTemplateColumns="40px 1fr"
       listFontSize={13}
       rowLineHeight={18}
+      logTextLineLimit={1}
       severityPalette={palette}
       highlightText=""
       highlightCaseSensitive={false}
