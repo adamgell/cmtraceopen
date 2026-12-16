@@ -391,9 +391,10 @@ export function DnsDhcpWorkspace() {
             <p>Logging is configured outside this app; there are no saved settings to restore.</p>
           )}
           <p>
-            Enabling writes DNS diagnostics to{" "}
-            {loggingStatus.logFilePath || "the default path %windir%\\System32\\dns\\dns.log"}{" "}
-            and can increase disk usage with traffic. Review the server's file size and rollover settings before enabling.
+            {loggingStatus.logFilePath
+              ? `DNS diagnostics will be written to ${loggingStatus.logFilePath}.`
+              : "The configured log path could not be verified. The default is %windir%\\System32\\dns\\dns.log. Verify the log path before enabling."}{" "}
+            Logging can increase disk usage with traffic. Review the server's file size and rollover settings before enabling.
           </p>
           <Button size="small" appearance="primary" disabled={enabling || isLoading} onClick={() => void handleChangeDnsLogging(true)}>
             {enabling ? "Enabling..." : "Enable DNS debug logging"}

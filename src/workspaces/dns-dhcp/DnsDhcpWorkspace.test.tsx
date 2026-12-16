@@ -143,9 +143,12 @@ describe("DnsDhcpWorkspace", () => {
     });
     expect(screen.getByText("DNS Server")).toBeVisible();
     expect(screen.getByRole("button", { name: "Enable DNS debug logging" })).toBeEnabled();
-    expect(screen.getByText(/Review the server's file size and rollover settings/)).toHaveTextContent(
-      "%windir%\\System32\\dns\\dns.log",
-    );
+    const warning = screen.getByText(/Review the server's file size and rollover settings/);
+    expect(warning).toBeVisible();
+    expect(warning).toHaveTextContent(/configured log path could not be verified/i);
+    expect(warning).toHaveTextContent(/verify the log path before enabling/i);
+    expect(warning).toHaveTextContent("%windir%\\System32\\dns\\dns.log");
+    expect(warning).toHaveTextContent(/increase disk usage with traffic/i);
     expect(checkDnsLoggingStatus).toHaveBeenCalled();
   });
 
