@@ -2,6 +2,8 @@ import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LogListView } from "./LogListView";
+import { formatLogEntryTimestamp } from "../../lib/date-time-format";
+import { mergeEntries } from "../../lib/merge-entries";
 import { useFilterStore } from "../../stores/filter-store";
 import { useLogStore } from "../../stores/log-store";
 import { useMarkerStore } from "../../stores/marker-store";
@@ -59,7 +61,7 @@ vi.mock("./LogRow", () => ({
     rowDomId: string;
     onToggleMarker?: (filePath: string, lineId: number) => void;
   }) => (
-    <div id={rowDomId} className="log-row">
+    <div id={rowDomId} className="log-row" data-time={formatLogEntryTimestamp(entry) ?? ""}>
       <button
         aria-label={`Toggle marker ${entry.id}`}
         onClick={() => onToggleMarker?.(entry.filePath, entry.id)}
@@ -286,6 +288,40 @@ describe("LogListView", () => {
     expect(saveMarkers).toHaveBeenNthCalledWith(1, firstPath);
     expect(saveMarkers).toHaveBeenNthCalledWith(2, secondPath);
   });
+  it("keeps merged continuations attached when sorting by Date/Time", () => {
+    const rows = (file: string, times: (number | null)[]) =>
+      times.map((timestamp, index) => ({
+        ...makeEntry(index + 1, `/logs/${file}.log`, `${file}:${index + 1}`),
+        timestamp,
+        timestampDisplay: null,
+      }));
+    const entries = mergeEntries({
+      app: rows("app", [null, 1_000, null, 3_000, null]),
+      ime: rows("ime", [1_000, 2_000]),
+    });
+    useLogStore.setState({
+      sourceOpenMode: "merged",
+      entries,
+      activeColumns: ["severity", "dateTime", "message"],
+    });
+    const view = render(<LogListView />);
+    const sort = view.getByTitle("Sort by Date/Time");
+    const order = () => Array.from(view.container.querySelectorAll(".log-row"),
+      (row) => row.textContent);
+    const early = ["app:1", "app:2", "app:3", "ime:1"];
+    const late = ["app:4", "app:5"];
+    const ascending = [...early, "ime:2", ...late];
+    expect(order()).toEqual(ascending);
+    fireEvent.click(sort);
+    const first = order();
+    fireEvent.click(sort);
+    expect([first, order()]).toEqual([ascending, [...late, "ime:2", ...early]]);
+    for (const message of ["app:1", "app:3", "app:5"]) {
+      expect(view.getByText(message)).toHaveAttribute("data-time", "");
+    }
+    expect(view.getByText("app:2").getAttribute("data-time")).toBeTruthy();
+  });
+
   it("names the active row when it is inside the virtual window", () => {
     virtualWindow.limit = null;
     const entries = [1, 2, 3, 4, 5].map((n) => makeEntry(n, "/logs/alpha.log"));
