@@ -369,7 +369,10 @@ pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
             })
             .collect(),
         raw_xml: redact_raw_xml(&record.raw_xml),
-        source_label: redact_export_text(&record.source_label),
+        source_label: cmtraceopen_parser::diagnosis::redacted_remote_source_label(
+            &record.source_label,
+        )
+        .unwrap_or_else(|| redact_export_text(&record.source_label)),
         origin_kind: record.origin_kind,
         task: record.task,
         opcode: record.opcode,
@@ -1277,6 +1280,24 @@ mod tests {
         ] {
             assert!(first.get(snake).is_none(), "{snake} leaked in snake_case");
         }
+    }
+
+    #[test]
+    fn remote_publication_masks_json_alias_distinct_from_computer() {
+        use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+
+        let mut event = record("hello");
+        event.source_label = "Remote: LAB-ALIAS".into();
+        event.computer = "LAB-NODE".into();
+        let json = export_records(std::slice::from_ref(&event), ExportFormat::Json).unwrap();
+        assert!(!json.contains("LAB-ALIAS"));
+        assert!(!json.contains("LAB-NODE"));
+        let restored: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            restored[0].source_label,
+            format!("Remote: {}", redact_field_value("host", "LAB-ALIAS"))
+        );
+        assert_eq!(event.source_label, "Remote: LAB-ALIAS");
     }
 
     #[test]

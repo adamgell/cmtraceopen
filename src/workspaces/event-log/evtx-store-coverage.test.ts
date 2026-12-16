@@ -24,6 +24,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
+import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 const { useEvtxStore, drainStreamedRecords, resetStreamedRecords } = await import("./evtx-store");
 
 /** Delivers a batch the way the backend emits one. */
@@ -1943,6 +1944,21 @@ describe("remote event sources", () => {
     expect(state.coverageGaps).toEqual([
       "lab-host: remote source access denied (access denied)",
     ]);
+  });
+
+  it("qualifies remote enumeration denial once without inventing a channel", async () => {
+    const machine = "LAB-REDACTION-Q7";
+    const reason = `remote source access denied (${machine}, error 5)`;
+    invoke.mockRejectedValueOnce(new Error(`${machine}: ${reason}`));
+
+    await useEvtxStore.getState().enumerateRemoteChannels(machine);
+
+    const state = useEvtxStore.getState();
+    expect(state.records).toEqual([]);
+    expect(state.coverageGaps).toEqual([`${machine}: ${reason}`]);
+    expect(mergeDiagnosisCoverageGaps(
+      state.coverageDetails, [], state.coverageGaps, state.tailCoverageGaps,
+    )).toEqual([{ source: machine, remoteMachine: machine, kind: "accessDenied", reason }]);
   });
 
   it("records remote enumeration denial or unavailability as coverage", async () => {

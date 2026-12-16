@@ -1226,7 +1226,7 @@ pub(crate) fn validate_diagnosis_log_entry(
     Ok(())
 }
 
-fn remote_coverage_channel<'a>(source: &'a str, machine: &str) -> Option<&'a str> {
+fn remote_coverage_suffix<'a>(source: &'a str, machine: &str) -> Option<&'a str> {
     // The qualifier comes from the normalized remote route. Local channels and archive paths
     // also contain slashes, so only an explicit, matching qualifier authorizes masking.
     if machine.is_empty()
@@ -1236,10 +1236,16 @@ fn remote_coverage_channel<'a>(source: &'a str, machine: &str) -> Option<&'a str
     {
         return None;
     }
-    source
-        .strip_prefix(machine)?
-        .strip_prefix('/')
-        .filter(|channel| !channel.trim().is_empty())
+    let suffix = source.strip_prefix(machine)?;
+    if suffix.is_empty()
+        || suffix
+            .strip_prefix('/')
+            .is_some_and(|channel| !channel.trim().is_empty())
+    {
+        Some(suffix)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn validate_diagnosis_coverage_gaps(
@@ -1349,7 +1355,7 @@ pub(crate) fn validate_diagnosis_coverage_gaps(
                 MAX_DIAGNOSIS_STRING_BYTES,
                 &mut total_bytes,
             )?;
-            if remote_coverage_channel(&gap.source, machine).is_none() {
+            if remote_coverage_suffix(&gap.source, machine).is_none() {
                 return Err("coverage remote machine must qualify the live source".to_string());
             }
         }
@@ -1505,9 +1511,9 @@ pub(crate) fn diagnosis_finding_for_gap(
         .map(|count| format!("{count} additional live tail diagnostics were coalesced"))
         .unwrap_or(gap.reason);
     let (source, reason) = match gap.remote_machine.as_deref().and_then(|machine| {
-        remote_coverage_channel(&gap.source, machine).map(|channel| (machine, channel))
+        remote_coverage_suffix(&gap.source, machine).map(|suffix| (machine, suffix))
     }) {
-        Some((machine, channel)) => {
+        Some((machine, suffix)) => {
             use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
 
             let token = redact_field_value("host", machine);
@@ -1517,7 +1523,7 @@ pub(crate) fn diagnosis_finding_for_gap(
             } else {
                 redact_remote_coverage_reason(reason, machine, &token)
             };
-            (format!("{token}/{channel}"), reason)
+            (format!("{token}{suffix}"), reason)
         }
         None => (gap.source, reason),
     };
@@ -2263,6 +2269,53 @@ mod tests {
             keywords: None,
             mapped: Vec::new(),
         }
+    }
+
+    #[test]
+    fn remote_publication_accepts_host_only_enumeration_denial() {
+        use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+
+        let mut gap = super::EvtxCoverageGap::new(
+            "LAB-TEST",
+            super::EvtxCoverageGapKind::AccessDenied,
+            "Access denied on LAB-TEST",
+        );
+        gap.remote_machine = Some("LAB-TEST".into());
+        super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+        let finding = super::diagnosis_finding_for_gap(gap);
+        assert_eq!(
+            finding.coverage_gaps[0].source,
+            redact_field_value("host", "LAB-TEST")
+        );
+        assert!(!serde_json::to_string(&finding)
+            .unwrap()
+            .contains("LAB-TEST"));
+    }
+
+    #[test]
+    fn remote_publication_masks_diagnosis_alias_distinct_from_computer() {
+        use cmtraceopen_parser::diagnosis::{
+            adapt_event_entry, redacted_display_projection, summarize_cross_source,
+        };
+        use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+
+        let mut record = diagnosis_record(super::super::models::EvtxOriginKind::Event, "");
+        record.source_label = "Remote: LAB-ALIAS".into();
+        record.computer = "LAB-NODE".into();
+        let identity = super::diagnosis_record_identity(&record);
+        let input = super::diagnosis_event_input(record, &identity).unwrap();
+        let summary = redacted_display_projection(summarize_cross_source(
+            vec![adapt_event_entry(input.entry)],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(!json.contains("LAB-ALIAS"));
+        assert!(!json.contains("LAB-NODE"));
+        assert!(json.contains(&format!(
+            "Remote: {}",
+            redact_field_value("host", "LAB-ALIAS")
+        )));
     }
 
     #[test]

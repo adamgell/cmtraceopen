@@ -2058,11 +2058,29 @@ fn redact_evidence(reference: &mut EvidenceRef, machines: &BTreeMap<String, Stri
     }
 }
 
+/// Masks the normalized remote route without interpreting file paths as hosts.
+pub fn redacted_remote_source_label(source: &str) -> Option<String> {
+    use crate::intune::apps::windows::common::redact_field_value;
+
+    let machine = source.strip_prefix("Remote: ")?;
+    if machine.is_empty()
+        || machine.trim() != machine
+        || machine.contains(['/', '\\'])
+        || machine.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(format!("Remote: {}", redact_field_value("host", machine)))
+}
+
 fn collect_machines_from_evidence(
     reference: &EvidenceRef,
     machines: &mut BTreeMap<String, String>,
 ) {
     if let EvidenceRef::Event(value) = reference {
+        if let Some(masked) = redacted_remote_source_label(&value.source) {
+            machines.insert(value.source.clone(), masked);
+        }
         if let Some(machine) = value.machine.as_deref() {
             let (label, value) = machine.split_once('=').unwrap_or(("ComputerName", machine));
             let replacement = redact_labeled_value(label, value);

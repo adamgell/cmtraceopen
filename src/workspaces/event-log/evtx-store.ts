@@ -1368,10 +1368,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         });
         let updatedChannels = channels;
         let loadError: string | null = null;
-        const emptyRemoteGaps =
-          remoteMachine && channels.length === 0
-            ? [`${remoteMachine}: remote source is empty (no channels available)`]
-            : [];
+        const emptyRemoteGaps: EvtxCoverageGap[] = remoteMachine && channels.length === 0
+          ? [{ source: remoteMachine, remoteMachine, kind: "empty", reason: "remote source is empty (no channels available)" }]
+          : [];
 
         // Show channels immediately, then load events in parallel
         const selectedNames = new Set(availableCore);
@@ -1385,9 +1384,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           sourceManifest: null,
           isLoading: true,
           loadError: null,
-          coverageGaps: emptyRemoteGaps,
+          coverageGaps: emptyRemoteGaps.map(formatCoverageGap),
           loadStartTime: startTime,
-          coverageDetails: [],
+          coverageDetails: emptyRemoteGaps,
           archiveMembers: [],
           loadElapsedMs: null,
           selectedChannels: selectedNames,
@@ -1511,21 +1510,27 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
         const message = error instanceof Error ? error.message : String(error);
         const remoteMachine = get().remoteMachine;
-        const remoteGap = remoteMachine
-          ? message.startsWith(`${remoteMachine}:`)
-            ? message
-            : message.includes("access denied") || message.includes("credentials rejected")
-              ? `${remoteMachine}: remote source access denied (${message})`
-              : message.includes("unavailable")
-                ? `${remoteMachine}: remote source unavailable (${message})`
-                : `${remoteMachine}: remote source query failed (${message})`
-          : null;
+        const remoteGaps: EvtxCoverageGap[] = [];
+        if (remoteMachine) {
+          const prefix = `${remoteMachine}:`;
+          const qualified = message.startsWith(prefix);
+          const detail = qualified ? message.slice(prefix.length).trimStart() : message;
+          const denied = /^(?:[^:]+: )?(?:(?:remote source )?access denied|credentials rejected)(?: \(|$)/.test(detail);
+          const category = denied ? "remote source access denied"
+            : detail.includes("unavailable") ? "remote source unavailable"
+            : "remote source query failed";
+          remoteGaps.push({
+            source: remoteMachine,
+            remoteMachine,
+            kind: denied ? "accessDenied" : "record",
+            reason: qualified ? detail : `${category} (${detail})`,
+          });
+        }
         set((state) => ({
           isLoading: false,
           loadError: message,
-          coverageGaps: remoteGap
-            ? mergeCoverageGaps(state.coverageGaps, [remoteGap])
-            : state.coverageGaps,
+          coverageGaps: mergeCoverageGaps(state.coverageGaps, remoteGaps.map(formatCoverageGap)),
+          coverageDetails: mergeStructuredCoverageGaps(state.coverageDetails, remoteGaps),
         }));
       }
     })();
