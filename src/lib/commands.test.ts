@@ -14,6 +14,7 @@ import {
   graphCancelAuthentication,
   graphReserveInteractiveOperation,
   graphRequestMissingPermissions,
+  graphSignOut,
   appendEventLogAnalysisChunk,
   appendEventLogExportChunk,
   clearEventLogChannel,
@@ -561,6 +562,7 @@ function validGraphStatus() {
   return {
     isAuthenticated: true,
     userPrincipalName: "admin@contoso.com",
+    appRegistrationClientId: null,
     objectId: "00000000-0000-0000-0000-0000000000a1",
     tenantId: "tenant-1",
     grantedScopes: ["DeviceManagementManagedDevices.Read.All"],
@@ -808,6 +810,7 @@ describe("Graph authentication IPC boundary", () => {
       () => graphCancelAuthentication("auth-request-1"),
       "true",
     ],
+    ["graph_sign_out", () => graphSignOut(), undefined],
     [
       "graph_request_missing_permissions",
       () => graphRequestMissingPermissions("permission-request-1"),

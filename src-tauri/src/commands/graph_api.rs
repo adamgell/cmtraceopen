@@ -115,6 +115,40 @@ pub async fn graph_authenticate(
 
 #[tauri::command]
 #[cfg(target_os = "windows")]
+pub async fn graph_authenticate_app_registration(
+    attempt_id: String,
+    tenant_id: String,
+    client_id: String,
+    client_secret: String,
+    state: tauri::State<'_, GraphAuthState>,
+) -> CmdResult<GraphAuthAttemptResult> {
+    let state = state.inner().clone();
+    let lease = state.claim_interactive_operation(
+        &attempt_id,
+        graph_api::GraphInteractiveOperationKind::Authentication,
+    )?;
+    // Bind the attempt before it enters the blocking queue so a later sign-out
+    // can invalidate it even if the worker has not started yet.
+    let generation = match graph_api::prepare_app_registration_authentication(&state) {
+        Ok(generation) => generation,
+        Err(result) => return Ok(*result),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        graph_api::authenticate_app_registration(
+            &state,
+            &lease,
+            generation,
+            &tenant_id,
+            &client_id,
+            &client_secret,
+        )
+    })
+    .await
+    .map_err(|_| AppError::Internal("GraphAppRegistrationTaskFailed".to_owned()))
+}
+
+#[tauri::command]
+#[cfg(target_os = "windows")]
 pub fn graph_cancel_authentication(
     attempt_id: String,
     state: tauri::State<'_, GraphAuthState>,
@@ -153,8 +187,9 @@ pub fn graph_get_auth_status(state: tauri::State<'_, GraphAuthState>) -> GraphAu
 
 #[tauri::command]
 #[cfg(target_os = "windows")]
-pub fn graph_sign_out(state: tauri::State<'_, GraphAuthState>) {
+pub fn graph_sign_out(state: tauri::State<'_, GraphAuthState>) -> GraphAuthStatus {
     graph_api::sign_out(&state);
+    GraphAuthStatus::disconnected()
 }
 
 #[tauri::command]

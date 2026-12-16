@@ -1,7 +1,7 @@
 //! Thin Tauri IPC surface for local-only ESP diagnostic sessions.
 //!
 //! Optional Graph enrichment is intentionally not part of this manager. The
-//! existing authenticated Graph/WAM coordinator runs separately in the
+//! existing authenticated Graph coordinator runs separately in the
 //! frontend and overlays its result only when the user has enabled Graph.
 
 use std::path::Path;

@@ -330,7 +330,7 @@ impl EspGraphEndpoint {
     }
 }
 
-/// Portable endpoint provider. The Windows adapter attaches the in-memory WAM
+/// Portable endpoint provider. The Windows adapter attaches the in-memory Graph
 /// token; fake providers exercise this orchestration on every host platform.
 pub trait EspGraphProvider: Send + Sync {
     fn get(
