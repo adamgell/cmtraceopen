@@ -25,6 +25,60 @@ fn record(message: &str) -> EvtxRecord {
 }
 
 #[test]
+fn structured_account_name_in_native_fallback_does_not_contradict_mdm_success() {
+    use app_lib::event_log::models::EvtxField;
+    use cmtraceopen_parser::diagnosis::{adapt_event_entry_with_data, FindingClass};
+    use cmtraceopen_parser::intune::apps::windows::ime::models::{
+        EventLogChannel, EventLogEntry, EventLogSeverity,
+    };
+
+    for account in ["0x80070490", "failed"] {
+        let mut fields = [
+            EvtxField {
+                name: "Status".into(),
+                value: "Success".into(),
+            },
+            EvtxField {
+                name: "Account Name".into(),
+                value: account.into(),
+            },
+        ];
+        for _ in 0..2 {
+            let message = build_event_data_summary(&fields);
+            let entry = EventLogEntry {
+                id: 12,
+                channel: EventLogChannel::DeviceManagementOperational,
+                channel_display: "Microsoft-Windows-DeviceManagement/Operational".into(),
+                provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider"
+                    .into(),
+                event_id: 75,
+                severity: EventLogSeverity::Information,
+                timestamp: "2026-08-18T12:00:00Z".into(),
+                computer: Some("WIN-TEST".into()),
+                message: message.clone(),
+                correlation_activity_id: None,
+                source_file: "MDM.evtx".into(),
+            };
+            let data = fields.each_ref().map(|f| format!("{}={}", f.name, f.value));
+            let event = adapt_event_entry_with_data(entry, &data);
+            assert!(
+                event.error_tokens.is_empty(),
+                "{message} {:?}",
+                event.error_tokens
+            );
+            assert!(
+                event.findings.iter().all(|finding| !matches!(
+                    finding.class,
+                    FindingClass::ContradictoryEvidence | FindingClass::ConfirmedFailure
+                )),
+                "{message}"
+            );
+            fields.reverse();
+        }
+    }
+}
+
+#[test]
 fn nested_security_labels_are_masked_in_fields_and_fallback_descriptions() {
     let text = "Account Name: fixture-account\r\nWorkstation Name: fixture-workstation";
     let mut provider = record(text);

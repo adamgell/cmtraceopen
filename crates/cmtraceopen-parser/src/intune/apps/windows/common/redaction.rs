@@ -931,7 +931,11 @@ pub(crate) fn redact_text_parts(message: &str, fields: &[&str]) -> String {
         if index != 0 {
             masked.push(' ');
         }
-        masked.push_str(&redact_security_event_fields(&projected));
+        if projected.contains("</") {
+            append_xml_security_fields(&mut masked, &projected);
+        } else {
+            masked.push_str(&redact_security_event_fields(&projected));
+        }
         if masked.len() > MAX_REDACTION_TEXT_BYTES {
             return REDACTION_OVERSIZE_MARKER.to_owned();
         }
@@ -1013,9 +1017,13 @@ pub(crate) fn redact_xml_text(value: &str) -> String {
     let Some(projected) = redact_split_xml_security_fields(value) else {
         return REDACTION_OVERSIZE_MARKER.to_owned();
     };
-    let value = projected.as_ref();
+    let mut masked = String::with_capacity(projected.len());
+    append_xml_security_fields(&mut masked, &projected);
+    redact_shared_text(&masked)
+}
+
+fn append_xml_security_fields(masked: &mut String, value: &str) {
     let markup = xml_markup_re();
-    let mut masked = String::with_capacity(value.len());
     let mut start = 0;
     for span in markup.find_iter(value) {
         if start < span.start() {
@@ -1032,7 +1040,6 @@ pub(crate) fn redact_xml_text(value: &str) -> String {
         start = span.end();
     }
     masked.push_str(&redact_security_event_fields(&value[start..]));
-    redact_shared_text(&masked)
 }
 
 fn redact_secret_and_upn_tokens(value: &str) -> String {

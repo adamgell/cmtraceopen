@@ -1076,7 +1076,13 @@ fn split_event_data_field(field: &str) -> Option<(&str, &str)> {
 fn is_event_account_field(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "account name" | "account domain" | "network account name" | "network account domain"
+        "account name"
+            | "account domain"
+            | "network account name"
+            | "network account domain"
+            | "targetusername"
+            | "subjectusername"
+            | "subjectdomainname"
     )
 }
 
@@ -1090,7 +1096,7 @@ pub fn event_data_summary_value(value: &str) -> Cow<'_, str> {
     Cow::Owned(head)
 }
 
-fn blank_rendered_correlation_fields<'a>(
+fn blank_rendered_identity_fields<'a>(
     message: &'a str,
     fields: &BTreeMap<&str, Vec<Cow<'_, str>>>,
 ) -> Cow<'a, str> {
@@ -1709,6 +1715,7 @@ fn mask_sensitive_xml(value: &str) -> String {
         "Credentials|CredentialData|Authorization|AADTenantId|TenantId|DeviceId|",
         "HardwareHash|UserName|UserId|UserPrincipalName|RunAsUser|RunAsAccount|",
         "ComputerName|MachineName|HostName|DeviceName|RemoteHost|SubjectDomainName|",
+        "TargetUserName|SubjectUserName|",
         r"(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain)"
     );
     static SENSITIVE_ELEMENT_SELF_CLOSING_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1796,28 +1803,31 @@ fn adapt_event_entry_for_family(
         activity_id: entry.correlation_activity_id.clone(),
     });
     let evidence_id = evidence.stable_id();
-    let mut diagnostic_text = entry.message.clone();
+    let mut entry = entry;
     let mut token_fields = Vec::with_capacity(event_data.len());
-    let mut correlation_fields = BTreeMap::<_, Vec<_>>::new();
-    for value in event_data {
-        let field = split_event_data_field(value);
-        if field.is_some_and(|(name, _)| is_event_account_field(name)) {
-            continue;
-        }
-        diagnostic_text.push(' ');
-        diagnostic_text.push_str(value);
-        if let Some((name, value)) = field.filter(|(name, _)| is_correlation_id_name(name)) {
-            let values = correlation_fields.entry(name.trim()).or_default();
+    let mut identity_fields = BTreeMap::<_, Vec<_>>::new();
+    for field in event_data {
+        if let Some((name, value)) = split_event_data_field(field)
+            .filter(|(name, _)| is_event_account_field(name) || is_correlation_id_name(name))
+        {
+            let values = identity_fields.entry(name.trim()).or_default();
             values.push(Cow::Borrowed(value));
             if let Cow::Owned(short) = event_data_summary_value(value) {
                 values.push(Cow::Owned(short));
             }
             continue;
         }
-        token_fields.push(value.as_str());
+        token_fields.push(field.as_str());
     }
-    let message = blank_rendered_correlation_fields(&entry.message, &correlation_fields);
-    let mut token_text = redact_text_parts(&message, &token_fields);
+    if let Cow::Owned(message) = blank_rendered_identity_fields(&entry.message, &identity_fields) {
+        entry.message = message;
+    }
+    let mut diagnostic_text = entry.message.clone();
+    for field in &token_fields {
+        diagnostic_text.push(' ');
+        diagnostic_text.push_str(field);
+    }
+    let mut token_text = redact_text_parts(&entry.message, &token_fields);
     if !raw_xml.is_empty() {
         token_text.push(' ');
         token_text.push_str(&redact_diagnostic_xml(raw_xml));
@@ -2311,7 +2321,7 @@ impl<'a> MachineReplacements<'a> {
 }
 
 fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
-    let mut redacted = if value.contains("<![CDATA[") {
+    let mut redacted = if value.contains("<![CDATA[") || value.contains("</") {
         redact_diagnostic_xml(value)
     } else {
         redact_text(&mask_sensitive_xml(value))

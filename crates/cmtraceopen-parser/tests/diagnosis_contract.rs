@@ -896,6 +896,8 @@ fn xml_account_boundaries_keep_only_the_adjacent_error_code() {
         r#"<Data Name="Account Name">0x80070490</Data>"#,
         r#"<Data Name="Account Name"><![CDATA[0x80070490]]></Data>"#,
         r#"<Data Name="SubjectDomainName">0xBDF</Data>"#,
+        r#"<Data Name="TargetUserName">0x80070490</Data>"#,
+        r#"<Data Name="SubjectUserName">0x80070490</Data>"#,
     ] {
         let xml = format!(
             r#"<Event><EventData>{field}<Data Name="ErrorCode">0x80070005</Data></EventData></Event>"#
@@ -924,27 +926,32 @@ fn xml_account_boundaries_keep_only_the_adjacent_error_code() {
 }
 
 #[test]
-fn xml_account_boundaries_mask_cdata_in_a_normalized_message() {
-    let event = adapt_event_entry_with_data(
-        event_entry("Enrollment failed"),
-        &[
-            "Status=Failed".into(),
-            "Message=<Message><![CDATA[Account Domain: 0xBDF]]></Message>".into(),
-            "ErrorCode=0x80070005".into(),
-        ],
-    );
-    let codes: Vec<_> = event
-        .error_tokens
-        .iter()
-        .map(|token| token.raw.as_str())
-        .collect();
-    assert_eq!(codes, ["0x80070005"]);
-    let summary =
-        redacted_display_projection(summarize_cross_source(vec![event], Vec::new(), Vec::new()));
-    assert!(!summary.findings.is_empty());
-    let wire = serde_json::to_string(&summary).unwrap();
-    assert!(!wire.contains("0xBDF"), "{wire}");
-    assert!(wire.contains("0x80070005"), "{wire}");
+fn xml_account_boundaries_mask_a_normalized_message() {
+    for body in ["Account Domain: 0xBDF", "<![CDATA[Account Domain: 0xBDF]]>"] {
+        let event = adapt_event_entry_with_data(
+            event_entry("Enrollment failed"),
+            &[
+                "Status=Failed".into(),
+                format!("Message=<Message>{body}</Message>"),
+                "ErrorCode=0x80070005".into(),
+            ],
+        );
+        let codes: Vec<_> = event
+            .error_tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect();
+        assert_eq!(codes, ["0x80070005"], "{body}");
+        let summary = redacted_display_projection(summarize_cross_source(
+            vec![event],
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(!summary.findings.is_empty());
+        let wire = serde_json::to_string(&summary).unwrap();
+        assert!(!wire.contains("0xBDF"), "{body} {wire}");
+        assert!(wire.contains("0x80070005"), "{body} {wire}");
+    }
 }
 
 #[test]
