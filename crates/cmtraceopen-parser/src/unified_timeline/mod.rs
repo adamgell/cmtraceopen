@@ -785,6 +785,8 @@ const CORRELATION_CANDIDATE_BUDGET_REASON: &str =
 const MAX_CORRELATION_EDGE_BYTES: usize = 16 * 1024 * 1024;
 const CORRELATION_EDGE_BUDGET_REASON: &str =
     "correlation edge output budget reached; additional edges omitted";
+const CORRELATION_INPUT_ID_REASON: &str =
+    "correlation input limit reached; an omitted event conflicts with this origin ID";
 const CORRELATION_INPUT_PEER_REASON: &str =
     "correlation input limit reached; a same-machine exact identity peer was omitted";
 const TRANSPORT_PROJECTED_PEER_REASON: &str =
@@ -933,6 +935,13 @@ fn correlate_observations_inner<'a>(
     for origin in omitted_origins {
         let projected = is_transport_projected(origin);
         let observation = observation_from_origin(origin);
+        // Replays and confirmed copies were filtered before the omission pass.
+        // A conflicting navigation ID can invalidate an endpoint across activities.
+        if !projected {
+            if let Some((id, _)) = by_id.get_key_value(&observation.origin_id) {
+                origins_with_omitted_peers.insert(id.as_str(), CORRELATION_INPUT_ID_REASON);
+            }
+        }
         let Some(machine) = observation.machine else {
             continue;
         };
@@ -948,7 +957,7 @@ fn correlate_observations_inner<'a>(
                         let reason = origins_with_omitted_peers
                             .entry(member.as_str())
                             .or_insert(CORRELATION_INPUT_PEER_REASON);
-                        if projected {
+                        if projected && *reason != CORRELATION_INPUT_ID_REASON {
                             *reason = TRANSPORT_PROJECTED_PEER_REASON;
                         }
                     }

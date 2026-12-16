@@ -334,7 +334,7 @@ impl std::io::Write for ObservationWriter {
     }
 }
 
-fn observation_digest(record: &EvtxRecord) -> [u8; 32] {
+fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
     // The grid index and mapped columns are mutable. Use one lossless record number
     // and all original evidence, including fields absent from the timeline preview.
     let EvtxRecord {
@@ -400,12 +400,12 @@ fn observation_digest(record: &EvtxRecord) -> [u8; 32] {
         ),
     );
     let mut writer = ObservationWriter(Sha256::new());
-    serde_json::to_writer(&mut writer, &fields).expect("event evidence is serializable");
+    serde_json::to_writer(&mut writer, &fields)?;
     for text in [message, raw_xml] {
         writer.0.update((text.len() as u64).to_le_bytes());
         writer.0.update(text.as_bytes());
     }
-    writer.0.finalize().into()
+    Ok(writer.0.finalize().into())
 }
 
 fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
@@ -421,6 +421,15 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         };
     }
 
+    let mut identity_conflicts = identity_conflicts_for(record);
+    let observation_digest = match observation_digest(record) {
+        Ok(digest) => Some(digest),
+        Err(_) => {
+            // Keep the row as a possible competitor without trusting a partial digest.
+            identity_conflicts.insert(0, TRANSPORT_PROJECTED_EVENT.to_owned());
+            None
+        }
+    };
     TimelineOrigin::Event {
         stable_id: stable_event_id_with_occurrence(record, occurrence),
         source: record.source_label.clone(),
@@ -435,11 +444,11 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         device_id: record.device_id.clone(),
         user_id: record.user_id.clone().or_else(|| record.user_sid.clone()),
         process_start_time: record.process_start_time.clone(),
-        identity_conflicts: identity_conflicts_for(record),
+        identity_conflicts,
         event_id: record.event_id,
         record_id: record.event_record_id,
         record_id_text: record_id_text(record),
-        observation_digest: Some(observation_digest(record)),
+        observation_digest,
         duplicate_of: None,
     }
 }
@@ -930,7 +939,7 @@ impl TimelineBuilder {
 
     pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) {
         let mut origin = origin_of(record, 0);
-        if projected {
+        if projected && !is_transport_projected(&origin) {
             if let TimelineOrigin::Event {
                 observation_digest,
                 identity_conflicts,

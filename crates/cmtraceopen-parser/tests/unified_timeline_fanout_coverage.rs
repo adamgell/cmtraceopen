@@ -281,6 +281,36 @@ fn omitted_reused_id_disproves_a_unique_partner_but_a_replay_does_not() {
         assert_eq!(retained[0].strength, edges[0].strength);
         assert_eq!(retained[0].confidence, edges[0].confidence);
     }
+
+    for (id, expected) in [("activity-c", &replayed[0]), ("activity-a", &edges[0])] {
+        let mut other = event(id, 7, 78);
+        if let TimelineOrigin::Event { activity_id, .. } = &mut other {
+            *activity_id = Some("other-activity".into());
+        }
+        let (full, _) = correlate_origins([&a, &b, &other]);
+        let (limited, limited_gaps) = correlate_origins_with_omissions([&a, &b], [&other]);
+        if id == "activity-a" {
+            let gap = limited[0]
+                .coverage
+                .gap
+                .as_ref()
+                .expect("omitted ID conflict");
+            assert_eq!(gap.source, id);
+            assert_eq!(coverage_state(&gap.reason), TimelineCoverageState::Capped);
+            assert!(limited_gaps.contains(gap));
+        } else {
+            assert_eq!(
+                limited[0].coverage.state,
+                TimelineCorrelationCoverageState::Covered
+            );
+        }
+        for result in [full, limited] {
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].id, expected.id);
+            assert_eq!(result[0].strength, expected.strength, "{id}");
+            assert_eq!(result[0].confidence, expected.confidence, "{id}");
+        }
+    }
 }
 
 #[test]
