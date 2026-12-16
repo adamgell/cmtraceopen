@@ -125,3 +125,65 @@ fn multiple_failures_scenario_yields_two_distinct_incidents() {
         "incidents should be far apart in time"
     );
 }
+
+#[cfg(feature = "event-log")]
+#[test]
+fn duplicate_event_rows_do_not_corroborate_themselves() {
+    use app_lib::event_log::models::EvtxRecord;
+    use app_lib::event_log::timeline::{append, build};
+    use cmtraceopen_parser::unified_timeline::{origin_id, TimelineCorrelationKeyKind};
+
+    let first: EvtxRecord = serde_json::from_value(serde_json::json!({
+        "id": 0, "eventRecordId": 1234, "timestamp": "", "timestampEpoch": 1000,
+        "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+        "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+        "eventId": 76, "level": "Information", "computer": "TESTHOST-01",
+        "message": "first", "sourceLabel": "Live", "activityId": "{first-activity}"
+    }))
+    .expect("native event fixture");
+    let copies = [first.clone(), first.clone()];
+    let built = build(&[], &copies);
+    let mut appended = build(&[], &copies[..1]);
+    append(&mut appended, &[], &copies[1..]);
+    assert_eq!(appended, built);
+    assert_eq!(built.items.len(), 2);
+    let ids = built
+        .items
+        .iter()
+        .map(|item| origin_id(&item.origin))
+        .collect::<Vec<_>>();
+    assert_ne!(ids[0], ids[1]);
+    assert!(built.edges.is_empty(), "{:?}", built.edges);
+
+    let mut later = first.clone();
+    later.timestamp_epoch = 2_000;
+    let mut distinct = build(&[], &copies[..1]);
+    append(&mut distinct, &[], std::slice::from_ref(&later));
+    assert_eq!(distinct, build(&[], &[first.clone(), later]));
+    assert_eq!(distinct.edges.len(), 1);
+    assert_eq!(
+        distinct.edges[0].key.kind,
+        TimelineCorrelationKeyKind::ActivityId
+    );
+
+    let mut undated = first.clone();
+    undated.timestamp_epoch = 0;
+    let mut unplaced = build(&[], std::slice::from_ref(&undated));
+    append(&mut unplaced, &[], &[undated]);
+    assert_eq!(unplaced.unplaced.len(), 2);
+    assert!(unplaced.edges.is_empty());
+
+    let mut peer = first.clone();
+    peer.event_record_id += 1;
+    peer.timestamp_epoch = 3_000;
+    peer.message = "related to first".into();
+    append(&mut appended, &[], std::slice::from_ref(&peer));
+    assert_eq!(appended, build(&[], &[first.clone(), first, peer]));
+    assert_eq!(appended.items.len(), 3);
+    assert_eq!(appended.edges.len(), 1);
+    let edge = &appended.edges[0];
+    let peer_id = origin_id(&appended.items[2].origin);
+    assert_eq!(edge.key.kind, TimelineCorrelationKeyKind::ActivityId);
+    assert!(ids.contains(&edge.from_id));
+    assert_eq!(edge.to_id.as_deref(), Some(peer_id.as_str()));
+}

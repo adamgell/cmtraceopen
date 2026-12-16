@@ -301,6 +301,25 @@ describe("event-viewer shared font metrics", () => {
     expect(flatRow.firstElementChild).toBe(flatCells[0]);
   });
 
+  it("visits each retained event with a reused record number in the flat grid", () => {
+    seedEventLog();
+    const earlier = { ...RECORD, eventRecordId: 42, timestampEpoch: 1000, message: "Earlier event" };
+    const later = { ...earlier, id: 2, timestampEpoch: 2000, message: "Later event" };
+    useEvtxStore.setState({
+      records: [earlier, later, { ...RECORD, id: 3, eventRecordId: 43, timestampEpoch: 3000 }],
+      groupBy: [],
+      sortField: "time",
+      sortDirection: "asc",
+    });
+    const timeline = render(<EvtxTimeline />);
+    const [first, second] = recordGridRows(timeline.container);
+    act(() => first.focus());
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    expect(useEvtxStore.getState().selectedRecordId).toBe(later.id);
+    expect(second).toHaveFocus();
+    expect(new Set(virtualizerState.items.map((item) => item.key)).size).toBe(3);
+  });
+
   it("names channel-folder disclosure and selection controls", () => {
     useEvtxStore.setState({
       channels: [

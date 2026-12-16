@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { eventContent } from "./evtx-record-identity";
 import {
   assertParseResultShape,
   formatCoverageGap,
@@ -140,32 +141,7 @@ function recordFingerprint(record: EvtxRecord): string {
   const cached = recordFingerprintCache.get(record);
   if (cached !== undefined) return cached;
 
-  const fingerprint = JSON.stringify([
-    record.sourceLabel,
-    record.channel,
-    record.timestamp,
-    record.timestampEpoch,
-    record.provider,
-    record.eventId,
-    record.level,
-    record.computer,
-    record.message,
-    record.eventData.map((field) => [field.name, field.value]),
-    record.rawXml,
-    record.originKind ?? "event",
-    record.task,
-    record.opcode,
-    record.processId,
-    record.activityId,
-    record.relatedActivityId,
-    record.sessionId,
-    record.deviceId,
-    record.userId,
-    record.processStartTime,
-    record.threadId,
-    record.userSid,
-    record.keywords,
-  ]);
+  const fingerprint = eventContent(record);
   recordFingerprintCache.set(record, fingerprint);
   return fingerprint;
 }

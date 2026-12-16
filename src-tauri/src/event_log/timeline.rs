@@ -572,23 +572,40 @@ fn select_correlation_origins<'a>(
 /// correlation candidate. Skipping those ordinary origins is neutral and keeps an all-channel
 /// timeline from materializing hundreds of thousands of owned correlation observations.
 fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize) {
-    let origins = timeline
-        .items
-        .iter()
-        .map(|item| &item.origin)
-        .chain(timeline.unplaced.iter().map(|item| &item.origin));
-    let projection = select_correlation_origins(origins.clone(), limit);
+    // merge sorts equivalent rows together. For reused event numbers origin_sort_cmp
+    // ignores the navigation suffix but still compares the other provenance fields.
+    // Count each observation once before splitting retained and omitted evidence.
+    let origins = || {
+        timeline
+            .items
+            .chunk_by(|left, right| {
+                left.timestamp_ms == right.timestamp_ms
+                    && left.severity == right.severity
+                    && origin_sort_cmp(&left.origin, &right.origin).is_eq()
+                    && left.message == right.message
+            })
+            .map(|rows| &rows[0].origin)
+            .chain(
+                timeline
+                    .unplaced
+                    .chunk_by(|left, right| {
+                        left.reason == right.reason
+                            && origin_sort_cmp(&left.origin, &right.origin).is_eq()
+                    })
+                    .map(|rows| &rows[0].origin),
+            )
+    };
+    let projection = select_correlation_origins(origins(), limit);
     let omitted_origin_count = projection.omitted_origin_count();
     let retained_origin_count = projection.origins.len();
     let relevant_origin_count = projection.relevant_origin_count;
-    let omitted_origins = origins
-        .clone()
+    let omitted_origins = origins()
         .filter(|origin| carries_meaningful_correlation_identity(origin))
         .skip(retained_origin_count)
         .take(omitted_origin_count);
     let (edges, mut gaps) = correlate_origins_with_omissions(projection.origins, omitted_origins);
     let reuse_gap = event_record_reuse_gap();
-    if !gaps.contains(&reuse_gap) && has_reused_event_record_numbers(origins) {
+    if !gaps.contains(&reuse_gap) && has_reused_event_record_numbers(origins()) {
         gaps.push(reuse_gap);
     }
     if omitted_origin_count > 0 {
