@@ -766,6 +766,35 @@ describe("live batch delivery through initial and refresh loads", () => {
     expect(useEvtxStore.getState().isLoading).toBe(false);
   });
 
+  it("preserves a newer query started synchronously by a request subscriber", async () => {
+    const reply = deferred<unknown>();
+    let systemId: string | undefined;
+    invoke.mockImplementation((_name: string, args: { channels: string[]; requestId: string }) => {
+      if (args.channels[0] === "System") {
+        systemId = args.requestId;
+        return reply.promise;
+      }
+      return result("Application", []);
+    });
+    let newer: Promise<void> | undefined;
+    const unsubscribe = useEvtxStore.subscribe(() => {
+      unsubscribe();
+      newer = useEvtxStore.getState().queryChannels(["System"]);
+    });
+
+    await useEvtxStore.getState().queryChannels(["Application"]);
+    if (!newer || !systemId) throw new Error("Subscriber did not start the System query");
+    const stillLoading = useEvtxStore.getState().isLoading;
+    emitBatch("System", 0, [streamedRecord("System", 99)], systemId);
+    emitTerminal("System", 1, 1, systemId);
+    reply.resolve({ ...result("System", [], 1), then: undefined, totalRecords: 1 });
+    await newer;
+
+    expect(stillLoading).toBe(true);
+    expect(useEvtxStore.getState().records.map((record) => record.eventRecordId)).toEqual([99]);
+    expect(useEvtxStore.getState().isLoading).toBe(false);
+  });
+
   it("does not let a superseded refresh finish a newer query", async () => {
     useEvtxStore.setState({
       channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
