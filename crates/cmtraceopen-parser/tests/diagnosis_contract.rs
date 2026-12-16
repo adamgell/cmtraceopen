@@ -792,6 +792,23 @@ fn event_data_keeps_sensitive_field_masking_across_the_message_boundary() {
 }
 
 #[test]
+fn nested_secret_does_not_contradict_mdm_success() {
+    let mut entry = event_entry("MDM enrollment event received");
+    entry.severity = EventLogSeverity::Information;
+    let event = adapt_event_entry_with_data(
+        entry,
+        &[
+            "Status=Success".into(),
+            "Message=<Message><Password>failed</Password></Message>".into(),
+        ],
+    );
+    assert!(event.findings.iter().all(|finding| !matches!(
+        finding.class,
+        FindingClass::ContradictoryEvidence | FindingClass::ConfirmedFailure
+    )));
+}
+
+#[test]
 fn structured_account_name_does_not_contradict_mdm_success() {
     let mut entry = event_entry("MDM enrollment event received");
     entry.severity = EventLogSeverity::Information;
@@ -927,7 +944,12 @@ fn xml_account_boundaries_keep_only_the_adjacent_error_code() {
 
 #[test]
 fn xml_account_boundaries_mask_a_normalized_message() {
-    for body in ["Account Domain: 0xBDF", "<![CDATA[Account Domain: 0xBDF]]>"] {
+    for body in [
+        "Account Domain: 0xBDF",
+        "<![CDATA[Account Domain: 0xBDF]]>",
+        r#"<Data Name="TargetUserName">0x80070490</Data>"#,
+        "<Password>0xDEADBEEF</Password>",
+    ] {
         let event = adapt_event_entry_with_data(
             event_entry("Enrollment failed"),
             &[
@@ -949,7 +971,9 @@ fn xml_account_boundaries_mask_a_normalized_message() {
         ));
         assert!(!summary.findings.is_empty());
         let wire = serde_json::to_string(&summary).unwrap();
-        assert!(!wire.contains("0xBDF"), "{body} {wire}");
+        for hidden in ["0xBDF", "0x80070490", "0xDEADBEEF"] {
+            assert!(!wire.contains(hidden), "{body} {wire}");
+        }
         assert!(wire.contains("0x80070005"), "{body} {wire}");
     }
 }

@@ -26,46 +26,74 @@ fn record(message: &str) -> EvtxRecord {
 
 #[test]
 fn structured_account_name_in_native_fallback_does_not_contradict_mdm_success() {
+    for account in ["0x80070490", "failed"] {
+        check_native_fallback_identity("Success", "Account Name", account);
+    }
+}
+
+#[test]
+fn native_fallback_workstation_does_not_contradict_mdm_success() {
+    check_native_fallback_identity("Success", "Workstation Name", "0x80070490");
+}
+
+#[test]
+fn native_fallback_network_address_is_hidden_on_mdm_failure() {
+    check_native_fallback_identity("Failed", "Source Network Address", "192.0.2.15");
+}
+
+fn check_native_fallback_identity(status: &str, name: &str, value: &str) {
     use app_lib::event_log::models::EvtxField;
     use cmtraceopen_parser::diagnosis::{adapt_event_entry_with_data, FindingClass};
     use cmtraceopen_parser::intune::apps::windows::ime::models::{
         EventLogChannel, EventLogEntry, EventLogSeverity,
     };
 
-    for account in ["0x80070490", "failed"] {
-        let mut fields = [
-            EvtxField {
-                name: "Status".into(),
-                value: "Success".into(),
-            },
-            EvtxField {
-                name: "Account Name".into(),
-                value: account.into(),
-            },
-        ];
-        for _ in 0..2 {
-            let message = build_event_data_summary(&fields);
-            let entry = EventLogEntry {
-                id: 12,
-                channel: EventLogChannel::DeviceManagementOperational,
-                channel_display: "Microsoft-Windows-DeviceManagement/Operational".into(),
-                provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider"
-                    .into(),
-                event_id: 75,
-                severity: EventLogSeverity::Information,
-                timestamp: "2026-08-18T12:00:00Z".into(),
-                computer: Some("WIN-TEST".into()),
-                message: message.clone(),
-                correlation_activity_id: None,
-                source_file: "MDM.evtx".into(),
-            };
-            let data = fields.each_ref().map(|f| format!("{}={}", f.name, f.value));
-            let event = adapt_event_entry_with_data(entry, &data);
-            assert!(
-                event.error_tokens.is_empty(),
-                "{message} {:?}",
-                event.error_tokens
-            );
+    use cmtraceopen_parser::diagnosis::{redacted_display_projection, summarize_cross_source};
+    let mut fields = [
+        EvtxField {
+            name: "Status".into(),
+            value: status.into(),
+        },
+        EvtxField {
+            name: name.into(),
+            value: value.into(),
+        },
+    ];
+    for _ in 0..2 {
+        let message = build_event_data_summary(&fields);
+        let entry = EventLogEntry {
+            id: 12,
+            channel: EventLogChannel::DeviceManagementOperational,
+            channel_display: "Microsoft-Windows-DeviceManagement/Operational".into(),
+            provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider".into(),
+            event_id: 75,
+            severity: EventLogSeverity::Information,
+            timestamp: "2026-08-18T12:00:00Z".into(),
+            computer: Some("WIN-TEST".into()),
+            message: message.clone(),
+            correlation_activity_id: None,
+            source_file: "MDM.evtx".into(),
+        };
+        let data = fields.each_ref().map(|f| format!("{}={}", f.name, f.value));
+        let event = adapt_event_entry_with_data(entry, &data);
+        assert!(
+            event.error_tokens.is_empty(),
+            "{message} {:?}",
+            event.error_tokens
+        );
+        if status == "Failed" {
+            assert!(event
+                .findings
+                .iter()
+                .any(|finding| finding.class == FindingClass::ConfirmedFailure));
+            let summary = redacted_display_projection(summarize_cross_source(
+                vec![event],
+                Vec::new(),
+                Vec::new(),
+            ));
+            let wire = serde_json::to_string(&summary).unwrap();
+            assert!(!wire.contains(value), "{message} {wire}");
+        } else {
             assert!(
                 event.findings.iter().all(|finding| !matches!(
                     finding.class,
@@ -73,8 +101,8 @@ fn structured_account_name_in_native_fallback_does_not_contradict_mdm_success() 
                 )),
                 "{message}"
             );
-            fields.reverse();
         }
+        fields.reverse();
     }
 }
 

@@ -1073,17 +1073,18 @@ fn split_event_data_field(field: &str) -> Option<(&str, &str)> {
     field.split_once(['=', ':'])
 }
 
-fn is_event_account_field(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
+fn event_identity_kind(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
         "account name"
-            | "account domain"
-            | "network account name"
-            | "network account domain"
-            | "targetusername"
-            | "subjectusername"
-            | "subjectdomainname"
-    )
+        | "account domain"
+        | "network account name"
+        | "network account domain"
+        | "targetusername"
+        | "subjectusername"
+        | "subjectdomainname" => Some("account"),
+        "workstation name" | "source network address" => Some("host"),
+        _ => None,
+    }
 }
 
 /// Display one value in the native EventData fallback summary.
@@ -1271,9 +1272,12 @@ fn event_data_detail(pairs: &[(String, String)]) -> String {
     pairs
         .iter()
         .map(|(name, value)| {
-            if is_event_account_field(name) && !matches!(value.as_str(), "" | "-") {
-                let masked =
-                    crate::intune::apps::windows::common::redact_field_value("account", value);
+            let absent_address = name.eq_ignore_ascii_case("Source Network Address")
+                && matches!(value.as_str(), "(missing)" | "(unknown)" | "(none)");
+            if let Some(kind) = event_identity_kind(name)
+                .filter(|_| !matches!(value.as_str(), "" | "-") && !absent_address)
+            {
+                let masked = crate::intune::apps::windows::common::redact_field_value(kind, value);
                 format!("{name}={masked}")
             } else {
                 format!("{name}={value}")
@@ -1716,6 +1720,7 @@ fn mask_sensitive_xml(value: &str) -> String {
         "HardwareHash|UserName|UserId|UserPrincipalName|RunAsUser|RunAsAccount|",
         "ComputerName|MachineName|HostName|DeviceName|RemoteHost|SubjectDomainName|",
         "TargetUserName|SubjectUserName|",
+        r"Workstation[ \t]+Name|Source[ \t]+Network[ \t]+Address|",
         r"(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain)"
     );
     static SENSITIVE_ELEMENT_SELF_CLOSING_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1808,7 +1813,7 @@ fn adapt_event_entry_for_family(
     let mut identity_fields = BTreeMap::<_, Vec<_>>::new();
     for field in event_data {
         if let Some((name, value)) = split_event_data_field(field)
-            .filter(|(name, _)| is_event_account_field(name) || is_correlation_id_name(name))
+            .filter(|(name, _)| event_identity_kind(name).is_some() || is_correlation_id_name(name))
         {
             let values = identity_fields.entry(name.trim()).or_default();
             values.push(Cow::Borrowed(value));
@@ -1822,20 +1827,21 @@ fn adapt_event_entry_for_family(
     if let Cow::Owned(message) = blank_rendered_identity_fields(&entry.message, &identity_fields) {
         entry.message = message;
     }
-    let mut diagnostic_text = entry.message.clone();
-    for field in &token_fields {
-        diagnostic_text.push(' ');
-        diagnostic_text.push_str(field);
-    }
     let mut token_text = redact_text_parts(&entry.message, &token_fields);
+    if token_text.contains('<') {
+        token_text = mask_sensitive_xml(&token_text);
+        if token_text.len() > crate::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES {
+            token_text = crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER.to_owned();
+        }
+    }
+    let explicit_failure_signal = explicit_failure(&token_text);
+    let explicit_success_signal = explicit_success(&token_text);
     if !raw_xml.is_empty() {
         token_text.push(' ');
         token_text.push_str(&redact_diagnostic_xml(raw_xml));
     }
     let errors = enrich_error_tokens(&token_text);
     let pairs = event_data_pairs(event_data, raw_xml);
-    let explicit_failure_signal = explicit_failure(&diagnostic_text);
-    let explicit_success_signal = explicit_success(&diagnostic_text);
     let status_success = event_status(&pairs)
         .as_ref()
         .is_some_and(|(_, value)| success_status(value));
