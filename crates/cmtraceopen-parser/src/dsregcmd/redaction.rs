@@ -343,8 +343,13 @@ pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisRes
             .map(|active| projection.active_evidence(active)),
         scheduled_task_evidence: result
             .scheduled_task_evidence
-            .clone()
-            .and_then(DsregcmdScheduledTaskEvidence::validated),
+            .as_ref()
+            .and_then(|scheduled| {
+                DsregcmdScheduledTaskEvidence {
+                    enterprise_mgmt_guids: scheduled.enterprise_mgmt_guids.clone(),
+                }
+                .validated()
+            }),
         event_log_analysis: result
             .event_log_analysis
             .as_ref()
