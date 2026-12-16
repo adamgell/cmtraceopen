@@ -376,7 +376,7 @@ function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
       isNullableCommandString(value.eventRecordIdText)
     ) ||
     typeof value.timestamp !== "string" ||
-    !isFiniteCommandNumber(value.timestampEpoch) ||
+    !(value.timestampEpoch === null || isFiniteCommandNumber(value.timestampEpoch)) ||
     typeof value.provider !== "string" ||
     typeof value.channel !== "string" ||
     !isFiniteCommandNumber(value.eventId) ||
@@ -752,7 +752,7 @@ function isTimelineSourceMeta(value: unknown): boolean {
     typeof value.displayName === "string" &&
     typeof value.color === "string" &&
     isFiniteCommandNumber(value.entryCount) &&
-    (value.firewallExcluded == null || isNonNegativeCommandCount(value.firewallExcluded))
+    (value.timestampExcluded == null || isNonNegativeCommandCount(value.timestampExcluded))
   );
 }
 

@@ -5,6 +5,7 @@ import { useLogStore } from "../../stores/log-store";
 import { LOG_MONOSPACE_FONT_FAMILY, LOG_UI_FONT_FAMILY, getLogListMetrics } from "../../lib/log-accessibility";
 import { formatLogEntryTimestamp } from "../../lib/date-time-format";
 import { diffFileBaseName } from "../../lib/diff-entries";
+import { compareEntryTimes } from "../../lib/firewall-fields";
 import { useUiStore } from "../../stores/ui-store";
 import { DiffHeader } from "./DiffHeader";
 import type { LogEntry } from "../../types/log";
@@ -163,12 +164,9 @@ function UnifiedView({
       ...diffState.entriesA.map((e) => ({ entry: e, source: "a" as const })),
       ...diffState.entriesB.map((e) => ({ entry: e, source: "b" as const })),
     ];
-    all.sort((x, y) => {
-      if (x.entry.timestamp != null && y.entry.timestamp != null) {
-        if (x.entry.timestamp !== y.entry.timestamp) return x.entry.timestamp - y.entry.timestamp;
-      }
-      return x.entry.lineNumber - y.entry.lineNumber;
-    });
+    all.sort((x, y) =>
+      compareEntryTimes(x.entry, y.entry) || x.entry.lineNumber - y.entry.lineNumber
+    );
     return all;
   }, [diffState.entriesA, diffState.entriesB]);
 

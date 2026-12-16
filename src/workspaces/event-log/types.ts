@@ -4,7 +4,8 @@ export interface EvtxRecord {
   /** Lossless decimal EventRecordID emitted alongside the legacy numeric field. */
   eventRecordIdText?: string | null;
   timestamp: string;
-  timestampEpoch: number;
+  /** Null when the source cannot establish an absolute instant. Zero is a valid instant. */
+  timestampEpoch: number | null;
   provider: string;
   channel: string;
   eventId: number;

@@ -928,7 +928,7 @@ describe("EventLogWorkspace fixtures", () => {
           record.level === "Error" &&
           record.message.includes("keep"),
       )
-      .sort((left, right) => right.timestampEpoch - left.timestampEpoch);
+      .sort((left, right) => right.id - left.id);
     seedEventLog();
     useEvtxStore.setState({
       records,
