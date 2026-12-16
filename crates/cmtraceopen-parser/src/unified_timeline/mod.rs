@@ -149,9 +149,9 @@ pub enum TimelineOrigin {
         /// Native observation identity before display projection and navigation suffixing.
         #[serde(skip)]
         observation_digest: Option<[u8; 32]>,
-        /// A preceding row in this timeline already represents the same native evidence.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        duplicate_observation: bool,
+        /// Stable ID of the first row representing this same native observation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duplicate_of: Option<String>,
     },
 }
 
@@ -528,8 +528,11 @@ pub fn has_reused_event_record_numbers<'a>(
 ) -> bool {
     let mut seen_by_scope = HashMap::<_, HashMap<_, _>>::new();
     for origin in origins {
+        if is_transport_projected(origin) {
+            continue;
+        }
         let TimelineOrigin::Event {
-            duplicate_observation: false,
+            duplicate_of,
             stable_id,
             source,
             machine,
@@ -566,7 +569,7 @@ pub fn has_reused_event_record_numbers<'a>(
         ) else {
             continue;
         };
-        let occurrence = (stable_id.as_str(), *event_id);
+        let occurrence = (duplicate_of.as_deref().unwrap_or(stable_id), *event_id);
         let first = seen_by_scope
             .entry((source, machine, channel))
             .or_default()
@@ -1378,7 +1381,9 @@ pub fn correlate_origins_with_omissions<'a>(
     // Keep only retained evidence in the indexes, even when omissions are unbounded.
     let mut digests = HashSet::new();
     let mut public_events = HashSet::new();
-    let origins = origins
+    let mut public_ids = HashSet::new();
+    let mut copies = HashSet::new();
+    let mut origins = origins
         .into_iter()
         .filter(|&origin| match origin {
             TimelineOrigin::Event {
@@ -1386,26 +1391,37 @@ pub fn correlate_origins_with_omissions<'a>(
                 ..
             } => digests.insert(digest),
             TimelineOrigin::Event {
-                duplicate_observation: true,
+                duplicate_of: Some(_),
                 ..
-            } => false,
-            TimelineOrigin::Event { .. } => {
+            } => true,
+            TimelineOrigin::Event { stable_id, .. } => {
+                public_ids.insert(stable_id);
                 public_events.insert(origin);
                 true
             }
             TimelineOrigin::Log { .. } => true,
         })
         .collect::<Vec<_>>();
+    origins.retain(|&origin| match origin {
+        TimelineOrigin::Event {
+            observation_digest: None,
+            duplicate_of: Some(first),
+            ..
+        } => !public_ids.contains(first) && copies.insert(first),
+        _ => true,
+    });
     let omitted_origins = omitted_origins.into_iter().filter(|&origin| match origin {
         TimelineOrigin::Event {
             observation_digest: Some(digest),
             ..
         } => !digests.contains(digest),
         TimelineOrigin::Event {
-            duplicate_observation: true,
+            duplicate_of: Some(first),
             ..
-        } => false,
-        TimelineOrigin::Event { .. } => !public_events.contains(origin),
+        } => !public_ids.contains(first) && !copies.contains(first),
+        TimelineOrigin::Event { stable_id, .. } => {
+            !copies.contains(stable_id) && !public_events.contains(origin)
+        }
         TimelineOrigin::Log { .. } => false,
     });
     let reused_record_key = has_reused_event_record_numbers(origins.iter().copied());
@@ -1899,7 +1915,7 @@ mod tests {
                 record_id: 1,
                 record_id_text: Some("1".to_string()),
                 observation_digest: None,
-                duplicate_observation: false,
+                duplicate_of: None,
             },
         }
     }
@@ -2085,7 +2101,7 @@ mod tests {
             record_id: 42,
             record_id_text: Some("42".into()),
             observation_digest: None,
-            duplicate_observation: false,
+            duplicate_of: None,
         };
         let json = serde_json::to_value(&origin).expect("serializes");
 

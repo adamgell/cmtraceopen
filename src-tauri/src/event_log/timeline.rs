@@ -15,7 +15,7 @@ use cmtraceopen_parser::unified_timeline::{
     TRANSPORT_PROJECTED_EVENT,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::event_node::extract_event_identity;
 use super::models::{EvtxLevel, EvtxOriginKind, EvtxRecord};
@@ -440,7 +440,7 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         record_id: record.event_record_id,
         record_id_text: record_id_text(record),
         observation_digest: Some(observation_digest(record)),
-        duplicate_observation: false,
+        duplicate_of: None,
     }
 }
 
@@ -498,6 +498,7 @@ fn from_event_with_origin(
 struct EventOccurrence {
     index: usize,
     repeated: bool,
+    restored_overlap: bool,
 }
 
 fn event_occurrences<'a>(
@@ -512,20 +513,25 @@ fn event_occurrences<'a>(
             ..
         } = origin
         {
-            let (first, reused, _) = by_id.entry(event_origin_base_id(stable_id)).or_insert((
-                observation_digest,
-                false,
-                0,
-            ));
-            *reused |= *first != observation_digest;
+            let (first, reused, _) = by_id
+                .entry(event_origin_base_id(stable_id))
+                .or_insert((None, false, 0));
+            if let Some(digest) = observation_digest {
+                *reused |= *first.get_or_insert(digest) != digest;
+            }
         }
     }
     origins
         .map(|origin| {
-            let TimelineOrigin::Event { stable_id, .. } = origin else {
+            let TimelineOrigin::Event {
+                stable_id,
+                observation_digest,
+                ..
+            } = origin
+            else {
                 return EventOccurrence::default();
             };
-            let (_, reused, next) = by_id
+            let (first, reused, next) = by_id
                 .get_mut(event_origin_base_id(stable_id))
                 .expect("event occurrence was counted");
             let index = *next;
@@ -533,6 +539,7 @@ fn event_occurrences<'a>(
             EventOccurrence {
                 index,
                 repeated: *reused,
+                restored_overlap: first.is_some() && observation_digest.is_none(),
             }
         })
         .collect()
@@ -556,6 +563,13 @@ fn apply_event_occurrence(
     let base = event_origin_base_id(stable_id);
     if assign_id && (base != stable_id || occurrence.index > 0) {
         *stable_id = format!("{base}-{}", occurrence.index);
+    }
+    if occurrence.restored_overlap
+        && !identity_conflicts
+            .iter()
+            .any(|field| field == TRANSPORT_PROJECTED_EVENT)
+    {
+        identity_conflicts.push(TRANSPORT_PROJECTED_EVENT.to_owned());
     }
     let numbered = *record_id != 0
         || record_id_text.as_deref().is_some_and(|text| {
@@ -673,7 +687,7 @@ fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize)
     // A preview, decimal spelling or occurrence suffix can differ between copies.
     // Retain every navigation row but count each source observation only once.
     {
-        let mut seen = HashSet::new();
+        let mut seen = HashMap::new();
         for origin in timeline
             .items
             .iter_mut()
@@ -681,12 +695,14 @@ fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize)
             .chain(timeline.unplaced.iter_mut().map(|item| &mut item.origin))
         {
             if let TimelineOrigin::Event {
+                stable_id,
                 observation_digest: Some(digest),
-                duplicate_observation,
+                duplicate_of,
                 ..
             } = origin
             {
-                *duplicate_observation = !seen.insert(&*digest);
+                let first = seen.entry(&*digest).or_insert(stable_id.as_str());
+                *duplicate_of = (*first != stable_id.as_str()).then(|| (*first).to_owned());
             }
         }
     }
@@ -700,7 +716,7 @@ fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize)
                 !matches!(
                     origin,
                     TimelineOrigin::Event {
-                        duplicate_observation: true,
+                        duplicate_of: Some(_),
                         ..
                     }
                 )

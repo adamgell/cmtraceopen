@@ -303,6 +303,45 @@ mod native_observation_identity {
         event_record_reuse_gap, origin_id, TimelineCorrelationStrength, UnifiedTimeline,
     };
 
+    #[test]
+    fn restored_event_cannot_corroborate_an_identical_append() {
+        let row = activity_event();
+        let built = build(&[], std::slice::from_ref(&row));
+        let mut restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&built).unwrap()).unwrap();
+        append(&mut restored, &[], &[row]);
+        assert_eq!(restored.items.len(), 2);
+        assert!(restored
+            .edges
+            .iter()
+            .all(|edge| edge.strength != TimelineCorrelationStrength::Exact));
+    }
+
+    #[test]
+    fn restored_selection_keeps_the_only_selected_copy_as_a_competitor() {
+        use cmtraceopen_parser::unified_timeline::correlate_origins;
+
+        let a = activity_event();
+        let mut b = a.clone();
+        b.event_record_id += 1;
+        b.timestamp_epoch = 2_000;
+        let mut c = a.clone();
+        c.event_record_id += 2;
+        c.timestamp_epoch = 3_000;
+        let built = build(&[], &[a.clone(), a, b, c]);
+        let restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&built).unwrap()).unwrap();
+        for timeline in [built, restored] {
+            let selected = &timeline.items[1..];
+            assert_eq!(selected[0].timestamp_ms, 1_000);
+            let (edges, _) = correlate_origins(selected.iter().map(|item| &item.origin));
+            assert_eq!(edges.len(), 3, "{edges:?}");
+            assert!(edges
+                .iter()
+                .all(|edge| edge.strength == TimelineCorrelationStrength::Ambiguous));
+        }
+    }
+
     fn both(rows: &[EvtxRecord]) -> [UnifiedTimeline; 2] {
         let mut split = build(&[], &rows[..1]);
         append(&mut split, &[], &rows[1..]);
