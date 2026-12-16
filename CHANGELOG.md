@@ -11,11 +11,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Find match contrast (#890)** now uses an outline so the severity text keeps its original background and contrast.
 - Migrated first-party Rust timestamps to Jiff. Parser consumers using typed timestamps should update their imports and constructors.
-
-### Fixed
-
-- **Find match contrast (#890)**: Outline matching log rows so their severity text keeps its contrast against the original row background.
 
 ## [1.6.3] - 2026-10-20
 
