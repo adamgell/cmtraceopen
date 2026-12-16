@@ -782,21 +782,27 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     )
   );
 
-  // Holes the load itself reported. A source the loaded records never mention might hold any of the
-  // selected channels, so its gaps are carried; a source whose records are all in unselected
-  // channels is not what this comparison counts.
+  // A record cap can omit every event from a channel. The surviving events cannot tell us
+  // which channels were lost. Archived text lines have a fixed channel per source.
   const knownSources = new Set<string>();
+  const eventSources = new Set<string>();
   const selectedSources = new Set<string>();
   for (const candidate of input.records) {
     knownSources.add(candidate.sourceLabel);
+    if (isEventRecord(candidate)) eventSources.add(candidate.sourceLabel);
     if (input.visibility.selectedChannels.has(candidate.channel)) {
       selectedSources.add(candidate.sourceLabel);
     }
   }
   const carried = new Map<string, string>();
+  let hasEventLimit = false;
   for (const gap of input.coverageDetails) {
     if (!gapAffectsCounts(gap.kind, input.visibility)) continue;
-    if (knownSources.has(gap.source) && !selectedSources.has(gap.source)) continue;
+    if (gap.kind === "limit" && eventSources.has(gap.source)) {
+      hasEventLimit = true;
+    } else if (knownSources.has(gap.source) && !selectedSources.has(gap.source)) {
+      continue;
+    }
     carried.set(formatCoverageGap(gap), gap.source);
   }
   for (const entry of input.sourceCoverage) carried.set(`${entry.path}: ${entry.reason}`, entry.path);
@@ -804,15 +810,12 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
 
   if (tally.unplacedRecords > 0) gaps.push(unplacedGap(tally.unplacedRecords, "files"));
 
-  // A channel read in full that held no events in the period is a real zero. A channel is read in
-  // full only if none of the sources that hold it reported a hole: a clean capture of System does
-  // not make System zero when another capture of System lost a chunk.
-  // Nor is a channel with an event that could not be placed in time, or any channel while a hole
-  // is in a source no loaded record can place, since that source might hold any of them.
+  // A clean capture cannot establish a zero if another source lost events from that channel
+  // or if the missing events could belong to any compared channel.
   const counted = new Map(tally.counts.channels);
   const gapSources = new Set(carried.values());
   const captureSources = new Set(coverage.captures.map((capture) => capture.source));
-  const holeInAnUnplacedSource = [...gapSources].some((source) => !captureSources.has(source));
+  const hasUnscopedGap = hasEventLimit || [...gapSources].some((source) => !captureSources.has(source));
   const channelsWithAHole = new Set(
     coverage.captures
       .filter((capture) => gapSources.has(capture.source))
@@ -827,7 +830,7 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
   const shortChannels = new Set(shortCaptures.map((capture) => capture.channel));
   const channelsWithGaps = comparedChannels.filter(
     (channel) =>
-      holeInAnUnplacedSource ||
+      hasUnscopedGap ||
       channelsWithAHole.has(channel) ||
       shortChannels.has(channel) ||
       tally.unplacedChannels.has(channel)
@@ -836,7 +839,7 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     if (
       capture.holdsEvents &&
       !counted.has(capture.channel) &&
-      !holeInAnUnplacedSource &&
+      !hasUnscopedGap &&
       !channelsWithAHole.has(capture.channel) &&
       !tally.unplacedChannels.has(capture.channel)
     ) {

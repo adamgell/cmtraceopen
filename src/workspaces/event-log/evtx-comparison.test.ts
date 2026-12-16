@@ -1627,6 +1627,76 @@ describe("compareLoadedFiles", () => {
       expect(outcome.result.gaps).toContain("C:/logs/Security.evtx: access denied");
     });
 
+    describe("mixed-channel ZIP cap", () => {
+      const source = "capture.zip::mixed.evtx";
+
+      function compareWith(gap: EvtxCoverageGap) {
+        const records = [
+          record({ timestampEpoch: priorFor().fromMs - HOUR }),
+          record({ timestampEpoch: ANCHOR }),
+          record({ sourceLabel: source, channel: "Security" }),
+        ];
+        return compareLoadedFiles(
+          input(records, {
+            visibility: visibility({ selectedChannels: new Set(["System"]), filterSearch: "timeout" }),
+            coverageDetails: [gap],
+          })
+        );
+      }
+
+      it("withholds a System zero when only Security rows survive a record cap", () => {
+        const reason = "archive record budget of 1 records omitted 2 parsed records";
+        const outcome = compareWith({ source, kind: "limit", reason });
+        expect(outcome.status).toBe("partial");
+        if (outcome.status !== "partial") return;
+        expect(outcome.result.gaps).toEqual([`${source}: ${reason}`]);
+        expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+        expect(outcome.result.counts.channels.has("System")).toBe(false);
+      });
+
+      it("withholds a System zero even when selected Application rows survive the cap", () => {
+        const prior = priorFor();
+        const records = [
+          record({ timestampEpoch: prior.fromMs - HOUR }),
+          record({ timestampEpoch: ANCHOR }),
+          record({ sourceLabel: source, channel: "Application", timestampEpoch: prior.fromMs }),
+          record({ sourceLabel: source, channel: "Application", timestampEpoch: ANCHOR }),
+        ];
+        const reason = "archive record budget of 2 records omitted 2 parsed records";
+        const outcome = compareLoadedFiles(
+          input(records, { coverageDetails: [{ source, kind: "limit", reason }] })
+        );
+        expect(outcome.status).toBe("partial");
+        if (outcome.status !== "partial") return;
+        expect(outcome.result.counts.channels.get("Application")).toBe(1);
+        expect(outcome.result.counts.channels.has("System")).toBe(false);
+        expect(outcome.result.channelsWithGaps).toEqual(["System", "Application"]);
+      });
+
+      it("keeps a System zero for a capped, unselected text log with a fixed channel", () => {
+        const records = [
+          record({ timestampEpoch: priorFor().fromMs - HOUR }),
+          record({ timestampEpoch: ANCHOR }),
+          textLogLine(),
+        ];
+        const outcome = compareLoadedFiles(
+          input(records, {
+            coverageDetails: [{ source: "setup.log", kind: "limit", reason: "record budget" }],
+          })
+        );
+        expect(outcome.status).toBe("complete");
+        if (outcome.status !== "complete") return;
+        expect(outcome.result.counts.channels.get("System")).toBe(0);
+      });
+
+      it("keeps a System zero when only Security provider messages are missing during search", () => {
+        const outcome = compareWith({ source, kind: "provider", reason: "message text unavailable" });
+        expect(outcome.status).toBe("complete");
+        if (outcome.status !== "complete") return;
+        expect(outcome.result.counts.channels.get("System")).toBe(0);
+      });
+    });
+
     it("does not hold a gap in a source of unselected channels against this comparison", () => {
       const prior = priorFor();
       const records = [
