@@ -2010,6 +2010,47 @@ describe("remote event sources", () => {
     expect(state.channels[0]?.eventCount).toBe(0);
     expect(state.coverageGaps).toEqual(["lab-host/Security: access denied"]);
   });
+  it.each([
+    ["enumerate", "rejected"],
+    ["manual", "rejected"],
+    ["manual", "malformed"],
+    ["refresh", "rejected"],
+    ["refresh", "malformed"],
+  ] as const)("retains the remote diagnosis owner after a %s query is %s", async (path, failure) => {
+    const machine = "lab-host";
+    const channel = "Security";
+    const channels = [{ name: channel, eventCount: 0, sourceType: { remote: { machine } } }];
+    useEvtxStore.setState({
+      sourceMode: "live",
+      remoteMachine: machine,
+      channels,
+      loadedChannels: new Set(path === "refresh" ? [channel] : []),
+      coverageDetails: [],
+      tailCoverageGaps: [],
+    });
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "evtx_enumerate_remote_channels") return channels;
+      if (name !== "evtx_query_remote_channels") return undefined;
+      if (failure === "rejected") throw new Error("access denied");
+      emitTerminal(channel, 0, 0);
+      return { records: [], channels, totalRecords: 0, parseErrors: 1, errorMessages: ["real gap", 42] };
+    });
+
+    if (path === "enumerate") await useEvtxStore.getState().enumerateRemoteChannels(machine);
+    else if (path === "refresh") await useEvtxStore.getState().refreshLoadedChannels();
+    else await useEvtxStore.getState().queryChannels([channel]);
+
+    const state = useEvtxStore.getState();
+    expect(state.records).toEqual([]);
+    const reason = failure === "rejected" ? "access denied" : "invalid errorMessages at index 1";
+    expect(state.loadError).toContain(reason);
+    expect(mergeDiagnosisCoverageGaps(
+      state.coverageDetails, [], state.coverageGaps, state.tailCoverageGaps,
+    )).toEqual([expect.objectContaining({
+      source: "lab-host/Security", remoteMachine: machine, reason: expect.stringContaining(reason),
+    })]);
+  });
+
   it("records a denied core channel during remote enumeration", async () => {
     invoke.mockImplementation(async (name: string) => {
       if (name === "evtx_enumerate_remote_channels") {

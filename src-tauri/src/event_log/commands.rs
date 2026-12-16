@@ -141,6 +141,37 @@ fn scan_enabled_state(scan: &super::live::ChannelScan) -> ChannelEnabledState {
 
 #[cfg(any(target_os = "windows", test))]
 impl QueryAggregation {
+    fn absorb_channel(
+        &mut self,
+        channel: &str,
+        coverage_source: &str,
+        outcome: Result<super::live::ChannelScan, super::query_failure::ChannelQueryError>,
+        terminal_emit: Result<(), String>,
+    ) -> (usize, ChannelEnabledState) {
+        let summary = match outcome {
+            Ok(scan) => {
+                let summary = (scan.delivered, scan_enabled_state(&scan));
+                self.absorb_scan(channel, coverage_source, scan);
+                summary
+            }
+            Err(error) => {
+                log::warn!(
+                    "event=evtx_channel_query_error channel=\"{}\" error=\"{}\"",
+                    channel,
+                    error
+                );
+                self.absorb_failure(channel, coverage_source, error);
+                (0, ChannelEnabledState::Unknown)
+            }
+        };
+        // A failed notification cannot change what the service read or refused.
+        if let Err(error) = terminal_emit {
+            log::warn!("{error}");
+            self.absorb_failure(channel, coverage_source, error.into());
+        }
+        summary
+    }
+
     fn absorb_scan(
         &mut self,
         channel: &str,
@@ -182,8 +213,8 @@ impl QueryAggregation {
         self.records.extend(scan.records);
     }
 
-    /// Records a channel that could not be queried at all. Its gap takes the kind the failure
-    /// reports, so a channel the service refused reads as access denied rather than as broken.
+    /// Records a query or delivery failure. Only a native query error with a Windows code
+    /// establishes that the channel itself was unread.
     fn absorb_failure(
         &mut self,
         channel: &str,
@@ -350,10 +381,7 @@ async fn query_channels_impl(
                 })
                 .unwrap_or(super::models::ChannelSourceType::Live);
 
-            let per_channel: Vec<(
-                String,
-                Result<super::live::ChannelScan, super::query_failure::ChannelQueryError>,
-            )> = channels
+            let per_channel: Vec<_> = channels
                 .par_iter()
                 .map(|channel| {
                     let app_ref = &app;
@@ -422,21 +450,7 @@ async fn query_channels_impl(
                                  error=\"{error}\""
                             )
                         });
-                    let outcome = match terminal_emit {
-                        Ok(()) => outcome,
-                        Err(terminal_error) => match outcome {
-                            Ok(_) => Err(super::query_failure::ChannelQueryError::from(
-                                terminal_error,
-                            )),
-                            // The query's own code is kept: the emit failure does not change
-                            // why the channel could not be read.
-                            Err(query_error) => Err(super::query_failure::ChannelQueryError {
-                                code: query_error.code,
-                                message: format!("{}; {terminal_error}", query_error.message),
-                            }),
-                        },
-                    };
-                    (channel.clone(), outcome)
+                    (channel.clone(), outcome, terminal_emit)
                 })
                 .collect();
 
@@ -444,39 +458,20 @@ async fn query_channels_impl(
             let mut channel_infos = Vec::new();
             let mut streamed = 0usize;
 
-            for (channel, outcome) in per_channel {
+            for (channel, outcome, terminal_emit) in per_channel {
                 let coverage_source = remote_machine
                     .as_deref()
                     .map(|machine| format!("{machine}/{channel}"))
                     .unwrap_or_else(|| channel.clone());
-                match outcome {
-                    Ok(scan) => {
-                        channel_infos.push(EvtxChannelInfo {
-                            name: channel.clone(),
-                            event_count: scan.delivered as u64,
-                            source_type: source_type.clone(),
-                            enabled_state: scan_enabled_state(&scan),
-                        });
-                        streamed += scan.delivered;
-                        aggregation.absorb_scan(&channel, &coverage_source, scan);
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "event=evtx_channel_query_error channel=\"{}\" error=\"{}\"",
-                            channel,
-                            error
-                        );
-                        aggregation.absorb_failure(&channel, &coverage_source, error);
-                        channel_infos.push(EvtxChannelInfo {
-                            name: channel,
-                            event_count: 0,
-                            source_type: source_type.clone(),
-                            // A refusal says nothing about the channel's configuration, so it is not
-                            // reported as switched off. The refusal itself is the gap.
-                            enabled_state: ChannelEnabledState::Unknown,
-                        });
-                    }
-                }
+                let (delivered, enabled_state) =
+                    aggregation.absorb_channel(&channel, &coverage_source, outcome, terminal_emit);
+                streamed += delivered;
+                channel_infos.push(EvtxChannelInfo {
+                    name: channel,
+                    event_count: delivered as u64,
+                    source_type: source_type.clone(),
+                    enabled_state,
+                });
             }
 
             aggregation
@@ -1672,6 +1667,8 @@ pub(crate) fn diagnosis_coverage_state(
 
 #[cfg(test)]
 mod tests {
+    mod terminal_delivery;
+
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires an unelevated Windows token that is refused Security"]

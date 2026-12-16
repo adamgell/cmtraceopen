@@ -281,7 +281,12 @@ describe("event-log live operations", () => {
     );
   });
 
-  it.each([null, "LAB-A"])("preserves sibling watch and exact coverage when Clear is denied on %s", async (remoteMachine) => {
+  it.each([
+    { failure: "denied", remoteMachine: null },
+    { failure: "denied", remoteMachine: "LAB-A" },
+    { failure: "rejected", remoteMachine: "LAB-A" },
+    { failure: "mismatched", remoteMachine: null },
+  ])("preserves sibling watch and reports interruption when Clear is $failure on $remoteMachine", async ({ failure, remoteMachine }) => {
     useEvtxStore.setState({ remoteMachine });
     const source = (channel: string) => remoteMachine ? remoteMachine + "/" + channel : channel;
     const provenance = remoteMachine === null ? {} : { remoteMachine };
@@ -306,13 +311,21 @@ describe("event-log live operations", () => {
           nextSequence: 1, coverageGaps: [nativeLoss, callbackLoss] };
       }
       if (name === "evtx_clear_channel") {
+        if (failure === "rejected") throw new Error("Remote RPC unavailable");
+        if (failure === "mismatched") return { channel: "System", result: { status: "cleared" } };
         return { channel: "Application", result: { status: "unavailable", detail: "Access denied" } };
       }
       return defaultInvoke(name, args);
     });
 
-    const result = await useEvtxStore.getState().clearChannel("Application", true);
-    expect(result).toEqual({ status: "unavailable", detail: "Access denied" });
+    const clearing = useEvtxStore.getState().clearChannel("Application", true);
+    if (failure === "denied") {
+      await expect(clearing).resolves.toEqual({ status: "unavailable", detail: "Access denied" });
+    } else {
+      await expect(clearing).rejects.toThrow(failure === "rejected"
+        ? "Command 'evtx_clear_channel' failed."
+        : "Command 'evtx_clear_channel' returned an invalid response.");
+    }
     const view = useEvtxStore.getState();
     expect(view.tailCoverageGaps).toContainEqual({ ...tailOmission(source("System"), 9), ...provenance });
     expect(view.coverageDetails).toContainEqual({ ...callbackLoss, ...provenance, tailWatchGeneration: watchGeneration(requestId) });
@@ -343,6 +356,38 @@ describe("event-log live operations", () => {
     });
     expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { requestId, channel: "System" });
     expect(useEvtxStore.getState().tailRequestId).toBeNull();
+    const { mergeDiagnosisCoverageGaps } = await import("./evtx-coverage");
+    const stopped = useEvtxStore.getState();
+    const interruption = mergeDiagnosisCoverageGaps(
+      stopped.coverageDetails, [], stopped.coverageGaps, stopped.tailCoverageGaps,
+    ).filter((gap) => gap.kind === "tailDelivery" && /clear/i.test(gap.reason));
+    expect(interruption).toEqual([expect.objectContaining({
+      source: source("Application"), ...provenance, reason: expect.stringMatching(/miss|interrupt|unread|gap/i),
+    })]);
+    expect(interruption[0].tailSequence).toBeUndefined();
+  });
+
+  it("does not restore an obsolete watch when pending Clear rejects after reset", async () => {
+    useEvtxStore.setState({ remoteMachine: "LAB-A", loadedChannels: new Set(["Application"]) });
+    await useEvtxStore.getState().startLiveTail();
+    const reply = deferred<unknown>();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    invoke.mockClear();
+    invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
+      name === "evtx_clear_channel" ? reply.promise : defaultInvoke(name, args),
+    );
+    const clearing = useEvtxStore.getState().clearChannel("Application", true);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("evtx_clear_channel", {
+      channel: "Application", confirmed: true, remoteMachine: "LAB-A",
+    }));
+    useEvtxStore.getState().reset();
+    reply.reject(new Error("Remote RPC unavailable"));
+    await expect(clearing).rejects.toThrow("Command 'evtx_clear_channel' failed.");
+    expect(invoke).not.toHaveBeenCalledWith("evtx_start_tail", expect.anything());
+    const current = useEvtxStore.getState();
+    expect(current.tailRequestId).toBeNull();
+    expect(current.tailChannels.size).toBe(0);
+    expect([...current.coverageDetails, ...current.tailCoverageGaps]).toEqual([]);
   });
 
   it("stops a native watch after a mismatched Start reply and classifies the gap", async () => {
@@ -1008,6 +1053,61 @@ describe("event-log live operations", () => {
 
     expect(useEvtxStore.getState().records.map((record) => record.eventRecordId)).toContain(12);
   });
+
+  it.each(["restart", "sibling query"] as const)(
+    "retains the polling window warning with surviving rows after a %s",
+    async (operation) => {
+      const { mergeDiagnosisCoverageGaps } = await import("./evtx-coverage");
+      const channel = "Application";
+      const remoteMachine = "LAB-A";
+      const limit: EvtxCoverageGap = {
+        source: "LAB-A/Application",
+        kind: "limitReached",
+        reason: "the polling window returned its full 256-record batch; events written between polls may be missing",
+      };
+      useEvtxStore.setState({ remoteMachine, loadedChannels: new Set([channel]) });
+      const defaultInvoke = invoke.getMockImplementation()!;
+      const stopped = deferred<unknown>();
+      let testedRequestId: unknown;
+      invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+        if (name === "evtx_start_tail") testedRequestId = args.requestId;
+        if (name === "evtx_stop_tail" && operation === "sibling query" &&
+            args.requestId === testedRequestId && args.channel === channel) {
+          return stopped.promise;
+        }
+        if (name === "evtx_query_remote_channels") {
+          listeners.get("evtx-record-stream-complete")!({
+            payload: { channel: "System", requestId: args.requestId, sequenceCount: 0, totalRecords: 0 },
+          });
+          return { records: [], channels: [], coverageGaps: [] };
+        }
+        return defaultInvoke(name, args);
+      });
+      await useEvtxStore.getState().startLiveTail();
+      const requestId = useEvtxStore.getState().tailRequestId!;
+      listeners.get("evtx-tail-batch")!({ payload: {
+        requestId, channel, sequence: 0, mode: "polling", records: [tailRecord(11)],
+        coverageGaps: operation === "restart" ? [limit] : [],
+      } });
+      if (operation === "restart") {
+        await useEvtxStore.getState().stopLiveTail();
+        expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual({ ...limit, remoteMachine });
+        await useEvtxStore.getState().startLiveTail();
+      } else {
+        await useEvtxStore.getState().queryChannels(["System"]);
+        expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { requestId, channel });
+        await act(async () => {
+          stopped.resolve({ requestId, channel, mode: "polling", active: false, nextSequence: 1, coverageGaps: [limit] });
+          await stopped.promise;
+        });
+      }
+      const state = useEvtxStore.getState();
+      expect(state.records).toContainEqual(expect.objectContaining({ eventRecordId: 11 }));
+      expect(mergeDiagnosisCoverageGaps(
+        state.coverageDetails, [], state.coverageGaps, state.tailCoverageGaps,
+      )).toEqual([{ ...limit, remoteMachine }]);
+    },
+  );
 
   it("retains delivery loss and exact omission counts while restarting a loaded channel", async () => {
     useEvtxStore.setState({ coverageDetails: [] });
