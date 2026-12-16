@@ -14,7 +14,7 @@
 //! previous entry's time would invent a sequence the evidence does not support.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -874,13 +874,20 @@ fn disambiguate_observation_ids(
 pub fn correlate_observations(
     observations: &[TimelineCorrelationObservation],
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
-    correlate_observations_inner(observations, false, false, std::iter::empty())
+    correlate_observations_inner(
+        observations,
+        false,
+        false,
+        &HashSet::new(),
+        std::iter::empty(),
+    )
 }
 
 fn correlate_observations_inner<'a>(
     observations: &[TimelineCorrelationObservation],
     quarantine_reused_record_keys: bool,
     mut reused_record_key: bool,
+    conflicting_ids: &HashSet<&str>,
     omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1141,7 +1148,11 @@ fn correlate_observations_inner<'a>(
                         .map(|&reason| (source, reason))
                 })
         });
-        let ambiguous = exact && (!conflicting_candidates.is_empty() || skipped_partner.is_some());
+        let ambiguous = exact
+            && (!conflicting_candidates.is_empty()
+                || skipped_partner.is_some()
+                || conflicting_ids.contains(left.as_str())
+                || conflicting_ids.contains(right.as_str()));
         let strength = if ambiguous {
             TimelineCorrelationStrength::Ambiguous
         } else if exact {
@@ -1422,13 +1433,42 @@ pub fn event_copy_key(origin: &TimelineOrigin) -> Option<impl Eq + std::hash::Ha
     ))
 }
 
+// Native digests and explicit copies have already been deduplicated. One
+// navigation ID can still represent more than one distinct observation.
+fn conflicting_event_ids<'a>(origins: &[&'a TimelineOrigin]) -> HashSet<&'a str> {
+    let mut first_by_id = HashMap::<&str, (&TimelineOrigin, bool)>::new();
+    let mut conflicts = HashSet::new();
+    for &origin in origins {
+        let TimelineOrigin::Event {
+            stable_id,
+            observation_digest,
+            ..
+        } = origin
+        else {
+            continue;
+        };
+        if is_transport_projected(origin) {
+            continue;
+        }
+        let id = stable_id.as_str();
+        let native = observation_digest.is_some();
+        if let Some((first, seen_native)) = first_by_id.get_mut(id) {
+            if (native && *seen_native) || event_copy_key(first) != event_copy_key(origin) {
+                conflicts.insert(id);
+            }
+            *seen_native |= native;
+        } else {
+            first_by_id.insert(id, (origin, native));
+        }
+    }
+    conflicts
+}
+
 /// Correlates retained origins while allowing omitted exact peers to disprove uniqueness.
 pub fn correlate_origins_with_omissions<'a>(
     origins: impl IntoIterator<Item = &'a TimelineOrigin>,
     omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
-    use std::collections::HashSet;
-
     let event = |origin: &'a TimelineOrigin| {
         let TimelineOrigin::Event {
             observation_digest,
@@ -1500,6 +1540,7 @@ pub fn correlate_origins_with_omissions<'a>(
         !is_copy && !group.copy && !public_events.contains(origin)
     });
     let reused_record_key = has_reused_event_record_numbers(origins.iter().copied());
+    let conflicting_ids = conflicting_event_ids(&origins);
     let observations = origins
         .iter()
         .copied()
@@ -1513,6 +1554,7 @@ pub fn correlate_origins_with_omissions<'a>(
         &observations,
         true,
         reused_record_key,
+        &conflicting_ids,
         projected.chain(omitted_origins),
     )
 }

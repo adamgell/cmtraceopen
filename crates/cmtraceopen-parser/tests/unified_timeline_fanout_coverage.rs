@@ -263,6 +263,24 @@ fn omitted_reused_id_disproves_a_unique_partner_but_a_replay_does_not() {
     let gap = edges[0].coverage.gap.as_ref().expect("omitted peer");
     assert_eq!(coverage_state(&gap.reason), TimelineCoverageState::Capped);
     assert!(gaps.contains(gap));
+
+    use cmtraceopen_parser::unified_timeline::{correlate_origins, event_record_reuse_gap};
+
+    let copy = a.clone();
+    let (copies, copy_gaps) = correlate_origins([&a, &b, &copy]);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].strength, TimelineCorrelationStrength::Exact);
+    assert_eq!(copies[0].confidence, TimelineCorrelationConfidence::High);
+    assert!(!copy_gaps.contains(&event_record_reuse_gap()));
+
+    for rows in [[&a, &b, &competitor], [&competitor, &b, &a]] {
+        let (retained, retained_gaps) = correlate_origins(rows);
+        assert!(retained_gaps.contains(&event_record_reuse_gap()));
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].id, edges[0].id);
+        assert_eq!(retained[0].strength, edges[0].strength);
+        assert_eq!(retained[0].confidence, edges[0].confidence);
+    }
 }
 
 #[test]

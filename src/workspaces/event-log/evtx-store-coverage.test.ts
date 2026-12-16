@@ -1744,6 +1744,31 @@ describe("records that arrive in batches while the query runs", () => {
     expect(state.records[state.selectedRecordId ?? -1]?.eventRecordId).toBe(100);
   });
 
+  it.each([1, 2])("counts only producerless occurrences when refreshing selection %i", async (selectedRecordId) => {
+    const numbered: EvtxRecord = {
+      ...record("Application", 10), level: "Information", mapped: undefined,
+    };
+    const first = { ...numbered, id: 1, eventRecordId: 0, eventRecordIdText: null };
+    const records = [numbered, first, { ...first, id: 2 }];
+    useEvtxStore.setState({
+      channels: [{ name: "Application", eventCount: 3, sourceType: "live" }],
+      loadedChannels: new Set(["Application"]),
+      records,
+      selectedRecordId,
+    });
+    invoke.mockImplementationOnce(async () => {
+      emitBatch("Application", 0, [record("Application", 1), ...records.map((row) => ({ ...row }))]);
+      emitTerminal("Application", 1, 4);
+      return streamedReply("Application", 4);
+    });
+
+    await useEvtxStore.getState().refreshLoadedChannels();
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map((row) => row.eventRecordId)).toEqual([1, 10, 0, 0]);
+    expect(state.selectedRecordId).toBe(selectedRecordId + 1);
+  });
+
   it("preserves a selected producer-less row when refresh returns a clone", async () => {
     const selected = {
       ...record("Application", 0),

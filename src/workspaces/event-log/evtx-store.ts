@@ -182,7 +182,8 @@ function selectionKeyForIndex(records: EvtxRecord[], index: number): string | nu
   // Producer-less records can have identical content. Give selection a local occurrence.
   let occurrence = 0;
   for (let current = 0; current < index; current++) {
-    if (recordFingerprint(records[current]) === fingerprint) occurrence++;
+    const previous = records[current];
+    if (recordKey(previous) === null && recordFingerprint(previous) === fingerprint) occurrence++;
   }
   return `transient:${fingerprint}\u0000${occurrence}`;
 }
