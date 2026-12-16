@@ -242,6 +242,35 @@ fn a_device_inventory_selection_without_a_dialect_degrades_instead_of_panicking(
 }
 
 #[test]
+fn generic_iso_exception_needs_inventory_evidence_in_its_own_header() {
+    for first in [
+        "Completed an unrelated service operation.",
+        "Could not roll the inventory log over.",
+    ] {
+        for exception in ["System.Exception", "System.UnauthorizedAccessException"] {
+            let content = format!(
+                "2026-07-30T13:05:01.1234567-04:00 {first}\n\
+                 2026-07-30T13:05:02.1234567-04:00 Unhandled exception in service.\n\
+                 {exception}: Access to the path is denied."
+            );
+            for path in ["unrelated.log", "IntuneDeviceInventory.log"] {
+                assert_eq!(detect_dialect(path, &content), None, "{path}: {content}");
+                let (result, selection) =
+                    parse_with_dispatcher(&content, path, content.len() as u64);
+                assert_eq!(selection.parser, ParserKind::Timestamped);
+                assert_eq!(
+                    selection.implementation,
+                    ParserImplementation::GenericTimestamped
+                );
+                assert_eq!(selection.specialization, None);
+                assert_eq!(selection.record_framing, RecordFraming::PhysicalLine);
+                assert_eq!(result.entries.len(), 3);
+            }
+        }
+    }
+}
+
+#[test]
 fn detects_rotation_failure_from_exception_evidence_without_the_literal_wording() {
     for exception_type in ["System.UnauthorizedAccessException", "System.Exception"] {
         let other_wording = format!(

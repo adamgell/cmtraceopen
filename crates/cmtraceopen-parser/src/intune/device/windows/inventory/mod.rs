@@ -475,30 +475,28 @@ fn rotation_record_is_failure(message: &str) -> bool {
     rotation_header_states_failure(header) || lines.any(looks_like_dotnet_exception)
 }
 
-/// Detect the rotation-failure dialect.
-///
-/// Requires an ISO-8601 header that states a rotation failure or has a .NET
-/// exception type beneath it. Stack frames alone are insufficient for detection.
+/// An exception only identifies this dialect in the context of its own header.
 fn has_rotation_failure_signature(content: &str) -> bool {
-    let mut saw_header = false;
-    let mut header_states_failure = false;
-    let mut exception_under_header = false;
-
-    for line in content.lines().map(|line| line.trim_end_matches('\r')) {
+    static CONTEXT: OnceLock<Regex> = OnceLock::new();
+    let context = CONTEXT.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:device\s+inventory|inventory\s+(?:logs?|rotation)|log\s+(?:rotation|rollover)|(?:rotate|roll)\s+(?:the\s+)?logs?)\b",
+        )
+        .expect("Device Inventory rotation context regex must compile")
+    });
+    let mut relevant_header = false;
+    for line in content.lines() {
         if let Some(captures) = rotation_re().captures(line) {
-            saw_header = true;
-            if captures
-                .name("message")
-                .is_some_and(|message| rotation_header_states_failure(message.as_str()))
-            {
-                header_states_failure = true;
+            let message = &captures["message"];
+            if rotation_header_states_failure(message) {
+                return true;
             }
-        } else if saw_header && dotnet_exception_re().is_match(line.trim_start()) {
-            exception_under_header = true;
+            relevant_header = context.is_match(message);
+        } else if relevant_header && dotnet_exception_re().is_match(line.trim_start()) {
+            return true;
         }
     }
-
-    saw_header && (header_states_failure || exception_under_header)
+    false
 }
 
 fn has_filename_hint(file_path: &str, expected_stem: &str) -> bool {
