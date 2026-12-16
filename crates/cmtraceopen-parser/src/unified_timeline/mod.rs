@@ -1372,23 +1372,44 @@ pub fn correlate_origins<'a>(
     correlate_origins_with_omissions(origins, std::iter::empty())
 }
 
-/// Correlates retained origins while allowing omitted exact peers to disprove uniqueness.
-pub fn correlate_origins_with_omissions<'a>(
-    origins: impl IntoIterator<Item = &'a TimelineOrigin>,
-    omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
-) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
-    use std::collections::HashSet;
-
-    // A copy link is meaningful only within the same public event evidence.
-    // Ignore decimal padding and the copy's own navigation suffix.
-    let event = |origin: &'a TimelineOrigin| {
-        let TimelineOrigin::Event {
-            stable_id,
-            source,
-            machine,
-            bundle,
-            channel,
-            provider,
+/// Public evidence for validating an explicit `duplicateOf` link.
+/// Equal keys alone cannot establish that two native events are copies.
+pub fn event_copy_key(origin: &TimelineOrigin) -> Option<impl Eq + std::hash::Hash + '_> {
+    let TimelineOrigin::Event {
+        stable_id,
+        source,
+        machine,
+        bundle,
+        channel,
+        provider,
+        process_id,
+        activity_id,
+        related_activity_id,
+        session_id,
+        device_id,
+        user_id,
+        process_start_time,
+        identity_conflicts,
+        event_id,
+        record_id,
+        record_id_text,
+        observation_digest: _,
+        duplicate_of,
+    } = origin
+    else {
+        return None;
+    };
+    let number = record_id_text
+        .as_deref()
+        .map(|value| value.trim_start_matches('0'))
+        .filter(|value| !value.is_empty())
+        .map_or(Ok(*record_id), |value| {
+            value.parse::<u64>().map_err(|_| value)
+        });
+    Some((
+        duplicate_of.as_ref().unwrap_or(stable_id),
+        (source, machine, bundle, channel, provider, event_id, number),
+        (
             process_id,
             activity_id,
             related_activity_id,
@@ -1397,37 +1418,31 @@ pub fn correlate_origins_with_omissions<'a>(
             user_id,
             process_start_time,
             identity_conflicts,
-            event_id,
-            record_id,
-            record_id_text,
+        ),
+    ))
+}
+
+/// Correlates retained origins while allowing omitted exact peers to disprove uniqueness.
+pub fn correlate_origins_with_omissions<'a>(
+    origins: impl IntoIterator<Item = &'a TimelineOrigin>,
+    omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
+) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
+    use std::collections::HashSet;
+
+    let event = |origin: &'a TimelineOrigin| {
+        let TimelineOrigin::Event {
             observation_digest,
             duplicate_of,
+            ..
         } = origin
         else {
             return None;
         };
-        let number = record_id_text
-            .as_deref()
-            .map(|value| value.trim_start_matches('0'))
-            .filter(|value| !value.is_empty())
-            .map_or(Ok(*record_id), |value| {
-                value.parse::<u64>().map_err(|_| value)
-            });
-        let key = (
-            duplicate_of.as_ref().unwrap_or(stable_id),
-            (source, machine, bundle, channel, provider, event_id, number),
-            (
-                process_id,
-                activity_id,
-                related_activity_id,
-                session_id,
-                device_id,
-                user_id,
-                process_start_time,
-                identity_conflicts,
-            ),
-        );
-        Some((key, observation_digest.as_ref(), duplicate_of.is_some()))
+        Some((
+            event_copy_key(origin)?,
+            observation_digest.as_ref(),
+            duplicate_of.is_some(),
+        ))
     };
 
     // Index retained rows only. Native digests remain authoritative when both exist.

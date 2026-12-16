@@ -8,7 +8,7 @@
 
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
-    bundle_from_source, correlate_origins_with_omissions, event_origin_base_id,
+    bundle_from_source, correlate_origins_with_omissions, event_copy_key, event_origin_base_id,
     event_record_reuse_gap, from_log_entry, has_reused_event_record_numbers,
     is_transport_projected, merge, origin_sort_cmp, TimelineItem, TimelineOrigin, TimelineSeverity,
     UnifiedTimeline, UnplacedItem, UnplacedReason, REUSED_EVENT_RECORD_ID,
@@ -503,6 +503,7 @@ struct EventOccurrence {
 
 fn event_occurrences<'a>(
     origins: impl Iterator<Item = &'a TimelineOrigin> + Clone,
+    retained_len: usize,
 ) -> Vec<EventOccurrence> {
     // Borrow the IDs during planning so large input retains no second owned copy of every ID.
     let mut by_id = HashMap::new();
@@ -521,8 +522,10 @@ fn event_occurrences<'a>(
             }
         }
     }
+    let mut occupied = std::collections::HashSet::new();
     origins
-        .map(|origin| {
+        .enumerate()
+        .map(|(position, origin)| {
             let TimelineOrigin::Event {
                 stable_id,
                 observation_digest,
@@ -531,9 +534,22 @@ fn event_occurrences<'a>(
             else {
                 return EventOccurrence::default();
             };
-            let (first, reused, next) = by_id
-                .get_mut(event_origin_base_id(stable_id))
-                .expect("event occurrence was counted");
+            let base = event_origin_base_id(stable_id);
+            let (first, reused, next) = by_id.get_mut(base).expect("event occurrence was counted");
+            if position < retained_len {
+                // The row count covers dense suffixes. A selection can leave holes.
+                if let Some(suffix) = stable_id[base.len()..]
+                    .strip_prefix('-')
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|suffix| *suffix > *next)
+                {
+                    occupied.insert((base, suffix));
+                }
+            } else {
+                while occupied.remove(&(base, *next)) {
+                    *next += 1;
+                }
+            }
             let index = *next;
             *next += 1;
             EventOccurrence {
@@ -719,41 +735,39 @@ fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize)
     for origin in all_origins() {
         if let TimelineOrigin::Event {
             stable_id,
-            event_id,
             observation_digest: None,
-            duplicate_of: Some(first),
+            duplicate_of: Some(_),
             ..
         } = origin
         {
             restored_copies
-                .entry((first, event_id))
+                .entry(event_copy_key(origin))
                 .or_insert(stable_id);
         }
     }
     if !restored_copies.is_empty() {
         for origin in all_origins() {
-            if let TimelineOrigin::Event {
-                stable_id,
-                event_id,
-                duplicate_of: None,
-                ..
-            } = origin
-            {
-                restored_copies.remove(&(stable_id, event_id));
+            if matches!(
+                origin,
+                TimelineOrigin::Event {
+                    duplicate_of: None,
+                    ..
+                }
+            ) {
+                restored_copies.remove(&event_copy_key(origin));
             }
         }
     }
     let origins = || {
-        all_origins().filter(|origin| match origin {
+        all_origins().filter(|&origin| match origin {
             TimelineOrigin::Event {
                 stable_id,
-                event_id,
                 observation_digest,
-                duplicate_of: Some(first),
+                duplicate_of: Some(_),
                 ..
             } => {
                 observation_digest.is_none()
-                    && restored_copies.get(&(first, event_id)) == Some(&stable_id)
+                    && restored_copies.get(&event_copy_key(origin)) == Some(&stable_id)
             }
             _ => true,
         })
@@ -980,7 +994,7 @@ impl TimelineBuilder {
                 .cmp(&right.sort_timestamp)
                 .then_with(|| origin_sort_cmp(left.origin(), right.origin()))
         });
-        let occurrences = event_occurrences(self.events.iter().map(PendingEvent::origin));
+        let occurrences = event_occurrences(self.events.iter().map(PendingEvent::origin), 0);
         let mut placed = self.log_placed;
         let mut unplaced = self.log_unplaced;
 
@@ -1068,6 +1082,7 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[E
             .map(|item| &item.origin)
             .chain(unplaced.iter().map(|item| &item.origin))
             .chain(ordered.iter().map(|(_, origin)| origin)),
+        placed.len() + unplaced.len(),
     )
     .into_iter();
     for (origin, occurrence) in placed

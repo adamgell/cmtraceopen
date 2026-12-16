@@ -444,6 +444,48 @@ mod native_observation_identity {
         }
     }
 
+    #[test]
+    fn restored_copy_keeps_a_distinct_id_after_same_record_append() {
+        let (native, restored) = original_copy_and_peer();
+        for mut selected in [native, restored] {
+            selected.items.remove(0);
+            let copy_id = origin_id(&selected.items[0].origin);
+            let mut later = activity_event();
+            later.timestamp_epoch = 3_000;
+            append(&mut selected, &[], &[later]);
+            assert_eq!(selected.items.len(), 3);
+            assert_eq!(origin_id(&selected.items[0].origin), copy_id);
+            assert_ne!(origin_id(&selected.items[2].origin), copy_id);
+            assert!(selected
+                .edges
+                .iter()
+                .all(|edge| edge.strength != TimelineCorrelationStrength::Exact));
+        }
+    }
+
+    #[test]
+    fn restored_copy_with_conflicting_activity_remains_a_competitor() {
+        use cmtraceopen_parser::unified_timeline::TimelineOrigin;
+
+        let (_, mut selected) = original_copy_and_peer();
+        selected.items.truncate(2);
+        if let TimelineOrigin::Event { activity_id, .. } = &mut selected.items[0].origin {
+            *activity_id = Some("{second-activity}".into());
+        }
+        let mut b = activity_event();
+        b.event_record_id += 1;
+        b.timestamp_epoch = 2_000;
+        let mut c = b.clone();
+        c.event_record_id += 1;
+        c.timestamp_epoch = 3_000;
+        append(&mut selected, &[], &[b, c]);
+        assert_eq!(selected.edges.len(), 3, "{:?}", selected.edges);
+        assert!(selected
+            .edges
+            .iter()
+            .all(|edge| edge.strength == TimelineCorrelationStrength::Ambiguous));
+    }
+
     fn both(rows: &[EvtxRecord]) -> [UnifiedTimeline; 2] {
         let mut split = build(&[], &rows[..1]);
         append(&mut split, &[], &rows[1..]);
