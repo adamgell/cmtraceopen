@@ -68,10 +68,32 @@ fn parse_opened_urls(urls: &[tauri::Url]) -> ForwardedOpenRequest {
     ForwardedOpenRequest { paths }
 }
 
+/// Finder's first selection belongs to the merged startup stream. Check and
+/// append under the same lock that the frontend takes to claim that stream.
+#[cfg(any(target_os = "macos", test))]
+fn route_opened_urls(state: &AppState, urls: &[tauri::Url]) -> Option<ForwardedOpenRequest> {
+    let request = parse_opened_urls(urls);
+    if request.paths.is_empty() {
+        return None;
+    }
+    let mut slot = match state.initial_file_paths.lock() {
+        Ok(slot) => slot,
+        Err(error) => {
+            log::error!("failed to route Finder documents: {error}");
+            return None;
+        }
+    };
+    if let Some(paths) = slot.as_mut() {
+        paths.extend(request.paths);
+        None
+    } else {
+        Some(request)
+    }
+}
+
 #[cfg(any(target_os = "macos", all(test, not(target_os = "windows"))))]
 pub(crate) fn handle_opened_urls<R: Runtime>(app: &AppHandle<R>, urls: &[tauri::Url]) {
-    let request = parse_opened_urls(urls);
-    if !request.paths.is_empty() {
+    if let Some(request) = route_opened_urls(&app.state::<AppState>(), urls) {
         handle(app, request);
     }
 }
