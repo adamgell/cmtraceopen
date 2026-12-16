@@ -2668,6 +2668,8 @@ export interface DnsLoggingStatus {
   debugLoggingEnabled: boolean;
   logFilePath: string | null;
   dhcpServerInstalled: boolean;
+  canRestoreLogging: boolean;
+  restoreError: string | null;
 }
 
 export async function checkDnsLoggingStatus(): Promise<DnsLoggingStatus> {
@@ -2676,6 +2678,10 @@ export async function checkDnsLoggingStatus(): Promise<DnsLoggingStatus> {
 
 export async function enableDnsDebugLogging(): Promise<string> {
   return invokeCommand("enable_dns_debug_logging");
+}
+
+export async function disableDnsDebugLogging(): Promise<string> {
+  return invokeCommand("disable_dns_debug_logging");
 }
 
 export interface DnsDhcpCollectionProgress {
@@ -2872,6 +2878,7 @@ export interface GraphAuthStatus {
   userPrincipalName: string | null;
   objectId: string | null;
   tenantId: string | null;
+  appRegistrationClientId: string | null;
   grantedScopes: string[];
   missingScopes: string[];
   expiresAt: number | null;
@@ -2936,6 +2943,7 @@ function isGraphAuthStatus(value: unknown): value is GraphAuthStatus {
     isNullableCommandString(value.userPrincipalName) &&
     isNullableCommandString(value.objectId) &&
     isNullableCommandString(value.tenantId) &&
+    isNullableCommandString(value.appRegistrationClientId) &&
     isStringArray(value.grantedScopes) &&
     isStringArray(value.missingScopes) &&
     (value.expiresAt === null ||
@@ -3079,6 +3087,22 @@ export async function graphAuthenticate(
   return invokeCommand(commandName, { attemptId });
 }
 
+export interface GraphAppRegistrationCredentials {
+  tenantId: string;
+  clientId: string;
+  clientSecret: string;
+}
+
+export async function graphAuthenticateAppRegistration(
+  attemptId: string,
+  credentials: GraphAppRegistrationCredentials,
+): Promise<GraphAuthAttemptResult> {
+  return invokeCommand("graph_authenticate_app_registration", {
+    attemptId,
+    ...credentials,
+  });
+}
+
 export async function graphCancelAuthentication(
   attemptId: string,
 ): Promise<boolean> {
@@ -3098,7 +3122,7 @@ export async function graphGetAuthStatus(): Promise<GraphAuthStatus> {
   return invokeCommand(commandName);
 }
 
-export async function graphSignOut(): Promise<void> {
+export async function graphSignOut(): Promise<GraphAuthStatus> {
   return invokeCommand("graph_sign_out");
 }
 
@@ -3415,8 +3439,11 @@ const COMMAND_DECODERS = {
       debugLoggingEnabled: (field) => typeof field === "boolean",
       logFilePath: isNullableCommandString,
       dhcpServerInstalled: (field) => typeof field === "boolean",
+      canRestoreLogging: (field) => typeof field === "boolean",
+      restoreError: (field) => field === null || (typeof field === "string" && field.length <= 512),
     }),
   enable_dns_debug_logging: decodeStringResponse,
+  disable_dns_debug_logging: decodeStringResponse,
   collect_dns_dhcp_from_domain: (value, commandName) =>
     decodeRecordResponse<DnsDhcpCollectionResult>(value, commandName, {
       bundlePath: (field) => typeof field === "string",
@@ -3514,10 +3541,11 @@ const COMMAND_DECODERS = {
   graph_cancel_esp_diagnostics: decodeUnitResponse,
   graph_reserve_interactive_operation: decodeGraphInteractiveOperationTicket,
   graph_authenticate: decodeGraphAuthAttemptResult,
+  graph_authenticate_app_registration: decodeGraphAuthAttemptResult,
   graph_cancel_authentication: decodeBooleanResponse,
   graph_request_missing_permissions: decodeGraphPermissionUpgradeResult,
   graph_get_auth_status: decodeGraphAuthStatus,
-  graph_sign_out: decodeUnitResponse,
+  graph_sign_out: decodeGraphAuthStatus,
   graph_resolve_guids: (value, commandName) =>
     decodeRecordResponse<GraphResolutionResult>(value, commandName, {
       resolved: isCommandRecord,
