@@ -1713,8 +1713,8 @@ mod tests {
         assert!(unreadable.enrollment_evidence.is_none());
         assert!(!missing(&unreadable));
 
-        // A genuine header-only export with no enrollment subkeys is still
-        // negative evidence.
+        // A root-only export establishes zero registry entries. Without task
+        // evidence, enrollment remains unknown.
         let genuine = analyze(
             b"Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\r\n",
         );
@@ -1725,43 +1725,53 @@ mod tests {
                 .map(|e| e.enrollment_count),
             Some(0)
         );
-        assert!(missing(&genuine));
+        assert_eq!(genuine.derived.mdm_enrolled, None);
+        assert!(!missing(&genuine));
     }
 
-    /// End to end through `load_bundle_evidence` with a status that shows MDM
-    /// URLs. The URLs never decide enrollment: an export that was not read
-    /// leaves `mdm_enrolled` unknown, and a read root-only export with no task
-    /// evidence is the registry negative.
+    /// End to end through `load_bundle_evidence` with MDM URLs present.
+    /// A root-only export supports a negative verdict only when a successful
+    /// EnterpriseMgmt query found no tasks. Missing evidence leaves it unknown.
     #[test]
     fn enrollments_export_end_to_end_with_mdm_urls_shown() {
+        use crate::dsregcmd::DsregcmdScheduledTaskEvidence;
+
         let _env_guard = dsregcmd_test_env_lock()
             .lock()
             .expect("lock dsregcmd env guard");
         let status = "\n AzureAdJoined : YES\n DomainJoined : NO\n TenantId : 11111111-2222-3333-4444-555555555555\n DeviceId : abcdefab-1111-2222-3333-abcdefabcdef\n MdmUrl : https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc\n MdmComplianceUrl : https://portal.manage.microsoft.com/?portalAction=Compliance\n";
-        let analyze_with_tasks = |export: Option<&[u8]>, unreadable: bool, tasks| {
-            let temp_dir = tempfile::tempdir().expect("create temp dir");
-            let registry_dir = temp_dir.path().join("evidence").join("registry");
-            std::fs::create_dir_all(&registry_dir).expect("create registry dir");
-            let file = registry_dir.join("enrollments.reg");
-            if let Some(bytes) = export {
-                std::fs::write(&file, bytes).expect("write export");
-            }
-            #[cfg(unix)]
-            if unreadable {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
-                    .expect("remove permissions");
-            }
-            #[cfg(not(unix))]
-            let _ = unreadable;
-            super::write_scheduled_task_evidence(temp_dir.path(), tasks)
-                .expect("write task evidence");
-            let evidence =
-                super::load_bundle_evidence(temp_dir.path().to_str().expect("utf8 path"));
-            crate::dsregcmd::analyze_text_with_evidence(status, evidence, jiff::Timestamp::now())
+        let analyze_with_tasks =
+            |export: Option<&[u8]>,
+             unreadable: bool,
+             tasks: Option<&DsregcmdScheduledTaskEvidence>| {
+                let temp_dir = tempfile::tempdir().expect("create temp dir");
+                let registry_dir = temp_dir.path().join("evidence").join("registry");
+                std::fs::create_dir_all(&registry_dir).expect("create registry dir");
+                let file = registry_dir.join("enrollments.reg");
+                if let Some(bytes) = export {
+                    std::fs::write(&file, bytes).expect("write export");
+                }
+                #[cfg(unix)]
+                if unreadable {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
+                        .expect("remove permissions");
+                }
+                #[cfg(not(unix))]
+                let _ = unreadable;
+                super::write_scheduled_task_evidence(temp_dir.path(), tasks)
+                    .expect("write task evidence");
+                let evidence =
+                    super::load_bundle_evidence(temp_dir.path().to_str().expect("utf8 path"));
+                crate::dsregcmd::analyze_text_with_evidence(
+                    status,
+                    evidence,
+                    jiff::Timestamp::now(),
+                )
                 .expect("analysis succeeds")
-        };
-        let analyze = |export, unreadable| analyze_with_tasks(export, unreadable, None);
+            };
+        let analyze =
+            |export: Option<&[u8]>, unreadable| analyze_with_tasks(export, unreadable, None);
         let missing = |result: &crate::dsregcmd::DsregcmdAnalysisResult| {
             result
                 .diagnostics

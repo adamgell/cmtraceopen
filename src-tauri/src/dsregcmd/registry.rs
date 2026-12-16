@@ -387,7 +387,7 @@ fn reg_key_headers(content: &str) -> impl Iterator<Item = &str> {
 }
 
 fn reg_key_header(line: &str) -> Option<&str> {
-    Some(line.strip_prefix('[')?.strip_suffix(']')?.trim())
+    line.strip_prefix('[')?.strip_suffix(']')
 }
 
 fn extract_string_value(
@@ -904,6 +904,25 @@ mod tests {
             assert_eq!(evidence.enrollment_count, 0);
             assert!(evidence.enrollments.is_empty());
         }
+    }
+
+    #[test]
+    fn enrollments_export_preserves_spaces_inside_key_headers() {
+        let guid = "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB";
+        let key = format!(r"[{}\{guid}]", super::ENROLLMENTS_ROOT_KEY);
+        let control = collected(&export_with_root(&format!("  {key}  \r\n")));
+        assert_eq!(guids(&control), [guid]);
+
+        let padded_key = key.replace(']', " ]");
+        let padded_root = export_with_root("").replace(']', " ]");
+        let bundle = bundle_with_enrollments_export(padded_root.as_bytes());
+        assert_eq!(
+            (
+                collected(&export_with_root(&padded_key)).enrollment_count,
+                load_enrollment_evidence(bundle.path()).is_some(),
+            ),
+            (0, false)
+        );
     }
 
     #[test]

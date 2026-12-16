@@ -157,8 +157,8 @@ Windows Firewall support (#814), DsRegCmd event-log linking (#870) and the DsReg
 - `DsregcmdDerived` struct literals need `mdm_urls_present` and `confirmed_enrollment_count`. Use `None` for fields without captured evidence. `mdm_urls_present` is `Some(true)` when the capture shows `MdmUrl` or `MdmComplianceUrl`. Empty values, `-`, and `n/a` provide no URL evidence.
 - `DsregcmdDerived::mdm_enrolled` changed meaning. It no longer follows URL presence:
   - `Some(true)` when an enrollment with reconciled `EnrollmentState` 1 matches an EnterpriseMgmt scheduled task GUID.
-  - `Some(false)` only when the Enrollments export was read, holds no enrollment, and the EnterpriseMgmt task evidence is absent or lists no task. Empty and absent task evidence count the same.
-  - `None` otherwise: the export is missing, unreadable or lacks its root key; an enrollment exists that no task confirms; or an empty registry sits beside a listed task.
+  - `Some(false)` only when a readable Enrollments export contains no enrollments and a successful EnterpriseMgmt query found no tasks.
+  - `None` when either source is missing or unreadable, the export lacks its root key, or the two sources disagree. Bundles without a task evidence file leave enrollment unknown.
 
   Callers that read `mdm_enrolled` as "an MDM URL is present" must read `mdm_urls_present`. `analyze_text` without bundle evidence now returns `mdm_enrolled: None`. The `enrollment-missing-on-joined` rule fires exactly when `mdm_enrolled` is `Some(false)` on an Entra-joined device, so it can fire when MDM URLs are present and never fires on missing, unreadable or conflicting evidence.
 - `dsregcmd::extended::unbraced_guid` validates an enrollment GUID and returns its unbraced spelling with the original letter case.
