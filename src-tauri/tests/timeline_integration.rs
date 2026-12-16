@@ -196,6 +196,19 @@ fn duplicate_event_rows_do_not_corroborate_themselves() {
     assert_eq!(edge.key.kind, TimelineCorrelationKeyKind::ActivityId);
     assert!(ids.contains(&edge.from_id));
     assert_eq!(edge.to_id.as_deref(), Some(peer_id.as_str()));
+
+    for original in [&built, &appended, &distinct, &unplaced] {
+        let wire = serde_json::to_string(original).unwrap();
+        assert!(!wire.contains("observationDigest"));
+        assert!(!wire.contains("observation_digest"));
+        let restored: cmtraceopen_parser::unified_timeline::UnifiedTimeline =
+            serde_json::from_str(&wire).unwrap();
+        let (edges, _) = cmtraceopen_parser::unified_timeline::correlate_timeline(
+            &restored.items,
+            &restored.unplaced,
+        );
+        assert_eq!(edges, original.edges, "{} rows", original.items.len());
+    }
 }
 
 #[cfg(feature = "event-log")]

@@ -9,9 +9,10 @@
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
     bundle_from_source, correlate_origins_with_omissions, event_origin_base_id,
-    event_record_reuse_gap, from_log_entry, has_reused_event_record_numbers, merge,
-    origin_sort_cmp, TimelineItem, TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem,
-    UnplacedReason, REUSED_EVENT_RECORD_ID,
+    event_record_reuse_gap, from_log_entry, has_reused_event_record_numbers,
+    is_transport_projected, merge, origin_sort_cmp, TimelineItem, TimelineOrigin, TimelineSeverity,
+    UnifiedTimeline, UnplacedItem, UnplacedReason, REUSED_EVENT_RECORD_ID,
+    TRANSPORT_PROJECTED_EVENT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -439,6 +440,7 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         record_id: record.event_record_id,
         record_id_text: record_id_text(record),
         observation_digest: Some(observation_digest(record)),
+        duplicate_observation: false,
     }
 }
 
@@ -670,29 +672,50 @@ fn select_correlation_origins<'a>(
 fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize) {
     // A preview, decimal spelling or occurrence suffix can differ between copies.
     // Retain every navigation row but count each source observation only once.
-    let origins = || {
+    {
         let mut seen = HashSet::new();
+        for origin in timeline
+            .items
+            .iter_mut()
+            .map(|item| &mut item.origin)
+            .chain(timeline.unplaced.iter_mut().map(|item| &mut item.origin))
+        {
+            if let TimelineOrigin::Event {
+                observation_digest: Some(digest),
+                duplicate_observation,
+                ..
+            } = origin
+            {
+                *duplicate_observation = !seen.insert(&*digest);
+            }
+        }
+    }
+    let origins = || {
         timeline
             .items
             .iter()
             .map(|item| &item.origin)
             .chain(timeline.unplaced.iter().map(|item| &item.origin))
-            .filter(move |&origin| match origin {
-                TimelineOrigin::Event {
-                    observation_digest: Some(digest),
-                    ..
-                } => seen.insert(digest),
-                _ => true,
+            .filter(|origin| {
+                !matches!(
+                    origin,
+                    TimelineOrigin::Event {
+                        duplicate_observation: true,
+                        ..
+                    }
+                )
             })
     };
-    let projection = select_correlation_origins(origins(), limit);
+    let complete = || origins().filter(|origin| !is_transport_projected(origin));
+    let projection = select_correlation_origins(complete(), limit);
     let omitted_origin_count = projection.omitted_origin_count();
     let retained_origin_count = projection.origins.len();
     let relevant_origin_count = projection.relevant_origin_count;
-    let omitted_origins = origins()
+    let omitted_origins = complete()
         .filter(|origin| carries_meaningful_correlation_identity(origin))
         .skip(retained_origin_count)
-        .take(omitted_origin_count);
+        .take(omitted_origin_count)
+        .chain(origins().filter(|origin| is_transport_projected(origin)));
     let (edges, mut gaps) = correlate_origins_with_omissions(projection.origins, omitted_origins);
     let reuse_gap = event_record_reuse_gap();
     if !gaps.contains(&reuse_gap) && has_reused_event_record_numbers(origins()) {
@@ -836,7 +859,22 @@ impl TimelineBuilder {
     }
 
     pub(crate) fn push_event_record(&mut self, record: &EvtxRecord) {
+        self.push_analysis_record(record, false);
+    }
+
+    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) {
         let mut origin = origin_of(record, 0);
+        if projected {
+            if let TimelineOrigin::Event {
+                observation_digest,
+                identity_conflicts,
+                ..
+            } = &mut origin
+            {
+                *observation_digest = None;
+                identity_conflicts.insert(0, TRANSPORT_PROJECTED_EVENT.to_owned());
+            }
+        }
         let origin_was_compacted = compact_timeline_origin(&mut origin);
         let parsed_timestamp = parsed_timestamp_epoch(record);
         let sort_timestamp = parsed_timestamp.unwrap_or(0);

@@ -149,6 +149,9 @@ pub enum TimelineOrigin {
         /// Native observation identity before display projection and navigation suffixing.
         #[serde(skip)]
         observation_digest: Option<[u8; 32]>,
+        /// A preceding row in this timeline already represents the same native evidence.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        duplicate_observation: bool,
     },
 }
 
@@ -497,6 +500,17 @@ fn validated_process_start(value: Option<&str>) -> Option<String> {
 /// The native record number identifies multiple occurrences within the same source scope.
 pub const REUSED_EVENT_RECORD_ID: &str = "recordId";
 
+/// Transport discarded fields needed to establish whether two observations are copies.
+pub const TRANSPORT_PROJECTED_EVENT: &str = "transportProjection";
+
+pub fn is_transport_projected(origin: &TimelineOrigin) -> bool {
+    matches!(
+        origin,
+        TimelineOrigin::Event { identity_conflicts, .. }
+            if identity_conflicts.iter().any(|field| field == TRANSPORT_PROJECTED_EVENT)
+    )
+}
+
 const REUSED_EVENT_RECORD_REASON: &str =
     "reused event record numbers were excluded as exact correlation evidence";
 
@@ -515,6 +529,7 @@ pub fn has_reused_event_record_numbers<'a>(
     let mut seen_by_scope = HashMap::<_, HashMap<_, _>>::new();
     for origin in origins {
         let TimelineOrigin::Event {
+            duplicate_observation: false,
             stable_id,
             source,
             machine,
@@ -613,7 +628,12 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
             let mut exact_keys = Vec::new();
             let mut coverage_gaps = identity_conflicts
                 .iter()
-                .filter(|field| field.as_str() != REUSED_EVENT_RECORD_ID)
+                .filter(|field| {
+                    !matches!(
+                        field.as_str(),
+                        REUSED_EVENT_RECORD_ID | TRANSPORT_PROJECTED_EVENT
+                    )
+                })
                 .map(|field| TimelineCoverageGap {
                     source: stable_id.clone(),
                     reason: format!("conflicting explicit identity aliases for {field}"),
@@ -762,6 +782,8 @@ const CORRELATION_EDGE_BUDGET_REASON: &str =
     "correlation edge output budget reached; additional edges omitted";
 const CORRELATION_INPUT_PEER_REASON: &str =
     "correlation input limit reached; a same-machine exact identity peer was omitted";
+const TRANSPORT_PROJECTED_PEER_REASON: &str =
+    "correlation input limit reached; transport projection removed evidence from a same-machine identity peer";
 
 fn disambiguate_observation_ids(
     observations: &[TimelineCorrelationObservation],
@@ -895,8 +917,9 @@ fn correlate_observations_inner<'a>(
     // Omitted observations can disprove uniqueness, but must not participate in
     // pairing. Retain at most one witness per retained group, never the omitted rows.
     let mut groups_with_omitted_peers = BTreeSet::new();
-    let mut origins_with_omitted_peers = BTreeSet::new();
+    let mut origins_with_omitted_peers = BTreeMap::new();
     for origin in omitted_origins {
+        let projected = is_transport_projected(origin);
         let observation = observation_from_origin(origin);
         let Some(machine) = observation.machine else {
             continue;
@@ -908,8 +931,15 @@ fn correlate_observations_inner<'a>(
             }
             let group_key = (machine.clone(), kind, key.value);
             if let Some((group, members)) = exact_groups.get_key_value(&group_key) {
-                if groups_with_omitted_peers.insert(group) {
-                    origins_with_omitted_peers.extend(members.iter().map(String::as_str));
+                if groups_with_omitted_peers.insert((group, projected)) {
+                    for member in members {
+                        let reason = origins_with_omitted_peers
+                            .entry(member.as_str())
+                            .or_insert(CORRELATION_INPUT_PEER_REASON);
+                        if projected {
+                            *reason = TRANSPORT_PROJECTED_PEER_REASON;
+                        }
+                    }
                 }
             }
         }
@@ -1100,8 +1130,11 @@ fn correlate_observations_inner<'a>(
         .or_else(|| {
             [left.as_str(), right.as_str()]
                 .into_iter()
-                .find(|source| origins_with_omitted_peers.contains(source))
-                .map(|source| (source, CORRELATION_INPUT_PEER_REASON))
+                .find_map(|source| {
+                    origins_with_omitted_peers
+                        .get(source)
+                        .map(|&reason| (source, reason))
+                })
         });
         let ambiguous = exact && (!conflicting_candidates.is_empty() || skipped_partner.is_some());
         let strength = if ambiguous {
@@ -1252,7 +1285,7 @@ fn correlate_observations_inner<'a>(
     gap_set.extend(
         origins_with_omitted_peers
             .into_iter()
-            .map(|id| (id.to_string(), CORRELATION_INPUT_PEER_REASON.to_string())),
+            .map(|(id, reason)| (id.to_string(), reason.to_string())),
     );
     if reused_record_key {
         let gap = event_record_reuse_gap();
@@ -1352,6 +1385,10 @@ pub fn correlate_origins_with_omissions<'a>(
                 observation_digest: Some(digest),
                 ..
             } => digests.insert(digest),
+            TimelineOrigin::Event {
+                duplicate_observation: true,
+                ..
+            } => false,
             TimelineOrigin::Event { .. } => {
                 public_events.insert(origin);
                 true
@@ -1364,15 +1401,29 @@ pub fn correlate_origins_with_omissions<'a>(
             observation_digest: Some(digest),
             ..
         } => !digests.contains(digest),
+        TimelineOrigin::Event {
+            duplicate_observation: true,
+            ..
+        } => false,
         TimelineOrigin::Event { .. } => !public_events.contains(origin),
         TimelineOrigin::Log { .. } => false,
     });
     let reused_record_key = has_reused_event_record_numbers(origins.iter().copied());
     let observations = origins
-        .into_iter()
+        .iter()
+        .copied()
+        .filter(|origin| !is_transport_projected(origin))
         .map(observation_from_origin)
         .collect::<Vec<_>>();
-    correlate_observations_inner(&observations, true, reused_record_key, omitted_origins)
+    let projected = origins
+        .into_iter()
+        .filter(|origin| is_transport_projected(origin));
+    correlate_observations_inner(
+        &observations,
+        true,
+        reused_record_key,
+        projected.chain(omitted_origins),
+    )
 }
 
 /// Validates the collector's generated bundle-directory identifier.
@@ -1848,6 +1899,7 @@ mod tests {
                 record_id: 1,
                 record_id_text: Some("1".to_string()),
                 observation_digest: None,
+                duplicate_observation: false,
             },
         }
     }
@@ -2033,6 +2085,7 @@ mod tests {
             record_id: 42,
             record_id_text: Some("42".into()),
             observation_digest: None,
+            duplicate_observation: false,
         };
         let json = serde_json::to_value(&origin).expect("serializes");
 

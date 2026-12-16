@@ -155,6 +155,8 @@ Windows Firewall support (#814) and DsRegCmd event-log linking (#870) add public
 - A firewall wall-clock value without a confirmed UTC basis has no absolute `timestamp`. Preserve its display value and time-basis metadata instead of assigning the viewer's timezone.
 - `DsregcmdDiagnosticInsight` struct literals need `related_error_codes: Vec::new()`. The field lists the `0x` error codes a DsRegCmd rule matched on token boundaries in the fields it reads, and the analyzer uses it to link event-log entries to diagnostics. JSON without the field still deserializes to an empty list, and `DsregcmdAnalysisResult` now fills `correlation_links` on its event-log analysis, replacing any links the bundle carried. Exhaustive destructuring of the struct must include the field or use `..`.
 
+For `TimelineOrigin::Event` literals, use `observation_digest: None` and `duplicate_observation: false` unless you have evidence of a duplicate. Include both fields in exhaustive patterns or use `..`. The native digest stays out of JSON. Only repeated copies carry `duplicateObservation: true`, so recalculating correlations after a JSON round trip counts the observation once.
+
 These source API changes require the parser version to advance to `0.4.0`. Crate publication remains a separate step.
 
 ## License
