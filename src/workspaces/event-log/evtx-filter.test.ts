@@ -245,6 +245,9 @@ describe("time-window boundaries", () => {
     expect(isWithinTimeWindow(now - 60 * 60 * 1000, "1h", now)).toBe(true);
     expect(isWithinTimeWindow(now - 60 * 60 * 1000 - 1, "1h", now)).toBe(false);
     expect(isWithinTimeWindow(now - 1, "all", now)).toBe(true);
+    expect(isWithinTimeWindow(null, "all", now)).toBe(true);
+    expect(isWithinTimeWindow(null, "1h", now)).toBe(false);
+    expect(isWithinTimeWindow(0, "1h", now)).toBe(true);
   });
   it("applies the before-load window in the production visible predicate", () => {
     const now = Date.parse("2026-08-18T12:00:00.000Z");
