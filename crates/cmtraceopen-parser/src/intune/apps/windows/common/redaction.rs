@@ -936,6 +936,35 @@ pub fn redact_text(value: &str) -> String {
     redact_shared_text(&redact_security_event_fields(value))
 }
 
+pub(crate) fn redact_xml_text(value: &str) -> String {
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
+    }
+    static MARKUP: OnceLock<Regex> = OnceLock::new();
+    let markup = MARKUP.get_or_init(|| {
+        Regex::new(r#"(?s)<!\[CDATA\[.*?(?:\]\]>|\z)|<(?:[^<>"']|"[^"]*"|'[^']*')*>"#)
+            .expect("XML text boundary regex")
+    });
+    let mut masked = String::with_capacity(value.len());
+    let mut start = 0;
+    for span in markup.find_iter(value) {
+        if start < span.start() {
+            masked.push_str(&redact_security_event_fields(&value[start..span.start()]));
+        }
+        if let Some(cdata) = span.as_str().strip_prefix("<![CDATA[") {
+            let body = cdata.strip_suffix("]]>").unwrap_or(cdata);
+            masked.push_str("<![CDATA[");
+            masked.push_str(&redact_security_event_fields(body));
+            masked.push_str(&cdata[body.len()..]);
+        } else {
+            masked.push_str(span.as_str());
+        }
+        start = span.end();
+    }
+    masked.push_str(&redact_security_event_fields(&value[start..]));
+    redact_shared_text(&masked)
+}
+
 fn redact_secret_and_upn_tokens(value: &str) -> String {
     let masked = secret_token_re().replace_all(value, |caps: &regex::Captures<'_>| {
         let token = caps

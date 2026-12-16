@@ -1683,6 +1683,10 @@ pub fn adapt_event_entry_with_data(entry: EventLogEntry, event_data: &[String]) 
 }
 
 fn redact_diagnostic_xml(value: &str) -> String {
+    crate::intune::apps::windows::common::redact_xml_text(&mask_sensitive_xml(value))
+}
+
+fn mask_sensitive_xml(value: &str) -> String {
     const SENSITIVE_FIELDS: &str = concat!(
         "Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|",
         "SerialKey|Serial|ApiKey|Api_Key|ApiSecret|Api_Secret|AccessToken|",
@@ -1740,10 +1744,9 @@ fn redact_diagnostic_xml(value: &str) -> String {
     let masked = SENSITIVE_NAMED_ELEMENT_RE
         .replace_all(&masked, "$1[redacted]$2")
         .into_owned();
-    let masked = SENSITIVE_NAMED_ELEMENT_OPEN_RE
+    SENSITIVE_NAMED_ELEMENT_OPEN_RE
         .replace_all(&masked, "<${tag}>")
-        .into_owned();
-    redact_text(&masked)
+        .into_owned()
 }
 
 /// Adapts an event while scanning both normalized fields and the provider's raw XML for error
@@ -2298,7 +2301,7 @@ impl<'a> MachineReplacements<'a> {
 }
 
 fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
-    let mut redacted = redact_diagnostic_xml(value);
+    let mut redacted = redact_text(&mask_sensitive_xml(value));
     if redacted == crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER {
         return redacted;
     }

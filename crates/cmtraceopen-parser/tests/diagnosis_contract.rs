@@ -793,26 +793,49 @@ fn event_data_keeps_sensitive_field_masking_across_the_message_boundary() {
 
 #[test]
 fn multiline_message_masks_the_account_in_tokens_and_projected_findings() {
-    let event = adapt_event_entry_with_data(
-        event_entry("Enrollment failed"),
-        &[
-            "Message=Account Name: 0xDEADBEEF\r\nWorkstation Name: fixture-workstation".into(),
-            "Status=Failed".into(),
-            "ErrorCode=0x80070005".into(),
-        ],
-    );
-    let codes: Vec<_> = event
-        .error_tokens
-        .iter()
-        .map(|token| token.raw.as_str())
-        .collect();
-    assert_eq!(codes, ["0x80070005"]);
-    let summary =
-        redacted_display_projection(summarize_cross_source(vec![event], Vec::new(), Vec::new()));
-    assert!(!summary.findings.is_empty());
-    let wire = serde_json::to_string(&summary).unwrap();
-    assert!(!wire.contains("0xDEADBEEF"), "{wire}");
-    assert!(wire.contains("0x80070005"), "{wire}");
+    let message = "Account Name: 0xDEADBEEF\r\nWorkstation Name: fixture-workstation";
+    let fields = [
+        format!("Message={message}"),
+        "Status=Failed".into(),
+        "ErrorCode=0x80070005".into(),
+    ];
+    let xml = |value: &str| {
+        format!(
+            r#"<Event><EventData><Data Name="Message">{value}</Data><Data Name="ErrorCode">0x80070490</Data></EventData></Event>"#
+        )
+    };
+    for (case, raw) in [
+        ("no XML", String::new()),
+        ("plain XML", xml(message)),
+        ("CDATA", xml(&format!("<![CDATA[{message}]]>"))),
+    ] {
+        let event = adapt_event_entry_with_data_and_raw_xml(
+            event_entry("Enrollment failed"),
+            &fields,
+            &raw,
+        );
+        let codes: Vec<_> = event
+            .error_tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect();
+        let mut expected = vec!["0x80070005"];
+        if !raw.is_empty() {
+            expected.push("0x80070490");
+        }
+        assert_eq!(codes, expected, "{case}");
+        let summary = redacted_display_projection(summarize_cross_source(
+            vec![event],
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(!summary.findings.is_empty());
+        let wire = serde_json::to_string(&summary).unwrap();
+        assert!(!wire.contains("0xDEADBEEF"), "{case} {wire}");
+        for code in expected {
+            assert!(wire.contains(code), "{case} {wire}");
+        }
+    }
 }
 
 #[test]
