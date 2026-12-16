@@ -292,6 +292,14 @@ fn load_event_log_from_bundle(
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduledTaskArtifact {
+    #[serde(flatten)]
+    evidence: crate::dsregcmd::DsregcmdScheduledTaskEvidence,
+    query_succeeded: Option<bool>,
+}
+
 fn load_scheduled_task_evidence_from_bundle(
     bundle_path: &Path,
 ) -> Option<crate::dsregcmd::DsregcmdScheduledTaskEvidence> {
@@ -307,8 +315,12 @@ fn load_scheduled_task_evidence_from_bundle(
             );
             None
         }
-        Ok(json) => match serde_json::from_str(&json) {
-            Ok(evidence) => Some(evidence),
+        Ok(json) => match serde_json::from_str::<ScheduledTaskArtifact>(&json) {
+            Ok(artifact) => match artifact.query_succeeded {
+                Some(false) => None,
+                None if artifact.evidence.enterprise_mgmt_guids.is_empty() => None,
+                _ => Some(artifact.evidence),
+            },
             Err(error) => {
                 log::warn!(
                     "event=dsregcmd_scheduled_tasks_parse_failed path={} error={}",
@@ -703,7 +715,13 @@ fn write_scheduled_task_evidence(
             error
         ))
     })?;
-    write_evidence_json(&directory.join("enterprise-mgmt-tasks.json"), evidence)?;
+    write_evidence_json(
+        &directory.join("enterprise-mgmt-tasks.json"),
+        &ScheduledTaskArtifact {
+            evidence: evidence.clone(),
+            query_succeeded: Some(true),
+        },
+    )?;
     Ok(true)
 }
 
@@ -1937,14 +1955,24 @@ mod tests {
         let folder = bundle.path().join("evidence").join("scheduled-tasks");
         std::fs::create_dir_all(&folder).unwrap();
         let artifact = folder.join("enterprise-mgmt-tasks.json");
-        for invalid in ["{}", "[[]]"] {
+        for invalid in [
+            "{}",
+            "[[]]",
+            r#"{"querySucceeded":true}"#,
+            r#"{"enterpriseMgmtGuids":[]}"#,
+            r#"{"enterpriseMgmtGuids":[],"querySucceeded":"true"}"#,
+        ] {
             std::fs::write(&artifact, invalid).unwrap();
             assert!(
                 super::load_scheduled_task_evidence_from_bundle(bundle.path()).is_none(),
                 "{invalid}"
             );
         }
-        std::fs::write(&artifact, r#"{"enterpriseMgmtGuids":[]}"#).unwrap();
+        std::fs::write(
+            &artifact,
+            r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
+        )
+        .unwrap();
         let observed = super::load_scheduled_task_evidence_from_bundle(bundle.path()).unwrap();
         assert!(observed.enterprise_mgmt_guids.is_empty());
     }

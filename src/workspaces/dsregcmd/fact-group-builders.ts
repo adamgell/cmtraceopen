@@ -826,7 +826,7 @@ export function buildEnterpriseMgmtTasksGroup(
       id: "enterprise-mgmt-tasks",
       title: "Enterprise Management Tasks",
       caption:
-        "Scheduled task GUIDs under \\Microsoft\\Windows\\EnterpriseMgmt, cross-referenced with enrollment registry entries.",
+        "Scheduled task GUIDs under \\Microsoft\\Windows\\EnterpriseMgmt and their registry matches when enrollment evidence is available.",
       rows: withNotReportedMetadata([
         {
           label: "Task GUID Count",
@@ -843,7 +843,9 @@ export function buildEnterpriseMgmtTasksGroup(
               label: guid,
               value: matchingEnrollment
                 ? `Registry match — ${matchingEnrollment.upn ?? "(no UPN)"} — state=${matchingEnrollment.enrollmentState}`
-                : "No matching enrollment registry entry",
+                : result.enrollmentEvidence
+                  ? "No matching enrollment registry entry"
+                  : "Registry evidence unavailable",
               tone: "neutral" as const,
             };
           },

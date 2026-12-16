@@ -371,6 +371,18 @@ pub struct DsregcmdScheduledTaskEvidence {
     pub enterprise_mgmt_guids: Vec<String>,
 }
 
+impl DsregcmdScheduledTaskEvidence {
+    pub(super) fn validated(mut self) -> Option<Self> {
+        // Only an originally empty query can prove that no tasks were present.
+        if self.enterprise_mgmt_guids.is_empty() {
+            return Some(self);
+        }
+        self.enterprise_mgmt_guids
+            .retain(|guid| super::extended::unbraced_guid(guid).is_some());
+        (!self.enterprise_mgmt_guids.is_empty()).then_some(self)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct DsregcmdAnalysisResult {
@@ -437,7 +449,8 @@ impl DsregcmdBundleEvidence {
         result.proxy_evidence = proxy_evidence;
         result.enrollment_evidence = enrollment_evidence;
         result.active_evidence = active_evidence;
-        result.scheduled_task_evidence = scheduled_task_evidence;
+        result.scheduled_task_evidence =
+            scheduled_task_evidence.and_then(DsregcmdScheduledTaskEvidence::validated);
         result.event_log_analysis = event_log_analysis;
     }
 }

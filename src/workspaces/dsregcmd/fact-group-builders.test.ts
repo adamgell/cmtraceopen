@@ -132,6 +132,16 @@ describe("enrollment and task GUID cross-reference", () => {
     expect(row?.tone ?? "neutral").toBe("neutral");
   });
 
+  it("keeps the task match unknown when the enrollment registry was unreadable", () => {
+    const [group] = buildEnterpriseMgmtTasksGroup({
+      ...result,
+      enrollmentEvidence: null,
+    });
+    const row = group.rows.find((candidate) => candidate.label === bracedTaskGuid);
+    expect(row?.value).toBe("Registry evidence unavailable");
+    expect(row?.tone ?? "neutral").toBe("neutral");
+  });
+
   it("does not match a different GUID", () => {
     const other = buildAnalysisResult({
       ...result,
