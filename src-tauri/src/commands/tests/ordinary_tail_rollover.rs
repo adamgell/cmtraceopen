@@ -332,6 +332,59 @@ fn verified_rollover_preserves_only_complete_lines_before_retired_decode_failure
 }
 
 #[test]
+fn verified_rollover_stops_before_an_unpaired_utf16_surrogate() {
+    use std::io::Write;
+
+    let lines: Vec<_> = CORPUS.lines().collect();
+    for little in [true, false] {
+        let bytes = |unit: u16| {
+            if little {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("A.log");
+        let initial: Vec<_> = format!("\u{feff}{}\n", lines[0])
+            .encode_utf16()
+            .flat_map(bytes)
+            .collect();
+        fs::write(&active, initial).unwrap();
+        let mut reader = TailReader::new(active.clone(), 0, ResolvedParser::plain_text(), 0, 1);
+        reader.seed_file_identity(Some(identity(&active)));
+        assert_eq!(
+            reader.read_new_entries().unwrap().entries[0].message,
+            lines[0]
+        );
+
+        let suffix: Vec<_> = format!("{}\n{}", lines[1], lines[2])
+            .encode_utf16()
+            .chain([0xd800])
+            .flat_map(bytes)
+            .collect();
+        let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+        file.write_all(&suffix).unwrap();
+        drop(file);
+        fs::rename(&active, active.with_extension("lo_")).unwrap();
+        write_line(&active, lines[0]);
+
+        let reset = reader.read_new_entries().unwrap();
+        assert!(reset.reset);
+        assert_eq!(reset.entries[0].line_number, 1);
+        assert_eq!(reset.entries[0].message, lines[0]);
+        let retired = reset
+            .retired_final_batch
+            .expect("verified retired final batch");
+        assert!(retired.read_incomplete, "little_endian={little}");
+        assert_eq!(retired.batch.entries.len(), 1);
+        assert_eq!(retired.batch.entries[0].line_number, 2);
+        assert_eq!(retired.batch.entries[0].message, lines[1]);
+        assert_eq!(retired.batch.observed_through_line, Some(2));
+    }
+}
+
+#[test]
 fn verified_rollover_counts_the_ime_eof_record_as_a_physical_line() {
     use std::io::Write;
 

@@ -230,7 +230,7 @@ struct DecodedTailBytes {
     pending_byte: Option<u8>,
     pending_utf8_bytes: Vec<u8>,
     pending_utf8_selection: Option<ResolvedParser>,
-    malformed_utf8: bool,
+    malformed: bool,
 }
 
 #[cfg(windows)]
@@ -604,7 +604,7 @@ impl TailReader {
                 self.encoding
             };
             let mut decoded = self.decode_tail_bytes(buffer, encoding, false, true)?;
-            read_incomplete = decoded.malformed_utf8
+            read_incomplete = decoded.malformed
                 || decoded.pending_byte.is_some()
                 || !decoded.pending_utf8_bytes.is_empty();
             if read_incomplete {
@@ -661,7 +661,7 @@ impl TailReader {
         mut batch: TailBatch,
         at_retired_end: bool,
     ) -> TailBatch {
-        debug_assert!(!at_retired_end || !decoded.malformed_utf8);
+        debug_assert!(!at_retired_end || !decoded.malformed);
         self.encoding = encoding;
         self.pending_byte = decoded.pending_byte;
         self.pending_utf8_bytes = decoded.pending_utf8_bytes;
@@ -841,6 +841,35 @@ impl TailReader {
             };
             let decode_len = decode_buffer.len() - decode_buffer.len() % 2;
             let pending_byte = decode_buffer.get(decode_len).copied();
+            if recover_retired_prefix {
+                // A lossy decode would turn a damaged suffix into apparent readable EOF.
+                let from_bytes = if encoding == FileEncoding::Utf16Le {
+                    u16::from_le_bytes
+                } else {
+                    u16::from_be_bytes
+                };
+                let (pairs, _) = decode_buffer.as_chunks::<2>();
+                let units = pairs.iter().copied().map(from_bytes);
+                let mut decoded = DecodedTailBytes {
+                    text: String::with_capacity(decode_len / 2),
+                    pending_byte,
+                    ..DecodedTailBytes::default()
+                };
+                for (index, scalar) in char::decode_utf16(units).enumerate() {
+                    let Ok(ch) = scalar else {
+                        decoded.malformed = true;
+                        break;
+                    };
+                    if index == 0 && self.byte_offset == 0 && ch == '\u{feff}' {
+                        continue;
+                    }
+                    if ch == '\n' && decoded.text.ends_with('\r') {
+                        decoded.text.pop();
+                    }
+                    decoded.text.push(ch);
+                }
+                return Ok(decoded);
+            }
             let text =
                 parser::decode_bytes(&decode_buffer[..decode_len], encoding).map_err(|error| {
                     crate::error::AppError::Internal(format!(
@@ -923,7 +952,7 @@ impl TailReader {
                     } else {
                         previous_carry_selection.or_else(|| Some(self.parser_selection.clone()))
                     },
-                    malformed_utf8,
+                    malformed: malformed_utf8,
                     ..DecodedTailBytes::default()
                 })
             }
