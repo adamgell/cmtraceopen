@@ -752,19 +752,22 @@ impl TailReader {
             return batch;
         }
 
-        let physical_lines = if matches!(
-            self.parser_selection.specialization,
-            Some(ParserSpecialization::Ime)
-        ) {
+        let mut physical_lines = lines.len();
+        if !at_retired_end
+            && matches!(
+                self.parser_selection.specialization,
+                Some(ParserSpecialization::Ime)
+            )
+        {
             let consumed = &full_text[..full_text.len() - self.pending_fragment.len()];
-            if at_retired_end {
-                consumed.lines().count()
-            } else {
-                consumed.bytes().filter(|byte| *byte == b'\n').count()
+            if !consumed.ends_with('\n') {
+                // IME can publish a complete record before its LF arrives. Report
+                // that line now, but let the later LF advance the cursor once.
+                physical_lines -= 1;
+                let offset = u32::try_from(physical_lines).unwrap_or(u32::MAX);
+                batch.observed_through_line = Some(self.next_line.saturating_add(offset));
             }
-        } else {
-            lines.len()
-        };
+        }
         let physical_line_count = u32::try_from(physical_lines).unwrap_or(u32::MAX);
         batch.append(self.parse_physical_tail_lines(&lines, physical_line_count));
 

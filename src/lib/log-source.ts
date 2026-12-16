@@ -820,8 +820,8 @@ export async function switchToTab(
     if (tab?.fileKind === "registry") {
       logState.setOpenFilePath(filePath);
       logState.setSelectedSourceFilePath(filePath);
-      logState.setEntries([]);
       logState.setSourceOpenMode("single-file");
+      logState.setEntries([]);
 
       // Restore sidebar context
       if (sourceContext) {
@@ -863,11 +863,11 @@ export async function switchToTab(
     logState.setParserSelection(cached.parserSelection);
     logState.setTotalLines(cached.totalLines);
     logState.setByteOffset(cached.byteOffset);
-    logState.setActiveColumns(cached.activeColumns);
-    useUiStore.getState().resetColumnWidths();
     logState.setAggregateFiles([]);
     logState.setSourceOpenMode(cached.sourceOpenMode);
     logState.selectEntry(null);
+    logState.setActiveColumns(cached.activeColumns);
+    useUiStore.getState().resetColumnWidths();
     logState.setSourceStatus({
       kind: "loaded",
       message: `Loaded ${getBaseName(filePath)}.`,

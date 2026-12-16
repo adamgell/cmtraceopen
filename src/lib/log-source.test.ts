@@ -219,6 +219,7 @@ describe("switchToTab", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     useLogStore.getState().clear();
+    useLogStore.getState().clearFind();
     useUiStore.getState().clearTabs();
     clearAllTabSnapshots();
     commands.listLogSourceFolder.mockResolvedValue({
@@ -229,6 +230,57 @@ describe("switchToTab", () => {
     });
     commands.stopTail.mockResolvedValue(undefined);
   });
+  function compareCachedFiles() {
+    setCachedTabSnapshot(fileA, snapshotFor(fileA, "AppEnforce line"));
+    setCachedTabSnapshot(fileB, snapshotFor(fileB, "CIAgent line"));
+    useLogStore.getState().createDiff(
+      { filePath: fileA, label: "AppEnforce.log" },
+      { filePath: fileB, label: "CIAgent.log" },
+    );
+  }
+
+  it("selects the first diff Find result and preserves manual selection on live append", () => {
+    compareCachedFiles();
+    const store = useLogStore.getState();
+    vi.useFakeTimers();
+    try {
+      store.setFindQuery("line");
+      vi.advanceTimersByTime(200);
+      expect(useLogStore.getState()).toMatchObject({ findMatchIds: [0, 1], findCurrentIndex: 0, selectedId: 0 });
+      store.findNext("test");
+      expect(useLogStore.getState().selectedId).toBe(1);
+      store.setFindQuery("AppEnforce line");
+      vi.advanceTimersByTime(200);
+      store.selectEntry(1);
+      store.appendEntries(snapshotFor(fileA, "AppEnforce line").entries);
+      expect(useLogStore.getState()).toMatchObject({ findMatchIds: [0], selectedId: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("replaces comparison Find results when switching to a cached tab", async () => {
+    compareCachedFiles();
+    useLogStore.setState({ findQuery: "AppEnforce line" });
+    useLogStore.getState().recomputeFindMatches();
+    expect(useLogStore.getState().findMatchIds).toEqual([0]);
+    await switchToTab(fileB, null);
+    expect(useLogStore.getState()).toMatchObject({ sourceOpenMode: "single-file", findMatchIds: [], findCurrentIndex: -1 });
+  });
+
+  it("replaces comparison Find results when creating a merged tab", () => {
+    compareCachedFiles();
+    useLogStore.setState({ findQuery: "line" });
+    useLogStore.getState().recomputeFindMatches();
+    expect(useLogStore.getState().findMatchIds).toEqual([0, 1]);
+    const fileC = "C:/Windows/CCM/Logs/CBS.log";
+    setCachedTabSnapshot(fileC, snapshotFor(fileC, "CBS line"));
+    useLogStore.getState().createMergedTab([fileA, fileB, fileC]);
+    const state = useLogStore.getState();
+    expect(state.findMatchIds).toEqual(state.entries.map((entry) => entry.id));
+    expect(state.selectedId).toBe(state.entries[0].id);
+  });
+
   it("keeps the retained tail when a sidebar file fails to open during comparison", async () => {
     const snapshot = snapshotFor(fileA, "AppEnforce line");
     setCachedTabSnapshot(fileA, snapshot);

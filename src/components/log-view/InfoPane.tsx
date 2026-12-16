@@ -4,6 +4,7 @@ import { DismissRegular } from "@fluentui/react-icons";
 import {
   getParserSelectionDisplay,
   getSelectedLogEntry,
+  hasDisplayedEntries,
   useLogStore,
 } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
@@ -18,7 +19,7 @@ import { AppWorkloadScriptDetail } from "./AppWorkloadScriptDetail";
 import { fileBaseName } from "../../lib/merge-entries";
 
 export function InfoPane() {
-  const entries = useLogStore((state) => state.entries);
+  const hasEntries = useLogStore(hasDisplayedEntries);
   const selectedEntry = useLogStore(getSelectedLogEntry);
   const isComparing = useLogStore((state) => state.sourceOpenMode === "diff");
   const parserSelection = useLogStore((state) => state.parserSelection);
@@ -120,7 +121,7 @@ export function InfoPane() {
         }}
       >
         {errorCodeBanner}
-        {entries.length === 0
+        {!hasEntries
           ? "No log entries loaded"
           : "Select a log entry to view details (Arrow keys, Page Up/Down, Home/End supported when list is focused)"}
       </div>

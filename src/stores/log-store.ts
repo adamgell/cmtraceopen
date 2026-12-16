@@ -806,6 +806,13 @@ export function getTailSourceOpenMode(state: {
   return state.sourceOpenMode === "diff" ? state.preDiffSourceOpenMode : state.sourceOpenMode;
 }
 
+export function hasDisplayedEntries(state: LogState): boolean {
+  const comparison = state.sourceOpenMode === "diff" ? state.diffState : null;
+  return comparison
+    ? comparison.entriesA.length > 0 || comparison.entriesB.length > 0
+    : state.entries.length > 0;
+}
+
 export function getSelectedLogEntry(state: LogState): LogEntry | null {
   const { selectedId, sourceOpenMode, diffState, entries } = state;
   if (selectedId === null) return null;
@@ -824,13 +831,15 @@ function debouncedRecomputeAndSetMatches(): void {
   if (recomputeTimer !== null) clearTimeout(recomputeTimer);
   recomputeTimer = setTimeout(() => {
     recomputeTimer = null;
-    recomputeAndSetMatches();
+    recomputeAndSetMatches(true);
   }, RECOMPUTE_DEBOUNCE_MS);
 }
 
 /** Recompute matches and update store state. Called on query/option changes. */
-function recomputeAndSetMatches(): void {
+function recomputeAndSetMatches(selectComparisonMatch = false): void {
   const state = useLogStore.getState();
+  // A live append cannot change the frozen comparison or its current selection.
+  if (state.sourceOpenMode === "diff" && !selectComparisonMatch) return;
   const query = state.findQuery.trim();
 
   if (!query) {
@@ -896,9 +905,7 @@ function recomputeAndSetMatches(): void {
     findMatchIds: matchIds,
     findCurrentIndex: newIndex,
     findRegexError: null,
-    ...(state.sourceOpenMode !== "diff" && newIndex >= 0
-      ? { selectedId: matchIds[newIndex] }
-      : {}),
+    ...(newIndex >= 0 ? { selectedId: matchIds[newIndex] } : {}),
   });
 }
 
@@ -1380,13 +1387,13 @@ export const useLogStore = create<LogState>((set, get) => ({
   },
   setFindCaseSensitive: (sensitive) => {
     set({ findCaseSensitive: sensitive });
-    recomputeAndSetMatches();
+    recomputeAndSetMatches(true);
   },
   setFindUseRegex: (useRegex) => {
     set({ findUseRegex: useRegex });
-    recomputeAndSetMatches();
+    recomputeAndSetMatches(true);
   },
-  recomputeFindMatches: () => recomputeAndSetMatches(),
+  recomputeFindMatches: () => recomputeAndSetMatches(true),
   findNext: (_trigger) => {
     const state = get();
     if (state.findMatchIds.length === 0) return;
@@ -1546,6 +1553,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       selectedId: null,
       correlatedEntries: [],
     }));
+    recomputeAndSetMatches();
   },
 
   admitMergedTail: (payload) => {
@@ -1848,7 +1856,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       sourceOpenMode: "diff" as SourceOpenMode,
       selectedId: null,
     });
-    recomputeAndSetMatches();
+    recomputeAndSetMatches(true);
   },
 
   closeDiff: () => {

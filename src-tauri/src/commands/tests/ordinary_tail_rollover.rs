@@ -434,3 +434,55 @@ fn ordinary_watcher_does_not_retire_a_snapshot_with_unknown_provenance() {
     assert_eq!(reset.payload["entries"][0]["message"], lines[2]);
     assert!(reset.payload["retiredSource"].is_null());
 }
+
+#[test]
+fn ordinary_ime_eof_before_terminator() {
+    assert_ime_eof_before_terminator(false);
+}
+
+#[test]
+fn replacement_ime_eof_before_terminator() {
+    assert_ime_eof_before_terminator(true);
+}
+
+fn assert_ime_eof_before_terminator(replace: bool) {
+    use std::io::Write;
+
+    let corpus =
+        include_str!("../../../tests/corpus/timeline/scenario_win32app_failure/AgentExecutor.log");
+    let lines: Vec<_> = corpus.lines().take(3).collect();
+    for split_cr in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("AgentExecutor.log");
+        write_line(&active, lines[0]);
+        let mut reader = TailReader::new(active.clone(), 0, ResolvedParser::ime(), 0, 1);
+        reader.seed_file_identity(Some(identity(&active)));
+        assert_eq!(reader.read_new_entries().unwrap().entries.len(), 1);
+        if replace {
+            fs::rename(&active, dir.path().join("AgentExecutor.lo_")).unwrap();
+        }
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&active)
+            .unwrap();
+        file.write_all(lines[1].as_bytes()).unwrap();
+        let batch = reader.read_new_entries().unwrap();
+        let line = if replace { 1 } else { 2 };
+        assert_eq!(batch.reset, replace);
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.entries[0].line_number, line);
+        assert_eq!(batch.observed_through_line, Some(line));
+        if split_cr {
+            file.write_all(b"\r").unwrap();
+            assert!(reader.read_new_entries().unwrap().entries.is_empty());
+        }
+        file.write_all(b"\n").unwrap();
+        assert!(reader.read_new_entries().unwrap().entries.is_empty());
+        writeln!(file, "{}", lines[2]).unwrap();
+        let next = reader.read_new_entries().unwrap();
+        assert_eq!(next.entries.len(), 1);
+        assert_eq!(next.entries[0].line_number, line + 1);
+        assert_eq!(next.observed_through_line, Some(line + 1));
+    }
+}

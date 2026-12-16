@@ -19,7 +19,7 @@ vi.mock("../../workspaces/event-log/evtx-store", () => ({
 }));
 
 import { StatusBar } from "./StatusBar";
-import { useLogStore } from "../../stores/log-store";
+import { clearAllTabSnapshots, setCachedTabSnapshot, useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import { useFilterStore } from "../../stores/filter-store";
 import type {
@@ -98,6 +98,28 @@ describe("StatusBar aggregate parser reporting", () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it("reports comparison position and elapsed time despite colliding live IDs", () => {
+    const a = { filePath: entry(0).filePath, label: "CBS.log" };
+    const b = { filePath: "/Windows/Logs/DISM/dism.log", label: "dism.log" };
+    useLogStore.setState({ entries: [{ ...entry(0), timestamp: 1000 }, { ...entry(1), timestamp: 91000 }] });
+    try {
+      for (const source of [a, b]) {
+        setCachedTabSnapshot(source.filePath, {
+          entries: [0, 1].map((id) => ({ ...entry(id), filePath: source.filePath, timestamp: 1000 + id * 2000 })),
+          totalLines: 2, byteOffset: 0, formatDetected: null, parserSelection: null,
+          sourceOpenMode: "single-file", selectedSourceFilePath: source.filePath, activeColumns: ["message"],
+        });
+      }
+      useLogStore.getState().createDiff(a, b);
+      useLogStore.setState({ selectedId: 1 });
+      const { container } = render(<StatusBar />);
+      expect(container.textContent).toContain("Entry 2 of 4");
+      expect(container.textContent).toContain("Elapsed 0h 0m 2s 0ms");
+    } finally {
+      clearAllTabSnapshots();
+    }
   });
 
   it("reports the parsers behind a merged folder instead of an unknown format", () => {

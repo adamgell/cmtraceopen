@@ -122,7 +122,12 @@ export function WorkspaceStatusBarContent({
 
 export function StatusBar() {
   const foreground = useStatusBarForeground();
-  const entries = useLogStore((s) => s.entries);
+  const liveEntries = useLogStore((s) => s.sourceOpenMode === "diff" ? null : s.entries);
+  const comparison = useLogStore((s) => s.sourceOpenMode === "diff" ? s.diffState : null);
+  const entries = useMemo(
+    () => comparison ? comparison.entriesA.concat(comparison.entriesB) : liveEntries ?? [],
+    [comparison, liveEntries],
+  );
   const totalLines = useLogStore((s) => s.totalLines);
   const formatDetected = useLogStore((s) => s.formatDetected);
   const parserSelection = useLogStore((s) => s.parserSelection);
@@ -184,7 +189,7 @@ export function StatusBar() {
   const securebootIsAnalyzing = useSecureBootStore((s) => s.isAnalyzing);
 
   const filterClauseCount = useFilterStore((s) => s.clauses.length);
-  const filteredIds = useFilterStore((s) => s.filteredIds);
+  const filteredIds = useFilterStore((s) => comparison ? null : s.filteredIds);
   const isFiltering = useFilterStore((s) => s.isFiltering);
   const filterError = useFilterStore((s) => s.filterError);
 
@@ -349,7 +354,7 @@ export function StatusBar() {
       (entries.length > 0
         ? [
             positionText ?? entriesCountText,
-            `${totalLines} lines`,
+            comparison ? null : `${totalLines} lines`,
             sourceOpenMode === "aggregate-folder"
               ? `${aggregateFiles.length} files`
               : null,
