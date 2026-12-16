@@ -344,7 +344,12 @@ pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisRes
         scheduled_task_evidence: result
             .scheduled_task_evidence
             .as_ref()
-            .map(|scheduled| projection.scheduled_task_evidence(scheduled)),
+            .and_then(|scheduled| {
+                DsregcmdScheduledTaskEvidence {
+                    enterprise_mgmt_guids: scheduled.enterprise_mgmt_guids.clone(),
+                }
+                .validated()
+            }),
         event_log_analysis: result
             .event_log_analysis
             .as_ref()
@@ -516,6 +521,8 @@ impl Projection {
             capture_confidence: derived.capture_confidence,
             capture_confidence_reason: self.text(&derived.capture_confidence_reason),
             mdm_enrolled: derived.mdm_enrolled,
+            confirmed_enrollment_count: derived.confirmed_enrollment_count,
+            mdm_urls_present: derived.mdm_urls_present,
             missing_mdm: derived.missing_mdm,
             compliance_url_present: derived.compliance_url_present,
             missing_compliance_url: derived.missing_compliance_url,
@@ -662,19 +669,6 @@ impl Projection {
             keywords: self.texts(&scp.keywords),
             domain_controller: self.text_opt(&scp.domain_controller),
             error: self.text_opt(&scp.error),
-        }
-    }
-
-    fn scheduled_task_evidence(
-        &self,
-        scheduled: &DsregcmdScheduledTaskEvidence,
-    ) -> DsregcmdScheduledTaskEvidence {
-        DsregcmdScheduledTaskEvidence {
-            // EnterpriseMgmt task GUIDs are schedule identifiers; the shared
-            // grammar documents GUIDs as correlation keys rather than
-            // organization identifiers, and the event-log diagnostics match
-            // enrollment records to them by value.
-            enterprise_mgmt_guids: scheduled.enterprise_mgmt_guids.clone(),
         }
     }
 

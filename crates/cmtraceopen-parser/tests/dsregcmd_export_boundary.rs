@@ -356,6 +356,70 @@ fn projecting_an_already_projected_analysis_changes_nothing() {
     );
 }
 
+#[test]
+fn published_tasks_distinguish_invalid_input_from_an_empty_query() {
+    use cmtraceopen_parser::dsregcmd::{DsregcmdEnrollmentEvidence, DsregcmdScheduledTaskEvidence};
+
+    for (guids, expected) in [(vec![], Some(false)), (vec!["Schedule #1".into()], None)] {
+        let evidence = DsregcmdBundleEvidence {
+            enrollment_evidence: Some(DsregcmdEnrollmentEvidence::default()),
+            scheduled_task_evidence: Some(DsregcmdScheduledTaskEvidence {
+                enterprise_mgmt_guids: guids,
+            }),
+            ..Default::default()
+        };
+        let mut result =
+            analyze_text_with_evidence(STATUS_CAPTURE, evidence, Timestamp::UNIX_EPOCH)
+                .expect("capture parses");
+        assert_eq!(result.derived.mdm_enrolled, expected);
+        assert!(!serde_json::to_string(&result)
+            .unwrap()
+            .contains("Schedule #1"));
+        cmtraceopen_parser::dsregcmd::extended::apply_enrollment_cross_reference(&mut result);
+        assert_eq!(result.derived.mdm_enrolled, expected);
+    }
+}
+
+#[test]
+fn published_tasks_keep_a_valid_match_without_leaking_invalid_entries() {
+    use cmtraceopen_parser::dsregcmd::{
+        DsregcmdEnrollmentEntry, DsregcmdEnrollmentEvidence, DsregcmdScheduledTaskEvidence,
+    };
+
+    const GUID: &str = "44444444-2222-3333-4444-555555555555";
+    let evidence = DsregcmdBundleEvidence {
+        enrollment_evidence: Some(DsregcmdEnrollmentEvidence {
+            enrollment_count: 1,
+            enrollments: vec![DsregcmdEnrollmentEntry {
+                guid: Some(GUID.into()),
+                enrollment_state: Some(1),
+                ..Default::default()
+            }],
+        }),
+        scheduled_task_evidence: Some(DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: vec!["Schedule #1".into(), GUID.into()],
+        }),
+        ..Default::default()
+    };
+    let result = analyze_text_with_evidence(SID_CAPTURE, evidence, Timestamp::UNIX_EPOCH)
+        .expect("capture parses");
+    assert_eq!(result.derived.mdm_enrolled, Some(true));
+    assert!(result
+        .diagnostics
+        .iter()
+        .any(|item| item.id == "mdm-confirmed-via-registry"));
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .contains("Schedule #1"));
+    assert_eq!(
+        result
+            .scheduled_task_evidence
+            .unwrap()
+            .enterprise_mgmt_guids,
+        [GUID]
+    );
+}
+
 fn collect_strings(value: &Value, path: String, out: &mut Vec<(String, String)>) {
     match value {
         Value::String(text) => out.push((path, text.clone())),
