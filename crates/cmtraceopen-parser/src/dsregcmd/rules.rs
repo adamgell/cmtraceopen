@@ -910,23 +910,19 @@ fn build_diagnostics(
         ));
     }
 
-    if contains_win32_code(&aggregated_errors, 1312)
-        || contains_win32_code(&aggregated_errors, 1317)
-        || contains_win32_code(&aggregated_errors, 1355)
-    {
-        let mut evidence = Vec::new();
-        for (label, value) in error_fields(facts) {
-            if let Some(value) = value {
-                let lower = value.to_ascii_lowercase();
-                if contains_win32_code(&lower, 1312)
-                    || contains_win32_code(&lower, 1317)
-                    || contains_win32_code(&lower, 1355)
-                {
-                    evidence.push(format!("{label}: {value}"));
-                }
+    let mut evidence = Vec::new();
+    for (label, value) in error_fields(facts) {
+        if let Some(value) = value {
+            let lower = value.to_ascii_lowercase();
+            if contains_win32_code(&lower, 1312)
+                || contains_win32_code(&lower, 1317)
+                || contains_win32_code(&lower, 1355)
+            {
+                evidence.push(format!("{label}: {value}"));
             }
         }
-
+    }
+    if !evidence.is_empty() {
         diagnostics.push(issue(
             "ad-replication-issue",
             IntuneDiagnosticSeverity::Error,

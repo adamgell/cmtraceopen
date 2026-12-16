@@ -538,7 +538,7 @@ fn security_event_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r"(?im)^(?P<label>[ \t]*(?:(?P<account>(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain))|Workstation[ \t]+Name|(?P<address>Source[ \t]+Network[ \t]+Address))[ \t]*:[ \t]*)(?P<value>[^\r\n]*)",
+            r"(?im)(?P<label>(?:^|[:=])[ \t]*(?:(?P<account>(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain))|Workstation[ \t]+Name|(?P<address>Source[ \t]+Network[ \t]+Address))[ \t]*:[ \t]*)(?P<value>[^\r\n]*)",
         )
         .expect("rendered Security event field regex must compile")
     })

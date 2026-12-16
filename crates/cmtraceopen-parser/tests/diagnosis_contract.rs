@@ -398,16 +398,32 @@ fn event_data_fallback_summary_keeps_correlation_ids_out_of_error_tokens() {
 #[test]
 fn fallback_details_exclude_a_dotted_activity_id_from_error_tokens() {
     let details = "ActivityId=build.2147942405 ErrorCode=0x80070005";
-    let event = adapt_event_entry_with_data(
-        event_entry(&format!("Details: {details}")),
-        &[format!("Details={details}")],
+    let message = format!("Details: {details}");
+    let fields = [format!("Details={details}")];
+    let xml = format!(
+        r#"<Event><EventData><Data Name="Details"><![CDATA[{details}]]></Data></EventData></Event>"#
     );
-    let codes: Vec<_> = event
-        .error_tokens
-        .iter()
-        .map(|token| token.raw.as_str())
-        .collect();
-    assert_eq!(codes, ["0x80070005"]);
+    for (case, event) in [
+        (
+            "no XML",
+            adapt_event_entry_with_data(event_entry(&message), &fields),
+        ),
+        (
+            "native fallback with XML",
+            adapt_event_entry_with_data_and_raw_xml(event_entry(&message), &fields, &xml),
+        ),
+        (
+            "XML alone",
+            adapt_event_entry_with_data_and_raw_xml(event_entry("Enrollment completed"), &[], &xml),
+        ),
+    ] {
+        let codes: Vec<_> = event
+            .error_tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect();
+        assert_eq!(codes, ["0x80070005"], "{case}");
+    }
 }
 
 #[test]
@@ -773,6 +789,30 @@ fn event_data_keeps_sensitive_field_masking_across_the_message_boundary() {
         .error_tokens
         .iter()
         .all(|token| token.raw != "0xDEADBEEF"));
+}
+
+#[test]
+fn multiline_message_masks_the_account_in_tokens_and_projected_findings() {
+    let event = adapt_event_entry_with_data(
+        event_entry("Enrollment failed"),
+        &[
+            "Message=Account Name: 0xDEADBEEF\r\nWorkstation Name: fixture-workstation".into(),
+            "Status=Failed".into(),
+            "ErrorCode=0x80070005".into(),
+        ],
+    );
+    let codes: Vec<_> = event
+        .error_tokens
+        .iter()
+        .map(|token| token.raw.as_str())
+        .collect();
+    assert_eq!(codes, ["0x80070005"]);
+    let summary =
+        redacted_display_projection(summarize_cross_source(vec![event], Vec::new(), Vec::new()));
+    assert!(!summary.findings.is_empty());
+    let wire = serde_json::to_string(&summary).unwrap();
+    assert!(!wire.contains("0xDEADBEEF"), "{wire}");
+    assert!(wire.contains("0x80070005"), "{wire}");
 }
 
 #[test]

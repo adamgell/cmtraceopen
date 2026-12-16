@@ -455,6 +455,34 @@ fn identity_value_len(input: &str) -> Option<usize> {
     Some(value.end())
 }
 
+fn collect_identity_assignment(
+    text: &str,
+    captures: &regex::Captures<'_>,
+    offset: usize,
+    ranges: &mut Vec<Range<usize>>,
+) {
+    let Some(assignment) = captures
+        .name("assignment")
+        .or_else(|| captures.name("quoted"))
+        .or_else(|| captures.name("delimited"))
+    else {
+        return;
+    };
+    let field = captures.get(0).expect("field match");
+    if ranges
+        .last()
+        .is_some_and(|range| offset + field.start() < range.end)
+        || (captures.name("assignment").is_some() && text[..field.start()].ends_with(['.', '-']))
+        || !is_correlation_id_name(assignment.as_str())
+    {
+        return;
+    }
+    if let Some(length) = identity_value_len(&text[field.end()..]) {
+        let start = offset + field.end();
+        ranges.push(start..start + length);
+    }
+}
+
 fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
     static FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
         let spaced_names = CORRELATION_ID_NAMES
@@ -470,7 +498,7 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
         // Recognize complete known labels without consuming prose before an inline assignment.
         Regex::new(&format!(
             r#"(?ix)
-                (?P<cdata><!\[(?-i:CDATA)\[(?s:.*?)(?:\]\]>|\z))
+                <!\[(?-i:CDATA)\[(?P<cdata>(?s:.*?))(?:\]\]>|\z)
                 | <(?P<element>(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*))
                     (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
                 | (?:^|[;\r\n])[\t\x20]*(?P<delimited>{spaced_names})[\t\x20]*[:=]
@@ -488,31 +516,22 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
     let mut ranges: Vec<Range<usize>> = Vec::new();
     for captures in FIELD_RE.captures_iter(message) {
         let field = captures.get(0).expect("field match");
-        // Consume CDATA as one field so even an unterminated section is scanned
-        // only once for embedded markup.
-        if captures.name("cdata").is_some()
-            || ranges.last().is_some_and(|range| field.start() < range.end)
-        {
+        if ranges.last().is_some_and(|range| field.start() < range.end) {
             continue;
         }
-        let value_start = field.end();
-        if captures.name("assignment").is_some() && message[..field.start()].ends_with(['.', '-']) {
-            continue;
-        }
-        if let Some(assignment) = captures
-            .name("assignment")
-            .or_else(|| captures.name("quoted"))
-            .or_else(|| captures.name("delimited"))
-        {
-            if is_correlation_id_name(assignment.as_str()) {
-                if let Some(length) = identity_value_len(&message[value_start..]) {
-                    ranges.push(value_start..value_start + length);
-                }
+        if let Some(cdata) = captures.name("cdata") {
+            // Scan plain assignments once. Embedded markup has no XML semantics here.
+            for inner in FIELD_RE.captures_iter(cdata.as_str()) {
+                collect_identity_assignment(cdata.as_str(), &inner, cdata.start(), &mut ranges);
             }
             continue;
         }
-
-        let tag = captures.name("tag").expect("XML tag match").as_str();
+        let Some(tag) = captures.name("tag") else {
+            collect_identity_assignment(message, &captures, 0, &mut ranges);
+            continue;
+        };
+        let value_start = field.end();
+        let tag = tag.as_str();
         let mut named_identity = None;
         if let Some(attributes) = captures.name("attributes") {
             for attribute in ATTRIBUTE_RE.captures_iter(attributes.as_str()) {

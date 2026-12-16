@@ -160,6 +160,27 @@ fn a_sid_user_identity_is_masked_without_losing_the_diagnosis_it_produced() {
 }
 
 #[test]
+fn ad_replication_does_not_pair_parentheses_across_server_fields() {
+    for (description, expected) in [
+        ("error:1355", true),
+        ("https://mdm)edge.example:1355/", false),
+    ] {
+        let capture = format!(
+            "{SID_CAPTURE} Server Message : A retry (\n Server Error Description : {description}\n"
+        );
+        let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+        assert_eq!(
+            analysis
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.id == "ad-replication-issue"),
+            expected,
+            "{description}"
+        );
+    }
+}
+
+#[test]
 fn the_published_analysis_carries_no_identifier_shaped_string() {
     let published: Value =
         serde_json::from_str(&published_analysis_json(STATUS_CAPTURE)).expect("export is JSON");
