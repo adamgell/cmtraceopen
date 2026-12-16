@@ -376,6 +376,58 @@ fn verified_rollover_counts_the_ime_eof_record_as_a_physical_line() {
 }
 
 #[test]
+fn verified_rollover_bounds_an_already_read_company_portal_amendment() {
+    use crate::watcher::tail::InitialLogicalRecord;
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join(
+        r"Users\Adele\AppData\Local\Packages\Microsoft.CompanyPortal_8wekyb3d8bbwe\LocalState\Log_1.log",
+    );
+    fs::create_dir_all(active.parent().unwrap()).unwrap();
+    let retired = active.with_extension("lo_");
+    let header = concat!(
+        "2024-11-15T16:50:07.2850341Z  INFO  Event  None  0  ",
+        "1487dc30-3bb0-46bf-98ee-76771bd9953e  12-0-0  [Sync] started"
+    );
+    write_line(&active, header);
+    let (initial, selection) = crate::parser::parse_file(active.to_str().unwrap()).unwrap();
+    let seed = InitialLogicalRecord::from_parse_result(&initial, &selection).unwrap();
+    let mut reader = TailReader::new_with_initial_logical_record(
+        active.clone(),
+        initial.byte_offset,
+        selection,
+        initial.entries.len() as u64,
+        initial.total_lines + 1,
+        seed,
+    );
+    reader.seed_file_identity(Some(identity(&active)));
+    let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+    writeln!(
+        file,
+        "System.Net.Http.HttpRequestException: response status 403"
+    )
+    .unwrap();
+    drop(file);
+    let buffered = reader.read_new_entries().unwrap();
+    assert_eq!(buffered.observed_through_line, Some(2));
+    assert!(buffered.amendments.is_empty());
+
+    fs::rename(&active, &retired).unwrap();
+    write_line(&active, header);
+    let reset = reader.read_new_entries().unwrap();
+    assert!(reset.reset);
+    let retired = reset
+        .retired_final_batch
+        .expect("verified retired final batch");
+    assert!(!retired.read_incomplete);
+    assert!(retired.batch.entries.is_empty());
+    assert_eq!(retired.batch.amendments.len(), 1);
+    assert_eq!(retired.batch.amendments[0].continuation_end_line, 2);
+    assert_eq!(retired.batch.observed_through_line, Some(2));
+}
+
+#[test]
 fn ordinary_watcher_truncation_has_no_retired_source() {
     let dir = tempfile::tempdir().unwrap();
     let active = dir.path().join("A.log");

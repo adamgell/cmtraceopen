@@ -132,6 +132,13 @@ impl TailBatch {
         }
     }
 
+    fn push_amendment(&mut self, amendment: TailEntryAmendment) {
+        self.observed_through_line = self
+            .observed_through_line
+            .max(Some(amendment.continuation_end_line));
+        self.amendments.push(amendment);
+    }
+
     fn append(&mut self, other: Self) {
         debug_assert!(other.before_reset.is_none());
         self.entries.extend(other.entries);
@@ -1219,7 +1226,7 @@ impl TailReader {
 
         if newly_capped || first_header.is_some() {
             if let Some(amendment) = self.take_initial_amendment() {
-                batch.amendments.push(amendment);
+                batch.push_amendment(amendment);
             }
         }
 
@@ -1293,7 +1300,7 @@ impl TailReader {
             }
         }
         if let Some(amendment) = self.take_initial_amendment() {
-            batch.amendments.push(amendment);
+            batch.push_amendment(amendment);
         }
         self.discarding_capped_initial_line = true;
         batch
@@ -1327,7 +1334,7 @@ impl TailReader {
             }
 
             if let Some(amendment) = self.take_initial_amendment() {
-                batch.amendments.push(amendment);
+                batch.push_amendment(amendment);
             }
         }
 
