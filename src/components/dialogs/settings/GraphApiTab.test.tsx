@@ -1184,6 +1184,25 @@ describe("GraphApiTab delegated capabilities", () => {
     expect(useUiStore.getState().graphApiStatus).toBe("disconnected");
   });
 
+  it("restores app registration sign-in when a cache read discovers an expired session", async () => {
+    vi.mocked(graphGetAuthStatus).mockResolvedValue({
+      ...fullStatus(),
+      appRegistrationClientId: "22222222-2222-4222-8222-222222222222",
+      userPrincipalName: null,
+      objectId: null,
+    });
+    render(<GraphApiTab />);
+    expect(await screen.findByText("Connected using an app registration")).toBeVisible();
+
+    vi.mocked(graphGetAuthStatus).mockResolvedValue(disconnectedStatus());
+    vi.mocked(graphFetchAllApps).mockRejectedValueOnce(new Error("Session expired"));
+    fireEvent.click(screen.getByRole("button", { name: "Pre-populate app cache" }));
+
+    expect(await screen.findByText("Use an app registration")).toBeVisible();
+    expect(useUiStore.getState().graphApiStatus).toBe("disconnected");
+    expect(graphAuthenticate).not.toHaveBeenCalled();
+  });
+
   it("allows app registration sign-in again after signing out in the same tab", async () => {
     vi.mocked(graphGetAuthStatus).mockResolvedValue({
       ...fullStatus(),

@@ -370,9 +370,13 @@ export function GraphApiTab() {
     return beginSharedGraphAction(action, displayedAuthStatus);
   };
 
-  const finishGraphAction = (action: GraphAction, generation: number) => {
+  const finishGraphAction = (
+    action: GraphAction,
+    generation: number,
+    refreshOnSettle = false,
+  ) => {
     if (mountedRef.current && canApplySharedGraphAction(generation)) {
-      skipNextSettledActionRefresh.current = true;
+      skipNextSettledActionRefresh.current = !refreshOnSettle;
     }
     finishSharedGraphAction(action, generation);
   };
@@ -552,6 +556,7 @@ export function GraphApiTab() {
     if (generation === null) return;
     setCacheError(null);
     setCachedAppCount(null);
+    let cacheFailed = false;
     try {
       const apps = await graphFetchAllApps();
       if (!isCurrentMountedGraphAction(generation)) return;
@@ -565,9 +570,10 @@ export function GraphApiTab() {
     } catch (e) {
       if (!isCurrentMountedGraphAction(generation)) return;
       const msg = e instanceof Error ? e.message : String(e);
+      cacheFailed = true;
       setCacheError(msg);
     } finally {
-      finishGraphAction("cache", generation);
+      finishGraphAction("cache", generation, cacheFailed);
     }
   };
 
