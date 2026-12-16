@@ -1425,6 +1425,45 @@ describe("comparing loaded files with their previous period", () => {
     expect(useEvtxStore.getState().records).toBe(records);
   });
 
+  it.each([false, true])(
+    "clears a settled files comparison when text rows are removed (mixed: %s)",
+    async (mixed) => {
+      const text = "setup.log";
+      const lines = [PRIOR_FROM, ANCHOR].map((timestampEpoch) =>
+        fileRecord({
+          timestampEpoch,
+          sourceLabel: text,
+          channel: text,
+          originKind: "log",
+          eventId: 0,
+          level: "Error",
+        })
+      );
+      const events = mixed
+        ? [fileRecord({ timestampEpoch: PRIOR_FROM }), fileRecord({ timestampEpoch: ANCHOR })]
+        : [];
+      await resetStore({
+        sourceMode: "files",
+        records: [...lines, ...events],
+        loadedChannels: new Set<string>(),
+        selectedChannels: new Set(mixed ? [text, "System"] : [text]),
+      });
+      await comparePreviousPeriod(ANCHOR);
+      const outcome = settled();
+      expect(outcome.status).toBe("complete");
+      if (outcome.status !== "complete") return;
+      expect(outcome.result.counts.total).toBe(mixed ? 2 : 1);
+      expect(outcome.result.counts.levels.Error).toBe(1);
+      expect(outcome.result.comparedChannels).toEqual(mixed ? ["System"] : []);
+      expect([...outcome.result.counts.channels]).toEqual(mixed ? [["System", 1]] : []);
+
+      answerClear();
+      await useEvtxStore.getState().clearChannel(text, true);
+      expect(useEvtxStore.getState().records).toEqual(events);
+      expect(getComparisonState()).toEqual({ phase: "idle" });
+    }
+  );
+
   it("stays on show through updates that touch nothing it compared", async () => {
     // Files mode never fills loadedChannels, so a rule written as "a compared channel is not loaded"
     // would hold for every update and cancel a settled files comparison on a row click.

@@ -104,6 +104,7 @@ export function computePriorWindow(window: EvtxTimeWindow, anchorEpoch: number):
   if (
     !Number.isSafeInteger(anchorEpoch) ||
     anchorEpoch <= 0 ||
+    Number.isNaN(new Date(anchorEpoch).getTime()) ||
     Number.isNaN(new Date(fromMs).getTime()) ||
     Number.isNaN(new Date(toMs).getTime())
   ) {
@@ -1112,6 +1113,14 @@ function describeChannel(channel: string, stream: ChannelStream): void {
       );
     } else if (stream.received > expected && (reply?.gaps.length ?? 0) === 0) {
       gaps.push(`${channel}: more events arrived than the reader reported`);
+    } else if (
+      stream.received === expected &&
+      stream.terminal &&
+      stream.terminal.totalRecords !== expected
+    ) {
+      gaps.push(
+        `${channel}: the reply reported ${expected} events but the end-of-stream marker reported ${stream.terminal.totalRecords}`
+      );
     }
   }
   stream.gaps = gaps;

@@ -156,11 +156,15 @@ describe("computePriorWindow", () => {
     }
   });
 
-  it("refuses an anchor whose previous period falls outside the representable dates", () => {
-    const result = computePriorWindow("30d", -8.64e15);
-    expect(result.status).toBe("unavailable");
-    if (result.status === "unavailable") expect(result.reason).toBe("invalidAnchor");
-  });
+  it.each([8.64e15 + 1, 8.64e15 + 30 * DAY + 2])(
+    "refuses a positive anchor outside the Date range (%i)",
+    (anchor) => {
+      expect(computePriorWindow("30d", anchor)).toMatchObject({
+        status: "unavailable",
+        reason: "invalidAnchor",
+      });
+    }
+  );
 
   it("refuses a window kind it does not know instead of computing from undefined", () => {
     const result = computePriorWindow("90d" as never, ANCHOR);
@@ -2098,6 +2102,21 @@ describe("a live comparison", () => {
     if (outcome.status !== "partial") return;
     expect(outcome.result.counts.total).toBe(4);
     expect(outcome.result.gaps).toEqual(["System: more events arrived than the reader reported"]);
+  });
+
+  it("reports conflicting totals when every promised batch matches the reply", () => {
+    const session = begin({ channels: ["System"] });
+    batch(session, "System", 0, systemEvents(2));
+    terminal(session, "System", 1, 3);
+    session.replied("System", reply(2));
+    vi.runAllTimers();
+
+    const outcome = settled();
+    expect(outcome.status).toBe("partial");
+    if (outcome.status !== "partial") return;
+    expect(outcome.result.counts.total).toBe(2);
+    expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+    expect(outcome.result.gaps).toEqual([expect.stringMatching(/^System: /)]);
   });
 
   it("settles as partial, naming what was not received, once the stragglers' grace has passed", () => {

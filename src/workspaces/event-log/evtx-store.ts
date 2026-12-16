@@ -2053,12 +2053,14 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         activeTailSourceRequestId = null;
         activeTailChannels = new Set<string>();
       }
+      const comparison = getComparisonState();
+      const records = currentAfterClear.records.filter((record) => record.channel !== channel);
       set((current) => {
         const tailChannels = new Set(
           [...current.tailChannels].filter((name) => name !== channel)
         );
         return {
-          records: current.records.filter((record) => record.channel !== channel),
+          records,
           loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
           channels: current.channels.map((info) =>
             info.name === channel ? { ...info, eventCount: 0 } : info
@@ -2078,6 +2080,16 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           tailChannels,
         };
       });
+      // Files have no loadedChannels. Selected text captures contribute to totals too.
+      if (
+        currentAfterClear.sourceMode === "files" &&
+        comparison.phase === "settled" &&
+        currentAfterClear.selectedChannels.has(channel) &&
+        records.length < currentAfterClear.records.length &&
+        getComparisonState() === comparison
+      ) {
+        cancelComparison();
+      }
     } else if (
       result.status !== "cleared" &&
       wasTailing &&
@@ -2260,12 +2272,9 @@ listen<{ requestId: string; channel: string; fetched: number }>(
  * change to any of them makes the comparison describe something no longer on screen, so it is
  * cancelled and its result cleared. Streaming appends, selection and sorting change none of them.
  *
- * Every path that removes, replaces or re-reads a compared channel's records, or changes which
- * channels are loaded, was audited: a load, a refresh, a source switch and a reset all begin a
- * request and bump `loadGeneration`; a source or window change sets its own key; a Clear is the one
- * that changes the records and `loadedChannels` without a load, and is caught by the subscription
- * below; stopping the tail removes no rows. The tail's own appends change none of the above, and
- * are left out of the count by identity instead.
+ * A load, refresh, source switch or reset begins a request and bumps loadGeneration.
+ * Clear handles file rows directly. The subscription catches removal from live loadedChannels.
+ * Stopping the tail keeps all rows. New tail rows are excluded from the count by identity.
  */
 const COMPARISON_INPUTS: ReadonlyArray<keyof EvtxState> = [
   "sourceMode",
