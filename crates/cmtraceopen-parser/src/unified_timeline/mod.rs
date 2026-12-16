@@ -935,12 +935,10 @@ fn correlate_observations_inner<'a>(
     for origin in omitted_origins {
         let projected = is_transport_projected(origin);
         let observation = observation_from_origin(origin);
-        // Replays and confirmed copies were filtered before the omission pass.
-        // A conflicting navigation ID can invalidate an endpoint across activities.
-        if !projected {
-            if let Some((id, _)) = by_id.get_key_value(&observation.origin_id) {
-                origins_with_omitted_peers.insert(id.as_str(), CORRELATION_INPUT_ID_REASON);
-            }
+        // After replay and copy filtering, even a projected row can conflict
+        // with a retained navigation ID across different activities.
+        if let Some((id, _)) = by_id.get_key_value(&observation.origin_id) {
+            origins_with_omitted_peers.insert(id.as_str(), CORRELATION_INPUT_ID_REASON);
         }
         let Some(machine) = observation.machine else {
             continue;

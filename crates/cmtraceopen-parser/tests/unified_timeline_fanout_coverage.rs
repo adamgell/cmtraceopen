@@ -310,6 +310,35 @@ fn omitted_reused_id_disproves_a_unique_partner_but_a_replay_does_not() {
             assert_eq!(result[0].strength, expected.strength, "{id}");
             assert_eq!(result[0].confidence, expected.confidence, "{id}");
         }
+
+        use cmtraceopen_parser::unified_timeline::TRANSPORT_PROJECTED_EVENT;
+        if let TimelineOrigin::Event {
+            identity_conflicts, ..
+        } = &mut other
+        {
+            identity_conflicts.push(TRANSPORT_PROJECTED_EVENT.into());
+        }
+        for (result, gaps) in [
+            correlate_origins([&a, &b, &other]),
+            correlate_origins_with_omissions([&a, &b], [&other]),
+        ] {
+            assert_eq!(result.len(), 1);
+            let edge = &result[0];
+            assert_eq!(edge.id, expected.id);
+            assert_eq!(edge.strength, expected.strength, "projected {id}");
+            assert_eq!(edge.confidence, expected.confidence, "projected {id}");
+            if id == "activity-a" {
+                let gap = edge.coverage.gap.as_ref().expect("projected ID conflict");
+                assert_eq!(gap.source, id);
+                assert_eq!(coverage_state(&gap.reason), TimelineCoverageState::Capped);
+                assert!(gaps.contains(gap));
+            } else {
+                assert_eq!(
+                    edge.coverage.state,
+                    TimelineCorrelationCoverageState::Covered
+                );
+            }
+        }
     }
 }
 
