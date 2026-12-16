@@ -1404,6 +1404,59 @@ describe("merged tab live tailing", () => {
     { filePath: AGENT, label: "Agent" },
   );
 
+  it.each(["single append", "merged append", "merged amendment"])(
+    "preserves a manual selection during Find on %s",
+    async (update) => {
+      useLogStore.setState({ sourceOpenMode: "single-file", activeColumns: ["message"] });
+      useLogStore.getState().setEntries([
+        tailed(IME, 1, 1_000, "ime start"),
+        { ...tailed(IME, 2, 4_000, "ime later"), id: 1 },
+      ]);
+      useLogStore.getState().setFindQuery("ime start");
+      useLogStore.getState().recomputeFindMatches();
+      expect(useLogStore.getState().selectedId).toBe(0);
+      useLogStore.getState().selectEntry(1);
+      if (update === "single append") {
+        useLogStore.getState().appendEntries([{ ...tailed(IME, 3, 5_000, "ime start"), id: 2 }]);
+      } else {
+        await mountMerged();
+        expect(useLogStore.getState().selectedId).toBe(entryWithMessage("ime start").id);
+        act(() => useLogStore.getState().selectEntry(entryWithMessage("agent start").id));
+        if (update === "merged append") {
+          emit({ filePath: IME, entries: [{ ...tailed(IME, 3, 5_000, "ime start"), id: 2 }] });
+        } else {
+          emit({ filePath: IME, amendments: [{
+            entryId: 1, entryLineNumber: 2, continuationStartLine: 3, continuationEndLine: 3,
+            messageUtf16Start: "ime later".length, messageSuffix: "\nime start", errorCodeSpans: [],
+          }] });
+        }
+      }
+      expect(useLogStore.getState().findMatchIds).toHaveLength(2);
+      expect(useLogStore.getState().selectedId).toBe(1);
+    },
+  );
+
+  it("correlates the merged Find selection after closing a live comparison", async () => {
+    await mountMerged();
+    emit({ filePath: AGENT, entries: [{ ...tailed(AGENT, 2, 4_200, "agent finished"), id: 1 }] });
+    act(() => {
+      useLogStore.setState({ autoCorrelate: true, correlationWindowMs: 1_100 });
+      compareSources();
+      useLogStore.getState().setFindQuery("ime later");
+      useLogStore.getState().recomputeFindMatches();
+    });
+    expect(getSelectedLogEntry(useLogStore.getState())?.message).toBe("ime later");
+    expect(useLogStore.getState().selectedId).toBe(entryWithMessage("agent start").id);
+
+    emit({ filePath: AGENT, entries: [{ ...tailed(AGENT, 3, 30_000, "agent later"), id: 2 }] });
+    expect(messages()).toContain("agent later");
+    act(() => useLogStore.getState().closeDiff());
+
+    const state = useLogStore.getState();
+    expect(state.selectedId).toBe(entryWithMessage("ime later").id);
+    expect(state.correlatedEntries.map(({ entry }) => entry.message)).toEqual(["agent finished"]);
+  });
+
   it("keeps the single-file tail live while comparison rows stay fixed", async () => {
     const initialEntry = tailed(IME, 1, 1_000, "ime start");
     for (const entry of [initialEntry, tailed(AGENT, 1, 2_000, "agent start")]) {

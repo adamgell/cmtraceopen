@@ -7,6 +7,7 @@ import {
 } from "@fluentui/react-icons";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
 import { getBaseName } from "../../lib/file-paths";
+import { getDiffDisplayEntries } from "../../lib/diff-entries";
 import {
   getActiveSourceLabel,
   getAggregateParserDisplay,
@@ -125,7 +126,7 @@ export function StatusBar() {
   const liveEntries = useLogStore((s) => s.sourceOpenMode === "diff" ? null : s.entries);
   const comparison = useLogStore((s) => s.sourceOpenMode === "diff" ? s.diffState : null);
   const entries = useMemo(
-    () => comparison ? comparison.entriesA.concat(comparison.entriesB) : liveEntries ?? [],
+    () => comparison ? getDiffDisplayEntries(comparison) : liveEntries ?? [],
     [comparison, liveEntries],
   );
   const totalLines = useLogStore((s) => s.totalLines);
@@ -294,7 +295,20 @@ export function StatusBar() {
   let rightStatusText = "";
   let rightTone: StatusTone | undefined;
 
-  if (activeView === "log") {
+  if (activeView === "log" && comparison) {
+    leftParts = [
+      `Comparison ${comparison.sourceA.label} vs ${comparison.sourceB.label}`,
+      uiChromeStatus.detailsLabel,
+      uiChromeStatus.infoLabel,
+    ];
+    if (elapsedText) leftParts.push(elapsedText);
+    rightStatusText = [
+      selectedPosition === null
+        ? `${entries.length.toLocaleString()} entries`
+        : `Entry ${selectedPosition.toLocaleString()} of ${entries.length.toLocaleString()}`,
+      formatSeverityCounts(severityCounts),
+    ].filter(Boolean).join(" | ");
+  } else if (activeView === "log") {
     leftParts = [
       streamStatus.label,
       uiChromeStatus.viewLabel,
@@ -354,7 +368,7 @@ export function StatusBar() {
       (entries.length > 0
         ? [
             positionText ?? entriesCountText,
-            comparison ? null : `${totalLines} lines`,
+            `${totalLines} lines`,
             sourceOpenMode === "aggregate-folder"
               ? `${aggregateFiles.length} files`
               : null,

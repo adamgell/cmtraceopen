@@ -45,6 +45,7 @@ import {
   type DiffSource,
   classifyEntries,
   filterByTimeRange,
+  getDiffDisplayEntries,
 } from "../lib/diff-entries";
 
 export type { MergedTabState, CorrelatedEntry };
@@ -205,7 +206,7 @@ function getSearchableText(entry: LogEntry, columns: ColumnId[]): string {
  * Scan all entries and return ordered array of matching entry IDs.
  */
 function computeFindMatches(
-  entries: LogEntry[],
+  entries: readonly LogEntry[],
   query: string,
   caseSensitive: boolean,
   useRegex: boolean,
@@ -836,10 +837,13 @@ function debouncedRecomputeAndSetMatches(): void {
 }
 
 /** Recompute matches and update store state. Called on query/option changes. */
-function recomputeAndSetMatches(selectComparisonMatch = false): void {
+function recomputeAndSetMatches(selectMatch = false): void {
   const state = useLogStore.getState();
-  // A live append cannot change the frozen comparison or its current selection.
-  if (state.sourceOpenMode === "diff" && !selectComparisonMatch) return;
+  if (state.sourceOpenMode === "diff" && !selectMatch) return;
+  if (selectMatch && recomputeTimer !== null) {
+    clearTimeout(recomputeTimer);
+    recomputeTimer = null;
+  }
   const query = state.findQuery.trim();
 
   if (!query) {
@@ -862,7 +866,7 @@ function recomputeAndSetMatches(selectComparisonMatch = false): void {
   }
 
   const comparison = state.sourceOpenMode === "diff" ? state.diffState : null;
-  const entries = comparison ? comparison.entriesA.concat(comparison.entriesB) : state.entries;
+  const entries = comparison ? getDiffDisplayEntries(comparison) : state.entries;
   const matchIds = computeFindMatches(
     entries,
     query,
@@ -870,6 +874,17 @@ function recomputeAndSetMatches(selectComparisonMatch = false): void {
     state.findUseRegex,
     comparison ? ["dateTime", "component"] : state.activeColumns
   );
+
+  if (!selectMatch && state.selectedId !== null) {
+    const previousMatch = state.findMatchIds[state.findCurrentIndex];
+    const selectedIndex = matchIds.indexOf(state.selectedId);
+    useLogStore.setState({
+      findMatchIds: matchIds,
+      findCurrentIndex: selectedIndex >= 0 ? selectedIndex : matchIds.indexOf(previousMatch),
+      findRegexError: null,
+    });
+    return;
+  }
 
   // Try to keep current position near the previously selected entry
   let newIndex = -1;
@@ -907,6 +922,9 @@ function recomputeAndSetMatches(selectComparisonMatch = false): void {
     findRegexError: null,
     ...(newIndex >= 0 ? { selectedId: matchIds[newIndex] } : {}),
   });
+  if (selectMatch && state.sourceOpenMode === "merged") {
+    useLogStore.getState().updateCorrelation();
+  }
 }
 
 function retireOrdinaryWatches(state: LogState) {
@@ -1082,11 +1100,12 @@ export const useLogStore = create<LogState>((set, get) => ({
       entries,
       guidNameMap: buildGuidNameMap(entries),
       selectedId:
-        state.selectedId !== null && !entries.some((entry) => entry.id === state.selectedId)
+        state.sourceOpenMode !== "diff" && state.selectedId !== null &&
+        !entries.some((entry) => entry.id === state.selectedId)
           ? null
           : state.selectedId,
     }));
-    recomputeAndSetMatches();
+    if (get().sourceOpenMode !== "diff") recomputeAndSetMatches(true);
   },
   appendEntries: (newEntries) => {
     set((state) => {
@@ -1399,6 +1418,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     if (state.findMatchIds.length === 0) return;
     const nextIndex = (state.findCurrentIndex + 1) % state.findMatchIds.length;
     set({ findCurrentIndex: nextIndex, selectedId: state.findMatchIds[nextIndex] });
+    if (state.sourceOpenMode === "merged") get().updateCorrelation();
   },
   findPrevious: (_trigger) => {
     const state = get();
@@ -1407,6 +1427,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       ? state.findMatchIds.length - 1
       : state.findCurrentIndex - 1;
     set({ findCurrentIndex: prevIndex, selectedId: state.findMatchIds[prevIndex] });
+    if (state.sourceOpenMode === "merged") get().updateCorrelation();
   },
   clearFind: () => set({
     findQuery: "",
@@ -1553,7 +1574,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       selectedId: null,
       correlatedEntries: [],
     }));
-    recomputeAndSetMatches();
+    recomputeAndSetMatches(true);
   },
 
   admitMergedTail: (payload) => {
@@ -1755,7 +1776,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         correlatedEntries: [],
       };
     });
-    recomputeAndSetMatches();
+    recomputeAndSetMatches(true);
   },
 
   setAllFileVisibility: (visible) => {
@@ -1772,7 +1793,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         correlatedEntries: [],
       };
     });
-    recomputeAndSetMatches();
+    recomputeAndSetMatches(true);
   },
 
   setCorrelationWindowMs: (ms) => {
@@ -1787,7 +1808,7 @@ export const useLogStore = create<LogState>((set, get) => ({
 
   updateCorrelation: () => {
     const state = useLogStore.getState();
-    if (!state.mergedTabState || !state.autoCorrelate || state.selectedId == null) {
+    if (state.sourceOpenMode !== "merged" || !state.mergedTabState || !state.autoCorrelate || state.selectedId == null) {
       if (state.correlatedEntries.length > 0) {
         useLogStore.setState({ correlatedEntries: [] });
       }
@@ -1855,6 +1876,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       },
       sourceOpenMode: "diff" as SourceOpenMode,
       selectedId: null,
+      correlatedEntries: [],
     });
     recomputeAndSetMatches(true);
   },
@@ -1870,13 +1892,20 @@ export const useLogStore = create<LogState>((set, get) => ({
       preDiffSourceOpenMode: null,
       selectedId: state.sourceOpenMode === "diff" ? null : state.selectedId,
     }));
-    if (wasComparing) recomputeAndSetMatches();
+    if (wasComparing) recomputeAndSetMatches(true);
   },
 
   setDiffDisplayMode: (mode) => {
     set((state) => {
-      if (!state.diffState) return {};
-      return { diffState: { ...state.diffState, displayMode: mode } };
+      if (!state.diffState || state.diffState.displayMode === mode) return state;
+      const diffState = { ...state.diffState, displayMode: mode };
+      if (state.sourceOpenMode !== "diff" || state.findMatchIds.length === 0) return { diffState };
+      const current = state.findMatchIds[state.findCurrentIndex];
+      const matches = new Set(state.findMatchIds);
+      const findMatchIds = getDiffDisplayEntries(diffState)
+        .filter((entry) => matches.has(entry.id))
+        .map((entry) => entry.id);
+      return { diffState, findMatchIds, findCurrentIndex: findMatchIds.indexOf(current) };
     });
   },
 }));

@@ -23,6 +23,24 @@ export interface DiffState {
   stats: DiffStats;
 }
 
+const displayEntries = new WeakMap<DiffState, readonly LogEntry[]>();
+
+export function getDiffDisplayEntries(diff: DiffState): readonly LogEntry[] {
+  const cached = displayEntries.get(diff);
+  if (cached) return cached;
+  const entries = diff.entriesA.concat(diff.entriesB);
+  if (diff.displayMode === "unified") {
+    entries.sort((a, b) => {
+      if (a.timestamp != null && b.timestamp != null && a.timestamp !== b.timestamp) {
+        return a.timestamp - b.timestamp;
+      }
+      return a.lineNumber - b.lineNumber;
+    });
+  }
+  displayEntries.set(diff, entries);
+  return entries;
+}
+
 export interface DiffStats {
   common: number;
   onlyA: number;

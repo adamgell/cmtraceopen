@@ -1,4 +1,4 @@
-import { cleanup, render } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../workspaces/event-log/evtx-store", () => ({
@@ -113,11 +113,26 @@ describe("StatusBar aggregate parser reporting", () => {
         });
       }
       useLogStore.getState().createDiff(a, b);
-      useLogStore.setState({ selectedId: 1 });
+      useLogStore.setState({
+        selectedId: 1, findQuery: "message", openFilePath: "/logs/live-C.log",
+        formatDetected: "Plain", parserSelection: DEDICATED_SEMI_STRUCTURED,
+      });
+      useLogStore.getState().recomputeFindMatches();
       const { container } = render(<StatusBar />);
       expect(container.textContent).toContain("Entry 2 of 4");
       expect(container.textContent).toContain("Elapsed 0h 0m 2s 0ms");
+      expect(useLogStore.getState().findMatchIds).toEqual([0, 1, 2, 3]);
+
+      act(() => useLogStore.getState().setDiffDisplayMode("unified"));
+      expect.soft(useLogStore.getState()).toMatchObject({
+        selectedId: 1, findMatchIds: [0, 2, 1, 3], findCurrentIndex: 2,
+      });
+      expect.soft(container.textContent).toContain("Entry 3 of 4");
+      expect.soft(container.textContent).toContain(a.label);
+      expect.soft(container.textContent).toContain(b.label);
+      expect.soft(container.textContent).not.toMatch(/live-C\.log|Plain format|Parser |Dedicated|Semi-structured/);
     } finally {
+      useLogStore.getState().clearFind();
       clearAllTabSnapshots();
     }
   });
