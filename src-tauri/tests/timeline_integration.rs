@@ -318,6 +318,65 @@ mod native_observation_identity {
     }
 
     #[test]
+    fn restored_record_reuse_survives_native_overlap() {
+        use cmtraceopen_parser::unified_timeline::{
+            has_reused_event_record_numbers, is_transport_projected,
+        };
+
+        let first = activity_event();
+        let mut later = first.clone();
+        later.timestamp_epoch = 2_000;
+        let built = build(&[], &[first.clone(), later]);
+        assert!(built.coverage_gaps.contains(&event_record_reuse_gap()));
+        let mut restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&built).unwrap()).unwrap();
+        append(&mut restored, &[], &[first]);
+        let projected = restored
+            .items
+            .iter()
+            .map(|item| &item.origin)
+            .find(|origin| is_transport_projected(origin))
+            .expect("restored row overlapping the native append");
+        assert!(restored.coverage_gaps.contains(&event_record_reuse_gap()));
+        assert!(has_reused_event_record_numbers([projected]));
+    }
+
+    #[test]
+    fn restored_copy_cannot_corroborate_its_native_original() {
+        use cmtraceopen_parser::unified_timeline::{correlate_origins, TimelineOrigin};
+
+        let first = activity_event();
+        let built = build(&[], &[first.clone(), first.clone(), first]);
+        let restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&built).unwrap()).unwrap();
+        let native = &built.items[0].origin;
+        let native_copy = &built.items[1].origin;
+        let copy = &restored.items[1].origin;
+        assert!(matches!(
+            copy,
+            TimelineOrigin::Event { duplicate_of: Some(id), .. } if id == &origin_id(native)
+        ));
+        for (left, right) in [
+            (native, copy),
+            (native_copy, &restored.items[0].origin),
+            (native_copy, &restored.items[2].origin),
+        ] {
+            for pair in [[left, right], [right, left]] {
+                let (edges, gaps) = correlate_origins(pair);
+                assert!(edges.is_empty(), "{edges:?}");
+                assert!(!gaps.contains(&event_record_reuse_gap()));
+            }
+        }
+        let mut competitor = copy.clone();
+        if let TimelineOrigin::Event { event_id, .. } = &mut competitor {
+            *event_id += 1;
+        }
+        let (edges, gaps) = correlate_origins([native, &competitor]);
+        assert_eq!(edges.len(), 1);
+        assert!(gaps.contains(&event_record_reuse_gap()));
+    }
+
+    #[test]
     fn restored_selection_keeps_the_only_selected_copy_as_a_competitor() {
         use cmtraceopen_parser::unified_timeline::correlate_origins;
 

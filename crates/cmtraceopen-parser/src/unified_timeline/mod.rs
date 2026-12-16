@@ -503,6 +503,8 @@ pub const REUSED_EVENT_RECORD_ID: &str = "recordId";
 /// Transport discarded fields needed to establish whether two observations are copies.
 pub const TRANSPORT_PROJECTED_EVENT: &str = "transportProjection";
 
+/// Returns whether [`TRANSPORT_PROJECTED_EVENT`] marks an event whose identity
+/// evidence was lost in transport. Such a row cannot prove a unique match.
 pub fn is_transport_projected(origin: &TimelineOrigin) -> bool {
     matches!(
         origin,
@@ -528,9 +530,6 @@ pub fn has_reused_event_record_numbers<'a>(
 ) -> bool {
     let mut seen_by_scope = HashMap::<_, HashMap<_, _>>::new();
     for origin in origins {
-        if is_transport_projected(origin) {
-            continue;
-        }
         let TimelineOrigin::Event {
             duplicate_of,
             stable_id,
@@ -551,6 +550,9 @@ pub fn has_reused_event_record_numbers<'a>(
             .any(|field| field == REUSED_EVENT_RECORD_ID)
         {
             return true;
+        }
+        if is_transport_projected(origin) {
+            continue;
         }
         let record = usable_record_text(record_id_text.as_deref())
             .map(|value| {
@@ -1377,53 +1379,92 @@ pub fn correlate_origins_with_omissions<'a>(
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
     use std::collections::HashSet;
 
-    // Navigation IDs can differ between copies and can coincide across distinct events.
-    // Keep only retained evidence in the indexes, even when omissions are unbounded.
+    // A copy link is meaningful only within the same public event evidence.
+    // Ignore decimal padding and the copy's own navigation suffix.
+    let event = |origin: &'a TimelineOrigin| {
+        let TimelineOrigin::Event {
+            stable_id,
+            source,
+            machine,
+            bundle,
+            channel,
+            provider,
+            process_id,
+            activity_id,
+            related_activity_id,
+            session_id,
+            device_id,
+            user_id,
+            process_start_time,
+            identity_conflicts,
+            event_id,
+            record_id,
+            record_id_text,
+            observation_digest,
+            duplicate_of,
+        } = origin
+        else {
+            return None;
+        };
+        let number = record_id_text
+            .as_deref()
+            .map(|value| value.trim_start_matches('0'))
+            .filter(|value| !value.is_empty())
+            .map_or(Ok(*record_id), |value| {
+                value.parse::<u64>().map_err(|_| value)
+            });
+        let key = (
+            duplicate_of.as_ref().unwrap_or(stable_id),
+            (source, machine, bundle, channel, provider, event_id, number),
+            (
+                process_id,
+                activity_id,
+                related_activity_id,
+                session_id,
+                device_id,
+                user_id,
+                process_start_time,
+                identity_conflicts,
+            ),
+        );
+        Some((key, observation_digest.as_ref(), duplicate_of.is_some()))
+    };
+
+    // Index retained rows only. Native digests remain authoritative when both exist.
     let mut digests = HashSet::new();
     let mut public_events = HashSet::new();
-    let mut public_ids = HashSet::new();
+    let mut originals = HashSet::new();
     let mut copies = HashSet::new();
     let mut origins = origins
         .into_iter()
-        .filter(|&origin| match origin {
-            TimelineOrigin::Event {
-                observation_digest: Some(digest),
-                ..
-            } => digests.insert(digest),
-            TimelineOrigin::Event {
-                duplicate_of: Some(_),
-                ..
-            } => true,
-            TimelineOrigin::Event { stable_id, .. } => {
-                public_ids.insert(stable_id);
-                public_events.insert(origin);
-                true
+        .filter(|&origin| {
+            let Some((key, digest, is_copy)) = event(origin) else {
+                return true;
+            };
+            if !is_copy {
+                originals.insert(key);
+                if digest.is_none() {
+                    public_events.insert(origin);
+                }
+            } else if digest.is_some() {
+                copies.insert(key);
             }
-            TimelineOrigin::Log { .. } => true,
+            digest.is_none_or(|digest| digests.insert(digest))
         })
         .collect::<Vec<_>>();
-    origins.retain(|&origin| match origin {
-        TimelineOrigin::Event {
-            observation_digest: None,
-            duplicate_of: Some(first),
-            ..
-        } => !public_ids.contains(first) && copies.insert(first),
+    origins.retain(|&origin| match event(origin) {
+        Some((key, None, true)) => !originals.contains(&key) && copies.insert(key),
+        Some((key, None, false)) => !copies.contains(&key),
         _ => true,
     });
-    let omitted_origins = omitted_origins.into_iter().filter(|&origin| match origin {
-        TimelineOrigin::Event {
-            observation_digest: Some(digest),
-            ..
-        } => !digests.contains(digest),
-        TimelineOrigin::Event {
-            duplicate_of: Some(first),
-            ..
-        } => !public_ids.contains(first) && !copies.contains(first),
-        TimelineOrigin::Event { stable_id, .. } => {
-            !copies.contains(stable_id) && !public_events.contains(origin)
-        }
-        TimelineOrigin::Log { .. } => false,
-    });
+    let omitted_origins = omitted_origins
+        .into_iter()
+        .filter(|&origin| match event(origin) {
+            Some((_, Some(digest), _)) => !digests.contains(digest),
+            Some((key, None, true)) => !originals.contains(&key) && !copies.contains(&key),
+            Some((key, None, false)) => !copies.contains(&key) && !public_events.contains(origin),
+            None => false,
+        });
     let reused_record_key = has_reused_event_record_numbers(origins.iter().copied());
     let observations = origins
         .iter()
