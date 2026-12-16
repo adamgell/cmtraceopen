@@ -881,6 +881,97 @@ describe("event-log live operations", () => {
     }
   );
 
+  it("releases registered siblings when Stop interrupts collective Start", async () => {
+    const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const channels = ["Application", "Setup", "System"];
+    useEvtxStore.setState((state) => ({
+      channels: [...state.channels, { name: "Setup", eventCount: 0, sourceType: "live" }],
+      loadedChannels: new Set(channels),
+      selectedChannels: new Set(channels),
+    }));
+    const systemStart = deferred<void>();
+    const setupStart = deferred<void>();
+    const applicationStop = deferred<void>();
+    const registered = new Set<string>();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    let watchId: string | undefined;
+
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      const requestId = String(args.requestId);
+      const channel = String(args.channel);
+      if (name === "evtx_start_tail") watchId ??= requestId;
+      if (requestId !== watchId) return defaultInvoke(name, args);
+
+      const mode = "subscription" as const;
+      if (name === "evtx_start_tail") {
+        if (channel === "Setup") {
+          await setupStart.promise;
+          return {
+            requestId, channel, mode: "unsupported", active: false, nextSequence: 0,
+            coverageGaps: [{
+              source: channel, kind: "accessDenied", unreadChannel: channel,
+              reason: "live tail unavailable (Access denied)",
+            }],
+          };
+        }
+        if (channel === "System") await systemStart.promise;
+        registered.add(channel);
+        return { requestId, channel, mode, active: true, nextSequence: 0, coverageGaps: [] };
+      }
+
+      if (name === "evtx_stop_tail") {
+        if (!registered.delete(channel)) throw new Error(`No watcher was registered for ${channel}`);
+        if (channel === "Application") await applicationStop.promise;
+        return {
+          requestId, channel, mode, active: false,
+          nextSequence: channel === "Application" ? 1 : 0, coverageGaps: [],
+        };
+      }
+      return defaultInvoke(name, args);
+    });
+
+    const starting = useEvtxStore.getState().startLiveTail();
+    const requestId = await waitFor(() => {
+      expect(registered.has("Application")).toBe(true);
+      return watchId!;
+    });
+    await nextTask();
+    listeners.get("evtx-tail-batch")!({
+      payload: {
+        requestId, channel: "Application", sequence: 0, mode: "subscription",
+        records: [tailRecord(11)], coverageGaps: [],
+      },
+    });
+
+    const stopping = useEvtxStore.getState().stopLiveTail();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", {
+      requestId, channel: "Application",
+    }));
+
+    systemStart.resolve(undefined);
+    await nextTask();
+    applicationStop.resolve(undefined);
+    await nextTask();
+    setupStart.resolve(undefined);
+    await Promise.all([starting, stopping]);
+    await nextTask();
+
+    const starts = invoke.mock.calls.filter(([name]) => name === "evtx_start_tail");
+    expect(starts.map(([, args]) => args.channel).sort()).toEqual(channels);
+    expect(new Set(starts.map(([, args]) => args.requestId))).toEqual(new Set([requestId]));
+    const stops = invoke.mock.calls.filter(([name, args]) =>
+      name === "evtx_stop_tail" && args.requestId === requestId,
+    );
+    expect.soft(stops.map(([, args]) => args.channel).sort()).toEqual(["Application", "System"]);
+    expect.soft([...registered]).toEqual([]);
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map(({ channel, eventRecordId }) => [channel, eventRecordId]))
+      .toEqual([["Application", 11]]);
+    expect(state.tailRequestId).toBeNull();
+    expect(state.tailChannels.size).toBe(0);
+  });
+
   it("accepts sequence zero after restarting the live tail with a fresh request", async () => {
     await useEvtxStore.getState().startLiveTail();
     const handler = listeners.get("evtx-tail-batch");

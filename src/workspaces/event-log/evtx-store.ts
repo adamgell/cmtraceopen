@@ -2139,10 +2139,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         }
       }
       if (remainingChannels.size === 0) {
-        activeTailRequestId = null;
-        activeTailSourceRequestId = null;
-        activeTailOwners.clear();
-        activeTailModes.clear();
+        supersedeActiveTailStart();
       }
     }
     for (const outcome of completedStops) pruneTailWatch(outcome.requestId);
