@@ -1930,6 +1930,40 @@ describe("remote event sources", () => {
     });
   });
 
+  it.each(["generation", "reset", "normalized", "local switch"])("preserves a newer remote enumeration started during %s publication", async (phase) => {
+    useEvtxStore.setState({ remoteMachine: "prior-host", isLoading: false });
+    invoke.mockResolvedValue([]);
+    let newer: Promise<void> | undefined;
+    const unsubscribe = useEvtxStore.subscribe((state, previous) => {
+      const changed = phase === "generation"
+        ? state.loadGeneration !== previous.loadGeneration
+        : phase === "normalized"
+          ? state.remoteMachine === "old-host"
+          : previous.remoteMachine === "prior-host" && state.remoteMachine === null;
+      if (!changed) return;
+      unsubscribe();
+      newer = state.enumerateRemoteChannels("new-host");
+    });
+    try {
+      if (phase === "local switch") {
+        await useEvtxStore.getState().enumerateLocalChannels();
+      } else {
+        await useEvtxStore.getState().enumerateRemoteChannels("old-host");
+      }
+      if (!newer) throw new Error("Subscriber did not start the newer enumeration");
+      await newer;
+    } finally {
+      unsubscribe();
+    }
+    expect(invoke.mock.calls.filter(([name]) => name === "evtx_enumerate_remote_channels"))
+      .toEqual([["evtx_enumerate_remote_channels", { machine: "new-host" }]]);
+    expect(useEvtxStore.getState()).toMatchObject({
+      remoteMachine: "new-host",
+      isLoading: false,
+      coverageGaps: ["new-host: remote source is empty (no channels available)"],
+    });
+  });
+
   it("uses the remote command with only a machine name and preserves remote provenance", async () => {
     invoke.mockImplementation(async (name: string) => {
       if (name === "evtx_enumerate_remote_channels") {

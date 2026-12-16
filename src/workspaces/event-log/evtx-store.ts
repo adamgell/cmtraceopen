@@ -1377,6 +1377,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
 
   enumerateLocalChannels: async () => {
     discardSourceOpenRefresh();
+    const generation = get().loadGeneration;
+    const requestId = activeRequestId;
     set({
       remoteMachine: null,
       channels: [],
@@ -1390,12 +1392,16 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadedChannels: new Set<string>(),
       selectedRecordId: null,
     });
+    if (get().loadGeneration !== generation || !isCurrentRequest(requestId)) return;
     await get().enumerateChannels();
   },
   enumerateRemoteChannels: async (machine) => {
     discardSourceOpenRefresh();
-    supersedePendingLoad(get().loadGeneration + 1);
-    if (beginRequest() === null) return;
+    const generation = get().loadGeneration + 1;
+    supersedePendingLoad(generation);
+    if (get().loadGeneration !== generation) return;
+    const requestId = beginRequest();
+    if (requestId === null || get().loadGeneration !== generation) return;
     set({
       remoteMachine: null,
       channels: [],
@@ -1411,6 +1417,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       isLoading: false,
       loadError: null,
     });
+    if (get().loadGeneration !== generation || !isCurrentRequest(requestId)) return;
     const normalized = machine.trim().replace(/^[/\\]+/, "");
     if (!normalized || /[\u0000-\u001f\u007f]/.test(normalized)) {
       set({
@@ -1433,6 +1440,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       selectedRecordId: null,
       loadError: null,
     });
+    if (get().loadGeneration !== generation || !isCurrentRequest(requestId)) return;
     await get().enumerateChannels();
   },
 
