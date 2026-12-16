@@ -616,11 +616,18 @@ impl TailReader {
         }
         if !read_incomplete {
             batch.append(self.finalize_retired_input());
-        } else if company_portal_logical_framing(&self.parser_selection) {
+        } else {
             // Only newline-terminated lines can contribute to the held record.
             self.pending_fragment.clear();
             self.pending_fragment_selection = None;
-            batch.append(self.flush_pending_logical_record());
+            if company_portal_logical_framing(&self.parser_selection) {
+                batch.append(self.flush_pending_logical_record());
+            } else if inventory_logical_dialect(&self.parser_selection).is_some()
+                && !self.inventory_line_continuation
+            {
+                // An overflow can put an unfinished line inside the logical record itself.
+                batch.append(self.flush_pending_text());
+            }
         }
         Ok((batch, read_incomplete))
     }

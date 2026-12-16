@@ -376,6 +376,46 @@ fn verified_rollover_counts_the_ime_eof_record_as_a_physical_line() {
 }
 
 #[test]
+fn verified_rollover_keeps_held_inventory_record_before_invalid_utf8() {
+    use cmtraceopen_parser::intune::device::windows::inventory::DeviceInventoryLogDialect;
+    use std::io::Write;
+
+    let corpus = include_str!(
+        "../../../tests/corpus/intune_device_inventory/clean/IntuneInventoryHarvesterLog.log"
+    );
+    let lines: Vec<_> = corpus.lines().collect();
+    for fragment in ["", lines[1]] {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("IntuneInventoryHarvesterLog.log");
+        fs::write(&active, format!("{}\n{fragment}", lines[0])).unwrap();
+        let selection =
+            ResolvedParser::intune_device_inventory(DeviceInventoryLogDialect::Harvester);
+        let mut reader = TailReader::new(active.clone(), 0, selection, 0, 1);
+        reader.seed_file_identity(Some(identity(&active)));
+        assert!(reader.read_new_entries().unwrap().entries.is_empty());
+
+        let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+        file.write_all(&[0xff]).unwrap();
+        drop(file);
+        fs::rename(&active, active.with_extension("lo_")).unwrap();
+        write_line(&active, lines[2]);
+
+        let reset = reader.read_new_entries().unwrap();
+        assert!(reset.reset);
+        assert!(reset.entries.is_empty());
+        let retired = reset
+            .retired_final_batch
+            .expect("verified retired final batch");
+        assert!(retired.read_incomplete);
+        assert_eq!(retired.batch.entries.len(), 1, "fragment={fragment:?}");
+        let entry = &retired.batch.entries[0];
+        assert_eq!(entry.message, lines[0].split_once("] ").unwrap().1);
+        assert_eq!(entry.line_number, 1);
+        assert_eq!(retired.batch.observed_through_line, Some(1));
+    }
+}
+
+#[test]
 fn verified_rollover_keeps_held_company_portal_record_before_invalid_utf8() {
     use std::io::Write;
 
