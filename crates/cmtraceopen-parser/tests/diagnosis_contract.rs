@@ -396,6 +396,21 @@ fn event_data_fallback_summary_keeps_correlation_ids_out_of_error_tokens() {
 }
 
 #[test]
+fn fallback_details_exclude_a_dotted_activity_id_from_error_tokens() {
+    let details = "ActivityId=build.2147942405 ErrorCode=0x80070005";
+    let event = adapt_event_entry_with_data(
+        event_entry(&format!("Details: {details}")),
+        &[format!("Details={details}")],
+    );
+    let codes: Vec<_> = event
+        .error_tokens
+        .iter()
+        .map(|token| token.raw.as_str())
+        .collect();
+    assert_eq!(codes, ["0x80070005"]);
+}
+
+#[test]
 fn bare_numeric_tokens_require_local_error_context() {
     let tokens =
         enrich_error_tokens("No error was reported. Policy version 20260818 applied deadbeef");

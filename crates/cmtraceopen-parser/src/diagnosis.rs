@@ -435,7 +435,7 @@ fn xml_element_text_len(text: &str, element: &str) -> Option<usize> {
 fn identity_value_len(input: &str) -> Option<usize> {
     static ASSIGNMENT_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#"(?ix)\A[\t\x20]*(?:"[^"\r\n]*"|'[^'\r\n]*'|\{[+-]?[a-z0-9_-]+\}|[+-]?[a-z0-9_-]+)"#,
+            r#"(?ix)\A[\t\x20]*(?:"[^"\r\n]*"|'[^'\r\n]*'|\{[+-]?[a-z0-9_-]+\}|[+-]?[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)"#,
         )
         .expect("diagnosis identifier assignment value regex")
     });
