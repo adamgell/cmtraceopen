@@ -565,14 +565,44 @@ fn mdm_success_with_nonzero_error_code_is_contradictory() {
     entry.provider = "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider".into();
     entry.event_id = 75;
     entry.severity = EventLogSeverity::Information;
-    let diagnosis = adapt_event_entry_with_data(
-        entry,
-        &["Status=Completed".into(), "ErrorCode=0x80070005".into()],
+    let results = [
+        vec!["Status=Completed".into(), "ErrorCode=0x80070005".into()],
+        vec![
+            "Status=Completed".into(),
+            "UserName=fixture".into(),
+            "ErrorCode=0x80070005".into(),
+        ],
+        vec![
+            "Status=Completed".into(),
+            "ErrorCode=0x80070005".into(),
+            format!("Payload={}", "x".repeat(256 * 1024)),
+        ],
+        vec![
+            "Status=Completed".into(),
+            format!("Payload={}", "x".repeat(256 * 1024 - 60)),
+            "ErrorCode=0x80070005".into(),
+        ],
+        vec![
+            "Status=Completed".into(),
+            "ErrorCode=0x80070005".into(),
+            format!("Payload={}", "x".repeat(256 * 1024 - 60)),
+        ],
+    ]
+    .map(|fields| {
+        let diagnosis = adapt_event_entry_with_data(entry.clone(), &fields);
+        let retained =
+            matches!(diagnosis.error_tokens.as_slice(), [code] if code.raw == "0x80070005");
+        let contradictory = diagnosis
+            .findings
+            .iter()
+            .any(|finding| finding.class == FindingClass::ContradictoryEvidence);
+        (retained, contradictory)
+    });
+    assert_eq!(
+        results,
+        [(true, true); 5],
+        "(code retained, contradiction) for baseline, UserName, oversized payload, near-limit payload before and after the code"
     );
-    assert!(diagnosis
-        .findings
-        .iter()
-        .any(|finding| finding.class == FindingClass::ContradictoryEvidence));
 }
 
 #[test]
@@ -695,25 +725,30 @@ fn failed_status_and_success_language_are_contradictory() {
 
 #[test]
 fn failed_status_and_success_language_are_contradictory_in_either_field_order() {
-    for [first, second] in [
-        ["Message=Enrollment completed", "UserName=fixture"],
-        ["UserName=fixture", "Message=Enrollment completed"],
+    for message in [
+        "MDM enrollment event received",
+        "<Message>MDM enrollment event received</Message>",
     ] {
-        let diagnosis = adapt_event_entry_with_data(
-            event_entry("MDM enrollment event received"),
-            &["Status=Failed".into(), first.into(), second.into()],
-        );
-        assert!(
-            diagnosis
+        for [first, second] in [
+            ["Message=Enrollment completed", "UserName=fixture"],
+            ["UserName=fixture", "Message=Enrollment completed"],
+        ] {
+            let diagnosis = adapt_event_entry_with_data(
+                event_entry(message),
+                &["Status=Failed".into(), first.into(), second.into()],
+            );
+            assert!(
+                diagnosis
+                    .findings
+                    .iter()
+                    .any(|finding| finding.class == FindingClass::ContradictoryEvidence),
+                "message {message}, first field after Status {first}"
+            );
+            assert!(diagnosis
                 .findings
                 .iter()
-                .any(|finding| finding.class == FindingClass::ContradictoryEvidence),
-            "first field after Status {first}"
-        );
-        assert!(diagnosis
-            .findings
-            .iter()
-            .all(|finding| finding.class != FindingClass::ConfirmedFailure));
+                .all(|finding| finding.class != FindingClass::ConfirmedFailure));
+        }
     }
 }
 
@@ -851,6 +886,70 @@ fn event_data_keeps_sensitive_field_masking_across_the_message_boundary() {
         .error_tokens
         .iter()
         .all(|token| token.raw != "0xDEADBEEF"));
+}
+
+#[test]
+fn empty_credential_label_masks_the_following_language_and_code() {
+    let value = "Payload=Enrollment completed 0xDEADBEEF";
+    for (message, fields) in [
+        (
+            "CredentialData:",
+            vec![value.into(), "Status=Failed".into()],
+        ),
+        (
+            "MDM enrollment event received",
+            vec![
+                "Status=Failed".into(),
+                "CredentialData=".into(),
+                value.into(),
+            ],
+        ),
+    ] {
+        let diagnosis = adapt_event_entry_with_data(event_entry(message), &fields);
+        assert!(diagnosis.error_tokens.is_empty());
+        assert!(diagnosis
+            .findings
+            .iter()
+            .any(|finding| finding.class == FindingClass::ConfirmedFailure));
+        assert!(diagnosis
+            .findings
+            .iter()
+            .all(|finding| finding.class != FindingClass::ContradictoryEvidence));
+    }
+}
+
+#[test]
+fn oversized_neighbor_does_not_expose_completed_credential_xml() {
+    use cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES;
+
+    let event = adapt_event_entry_with_data(
+        event_entry("MDM enrollment event received"),
+        &[
+            "Status=Success".into(),
+            "Message=<CredentialData><Value>fixture</Value>0x80070490</CredentialData>".into(),
+            format!("Payload={}", "x".repeat(MAX_REDACTION_TEXT_BYTES)),
+        ],
+    );
+    assert!(event.error_tokens.is_empty(), "{:?}", event.error_tokens);
+}
+
+#[test]
+fn credential_xml_keeps_only_the_verified_sibling_code() {
+    let sibling = r#"<Data Name="ErrorCode">0x80070005</Data>"#;
+    for xml in [
+        format!("<Event><CredentialData><CredentialData>fixture</CredentialData>0x80070490</CredentialData>{sibling}</Event>"),
+        format!(r#"<Event><Data nAmE="cReDeNtIaLdAtA"><Data>fixture</Data>0x80070490</Data>{sibling}</Event>"#),
+        format!("\u{feff}<Event xmlns:p=\"urn:fixture\">🧪<p:CredentialData>0x80070490</p:CredentialData>{sibling}</Event>"),
+        format!("<Event>{sibling}<CredentialData><Value>fixture</Value>0x80070490</Credential"),
+    ] {
+        let event = adapt_event_entry_with_data_and_raw_xml(
+            event_entry("MDM enrollment event received"),
+            &[],
+            &xml,
+        );
+        let codes: Vec<_> = event.error_tokens.iter().map(|code| code.raw.as_str()).collect();
+        assert_eq!(codes, ["0x80070005"], "{xml}");
+    }
 }
 
 #[test]

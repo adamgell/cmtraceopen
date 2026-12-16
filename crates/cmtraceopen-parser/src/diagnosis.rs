@@ -1723,110 +1723,134 @@ fn mask_sensitive_xml(value: &str) -> String {
         r"Workstation[ \t]+Name|Source[ \t]+Network[ \t]+Address|",
         r"(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain)"
     );
-    static SENSITIVE_ELEMENT_SELF_CLOSING_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(
-            r#"(?is)<(?P<tag>(?:{SENSITIVE_FIELDS}))\b[^>]*/>"#
-        ))
-        .expect("diagnosis self-closing sensitive XML element regex")
+    use quick_xml::{events::Event, Reader, XmlVersion};
+
+    static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"(?i)\A(?:{SENSITIVE_FIELDS})\z"))
+            .expect("diagnosis sensitive XML field regex")
     });
-    static SENSITIVE_ELEMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(
-            r#"(?is)(<(?:{SENSITIVE_FIELDS})\b[^>]*>).*?(</[^>]+>)"#
-        ))
-        .expect("diagnosis sensitive XML element regex")
-    });
-    static SENSITIVE_ELEMENT_OPEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"(?is)<(?P<tag>(?:{SENSITIVE_FIELDS}))\b[^>]*>"#))
-            .expect("diagnosis sensitive XML opening element regex")
-    });
-    static SENSITIVE_NAMED_ELEMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(
-            r#"(?is)(<[^>]+\b(?:name|key|id)\s*=\s*["'](?:{SENSITIVE_FIELDS})["'][^>]*>).*?(</[^>]+>)"#
-        ))
-        .expect("diagnosis named XML element regex")
-    });
-    static SENSITIVE_NAMED_ELEMENT_OPEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(
-            r#"(?is)<(?P<tag>[A-Za-z_][A-Za-z0-9_.:-]*)\b[^>]*\b(?:name|key|id)\s*=\s*["'](?:{SENSITIVE_FIELDS})["'][^>]*>"#
-        ))
-        .expect("diagnosis named sensitive XML opening element regex")
-    });
-    static SENSITIVE_ATTRIBUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(
-            r#"(?is)<(?P<tag>[A-Za-z_][A-Za-z0-9_.:-]*)\b[^>]*\b(?:name|key|id)\s*=\s*["'](?:{SENSITIVE_FIELDS})["'][^>]*/>"#
-        ))
-        .expect("diagnosis sensitive XML attribute regex")
-    });
-    let masked = SENSITIVE_ELEMENT_SELF_CLOSING_RE
-        .replace_all(value, "<${tag}>[redacted]</${tag}>")
-        .into_owned();
-    let masked = SENSITIVE_ATTRIBUTE_RE
-        .replace_all(&masked, "<${tag}>[redacted]</${tag}>")
-        .into_owned();
-    let masked = SENSITIVE_ELEMENT_RE
-        .replace_all(&masked, "$1[redacted]$2")
-        .into_owned();
-    let masked = SENSITIVE_ELEMENT_OPEN_RE
-        .replace_all(&masked, "<${tag}>")
-        .into_owned();
-    let masked = SENSITIVE_NAMED_ELEMENT_RE
-        .replace_all(&masked, "$1[redacted]$2")
-        .into_owned();
-    SENSITIVE_NAMED_ELEMENT_OPEN_RE
-        .replace_all(&masked, "<${tag}>")
-        .into_owned()
+    if !value.contains('<') {
+        return value.to_owned();
+    }
+
+    // Reader offsets exclude the BOM. Slice the same BOM-free input the reader sees.
+    let value = value.trim_start_matches('\u{feff}');
+    let mut reader = Reader::from_str(value);
+    reader.config_mut().check_comments = true;
+    let mut masked = String::with_capacity(value.len());
+    let mut copied = 0;
+    loop {
+        let start = reader.buffer_position() as usize;
+        let (element, empty) = match reader.read_event() {
+            Ok(Event::Start(element)) => (element, false),
+            Ok(Event::Empty(element)) => (element, true),
+            Ok(Event::Eof) => break,
+            Err(_) => {
+                masked.push_str(&value[copied..start]);
+                masked.push_str("[redacted]");
+                return masked;
+            }
+            _ => continue,
+        };
+        // Inspect each label, including duplicates, without rescanning earlier attributes.
+        let sensitive = SENSITIVE.is_match(element.local_name().as_ref())
+            || element.attributes().with_checks(false).any(|attribute| {
+                let Ok(attribute) = attribute else {
+                    return true;
+                };
+                let key = attribute.key.local_name();
+                if !["name", "key", "id"]
+                    .iter()
+                    .any(|label| key.as_ref().eq_ignore_ascii_case(label))
+                {
+                    return false;
+                }
+                match attribute.normalized_value(XmlVersion::Implicit1_0) {
+                    Ok(label) => SENSITIVE.is_match(label.trim()),
+                    Err(_) => true,
+                }
+            });
+        if !sensitive {
+            continue;
+        }
+        masked.push_str(&value[copied..start]);
+        let name = element.name();
+        masked.push('<');
+        masked.push_str(name.as_ref());
+        masked.push_str(">[redacted]");
+        // Consume the matching end, including nested namesakes. A truncated
+        // sensitive value must leave the terminal marker for the scan boundary.
+        if !empty && reader.read_to_end(name).is_err() {
+            return masked;
+        }
+        masked.push_str("</");
+        masked.push_str(name.as_ref());
+        masked.push('>');
+        copied = reader.buffer_position() as usize;
+    }
+    masked.push_str(&value[copied..]);
+    masked
 }
 
-fn normalized_event_text(message: &str, fields: &[&str]) -> String {
+fn visit_normalized_event_text(
+    message: &str,
+    fields: &[&str],
+    mut visit: impl FnMut(String, bool),
+) {
     use crate::intune::apps::windows::common::{
         MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
     };
 
-    let mut text = redact_text_parts(message, fields);
-    if text.contains('<') {
-        text = mask_sensitive_xml(&text);
-        if text.len() > MAX_REDACTION_TEXT_BYTES {
-            return REDACTION_OVERSIZE_MARKER.to_owned();
-        }
-    }
-    text
-}
-
-fn normalized_event_signals(message: &str, fields: &[&str], joined: &str) -> (bool, bool) {
-    let mut failure = false;
-    let mut success = false;
+    let mut text = String::new();
     let mut group = Vec::new();
-    let mut xml = false;
     for (index, part) in std::iter::once(message)
         .chain(fields.iter().copied())
         .enumerate()
     {
         group.push(part);
-        // Keep an unfinished label such as CredentialData: with its value.
-        // A sensitive XML element can also span multiple normalized fields.
-        xml |= part.contains('<');
+        // An unfinished label such as CredentialData: owns the following value.
         let trimmed = part.trim_end();
-        if index < fields.len() && (xml || trimmed.is_empty() || trimmed.ends_with([':', '='])) {
+        if index < fields.len() && (trimmed.is_empty() || trimmed.ends_with([':', '='])) {
             continue;
         }
-        let projected;
-        let text = if group.len() == fields.len() + 1 {
-            joined
-        } else {
-            projected = normalized_event_text(group[0], &group[1..]);
-            &projected
-        };
-        if text != crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER {
-            let visible = blank_redaction_tokens(text);
-            failure |= explicit_failure(&visible);
-            success |= explicit_success(&visible);
+        let projected = redact_text_parts(group[0], &group[1..]);
+        if projected == REDACTION_OVERSIZE_MARKER {
+            // An omitted opening tag could conceal the meaning of later fragments.
+            if group.iter().any(|part| part.contains('<')) {
+                break;
+            }
+            group.clear();
+            continue;
         }
         group.clear();
-        if failure && success {
-            break;
+        if !text.is_empty() && text.len() + 2 + projected.len() > MAX_REDACTION_TEXT_BYTES {
+            // Split only between complete fields. Never scan the continuation of
+            // a truncated tag or an open sensitive value as independent evidence.
+            if let Some(start) = text.rfind('<') {
+                if !text[start..].contains('>') {
+                    text.truncate(start);
+                    break;
+                }
+                text = mask_sensitive_xml(&text);
+                if text.ends_with("[redacted]") || text.len() > MAX_REDACTION_TEXT_BYTES {
+                    break;
+                }
+            }
+            visit(std::mem::take(&mut text), false);
+        }
+        // Commas delimit outcome clauses while keeping nearby bare numbers in error context.
+        if !text.is_empty() {
+            text.push_str(", ");
+        }
+        text.push_str(&projected);
+    }
+    if text.contains('<') {
+        text = mask_sensitive_xml(&text);
+        if text.len() > MAX_REDACTION_TEXT_BYTES {
+            text.clear();
         }
     }
-    (failure, success)
+    visit(text, true);
 }
 
 /// Adapts an event while scanning both normalized fields and the provider's raw XML for error
@@ -1879,14 +1903,24 @@ fn adapt_event_entry_for_family(
     if let Cow::Owned(message) = blank_rendered_identity_fields(&entry.message, &identity_fields) {
         entry.message = message;
     }
-    let mut token_text = normalized_event_text(&entry.message, &token_fields);
-    let (explicit_failure_signal, explicit_success_signal) =
-        normalized_event_signals(&entry.message, &token_fields, &token_text);
-    if !raw_xml.is_empty() {
-        token_text.push(' ');
-        token_text.push_str(&redact_diagnostic_xml(raw_xml));
-    }
-    let errors = enrich_error_tokens(&token_text);
+    let mut explicit_failure_signal = false;
+    let mut explicit_success_signal = false;
+    let mut errors = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    visit_normalized_event_text(&entry.message, &token_fields, |mut text, last| {
+        let visible = blank_redaction_tokens(&text);
+        explicit_failure_signal |= explicit_failure(&visible);
+        explicit_success_signal |= explicit_success(&visible);
+        if last && !raw_xml.is_empty() {
+            text.push(' ');
+            text.push_str(&redact_diagnostic_xml(raw_xml));
+        }
+        for token in enrich_error_tokens(&text) {
+            if seen.insert(token.raw.clone()) {
+                errors.push(token);
+            }
+        }
+    });
     let pairs = event_data_pairs(event_data, raw_xml);
     let status_success = event_status(&pairs)
         .as_ref()
