@@ -431,6 +431,7 @@ export function GraphApiTab() {
         useUiStore.getState().graphApiEnabled
       ) {
         setAuthStatus(result.status);
+        if (result.status.isAuthenticated) setCacheError(null);
       }
     } catch {
       if (!canApplySharedGraphAction(generation)) return;

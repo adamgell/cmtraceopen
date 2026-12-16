@@ -1201,6 +1201,27 @@ describe("GraphApiTab delegated capabilities", () => {
     expect(await screen.findByText("Use an app registration")).toBeVisible();
     expect(useUiStore.getState().graphApiStatus).toBe("disconnected");
     expect(graphAuthenticate).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with Windows" }));
+    expect(await screen.findByText("Connected with partial permissions")).toBeVisible();
+    expect(screen.queryByText("Session expired")).not.toBeInTheDocument();
+  });
+
+  it("keeps the cache error visible while the app registration is still connected", async () => {
+    vi.mocked(graphGetAuthStatus).mockResolvedValue({
+      ...fullStatus(),
+      appRegistrationClientId: "22222222-2222-4222-8222-222222222222",
+      userPrincipalName: null,
+      objectId: null,
+    });
+    vi.mocked(graphFetchAllApps).mockRejectedValueOnce(new Error("Cache unavailable"));
+    render(<GraphApiTab />);
+    fireEvent.click(await screen.findByRole("button", { name: "Pre-populate app cache" }));
+
+    await waitFor(() => expect(graphGetAuthStatus).toHaveBeenCalledTimes(2));
+    expect(screen.getByText("Connected using an app registration")).toBeVisible();
+    expect(screen.getByText("Cache unavailable")).toBeVisible();
+    expect(useUiStore.getState().graphApiStatus).toBe("connected");
   });
 
   it("allows app registration sign-in again after signing out in the same tab", async () => {
