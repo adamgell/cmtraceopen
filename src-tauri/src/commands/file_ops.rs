@@ -543,22 +543,13 @@ pub fn write_text_output_file(
     fs::write(&path, contents).map_err(crate::error::AppError::Io)
 }
 
-/// Returns file paths passed as CLI arguments at startup via OS file association.
-///
-/// When the user opens `.log` files with CMTrace Open (e.g. by selecting
-/// multiple files and choosing "Open with"), the OS launches the application
-/// with the file paths as command-line arguments. This command retrieves those
-/// paths so the frontend can open them. Consumed on the first call.
+/// Claims startup arguments and Finder documents together so the frontend
+/// can open a multi-file selection as one stream. Later claims return no paths.
 #[tauri::command]
 pub fn get_initial_file_paths(
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, crate::error::AppError> {
-    let mut guard = state
-        .initial_file_paths
-        .lock()
-        .map_err(|e| crate::error::AppError::State(e.to_string()))?;
-    let paths = std::mem::take(&mut *guard);
-    Ok(paths)
+    state.take_initial_file_paths()
 }
 
 /// Returns the file paths a second launch handed to the window that is running.
