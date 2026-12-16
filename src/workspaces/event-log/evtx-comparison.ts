@@ -772,7 +772,12 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
   const gaps: string[] = [];
   const shortCaptures = coverage.captures
     .filter((capture) => capture.latestMs < prior.anchorEpoch)
-    .sort((a, b) => a.latestMs - b.latestMs);
+    .sort(
+      (a, b) =>
+        a.latestMs - b.latestMs ||
+        byCharacterCode(a.source, b.source) ||
+        byCharacterCode(a.channel, b.channel)
+    );
   gaps.push(
     ...limitGapLines(
       shortCaptures.map(
@@ -782,8 +787,8 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     )
   );
 
-  // A cap or an unreadable part of an archived event member can hide an entire
-  // channel. Archived text lines have a fixed channel per source.
+  // Missing EVTX rows can belong to any channel, even in a standalone file.
+  // Archived text lines have a fixed channel per source.
   const knownSources = new Set<string>();
   const eventSources = new Set<string>();
   const selectedSources = new Set<string>();
@@ -798,9 +803,14 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
   let hasUnscopedEventLoss = false;
   for (const gap of input.coverageDetails) {
     if (!gapAffectsCounts(gap.kind, input.visibility)) continue;
-    // The archive reader labels both records and gaps as container::member.
-    const memberLoss = gap.kind !== "provider" && gap.source.includes("::");
-    if (eventSources.has(gap.source) && (gap.kind === "limit" || memberLoss)) {
+    const mayOmitEvents =
+      gap.kind === "file" ||
+      gap.kind === "chunk" ||
+      gap.kind === "record" ||
+      gap.kind === "xml" ||
+      gap.kind === "limit" ||
+      gap.kind === "cancelled";
+    if (mayOmitEvents && eventSources.has(gap.source)) {
       hasUnscopedEventLoss = true;
     } else if (knownSources.has(gap.source) && !selectedSources.has(gap.source)) {
       continue;

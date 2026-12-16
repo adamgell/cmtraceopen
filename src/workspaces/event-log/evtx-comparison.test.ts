@@ -1540,6 +1540,24 @@ describe("compareLoadedFiles", () => {
       expect(outcome.result.gaps[1]).toContain("the last 5 min");
     });
 
+    it("keeps the same five short captures when tied inputs are reversed", () => {
+      const prior = priorFor();
+      const records = ["a.evtx", "b.evtx", "c.evtx"].flatMap((sourceLabel) =>
+        ["Application", "System"].flatMap((channel) =>
+          captureEndingBefore(prior, HOUR, { sourceLabel, channel })
+        )
+      );
+      const gaps = (rows: EvtxRecord[]) => {
+        const outcome = compareLoadedFiles(input(rows));
+        expect(outcome.status).toBe("partial");
+        return outcome.status === "partial" ? outcome.result.gaps : [];
+      };
+      const forward = gaps(records);
+      expect(forward).toHaveLength(6);
+      expect(forward[5]).toBe("and 1 more not shown.");
+      expect(gaps([...records].reverse())).toEqual(forward);
+    });
+
     it("lists a few short captures and counts the rest", () => {
       const prior = priorFor();
       const records = Array.from({ length: 8 }, (_, index) =>
@@ -1634,7 +1652,7 @@ describe("compareLoadedFiles", () => {
         const records = [
           record({ timestampEpoch: priorFor().fromMs - HOUR }),
           record({ timestampEpoch: ANCHOR }),
-          record({ sourceLabel: source, channel: "Security" }),
+          record({ sourceLabel: gap.source, channel: "Security" }),
         ];
         return compareLoadedFiles(
           input(records, {
@@ -1654,14 +1672,30 @@ describe("compareLoadedFiles", () => {
         expect(outcome.result.counts.channels.has("System")).toBe(false);
       });
 
-      it("withholds a System zero when only Security rows survive a damaged archive chunk", () => {
-        const outcome = compareWith(chunkGap({ source }));
-        expect(outcome.status).toBe("partial");
-        if (outcome.status !== "partial") return;
-        expect(outcome.result.gaps).toEqual([`${source} chunk 12: chunk 12 could not be parsed`]);
-        expect(outcome.result.channelsWithGaps).toEqual(["System"]);
-        expect(outcome.result.counts.channels.has("System")).toBe(false);
-      });
+      it.each([source, "capture.zip::mixed.evtx.1", "mixed.evtx"])(
+        "withholds a System zero after unattributed EVTX loss in %s",
+        (path) => {
+          const cases: [EvtxCoverageGap, string][] = [
+            [chunkGap({ source: path }), `${path} chunk 12: chunk 12 could not be parsed`],
+            [
+              { source: path, kind: "record", eventRecordId: 9, reason: "record 9 unreadable" },
+              `${path} record 9: record 9 unreadable`,
+            ],
+            [
+              { source: path, kind: "xml", eventRecordId: 9, reason: "event XML could not be parsed: bad" },
+              `${path} record 9: event XML could not be parsed: bad`,
+            ],
+          ];
+          for (const [gap, expected] of cases) {
+            const outcome = compareWith(gap);
+            expect(outcome.status, gap.kind).toBe("partial");
+            if (outcome.status !== "partial") continue;
+            expect(outcome.result.gaps).toEqual([expected]);
+            expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+            expect(outcome.result.counts.channels.has("System")).toBe(false);
+          }
+        }
+      );
 
       it("withholds a System zero even when selected Application rows survive the cap", () => {
         const prior = priorFor();
@@ -1706,7 +1740,7 @@ describe("compareLoadedFiles", () => {
       });
     });
 
-    it("does not hold a gap in a source of unselected channels against this comparison", () => {
+    it("keeps observed System counts when only Security survived an unreadable source chunk", () => {
       const prior = priorFor();
       const records = [
         ...coveringRecords(prior),
@@ -1715,7 +1749,11 @@ describe("compareLoadedFiles", () => {
       const outcome = compareLoadedFiles(
         input(records, { coverageDetails: [chunkGap({ source: "Security.evtx" })] })
       );
-      expect(outcome.status).toBe("complete");
+      expect(outcome.status).toBe("partial");
+      if (outcome.status !== "partial") return;
+      expect(outcome.result.counts.channels.get("System")).toBe(3);
+      expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+      expect(outcome.result.gaps).toEqual(["Security.evtx chunk 12: chunk 12 could not be parsed"]);
     });
 
     it("does carry a gap from a source no loaded record mentions, which might hold a selected channel", () => {

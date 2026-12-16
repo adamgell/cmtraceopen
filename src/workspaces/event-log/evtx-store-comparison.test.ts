@@ -1522,7 +1522,8 @@ describe("a comparison is invalidated by what it compared", () => {
     const acknowledgement = new Promise<void>((resolve) => {
       acknowledgeRegistration = resolve;
     });
-    const bridge = invoke.getMockImplementation()!;
+    const bridge = invoke.getMockImplementation();
+    if (!bridge) throw new Error("Expected the Tauri mock bridge before cancellation registration");
     invoke.mockImplementation((name, args) =>
       name === "evtx_register_channel_query" ? acknowledgement : bridge(name, args)
     );
@@ -2189,9 +2190,9 @@ describe("the anchor of a live comparison", () => {
         const landings = holdTailStarts(new Set(["System", "Application"]));
         const starting = useEvtxStore.getState().startLiveTail();
         await vi.waitFor(() => expect(landings).toHaveLength(2));
-        const tailRequest = (
-          invoke.mock.calls.find((call) => call[0] === "evtx_start_tail")![1] as { requestId: string }
-        ).requestId;
+        const tailStart = invoke.mock.calls.find((call) => call[0] === "evtx_start_tail");
+        const tailRequest = (tailStart?.[1] as { requestId?: string } | undefined)?.requestId;
+        if (!tailRequest) throw new Error("Expected evtx_start_tail with a request ID");
         tailBatch("Security", [record("Security")], 0, tailRequest);
         expect(useEvtxStore.getState().tailRequestId).toBe(tailRequest);
         expect(useEvtxStore.getState().tailChannels).toEqual(new Set(["Security"]));
