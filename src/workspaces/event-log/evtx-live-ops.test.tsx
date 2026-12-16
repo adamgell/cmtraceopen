@@ -1235,6 +1235,18 @@ describe("event-log live operations", () => {
         reason: "Native delivery failed",
         tailSequence: 1,
       };
+      const refusal: EvtxCoverageGap = {
+        source: owner.source,
+        kind: "accessDenied",
+        unreadChannel: "Application",
+        reason: "Polling read was refused",
+      };
+      const foreignRefusal = { ...refusal, source: "LAB-B/Application" };
+      const fallback: EvtxCoverageGap = {
+        source: owner.source,
+        kind: "tailPollingFallback",
+        reason: "The watch fell back to polling",
+      };
       const defaultInvoke = invoke.getMockImplementation()!;
       invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
         if (name === "evtx_start_tail") {
@@ -1300,7 +1312,8 @@ describe("event-log live operations", () => {
       await act(async () => {
         stopReply.resolve({
           requestId, channel: "Application", mode: "subscription", active: false,
-          nextSequence: 4, coverageGaps: [nativeLoss, tailOmission(owner.source, 4)],
+          nextSequence: 4,
+          coverageGaps: [nativeLoss, tailOmission(owner.source, 4), refusal, foreignRefusal, fallback],
         });
         await stopReply.promise;
       });
@@ -1335,6 +1348,13 @@ describe("event-log live operations", () => {
           },
         ]);
         expect(state.tailCoverageGaps).toContainEqual({ ...tailOmission(owner.source, 13), remoteMachine });
+        expect(state.tailCoverageGaps.filter((gap) => gap.kind === "accessDenied")).toEqual([
+          { ...refusal, remoteMachine },
+        ]);
+        expect(state.tailCoverageGaps).not.toContainEqual(expect.objectContaining({ kind: "tailPollingFallback" }));
+
+        await useEvtxStore.getState().queryChannels(["Setup"]);
+        expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual({ ...refusal, remoteMachine });
       }
     },
   );

@@ -388,6 +388,10 @@ function isTailDeliveryLoss(gap: EvtxCoverageGap): boolean {
   return gap.kind === "tailReceiptMissing" || gap.kind === "tailDelivery";
 }
 
+function isRetainedTailCoverage(gap: EvtxCoverageGap): boolean {
+  return gap.kind === "accessDenied" || isTailOmissionSummary(gap);
+}
+
 /** Retire the sequence space while keeping evidence for rows that are still loaded. */
 function carryLoadedTailCoverage(
   state: Pick<EvtxState, "remoteMachine" | "loadedChannels" | "coverageDetails" | "tailCoverageGaps">,
@@ -401,7 +405,7 @@ function carryLoadedTailCoverage(
   );
   return {
     coverageDetails: mergeStructuredCoverageGaps(state.coverageDetails, retained.filter(isTailDeliveryLoss)),
-    tailCoverageGaps: retained.filter(isTailOmissionSummary),
+    tailCoverageGaps: retained.filter(isRetainedTailCoverage),
   };
 }
 
@@ -535,7 +539,7 @@ function archiveRetiredTailStop(outcome: TailStopOutcome, key: string): void {
       ),
       tailCoverageGaps: mergeTailCoverageDelivery(
         state.tailCoverageGaps,
-        terminal.filter(isTailOmissionSummary),
+        terminal.filter(isRetainedTailCoverage),
       ),
     };
   });
