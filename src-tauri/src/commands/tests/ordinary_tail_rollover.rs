@@ -376,6 +376,46 @@ fn verified_rollover_counts_the_ime_eof_record_as_a_physical_line() {
 }
 
 #[test]
+fn verified_rollover_keeps_held_company_portal_record_before_invalid_utf8() {
+    use std::io::Write;
+
+    let header = concat!(
+        "2024-11-15T16:50:07.2850341Z  INFO  Event  None  0  ",
+        "1487dc30-3bb0-46bf-98ee-76771bd9953e  12-0-0  [Sync] started\n"
+    );
+    for fragment in [
+        "",
+        "System.Net.Http.HttpRequestException: response status 403",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("Log_1.log");
+        fs::write(&active, format!("{header}{fragment}")).unwrap();
+        let mut reader = TailReader::new(active.clone(), 0, ResolvedParser::company_portal(), 0, 1);
+        reader.seed_file_identity(Some(identity(&active)));
+        assert!(reader.read_new_entries().unwrap().entries.is_empty());
+
+        let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+        file.write_all(&[0xff]).unwrap();
+        drop(file);
+        fs::rename(&active, active.with_extension("lo_")).unwrap();
+        fs::write(&active, header.replace("started", "finished")).unwrap();
+
+        let reset = reader.read_new_entries().unwrap();
+        assert!(reset.reset);
+        assert!(reset.entries.is_empty());
+        let retired = reset
+            .retired_final_batch
+            .expect("verified retired final batch");
+        assert!(retired.read_incomplete);
+        assert_eq!(retired.batch.entries.len(), 1, "fragment={fragment:?}");
+        assert_eq!(retired.batch.entries[0].message, "[Sync] started");
+        assert_eq!(retired.batch.entries[0].line_number, 1);
+        assert_eq!(retired.batch.observed_through_line, Some(1));
+        assert!(retired.batch.amendments.is_empty());
+    }
+}
+
+#[test]
 fn verified_rollover_bounds_an_already_read_company_portal_amendment() {
     use crate::watcher::tail::InitialLogicalRecord;
     use std::io::Write;

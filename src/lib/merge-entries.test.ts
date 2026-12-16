@@ -58,6 +58,19 @@ describe("mergeEntries continuation lines", () => {
     ]);
   });
 
+  it("keeps a yearless record and its continuation independent of adjacent dated rows", () => {
+    const merged = mergeEntries({
+      app: [
+        entry("app.log", 1, 5),
+        { ...entry("app.log", 2, null), timestampDisplay: "Jan 15 14:30:00" },
+        entry("app.log", 3, null),
+        entry("app.log", 4, 6),
+      ],
+    });
+    expect(merged.map((row) => row.lineNumber)).toEqual([1, 4, 2, 3]);
+    expect(merged.map((row) => row.mergeTimestamp)).toEqual([5, 6, null, null]);
+  });
+
   it("leaves the displayed timestamp of a continuation line empty", () => {
     const merged = mergeEntries({
       app: [entry("C:\\logs\\app.log", 1, 1_000), entry("C:\\logs\\app.log", 2, null)],

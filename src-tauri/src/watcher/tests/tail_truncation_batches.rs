@@ -6,6 +6,75 @@ const INVENTORY: &str =
     include_str!("../../../tests/corpus/intune_device_inventory/clean/InventoryAdaptor.log_");
 
 #[test]
+fn stale_seed_company_portal_reset_waits_for_idle() {
+    assert_stale_seed_reset(false);
+}
+
+#[test]
+fn stale_seed_company_portal_reset_waits_for_next_header() {
+    assert_stale_seed_reset(true);
+}
+
+fn assert_stale_seed_reset(next_header: bool) {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Log_1.log");
+    let header = concat!(
+        "2024-11-15T16:50:07.2850341Z  INFO  Event  None  0  ",
+        "1487dc30-3bb0-46bf-98ee-76771bd9953e  12-0-0  [Sync] started\n"
+    );
+    fs::write(&path, header).unwrap();
+    let old = fs::File::open(&path).unwrap();
+    let seed = file_identity(&old, &old.metadata().unwrap()).unwrap();
+    drop(old);
+    fs::rename(&path, path.with_extension("lo_")).unwrap();
+    let last = header.replace("started", "finished");
+    fs::write(&path, format!("{header}{last}")).unwrap();
+    let mut reader = TailReader::new(
+        path.clone(),
+        header.len() as u64,
+        ResolvedParser::company_portal(),
+        1,
+        2,
+    );
+    reader.seed_file_identity(Some(seed));
+    let mut emitted = Vec::new();
+    emit_read_tail_batches(&mut reader, |batch, id| emitted.push((batch, id)));
+    assert!(emitted.is_empty(), "the second record is still held");
+
+    if next_header {
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(file, "first continuation\n{header}").unwrap();
+        reader.pending_logical_record.as_mut().unwrap().last_updated = Instant::now();
+    } else {
+        reader.pending_logical_record.as_mut().unwrap().last_updated =
+            Instant::now() - LOGICAL_RECORD_DEBOUNCE;
+    }
+    emit_read_tail_batches(&mut reader, |batch, id| emitted.push((batch, id)));
+    let [(reset, first_id)] = emitted.as_slice() else {
+        panic!("expected one complete reset");
+    };
+    assert!(reset.reset);
+    assert_eq!(reset.replaced_identity, Some(seed));
+    assert_eq!(reset.source_identity, reader.file_identity);
+    assert_eq!(*first_id, 1);
+    assert_eq!(reset.entries.len(), 2);
+    assert_eq!(reset.entries[0].message, "[Sync] started");
+    assert_eq!(reset.entries[1].line_number, 2);
+    if next_header {
+        assert_eq!(
+            reset.entries[1].message,
+            "[Sync] finished\nfirst continuation"
+        );
+        assert_eq!(reset.observed_through_line, Some(3));
+    } else {
+        assert_eq!(reset.entries[1].message, "[Sync] finished");
+        assert_eq!(reset.observed_through_line, Some(2));
+    }
+}
+
+#[test]
 fn truncation_retry_keeps_retired_rows_out_of_current_reset_batch() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("InventoryAdaptor.log_");

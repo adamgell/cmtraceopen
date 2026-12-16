@@ -62,21 +62,22 @@ export function buildMergeCacheKey(
  * timestamp take the first one. A file with no timestamps at all stays null,
  * so it is still placed after every timestamped entry.
  */
-function effectiveTimestamps(fileEntries: LogEntry[]): (number | null)[] {
+export function effectiveTimestamps(fileEntries: readonly LogEntry[]): (number | null)[] {
   const ordered = fileEntries
     .map((entry, index) => ({ entry, index }))
     .sort((a, b) => a.entry.lineNumber - b.entry.lineNumber);
   const keys: (number | null)[] = new Array(fileEntries.length).fill(null);
 
-  let carried: number | null = null;
+  let carried: number | null | undefined;
   const leading: number[] = [];
   for (const { entry, index } of ordered) {
-    if (entry.timestamp != null) {
+    // A local or yearless stamp starts a record even when it has no epoch.
+    if (entry.timestamp != null || entry.firewall || entry.timestampDisplay?.trim()) {
       carried = entry.timestamp;
       for (const leadingIndex of leading) keys[leadingIndex] = carried;
       leading.length = 0;
       keys[index] = carried;
-    } else if (carried != null) {
+    } else if (carried !== undefined) {
       keys[index] = carried;
     } else {
       leading.push(index);

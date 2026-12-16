@@ -296,6 +296,8 @@ pub struct TailReader {
     /// An observed reset remains owed to the consumer until a read succeeds,
     /// even if a truncated file regrows past the old offset before retry.
     pending_reset: Option<PendingReset>,
+    first_publisher_read: bool,
+    deferred_reset: Option<TailBatch>,
     parser_selection: ResolvedParser,
     next_id: u64,
     first_generation_id: u64,
@@ -387,6 +389,8 @@ impl TailReader {
             #[cfg(windows)]
             generation_verified: byte_offset == 0,
             pending_reset: None,
+            first_publisher_read: true,
+            deferred_reset: None,
             parser_selection,
             next_id,
             first_generation_id: 0,
@@ -473,6 +477,11 @@ impl TailReader {
 
         if !reset && self.company_portal_debounce_elapsed(now) {
             batch.append(self.flush_pending_logical_record());
+            if self.deferred_reset.is_some() {
+                // Publish the completed replay before decoding later bytes, which may fail.
+                self.commit_opened_generation(file, current_identity, false);
+                return Ok(batch);
+            }
         }
 
         if !reset && file_size == read_offset {
@@ -605,6 +614,11 @@ impl TailReader {
         }
         if !read_incomplete {
             batch.append(self.finalize_retired_input());
+        } else if company_portal_logical_framing(&self.parser_selection) {
+            // Only newline-terminated lines can contribute to the held record.
+            self.pending_fragment.clear();
+            self.pending_fragment_selection = None;
+            batch.append(self.flush_pending_logical_record());
         }
         Ok((batch, read_incomplete))
     }
@@ -905,6 +919,15 @@ impl TailReader {
                 })
             }
         }
+    }
+
+    fn finish_deferred_reset(&mut self, batch: TailBatch) -> TailBatch {
+        let Some(mut reset) = self.deferred_reset.take() else {
+            return batch;
+        };
+        debug_assert!(!batch.reset);
+        reset.append(batch);
+        reset
     }
 
     fn pending_parser_selection_changed(&self) -> bool {
@@ -1693,11 +1716,33 @@ fn emit_read_tail_batches(
     let retired_first_id = tail_reader.first_generation_id;
     let retired_identity = tail_reader.file_identity;
     if let Ok(mut batch) = tail_reader.read_new_entries() {
+        let first_read = std::mem::take(&mut tail_reader.first_publisher_read);
+        if batch.reset && tail_reader.deferred_reset.is_some() {
+            // A verified second rollover can complete the held generation on its old handle.
+            #[cfg(windows)]
+            if let Some(retired) = batch.retired_final_batch.as_mut() {
+                let end = std::mem::replace(&mut retired.batch, TailBatch::empty(false));
+                on_new_entries(tail_reader.finish_deferred_reset(end), retired.first_id);
+            }
+            // Never attach an unverified prefix to a different generation.
+            tail_reader.deferred_reset = None;
+        }
         if let Some(mut retired) = batch.before_reset.take() {
             retired.source_identity = retired_identity;
             on_new_entries(*retired, retired_first_id);
         }
-        if batch.is_reportable() {
+        // A restarted watch can read the current replacement from an older seed.
+        // Publishing its prefix as a reset would discard a still-valid selected row.
+        if first_read
+            && batch.reset
+            && batch.replaced_identity.is_some()
+            && company_portal_logical_framing(&tail_reader.parser_selection)
+            && (tail_reader.pending_logical_record.is_some()
+                || !tail_reader.pending_fragment.is_empty())
+        {
+            tail_reader.deferred_reset = Some(batch);
+        } else if batch.is_reportable() {
+            let batch = tail_reader.finish_deferred_reset(batch);
             on_new_entries(batch, tail_reader.first_generation_id);
         }
     }
@@ -1709,6 +1754,7 @@ where
 {
     let mut batch = tail_reader.finalize_pending_input();
     batch.source_identity = tail_reader.file_identity;
+    let batch = tail_reader.finish_deferred_reset(batch);
     if batch.is_reportable() {
         on_new_entries(batch, tail_reader.first_generation_id);
     }

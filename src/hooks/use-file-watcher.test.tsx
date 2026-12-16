@@ -787,6 +787,11 @@ describe("firewall watch epochs", () => {
 });
 
 describe("merged tab live tailing", () => {
+  function requireFixture<T>(value: T | undefined | null, label: string): T {
+    if (value == null) throw new Error(`Missing test fixture: ${label}`);
+    return value;
+  }
+
   beforeEach(() => {
     vi.clearAllMocks();
     eventMocks.tailListener = null;
@@ -858,6 +863,7 @@ describe("merged tab live tailing", () => {
   const AGENT = "/logs/AgentExecutor.log";
   const tailed = (filePath: string, lineNumber: number, timestamp: number | null, message: string): LogEntry => ({
     ...multilineEntry(), id: 0, lineNumber, timestamp, message, filePath,
+    ...(timestamp === null ? { timestampDisplay: null } : {}),
   });
   async function mountMerged() {
     seedMergedTab();
@@ -935,9 +941,9 @@ describe("merged tab live tailing", () => {
     const live = entryWithMessage(replacement.message);
     expect(live).toMatchObject({ filePath: a, lineNumber: 1, sourceRecordId: oldA.sourceRecordId });
     expect(live.id).not.toBe(retained.id);
-    const finalBatch = resetA.retiredSource?.finalBatch;
-    expect(finalBatch?.entries).toHaveLength(1);
-    expect(entryWithMessage(finalBatch!.entries[0].message)).toMatchObject({
+    const finalBatch = requireFixture(resetA.retiredSource?.finalBatch, "final archive batch");
+    expect(finalBatch.entries).toHaveLength(1);
+    expect(entryWithMessage(finalBatch.entries[0].message)).toMatchObject({
       filePath: a,
       lineNumber: 2,
       sourceRecordId: 1,
@@ -987,6 +993,26 @@ describe("merged tab live tailing", () => {
 
   const fileIdentity = (generation: number) =>
     "0000000000000001:" + generation.toString(16).padStart(32, "0");
+
+  it("accepts a complete shorter prefix after a stale-seed restart", async () => {
+    await mountMerged();
+    const first = tailed(IME, 1, 5_000, "[Sync] started");
+    const last = { ...tailed(IME, 2, 6_000, "[Sync] finished"), id: 1 };
+    const reset = {
+      filePath: IME, reset: true, ordinaryTailSequence: 1,
+      replacedIdentity: fileIdentity(0), sourceIdentity: fileIdentity(1),
+    };
+    emit({ ...reset, entries: [first, last], retiredSource: { path: "/logs/ime-archive.lo_" } });
+    act(() => useLogStore.getState().selectEntry(entryWithMessage(last.message).id));
+    const epoch = ordinaryTailEpoch(IME);
+    act(() => useLogStore.setState({ formatDetected: "Plain" }));
+    await waitFor(() => expect(ordinaryTailEpoch(IME)).toBeGreaterThan(epoch));
+    emit({ ...reset, entries: [first] });
+    expect(messages()).toContain(first.message);
+    expect(messages()).not.toContain(last.message);
+    expect(useLogStore.getState().selectedId).toBeNull();
+    expect(useLogStore.getState().mergedTabState?.tailCursors?.[IME]).toBe(1);
+  });
 
   it("keeps equal-time continuations with their generation after a verified rollover", async () => {
     await mountMerged();
@@ -1547,14 +1573,14 @@ describe("merged tab live tailing", () => {
     expect(messages()).toEqual(["ime start", "[Sync] finished"]);
 
     act(compareSources);
-    const comparison = useLogStore.getState().diffState!;
+    const comparison = requireFixture(useLogStore.getState().diffState, "active comparison");
     const comparisonMessages = [comparison.entriesA, comparison.entriesB].map((rows) =>
       rows.map((entry) => entry.message),
     );
 
     emit({ filePath: IME, entries: [{ ...tailed(IME, 3, 5_000, "ime later"), id: 2 }] });
     expect(messages()).toEqual(["ime start", "[Sync] finished", "ime later"]);
-    const currentComparison = useLogStore.getState().diffState!;
+    const currentComparison = requireFixture(useLogStore.getState().diffState, "active comparison");
     expect([currentComparison.entriesA, currentComparison.entriesB].map((rows) =>
       rows.map((entry) => entry.message),
     )).toEqual(comparisonMessages);
@@ -1568,7 +1594,7 @@ describe("merged tab live tailing", () => {
 
   it("retains live single-file rows when a comparison-time folder refresh uses cache", async () => {
     seedMergedTab();
-    const snapshot = getCachedTabSnapshot(IME)!;
+    const snapshot = requireFixture(getCachedTabSnapshot(IME), "cached IME tab");
     const folderSource: LogSource = { kind: "folder", path: "/logs" };
     useLogStore.setState({
       ...snapshot,
@@ -1621,7 +1647,7 @@ describe("merged tab live tailing", () => {
 
   it("keeps a replacement comparison selected when an earlier folder refresh completes", async () => {
     seedMergedTab();
-    const snapshot = getCachedTabSnapshot(IME)!;
+    const snapshot = requireFixture(getCachedTabSnapshot(IME), "cached IME tab");
     const folderSource: LogSource = { kind: "folder", path: "/logs" };
     useLogStore.setState({
       ...snapshot,
@@ -1631,7 +1657,7 @@ describe("merged tab live tailing", () => {
     renderHook(() => useFileWatcher());
     await waitFor(() => expect(startTailMock).toHaveBeenCalledOnce());
     act(compareSources);
-    const originalEntries = useLogStore.getState().diffState!.entriesA;
+    const originalEntries = requireFixture(useLogStore.getState().diffState, "active comparison").entriesA;
 
     const listing = deferred<FolderListingResult>();
     vi.mocked(listLogSourceFolder).mockReturnValueOnce(listing.promise);
@@ -1639,7 +1665,7 @@ describe("merged tab live tailing", () => {
     expect(listLogSourceFolder).toHaveBeenCalledWith(folderSource);
 
     act(compareSources);
-    const replacement = useLogStore.getState().diffState!;
+    const replacement = requireFixture(useLogStore.getState().diffState, "active comparison");
     expect(replacement.entriesA).not.toBe(originalEntries);
     const selectedId = replacement.entriesA[0].id;
     act(() => useLogStore.getState().selectEntry(selectedId));
@@ -1724,7 +1750,7 @@ describe("merged tab live tailing", () => {
     await mountMerged();
     await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));
     act(compareSources);
-    const snapshot = useLogStore.getState().diffState!;
+    const snapshot = requireFixture(useLogStore.getState().diffState, "active comparison");
     const selectedId = snapshot.entriesA[0].id;
     act(() => useLogStore.getState().selectEntry(selectedId));
 
