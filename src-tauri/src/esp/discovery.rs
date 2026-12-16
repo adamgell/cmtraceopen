@@ -1320,7 +1320,9 @@ mod tests {
     fn windows_opened_file_must_match_the_approved_path() {
         let root = tempfile::tempdir().expect("create fixture directory");
         let approved = root.path().join("approved.log");
-        let other = root.path().join("other.log");
+        let redirected = root.path().join("redirected");
+        fs::create_dir(&redirected).expect("create redirected parent");
+        let other = redirected.join("approved.log");
         fs::write(&approved, []).expect("create approved fixture");
         fs::write(&other, []).expect("create other fixture");
         let approved = fs::canonicalize(approved).expect("canonical approved path");
