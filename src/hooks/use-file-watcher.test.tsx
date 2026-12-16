@@ -994,7 +994,7 @@ describe("merged tab live tailing", () => {
   const fileIdentity = (generation: number) =>
     "0000000000000001:" + generation.toString(16).padStart(32, "0");
 
-  it.each(["continuation", "same-line rewrite", "earlier rewrite"] as const)(
+  it.each(["continuation", "inferred severity", "same-line rewrite", "earlier rewrite", "earlier severity rewrite"] as const)(
     "checks Company Portal rows across a stale-seed restart (%s)", async (mode) => {
       await mountMerged();
       const first = tailed(IME, 1, 5_000, "[Sync] started");
@@ -1012,14 +1012,23 @@ describe("merged tab live tailing", () => {
       act(() => useLogStore.setState({ formatDetected: "Plain" }));
       await waitFor(() => expect(ordinaryTailEpoch(IME)).toBeGreaterThan(epoch));
 
-      const head = mode === "earlier rewrite" ? { ...first, message: last.message } : first;
+      const head = { ...first };
+      if (mode === "earlier rewrite") head.message = last.message;
+      if (mode === "earlier severity rewrite") head.severity = "Warning";
       const prefix = mode === "same-line rewrite" ? last.message + " first continuation" : last.message;
       const extended = { ...last, message: prefix + "\nfirst continuation" };
+      if (mode === "inferred severity" || mode === "earlier severity rewrite") {
+        // NOTICE has no fixed level. The parser infers severity from the complete message.
+        expect(live()[1].severity).toBe("Info");
+        extended.message = last.message + "\nSystem.Net.Http.HttpRequestException: response status 403";
+        extended.severity = "Error";
+      }
       // The next header closes the second record but is itself still pending.
       emit({ ...reset, entries: [head, extended], observedThroughLine: 3 });
       expect(live().map((row) => row.message)).toEqual([head.message, extended.message]);
       expect(useLogStore.getState().mergedTabState?.tailCursors?.[IME]).toBe(3);
-      if (mode !== "continuation") {
+      expect(live().map((row) => row.severity)).toEqual([head.severity, extended.severity]);
+      if (mode !== "continuation" && mode !== "inferred severity") {
         expect(useLogStore.getState().selectedId).toBeNull();
         expect(live().every((row) => !ids.includes(row.id))).toBe(true);
         return;

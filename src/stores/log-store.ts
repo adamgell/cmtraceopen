@@ -134,6 +134,8 @@ function canApplyTailAmendment(
   );
 }
 
+type ReplayAmendment = TailEntryAmendment & Pick<LogEntry, "severity">;
+
 function applyTailAmendment(
   entry: LogEntry,
   amendment: TailEntryAmendment,
@@ -811,12 +813,12 @@ interface LogState {
   /** Insert tailed lines from one source file into the merged timeline. */
   appendMergedEntries: (filePath: string, entries: LogEntry[], observedThroughLine?: number | null) => void;
   /** Apply a tailed continuation to a multi-line record in the merged timeline. */
-  amendMergedEntry: (filePath: string, amendment: TailEntryAmendment) => void;
+  amendMergedEntry: (filePath: string, amendment: TailEntryAmendment, replaySeverity?: LogEntry["severity"]) => void;
   /** One merged source was truncated/rotated: replace its lines with the fresh read. */
   admitMergedTail: (payload: TailPayload) => {
     sequence: number;
     reset: boolean;
-    amendments: TailEntryAmendment[];
+    replayAmendment?: ReplayAmendment;
     retiredSource?: RetiredLogSource;
     retiredFinalBatch?: RetiredTailFinalBatch;
   } | null;
@@ -1640,7 +1642,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     // A new lease can re-read the active replacement from byte zero. It can
     // also miss an in-place rewrite between leases, even at the same line count.
     let replay = false;
-    let replayAmendment: TailEntryAmendment | undefined;
+    let replayAmendment: ReplayAmendment | undefined;
     const cursor = merged.tailCursors?.[filePath] ?? 0;
     if (replacedIdentity !== undefined && sourceIdentity !== undefined &&
         previous?.sourceIdentity === sourceIdentity &&
@@ -1660,6 +1662,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         const endLine = entryEndLine(readback);
         if (payload.entries.some((row) => row.lineNumber > cursor && row.lineNumber <= endLine)) return false;
         replayAmendment = {
+          severity: readback.severity,
           entryId: readback.id,
           entryLineNumber: entry.lineNumber,
           continuationStartLine: cursor + 1,
@@ -1668,8 +1671,9 @@ export const useLogStore = create<LogState>((set, get) => ({
           messageSuffix: readback.message.slice(start),
           errorCodeSpans: (readback.errorCodeSpans ?? []).filter((span) => span.end > start),
         };
+        // Unknown header levels are inferred from the complete logical message.
         return canApplyTailAmendment(entry, replayAmendment) &&
-          sourceRowContent(applyTailAmendment(entry, replayAmendment)) === content;
+          sourceRowContent({ ...applyTailAmendment(entry, replayAmendment), severity: readback.severity }) === content;
       });
     }
     const proofMatches = replacedIdentity !== undefined &&
@@ -1678,7 +1682,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     return {
       sequence,
       reset: payload.reset && !replay,
-      amendments: replay && replayAmendment ? [replayAmendment, ...payload.amendments] : payload.amendments,
+      replayAmendment: replay ? replayAmendment : undefined,
       retiredSource: verifiedReset ? { path: retiredSource.path, identity: replacedIdentity } : undefined,
       retiredFinalBatch: verifiedReset ? retiredSource.finalBatch : undefined,
     };
@@ -1727,7 +1731,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     }
   },
 
-  amendMergedEntry: (filePath, amendment) => {
+  amendMergedEntry: (filePath, amendment, replaySeverity) => {
     let amendmentApplied = false;
     set((state) => {
       const merged = state.mergedTabState;
@@ -1737,6 +1741,7 @@ export const useLogStore = create<LogState>((set, get) => ({
 
       amendmentApplied = true;
       const { index, amendedEntry } = result;
+      if (replaySeverity !== undefined) amendedEntry.severity = replaySeverity;
       const mergedEntries = [...merged.mergedEntries];
       mergedEntries[index] = amendedEntry;
       const cursor = merged.tailCursors?.[filePath] ?? 0;

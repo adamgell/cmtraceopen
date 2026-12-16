@@ -337,7 +337,11 @@ export function useFileWatcher() {
           return;
         }
 
-        for (const amendment of admitted.amendments) {
+        const { replayAmendment } = admitted;
+        if (replayAmendment) {
+          applyMergedTail(() => amendMergedEntry(filePath, replayAmendment, replayAmendment.severity));
+        }
+        for (const amendment of amendments) {
           applyMergedTail(() => amendMergedEntry(filePath, amendment));
         }
 
