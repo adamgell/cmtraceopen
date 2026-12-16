@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep generic ISO timestamped logs with a lone stack frame in line-by-line parsing, so live tail can display an appended record without waiting for the next timestamped header.
+
 ### Security
 
 - Removed Chrono from the Rust lockfile by limiting Tauri's serde_with dependency to its macros.

@@ -460,8 +460,10 @@ fn looks_like_dotnet_exception(line: &str) -> bool {
 fn dotnet_exception_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*Exception\b")
-            .expect("Device Inventory .NET exception regex must compile")
+        Regex::new(
+            r"^(?:System\.Exception|(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*Exception)\b",
+        )
+        .expect("Device Inventory .NET exception regex must compile")
     })
 }
 
@@ -473,32 +475,30 @@ fn rotation_record_is_failure(message: &str) -> bool {
     rotation_header_states_failure(header) || lines.any(looks_like_dotnet_exception)
 }
 
-/// Detect the rotation-failure dialect.
-///
-/// Requires an ISO-8601 header plus compatible evidence: either a header that
-/// states a rotation failure, or a .NET exception continuation beneath one. A
-/// file of plain ISO-8601 records with neither is not this dialect and is left
-/// to the generic timestamped parser.
+/// An exception only identifies this dialect in the context of its own header.
 fn has_rotation_failure_signature(content: &str) -> bool {
-    let mut saw_header = false;
-    let mut header_states_failure = false;
-    let mut exception_under_header = false;
-
-    for line in content.lines().map(|line| line.trim_end_matches('\r')) {
+    static CONTEXT: OnceLock<Regex> = OnceLock::new();
+    let context = CONTEXT.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:device\s+inventory|inventory\s+(?:logs?|rotation)|log\s+(?:rotation|rollover)|(?:rotate|roll)\s+(?:the\s+)?logs?)\b",
+        )
+        .expect("Device Inventory rotation context regex must compile")
+    });
+    let mut relevant_header = false;
+    for line in content.lines() {
         if let Some(captures) = rotation_re().captures(line) {
-            saw_header = true;
-            if captures
-                .name("message")
-                .is_some_and(|message| rotation_header_states_failure(message.as_str()))
-            {
-                header_states_failure = true;
+            let message = &captures["message"];
+            let states_failure = rotation_header_states_failure(message);
+            relevant_header = (states_failure || context.is_match(message))
+                && crate::timestamp::parse_rfc3339_zoned(&captures["timestamp"]).is_ok();
+            if relevant_header && states_failure {
+                return true;
             }
-        } else if saw_header && looks_like_dotnet_exception(line) {
-            exception_under_header = true;
+        } else if relevant_header && dotnet_exception_re().is_match(line.trim_start()) {
+            return true;
         }
     }
-
-    saw_header && (header_states_failure || exception_under_header)
+    false
 }
 
 fn has_filename_hint(file_path: &str, expected_stem: &str) -> bool {
