@@ -565,14 +565,19 @@ export const LogRow = memo(function LogRow({
               }}
             >
               {logTextLineLimit > 1 ? (
-                <div style={{
-                  display: "-webkit-box",
-                  WebkitBoxOrient: "vertical",
-                  WebkitLineClamp: logTextLineLimit,
-                  whiteSpace: "normal",
-                  overflowWrap: "anywhere",
-                  overflow: "hidden",
-                }}>
+                <div
+                  onBlur={({ currentTarget, relatedTarget }) => {
+                    if (!currentTarget.contains(relatedTarget)) currentTarget.scrollTop = 0;
+                  }}
+                  style={{
+                    display: "-webkit-box",
+                    WebkitBoxOrient: "vertical",
+                    WebkitLineClamp: logTextLineLimit,
+                    whiteSpace: "normal",
+                    overflowWrap: "anywhere",
+                    overflow: "hidden",
+                  }}
+                >
                   {message}
                 </div>
               ) : message}

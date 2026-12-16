@@ -182,7 +182,19 @@ test("caps wrapped Log Text and keeps neighboring rows readable", async ({ page 
     return code.width > 0 && code.top >= cell.top && code.bottom <= cell.bottom;
   })).toBe(true);
 
+  await page.evaluate(async () => {
+    const { useUiStore } = await import("/src/stores/ui-store.ts");
+    useUiStore.getState().setColumnWidth("message", 164);
+  });
+  await expect.poll(async () => (await dimensions()).height).toBe(initial.height + initial.lineHeight * 2);
+  const errorPreview = list.locator("#log-list-row-3 .col-message > div");
   await list.focus();
+  await page.keyboard.press("Tab");
+  await expect(errorCode).toBeFocused();
+  await expect.poll(() => errorPreview.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+
+  await list.focus();
+  await expect.poll(() => errorPreview.evaluate((element) => element.scrollTop)).toBe(0);
   await page.keyboard.press("End");
   await expect(list).toHaveAttribute("aria-activedescendant", `log-list-row-${appEnforceMessages.length + 3}`);
   await page.keyboard.press("Home");
