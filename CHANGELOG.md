@@ -15,6 +15,10 @@ All notable changes to this project will be documented in this file.
 - **Event Log bookmarks (#971)** now use event content and the record number to distinguish events that reuse a number. Older numbered bookmarks lack the content needed to identify the original event. Recreate them on the intended rows.
 - **Timeline correlation (#887, #971)** counts repeated copies of an event once, including after a JSON round trip. Each copy remains available for navigation. Rust callers constructing `TimelineOrigin::Event` should see the [parser API notes](crates/cmtraceopen-parser/README.md#versioning).
 
+### Fixed
+
+- **DNS logging restoration (#731)**: Disable restores the five diagnostic settings saved before CMTrace Open enabled logging, including settings that were already enabled. Recovery survives restart, remains available after opening logs, and refuses automatic changes when the saved state is invalid or the server configuration conflicts. Logging configured outside the app has no Disable action.
+
 ## [1.6.3] - 2026-10-20
 
 ### Removed
