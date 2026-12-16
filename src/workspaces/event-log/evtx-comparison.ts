@@ -782,8 +782,8 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     )
   );
 
-  // A record cap can omit every event from a channel. The surviving events cannot tell us
-  // which channels were lost. Archived text lines have a fixed channel per source.
+  // A cap or an unreadable part of an archived event member can hide an entire
+  // channel. Archived text lines have a fixed channel per source.
   const knownSources = new Set<string>();
   const eventSources = new Set<string>();
   const selectedSources = new Set<string>();
@@ -795,11 +795,13 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     }
   }
   const carried = new Map<string, string>();
-  let hasEventLimit = false;
+  let hasUnscopedEventLoss = false;
   for (const gap of input.coverageDetails) {
     if (!gapAffectsCounts(gap.kind, input.visibility)) continue;
-    if (gap.kind === "limit" && eventSources.has(gap.source)) {
-      hasEventLimit = true;
+    // The archive reader labels both records and gaps as container::member.
+    const memberLoss = gap.kind !== "provider" && gap.source.includes("::");
+    if (eventSources.has(gap.source) && (gap.kind === "limit" || memberLoss)) {
+      hasUnscopedEventLoss = true;
     } else if (knownSources.has(gap.source) && !selectedSources.has(gap.source)) {
       continue;
     }
@@ -815,7 +817,8 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
   const counted = new Map(tally.counts.channels);
   const gapSources = new Set(carried.values());
   const captureSources = new Set(coverage.captures.map((capture) => capture.source));
-  const hasUnscopedGap = hasEventLimit || [...gapSources].some((source) => !captureSources.has(source));
+  const hasUnscopedGap =
+    hasUnscopedEventLoss || [...gapSources].some((source) => !captureSources.has(source));
   const channelsWithAHole = new Set(
     coverage.captures
       .filter((capture) => gapSources.has(capture.source))

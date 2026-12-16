@@ -1654,6 +1654,15 @@ describe("compareLoadedFiles", () => {
         expect(outcome.result.counts.channels.has("System")).toBe(false);
       });
 
+      it("withholds a System zero when only Security rows survive a damaged archive chunk", () => {
+        const outcome = compareWith(chunkGap({ source }));
+        expect(outcome.status).toBe("partial");
+        if (outcome.status !== "partial") return;
+        expect(outcome.result.gaps).toEqual([`${source} chunk 12: chunk 12 could not be parsed`]);
+        expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+        expect(outcome.result.counts.channels.has("System")).toBe(false);
+      });
+
       it("withholds a System zero even when selected Application rows survive the cap", () => {
         const prior = priorFor();
         const records = [
