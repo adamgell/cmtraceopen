@@ -32,6 +32,7 @@ import {
   assignFileColors,
   buildMergeCacheKey,
   countEntriesByFile,
+  entryEndLine,
   maxEntryEndLine,
   mergeEntries,
   replaceFileInMerge,
@@ -551,8 +552,8 @@ function buildAggregateFileOrder(files: AggregateSourceFile[]): Record<string, n
 
 /** Compare native row contents independently of merged display coordinates. */
 function sourceRowContent(entry: LogEntry): string {
-  const { id: _id, mergeTimestamp: _mergeTimestamp, ...source } = entry;
-  return JSON.stringify(source);
+  const { id: _id, mergeTimestamp: _mergeTimestamp, errorCodeSpans = [], ...source } = entry;
+  return JSON.stringify([source, errorCodeSpans]);
 }
 
 /** A merged tab state with one source's replay cursor moved to `line`. */
@@ -815,6 +816,7 @@ interface LogState {
   admitMergedTail: (payload: TailPayload) => {
     sequence: number;
     reset: boolean;
+    amendments: TailEntryAmendment[];
     retiredSource?: RetiredLogSource;
     retiredFinalBatch?: RetiredTailFinalBatch;
   } | null;
@@ -1638,6 +1640,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     // A new lease can re-read the active replacement from byte zero. It can
     // also miss an in-place rewrite between leases, even at the same line count.
     let replay = false;
+    let replayAmendment: TailEntryAmendment | undefined;
     const cursor = merged.tailCursors?.[filePath] ?? 0;
     if (replacedIdentity !== undefined && sourceIdentity !== undefined &&
         previous?.sourceIdentity === sourceIdentity &&
@@ -1647,7 +1650,26 @@ export const useLogStore = create<LogState>((set, get) => ({
       const readbackByLine = new Map(readbackRows.map((entry) => [entry.lineNumber, entry]));
       replay = displayedRows.length === readbackRows.length && displayedRows.every((entry) => {
         const readback = readbackByLine.get(entry.lineNumber);
-        return readback && sourceRowContent(readback) === sourceRowContent(entry);
+        if (!readback) return false;
+        const content = sourceRowContent(readback);
+        if (content === sourceRowContent(entry)) return true;
+
+        // A restarted reader can close the last displayed record with new physical lines.
+        if (replayAmendment || !readback.message.startsWith(entry.message + "\n")) return false;
+        const start = entry.message.length;
+        const endLine = entryEndLine(readback);
+        if (payload.entries.some((row) => row.lineNumber > cursor && row.lineNumber <= endLine)) return false;
+        replayAmendment = {
+          entryId: readback.id,
+          entryLineNumber: entry.lineNumber,
+          continuationStartLine: cursor + 1,
+          continuationEndLine: endLine,
+          messageUtf16Start: start,
+          messageSuffix: readback.message.slice(start),
+          errorCodeSpans: (readback.errorCodeSpans ?? []).filter((span) => span.end > start),
+        };
+        return canApplyTailAmendment(entry, replayAmendment) &&
+          sourceRowContent(applyTailAmendment(entry, replayAmendment)) === content;
       });
     }
     const proofMatches = replacedIdentity !== undefined &&
@@ -1656,6 +1678,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     return {
       sequence,
       reset: payload.reset && !replay,
+      amendments: replay && replayAmendment ? [replayAmendment, ...payload.amendments] : payload.amendments,
       retiredSource: verifiedReset ? { path: retiredSource.path, identity: replacedIdentity } : undefined,
       retiredFinalBatch: verifiedReset ? retiredSource.finalBatch : undefined,
     };

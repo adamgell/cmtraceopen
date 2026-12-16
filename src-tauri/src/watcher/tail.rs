@@ -475,16 +475,13 @@ impl TailReader {
             return Ok(batch);
         }
 
-        if !reset && self.company_portal_debounce_elapsed(now) {
-            batch.append(self.flush_pending_logical_record());
-            if self.deferred_reset.is_some() {
-                // Publish the completed replay before decoding later bytes, which may fail.
-                self.commit_opened_generation(file, current_identity, false);
-                return Ok(batch);
+        let debounce_elapsed = !reset && self.company_portal_debounce_elapsed(now);
+        // Publish a completed replay before decoding later bytes, which may fail.
+        let replay_ready = debounce_elapsed && self.deferred_reset.is_some();
+        if replay_ready || (!reset && file_size == read_offset) {
+            if debounce_elapsed {
+                batch.append(self.flush_pending_logical_record());
             }
-        }
-
-        if !reset && file_size == read_offset {
             self.commit_opened_generation(file, current_identity, false);
             return Ok(batch);
         }
@@ -503,6 +500,11 @@ impl TailReader {
             self.encoding
         };
         let decoded = self.decode_tail_bytes(buffer, encoding, reset, false)?;
+        // Keep the held record available for retry or rollover if reading or decoding fails.
+        // Flush before framing the new text so a late continuation stays separate.
+        if debounce_elapsed {
+            batch.append(self.flush_pending_logical_record());
+        }
 
         if reset {
             if self.pending_reset == Some(PendingReset::Replaced)

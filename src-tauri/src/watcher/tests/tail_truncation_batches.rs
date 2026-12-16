@@ -74,6 +74,92 @@ fn assert_stale_seed_reset(next_header: bool) {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn stale_seed_company_portal_retries_verified_rollover_after_repair() {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Log_1.log");
+    let identity = || {
+        let file = fs::File::open(&path).unwrap();
+        file_identity(&file, &file.metadata().unwrap()).unwrap()
+    };
+    let header = concat!(
+        "2024-11-15T16:50:07.2850341Z  INFO  Event  None  0  ",
+        "1487dc30-3bb0-46bf-98ee-76771bd9953e  12-0-0  [Sync] started\n"
+    );
+    fs::write(&path, header).unwrap();
+    let seed = identity();
+    fs::rename(&path, temp.path().join("seed.lo_")).unwrap();
+    let last = header.replace("started", "finished");
+    fs::write(&path, format!("{header}{last}")).unwrap();
+    let previous = identity();
+    let mut reader = TailReader::new(
+        path.clone(),
+        header.len() as u64,
+        ResolvedParser::company_portal(),
+        1,
+        2,
+    );
+    reader.seed_file_identity(Some(seed));
+    let mut emitted = Vec::new();
+    emit_read_tail_batches(&mut reader, |batch, id| emitted.push((batch, id)));
+    assert!(emitted.is_empty());
+    assert!(reader.deferred_reset.is_some());
+
+    // Only the verified retired handle can complete the record with this unread line.
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "first continuation").unwrap();
+    drop(file);
+    fs::rename(&path, path.with_extension("lo_")).unwrap();
+    let repaired = header.replace("started", "repaired").repeat(2);
+    let mut corrupt = repaired.as_bytes().to_vec();
+    corrupt.push(0xff);
+    fs::write(&path, corrupt).unwrap();
+    let replacement = identity();
+    assert_ne!(previous, replacement);
+
+    // A failed read must not consume the old generation or publish a partial reset.
+    for _ in 0..2 {
+        emit_read_tail_batches(&mut reader, |batch, id| emitted.push((batch, id)));
+        assert!(emitted.is_empty());
+        assert_eq!(reader.file_identity, Some(previous));
+    }
+    fs::write(&path, repaired).unwrap();
+    assert_eq!(identity(), replacement);
+    emit_read_tail_batches(&mut reader, |batch, id| emitted.push((batch, id)));
+    let [(middle, middle_id), (current, current_id)] = emitted.as_slice() else {
+        panic!("expected the completed retired generation followed by the repaired reset");
+    };
+    assert!(middle.reset);
+    assert_eq!(middle.replaced_identity, Some(seed));
+    assert_eq!(middle.source_identity, Some(previous));
+    assert_eq!(*middle_id, 1);
+    assert_eq!(middle.entries.len(), 2);
+    assert_eq!(middle.entries[0].message, "[Sync] started");
+    assert_eq!(
+        middle.entries[1].message,
+        "[Sync] finished\nfirst continuation"
+    );
+    assert_eq!(middle.observed_through_line, Some(3));
+    assert!(current.reset);
+    assert_eq!(current.replaced_identity, Some(previous));
+    assert_eq!(current.source_identity, Some(replacement));
+    assert_eq!(*current_id, 3);
+    assert_eq!(current.entries.len(), 1);
+    assert_eq!(current.entries[0].message, "[Sync] repaired");
+    assert_eq!(current.entries[0].line_number, 1);
+    let archived = current.retired_source.as_ref().unwrap().open().unwrap();
+    assert_eq!(
+        file_identity(&archived, &archived.metadata().unwrap()),
+        Some(previous)
+    );
+    if let Some(retired) = &current.retired_final_batch {
+        assert!(retired.batch.entries.is_empty());
+    }
+}
+
 #[test]
 fn truncation_retry_keeps_retired_rows_out_of_current_reset_batch() {
     let temp = tempfile::tempdir().unwrap();

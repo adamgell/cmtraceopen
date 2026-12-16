@@ -383,9 +383,13 @@ fn verified_rollover_keeps_held_company_portal_record_before_invalid_utf8() {
         "2024-11-15T16:50:07.2850341Z  INFO  Event  None  0  ",
         "1487dc30-3bb0-46bf-98ee-76771bd9953e  12-0-0  [Sync] started\n"
     );
-    for fragment in [
-        "",
-        "System.Net.Http.HttpRequestException: response status 403",
+    for (fragment, poll_before_rollover) in [
+        ("", false),
+        (
+            "System.Net.Http.HttpRequestException: response status 403",
+            false,
+        ),
+        ("", true),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let active = dir.path().join("Log_1.log");
@@ -394,9 +398,26 @@ fn verified_rollover_keeps_held_company_portal_record_before_invalid_utf8() {
         reader.seed_file_identity(Some(identity(&active)));
         assert!(reader.read_new_entries().unwrap().entries.is_empty());
 
+        if poll_before_rollover {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
         let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
         file.write_all(&[0xff]).unwrap();
         drop(file);
+        let mut entries = Vec::new();
+        if poll_before_rollover {
+            let error = match reader.read_new_entries() {
+                Err(error) => error,
+                Ok(early) => {
+                    assert!(!early.reset);
+                    assert_eq!(early.observed_through_line, Some(1));
+                    assert!(early.amendments.is_empty());
+                    entries.extend(early.entries);
+                    reader.read_new_entries().err().expect("invalid UTF-8")
+                }
+            };
+            assert!(error.to_string().contains("invalid UTF-8"));
+        }
         fs::rename(&active, active.with_extension("lo_")).unwrap();
         fs::write(&active, header.replace("started", "finished")).unwrap();
 
@@ -407,11 +428,18 @@ fn verified_rollover_keeps_held_company_portal_record_before_invalid_utf8() {
             .retired_final_batch
             .expect("verified retired final batch");
         assert!(retired.read_incomplete);
-        assert_eq!(retired.batch.entries.len(), 1, "fragment={fragment:?}");
-        assert_eq!(retired.batch.entries[0].message, "[Sync] started");
-        assert_eq!(retired.batch.entries[0].line_number, 1);
-        assert_eq!(retired.batch.observed_through_line, Some(1));
+        if entries.is_empty() {
+            assert_eq!(retired.batch.observed_through_line, Some(1));
+        }
         assert!(retired.batch.amendments.is_empty());
+        entries.extend(retired.batch.entries);
+        assert_eq!(
+            entries.len(),
+            1,
+            "fragment={fragment:?}, poll_before_rollover={poll_before_rollover}"
+        );
+        assert_eq!(entries[0].message, "[Sync] started");
+        assert_eq!(entries[0].line_number, 1);
     }
 }
 

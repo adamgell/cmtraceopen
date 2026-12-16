@@ -994,6 +994,49 @@ describe("merged tab live tailing", () => {
   const fileIdentity = (generation: number) =>
     "0000000000000001:" + generation.toString(16).padStart(32, "0");
 
+  it.each(["continuation", "same-line rewrite", "earlier rewrite"] as const)(
+    "checks Company Portal rows across a stale-seed restart (%s)", async (mode) => {
+      await mountMerged();
+      const first = tailed(IME, 1, 5_000, "[Sync] started");
+      const last = { ...tailed(IME, 2, 6_000, "[Sync] finished"), id: 1 };
+      const reset = {
+        filePath: IME, reset: true, ordinaryTailSequence: 1,
+        replacedIdentity: fileIdentity(0), sourceIdentity: fileIdentity(1),
+      };
+      emit({ ...reset, entries: [first, last], retiredSource: { path: "/logs/ime-archive.lo_" } });
+      const live = () => useLogStore.getState().entries.filter((row) => row.filePath === IME && !row.retiredSource);
+      const ids = live().map((row) => row.id);
+      expect(live().map((row) => row.message)).toEqual([first.message, last.message]);
+      act(() => useLogStore.getState().selectEntry(ids[0]));
+      const epoch = ordinaryTailEpoch(IME);
+      act(() => useLogStore.setState({ formatDetected: "Plain" }));
+      await waitFor(() => expect(ordinaryTailEpoch(IME)).toBeGreaterThan(epoch));
+
+      const head = mode === "earlier rewrite" ? { ...first, message: last.message } : first;
+      const prefix = mode === "same-line rewrite" ? last.message + " first continuation" : last.message;
+      const extended = { ...last, message: prefix + "\nfirst continuation" };
+      // The next header closes the second record but is itself still pending.
+      emit({ ...reset, entries: [head, extended], observedThroughLine: 3 });
+      expect(live().map((row) => row.message)).toEqual([head.message, extended.message]);
+      expect(useLogStore.getState().mergedTabState?.tailCursors?.[IME]).toBe(3);
+      if (mode !== "continuation") {
+        expect(useLogStore.getState().selectedId).toBeNull();
+        expect(live().every((row) => !ids.includes(row.id))).toBe(true);
+        return;
+      }
+      expect(useLogStore.getState().selectedId).toBe(ids[0]);
+      expect(live().map((row) => row.id)).toEqual(ids);
+      emit({
+        filePath: IME, sourceIdentity: reset.sourceIdentity, ordinaryTailSequence: 2,
+        entries: [{ ...first, id: 2, lineNumber: 4, timestamp: 7_000 }],
+      });
+      expect(live().map((row) => row.lineNumber)).toEqual([1, 2, 4]);
+      expect(live().slice(0, 2).map((row) => row.id)).toEqual(ids);
+      expect(useLogStore.getState().selectedId).toBe(ids[0]);
+      expect(useLogStore.getState().mergedTabState?.tailCursors?.[IME]).toBe(4);
+    },
+  );
+
   it("accepts a complete shorter prefix after a stale-seed restart", async () => {
     await mountMerged();
     const first = tailed(IME, 1, 5_000, "[Sync] started");
