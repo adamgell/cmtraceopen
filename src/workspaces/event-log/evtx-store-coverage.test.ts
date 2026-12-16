@@ -1855,6 +1855,40 @@ describe("records that arrive in batches while the query runs", () => {
     expect(records.filter((item) => item.eventRecordId === 0)).toHaveLength(2);
   });
 
+  it("reconciles overlapping numbered copies without serializing event payloads", async () => {
+    const payload = "overlap-payload-".repeat(256);
+    const rows = Array.from({ length: 32 }, (_, index) => ({
+      ...streamedRecord("Application", index + 1),
+      message: payload,
+      eventData: [{ name: "Data", value: payload }],
+      rawXml: `<Event><EventData>${payload}</EventData></Event>`,
+    }));
+    const copies = rows.map((row) => ({
+      ...row,
+      eventData: row.eventData.map((field) => ({ ...field })),
+    }));
+    invoke.mockImplementationOnce(async () => {
+      emitBatch("Application", 0, rows);
+      emitTerminal("Application", 1, rows.length + copies.length);
+      return { ...streamedReply("Application", rows.length + copies.length), records: copies };
+    });
+
+    const stringify = vi.spyOn(JSON, "stringify");
+    let serializedPayload = false;
+    try {
+      await useEvtxStore.getState().queryChannels(["Application"]);
+      serializedPayload = stringify.mock.results.some(
+        ({ value }) => typeof value === "string" && value.includes(payload)
+      );
+    } finally {
+      stringify.mockRestore();
+    }
+    const state = useEvtxStore.getState();
+    expect(state.records.map((row) => row.eventRecordId)).toEqual(rows.map((row) => row.eventRecordId));
+    expect(state.coverageGaps).toEqual([]);
+    expect(serializedPayload).toBe(false);
+  });
+
   it("deduplicates equivalent numeric and textual producer IDs without a false shortfall", async () => {
     const numeric = { ...record("Application", 42), eventRecordIdText: undefined };
     const textual = { ...numeric, eventRecordIdText: "00042" };

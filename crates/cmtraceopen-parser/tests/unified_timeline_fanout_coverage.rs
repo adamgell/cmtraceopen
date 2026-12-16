@@ -282,6 +282,23 @@ fn omitted_reused_id_disproves_a_unique_partner_but_a_replay_does_not() {
         assert_eq!(retained[0].confidence, edges[0].confidence);
     }
 
+    let mut projected = event("activity-c", 9, 78);
+    if let TimelineOrigin::Event {
+        identity_conflicts, ..
+    } = &mut projected
+    {
+        identity_conflicts
+            .push(cmtraceopen_parser::unified_timeline::TRANSPORT_PROJECTED_EVENT.into());
+    }
+    let (projected_edges, _) = correlate_origins([&a, &b, &projected]);
+    let gap = projected_edges[0]
+        .coverage
+        .gap
+        .as_ref()
+        .expect("projected peer");
+    assert_eq!(coverage_state(&gap.reason), TimelineCoverageState::Skipped);
+    assert!(gap.reason.contains("transport projection"));
+
     for (id, expected) in [("activity-c", &replayed[0]), ("activity-a", &edges[0])] {
         let mut other = event(id, 7, 78);
         if let TimelineOrigin::Event { activity_id, .. } = &mut other {
@@ -330,7 +347,8 @@ fn omitted_reused_id_disproves_a_unique_partner_but_a_replay_does_not() {
             if id == "activity-a" {
                 let gap = edge.coverage.gap.as_ref().expect("projected ID conflict");
                 assert_eq!(gap.source, id);
-                assert_eq!(coverage_state(&gap.reason), TimelineCoverageState::Capped);
+                assert_eq!(coverage_state(&gap.reason), TimelineCoverageState::Skipped);
+                assert!(gap.reason.contains("transport projection"));
                 assert!(gaps.contains(gap));
             } else {
                 assert_eq!(

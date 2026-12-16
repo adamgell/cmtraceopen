@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { eventContent } from "./evtx-record-identity";
+import { eventContent, sameEventContent } from "./evtx-record-identity";
 import {
   assertParseResultShape,
   formatCoverageGap,
@@ -159,7 +159,9 @@ function indexNumberedRecord(
     index.set(key, record);
     return undefined;
   }
-  if (bucket === record) return bucket;
+  if (bucket === record || (!(bucket instanceof Map) && sameEventContent(bucket, record))) {
+    return bucket;
+  }
   const fingerprint = recordFingerprint(record);
   if (bucket instanceof Map) {
     const existing = bucket.get(fingerprint);

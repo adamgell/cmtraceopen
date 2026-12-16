@@ -412,6 +412,21 @@ mod native_observation_identity {
     }
 
     #[test]
+    fn native_copy_order_preserves_the_selected_original_endpoint() {
+        use cmtraceopen_parser::unified_timeline::correlate_origins;
+
+        let (native, _) = original_copy_and_peer();
+        let original = &native.items[0].origin;
+        let copy = &native.items[1].origin;
+        let peer = &native.items[2].origin;
+        let expected = correlate_origins([original, peer]);
+        assert_eq!(expected.0.len(), 1);
+        for rows in [[original, copy, peer], [copy, original, peer]] {
+            assert_eq!(correlate_origins(rows), expected);
+        }
+    }
+
+    #[test]
     fn restored_copy_remains_a_competitor_after_append() {
         let (_, mut selected) = original_copy_and_peer();
         selected.items.remove(0);
@@ -546,6 +561,22 @@ mod native_observation_identity {
             );
             assert!(timeline.edges.is_empty());
             assert!(!timeline.coverage_gaps.contains(&event_record_reuse_gap()));
+        }
+    }
+
+    #[test]
+    fn restored_copies_with_a_long_source_do_not_corroborate_each_other() {
+        use cmtraceopen_parser::unified_timeline::correlate_timeline;
+
+        let mut row = activity_event();
+        row.source_label = row.source_label.repeat(65);
+        for timeline in both(&[row.clone(), row]) {
+            assert_eq!(timeline.items.len(), 2);
+            assert!(timeline.edges.is_empty());
+            let restored: UnifiedTimeline =
+                serde_json::from_str(&serde_json::to_string(&timeline).unwrap()).unwrap();
+            let (edges, _) = correlate_timeline(&restored.items, &restored.unplaced);
+            assert!(edges.is_empty(), "{edges:?}");
         }
     }
 

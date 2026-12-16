@@ -299,6 +299,7 @@ pub fn coverage_state(reason: &str) -> TimelineCoverageState {
     {
         TimelineCoverageState::Absent
     } else if lower == REUSED_EVENT_RECORD_REASON
+        || lower == TRANSPORT_PROJECTED_PEER_REASON
         || lower.starts_with("conflicting explicit identity aliases for ")
         || lower.starts_with("multiple exact identity candidates remain: ")
     {
@@ -790,7 +791,7 @@ const CORRELATION_INPUT_ID_REASON: &str =
 const CORRELATION_INPUT_PEER_REASON: &str =
     "correlation input limit reached; a same-machine exact identity peer was omitted";
 const TRANSPORT_PROJECTED_PEER_REASON: &str =
-    "correlation input limit reached; transport projection removed evidence from a same-machine identity peer";
+    "transport projection removed evidence needed to distinguish event identities";
 
 fn disambiguate_observation_ids(
     observations: &[TimelineCorrelationObservation],
@@ -938,7 +939,13 @@ fn correlate_observations_inner<'a>(
         // After replay and copy filtering, even a projected row can conflict
         // with a retained navigation ID across different activities.
         if let Some((id, _)) = by_id.get_key_value(&observation.origin_id) {
-            origins_with_omitted_peers.insert(id.as_str(), CORRELATION_INPUT_ID_REASON);
+            if projected {
+                origins_with_omitted_peers
+                    .entry(id.as_str())
+                    .or_insert(TRANSPORT_PROJECTED_PEER_REASON);
+            } else {
+                origins_with_omitted_peers.insert(id.as_str(), CORRELATION_INPUT_ID_REASON);
+            }
         }
         let Some(machine) = observation.machine else {
             continue;
@@ -954,9 +961,9 @@ fn correlate_observations_inner<'a>(
                     for member in members {
                         let reason = origins_with_omitted_peers
                             .entry(member.as_str())
-                            .or_insert(CORRELATION_INPUT_PEER_REASON);
-                        if projected && *reason != CORRELATION_INPUT_ID_REASON {
-                            *reason = TRANSPORT_PROJECTED_PEER_REASON;
+                            .or_insert(TRANSPORT_PROJECTED_PEER_REASON);
+                        if !projected && *reason != CORRELATION_INPUT_ID_REASON {
+                            *reason = CORRELATION_INPUT_PEER_REASON;
                         }
                     }
                 }
@@ -1149,11 +1156,12 @@ fn correlate_observations_inner<'a>(
         .or_else(|| {
             [left.as_str(), right.as_str()]
                 .into_iter()
-                .find_map(|source| {
+                .filter_map(|source| {
                     origins_with_omitted_peers
                         .get(source)
                         .map(|&reason| (source, reason))
                 })
+                .min_by_key(|&(_, reason)| reason == TRANSPORT_PROJECTED_PEER_REASON)
         });
         let ambiguous = exact
             && (!conflicting_candidates.is_empty()
@@ -1499,25 +1507,39 @@ pub fn correlate_origins_with_omissions<'a>(
         original: bool,
         copy: bool,
     }
-    let mut digests = HashSet::new();
+    let mut digests = HashMap::new();
     let mut public_events = HashSet::new();
     let mut retained = HashMap::<_, Retained>::new();
-    let mut origins = origins
-        .into_iter()
-        .filter(|&origin| {
-            let Some((key, digest, is_copy)) = event(origin) else {
-                return true;
-            };
+    let mut selected: Vec<&TimelineOrigin> = Vec::new();
+    for origin in origins {
+        if let Some((key, digest, is_copy)) = event(origin) {
             let group = retained.entry(key).or_default();
             group.native |= digest.is_some();
             group.original |= !is_copy;
             group.copy |= is_copy && digest.is_some();
-            if !is_copy && digest.is_none() {
+            if let Some(digest) = digest {
+                let slot = *digests.entry(digest).or_insert(selected.len());
+                if let Some(current) = selected.get_mut(slot) {
+                    if !is_copy
+                        && matches!(
+                            current,
+                            TimelineOrigin::Event {
+                                duplicate_of: Some(_),
+                                ..
+                            }
+                        )
+                    {
+                        *current = origin;
+                    }
+                    continue;
+                }
+            } else if !is_copy {
                 public_events.insert(origin);
             }
-            digest.is_none_or(|digest| digests.insert(digest))
-        })
-        .collect::<Vec<_>>();
+        }
+        selected.push(origin);
+    }
+    let mut origins = selected;
     origins.retain(|&origin| {
         let Some((key, None, is_copy)) = event(origin) else {
             return true;
@@ -1535,7 +1557,7 @@ pub fn correlate_origins_with_omissions<'a>(
         let Some((key, digest, is_copy)) = event(origin) else {
             return false;
         };
-        if digest.is_some_and(|digest| digests.contains(digest)) {
+        if digest.is_some_and(|digest| digests.contains_key(digest)) {
             return false;
         }
         let Some(group) = retained.get(&key) else {

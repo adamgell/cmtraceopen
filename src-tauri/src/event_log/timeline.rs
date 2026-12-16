@@ -615,9 +615,7 @@ fn ordered_records(records: &[EvtxRecord]) -> Vec<(&EvtxRecord, TimelineOrigin)>
         .iter()
         .map(|record| {
             let mut origin = origin_of(record, 0);
-            if let TimelineOrigin::Event { stable_id, .. } = &mut origin {
-                compact_event_stable_id(stable_id);
-            }
+            compact_timeline_origin(&mut origin);
             let timestamp = parsed_timestamp_epoch(record).unwrap_or(0);
             let severity = severity_of(record.level);
             (record, origin, timestamp, severity)
