@@ -1777,6 +1777,58 @@ fn mask_sensitive_xml(value: &str) -> String {
         .into_owned()
 }
 
+fn normalized_event_text(message: &str, fields: &[&str]) -> String {
+    use crate::intune::apps::windows::common::{
+        MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
+    };
+
+    let mut text = redact_text_parts(message, fields);
+    if text.contains('<') {
+        text = mask_sensitive_xml(&text);
+        if text.len() > MAX_REDACTION_TEXT_BYTES {
+            return REDACTION_OVERSIZE_MARKER.to_owned();
+        }
+    }
+    text
+}
+
+fn normalized_event_signals(message: &str, fields: &[&str], joined: &str) -> (bool, bool) {
+    let mut failure = false;
+    let mut success = false;
+    let mut group = Vec::new();
+    let mut xml = false;
+    for (index, part) in std::iter::once(message)
+        .chain(fields.iter().copied())
+        .enumerate()
+    {
+        group.push(part);
+        // Keep an unfinished label such as CredentialData: with its value.
+        // A sensitive XML element can also span multiple normalized fields.
+        xml |= part.contains('<');
+        let trimmed = part.trim_end();
+        if index < fields.len() && (xml || trimmed.is_empty() || trimmed.ends_with([':', '='])) {
+            continue;
+        }
+        let projected;
+        let text = if group.len() == fields.len() + 1 {
+            joined
+        } else {
+            projected = normalized_event_text(group[0], &group[1..]);
+            &projected
+        };
+        if text != crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER {
+            let visible = blank_redaction_tokens(text);
+            failure |= explicit_failure(&visible);
+            success |= explicit_success(&visible);
+        }
+        group.clear();
+        if failure && success {
+            break;
+        }
+    }
+    (failure, success)
+}
+
 /// Adapts an event while scanning both normalized fields and the provider's raw XML for error
 /// tokens. Raw XML is used only for lossless token enrichment; failure classification remains based
 /// on the normalized message and EventData values.
@@ -1827,15 +1879,9 @@ fn adapt_event_entry_for_family(
     if let Cow::Owned(message) = blank_rendered_identity_fields(&entry.message, &identity_fields) {
         entry.message = message;
     }
-    let mut token_text = redact_text_parts(&entry.message, &token_fields);
-    if token_text.contains('<') {
-        token_text = mask_sensitive_xml(&token_text);
-        if token_text.len() > crate::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES {
-            token_text = crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER.to_owned();
-        }
-    }
-    let explicit_failure_signal = explicit_failure(&token_text);
-    let explicit_success_signal = explicit_success(&token_text);
+    let mut token_text = normalized_event_text(&entry.message, &token_fields);
+    let (explicit_failure_signal, explicit_success_signal) =
+        normalized_event_signals(&entry.message, &token_fields, &token_text);
     if !raw_xml.is_empty() {
         token_text.push(' ');
         token_text.push_str(&redact_diagnostic_xml(raw_xml));

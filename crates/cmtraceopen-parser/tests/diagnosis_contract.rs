@@ -667,14 +667,76 @@ fn negated_success_language_does_not_create_a_contradiction() {
 
 #[test]
 fn failed_status_and_success_language_are_contradictory() {
-    let diagnosis = adapt_event_entry_with_data(
-        event_entry("Enrollment completed but the status failed"),
-        &["Status=Failed".into()],
-    );
-    assert!(diagnosis
-        .findings
-        .iter()
-        .any(|finding| finding.class == FindingClass::ContradictoryEvidence));
+    for fields in [
+        vec!["Status=Failed".into()],
+        vec![
+            "Status=Failed".into(),
+            format!("Payload={}", "x".repeat(256 * 1024)),
+        ],
+    ] {
+        let diagnosis = adapt_event_entry_with_data(
+            event_entry("Enrollment completed but the status failed"),
+            &fields,
+        );
+        assert!(
+            diagnosis
+                .findings
+                .iter()
+                .any(|finding| finding.class == FindingClass::ContradictoryEvidence),
+            "field count {}",
+            fields.len()
+        );
+        assert!(diagnosis
+            .findings
+            .iter()
+            .all(|finding| finding.class != FindingClass::ConfirmedFailure));
+    }
+}
+
+#[test]
+fn failed_status_and_success_language_are_contradictory_in_either_field_order() {
+    for [first, second] in [
+        ["Message=Enrollment completed", "UserName=fixture"],
+        ["UserName=fixture", "Message=Enrollment completed"],
+    ] {
+        let diagnosis = adapt_event_entry_with_data(
+            event_entry("MDM enrollment event received"),
+            &["Status=Failed".into(), first.into(), second.into()],
+        );
+        assert!(
+            diagnosis
+                .findings
+                .iter()
+                .any(|finding| finding.class == FindingClass::ContradictoryEvidence),
+            "first field after Status {first}"
+        );
+        assert!(diagnosis
+            .findings
+            .iter()
+            .all(|finding| finding.class != FindingClass::ConfirmedFailure));
+    }
+}
+
+#[test]
+fn failed_status_ignores_success_language_and_codes_inside_sensitive_values() {
+    for field in ["UserName", "CredentialData"] {
+        let diagnosis = adapt_event_entry_with_data(
+            event_entry("MDM enrollment event received"),
+            &[
+                "Status=Failed".into(),
+                format!("{field}=Enrollment completed 0xDEADBEEF"),
+            ],
+        );
+        assert!(diagnosis.error_tokens.is_empty(), "{field}");
+        assert!(diagnosis
+            .findings
+            .iter()
+            .any(|finding| finding.class == FindingClass::ConfirmedFailure));
+        assert!(diagnosis
+            .findings
+            .iter()
+            .all(|finding| finding.class != FindingClass::ContradictoryEvidence));
+    }
 }
 
 #[test]
