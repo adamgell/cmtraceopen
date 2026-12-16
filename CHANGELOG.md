@@ -18,7 +18,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- **DsRegCmd enrollment evidence (#869, #883)**: Recognize braced and unbraced registry GUIDs and collect matching task GUIDs from the Windows Task Scheduler. Failed collections remain missing evidence. The Facts panel shows distinct registry GUIDs and confirmed enrollments separately. The multiple-enrollments finding requires two distinct registry entries with reconciled state 1 and matching task GUIDs.
+- **DsRegCmd enrollment evidence (#869, #883)**: Recognize braced and unbraced registry GUIDs and collect matching task GUIDs from the Windows Task Scheduler. Failed collections remain missing evidence. DsRegCmd leaves enrollment unknown when an Enrollments export with a UTF-16 byte order mark contains malformed or incomplete text. The Facts panel shows distinct registry GUIDs and confirmed enrollments separately. The multiple-enrollments finding requires two distinct registry entries with reconciled state 1 and matching task GUIDs.
 
 ## [1.6.3] - 2026-10-20
 
