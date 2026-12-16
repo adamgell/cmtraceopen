@@ -71,34 +71,35 @@ fn follows_url_authority(prefix: &str) -> bool {
 }
 
 fn closes_url_wrapper(leading: &str, authority: &str) -> bool {
-    // Parentheses inside a registered name can balance without closing the log wrapper.
-    let mut depth = 1;
-    for character in authority.bytes() {
-        match character {
+    let mut depth = 0usize;
+    for byte in authority.bytes() {
+        match byte {
             b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    // An earlier closed wrapper is unrelated to the nearest URL.
-                    let mut closed = 0;
-                    return leading.bytes().rev().any(|character| match character {
-                        b')' => {
-                            closed += 1;
-                            false
-                        }
-                        b'(' if closed == 0 => true,
-                        b'(' => {
-                            closed -= 1;
-                            false
-                        }
-                        _ => false,
-                    });
-                }
-            }
+            b')' if depth == 0 => return has_open_url_wrapper(leading),
+            b')' => depth -= 1,
             _ => {}
         }
     }
     false
+}
+
+fn has_open_url_wrapper(leading: &str) -> bool {
+    let mut prose = 0usize;
+    let mut quoted = None;
+    for byte in leading.bytes() {
+        if byte == b'"' {
+            // Closing a field discards its parentheses and resumes the surrounding prose.
+            quoted = quoted.is_none().then_some(0);
+            continue;
+        }
+        let depth = quoted.as_mut().unwrap_or(&mut prose);
+        match byte {
+            b'(' => *depth += 1,
+            b')' => *depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    quoted.unwrap_or(prose) > 0
 }
 
 /// Pre-built HashMap from error code values to their ErrorCode entries.

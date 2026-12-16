@@ -961,6 +961,11 @@ fn display_text_digest(value: &str) -> String {
 
 fn compact_display_text(value: &mut String, stats: &mut DiagnosisDisplayProjectionStats) {
     if value.len() <= MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES {
+        if value.as_str()
+            == cmtraceopen_parser::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER
+        {
+            stats.compacted_text_fields += 1;
+        }
         return;
     }
     let suffix = format!(
@@ -2010,6 +2015,49 @@ mod tests {
     }
 
     #[test]
+    fn native_fallback_abbreviated_identity_is_not_an_error() {
+        for real_error in [false, true] {
+            let mut event = mdm_success_record(1);
+            event.event_data.insert(
+                0,
+                EvtxField {
+                    name: "ParentActivityId".into(),
+                    value: format!("flag=0x80070490 {}", "x".repeat(65)),
+                },
+            );
+            if real_error {
+                event.event_data.push(EvtxField {
+                    name: "ErrorCode".into(),
+                    value: "0x80070005".into(),
+                });
+            }
+            event.message = crate::event_log::rendered::build_event_data_summary(&event.event_data);
+            assert!(event.message.contains("...; Status: Success"));
+            let mut session = EventLogAnalysisSession::new("test-session".into());
+            session.append(vec![event], Vec::new()).unwrap();
+            session.finalize().unwrap();
+            let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+            let codes: Vec<_> = summary.events[0]
+                .error_tokens
+                .iter()
+                .map(|t| t.raw.as_str())
+                .collect();
+            assert_eq!(
+                codes,
+                if real_error {
+                    vec!["0x80070005"]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(
+                summary.overview.outcome == "contradictoryEvidence",
+                real_error
+            );
+        }
+    }
+
+    #[test]
     fn session_response_redacts_sensitive_event_display_strings() {
         let mut session = EventLogAnalysisSession::new("test-session".to_string());
         let mut event = mdm_success_record(1);
@@ -2783,6 +2831,67 @@ mod tests {
             format!("Enrollment failed on {token} during setup.")
         );
         assert!(bounded.findings[1].summary.len() <= MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES);
+    }
+
+    #[test]
+    fn diagnosis_response_projection_keeps_decimal_ids_when_omitted_machine_is_numeric() {
+        let mut finding = projection_fixture_finding(0);
+        finding.summary = "Enrollment failed on 123 during setup.".into();
+        finding.evidence = (0..MAX_DIAGNOSIS_NESTED_ROWS)
+            .map(|offset| projection_fixture_evidence(1234 + offset as u64, None))
+            .collect();
+        finding
+            .evidence
+            .push(projection_fixture_evidence(9, Some("123")));
+        let bounded = bound_diagnosis_response(DiagnosisSummary {
+            findings: vec![finding],
+            ..DiagnosisSummary::default()
+        });
+        let retained = &bounded.findings[1];
+        assert_eq!(retained.evidence.len(), MAX_DIAGNOSIS_NESTED_ROWS);
+        let token =
+            cmtraceopen_parser::intune::apps::windows::common::redact_field_value("host", "123");
+        assert_eq!(
+            retained.summary,
+            format!("Enrollment failed on {token} during setup.")
+        );
+        let EvidenceRef::Event(event) = &retained.evidence[0] else {
+            panic!("expected retained event evidence");
+        };
+        assert_eq!(event.record_id_text.as_deref(), Some("1234"));
+    }
+
+    #[test]
+    fn diagnosis_response_projection_counts_summaries_over_the_redaction_limit() {
+        use cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES;
+
+        let mut session = EventLogAnalysisSession::new("test-session".into());
+        let mut event = mdm_success_record(1);
+        let lead = "Enrollment failed for jane.doe@example.invalid ";
+        event.message = format!(
+            "{lead}{}",
+            "x".repeat(MAX_REDACTION_TEXT_BYTES - lead.len())
+        );
+        event.event_data[0].value = "Failure".into();
+        session.append(vec![event], Vec::new()).unwrap();
+        session.finalize().unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+        assert_eq!(summary.events.len(), 1);
+        assert_eq!(summary.events[0].findings.len(), 1);
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(!serialized.contains("jane.doe"));
+        assert!(serialized.len() <= MAX_DIAGNOSIS_RESPONSE_BYTES);
+        let gap = summary
+            .coverage_gaps
+            .iter()
+            .find(|gap| gap.source == DIAGNOSIS_RESPONSE_PROJECTION_SOURCE)
+            .expect("both oversized finding summaries must be disclosed");
+        assert_eq!(gap.state, CoverageState::Capped);
+        assert!(
+            gap.detail.contains("compacted 2 oversized text fields"),
+            "{}",
+            gap.detail
+        );
     }
 
     #[test]

@@ -854,6 +854,38 @@ fn hresult_label_after_empty_session_id_still_provides_context() {
 }
 
 #[test]
+fn incomplete_xml_identity_preserves_an_error_introducer() {
+    for (message, expected) in [
+        ("<SessionId>-2147024891 ErrorCode=0x80070005", "0x80070005"),
+        ("<SessionId>HRESULT DEADBEEF", "DEADBEEF"),
+    ] {
+        let tokens = enrich_error_tokens(message);
+        let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+        assert_eq!(codes, [expected], "{message}");
+    }
+}
+
+#[test]
+fn quoted_field_cannot_open_a_wrapper_for_another_fields_url() {
+    use cmtraceopen_parser::error_db::lookup::contains_code_token;
+
+    assert!(contains_code_token(
+        "(see https://mdm.example)error:1355",
+        "1355"
+    ));
+    assert!(contains_code_token(
+        r#"(see "docs)" https://mdm.example)error:1355"#,
+        "1355"
+    ));
+    for message in [
+        r#"note="x" endpoint="https://mdm)edge.example:1355/""#,
+        r#"note="(" endpoint="https://mdm)edge.example:1355/""#,
+    ] {
+        assert!(!contains_code_token(message, "1355"), "{message}");
+    }
+}
+
+#[test]
 fn period_after_empty_session_id_ends_error_context() {
     let tokens = enrich_error_tokens("Operation failed for SessionId= . 12345");
     assert!(tokens.is_empty(), "{tokens:?}");

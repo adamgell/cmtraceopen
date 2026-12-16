@@ -432,6 +432,29 @@ fn xml_element_text_len(text: &str, element: &str) -> Option<usize> {
     }
 }
 
+fn identity_value_len(input: &str) -> Option<usize> {
+    static ASSIGNMENT_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?ix)\A[\t\x20]*(?:"[^"\r\n]*"|'[^'\r\n]*'|\{[+-]?[a-z0-9_-]+\}|[+-]?[a-z0-9_-]+)"#,
+        )
+        .expect("diagnosis identifier assignment value regex")
+    });
+    let value = ASSIGNMENT_VALUE_RE.find(input)?;
+    // An empty identity field can be followed by an unquoted error label.
+    let spelling = value.as_str().trim_start();
+    let starts_status_field =
+        status_field(spelling) && input[value.end()..].trim_start().starts_with([':', '=']);
+    if starts_status_field
+        || spelling.eq_ignore_ascii_case("errorcode")
+        || ERROR_CONTEXT_MARKERS
+            .iter()
+            .any(|label| spelling.eq_ignore_ascii_case(label))
+    {
+        return None;
+    }
+    Some(value.end())
+}
+
 fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
     static FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
         let spaced_names = CORRELATION_ID_NAMES
@@ -462,12 +485,6 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
         )
         .expect("diagnosis XML attribute regex")
     });
-    static ASSIGNMENT_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?ix)\A[\t\x20]*(?:"[^"\r\n]*"|'[^'\r\n]*'|\{[+-]?[a-z0-9_-]+\}|[+-]?[a-z0-9_-]+)"#,
-        )
-        .expect("diagnosis identifier assignment value regex")
-    });
     let mut ranges: Vec<Range<usize>> = Vec::new();
     for captures in FIELD_RE.captures_iter(message) {
         let field = captures.get(0).expect("field match");
@@ -488,22 +505,8 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
             .or_else(|| captures.name("delimited"))
         {
             if is_correlation_id_name(assignment.as_str()) {
-                if let Some(value) = ASSIGNMENT_VALUE_RE.find(&message[value_start..]) {
-                    // An empty assignment can be followed by an unquoted error label.
-                    let spelling = value.as_str().trim_start();
-                    let starts_status_field = status_field(spelling)
-                        && message[value_start + value.end()..]
-                            .trim_start()
-                            .starts_with([':', '=']);
-                    if starts_status_field
-                        || spelling.eq_ignore_ascii_case("errorcode")
-                        || ERROR_CONTEXT_MARKERS
-                            .iter()
-                            .any(|label| spelling.eq_ignore_ascii_case(label))
-                    {
-                        continue;
-                    }
-                    ranges.push(value_start..value_start + value.end());
+                if let Some(length) = identity_value_len(&message[value_start..]) {
+                    ranges.push(value_start..value_start + length);
                 }
             }
             continue;
@@ -534,9 +537,7 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
                     // Truncated markup can only claim its first value, leaving neighboring fields searchable.
                     let content = after_tag.trim_start();
                     let value = content.strip_prefix("<![CDATA[").unwrap_or(content);
-                    ASSIGNMENT_VALUE_RE
-                        .find(value)
-                        .map(|matched| after_tag.len() - value.len() + matched.end())
+                    identity_value_len(value).map(|length| after_tag.len() - value.len() + length)
                 });
             if let Some(length) = value_length {
                 ranges.push(value_start..value_start + length);
@@ -1053,9 +1054,19 @@ fn split_event_data_field(field: &str) -> Option<(&str, &str)> {
     field.split_once(['=', ':'])
 }
 
+/// Display one value in the native EventData fallback summary.
+pub fn event_data_summary_value(value: &str) -> Cow<'_, str> {
+    if value.chars().nth(80).is_none() {
+        return Cow::Borrowed(value);
+    }
+    let mut head: String = value.chars().take(77).collect();
+    head.push_str("...");
+    Cow::Owned(head)
+}
+
 fn blank_rendered_correlation_fields<'a>(
     message: &'a str,
-    fields: &BTreeMap<&str, Vec<&str>>,
+    fields: &BTreeMap<&str, Vec<Cow<'_, str>>>,
 ) -> Cow<'a, str> {
     if fields.is_empty() {
         return Cow::Borrowed(message);
@@ -1087,7 +1098,8 @@ fn blank_rendered_correlation_fields<'a>(
         let value = tail[separator + 1..].trim_start_matches([' ', '\t']);
         let end = values
             .iter()
-            .filter_map(|&known| {
+            .filter_map(|known| {
+                let known = known.trim();
                 let rest = value.strip_prefix(known)?.trim_start_matches([' ', '\t']);
                 (rest.is_empty() || rest.starts_with([';', '\r', '\n']))
                     .then_some(message.len() - value.len() + known.len())
@@ -1755,10 +1767,11 @@ fn adapt_event_entry_for_family(
         if let Some((name, value)) =
             split_event_data_field(value).filter(|(name, _)| is_correlation_id_name(name))
         {
-            correlation_fields
-                .entry(name.trim())
-                .or_default()
-                .push(value.trim());
+            let values = correlation_fields.entry(name.trim()).or_default();
+            values.push(Cow::Borrowed(value));
+            if let Cow::Owned(short) = event_data_summary_value(value) {
+                values.push(Cow::Owned(short));
+            }
             continue;
         }
         token_fields.push(value.as_str());
@@ -2267,6 +2280,9 @@ impl<'a> MachineReplacements<'a> {
 
 fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
     let mut redacted = redact_diagnostic_xml(value);
+    if redacted == crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER {
+        return redacted;
+    }
     for &(machine, replacement) in &machines.ordered {
         if !redacted.contains(machine) {
             continue;
@@ -2311,10 +2327,12 @@ fn redact_evidence(reference: &mut EvidenceRef, machines: &MachineReplacements<'
         EvidenceRef::Event(value) => {
             value.source = redact_identifier(&value.source, machines);
             value.provider = redact_identifier(&value.provider, machines);
-            value.record_id_text = value
-                .record_id_text
-                .as_deref()
-                .map(|value| redact_identifier(value, machines));
+            if let Some(text) = &mut value.record_id_text {
+                // Decimal record coordinates can contain a numeric hostname by coincidence.
+                if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                    *text = redact_identifier(text, machines);
+                }
+            }
             value.fallback_identity = value
                 .fallback_identity
                 .as_deref()

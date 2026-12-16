@@ -511,6 +511,32 @@ pub(crate) fn row_of(record: &EvtxRecord, mapped: &[String]) -> Vec<String> {
 /// record remains useful in memory while neither normalized fields nor provider
 /// XML can bypass the export boundary.
 pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
+    let event_data: Vec<_> = record
+        .event_data
+        .iter()
+        .map(|field| super::models::EvtxField {
+            name: redact_mapped_property(&field.name),
+            value: redact_labeled_value(mapped_property_label(&field.name), &field.value),
+        })
+        .collect();
+    let message = if !record.event_data.is_empty()
+        && record.message.len() <= MAX_REDACTION_TEXT_BYTES
+        && record
+            .event_data
+            .iter()
+            .take(5)
+            .all(|field| field.name.len() <= record.message.len())
+        && record.message == super::rendered::build_event_data_summary(&record.event_data)
+    {
+        let summary = super::rendered::build_event_data_summary(&event_data);
+        if export_text_fits_next_pass(&summary) {
+            summary
+        } else {
+            REDACTION_OVERSIZE_MARKER.to_owned()
+        }
+    } else {
+        redact_export_text(&record.message)
+    };
     // Construct the projection field-by-field rather than cloning `record` first. In particular,
     // `redact_raw_xml` must see the size cap before an unbounded provider payload is copied.
     EvtxRecord {
@@ -524,15 +550,8 @@ pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
         event_id: record.event_id,
         level: record.level,
         computer: redact_labeled_value("ComputerName", &record.computer),
-        message: redact_export_text(&record.message),
-        event_data: record
-            .event_data
-            .iter()
-            .map(|field| super::models::EvtxField {
-                name: redact_mapped_property(&field.name),
-                value: redact_labeled_value(mapped_property_label(&field.name), &field.value),
-            })
-            .collect(),
+        message,
+        event_data,
         raw_xml: redact_raw_xml(&record.raw_xml),
         source_label: redact_export_text(&record.source_label),
         origin_kind: record.origin_kind,
@@ -592,7 +611,7 @@ fn redact_labeled_value(label: &str, value: &str) -> String {
     if let Some(sensitive) = sensitive_xml_label(label) {
         return format!("[sensitive:{sensitive}]");
     }
-    let prefix = format!("{label}=");
+    let prefix = format!("{label}:");
     let redacted = redact_export_text(&format!("{prefix}{value}"));
     redacted
         .strip_prefix(&prefix)
@@ -1140,6 +1159,30 @@ pub fn export_records(records: &[EvtxRecord], format: ExportFormat) -> Result<St
 mod tests {
     use super::*;
     use crate::event_log::models::EvtxLevel;
+
+    #[test]
+    fn native_fallback_account_preserves_the_following_status() {
+        use crate::event_log::models::EvtxField;
+        let mut event = record("");
+        event.event_data = vec![
+            EvtxField {
+                name: "Account Name".into(),
+                value: "fixture-account".into(),
+            },
+            EvtxField {
+                name: "Status".into(),
+                value: "0x80070005".into(),
+            },
+        ];
+        event.message = crate::event_log::rendered::build_event_data_summary(&event.event_data);
+        let provider = record(&event.message);
+        let json = export_records(&[event, provider], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        assert!(rows[0].message.ends_with("; Status: 0x80070005"));
+        assert!(!rows[1].message.contains("0x80070005"));
+        assert!(!json.contains("fixture-account"));
+        assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+    }
 
     #[test]
     fn rendered_security_logon_fields_stay_redacted_across_export_formats() {
