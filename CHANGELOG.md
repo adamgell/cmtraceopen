@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **Yearless Syslog timestamps (#738)** Preserve the original month, day, and time in Log Explorer. Absolute-time filters and the Timeline require a known instant.
+- **DNS logging restoration (#731)**: Disable restores the five diagnostic settings saved before CMTrace Open enabled logging, including settings that were already enabled. Recovery survives restart, remains available after opening logs, and refuses automatic changes when the saved state is invalid or the server configuration conflicts. Logging configured outside the app has no Disable action.
 
 ## [1.6.3] - 2026-10-20
 
