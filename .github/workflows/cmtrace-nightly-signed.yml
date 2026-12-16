@@ -232,12 +232,6 @@ jobs:
         env:
           FULL_EXE_PATH: ${{ steps.stage_artifacts.outputs.full_exe_path }}
           LITE_EXE_PATH: ${{ steps.stage_artifacts.outputs.lite_exe_path }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          SIGNING_ENDPOINT: ${{ secrets.SIGNING_ENDPOINT }}
-          SIGNING_ACCOUNT_NAME: ${{ secrets.SIGNING_ACCOUNT_NAME }}
-          SIGNING_PROFILE_NAME: ${{ secrets.SIGNING_PROFILE_NAME }}
         run: |
           node .github/scripts/nightly-channel.mjs apply
 
@@ -293,6 +287,20 @@ jobs:
               "$.version=$env:MSI_VERSION" `
               "$.outputFileName=$($env:ASSET_PREFIX)_${{ matrix.artifact_suffix }}" `
               "$.platform=${{ matrix.artifact_suffix }}"
+
+      - name: Sign nightly MSI
+        uses: azure/trusted-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ secrets.SIGNING_PROFILE_NAME }}
+          files: ${{ github.workspace }}\release-artifacts\${{ env.ASSET_PREFIX }}_${{ matrix.artifact_suffix }}.msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
 
       - name: Verify MSI output and signature
         id: verify_msi
