@@ -1,4 +1,5 @@
 import { compareEntryTimes } from "../../lib/firewall-fields";
+import { getBaseName } from "../../lib/file-paths";
 import { FirewallCoverageNotice } from "./FirewallCoverageNotice";
 import {
   useRef,
@@ -458,27 +459,71 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     virtualizer.scrollToIndex(selectedEntryIndex, { align: "center" });
   }, [selectedEntryIndex, virtualizer]);
 
-  // ── Consume pending scroll target from deployment workspace ────────
   const pendingScrollTarget = useLogStore((s) => s.pendingScrollTarget);
+  const [scrollTargetStatus, setScrollTargetStatus] = useState<string | null>(null);
+  const scrollTargetFilterStatus = useFilterStore((state) => {
+    if (dataSource) return "ready";
+    if (state.isFiltering) return "pending";
+    const isCurrent = (input: typeof state.filteredInput) =>
+      input?.entries === entries && input.clauses === state.clauses;
+    if (state.filterError && isCurrent(state.filterErrorInput)) return "error";
+    if ((state.filteredIds || state.clauses.length > 0) && !isCurrent(state.filteredInput)) {
+      return "pending";
+    }
+    return "ready";
+  });
 
   useEffect(() => {
-    if (!pendingScrollTarget) return;
-    if (displayEntries.length === 0) return;
-    // Only consume if the loaded file matches the target
-    if (openFilePath !== pendingScrollTarget.filePath) return;
+    setScrollTargetStatus(null);
+  }, [activeSource, openFilePath, sourceOpenMode]);
 
-    const targetLine = pendingScrollTarget.lineNumber;
-    // Find the entry closest to the target line number
-    const targetEntry = displayEntries.find((e) => e.lineNumber >= targetLine)
-      ?? displayEntries[displayEntries.length - 1];
+  useEffect(() => {
+    if (dataSource || !pendingScrollTarget) return;
+    const store = useLogStore.getState();
+    if (store.pendingScrollTarget !== pendingScrollTarget) return;
 
-    if (targetEntry) {
-      selectEntry(targetEntry.id);
+    const { filePath, lineNumber } = pendingScrollTarget;
+    const location = `Line ${lineNumber} in ${getBaseName(filePath)}`;
+    if (pendingScrollTarget.entries !== store.entries || pendingScrollTarget.entries !== entries) {
+      store.setPendingScrollTarget(null);
+      setScrollTargetStatus(`${location} was skipped because the source changed.`);
+      return;
+    }
+    if (store.isLoading) {
+      store.setPendingScrollTarget(null);
+      setScrollTargetStatus("The source is still loading. Try again when it finishes.");
+      return;
+    }
+    if (scrollTargetFilterStatus === "pending") {
+      setScrollTargetStatus(null);
+      return;
     }
 
-    // Clear the pending target
-    useLogStore.getState().setPendingScrollTarget(null);
-  }, [pendingScrollTarget, displayEntries, openFilePath, selectEntry]);
+    store.setPendingScrollTarget(null);
+    if (scrollTargetFilterStatus === "error") {
+      setScrollTargetStatus("The current filter could not be applied. Clear it or try again.");
+      return;
+    }
+
+    const matches = (entry: (typeof entries)[number]) =>
+      entry.filePath === filePath && entry.lineNumber === lineNumber;
+    const targetIndex = displayEntries.findIndex(matches);
+    if (targetIndex === -1) {
+      const sourceEntries = sourceOpenMode === "merged" ? mergedTabState?.mergedEntries ?? entries : entries;
+      setScrollTargetStatus(sourceEntries.some(matches)
+        ? `${location} is hidden by the current view.`
+        : `${location} is not in the current source.`);
+      return;
+    }
+
+    setScrollTargetStatus(null);
+    const targetId = displayEntries[targetIndex].id;
+    if (targetId === selectedId) {
+      virtualizer.scrollToIndex(targetIndex, { align: "center" });
+    } else {
+      selectEntry(targetId);
+    }
+  }, [dataSource, pendingScrollTarget, scrollTargetFilterStatus, displayEntries, entries, sourceOpenMode, mergedTabState, selectedId, selectEntry, virtualizer]);
 
   useLayoutEffect(() => {
     updateScrollbarWidth();
@@ -729,6 +774,9 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
   const activeRowDomId = activeRowMounted
     ? `log-list-row-${displayEntries[selectedEntryIndex].id}`
     : undefined;
+  const navigationStatus = !dataSource && pendingScrollTarget && scrollTargetFilterStatus === "pending"
+    ? "Filters are applying before navigating to the requested line."
+    : scrollTargetStatus;
 
   return (
     <div
@@ -802,6 +850,17 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
         </Button>
       </div>
 
+      {navigationStatus && (
+        <div role="status" aria-label="Go to log line" style={{
+          padding: "4px 8px",
+          backgroundColor: tokens.colorNeutralBackground2,
+          color: tokens.colorNeutralForeground2,
+          fontSize: 12,
+          flexShrink: 0,
+        }}>
+          {navigationStatus}
+        </div>
+      )}
       <FirewallCoverageNotice />
       {/* Column header with resize handles and drag-to-reorder */}
       <div
