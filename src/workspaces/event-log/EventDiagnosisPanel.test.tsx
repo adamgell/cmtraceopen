@@ -322,7 +322,10 @@ describe("EventDiagnosisPanel", () => {
     expandDiagnosis();
     expect(screen.getByText("711 actionable findings omitted.")).toBeTruthy();
     expect(screen.getByText("4227 coverage gaps omitted.")).toBeTruthy();
-    expect(screen.getByText("848 correlations omitted.")).toBeTruthy();
+    expect(screen.queryByText(/correlations? omitted/i)).toBeNull();
+    expect(
+      screen.getByText("Correlation evidence: event-1 activityId=activity-1"),
+    ).toBeTruthy();
     expect(
       screen.getByText("206 error-token event details omitted."),
     ).toBeTruthy();

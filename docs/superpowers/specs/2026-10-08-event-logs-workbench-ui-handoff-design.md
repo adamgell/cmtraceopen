@@ -556,20 +556,20 @@ Each subsection gives the mockup reference, the structure, the data source and t
   - `EvtxCorrelationLanes.tsx` *(new, shared with the dock)*;
   - `evtx-correlation-chains.ts` *(new, pure)*.
 - **Chain model** (`evtx-correlation-chains.ts`) **[Decided, Q-4]**:
-  - Input: `TimelineCorrelationEdge[]`, which carries `strength` `exact | candidate | ambiguous`, plus `key`, `evidence` and `coverage` **[Verified]**. Also `DiagnosisCorrelationEdge[]`, with `basis` `exactIdentifier | candidateIdentifier | timestampOnly` and `status` `exact | candidate | ambiguous | coverageBlocked | notCausal` **[Verified]**.
-  - **Chain** = a connected component over `exact` and `candidate` edges. Chain strength = the weakest edge in the component, so a single candidate edge makes the whole chain Candidate.
-  - `ambiguous` edges never merge components. They are listed as single "Ambiguous" items.
-  - `coverageBlocked` relations are listed as "Coverage blocked" items, with `PlugDisconnected16Regular`.
-  - `timestampOnly` / `notCausal` relations populate "Nearby, not linked" only (D7).
+  - `TimelineCorrelationEdge[]` is the sole relationship input. Each edge carries typed strength (`exact | candidate | ambiguous`), key, evidence and coverage. All UI correlation counts come from the chain model.
+  - **Chain** = a connected component over linkable Exact and Candidate relations. Chain strength = the weakest relation in the component, so a single Candidate relation makes the whole chain Candidate.
+  - An Ambiguous edge stays Ambiguous when it carries a gap. Exact and Candidate edges with gaps are Coverage blocked and use `PlugDisconnected16Regular`.
+  - Ambiguous and Coverage blocked relations never merge components. Relations with the same label and identical member sets form one row.
+  - "Nearby, not linked" uses separate context evidence when available (D7).
   - Ordering: Exact chains, then Candidate, then Ambiguous, then Coverage blocked. Within each group, by member count descending, then earliest timestamp.
   - Render cap: 100 chain rows, with "Showing the first 100 of {n}; {m} omitted." This follows the existing `UNPLACED_PREVIEW_LIMIT` pattern **[Verified]**.
-  - If `totalEdges` exceeds the edges available in the preview, show the existing copy "Correlation details are paged and bounded" and the omitted count (Q-10).
+  - If `totalEdges` exceeds the edges available in the preview, show "Correlation details are paged and bounded" and identify the omitted count as edges (Q-10).
 - **Left list:**
   - 250 px, bg2, right `colorNeutralStroke2`;
   - eyebrow "CHAINS · STRONGEST FIRST";
   - rows (padding `8px 12px`, gap 3, bottom `colorNeutralStroke2`): strength badge (*f* − 4, 700 weight, radius 8, padding `1px 6px`), "{n} entries" right-aligned, the title (*f* − 1, 600 weight, D19), and the span "HH:mm:ss–HH:mm:ss" (numeric, *f* − 3);
   - selected row uses the selection triplet;
-  - a collapsed disclosure, "Nearby, not linked ({n})", appears below the chains;
+  - when separate context evidence is available (D7), a collapsed disclosure, "Nearby, not linked ({n})", appears below the chains;
   - a final **"Not placed ({u})"** row appears when the analysis session has unplaced items. It reads "Text-log lines without timestamps are listed, never guessed onto the timeline." at *f* − 3, fg2. Selecting it replaces the detail area with the **unplaced list** (§8.11a).
 - **Detail header:**
   - title (*f* + 1, 600 weight) and strength badge;
@@ -921,8 +921,8 @@ This applies to all workspaces (Q-7).
 | Text logs being correlated, line counts | Analysis session `logItems` and source labels | Exists. Source labels per file are **[Unverified]**. |
 | Histogram, hourly charts, heat map | `visibleRecords` → pure modules | New |
 | Group summaries | `visibleRecords` → `buildGroupSummaries` | New |
-| Links count per row | Timeline edges indexed by origin id | New index. Origin id format via `timelineOriginId` **[Verified]**. |
-| Chains, strengths, evidence | `TimelineCorrelationEdge`, `DiagnosisCorrelationEdge` | Exists; chaining is new |
+| Links count per row | The chain model's reduced linking pairs indexed by origin id | Origin id format via `timelineOriginId` **[Verified]**. |
+| Chains, strengths, evidence, correlation counts | Chain model built from `TimelineCorrelationEdge` | Diagnosis correlations are a bounded, redacted evidence projection. |
 | Findings, overview | `DiagnosisSummary.findings`, `.overview` | Exists |
 | "Same ID" sparkline and first seen | `records` filtered by (provider, eventId) | New, trivial |
 | Dock ±75 s items | Analysis timeline pages | Client-side window locator in v1. A backend windowed query is a follow-up issue (Q-10). |

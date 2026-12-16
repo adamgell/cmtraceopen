@@ -1100,16 +1100,19 @@ fn projection_detail(
     totals: [usize; 5],
     stats: &DiagnosisDisplayProjectionStats,
 ) -> String {
+    let correlation_notice = if summary.correlations.len() < totals[3] {
+        " Some correlations were omitted."
+    } else {
+        ""
+    };
     format!(
-        "Bounded diagnosis response omitted {} of {} findings, {} of {} evidence references, {} of {} coverage gaps, {} of {} correlations, and {} of {} diagnosed events; compacted {} oversized text fields and omitted {} nested detail rows. The serialized response is limited to {} bytes.",
+        "Bounded diagnosis response omitted {} of {} findings, {} of {} evidence references, {} of {} coverage gaps, and {} of {} diagnosed events.{correlation_notice} It compacted {} oversized text fields and omitted {} nested detail rows. The serialized response is limited to {} bytes.",
         totals[0].saturating_sub(summary.findings.len()),
         totals[0],
         totals[1].saturating_sub(summary.evidence.len()),
         totals[1],
         totals[2].saturating_sub(summary.coverage_gaps.len()),
         totals[2],
-        totals[3].saturating_sub(summary.correlations.len()),
-        totals[3],
         totals[4].saturating_sub(summary.events.len()),
         totals[4],
         stats.compacted_text_fields,
@@ -2587,6 +2590,41 @@ mod tests {
         assert!(validate_analysis_chunk(&[false_projection], &[])
             .unwrap_err()
             .contains("must exceed the retained record size"));
+    }
+
+    #[test]
+    fn bounded_response_discloses_only_truncated_correlations_without_counts() {
+        for (shared, total, omitted) in [(15, 105, true), (14, 91, false)] {
+            let mut records: Vec<_> = (1..=101).map(mdm_success_record).collect();
+            for record in &mut records[..shared] {
+                record.activity_id = Some("{00000001-0000-0000-0000-000000000000}".into());
+            }
+            let summary = finalized_session(records)
+                .diagnosis_snapshot()
+                .unwrap()
+                .summarize(Vec::new());
+            assert_eq!(summary.overview.correlation_count, total);
+            assert_eq!(
+                summary.correlations.len(),
+                total.min(MAX_DIAGNOSIS_RESPONSE_ROWS)
+            );
+            let detail = &summary
+                .coverage_gaps
+                .iter()
+                .find(|gap| gap.source == DIAGNOSIS_RESPONSE_PROJECTION_SOURCE)
+                .expect("diagnosed events exceed the response limit")
+                .detail;
+            assert!(detail.contains("1 of 101 diagnosed events"), "{detail}");
+            assert!(
+                !detail.contains(&format!("of {total} correlations")),
+                "{detail}"
+            );
+            assert_eq!(
+                detail.contains("Some correlations were omitted."),
+                omitted,
+                "{detail}"
+            );
+        }
     }
 
     #[test]
