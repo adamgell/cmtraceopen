@@ -446,11 +446,13 @@ describe("dedicated download-metrics workflow", () => {
       'git -C "${worktree}" rm -rf --ignore-unmatch .',
     );
     expect(workflow).toContain('git -C "${worktree}" add -- snapshots reports');
-    expect(workflow).toContain(
-      'git -C "${worktree}" push origin HEAD:download-metrics',
-    );
-    expect(workflow).not.toMatch(/git push[^\n]*\bmain\b/);
-    expect(workflow.match(/push origin/g)).toHaveLength(1);
+    const pushes = workflow
+      .split(/\r?\n/)
+      .filter((line) => /\bgit\b.*\bpush\b/.test(line))
+      .map((line) => line.trim());
+    expect(pushes).toEqual([
+      `git -C "\${worktree}" -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:download-metrics`,
+    ]);
 
     // The worktree must stay outside the repository: safeOutputDirectory now
     // rejects any output at or below the repository root, so siting it under

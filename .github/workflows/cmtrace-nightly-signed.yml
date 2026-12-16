@@ -32,6 +32,8 @@ jobs:
       run_url: ${{ steps.meta.outputs.run_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve nightly metadata
         id: meta
@@ -89,6 +91,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -472,6 +475,8 @@ jobs:
       DISPLAY_VERSION: ${{ needs.metadata.outputs.display_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Import Apple Developer Certificate
         env:
@@ -637,6 +642,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Download signed nightly artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -644,15 +650,12 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Publish mutable nightly prerelease
+      - name: Generate nightly updater manifest
         shell: bash
         env:
-          BASE_VERSION: ${{ needs.metadata.outputs.base_version }}
           ASSET_PREFIX: ${{ needs.metadata.outputs.asset_prefix }}
           BUILD_ID: ${{ needs.metadata.outputs.build_id }}
           DISPLAY_VERSION: ${{ needs.metadata.outputs.display_version }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TITLE: ${{ needs.metadata.outputs.release_title }}
           RUN_URL: ${{ needs.metadata.outputs.run_url }}
           TAG_NAME: ${{ env.NIGHTLY_TAG }}
         run: |
@@ -666,11 +669,24 @@ jobs:
 
           node .github/scripts/nightly-channel.mjs manifest
 
+      - name: Publish mutable nightly prerelease
+        shell: bash
+        env:
+          BASE_VERSION: ${{ needs.metadata.outputs.base_version }}
+          BUILD_ID: ${{ needs.metadata.outputs.build_id }}
+          DISPLAY_VERSION: ${{ needs.metadata.outputs.display_version }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TITLE: ${{ needs.metadata.outputs.release_title }}
+          RUN_URL: ${{ needs.metadata.outputs.run_url }}
+          TAG_NAME: ${{ env.NIGHTLY_TAG }}
+        run: |
+          set -euo pipefail
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch --tags --force
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --tags --force
           git tag -f "$TAG_NAME" "$GITHUB_SHA"
-          git push --force origin "refs/tags/$TAG_NAME"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push --force origin "refs/tags/$TAG_NAME"
 
           cat > release-notes.md <<EOF
           Nightly build status and downloads: https://adamgell.com/cmtraceopen/
