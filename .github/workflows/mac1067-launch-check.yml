@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build: [finder]
+        build: [v1.6.4, finder]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -24,10 +24,15 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          gh api repos/adamgell/cmtraceopen/actions/artifacts/17054425611/zip > build.zip
-          echo '7a6f2a1ce2509514d9a8df324fd57008e023241d7a507d502ff87424f0283f38  build.zip' | shasum -a 256 -c -
-          unzip -q build.zip -d build
-          cp "$(find build -name '*.dmg' -type f -print -quit)" app.dmg
+          if [[ $BUILD == finder ]]; then
+            gh api repos/adamgell/cmtraceopen/actions/artifacts/17062115039/zip > build.zip
+            echo '48a552012ff6c2904c2ea6eb5f03abf1f9fe123549b8642b68f8eda8beee47dc  build.zip' | shasum -a 256 -c -
+            unzip -q build.zip -d build
+            cp "$(find build -name '*.dmg' -type f -print -quit)" app.dmg
+          else
+            gh release download v1.6.4 -R adamgell/cmtraceopen -p '*.dmg' -O app.dmg
+            echo '5f7b5c07b3959bc93ae64add792ef5a654862c955853f14aa83f5bdef9d8ff4b  app.dmg' | shasum -a 256 -c -
+          fi
           hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/mounted" app.dmg
           ditto "$RUNNER_TEMP/mounted/CMTrace Open.app" "$RUNNER_TEMP/CMTrace Open.app"
           hdiutil detach "$RUNNER_TEMP/mounted"
@@ -49,15 +54,10 @@ jobs:
           request.recognitionLevel = .accurate
           try VNImageRequestHandler(url: URL(fileURLWithPath: CommandLine.arguments[1])).perform([request])
           let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ").lowercased()
-          for item in request.results ?? [] {
-              if let line = item.topCandidates(1).first?.string,
-                 line.range(of: "eporting|esults|nstallation|ailed|ctivitytracer|ppinstaller|ntunemdm|09:10:|[0-9] (entries|lines|rows)|deferred|ign-in requested|reporting|ailed", options: [.regularExpression, .caseInsensitive]) != nil {
-                  print("Row cue:", line.prefix(85))
-              }
-          }
-          let matched = CommandLine.arguments.dropFirst(2).filter { text.contains($0.lowercased()) }
-          print("Recognized fixture text:", matched, "text regions:", request.results?.count ?? 0)
-          exit(matched.isEmpty ? 1 : 0)
+          let matched = CommandLine.arguments.dropFirst(3).filter { text.contains($0.lowercased()) }
+          let expected = Int(CommandLine.arguments[2])!
+          print("Recognized", matched.count, "of", CommandLine.arguments.count - 3, "row cues. Text regions:", request.results?.count ?? 0)
+          exit(matched.count >= expected ? 0 : 1)
           SWIFT
           swiftc "$RUNNER_TEMP/read.swift" -o "$RUNNER_TEMP/read"
           logdir="$HOME/Library/Logs/com.cmtrace.open"
@@ -84,13 +84,23 @@ jobs:
             echo "$BUILD $phase watcher=$observed visible=$visible pid=$pid"
             [[ "$pid" =~ ^[0-9]+$ ]] || return 1
             if [[ "$phase" == cold ]]; then first_pid=$pid; else [[ "$first_pid" == "$pid" ]] || return 1; fi
-            [[ $observed == yes && $visible == yes ]]
+            if [[ $BUILD == finder ]]; then
+              [[ $observed == yes && $visible == yes ]]
+            else
+              [[ $observed == no && $visible == no ]]
+            fi
           }
           failed=0
-          check "$cold" cold 'Reporting results' 'Installation failed' || failed=1
-          check "$warm" warm 'Sync deferred' 'Sign-in requested' 'Company Portal version' || failed=1
-          cp "$cold" "$RUNNER_TEMP/second.log"
-          check "$RUNNER_TEMP/second.log" repeat 'Reporting results' 'Installation failed' || failed=1
+          check "$cold" cold 3 'Reporting res' 'Installation fai' '09:10:11' '09:10:12' || failed=1
+          check "$warm" warm 1 'Sync deferred' 'Sign-in requested' 'Company Portal version' || failed=1
+          if [[ $BUILD == finder ]]; then
+            # Keep native log content on the ephemeral runner. Check visible times only.
+            native="$RUNNER_TEMP/install.log"
+            head -n 6 /var/log/install.log > "$native"
+            times=$(grep -Eo '[0-9]{2}:[0-9]{2}:[0-9]{2}' "$native" | sort -u)
+            [[ -n "$times" ]]
+            check "$native" native 1 $times || failed=1
+          fi
           test -d "$logdir"
           grep -RhE 'Tail watcher started|panic:|event=packaged_provider' "$logdir" | head -20 || true
           exit "$failed"
