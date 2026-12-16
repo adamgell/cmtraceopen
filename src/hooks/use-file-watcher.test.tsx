@@ -1625,6 +1625,16 @@ describe("merged tab live tailing", () => {
     expect(useLogStore.getState().diffState).toBe(snapshot);
     expect(useLogStore.getState().selectedId).toBe(selectedId);
     expect(getSelectedLogEntry(useLogStore.getState())).toBe(snapshot.entriesA[0]);
+
+    act(() => {
+      useLogStore.getState().setFindQuery("replacement");
+      useLogStore.getState().recomputeFindMatches();
+    });
+    expect(useLogStore.getState().findMatchIds).toEqual([]);
+    expect(getSelectedLogEntry(useLogStore.getState())).toBe(snapshot.entriesA[0]);
+
+    act(() => useLogStore.getState().closeDiff());
+    expect(getSelectedLogEntry(useLogStore.getState())?.message).toBe("replacement");
   });
 
   it("stops the retained tails when another source replaces the compared view", async () => {

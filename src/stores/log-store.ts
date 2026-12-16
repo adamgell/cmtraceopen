@@ -852,12 +852,14 @@ function recomputeAndSetMatches(): void {
     }
   }
 
+  const comparison = state.sourceOpenMode === "diff" ? state.diffState : null;
+  const entries = comparison ? comparison.entriesA.concat(comparison.entriesB) : state.entries;
   const matchIds = computeFindMatches(
-    state.entries,
+    entries,
     query,
     state.findCaseSensitive,
     state.findUseRegex,
-    state.activeColumns
+    comparison ? ["dateTime", "component"] : state.activeColumns
   );
 
   // Try to keep current position near the previously selected entry
@@ -869,9 +871,9 @@ function recomputeAndSetMatches(): void {
         newIndex = idx;
       } else {
         // Find the nearest match after the current selection by entry order
-        const selectedEntryIdx = state.entries.findIndex((e) => e.id === state.selectedId);
+        const selectedEntryIdx = entries.findIndex((e) => e.id === state.selectedId);
         if (selectedEntryIdx >= 0) {
-          const entryIdToIndex = new Map(state.entries.map((e, i) => [e.id, i]));
+          const entryIdToIndex = new Map(entries.map((e, i) => [e.id, i]));
           let candidateIndex = -1;
           for (let i = 0; i < matchIds.length; i++) {
             const matchEntryIdx = entryIdToIndex.get(matchIds[i]);
@@ -1846,9 +1848,11 @@ export const useLogStore = create<LogState>((set, get) => ({
       sourceOpenMode: "diff" as SourceOpenMode,
       selectedId: null,
     });
+    recomputeAndSetMatches();
   },
 
   closeDiff: () => {
+    const wasComparing = get().sourceOpenMode === "diff";
     set((state) => ({
       diffState: null,
       // A tab switch may already have selected a different view.
@@ -1858,6 +1862,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       preDiffSourceOpenMode: null,
       selectedId: state.sourceOpenMode === "diff" ? null : state.selectedId,
     }));
+    if (wasComparing) recomputeAndSetMatches();
   },
 
   setDiffDisplayMode: (mode) => {
