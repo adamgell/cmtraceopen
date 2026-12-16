@@ -1189,6 +1189,7 @@ export async function loadPathAsLogSource(
   useLogStore.getState().setFolderLoadProgress(null);
   const loadOptions: LoadLogSourceOptions = {
     selectedFilePath: options.selectedFilePath ?? null,
+    preserveViewerOnFailure: options.preserveViewerOnFailure,
   };
 
   const primarySource = await resolveSourceForPath(
@@ -1250,6 +1251,10 @@ export async function loadLogSource(
       if (!isCurrentTabSwitch(loadGeneration)) {
         return null;
       }
+      if (!preserveViewer) {
+        await stopCurrentTailIfNeeded(result.filePath, state);
+        if (!isCurrentTabSwitch(loadGeneration)) return null;
+      }
 
       const applied = await applyParseResultToStore(
         source,
@@ -1262,10 +1267,6 @@ export async function loadLogSource(
       }
       state.setSourceEntries([]);
       state.setBundleMetadata(null);
-      if (!preserveViewer) {
-        await stopCurrentTailIfNeeded(result.filePath, state);
-        if (!isCurrentTabSwitch(loadGeneration)) return null;
-      }
 
       return {
         source,
@@ -1339,6 +1340,8 @@ export async function loadLogSource(
       if (!isCurrentTabSwitch(loadGeneration)) {
         return null;
       }
+      await stopCurrentTailIfNeeded(result.filePath, state);
+      if (!isCurrentTabSwitch(loadGeneration)) return null;
 
       const applied = await applyParseResultToStore(
         source,
@@ -1351,8 +1354,6 @@ export async function loadLogSource(
       }
       state.setSourceEntries([]);
       state.setBundleMetadata(null);
-      await stopCurrentTailIfNeeded(result.filePath, state);
-      if (!isCurrentTabSwitch(loadGeneration)) return null;
 
       return {
         source,

@@ -382,9 +382,13 @@ function analysisEntryInput(displayEntry: LogEntry): {
   serializedBytes: number;
 } {
   let entry = displayEntry;
-  if (displayEntry.sourceRecordId !== undefined) {
-    const { sourceRecordId, mergeTimestamp: _mergeTimestamp, ...sourceEntry } = displayEntry;
-    entry = { ...sourceEntry, id: sourceRecordId };
+  if (displayEntry.sourceRecordId !== undefined || displayEntry.retiredSource !== undefined) {
+    const { sourceRecordId, mergeTimestamp: _mergeTimestamp, retiredSource, ...sourceEntry } = displayEntry;
+    entry = {
+      ...sourceEntry,
+      id: sourceRecordId ?? sourceEntry.id,
+      filePath: retiredSource?.path ?? sourceEntry.filePath,
+    };
   }
 
   const originalSerializedBytes = entrySerializedBytes(entry);

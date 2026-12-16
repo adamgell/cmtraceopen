@@ -234,6 +234,7 @@ describe("switchToTab", () => {
     setCachedTabSnapshot(fileA, snapshot);
     setCachedTabSnapshot(fileB, snapshotFor(fileB, "CIAgent line"));
     useLogStore.setState({ ...snapshot, openFilePath: fileA, activeSource: folderSource });
+    useLogStore.getState().beginOrdinaryWatches(new Map([[fileA, 1]]));
     useLogStore.getState().createDiff(
       { filePath: fileA, label: "AppEnforce.log" },
       { filePath: fileB, label: "CIAgent.log" },
@@ -250,6 +251,7 @@ describe("switchToTab", () => {
     expect(commands.openLogFile).toHaveBeenCalledWith(failedPath);
     expect(useLogStore.getState().diffState).toBe(comparison);
     expect(useLogStore.getState().openFilePath).toBe(fileA);
+    expect(useLogStore.getState().ordinaryWatchEpochs.get(fileA)).toBe(1);
     expect(commands.stopTail).not.toHaveBeenCalled();
   });
 
@@ -959,6 +961,76 @@ describe("source loading progress ownership", () => {
       source: folderSource,
       entries: sourceEntries,
       bundleMetadata: null,
+    });
+  });
+
+  it.each(["file", "known"] as const)("activation preserves the successful %s open result", async (kind) => {
+    const previousPath = sourceEntries[0].path;
+    const targetPath = "C:/Windows/CCM/Logs/CIAgent.log";
+    const known = {
+      kind: "known",
+      sourceId: "known-target",
+      defaultPath: targetPath,
+      pathKind: "file",
+    } as const;
+    const target: LogSource = kind === "known" ? known : { kind: "file", path: targetPath };
+    useLogStore.setState({ knownSources: [{
+      id: known.sourceId,
+      label: "Known target",
+      description: "Test source",
+      platform: "windows",
+      sourceKind: "known",
+      source: known,
+      filePatterns: ["*.log"],
+    }] });
+    commands.openLogSourceFile.mockResolvedValueOnce({ ...parseResult, filePath: previousPath });
+    await loadLogSource({ kind: "file", path: previousPath });
+    useLogStore.getState().beginOrdinaryWatches(new Map([[previousPath, 1]]));
+
+    const previousStop = deferred<void>();
+    commands.stopTail.mockReturnValueOnce(previousStop.promise);
+    commands.openLogSourceFile.mockResolvedValueOnce({ ...parseResult, filePath: targetPath });
+    const opening = loadLogSource(target);
+    try {
+      await vi.waitFor(() => expect(commands.stopTail).toHaveBeenCalledWith(previousPath, 1));
+      const { openTabs, activeTabIndex } = useUiStore.getState();
+      const activeTab = openTabs[activeTabIndex];
+      if (activeTab?.filePath === targetPath) {
+        // Run the public tab switch that AppShell invokes after activation.
+        await switchToTab(activeTab.filePath, activeTab.sourceContext);
+      }
+    } finally {
+      previousStop.resolve();
+    }
+
+    await expect(opening).resolves.toMatchObject({ selectedFilePath: targetPath });
+    expect(useLogStore.getState().openFilePath).toBe(targetPath);
+  });
+
+  it("failed path open preserves the current viewer when requested", async () => {
+    const currentPath = sourceEntries[0].path;
+    const currentSource: LogSource = { kind: "file", path: currentPath };
+    commands.openLogSourceFile.mockResolvedValueOnce({
+      ...parseResult,
+      filePath: currentPath,
+      entries: [makeEntry(1, currentPath, "AppEnforce line")],
+      totalLines: 1,
+    });
+    await loadLogSource(currentSource);
+    const { entries, sourceStatus } = useLogStore.getState();
+    commands.openLogSourceFile.mockRejectedValueOnce(new Error("missing file"));
+
+    await expect(loadPathAsLogSource("C:/Windows/CCM/Logs/Missing.log", {
+      fallbackToFolder: false,
+      preserveViewerOnFailure: true,
+    })).rejects.toThrow("missing file");
+
+    expect(useLogStore.getState()).toMatchObject({
+      openFilePath: currentPath,
+      activeSource: currentSource,
+      entries,
+      sourceStatus,
+      isLoading: false,
     });
   });
 

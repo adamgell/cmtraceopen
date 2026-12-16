@@ -1080,6 +1080,11 @@ fn open_no_follow_components(path: &Path) -> Result<File, VerifiedFileOpenFailur
     let file = options
         .open(path)
         .map_err(|error| VerifiedFileOpenFailure::from_io("open verified file", error))?;
+    verify_windows_opened_file(path, file)
+}
+
+#[cfg(target_os = "windows")]
+fn verify_windows_opened_file(path: &Path, file: File) -> Result<File, VerifiedFileOpenFailure> {
     let opened_path = crate::fs_identity::windows_final_path(&file)
         .map_err(|error| VerifiedFileOpenFailure::from_io("resolve opened file handle", error))?;
     if !opened_path_matches_expected_for_platform(path, &opened_path, true) {
@@ -1308,6 +1313,25 @@ mod tests {
             Path::new(r"\\?\C:\Windows\System32\config\SAM"),
             true
         ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_opened_file_must_match_the_approved_path() {
+        let root = tempfile::tempdir().expect("create fixture directory");
+        let approved = root.path().join("approved.log");
+        let other = root.path().join("other.log");
+        fs::write(&approved, []).expect("create approved fixture");
+        fs::write(&other, []).expect("create other fixture");
+        let approved = fs::canonicalize(approved).expect("canonical approved path");
+
+        let approved_handle = OpenOptions::new().read(true).open(&approved).unwrap();
+        assert!(verify_windows_opened_file(&approved, approved_handle).is_ok());
+
+        let other_handle = OpenOptions::new().read(true).open(&other).unwrap();
+        let failure = verify_windows_opened_file(&approved, other_handle)
+            .expect_err("a handle for a different file cannot be returned to the reader");
+        assert_eq!(failure.kind, DiscoveryPathFailureKind::ReparseRejected);
     }
 
     #[test]

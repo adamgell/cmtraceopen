@@ -266,6 +266,99 @@ fn assert_verified_rollover_preserves_retired_tail(poll_before_rollover: bool) {
 }
 
 #[test]
+fn verified_rollover_keeps_buffered_line_when_suffix_decode_fails() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("A.log");
+    let retired = dir.path().join("explicit-archive.lo_");
+    let staged = dir.path().join("incoming.tmp");
+    let lines: Vec<_> = CORPUS.lines().collect();
+    write_line(&active, lines[0]);
+    write_line(&staged, lines[2]);
+
+    let mut reader = TailReader::new(active.clone(), 0, ResolvedParser::plain_text(), 0, 1);
+    reader.seed_file_identity(Some(identity(&active)));
+    assert_eq!(
+        reader.read_new_entries().unwrap().entries[0].message,
+        lines[0]
+    );
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&active)
+        .unwrap()
+        .write_all(lines[1].as_bytes())
+        .unwrap();
+    assert!(reader.read_new_entries().unwrap().entries.is_empty());
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&active)
+        .unwrap()
+        .write_all(&[0xFF])
+        .unwrap();
+    fs::rename(&active, &retired).unwrap();
+    fs::rename(&staged, &active).unwrap();
+
+    let reset = reader.read_new_entries().unwrap();
+    assert!(reset.reset);
+    assert_eq!(reset.entries[0].message, lines[2]);
+    assert_eq!(reset.entries[0].line_number, 1);
+    let final_batch = reset
+        .retired_final_batch
+        .expect("verified retired final batch");
+    assert!(final_batch.read_incomplete);
+    assert_eq!(final_batch.batch.entries.len(), 1);
+    assert_eq!(final_batch.batch.entries[0].message, lines[1]);
+    assert_eq!(final_batch.batch.entries[0].line_number, 2);
+    assert_eq!(final_batch.batch.observed_through_line, Some(2));
+}
+
+#[test]
+fn verified_rollover_counts_the_ime_eof_record_as_a_physical_line() {
+    use std::io::Write;
+
+    let corpus =
+        include_str!("../../../tests/corpus/timeline/scenario_win32app_failure/AgentExecutor.log");
+    let lines: Vec<_> = corpus.lines().take(3).collect();
+    for terminator in ["", "\n"] {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("AgentExecutor.log");
+        let retired = dir.path().join("AgentExecutor.lo_");
+        let staged = dir.path().join("incoming.tmp");
+        write_line(&active, lines[0]);
+        write_line(&staged, lines[2]);
+
+        let mut reader = TailReader::new(active.clone(), 0, ResolvedParser::ime(), 0, 1);
+        reader.seed_file_identity(Some(identity(&active)));
+        let initial = reader.read_new_entries().unwrap();
+        assert_eq!(initial.entries.len(), 1);
+        assert_eq!(initial.observed_through_line, Some(1));
+
+        let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+        write!(file, "{}{terminator}", lines[1]).unwrap();
+        drop(file);
+        fs::rename(&active, &retired).unwrap();
+        fs::rename(&staged, &active).unwrap();
+
+        let reset = reader.read_new_entries().unwrap();
+        assert!(reset.reset);
+        assert_eq!(reset.entries[0].line_number, 1);
+        let final_batch = reset
+            .retired_final_batch
+            .expect("verified retired final batch");
+        assert!(!final_batch.read_incomplete);
+        assert_eq!(final_batch.batch.entries.len(), 1);
+        assert_eq!(final_batch.batch.entries[0].line_number, 2);
+        assert_eq!(
+            final_batch.batch.observed_through_line,
+            Some(2),
+            "terminator={terminator:?}"
+        );
+    }
+}
+
+#[test]
 fn ordinary_watcher_truncation_has_no_retired_source() {
     let dir = tempfile::tempdir().unwrap();
     let active = dir.path().join("A.log");

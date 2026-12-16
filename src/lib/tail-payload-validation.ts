@@ -374,6 +374,7 @@ export function parseTailPayload(value: unknown): TailPayload | null {
     (value.sourceIdentity !== undefined && !isFileIdentityToken(value.sourceIdentity)) ||
     (value.replacedIdentity !== undefined &&
       (!value.reset || !isFileIdentityToken(value.replacedIdentity) ||
+        value.sourceIdentity === undefined ||
         value.replacedIdentity === value.sourceIdentity)) ||
     (value.retiredSource !== undefined &&
       (!isRecord(value.retiredSource) || !isSafeInteger(value.ordinaryTailSequence, 1) ||
@@ -382,7 +383,7 @@ export function parseTailPayload(value: unknown): TailPayload | null {
         value.retiredSource.path === value.filePath ||
         (value.retiredSource.finalBatch !== undefined &&
           !isRetiredTailFinalBatch(value.retiredSource.finalBatch, value.filePath)))) ||
-    value.entries.some(entry => entry.firewall)
+    value.entries.some(entry => entry.firewall || entry.filePath !== value.filePath)
   ) {
     return null;
   }

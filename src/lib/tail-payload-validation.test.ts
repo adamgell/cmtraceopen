@@ -70,6 +70,22 @@ describe("parseTailPayload", () => {
     }))).toBeNull();
   });
 
+  it("rejects a replacement that omits the new source identity", () => {
+    const reset = payload({ reset: true, ordinaryTailSequence: 2 });
+    expect(parseTailPayload(reset)).toEqual(reset);
+    expect(parseTailPayload({
+      ...reset,
+      replacedIdentity: "0000000000000001:00000000000000000000000000000001",
+    })).toBeNull();
+  });
+
+  it("rejects an ordinary row that belongs to a different file", () => {
+    expect(parseTailPayload(payload({
+      entries: [entry({ filePath: "/logs/another.log" })],
+      observedThroughLine: 1,
+    }))).toBeNull();
+  });
+
   it("validates retired rows against their own source and line bound", () => {
     const value = payload({
       reset: true,

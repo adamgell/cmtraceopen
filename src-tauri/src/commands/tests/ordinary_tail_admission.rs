@@ -77,12 +77,14 @@ fn ordinary_start_uses_the_accepted_read_after_a_discarded_same_path_parse() {
     assert_eq!(discarded.parser_selection.parser, ParserKind::Simple);
     assert!(discarded.byte_offset > accepted.byte_offset);
 
+    let mut launched = false;
     admit_tail_start(
         &state,
         &path,
         &TailSessionLease::Ordinary(epoch),
         accepted.ordinary_tail_seed.as_deref(),
         |launch| {
+            launched = true;
             let TailLaunch::Ordinary(start, _) = launch else {
                 panic!("the accepted parse belongs to an ordinary watcher");
             };
@@ -99,6 +101,7 @@ fn ordinary_start_uses_the_accepted_read_after_a_discarded_same_path_parse() {
         },
     )
     .unwrap();
+    assert!(launched);
 }
 
 #[test]

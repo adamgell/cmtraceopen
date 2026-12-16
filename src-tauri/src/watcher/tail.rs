@@ -497,7 +497,7 @@ impl TailReader {
                     VerifiedRetiredSource::from_replacement(old, &file, self.byte_offset)
                 }) {
                     let first_id = self.first_generation_id;
-                    let (final_batch, read_incomplete) =
+                    let (mut final_batch, read_incomplete) =
                         match self.read_retired_input(&mut retired.held_file, end, now) {
                             Ok(final_batch) => (final_batch, false),
                             Err(error) => {
@@ -505,6 +505,7 @@ impl TailReader {
                                 (TailBatch::empty(false), true)
                             }
                         };
+                    final_batch.append(self.finalize_retired_input());
                     if read_incomplete || final_batch.is_reportable() {
                         batch.retired_final_batch = Some(Box::new(RetiredTailFinal {
                             first_id,
@@ -554,7 +555,7 @@ impl TailReader {
         self.commit_opened_generation(file, current_identity, reset);
         self.pending_reset = None;
         self.byte_offset = read_offset;
-        Ok(self.apply_decoded_tail(decoded, encoding, file_size, now, batch))
+        Ok(self.apply_decoded_tail(decoded, encoding, file_size, now, batch, false))
     }
 
     #[cfg(windows)]
@@ -583,8 +584,14 @@ impl TailReader {
                 self.encoding
             };
             let decoded = self.decode_tail_bytes(buffer, encoding, false)?;
-            batch = self.apply_decoded_tail(decoded, encoding, end, now, batch);
+            batch = self.apply_decoded_tail(decoded, encoding, end, now, batch, true);
         }
+        Ok(batch)
+    }
+
+    #[cfg(windows)]
+    fn finalize_retired_input(&mut self) -> TailBatch {
+        let mut batch = TailBatch::empty(false);
         // A verified archived file has reached a terminal boundary even when
         // its last physical line has no newline. The logical framers flush below.
         if !self.pending_fragment.is_empty()
@@ -602,7 +609,7 @@ impl TailReader {
         if self.pending_byte.take().is_some() {
             batch.parse_errors = batch.parse_errors.saturating_add(1);
         }
-        Ok(batch)
+        batch
     }
 
     fn apply_decoded_tail(
@@ -612,6 +619,7 @@ impl TailReader {
         file_size: u64,
         now: Instant,
         mut batch: TailBatch,
+        at_retired_end: bool,
     ) -> TailBatch {
         self.encoding = encoding;
         self.pending_byte = decoded.pending_byte;
@@ -737,10 +745,12 @@ impl TailReader {
             self.parser_selection.specialization,
             Some(ParserSpecialization::Ime)
         ) {
-            full_text[..full_text.len() - self.pending_fragment.len()]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count()
+            let consumed = &full_text[..full_text.len() - self.pending_fragment.len()];
+            if at_retired_end {
+                consumed.lines().count()
+            } else {
+                consumed.bytes().filter(|byte| *byte == b'\n').count()
+            }
         } else {
             lines.len()
         };

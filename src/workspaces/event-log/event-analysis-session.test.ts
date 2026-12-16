@@ -146,6 +146,27 @@ describe("buildEventLogAnalysisSession", () => {
     expect(merged.map(({ id }) => id)).toEqual([0, 1]);
   });
 
+  it("keeps a retired entry distinct from its live replacement in analysis", async () => {
+    const live = logEntry({ sourceRecordId: 5 });
+    const retiredPath = "C:\\Logs\\example.lo_";
+    const retired = {
+      ...live,
+      id: 8,
+      retiredSource: { path: retiredPath, identity: "test-archive" },
+    };
+
+    await buildEventLogAnalysisSession({ records: [], entries: [retired, live], coverageGaps: [] });
+
+    const outbound = mocks.append.mock.calls[0][2] as Array<{ entry: LogEntry }>;
+    expect(outbound.map(({ entry: { id, filePath, lineNumber } }) => ({ id, filePath, lineNumber })))
+      .toEqual([
+        { id: 5, filePath: retiredPath, lineNumber: live.lineNumber },
+        { id: 5, filePath: live.filePath, lineNumber: live.lineNumber },
+      ]);
+    expect(outbound[0].entry).not.toHaveProperty("retiredSource");
+    expect(retired.filePath).toBe(live.filePath);
+  });
+
   it("projects one oversized ordinary event without mutating the source record", async () => {
     const oversizedMessage = `Example event message ${"🙂".repeat(
       Math.ceil(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT / 4) + 1_024,
