@@ -893,7 +893,8 @@ describe("event-log live operations", () => {
     const setupStart = deferred<void>();
     const applicationStop = deferred<void>();
     const registered = new Set<string>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = invoke.getMockImplementation();
+    if (!defaultInvoke) throw new Error("Missing default invoke mock");
     let watchId: string | undefined;
 
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
@@ -933,10 +934,13 @@ describe("event-log live operations", () => {
     const starting = useEvtxStore.getState().startLiveTail();
     const requestId = await waitFor(() => {
       expect(registered.has("Application")).toBe(true);
-      return watchId!;
+      if (!watchId) throw new Error("Start did not capture a watch ID");
+      return watchId;
     });
     await nextTask();
-    listeners.get("evtx-tail-batch")!({
+    const emit = listeners.get("evtx-tail-batch");
+    if (!emit) throw new Error("Missing evtx-tail-batch listener");
+    emit({
       payload: {
         requestId, channel: "Application", sequence: 0, mode: "subscription",
         records: [tailRecord(11)], coverageGaps: [],
