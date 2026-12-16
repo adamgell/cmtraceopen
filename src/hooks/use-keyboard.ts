@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { useLogStore } from "../stores/log-store";
+import { getSelectedLogEntry, useLogStore } from "../stores/log-store";
 import { useUiStore } from "../stores/ui-store";
 import { useFilterStore } from "../stores/filter-store";
 import { useAppActions } from "./use-app-actions";
@@ -325,15 +325,7 @@ export function useKeyboard() {
         }
 
         event.preventDefault();
-        const state = useLogStore.getState();
-
-        if (state.selectedId === null) {
-          return;
-        }
-
-        const entry = state.entries.find(
-          (entryItem) => entryItem.id === state.selectedId
-        );
+        const entry = getSelectedLogEntry(useLogStore.getState());
 
         if (!entry) {
           return;

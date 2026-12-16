@@ -149,6 +149,12 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
       const sorted = [...result].sort((a, b) => {
         let cmp: number;
         if (sortColumn === "dateTime") {
+          // Keep unplaced merged rows last in source order in either direction.
+          const leftUndated = a.mergeTimestamp === null;
+          const rightUndated = b.mergeTimestamp === null;
+          if (leftUndated || rightUndated) {
+            return Number(leftUndated) - Number(rightUndated);
+          }
           cmp = compareEntryTimes(a, b);
         } else if (sortColumn === "lineNumber") {
           cmp = a.lineNumber - b.lineNumber;
@@ -401,7 +407,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     writeText(text).catch(console.error);
   }, [selectedIds, displayEntries]);
 
-  const { showContextMenu } = useContextMenu();
+  const { showContextMenu } = useContextMenu(!dataSource && isMerged);
 
   const handleErrorCodeClick = useCallback((span: ErrorCodeSpan) => {
     if (!useUiStore.getState().showInfoPane) {
@@ -577,7 +583,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     }
 
     const matches = (entry: (typeof entries)[number]) =>
-      entry.filePath === filePath && entry.lineNumber === lineNumber;
+      !entry.retiredSource && entry.filePath === filePath && entry.lineNumber === lineNumber;
     const targetIndex = displayEntries.findIndex(matches);
     if (targetIndex === -1) {
       const sourceEntries = sourceOpenMode === "merged" ? mergedTabState?.mergedEntries ?? entries : entries;

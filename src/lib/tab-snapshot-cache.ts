@@ -20,6 +20,7 @@ export type SourceOpenMode =
 
 /** Snapshot of parsed file state cached for instant tab restoration. */
 export interface TabEntrySnapshot {
+  ordinaryTailSeed?: string;
   entries: LogEntry[];
   formatDetected: LogFormat | null;
   parserSelection: ParserSelectionInfo | null;

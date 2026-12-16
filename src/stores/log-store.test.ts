@@ -795,7 +795,7 @@ describe("log-store", () => {
   });
 
   describe("find functionality", () => {
-    it("findNext cycles through matches", () => {
+    it.each(["single-file", "diff"] as const)("findNext cycles through matches in %s mode", (sourceOpenMode) => {
       const entries = [
         makeEntry({ id: 1, message: "error in module A" }),
         makeEntry({ id: 2, message: "info message" }),
@@ -809,6 +809,7 @@ describe("log-store", () => {
 
       expect(useLogStore.getState().findMatchIds).toHaveLength(2);
       expect(useLogStore.getState().findMatchIds).toEqual([1, 3]);
+      useLogStore.setState({ sourceOpenMode });
 
       useLogStore.getState().findNext("test");
       expect(useLogStore.getState().findCurrentIndex).toBe(1);
@@ -819,7 +820,7 @@ describe("log-store", () => {
       expect(useLogStore.getState().selectedId).toBe(1);
     });
 
-    it("findPrevious cycles backwards", () => {
+    it.each(["single-file", "diff"] as const)("findPrevious cycles backwards in %s mode", (sourceOpenMode) => {
       const entries = [
         makeEntry({ id: 1, message: "error A" }),
         makeEntry({ id: 2, message: "error B" }),
@@ -827,6 +828,7 @@ describe("log-store", () => {
       useLogStore.getState().setEntries(entries);
       useLogStore.getState().setFindQuery("error");
       useLogStore.getState().recomputeFindMatches();
+      useLogStore.setState({ sourceOpenMode });
 
       useLogStore.getState().findPrevious("test");
       expect(useLogStore.getState().findCurrentIndex).toBe(1);
@@ -899,6 +901,44 @@ describe("tab entry cache", () => {
   });
 });
 
+describe("merged navigation ownership", () => {
+  it("carries a jump through appends and sibling rollover, then cancels it on target rollover", () => {
+    const target = { filePath: "/merged/a.log", lineNumber: 1 };
+    const sibling = "/merged/b.log";
+    const state = useLogStore.getState();
+    state.clear();
+    clearAllTabSnapshots();
+    for (const filePath of [target.filePath, sibling]) {
+      setCachedTabSnapshot(filePath, {
+        entries: [makeEntry({ id: 1, filePath })],
+        formatDetected: "Plain",
+        parserSelection: PLAIN_SELECTION,
+        ordinaryTailSeed: "test-seed",
+        totalLines: 1,
+        byteOffset: 1,
+        selectedSourceFilePath: filePath,
+        sourceOpenMode: "single-file",
+        activeColumns: [],
+      });
+    }
+    state.createMergedTab([target.filePath, sibling]);
+    state.setPendingScrollTarget(target);
+
+    state.appendMergedEntries(sibling, [makeEntry({ id: 2, filePath: sibling })]);
+    const updated = useLogStore.getState();
+    expect(updated.pendingScrollTarget).toMatchObject(target);
+    expect(updated.pendingScrollTarget?.entries).toBe(updated.entries);
+
+    state.resetMergedEntries(sibling, [makeEntry({ id: 1, filePath: sibling })]);
+    const siblingReset = useLogStore.getState();
+    expect(siblingReset.pendingScrollTarget).toMatchObject(target);
+    expect(siblingReset.pendingScrollTarget?.entries).toBe(siblingReset.entries);
+
+    state.resetMergedEntries(target.filePath, [makeEntry({ id: 1, filePath: target.filePath })]);
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+  });
+});
+
 describe("Windows Firewall source state", () => {
   beforeEach(() => useLogStore.getState().clear());
   function install(path = "/synthetic/firewall.log") {
@@ -911,7 +951,7 @@ describe("Windows Firewall source state", () => {
     const snapshot = install();
     useLogStore.setState({ sourceOpenMode: "aggregate-folder", aggregateFiles: [snapshot] });
     const state = useLogStore.getState();
-    const control = state.beginFirewallWatch(snapshot.filePath);
+    const control = state.beginFirewallWatch(snapshot.filePath, 1);
     const target = { filePath: snapshot.filePath, lineNumber: 4 };
     state.setPendingScrollTarget(target);
 
@@ -950,7 +990,7 @@ describe("Windows Firewall source state", () => {
       }],
     });
     const state = useLogStore.getState();
-    const control = state.beginFirewallWatch(snapshot.filePath);
+    const control = state.beginFirewallWatch(snapshot.filePath, 1);
     const request = { filePath: target.filePath, lineNumber: target.lineNumber };
     state.setPendingScrollTarget(request);
     expect(useLogStore.getState().pendingScrollTarget?.entries).toBe(entries);
@@ -975,7 +1015,7 @@ describe("Windows Firewall source state", () => {
     const snapshot = install(); const state = useLogStore.getState();
     useLogStore.setState({ sourceOpenMode: "aggregate-folder", aggregateFiles: [snapshot] });
     setCachedTabSnapshot(snapshot.filePath, { entries: snapshot.entries, totalLines: 4, byteOffset: 256, formatDetected: snapshot.formatDetected, parserSelection: snapshot.parserSelection, sourceOpenMode: "single-file", selectedSourceFilePath: snapshot.filePath, activeColumns: ["message"] });
-    const control = state.beginFirewallWatch(snapshot.filePath);
+    const control = state.beginFirewallWatch(snapshot.filePath, 1);
     const unsubscribe = useLogStore.subscribe(current => {
       if (current.totalLines === 5 && current.aggregateFiles.length) useLogStore.setState({ aggregateFiles: [] });
     });
@@ -988,7 +1028,7 @@ describe("Windows Firewall source state", () => {
     const snapshot = install(); const state = useLogStore.getState();
     const cached = { entries: snapshot.entries, totalLines: 4, byteOffset: 256, formatDetected: snapshot.formatDetected, parserSelection: snapshot.parserSelection, sourceOpenMode: "single-file" as const, selectedSourceFilePath: snapshot.filePath, activeColumns: ["message" as const] };
     setCachedTabSnapshot(snapshot.filePath, cached);
-    const control = state.beginFirewallWatch(snapshot.filePath);
+    const control = state.beginFirewallWatch(snapshot.filePath, 1);
     const replacement = { ...cached, entries: [firewallEntry({ id: 12, lineNumber: 10, message: "new generation" })], totalLines: 10, byteOffset: 900 };
     let transitioned = false;
     const unsubscribe = useLogStore.subscribe(current => {
@@ -1011,9 +1051,9 @@ describe("Windows Firewall source state", () => {
   });
   it("keeps epochs in source state and rejects stopped, stale and reopened sessions", () => {
     const snapshot = install(); const state = useLogStore.getState();
-    const first = state.beginFirewallWatch(snapshot.filePath)!;
+    const first = state.beginFirewallWatch(snapshot.filePath, 1)!;
     state.endFirewallWatch(snapshot.filePath, first);
-    const second = state.beginFirewallWatch(snapshot.filePath)!;
+    const second = state.beginFirewallWatch(snapshot.filePath, 2)!;
     expect(second.watchEpoch).toBe(first.watchEpoch + 1);
     state.applyFirewallTail(firewallPayload({ reset: true, entries: [], firewallControl: first }));
     expect(useLogStore.getState().entries).toHaveLength(1);
@@ -1025,7 +1065,7 @@ describe("Windows Firewall source state", () => {
     const snapshot = install(); const state = useLogStore.getState();
     state.registerFirewallSource({ ...snapshot, firewallSessionId: "provisional", firewallCoverage: firewallCoverage({ malformed: { count: "1", lines: [4] } }) });
     expect(useLogStore.getState().firewallSources[snapshot.filePath].parseErrors).toBe(1);
-    const control = state.beginFirewallWatch(snapshot.filePath)!;
+    const control = state.beginFirewallWatch(snapshot.filePath, 1)!;
     const repaired = firewallEntry({ message: "repaired", severity: "Warning" });
     const payload = firewallPayload({ firewallControl: control, firewallReplacements: [{ expectedId: 0, expectedLineNumber: 4, entry: repaired }], firewallCoverage: firewallCoverage() });
     state.applyFirewallTail(payload); state.applyFirewallTail(payload);
@@ -1037,8 +1077,8 @@ describe("Windows Firewall source state", () => {
     const state = useLogStore.getState(); state.registerFirewallSource(a); state.registerFirewallSource(b);
     useLogStore.setState({ sourceOpenMode: "aggregate-folder", entries: [{ ...a.entries[0], id: 10 }, { ...b.entries[0], id: 11 }],
       aggregateFiles: [a, b].map(r => ({ filePath: r.filePath, totalLines: r.totalLines, parseErrors: 0, fileSize: r.fileSize, byteOffset: r.byteOffset, formatDetected: r.formatDetected, parserSelection: r.parserSelection })) });
-    const control = state.beginFirewallWatch(a.filePath)!; const untouched = useLogStore.getState().entries[1];
-    state.beginFirewallWatch(b.filePath);
+    const control = state.beginFirewallWatch(a.filePath, 1)!; const untouched = useLogStore.getState().entries[1];
+    state.beginFirewallWatch(b.filePath, 1);
     setCachedTabSnapshot(a.filePath, { entries: a.entries, totalLines: a.totalLines, byteOffset: a.byteOffset, formatDetected: a.formatDetected, parserSelection: a.parserSelection, sourceOpenMode: "single-file", selectedSourceFilePath: a.filePath, activeColumns: ["message"] });
     const coverage = firewallCoverage({ malformed: { count: "1", lines: [4] } });
     const payload = firewallPayload({ filePath: a.filePath, firewallControl: control, firewallCoverage: coverage,
