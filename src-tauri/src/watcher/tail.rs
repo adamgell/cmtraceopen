@@ -223,6 +223,7 @@ struct DecodedTailBytes {
     pending_byte: Option<u8>,
     pending_utf8_bytes: Vec<u8>,
     pending_utf8_selection: Option<ResolvedParser>,
+    malformed_utf8: bool,
 }
 
 #[cfg(windows)]
@@ -485,7 +486,7 @@ impl TailReader {
         } else {
             self.encoding
         };
-        let decoded = self.decode_tail_bytes(buffer, encoding, reset)?;
+        let decoded = self.decode_tail_bytes(buffer, encoding, reset, false)?;
 
         if reset {
             if self.pending_reset == Some(PendingReset::Replaced)
@@ -497,15 +498,14 @@ impl TailReader {
                     VerifiedRetiredSource::from_replacement(old, &file, self.byte_offset)
                 }) {
                     let first_id = self.first_generation_id;
-                    let (mut final_batch, read_incomplete) =
+                    let (final_batch, read_incomplete) =
                         match self.read_retired_input(&mut retired.held_file, end, now) {
-                            Ok(final_batch) => (final_batch, false),
+                            Ok(result) => result,
                             Err(error) => {
                                 log::warn!("Could not read the retired log suffix: {error}");
                                 (TailBatch::empty(false), true)
                             }
                         };
-                    final_batch.append(self.finalize_retired_input());
                     if read_incomplete || final_batch.is_reportable() {
                         batch.retired_final_batch = Some(Box::new(RetiredTailFinal {
                             first_id,
@@ -564,9 +564,11 @@ impl TailReader {
         file: &mut std::fs::File,
         end: u64,
         now: Instant,
-    ) -> Result<TailBatch, crate::error::AppError> {
+    ) -> Result<(TailBatch, bool), crate::error::AppError> {
         let start = self.byte_offset;
         let mut batch = TailBatch::empty(false);
+        let mut read_incomplete =
+            self.pending_byte.is_some() || !self.pending_utf8_bytes.is_empty();
         if end != start {
             let len = usize::try_from(end - start).map_err(|_| {
                 std::io::Error::other("Retired log suffix exceeds addressable memory")
@@ -583,10 +585,21 @@ impl TailReader {
             } else {
                 self.encoding
             };
-            let decoded = self.decode_tail_bytes(buffer, encoding, false)?;
-            batch = self.apply_decoded_tail(decoded, encoding, end, now, batch, true);
+            let mut decoded = self.decode_tail_bytes(buffer, encoding, false, true)?;
+            read_incomplete = decoded.malformed_utf8
+                || decoded.pending_byte.is_some()
+                || !decoded.pending_utf8_bytes.is_empty();
+            if read_incomplete {
+                // A corrupt suffix cannot establish the end of an open physical line.
+                let delimiter = decoded.text.rfind('\n').map_or(0, |index| index + 1);
+                decoded.text.truncate(delimiter);
+            }
+            batch = self.apply_decoded_tail(decoded, encoding, end, now, batch, !read_incomplete);
         }
-        Ok(batch)
+        if !read_incomplete {
+            batch.append(self.finalize_retired_input());
+        }
+        Ok((batch, read_incomplete))
     }
 
     #[cfg(windows)]
@@ -606,9 +619,6 @@ impl TailReader {
             ));
         }
         batch.append(self.finalize_pending_input());
-        if self.pending_byte.take().is_some() {
-            batch.parse_errors = batch.parse_errors.saturating_add(1);
-        }
         batch
     }
 
@@ -621,6 +631,7 @@ impl TailReader {
         mut batch: TailBatch,
         at_retired_end: bool,
     ) -> TailBatch {
+        debug_assert!(!at_retired_end || !decoded.malformed_utf8);
         self.encoding = encoding;
         self.pending_byte = decoded.pending_byte;
         self.pending_utf8_bytes = decoded.pending_utf8_bytes;
@@ -783,6 +794,7 @@ impl TailReader {
         buffer: Vec<u8>,
         encoding: FileEncoding,
         reset: bool,
+        recover_retired_prefix: bool,
     ) -> Result<DecodedTailBytes, crate::error::AppError> {
         if encoding != FileEncoding::Utf8 {
             let previous_byte = if reset { None } else { self.pending_byte };
@@ -845,7 +857,8 @@ impl TailReader {
             }),
             Err(error) => {
                 let utf8_error = error.utf8_error();
-                if utf8_error.error_len().is_some() {
+                let malformed_utf8 = utf8_error.error_len().is_some();
+                if malformed_utf8 && !recover_retired_prefix {
                     return Err(crate::error::AppError::Internal(
                         "Failed to decode tailed bytes: invalid UTF-8".to_string(),
                     ));
@@ -853,8 +866,13 @@ impl TailReader {
 
                 let valid_up_to = utf8_error.valid_up_to();
                 let mut bytes = error.into_bytes();
-                let incomplete = bytes.split_off(valid_up_to);
-                if incomplete.len() > 3 {
+                let suffix = if malformed_utf8 {
+                    bytes.truncate(valid_up_to);
+                    Vec::new()
+                } else {
+                    bytes.split_off(valid_up_to)
+                };
+                if !malformed_utf8 && suffix.len() > 3 {
                     return Err(crate::error::AppError::Internal(
                         "Failed to decode tailed bytes: invalid UTF-8".to_string(),
                     ));
@@ -866,9 +884,13 @@ impl TailReader {
                 })?;
                 Ok(DecodedTailBytes {
                     text,
-                    pending_utf8_bytes: incomplete,
-                    pending_utf8_selection: previous_carry_selection
-                        .or_else(|| Some(self.parser_selection.clone())),
+                    pending_utf8_bytes: suffix,
+                    pending_utf8_selection: if malformed_utf8 {
+                        None
+                    } else {
+                        previous_carry_selection.or_else(|| Some(self.parser_selection.clone()))
+                    },
+                    malformed_utf8,
                     ..DecodedTailBytes::default()
                 })
             }

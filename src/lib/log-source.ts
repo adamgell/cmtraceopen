@@ -189,11 +189,20 @@ async function applyParseResultToStore(
   selectedFilePath: string,
   result: ParseResult,
   switchGeneration: number,
+  replaceSourceContainer = false,
 ): Promise<boolean> {
   if (!isCurrentTabSwitch(switchGeneration)) return false;
-  const state = useLogStore.getState();
   const fileName = selectedFilePath.split(/[\\/]/).pop() ?? selectedFilePath;
   const tabSourceContext = buildTabSourceContext(source);
+  const activateTab = (previous: ReturnType<typeof useLogStore.getState>, fileKind?: "registry") => {
+    if (replaceSourceContainer) {
+      previous.setSourceEntries([]);
+      previous.setBundleMetadata(null);
+      // Release the captured watch after the new viewer has been installed.
+      void stopCurrentTailIfNeeded(selectedFilePath, previous);
+    }
+    useUiStore.getState().openTab(selectedFilePath, fileName, tabSourceContext, fileKind);
+  };
   // Registry files use a dedicated viewer — load structured data instead of log entries
   if (result.parserSelection?.parser === "registry") {
     let registryData: RegistryParseResult;
@@ -206,6 +215,7 @@ async function applyParseResultToStore(
     }
     const { setCachedRegistry, useRegistryStore } = await import("../stores/registry-store");
     if (!isCurrentTabSwitch(switchGeneration)) return false;
+    const state = useLogStore.getState();
 
     state.registerFirewallSource(result);
     state.setActiveSource(source);
@@ -231,12 +241,13 @@ async function applyParseResultToStore(
       activeColumns: [],
     });
 
-    useUiStore.getState().openTab(selectedFilePath, fileName, tabSourceContext, "registry");
     setCachedRegistry(selectedFilePath, registryData);
     useRegistryStore.getState().setRegistryData(registryData);
+    activateTab(state, "registry");
     return true;
   }
 
+  const state = useLogStore.getState();
   const columns = getColumnsForParser(result.parserSelection.parser);
   state.registerFirewallSource(result);
   state.setActiveSource(source);
@@ -270,7 +281,7 @@ async function applyParseResultToStore(
   });
 
   // Open (or switch to) a tab for the loaded file
-  useUiStore.getState().openTab(selectedFilePath, fileName, tabSourceContext);
+  activateTab(state);
   return true;
 }
 
@@ -1251,22 +1262,14 @@ export async function loadLogSource(
       if (!isCurrentTabSwitch(loadGeneration)) {
         return null;
       }
-      if (!preserveViewer) {
-        await stopCurrentTailIfNeeded(result.filePath, state);
-        if (!isCurrentTabSwitch(loadGeneration)) return null;
-      }
-
       const applied = await applyParseResultToStore(
         source,
         result.filePath,
         result,
         loadGeneration,
+        true,
       );
-      if (!applied || !isCurrentTabSwitch(loadGeneration)) {
-        return null;
-      }
-      state.setSourceEntries([]);
-      state.setBundleMetadata(null);
+      if (!applied) return null;
 
       return {
         source,
@@ -1340,20 +1343,14 @@ export async function loadLogSource(
       if (!isCurrentTabSwitch(loadGeneration)) {
         return null;
       }
-      await stopCurrentTailIfNeeded(result.filePath, state);
-      if (!isCurrentTabSwitch(loadGeneration)) return null;
-
       const applied = await applyParseResultToStore(
         source,
         result.filePath,
         result,
         loadGeneration,
+        true,
       );
-      if (!applied || !isCurrentTabSwitch(loadGeneration)) {
-        return null;
-      }
-      state.setSourceEntries([]);
-      state.setBundleMetadata(null);
+      if (!applied) return null;
 
       return {
         source,

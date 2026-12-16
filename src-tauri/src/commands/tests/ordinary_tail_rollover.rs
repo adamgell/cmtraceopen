@@ -266,52 +266,69 @@ fn assert_verified_rollover_preserves_retired_tail(poll_before_rollover: bool) {
 }
 
 #[test]
-fn verified_rollover_keeps_buffered_line_when_suffix_decode_fails() {
+fn verified_rollover_preserves_only_complete_lines_before_retired_decode_failure() {
     use std::io::Write;
 
-    let dir = tempfile::tempdir().unwrap();
-    let active = dir.path().join("A.log");
-    let retired = dir.path().join("explicit-archive.lo_");
-    let staged = dir.path().join("incoming.tmp");
-    let lines: Vec<_> = CORPUS.lines().collect();
-    write_line(&active, lines[0]);
-    write_line(&staged, lines[2]);
+    for corrupt in [0xFF, 0xC3] {
+        for delimited in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("A.log");
+            let retired = dir.path().join("explicit-archive.lo_");
+            let staged = dir.path().join("incoming.tmp");
+            let lines: Vec<_> = CORPUS.lines().collect();
+            write_line(&active, lines[0]);
+            write_line(&staged, lines[2]);
 
-    let mut reader = TailReader::new(active.clone(), 0, ResolvedParser::plain_text(), 0, 1);
-    reader.seed_file_identity(Some(identity(&active)));
-    assert_eq!(
-        reader.read_new_entries().unwrap().entries[0].message,
-        lines[0]
-    );
+            let mut reader = TailReader::new(active.clone(), 0, ResolvedParser::plain_text(), 0, 1);
+            reader.seed_file_identity(Some(identity(&active)));
+            assert_eq!(
+                reader.read_new_entries().unwrap().entries[0].message,
+                lines[0]
+            );
 
-    fs::OpenOptions::new()
-        .append(true)
-        .open(&active)
-        .unwrap()
-        .write_all(lines[1].as_bytes())
-        .unwrap();
-    assert!(reader.read_new_entries().unwrap().entries.is_empty());
-    fs::OpenOptions::new()
-        .append(true)
-        .open(&active)
-        .unwrap()
-        .write_all(&[0xFF])
-        .unwrap();
-    fs::rename(&active, &retired).unwrap();
-    fs::rename(&staged, &active).unwrap();
+            let mut suffix = fs::OpenOptions::new().append(true).open(&active).unwrap();
+            suffix.write_all(lines[1].as_bytes()).unwrap();
+            assert!(reader.read_new_entries().unwrap().entries.is_empty());
+            if delimited {
+                write!(suffix, "\n{}\n{}", lines[0], lines[1]).unwrap();
+            }
+            suffix.write_all(&[corrupt]).unwrap();
+            if corrupt == 0xFF {
+                writeln!(suffix, "\n{}", lines[2]).unwrap();
+            }
+            drop(suffix);
+            fs::rename(&active, &retired).unwrap();
+            fs::rename(&staged, &active).unwrap();
 
-    let reset = reader.read_new_entries().unwrap();
-    assert!(reset.reset);
-    assert_eq!(reset.entries[0].message, lines[2]);
-    assert_eq!(reset.entries[0].line_number, 1);
-    let final_batch = reset
-        .retired_final_batch
-        .expect("verified retired final batch");
-    assert!(final_batch.read_incomplete);
-    assert_eq!(final_batch.batch.entries.len(), 1);
-    assert_eq!(final_batch.batch.entries[0].message, lines[1]);
-    assert_eq!(final_batch.batch.entries[0].line_number, 2);
-    assert_eq!(final_batch.batch.observed_through_line, Some(2));
+            let reset = reader.read_new_entries().unwrap();
+            assert!(reset.reset);
+            assert_eq!(reset.entries[0].message, lines[2]);
+            assert_eq!(reset.entries[0].line_number, 1);
+            let final_batch = reset
+                .retired_final_batch
+                .expect("verified retired final batch");
+            assert!(final_batch.read_incomplete);
+            let actual: Vec<_> = final_batch
+                .batch
+                .entries
+                .iter()
+                .map(|entry| (entry.line_number, entry.message.as_str()))
+                .collect();
+            let expected = if delimited {
+                vec![(2, lines[1]), (3, lines[0])]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                actual, expected,
+                "corrupt={corrupt:#x}, delimited={delimited}"
+            );
+            assert_eq!(
+                final_batch.batch.observed_through_line,
+                delimited.then_some(3)
+            );
+        }
+    }
 }
 
 #[test]
