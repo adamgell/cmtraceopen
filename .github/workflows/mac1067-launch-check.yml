@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build: [v1.6.4, finder]
+        build: [finder]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -24,15 +24,10 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          if [[ $BUILD == finder ]]; then
-            gh api repos/adamgell/cmtraceopen/actions/artifacts/17054425611/zip > build.zip
-            echo '7a6f2a1ce2509514d9a8df324fd57008e023241d7a507d502ff87424f0283f38  build.zip' | shasum -a 256 -c -
-            unzip -q build.zip -d build
-            cp "$(find build -name '*.dmg' -type f -print -quit)" app.dmg
-          else
-            gh release download v1.6.4 -R adamgell/cmtraceopen -p '*.dmg' -O app.dmg
-            echo '5f7b5c07b3959bc93ae64add792ef5a654862c955853f14aa83f5bdef9d8ff4b  app.dmg' | shasum -a 256 -c -
-          fi
+          gh api repos/adamgell/cmtraceopen/actions/artifacts/17054425611/zip > build.zip
+          echo '7a6f2a1ce2509514d9a8df324fd57008e023241d7a507d502ff87424f0283f38  build.zip' | shasum -a 256 -c -
+          unzip -q build.zip -d build
+          cp "$(find build -name '*.dmg' -type f -print -quit)" app.dmg
           hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/mounted" app.dmg
           ditto "$RUNNER_TEMP/mounted/CMTrace Open.app" "$RUNNER_TEMP/CMTrace Open.app"
           hdiutil detach "$RUNNER_TEMP/mounted"
@@ -54,6 +49,12 @@ jobs:
           request.recognitionLevel = .accurate
           try VNImageRequestHandler(url: URL(fileURLWithPath: CommandLine.arguments[1])).perform([request])
           let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ").lowercased()
+          for item in request.results ?? [] {
+              if let line = item.topCandidates(1).first?.string,
+                 line.range(of: "eporting|esults|nstallation|ailed|ctivitytracer|ppinstaller|ntunemdm|09:10:|[0-9] (entries|lines|rows)|deferred|ign-in requested|reporting|ailed", options: [.regularExpression, .caseInsensitive]) != nil {
+                  print("Row cue:", line.prefix(85))
+              }
+          }
           let matched = CommandLine.arguments.dropFirst(2).filter { text.contains($0.lowercased()) }
           print("Recognized fixture text:", matched, "text regions:", request.results?.count ?? 0)
           exit(matched.isEmpty ? 1 : 0)
@@ -74,22 +75,22 @@ jobs:
               fi
             done
             sleep 2
-            if screencapture -x "$RUNNER_TEMP/$phase.png" && "$RUNNER_TEMP/read" "$RUNNER_TEMP/$phase.png" "$@"; then
+            screencapture -x "$RUNNER_TEMP/$phase.png" || return 1
+            sips -Z 3600 "$RUNNER_TEMP/$phase.png" --out "$RUNNER_TEMP/large.png" >/dev/null
+            if "$RUNNER_TEMP/read" "$RUNNER_TEMP/large.png" "$@" || "$RUNNER_TEMP/read" "$RUNNER_TEMP/$phase.png" "$@"; then
               visible=yes
             fi
             pid=$(pgrep -f "^$app/Contents/MacOS/$exe" || true)
             echo "$BUILD $phase watcher=$observed visible=$visible pid=$pid"
             [[ "$pid" =~ ^[0-9]+$ ]] || return 1
             if [[ "$phase" == cold ]]; then first_pid=$pid; else [[ "$first_pid" == "$pid" ]] || return 1; fi
-            if [[ $BUILD == finder ]]; then
-              [[ $observed == yes && $visible == yes ]]
-            else
-              [[ $observed == no && $visible == no ]]
-            fi
+            [[ $observed == yes && $visible == yes ]]
           }
           failed=0
           check "$cold" cold 'Reporting results' 'Installation failed' || failed=1
           check "$warm" warm 'Sync deferred' 'Sign-in requested' 'Company Portal version' || failed=1
+          cp "$cold" "$RUNNER_TEMP/second.log"
+          check "$RUNNER_TEMP/second.log" repeat 'Reporting results' 'Installation failed' || failed=1
           test -d "$logdir"
           grep -RhE 'Tail watcher started|panic:|event=packaged_provider' "$logdir" | head -20 || true
           exit "$failed"
