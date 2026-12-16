@@ -266,9 +266,9 @@ function tailSequenceKey(requestId: string, channel: string): string {
   return `${requestId}\u0000${channel}`;
 }
 
-function aggregateTailMode(modes: EvtxLiveMode[]): EvtxLiveMode {
+function aggregateTailMode(modes: EvtxLiveMode[]): EvtxLiveMode | null {
   const unique = new Set(modes);
-  if (unique.size === 0) return "unsupported";
+  if (unique.size === 0) return null;
   if (unique.size > 1) return "mixed";
   return modes[0];
 }
@@ -1232,10 +1232,12 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           records: [],
           selectedRecordId: null,
         });
+        if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+        activeLiveQueryRequestId = requestId;
         // Live query records arrive through the batch event. This path invokes the backend directly
         // rather than through queryChannels, so it must drain the same stream before merging.
         const mergeResult = (ch: string, reconciliation: StreamReconciliation) => {
-          if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+          if (!isCurrentRequest(requestId)) return;
           const state = get();
           const { checked, result, records, gaps } = reconciliation;
           const merged = mergeRecordsPreservingSelection(
@@ -1282,6 +1284,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           availableCore,
           MAX_CONCURRENT_CHANNEL_QUERIES,
           async (ch) => {
+            if (!isCurrentRequest(requestId)) return;
             const context = remoteMachine ? `${remoteMachine}/${ch}` : ch;
             resetStreamedRecords([ch], requestId);
             try {
@@ -1297,9 +1300,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
                 )
               );
               observeStreamReply(ch, requestId, { kind: "success" });
-              if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+              if (!isCurrentRequest(requestId)) return;
               await waitForStreamReconciliation(ch, requestId);
-              if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+              if (!isCurrentRequest(requestId)) return;
               const reconciliation = reconcileStreamedResult(
                 ch,
                 requestId,
@@ -1307,15 +1310,15 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
                 context,
                 AUTO_LOAD_MAX_EVENTS
               );
-              if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+              if (!isCurrentRequest(requestId)) return;
               mergeResult(ch, reconciliation);
               acknowledgeStreamedRecords(ch, requestId);
             } catch (e) {
-              if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+              if (!isCurrentRequest(requestId)) return;
               const msg = e instanceof Error ? e.message : String(e);
               observeStreamReply(ch, requestId, { kind: "error", message: msg });
               await waitForStreamReconciliation(ch, requestId);
-              if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+              if (!isCurrentRequest(requestId)) return;
               console.warn(`[evtx] Failed to query ${context}: ${msg}`);
               if (!loadError) loadError = `${context}: ${msg}`;
               drainStreamedRecords(ch, requestId);
@@ -1328,24 +1331,27 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             }
           }
         );
-        if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+        if (!isCurrentRequest(requestId)) return;
         const finalState = get();
         const remoteQueryFailed =
           remoteMachine !== null &&
           (availableCore.length === 0
             ? channels.length === 0
             : finalState.loadedChannels.size === 0 && finalState.coverageGaps.length > 0);
+        activeLiveQueryRequestId = null;
         set({
           sourceMode: remoteQueryFailed ? null : "live",
           isLoading: false,
           loadingChannel: null,
           loadingProgress: null,
           loadElapsedMs: performance.now() - startTime,
-          loadError,
+          loadError: finalState.loadError ?? loadError,
         });
         if (refreshRequested) refreshBeforeLoad();
       } catch (error) {
-        if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+        if (!isCurrentRequest(requestId)) return;
+        if (activeLiveQueryRequestId !== requestId && get().loadGeneration !== generation) return;
+        activeLiveQueryRequestId = null;
         const message = error instanceof Error ? error.message : String(error);
         const remoteMachine = get().remoteMachine;
         const remoteGap = remoteMachine
@@ -1359,7 +1365,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           : null;
         set((state) => ({
           isLoading: false,
-          loadError: message,
+          loadError: state.loadError ?? message,
           coverageGaps: remoteGap
             ? mergeCoverageGaps(state.coverageGaps, [remoteGap])
             : state.coverageGaps,

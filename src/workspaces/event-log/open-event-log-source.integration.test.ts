@@ -425,22 +425,33 @@ describe("source-open integration", () => {
     );
   });
 
-  it("keeps an ordinary streamed query loading after a folder expansion fails", async () => {
+  it.each(["ordinary", "automatic"] as const)("keeps an %s streamed query loading after a folder expansion fails", async (mode) => {
     const batch = listeners.get("evtx-record-batch");
     const complete = listeners.get("evtx-record-stream-complete");
     if (!batch || !complete) throw new Error("Missing live query listeners");
     const reply = deferred<EvtxParseResult>();
     const channel = "Application";
-    useEvtxStore.setState({
-      sourceMode: "live",
-      channels: [{ name: channel, eventCount: 0, sourceType: "live" }],
-      selectedChannels: new Set([channel]),
-    });
+    const info = { name: channel, eventCount: 0, sourceType: "live" as const };
+    if (mode === "automatic") {
+      invoke.mockResolvedValueOnce([info]);
+    } else {
+      useEvtxStore.setState({
+        sourceMode: "live",
+        channels: [info],
+        selectedChannels: new Set([channel]),
+      });
+    }
     invoke.mockReturnValueOnce(reply.promise);
     expandEventLogSources.mockRejectedValueOnce(new Error("expansion unavailable"));
 
-    const query = useEvtxStore.getState().queryChannels([channel]);
-    const { requestId } = invoke.mock.calls[0][1];
+    const query = mode === "automatic"
+      ? useEvtxStore.getState().enumerateChannels()
+      : useEvtxStore.getState().queryChannels([channel]);
+    await vi.waitFor(() => expect(invoke).toHaveBeenLastCalledWith(
+      "evtx_query_channels",
+      expect.objectContaining({ channels: [channel], requestId: expect.any(String) }),
+    ));
+    const { requestId } = invoke.mock.lastCall![1];
     const first = record(channel);
     batch({ payload: { channel, requestId, sequence: 0, records: [first] } });
     await Promise.resolve();

@@ -635,6 +635,9 @@ describe("event-log live operations", () => {
       .mockRejectedValueOnce(new Error("System tail unavailable"));
     const statuses = await useEvtxStore.getState().startLiveTail();
     expect(statuses.map((status) => status.active)).toEqual([false, false]);
+    const picker = render(<ChannelPicker />);
+    expect(picker.getByRole("button", { name: "Start live tail" })).not.toBeDisabled();
+    picker.unmount();
 
     for (const channel of ["Application", "System"]) {
       expect(await useEvtxStore.getState().clearChannel(channel, true)).toEqual({
