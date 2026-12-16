@@ -147,6 +147,42 @@ function applyTailAmendment(
   };
 }
 
+function mergedTailAmendment(
+  entries: readonly LogEntry[],
+  filePath: string,
+  amendment: TailEntryAmendment,
+) {
+  const index = entries.findIndex((entry) =>
+    entry.filePath === filePath && !entry.retiredSource &&
+    entry.lineNumber === amendment.entryLineNumber,
+  );
+  if (index < 0) return null;
+  const entry = entries[index];
+  const start = amendment.messageUtf16Start;
+  const end = entry.message.length;
+  let fresh = amendment;
+  if (start < end) {
+    // A restarted reader can send old and new lines in one amendment.
+    // Verify the original boundary and the complete replayed text before trimming.
+    if (
+      entry.message[start] !== "\n" ||
+      !amendment.messageSuffix.startsWith(entry.message.slice(start)) ||
+      !canApplyTailAmendment({ ...entry, message: entry.message.slice(0, start) }, amendment)
+    ) return null;
+
+    fresh = {
+      ...amendment,
+      continuationStartLine: entry.lineNumber + entry.message.split("\n").length,
+      messageUtf16Start: end,
+      messageSuffix: amendment.messageSuffix.slice(end - start),
+      // Absolute spans crossing the join stay here so the strict check rejects them.
+      errorCodeSpans: amendment.errorCodeSpans.filter((span) => span.end > end),
+    };
+  }
+  if (!canApplyTailAmendment(entry, fresh)) return null;
+  return { index, amendedEntry: applyTailAmendment(entry, fresh) };
+}
+
 const LAST_SORT_ORDER = Number.MAX_SAFE_INTEGER;
 
 /**
@@ -1673,13 +1709,11 @@ export const useLogStore = create<LogState>((set, get) => ({
     set((state) => {
       const merged = state.mergedTabState;
       if (!merged) return state;
-      const index = merged.mergedEntries.findIndex(
-        (entry) => entry.filePath === filePath && !entry.retiredSource && canApplyTailAmendment(entry, amendment),
-      );
-      if (index < 0) return state;
+      const result = mergedTailAmendment(merged.mergedEntries, filePath, amendment);
+      if (!result) return state;
 
       amendmentApplied = true;
-      const amendedEntry = applyTailAmendment(merged.mergedEntries[index], amendment);
+      const { index, amendedEntry } = result;
       const mergedEntries = [...merged.mergedEntries];
       mergedEntries[index] = amendedEntry;
       const cursor = merged.tailCursors?.[filePath] ?? 0;
@@ -1712,9 +1746,9 @@ export const useLogStore = create<LogState>((set, get) => ({
         const retiredRows = merged.mergedEntries.filter(isLiveSourceRow);
         let oldCursor = merged.tailCursors?.[filePath] ?? 0;
         for (const amendment of retiredFinalBatch?.amendments ?? []) {
-          const index = retiredRows.findIndex((entry) => canApplyTailAmendment(entry, amendment));
-          if (index === -1) continue;
-          retiredRows[index] = applyTailAmendment(retiredRows[index], amendment);
+          const result = mergedTailAmendment(retiredRows, filePath, amendment);
+          if (!result) continue;
+          retiredRows[result.index] = result.amendedEntry;
           oldCursor = Math.max(oldCursor, amendment.continuationEndLine);
         }
         for (const entry of retiredFinalBatch?.entries ?? []) {

@@ -147,6 +147,12 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
       const sorted = [...result].sort((a, b) => {
         let cmp: number;
         if (sortColumn === "dateTime") {
+          // Keep wholly undated merged files last in either direction, in source order.
+          const leftUndated = !a.firewall && a.mergeTimestamp === null;
+          const rightUndated = !b.firewall && b.mergeTimestamp === null;
+          if (leftUndated || rightUndated) {
+            return Number(leftUndated) - Number(rightUndated);
+          }
           cmp = compareEntryTimes(a, b);
         } else if (sortColumn === "lineNumber") {
           cmp = a.lineNumber - b.lineNumber;

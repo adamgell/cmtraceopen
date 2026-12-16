@@ -1251,6 +1251,62 @@ describe("merged tab live tailing", () => {
     expect(useLogStore.getState().mergedTabState?.mergedEntries.map((e) => e.message)).toContain("agent start\ncontinued");
   });
 
+  it.each(["live", "retired", "conflict"] as const)("checks overlapping merged continuations after restart (%s)", async (mode) => {
+    await mountMerged();
+    const epoch = ordinaryTailEpoch(AGENT);
+    const header = entryWithMessage("agent start");
+    const line = "\nrequest failed with 0x80070005";
+    const next = "\ncontinued 🧪 0x80070005";
+    const span = (end: number) => ({
+      start: end - 10, end, codeHex: "0x80070005", codeDecimal: "-2147024891",
+      description: "Access is denied.", category: "Win32", outcome: "failure" as const,
+    });
+    const prefix = header.message + line;
+    const full = prefix + next;
+    const first = {
+      entryId: 0, entryLineNumber: 1, continuationStartLine: 2, continuationEndLine: 2,
+      messageUtf16Start: header.message.length, messageSuffix: line,
+      errorCodeSpans: [span(prefix.length)],
+    };
+    emit({ filePath: AGENT, sourceIdentity: fileIdentity(0), amendments: [first] });
+    expect(entryWithMessage(prefix).errorCodeSpans).toEqual(first.errorCodeSpans);
+    act(() => useLogStore.setState({ formatDetected: "Plain" }));
+    await waitFor(() => expect(ordinaryTailEpoch(AGENT)).toBeGreaterThan(epoch));
+
+    const replay = {
+      ...first, continuationEndLine: 3,
+      messageSuffix: (mode === "conflict" ? line.replace("failed", "passed") : line) + next,
+      errorCodeSpans: [span(prefix.length), span(full.length)],
+    };
+    if (mode === "retired") {
+      emit({
+        filePath: AGENT, reset: true, replacedIdentity: fileIdentity(0), sourceIdentity: fileIdentity(1),
+        entries: [tailed(AGENT, 1, 5_000, "agent rotated")],
+        retiredSource: { path: "/logs/AgentExecutor.lo_", finalBatch: {
+          entries: [], amendments: [replay], observedThroughLine: 3, parseErrors: 0, readIncomplete: false,
+        } },
+      });
+    } else {
+      emit({ filePath: AGENT, sourceIdentity: fileIdentity(0), amendments: [replay] });
+    }
+    if (mode === "conflict") {
+      expect(entryWithMessage(prefix).errorCodeSpans).toEqual(first.errorCodeSpans);
+      expect(messages()).not.toContain(full);
+      return;
+    }
+    expect(entryWithMessage(full)).toMatchObject({ id: header.id, errorCodeSpans: replay.errorCodeSpans });
+    if (mode === "retired") {
+      expect(entryWithMessage(full).retiredSource?.identity).toBe(fileIdentity(0));
+      expect(messages()).toContain("agent rotated");
+      return;
+    }
+    emit({ filePath: AGENT, sourceIdentity: fileIdentity(0), amendments: [{
+      ...first, continuationStartLine: 4, continuationEndLine: 4,
+      messageUtf16Start: full.length, messageSuffix: "\nretry scheduled", errorCodeSpans: [],
+    }] });
+    expect(entryWithMessage(full + "\nretry scheduled").errorCodeSpans).toEqual(replay.errorCodeSpans);
+  });
+
   it("keeps tailing a hidden source so it is current when shown again", async () => {
     await mountMerged();
     act(() => useLogStore.getState().setFileVisibility(AGENT, false));

@@ -297,7 +297,8 @@ describe("LogListView", () => {
       }));
     const entries = mergeEntries({
       app: rows("app", [null, 1_000, null, 3_000, null]),
-      ime: rows("ime", [1_000, 2_000]),
+      ime: rows("ime", [-1, 0, 1_000, 2_000]),
+      notes: rows("notes", [null, null]),
     });
     useLogStore.setState({
       sourceOpenMode: "merged",
@@ -308,15 +309,17 @@ describe("LogListView", () => {
     const sort = view.getByTitle("Sort by Date/Time");
     const order = () => Array.from(view.container.querySelectorAll(".log-row"),
       (row) => row.textContent);
-    const early = ["app:1", "app:2", "app:3", "ime:1"];
+    const early = ["app:1", "app:2", "app:3", "ime:3"];
     const late = ["app:4", "app:5"];
-    const ascending = [...early, "ime:2", ...late];
+    const undated = ["notes:1", "notes:2"];
+    const ascending = ["ime:1", "ime:2", ...early, "ime:4", ...late, ...undated];
+    const descending = [...late, "ime:4", ...early, "ime:2", "ime:1", ...undated];
     expect(order()).toEqual(ascending);
     fireEvent.click(sort);
     const first = order();
     fireEvent.click(sort);
-    expect([first, order()]).toEqual([ascending, [...late, "ime:2", ...early]]);
-    for (const message of ["app:1", "app:3", "app:5"]) {
+    expect([first, order()]).toEqual([ascending, descending]);
+    for (const message of ["app:1", "app:3", "app:5", ...undated]) {
       expect(view.getByText(message)).toHaveAttribute("data-time", "");
     }
     expect(view.getByText("app:2").getAttribute("data-time")).toBeTruthy();
