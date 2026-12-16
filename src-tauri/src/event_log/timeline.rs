@@ -706,21 +706,57 @@ fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize)
             }
         }
     }
-    let origins = || {
+    let all_origins = || {
         timeline
             .items
             .iter()
             .map(|item| &item.origin)
             .chain(timeline.unplaced.iter().map(|item| &item.origin))
-            .filter(|origin| {
-                !matches!(
-                    origin,
-                    TimelineOrigin::Event {
-                        duplicate_of: Some(_),
-                        ..
-                    }
-                )
-            })
+    };
+    // A restored selection can contain copies without their original. Reserve
+    // one representative before applying the correlation input limit.
+    let mut restored_copies = HashMap::new();
+    for origin in all_origins() {
+        if let TimelineOrigin::Event {
+            stable_id,
+            event_id,
+            observation_digest: None,
+            duplicate_of: Some(first),
+            ..
+        } = origin
+        {
+            restored_copies
+                .entry((first, event_id))
+                .or_insert(stable_id);
+        }
+    }
+    if !restored_copies.is_empty() {
+        for origin in all_origins() {
+            if let TimelineOrigin::Event {
+                stable_id,
+                event_id,
+                duplicate_of: None,
+                ..
+            } = origin
+            {
+                restored_copies.remove(&(stable_id, event_id));
+            }
+        }
+    }
+    let origins = || {
+        all_origins().filter(|origin| match origin {
+            TimelineOrigin::Event {
+                stable_id,
+                event_id,
+                observation_digest,
+                duplicate_of: Some(first),
+                ..
+            } => {
+                observation_digest.is_none()
+                    && restored_copies.get(&(first, event_id)) == Some(&stable_id)
+            }
+            _ => true,
+        })
     };
     let complete = || origins().filter(|origin| !is_transport_projected(origin));
     let projection = select_correlation_origins(complete(), limit);

@@ -401,6 +401,49 @@ mod native_observation_identity {
         }
     }
 
+    fn original_copy_and_peer() -> (UnifiedTimeline, UnifiedTimeline) {
+        let a = activity_event();
+        let mut b = a.clone();
+        b.event_record_id += 1;
+        b.timestamp_epoch = 2_000;
+        let native = build(&[], &[a.clone(), a, b]);
+        let restored = serde_json::from_str(&serde_json::to_string(&native).unwrap()).unwrap();
+        (native, restored)
+    }
+
+    #[test]
+    fn restored_copy_remains_a_competitor_after_append() {
+        let (_, mut selected) = original_copy_and_peer();
+        selected.items.remove(0);
+        let mut c = activity_event();
+        c.event_record_id += 2;
+        c.timestamp_epoch = 3_000;
+        append(&mut selected, &[], &[c]);
+        assert_eq!(selected.items.len(), 3);
+        assert_eq!(selected.edges.len(), 3, "{:?}", selected.edges);
+        assert!(selected
+            .edges
+            .iter()
+            .all(|edge| edge.strength == TimelineCorrelationStrength::Ambiguous));
+    }
+
+    #[test]
+    fn restored_copy_and_native_original_are_not_omitted_competitors() {
+        use cmtraceopen_parser::unified_timeline::correlate_origins_with_omissions;
+
+        let (native, restored) = original_copy_and_peer();
+        let original = &native.items[0].origin;
+        let copy = &restored.items[1].origin;
+        let peer = &restored.items[2].origin;
+        for (retained, omitted) in [(original, copy), (copy, original)] {
+            let (edges, gaps) = correlate_origins_with_omissions([retained, peer], [omitted]);
+            assert_eq!(edges.len(), 1);
+            assert_eq!(edges[0].strength, TimelineCorrelationStrength::Exact);
+            assert!(edges[0].coverage.gap.is_none());
+            assert!(gaps.is_empty(), "{gaps:?}");
+        }
+    }
+
     fn both(rows: &[EvtxRecord]) -> [UnifiedTimeline; 2] {
         let mut split = build(&[], &rows[..1]);
         append(&mut split, &[], &rows[1..]);

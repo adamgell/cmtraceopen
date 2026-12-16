@@ -1431,40 +1431,59 @@ pub fn correlate_origins_with_omissions<'a>(
     };
 
     // Index retained rows only. Native digests remain authoritative when both exist.
+    #[derive(Default)]
+    struct Retained {
+        native: bool,
+        original: bool,
+        copy: bool,
+    }
     let mut digests = HashSet::new();
     let mut public_events = HashSet::new();
-    let mut originals = HashSet::new();
-    let mut copies = HashSet::new();
+    let mut retained = HashMap::<_, Retained>::new();
     let mut origins = origins
         .into_iter()
         .filter(|&origin| {
             let Some((key, digest, is_copy)) = event(origin) else {
                 return true;
             };
-            if !is_copy {
-                originals.insert(key);
-                if digest.is_none() {
-                    public_events.insert(origin);
-                }
-            } else if digest.is_some() {
-                copies.insert(key);
+            let group = retained.entry(key).or_default();
+            group.native |= digest.is_some();
+            group.original |= !is_copy;
+            group.copy |= is_copy && digest.is_some();
+            if !is_copy && digest.is_none() {
+                public_events.insert(origin);
             }
             digest.is_none_or(|digest| digests.insert(digest))
         })
         .collect::<Vec<_>>();
-    origins.retain(|&origin| match event(origin) {
-        Some((key, None, true)) => !originals.contains(&key) && copies.insert(key),
-        Some((key, None, false)) => !copies.contains(&key),
-        _ => true,
+    origins.retain(|&origin| {
+        let Some((key, None, is_copy)) = event(origin) else {
+            return true;
+        };
+        let Some(group) = retained.get_mut(&key) else {
+            return true;
+        };
+        if group.copy || (is_copy && group.original) {
+            return false;
+        }
+        group.copy |= is_copy;
+        true
     });
-    let omitted_origins = omitted_origins
-        .into_iter()
-        .filter(|&origin| match event(origin) {
-            Some((_, Some(digest), _)) => !digests.contains(digest),
-            Some((key, None, true)) => !originals.contains(&key) && !copies.contains(&key),
-            Some((key, None, false)) => !copies.contains(&key) && !public_events.contains(origin),
-            None => false,
-        });
+    let omitted_origins = omitted_origins.into_iter().filter(|&origin| {
+        let Some((key, digest, is_copy)) = event(origin) else {
+            return false;
+        };
+        if digest.is_some_and(|digest| digests.contains(digest)) {
+            return false;
+        }
+        let Some(group) = retained.get(&key) else {
+            return true;
+        };
+        if digest.is_some() && group.native {
+            return true;
+        }
+        !is_copy && !group.copy && !public_events.contains(origin)
+    });
     let reused_record_key = has_reused_event_record_numbers(origins.iter().copied());
     let observations = origins
         .iter()
