@@ -339,11 +339,23 @@ fn redact_export_text(value: &str) -> String {
         );
         cursor = content_start + marker_len + replacement.len();
     }
-    if export_text_fits_next_pass(&redacted) {
-        redacted
-    } else {
-        REDACTION_OVERSIZE_MARKER.to_owned()
+    if !export_text_fits_next_pass(&redacted) {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
     }
+    // A raw unquoted ID ends at whitespace. Once it becomes a token, the shared
+    // rules also protect spaced identity tails. Apply that rule on the first export.
+    if redacted != value
+        && redacted.match_indices('[').any(|(index, _)| {
+            split_leading_token(&redacted[index..])
+                .is_some_and(|(_, tail)| tail.starts_with([' ', '\t']))
+        })
+    {
+        redacted = redact_shared_export_text(&redacted);
+        if !export_text_fits_next_pass(&redacted) {
+            return REDACTION_OVERSIZE_MARKER.to_owned();
+        }
+    }
+    redacted
 }
 
 /// Map-derived column names present across `records`, in first-seen order.
@@ -590,13 +602,8 @@ pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
             .iter()
             .map(|column| {
                 let property = redact_mapped_property(&column.property);
-                let labeled =
+                let text =
                     redact_labeled_value(mapped_property_label(&column.property), &column.text);
-                let text = if labeled == column.text {
-                    redact_export_text(&column.text)
-                } else {
-                    labeled
-                };
                 super::maps::MappedColumn {
                     property,
                     text,
@@ -613,10 +620,10 @@ fn redact_labeled_value(label: &str, value: &str) -> String {
     }
     let prefix = format!("{label}:");
     let redacted = redact_export_text(&format!("{prefix}{value}"));
-    redacted
-        .strip_prefix(&prefix)
-        .unwrap_or(&redacted)
-        .to_owned()
+    // A synthetic outer label hides the first line of an embedded Security message.
+    // Restore its boundary even if a later line already changed in the labeled pass.
+    let inner = redacted.strip_prefix(&prefix).unwrap_or(&redacted);
+    redact_export_text(inner)
 }
 
 fn redact_xml_value(label: &str, value: &str) -> String {
