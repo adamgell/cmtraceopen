@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Windows installer signing** (#1024). The release and nightly workflows now sign each MSI after packaging. This fixes builds that stopped when the packaging tool tried to validate the timestamp server.
 - **Jump to log line** (#1053). Opening a deployment error or following a link into a merged log now selects the line in the correct file, even when several files share that line number. A rollover in another file no longer cancels the jump.
 - **Log selection and filters** (#1053). Reopening a live Windows Firewall log restores file order. Rolling over a file clears selections that pointed to replaced rows. Returning to a cached filter restores its results without showing errors or late results from another file.
 - **Timestamps and event recovery** (#1044). Preserve leap seconds and long fractional timestamps in Intune logs, keep ESP elapsed-time checks accurate across leap seconds, and report gaps when recovering Windows event records.
