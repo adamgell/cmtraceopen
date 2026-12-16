@@ -54,6 +54,42 @@ it("projects enrollment and SCP identities consistently", () => {
   expect(scp?.domainController).toBe(`dc01.${scp?.tenantDomain}`);
 });
 
+it("matches the live capture probes and redacted SCP keywords", () => {
+  const { activeEvidence } = analysisResult();
+  expect.soft(activeEvidence?.connectivityTests.map(({ endpoint }) => endpoint)).toEqual([
+    "https://enterpriseregistration.windows.net",
+    "https://login.microsoftonline.com",
+    "https://device.login.microsoftonline.com",
+    "https://autologon.microsoftazuread-sso.com",
+  ]);
+  const scp = activeEvidence?.scpQuery;
+  expect(scp).toMatchObject({
+    scpFound: true,
+    error: null,
+    keywords: expect.arrayContaining([
+      `azureADName:${scp?.tenantDomain}`,
+      `azureADId:${scp?.azureadId}`,
+    ]),
+  });
+});
+
+it("matches the live collector's normalized EnterpriseMgmt task GUID", () => {
+  const { enrollmentEvidence, scheduledTaskEvidence } = analysisResult();
+  const guid = enrollmentEvidence?.enrollments[0]?.guid;
+  expect(scheduledTaskEvidence?.enterpriseMgmtGuids).toEqual([
+    guid?.replace(/^\{|\}$/g, "").toLowerCase(),
+  ]);
+});
+
+it("resolves live evidence to the staged command output", () => {
+  const { bundlePath, evidenceFilePath, resolvedPath } = sourceContext();
+  expect.soft(bundlePath).toMatch(
+    /\\cmtraceopen-dsregcmd-capture-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
+  expect(evidenceFilePath).toBe(`${bundlePath}\\evidence\\command-output\\dsregcmd-status.txt`);
+  expect(resolvedPath).toBe(evidenceFilePath);
+});
+
 it.each([true, false])("reports AAD event errors only with bundle evidence %s", (withBundleEvidence) => {
   const { eventLogAnalysis, diagnostics } = analysisResult(withBundleEvidence);
   const aadFinding = diagnostics.find((item) => item.id === "event-log-aad-errors");

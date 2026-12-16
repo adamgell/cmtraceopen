@@ -14,10 +14,11 @@ const MDM_COMPLIANCE_URL = "https://portal.manage.microsoft.com/?portalAction=Co
 const ENROLLMENT_GUID = "11111111-1111-1111-1111-111111111111";
 const TENANT_ID = "[tenant:fc846d1f1b86a9a3]";
 const TENANT_DOMAIN = "[tenant:eeee7ceef56f88f3]";
-const CAPTURED_AT = "2026-01-15T12:00:00.000Z";
+const CLIENT_TIME = "2026-01-15T12:00:00Z";
+const CAPTURED_AT = "2026-01-15T12:00:05.000Z";
 const PRT_UPDATED_AT = "2026-01-15T06:00:00Z";
 const JOIN_TYPE_LABEL = "Hybrid Entra ID Joined";
-const BUNDLE_PATH = "C:\\temp\\dsregcmd-capture";
+const BUNDLE_PATH = "C:\\temp\\cmtraceopen-dsregcmd-capture-11111111-2222-4333-8444-555555555555";
 
 function machinePolicyValue(displayValue: boolean): DsregcmdPolicyEvidenceValue {
   return {
@@ -117,7 +118,7 @@ function fixtureFacts(): DsregcmdFacts {
       requestId: null,
       diagnosticsReference: null,
       userContext: "UN-ELEVATED User",
-      clientTime: CAPTURED_AT,
+      clientTime: CLIENT_TIME,
     },
     preJoinTests: {
       adConnectivityTest: null,
@@ -165,7 +166,7 @@ export function eventLogAnalysis(): EventLogAnalysis {
     provider: "Microsoft-Windows-AAD",
     eventId: 1098,
     severity: "Error",
-    timestamp: CAPTURED_AT,
+    timestamp: "2026-01-15T12:00:00.000Z",
     computer: "[host:f264980de1fb7097]",
     message: "PRT refresh failed",
     correlationActivityId: null,
@@ -255,7 +256,7 @@ export function analysisResult(withBundleEvidence = true): DsregcmdAnalysisResul
       azureAdPrtPresent: true,
       stalePrt: true,
       prtLastUpdate: PRT_UPDATED_AT,
-      prtReferenceTime: CAPTURED_AT,
+      prtReferenceTime: CLIENT_TIME,
       prtAgeHours: 6,
       tpmProtected: null,
       certificateValidFrom: "2025-04-15T12:00:00Z",
@@ -273,7 +274,7 @@ export function analysisResult(withBundleEvidence = true): DsregcmdAnalysisResul
         category: "dynamic",
         title: "Azure AD PRT appears stale",
         summary: "AzureAdPrtUpdateTime is older than the 4-hour threshold (6.0 hours).",
-        evidence: [`AzureAdPrtUpdateTime: ${PRT_UPDATED_AT}`, `Client Time: ${CAPTURED_AT}`],
+        evidence: [`AzureAdPrtUpdateTime: ${PRT_UPDATED_AT}`, `Client Time: ${CLIENT_TIME}`],
         nextChecks: [
           "Check whether token renewal is being blocked by sign-in, network, or device auth issues.",
           "Review the last PRT acquisition attempt and any AADSTS codes.",
@@ -332,25 +333,28 @@ export function analysisResult(withBundleEvidence = true): DsregcmdAnalysisResul
     },
     activeEvidence: {
       connectivityTests: [
-        {
-          endpoint: "https://login.microsoftonline.com",
-          reachable: true,
-          statusCode: 200,
-          latencyMs: 40,
-          errorMessage: null,
-          timestamp: "2026-01-15T12:00:00.000Z",
-        },
-      ],
+        "https://enterpriseregistration.windows.net",
+        "https://login.microsoftonline.com",
+        "https://device.login.microsoftonline.com",
+        "https://autologon.microsoftazuread-sso.com",
+      ].map((endpoint, index) => ({
+        endpoint,
+        reachable: true,
+        statusCode: 200,
+        latencyMs: 40,
+        errorMessage: null,
+        timestamp: `2026-01-15T12:00:0${index + 1}+00:00`,
+      })),
       scpQuery: {
         scpFound: true,
         tenantDomain: TENANT_DOMAIN,
         azureadId: TENANT_ID,
-        keywords: ["aADDomainName"],
+        keywords: [`azureADName:${TENANT_DOMAIN}`, `azureADId:${TENANT_ID}`],
         domainController: `dc01.${TENANT_DOMAIN}`,
         error: null,
       },
     },
-    scheduledTaskEvidence: { enterpriseMgmtGuids: [`{${ENROLLMENT_GUID}}`] },
+    scheduledTaskEvidence: { enterpriseMgmtGuids: [ENROLLMENT_GUID] },
     eventLogAnalysis: eventLogAnalysis(),
   };
   if (withBundleEvidence) {
@@ -395,7 +399,7 @@ export function sourceContext(kind: "capture" | "file" = "capture"): DsregcmdSou
     };
   }
   const bundlePath = BUNDLE_PATH;
-  const evidenceFilePath = `${bundlePath}\\dsregcmd.txt`;
+  const evidenceFilePath = `${bundlePath}\\evidence\\command-output\\dsregcmd-status.txt`;
   return {
     source: { kind: "capture" },
     requestedPath: null,
