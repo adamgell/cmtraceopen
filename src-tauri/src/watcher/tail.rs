@@ -227,9 +227,8 @@ enum PendingReset {
 #[derive(Default)]
 struct DecodedTailBytes {
     text: String,
-    pending_byte: Option<u8>,
-    pending_utf8_bytes: Vec<u8>,
-    pending_utf8_selection: Option<ResolvedParser>,
+    pending_scalar_bytes: Vec<u8>,
+    pending_scalar_selection: Option<ResolvedParser>,
     malformed: bool,
 }
 
@@ -321,12 +320,10 @@ pub struct TailReader {
     discarding_capped_initial_line: bool,
     /// File encoding detected from BOM during initial parse.
     encoding: FileEncoding,
-    /// Leftover partial byte from a UTF-16 read boundary split.
-    pending_byte: Option<u8>,
-    /// Incomplete UTF-8 scalar suffix retained across append boundaries.
-    pending_utf8_bytes: Vec<u8>,
-    /// Parser selection that owns the incomplete UTF-8 scalar suffix.
-    pending_utf8_selection: Option<ResolvedParser>,
+    /// At most three bytes of a split UTF-8 or UTF-16 scalar, owned by this generation.
+    pending_scalar_bytes: Vec<u8>,
+    /// Parser selection that owns the incomplete scalar.
+    pending_scalar_selection: Option<ResolvedParser>,
     #[cfg(test)]
     max_pending_bytes_observed: usize,
 }
@@ -403,9 +400,8 @@ impl TailReader {
                 .map(PendingInitialLogicalRecord::new),
             discarding_capped_initial_line: false,
             encoding,
-            pending_byte: None,
-            pending_utf8_bytes: Vec::new(),
-            pending_utf8_selection: None,
+            pending_scalar_bytes: Vec::new(),
+            pending_scalar_selection: None,
             #[cfg(test)]
             max_pending_bytes_observed: 0,
         }
@@ -585,8 +581,7 @@ impl TailReader {
     ) -> Result<(TailBatch, bool), crate::error::AppError> {
         let start = self.byte_offset;
         let mut batch = TailBatch::empty(false);
-        let mut read_incomplete =
-            self.pending_byte.is_some() || !self.pending_utf8_bytes.is_empty();
+        let mut read_incomplete = !self.pending_scalar_bytes.is_empty();
         if end != start {
             let len = usize::try_from(end - start).map_err(|_| {
                 std::io::Error::other("Retired log suffix exceeds addressable memory")
@@ -604,9 +599,7 @@ impl TailReader {
                 self.encoding
             };
             let mut decoded = self.decode_tail_bytes(buffer, encoding, false, true)?;
-            read_incomplete = decoded.malformed
-                || decoded.pending_byte.is_some()
-                || !decoded.pending_utf8_bytes.is_empty();
+            read_incomplete = decoded.malformed || !decoded.pending_scalar_bytes.is_empty();
             if read_incomplete {
                 // A corrupt suffix cannot establish the end of an open physical line.
                 let delimiter = decoded.text.rfind('\n').map_or(0, |index| index + 1);
@@ -663,9 +656,8 @@ impl TailReader {
     ) -> TailBatch {
         debug_assert!(!at_retired_end || !decoded.malformed);
         self.encoding = encoding;
-        self.pending_byte = decoded.pending_byte;
-        self.pending_utf8_bytes = decoded.pending_utf8_bytes;
-        self.pending_utf8_selection = decoded.pending_utf8_selection;
+        self.pending_scalar_bytes = decoded.pending_scalar_bytes;
+        self.pending_scalar_selection = decoded.pending_scalar_selection;
         let new_text = decoded.text;
         let received_text = !new_text.is_empty();
 
@@ -829,69 +821,15 @@ impl TailReader {
         reset: bool,
         recover_retired_prefix: bool,
     ) -> Result<DecodedTailBytes, crate::error::AppError> {
-        if encoding != FileEncoding::Utf8 {
-            let previous_byte = if reset { None } else { self.pending_byte };
-            let decode_buffer = if let Some(previous_byte) = previous_byte {
-                let mut combined = Vec::with_capacity(buffer.len().saturating_add(1));
-                combined.push(previous_byte);
-                combined.extend_from_slice(&buffer);
-                combined
-            } else {
-                buffer
-            };
-            let decode_len = decode_buffer.len() - decode_buffer.len() % 2;
-            let pending_byte = decode_buffer.get(decode_len).copied();
-            if recover_retired_prefix {
-                // A lossy decode would turn a damaged suffix into apparent readable EOF.
-                let from_bytes = if encoding == FileEncoding::Utf16Le {
-                    u16::from_le_bytes
-                } else {
-                    u16::from_be_bytes
-                };
-                let (pairs, _) = decode_buffer.as_chunks::<2>();
-                let units = pairs.iter().copied().map(from_bytes);
-                let mut decoded = DecodedTailBytes {
-                    text: String::with_capacity(decode_len / 2),
-                    pending_byte,
-                    ..DecodedTailBytes::default()
-                };
-                for (index, scalar) in char::decode_utf16(units).enumerate() {
-                    let Ok(ch) = scalar else {
-                        decoded.malformed = true;
-                        break;
-                    };
-                    if index == 0 && self.byte_offset == 0 && ch == '\u{feff}' {
-                        continue;
-                    }
-                    if ch == '\n' && decoded.text.ends_with('\r') {
-                        decoded.text.pop();
-                    }
-                    decoded.text.push(ch);
-                }
-                return Ok(decoded);
-            }
-            let text =
-                parser::decode_bytes(&decode_buffer[..decode_len], encoding).map_err(|error| {
-                    crate::error::AppError::Internal(format!(
-                        "Failed to decode tailed bytes: {error}"
-                    ))
-                })?;
-            return Ok(DecodedTailBytes {
-                text,
-                pending_byte,
-                ..DecodedTailBytes::default()
-            });
-        }
-
         let previous_carry = if reset {
             &[][..]
         } else {
-            &self.pending_utf8_bytes
+            &self.pending_scalar_bytes
         };
         let previous_carry_selection = if reset {
             None
         } else {
-            self.pending_utf8_selection.clone()
+            self.pending_scalar_selection.clone()
         };
         let decoded_start_offset = if reset {
             0
@@ -907,6 +845,56 @@ impl TailReader {
             combined.extend_from_slice(&buffer);
             combined
         };
+
+        if encoding != FileEncoding::Utf8 {
+            let from_bytes = if encoding == FileEncoding::Utf16Le {
+                u16::from_le_bytes
+            } else {
+                u16::from_be_bytes
+            };
+            let (pairs, _) = decode_buffer.as_chunks::<2>();
+            // A high surrogate can be followed by the first byte of its low surrogate.
+            let split_pair = pairs
+                .last()
+                .is_some_and(|pair| (0xd800..=0xdbff).contains(&from_bytes(*pair)));
+            let complete = pairs.len() - usize::from(split_pair);
+            let decode_len = complete * 2;
+            let mut decoded = DecodedTailBytes {
+                pending_scalar_bytes: decode_buffer[decode_len..].to_vec(),
+                ..DecodedTailBytes::default()
+            };
+            if !decoded.pending_scalar_bytes.is_empty() {
+                decoded.pending_scalar_selection =
+                    previous_carry_selection.or_else(|| Some(self.parser_selection.clone()));
+            }
+            if !recover_retired_prefix {
+                decoded.text = parser::decode_bytes(&decode_buffer[..decode_len], encoding)
+                    .map_err(|error| {
+                        crate::error::AppError::Internal(format!(
+                            "Failed to decode tailed bytes: {error}"
+                        ))
+                    })?;
+                return Ok(decoded);
+            }
+
+            // A lossy decode would turn a damaged suffix into apparent readable EOF.
+            decoded.text.reserve(complete);
+            let units = pairs[..complete].iter().copied().map(from_bytes);
+            for (index, scalar) in char::decode_utf16(units).enumerate() {
+                let Ok(ch) = scalar else {
+                    decoded.malformed = true;
+                    break;
+                };
+                if index == 0 && decoded_start_offset == 0 && ch == '\u{feff}' {
+                    continue;
+                }
+                if ch == '\n' && decoded.text.ends_with('\r') {
+                    decoded.text.pop();
+                }
+                decoded.text.push(ch);
+            }
+            return Ok(decoded);
+        }
 
         if decoded_start_offset == 0 && decode_buffer.starts_with(&[0xEF, 0xBB, 0xBF]) {
             decode_buffer.drain(..3);
@@ -946,14 +934,13 @@ impl TailReader {
                 })?;
                 Ok(DecodedTailBytes {
                     text,
-                    pending_utf8_bytes: suffix,
-                    pending_utf8_selection: if malformed_utf8 {
+                    pending_scalar_bytes: suffix,
+                    pending_scalar_selection: if malformed_utf8 {
                         None
                     } else {
                         previous_carry_selection.or_else(|| Some(self.parser_selection.clone()))
                     },
                     malformed: malformed_utf8,
-                    ..DecodedTailBytes::default()
                 })
             }
         }
@@ -977,7 +964,7 @@ impl TailReader {
                 .as_ref()
                 .is_some_and(|(selection, _)| selection != &self.parser_selection)
             || self
-                .pending_utf8_selection
+                .pending_scalar_selection
                 .as_ref()
                 .is_some_and(|selection| selection != &self.parser_selection)
             || (self.pending_initial_logical_record.is_some()
@@ -1224,9 +1211,8 @@ impl TailReader {
     /// Pending state belongs to exactly one framing family at a time: Company
     /// Portal logical records flush through their amendment-aware path, and
     /// every other selection flushes through the inventory-aware text flush.
-    /// An incomplete UTF-8 suffix is not decoded lossily: once no later bytes
-    /// can complete it, consuming it contributes exactly one surfaced parse
-    /// error.
+    /// Once no later bytes can complete a pending scalar, consuming its bytes
+    /// contributes exactly one surfaced parse error.
     fn finalize_pending_input(&mut self) -> TailBatch {
         let company_portal_owner = self
             .pending_logical_record
@@ -1243,9 +1229,9 @@ impl TailReader {
         } else {
             self.flush_pending_text()
         };
-        let incomplete_utf8 = !std::mem::take(&mut self.pending_utf8_bytes).is_empty();
-        self.pending_utf8_selection = None;
-        if incomplete_utf8 {
+        let incomplete_scalar = !std::mem::take(&mut self.pending_scalar_bytes).is_empty();
+        self.pending_scalar_selection = None;
+        if incomplete_scalar {
             batch.parse_errors = batch.parse_errors.saturating_add(1);
         }
         batch
@@ -2239,7 +2225,7 @@ mod tests {
             .expect("an incomplete terminal scalar should remain pending");
         assert!(batch.entries.is_empty());
         assert_eq!(batch.parse_errors, 0);
-        assert_eq!(reader.pending_utf8_bytes, prefix);
+        assert_eq!(reader.pending_scalar_bytes, prefix);
         (path, reader)
     }
 
@@ -2326,7 +2312,7 @@ mod tests {
                     .expect("incomplete scalar should remain pending")
                     .entries
                     .is_empty());
-                assert!(reader.pending_utf8_bytes.len() <= 3);
+                assert!(reader.pending_scalar_bytes.len() <= 3);
 
                 let suffix = "-TAIL\n[Thu Jul 30 13:05:02 2026][8604] - NEXT\n";
                 append_bytes(&path, &scalar.as_bytes()[split..]);
@@ -2409,7 +2395,7 @@ mod tests {
             assert_eq!(finalized.entries.len(), 1, "{label}");
             assert_eq!(finalized.entries[0].message, "TERMINAL-CONTENT", "{label}");
             assert!(!finalized.entries[0].message.contains('�'), "{label}");
-            assert!(reader.pending_utf8_bytes.is_empty(), "{label}");
+            assert!(reader.pending_scalar_bytes.is_empty(), "{label}");
 
             let repeated = reader.finalize_pending_input();
             assert_eq!(repeated.parse_errors, 0, "{label}");
@@ -2438,7 +2424,7 @@ mod tests {
         let finalized = reader.finalize_pending_input();
         assert_eq!(finalized.parse_errors, 1);
         assert!(finalized.entries.is_empty());
-        assert!(reader.pending_utf8_bytes.is_empty());
+        assert!(reader.pending_scalar_bytes.is_empty());
 
         fs::remove_file(path).expect("should clean up terminal BOM fixture");
     }
@@ -2455,7 +2441,7 @@ mod tests {
         assert_eq!(finalized.parse_errors, 1);
         assert_eq!(finalized.entries.len(), 1);
         assert_eq!(finalized.entries[0].message, "TERMINAL-CONTENT");
-        assert!(reader.pending_utf8_bytes.is_empty());
+        assert!(reader.pending_scalar_bytes.is_empty());
 
         fs::remove_file(path).expect("should clean up parser-change fixture");
     }
@@ -2483,7 +2469,7 @@ mod tests {
             .expect("parser change should finalize carry-only decoder state");
         assert_eq!(finalized.parse_errors, 1);
         assert!(finalized.entries.is_empty());
-        assert!(reader.pending_utf8_bytes.is_empty());
+        assert!(reader.pending_scalar_bytes.is_empty());
 
         fs::remove_file(path).expect("should clean up carry-only fixture");
     }
@@ -2515,7 +2501,7 @@ mod tests {
             assert!(reset.amendments.is_empty(), "{label}");
             assert_eq!(reset.parse_errors, 0, "{label}");
             assert_eq!(reset.observed_through_line, None, "{label}");
-            assert!(reader.pending_utf8_bytes.is_empty(), "{label}");
+            assert!(reader.pending_scalar_bytes.is_empty(), "{label}");
             assert!(reader.pending_fragment.is_empty(), "{label}");
             assert!(reader.pending_logical_record.is_none(), "{label}");
             assert_eq!(reader.next_id, 1, "{label}");
@@ -2546,7 +2532,7 @@ mod tests {
         assert_eq!(emitted.parse_errors, 1);
         assert_eq!(emitted.entries.len(), 1);
         assert_eq!(emitted.entries[0].message, "TERMINAL-CONTENT");
-        assert!(reader.pending_utf8_bytes.is_empty());
+        assert!(reader.pending_scalar_bytes.is_empty());
 
         fs::remove_file(path).expect("should clean up watcher-exit fixture");
     }
@@ -2573,7 +2559,7 @@ mod tests {
         };
         assert!(error.to_string().contains("invalid UTF-8"));
         assert_eq!(reader.byte_offset, 0);
-        assert!(reader.pending_utf8_bytes.is_empty());
+        assert!(reader.pending_scalar_bytes.is_empty());
         assert!(reader.pending_fragment.is_empty());
         assert!(reader.pending_logical_record.is_none());
         assert_eq!(reader.next_id, 0);
@@ -2602,9 +2588,9 @@ mod tests {
         };
         assert!(error.to_string().contains("invalid UTF-8"));
         assert_eq!(reader.byte_offset, 1);
-        assert_eq!(reader.pending_utf8_bytes, vec![0xE2]);
+        assert_eq!(reader.pending_scalar_bytes, vec![0xE2]);
         assert!(reader
-            .pending_utf8_selection
+            .pending_scalar_selection
             .as_ref()
             .is_some_and(|selection| selection == &reader.parser_selection));
         assert!(reader.pending_fragment.is_empty());

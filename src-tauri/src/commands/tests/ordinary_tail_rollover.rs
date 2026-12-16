@@ -332,6 +332,82 @@ fn verified_rollover_preserves_only_complete_lines_before_retired_decode_failure
 }
 
 #[test]
+fn verified_rollover_carries_split_utf16_pairs_only_within_their_generation() {
+    use std::io::Write;
+
+    let lines: Vec<_> = CORPUS.lines().collect();
+    let prefix = format!("\u{feff}{}\r\n{}", lines[0], lines[1]);
+    let start = prefix.encode_utf16().count() * 2;
+    let second = format!("{}\u{1f600}", lines[1]);
+    for little in [true, false] {
+        let bytes = if little {
+            u16::to_le_bytes
+        } else {
+            u16::to_be_bytes
+        };
+        let data: Vec<_> = format!("{prefix}\u{1f600}\r\n{}\r\n", lines[2])
+            .encode_utf16()
+            .flat_map(bytes)
+            .collect();
+        for (first, held) in [(2, 2), (3, 3), (2, 3), (1, 1)] {
+            for (complete, poll) in [(true, false), (true, true), (false, false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let active = dir.path().join("A.log");
+                fs::write(&active, &data[..start + first]).unwrap();
+                let append = |chunk: &[u8]| {
+                    let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+                    file.write_all(chunk).unwrap();
+                };
+                let mut reader =
+                    TailReader::new(active.clone(), 0, ResolvedParser::plain_text(), 0, 1);
+                reader.seed_file_identity(Some(identity(&active)));
+                let initial = reader.read_new_entries().unwrap();
+                assert_eq!(initial.entries.len(), 1);
+                assert_eq!(initial.entries[0].message, lines[0]);
+                if held > first {
+                    append(&data[start + first..start + held]);
+                    assert!(reader.read_new_entries().unwrap().entries.is_empty());
+                }
+                if complete {
+                    append(&data[start + held..]);
+                }
+                let polled = poll.then(|| reader.read_new_entries().unwrap());
+                fs::rename(&active, active.with_extension("lo_")).unwrap();
+                write_line(&active, lines[0]);
+                let reset = reader.read_new_entries().unwrap();
+                assert!(reset.reset);
+                assert_eq!(reset.entries.len(), 1);
+                assert_eq!(reset.entries[0].message, lines[0]);
+                assert_eq!(reset.entries[0].line_number, 1);
+
+                let batch = if let Some(batch) = polled {
+                    assert!(reset.retired_final_batch.is_none());
+                    batch
+                } else {
+                    let retired = reset.retired_final_batch.expect("verified retired batch");
+                    assert_eq!(
+                        retired.read_incomplete, !complete,
+                        "little={little}, first={first}, held={held}"
+                    );
+                    retired.batch
+                };
+                if complete {
+                    assert_eq!(batch.entries.len(), 2);
+                    assert_eq!(batch.entries[0].message, second);
+                    assert_eq!(batch.entries[0].line_number, 2);
+                    assert_eq!(batch.entries[1].message, lines[2]);
+                    assert_eq!(batch.entries[1].line_number, 3);
+                    assert_eq!(batch.observed_through_line, Some(3));
+                } else {
+                    assert!(batch.entries.is_empty());
+                    assert_eq!(batch.observed_through_line, None);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn verified_rollover_stops_before_an_unpaired_utf16_surrogate() {
     use std::io::Write;
 
