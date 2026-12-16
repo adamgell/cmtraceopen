@@ -16,6 +16,7 @@ interface LogRowProps {
   gridTemplateColumns: string;
   listFontSize: number;
   rowLineHeight: number;
+  logTextLineLimit: number;
   severityPalette: LogSeverityPalette;
   highlightText: string;
   highlightCaseSensitive: boolean;
@@ -34,16 +35,11 @@ interface LogRowProps {
   markerCategories?: MarkerCategory[];
 }
 
-/** Subtle tint for find-match rows (not the active selection). */
-const FIND_MATCH_OVERLAY = "rgba(255, 210, 50, 0.18)";
-
 function getRowStyle(
   entry: LogEntry,
   isSelected: boolean,
-  isFindMatch: boolean,
   palette: LogSeverityPalette
 ) {
-
   if (isSelected) {
     return {
       backgroundColor: tokens.colorBrandBackground,
@@ -71,14 +67,6 @@ function getRowStyle(
       bg = palette.info.background;
       color = palette.info.text;
       break;
-  }
-
-  if (isFindMatch) {
-    return {
-      backgroundColor: bg,
-      backgroundImage: `linear-gradient(${FIND_MATCH_OVERLAY}, ${FIND_MATCH_OVERLAY})`,
-      color,
-    };
   }
 
   return { backgroundColor: bg, color };
@@ -247,6 +235,7 @@ export const LogRow = memo(function LogRow({
   gridTemplateColumns,
   listFontSize,
   rowLineHeight,
+  logTextLineLimit,
   severityPalette,
   highlightText,
   highlightCaseSensitive,
@@ -262,7 +251,7 @@ export const LogRow = memo(function LogRow({
   onSetMarkerCategory,
   markerCategories,
 }: LogRowProps) {
-  const style = getRowStyle(entry, isSelected, isFindMatch, severityPalette);
+  const style = getRowStyle(entry, isSelected, severityPalette);
   const isUnparsedImeRecord =
     entry.format === "Plain" &&
     entry.tags?.includes("cmtrace:unparsed-ime-record");
@@ -306,6 +295,10 @@ export const LogRow = memo(function LogRow({
 
   // Multi-select visual: subtle blue background when no marker tint is present
   const showMultiSelectHighlight = isMultiSelected && !marker;
+  const leftEdge = `inset ${marker ? 3 : 4}px 0 0 ${leftBorderColor}`;
+  const rowShadow = isFindMatch && !isSelected
+    ? `${leftEdge}, inset 0 0 0 1px currentColor`
+    : leftEdge;
 
   return (
     <div
@@ -325,9 +318,7 @@ export const LogRow = memo(function LogRow({
         lineHeight: `${rowLineHeight}px`,
         whiteSpace: "nowrap",
         transition: "filter 80ms linear",
-        boxShadow: marker
-          ? `inset 3px 0 0 ${leftBorderColor}`
-          : `inset 4px 0 0 ${leftBorderColor}`,
+        boxShadow: rowShadow,
         ...(backgroundOverlays.length > 0
           ? { backgroundImage: backgroundOverlays.join(", ") }
           : {}),
@@ -529,18 +520,8 @@ export const LogRow = memo(function LogRow({
 
         // Message column: rich rendering with highlights and error code spans
         if (col.id === "message") {
-          return (
-            <div
-              key="message"
-              className="col-message"
-              style={{
-                minWidth: 0,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                padding: "1px 4px",
-                ...(entry.whatif ? { fontStyle: "italic" } : {}),
-              }}
-            >
+          const message = (
+            <>
               {isUnparsedImeRecord && (
                 <span
                   title="Incomplete IME record. Raw text and source line are retained; metadata has not been inferred."
@@ -558,6 +539,37 @@ export const LogRow = memo(function LogRow({
                 isSelected,
                 onErrorCodeClick
               )}
+            </>
+          );
+          return (
+            <div
+              key="message"
+              className="col-message"
+              style={{
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                padding: "1px 4px",
+                ...(entry.whatif ? { fontStyle: "italic" } : {}),
+              }}
+            >
+              {logTextLineLimit > 1 ? (
+                <div
+                  onBlur={({ currentTarget, relatedTarget }) => {
+                    if (!currentTarget.contains(relatedTarget)) currentTarget.scrollTop = 0;
+                  }}
+                  style={{
+                    display: "-webkit-box",
+                    WebkitBoxOrient: "vertical",
+                    WebkitLineClamp: logTextLineLimit,
+                    whiteSpace: "normal",
+                    overflowWrap: "anywhere",
+                    overflow: "hidden",
+                  }}
+                >
+                  {message}
+                </div>
+              ) : message}
             </div>
           );
         }

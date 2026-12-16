@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { readdir, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, relative, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
 const workflowsUrl = new URL("../workflows/", import.meta.url);
@@ -9,27 +12,6 @@ const actionsUrl = new URL("../actions/", import.meta.url);
 // `persist-credentials: false` under its own `with:`, and every later step that
 // runs repository code can read it.
 //
-// Ids are `<workflow file>:<job>:<ordinal of the checkout within the job,
-// starting at 1>`. The list is EXACT: the test fails when an entry names a
-// checkout that does not exist and when a listed checkout is already hardened
-// (remove the entry then). Any checkout that is not listed must be hardened.
-const PENDING_AUDIT = new Set([
-  // tracked in #906 (runs git tag and git push, so it needs the credential)
-  "cmtrace-nightly-signed.yml:publish-nightly-release:1",
-  // tracked in #906
-  "cmtrace-nightly-signed.yml:metadata:1",
-  // tracked in #906
-  "cmtrace-nightly-signed.yml:windows-signed-nightly:1",
-  // tracked in #906
-  "cmtrace-nightly-signed.yml:macos-signed-nightly:1",
-  // tracked in #906 (runs git tag and git push, so it needs the credential)
-  "codesign.yml:prepare-windows-release:1",
-  // tracked in #906
-  "codesign.yml:windows-signed-release:1",
-  // tracked in #906 (runs git fetch and git push, so it needs the credential)
-  "download-metrics.yml:snapshot:1",
-]);
-
 const stripComment = (line) => line.replace(/(^|\s)#.*$/, "").trimEnd();
 const indentOf = (line) => line.length - line.trimStart().length;
 const unquote = (s) => s.replace(/^(["'])(.*)\1$/, "$2");
@@ -148,13 +130,8 @@ export function findCheckouts(label, text) {
   return scan(label, text).checkouts;
 }
 
-export function evaluate(checkouts, pending) {
-  const ids = new Set(checkouts.map((c) => c.id));
-  return {
-    offenders: checkouts.filter((c) => !c.hardened && !pending.has(c.id)).map((c) => c.id),
-    missing: [...pending].filter((id) => !ids.has(id)),
-    staleHardened: checkouts.filter((c) => c.hardened && pending.has(c.id)).map((c) => c.id),
-  };
+function persistedCheckouts(checkouts) {
+  return checkouts.filter((checkout) => !checkout.hardened).map((checkout) => checkout.id);
 }
 
 async function readAll() {
@@ -162,17 +139,26 @@ async function readAll() {
   for (const name of (await readdir(workflowsUrl)).filter((n) => /\.ya?ml$/.test(n))) {
     sources.push([name, await readFile(new URL(name, workflowsUrl), "utf8")]);
   }
-  for (const dir of await readdir(actionsUrl, { withFileTypes: true }).catch(() => [])) {
-    if (!dir.isDirectory()) continue;
-    for (const file of ["action.yml", "action.yaml"]) {
-      const text = await readFile(new URL(`${dir.name}/${file}`, actionsUrl), "utf8").catch(() => null);
-      if (text !== null) sources.push([`actions/${dir.name}/${file}`, text]);
-    }
-  }
-  return sources;
+  return sources.concat(await readLocalActions(actionsUrl));
 }
 
-test("every actions/checkout sets persist-credentials: false or is pending audit", async () => {
+async function readLocalActions(root) {
+  const directory = fileURLToPath(root);
+  const entries = await readdir(directory, { withFileTypes: true, recursive: true }).catch((error) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const descriptors = entries.filter((entry) =>
+    (entry.isFile() || entry.isSymbolicLink()) && /^action\.ya?ml$/.test(entry.name),
+  );
+  return Promise.all(descriptors.map(async (entry) => {
+    const file = join(entry.parentPath, entry.name);
+    const label = relative(directory, file).split(sep).join("/");
+    return [`actions/${label}`, await readFile(file, "utf8")];
+  }));
+}
+
+test("every actions/checkout sets persist-credentials: false", async () => {
   const all = [];
   for (const [label, text] of await readAll()) {
     const result = scan(label, text);
@@ -187,10 +173,7 @@ test("every actions/checkout sets persist-credentials: false or is pending audit
   }
   assert.ok(all.length > 0, "expected to find actions/checkout steps");
 
-  const { offenders, missing, staleHardened } = evaluate(all, PENDING_AUDIT);
-  assert.deepEqual(offenders, [], "checkout without persist-credentials: false (issue #906): " + offenders.join(", "));
-  assert.deepEqual(missing, [], "PENDING_AUDIT names no checkout, remove it: " + missing.join(", "));
-  assert.deepEqual(staleHardened, [], "PENDING_AUDIT entry is already hardened, remove it: " + staleHardened.join(", "));
+  assert.deepEqual(persistedCheckouts(all), [], "checkout without persist-credentials: false");
 });
 
 const wf = (step) => `name: x
@@ -204,13 +187,13 @@ ${step}
 test("fixture: unhardened checkout is an offender", () => {
   const c = findCheckouts("a.yml", wf("      - uses: actions/checkout@abc # v1"));
   assert.deepEqual(c, [{ id: "a.yml:build:1", hardened: false }]);
-  assert.deepEqual(evaluate(c, new Set()).offenders, ["a.yml:build:1"]);
+  assert.deepEqual(persistedCheckouts(c), ["a.yml:build:1"]);
 });
 
 test("fixture: hardened checkout passes", () => {
   const c = findCheckouts("a.yml", wf("      - uses: actions/checkout@abc\n        with:\n          fetch-depth: 0\n          persist-credentials: false # ok"));
   assert.equal(c[0].hardened, true);
-  assert.deepEqual(evaluate(c, new Set()), { offenders: [], missing: [], staleHardened: [] });
+  assert.deepEqual(persistedCheckouts(c), []);
 });
 
 test("fixture: key under env: does not count", () => {
@@ -241,17 +224,10 @@ test("fixture: commented-out, quoted, true and expression values fail closed", (
   }
 });
 
-test("fixture: second checkout in an allowlisted job has its own id and fails", () => {
-  const c = findCheckouts("a.yml", wf("      - uses: actions/checkout@abc\n      - run: echo hi\n      - uses: actions/checkout@abc"));
+test("fixture: a hardened checkout does not cover a later checkout in the same job", () => {
+  const c = findCheckouts("a.yml", wf("      - uses: actions/checkout@abc\n        with:\n          persist-credentials: false\n      - uses: actions/checkout@abc"));
   assert.deepEqual(c.map((x) => x.id), ["a.yml:build:1", "a.yml:build:2"]);
-  assert.deepEqual(evaluate(c, new Set(["a.yml:build:1"])).offenders, ["a.yml:build:2"]);
-});
-
-test("fixture: hardened allowlisted checkout is stale, absent entry is missing", () => {
-  const c = findCheckouts("a.yml", wf("      - uses: actions/checkout@abc\n        with:\n          persist-credentials: false"));
-  const r = evaluate(c, new Set(["a.yml:build:1", "a.yml:gone:1"]));
-  assert.deepEqual(r.staleHardened, ["a.yml:build:1"]);
-  assert.deepEqual(r.missing, ["a.yml:gone:1"]);
+  assert.deepEqual(persistedCheckouts(c), ["a.yml:build:2"]);
 });
 
 test("fixture: quoted uses and lone dash steps are detected", () => {
@@ -284,6 +260,25 @@ runs:
   assert.deepEqual(findCheckouts("actions/c/action.yml", text), [{ id: "actions/c/action.yml:action:1", hardened: false }]);
 });
 
+test("fixture: checkout in a nested local action is an offender", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "checkout-contract-"));
+  try {
+    const action = join(directory, "group", "build");
+    await mkdir(action, { recursive: true });
+    await writeFile(join(action, "action.yaml"), `name: build
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@abc
+`);
+    const sources = await readLocalActions(pathToFileURL(directory + sep));
+    const checkouts = sources.flatMap(([label, text]) => findCheckouts(label, text));
+    assert.deepEqual(persistedCheckouts(checkouts), ["actions/group/build/action.yaml:action:1"]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("fixture: a flow-style checkout the scanner cannot parse trips the cross-check", () => {
   const r = scan("a.yml", wf("      - {uses: actions/checkout@abc}"));
   assert.notEqual(r.checkouts.length, r.mentions);
@@ -293,7 +288,7 @@ test("fixture: Actions/Checkout with no with: is an offender (case-insensitive)"
   const r = scan("a.yml", wf("      - uses: Actions/Checkout@abc"));
   assert.equal(r.mentions, 1);
   assert.deepEqual(r.checkouts, [{ id: "a.yml:build:1", hardened: false }]);
-  assert.deepEqual(evaluate(r.checkouts, new Set()).offenders, ["a.yml:build:1"]);
+  assert.deepEqual(persistedCheckouts(r.checkouts), ["a.yml:build:1"]);
 });
 
 test("fixture: an alias step is reported", () => {
