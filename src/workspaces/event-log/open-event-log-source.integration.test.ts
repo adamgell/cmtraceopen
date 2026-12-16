@@ -425,6 +425,53 @@ describe("source-open integration", () => {
     );
   });
 
+  it("keeps an ordinary streamed query loading after a folder expansion fails", async () => {
+    const batch = listeners.get("evtx-record-batch");
+    const complete = listeners.get("evtx-record-stream-complete");
+    if (!batch || !complete) throw new Error("Missing live query listeners");
+    const reply = deferred<EvtxParseResult>();
+    const channel = "Application";
+    useEvtxStore.setState({
+      sourceMode: "live",
+      channels: [{ name: channel, eventCount: 0, sourceType: "live" }],
+      selectedChannels: new Set([channel]),
+    });
+    invoke.mockReturnValueOnce(reply.promise);
+    expandEventLogSources.mockRejectedValueOnce(new Error("expansion unavailable"));
+
+    const query = useEvtxStore.getState().queryChannels([channel]);
+    const { requestId } = invoke.mock.calls[0][1];
+    const first = record(channel);
+    batch({ payload: { channel, requestId, sequence: 0, records: [first] } });
+    await Promise.resolve();
+    expect(useEvtxStore.getState().records).toHaveLength(1);
+    await expect(
+      openEventLogSource({ kind: "folder", path: "/logs/newer" }),
+    ).rejects.toThrow("expansion unavailable");
+    const pending = useEvtxStore.getState();
+
+    const second = { ...first, id: 2, eventRecordId: 2, timestampEpoch: 2 };
+    batch({ payload: { channel, requestId, sequence: 1, records: [second] } });
+    complete({ payload: { channel, requestId, sequenceCount: 2, totalRecords: 2 } });
+    reply.resolve({
+      records: [],
+      channels: [{ name: channel, eventCount: 2, sourceType: "live" }],
+      totalRecords: 2,
+      parseErrors: 0,
+      errorMessages: [],
+    });
+    await query;
+
+    expect(pending.isLoading).toBe(true);
+    expect(pending.loadError).toBe("expansion unavailable");
+    const settled = useEvtxStore.getState();
+    expect(settled.isLoading).toBe(false);
+    expect(settled.loadError).toBe("expansion unavailable");
+    expect(settled.records.map((row) => row.eventRecordId).sort()).toEqual([1, 2]);
+    expect(settled.loadedChannels).toEqual(new Set([channel]));
+    expect(settled.coverageGaps).toEqual([]);
+  });
+
   it("keeps a live channel refetch loading after a folder expansion fails", async () => {
     const completeStream = listeners.get("evtx-record-stream-complete");
     if (!completeStream) throw new Error("Missing live query completion listener");

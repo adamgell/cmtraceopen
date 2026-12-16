@@ -417,7 +417,7 @@ function isLatestTailStop(outcome: TailStopOutcome): boolean {
 let requestGeneration = 0;
 let activeRequestId = "initial";
 let waitingForClearRequestId: string | null = null;
-let activeRefetchRequestId: string | null = null;
+let activeLiveQueryRequestId: string | null = null;
 let tailGeneration = 0;
 let activeTailRequestId: string | null = null;
 let activeTailSourceRequestId: string | null = null;
@@ -492,7 +492,7 @@ function retryPendingTailStops(): void {
   }
 }
 
-function beginRequest(kind?: "refetch"): string | null {
+function beginRequest(kind?: "liveQuery"): string | null {
   const staleTailRequestId = activeTailRequestId;
   const staleTailChannels = new Set(activeTailChannels);
   const cleanupRequests = new Map<string, Set<string>>();
@@ -520,7 +520,7 @@ function beginRequest(kind?: "refetch"): string | null {
   const requestId = `event-log-${++requestGeneration}`;
   activeRequestId = requestId;
   waitingForClearRequestId = null;
-  activeRefetchRequestId = kind === "refetch" ? requestId : null;
+  activeLiveQueryRequestId = kind === "liveQuery" ? requestId : null;
   // A new request supersedes every stale tail cleanup represented above. Remove its old failure
   // records before clearing the gap-owner index, otherwise a later stop completion can retain
   // request-scoped state that no longer has a visible owner.
@@ -917,7 +917,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
 
   const supersedePendingLoad = (generation: number) => {
     const state = get();
-    if (!state.isLoading || activeRefetchRequestId === activeRequestId) {
+    if (!state.isLoading || activeLiveQueryRequestId === activeRequestId) {
       set({ loadGeneration: generation });
       return;
     }
@@ -1446,7 +1446,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
 
   queryChannels: async (channels, maxEvents) => {
     const generation = get().loadGeneration + 1;
-    const requestId = beginRequest();
+    const requestId = beginRequest("liveQuery");
     if (requestId === null) return;
     const remoteMachine = get().remoteMachine;
     const clears = get().clearingMachines;
@@ -1468,7 +1468,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (pendingClear) {
       await pendingClear;
       if (waitingForClearRequestId === requestId) waitingForClearRequestId = null;
-      if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+      if (!isCurrentRequest(requestId)) return;
     }
     const filterSnapshot = snapshotFilterInputs(
       get().timeWindow,
@@ -1516,7 +1516,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         }
       }
     );
-    if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+    if (!isCurrentRequest(requestId)) return;
     const recordsToMerge: EvtxRecord[] = [];
     const eventCounts = new Map<string, number>();
     const processedChannels = new Set<string>();
@@ -1524,21 +1524,21 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const reportedGaps: string[] = [];
     const reportedDetails: EvtxCoverageGap[] = [];
     for (const { channel, result, error } of results) {
-      if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+      if (!isCurrentRequest(requestId)) return;
       const context = remoteMachine ? `${remoteMachine}/${channel}` : channel;
       try {
         if (!result) {
           await waitForStreamReconciliation(channel, requestId);
-          if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+          if (!isCurrentRequest(requestId)) return;
           appendRecords(recordsToMerge, drainStreamedRecords(channel, requestId).records);
           acknowledgeStreamedRecords(channel, requestId);
           reportedGaps.push(`${context}: not read (${error ?? "unknown error"})`);
           continue;
         }
         await waitForStreamReconciliation(channel, requestId);
-        if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+        if (!isCurrentRequest(requestId)) return;
         const reconciliation = reconcileStreamedResult(channel, requestId, result, context);
-        if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+        if (!isCurrentRequest(requestId)) return;
         const { checked, records } = reconciliation;
         appendRecords(recordsToMerge, records);
         for (const resultChannel of result.channels) {
@@ -1557,7 +1557,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         channelUsability.set(channel, channelHasUsableData);
         acknowledgeStreamedRecords(channel, requestId);
       } catch (processingError) {
-        if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
+        if (!isCurrentRequest(requestId)) return;
         appendRecords(recordsToMerge, drainStreamedRecords(channel, requestId).records);
         acknowledgeStreamedRecords(channel, requestId);
         const message =
@@ -1573,6 +1573,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     // guard when "All channels" was used.
     const processedChannelNames = [...processedChannels];
     clearVisibleRequestPublication(requestId);
+    activeLiveQueryRequestId = null;
     set((state) => {
       const merged = mergeRecordsPreservingSelection(
         state.records,
@@ -1610,9 +1611,14 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           reportedDetails
         ),
         isLoading: false,
-        loadError,
+        loadError: state.loadError ?? loadError,
       };
     });
+    if (!isCurrentRequest(requestId)) return;
+    if (refreshRequested && get().loadGeneration !== generation) {
+      refreshBeforeLoad();
+      return;
+    }
     if (refreshRequested && get().sourceMode === "live") {
       discardQueuedRefresh();
       const refreshChannels = [...new Set([...channels, ...get().loadedChannels])];
@@ -1659,7 +1665,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (loaded.length === 0) return;
     // Source expansion advances the generation before it starts a replacement request.
     // The active live refetch can still settle while its native request is current.
-    const requestId = beginRequest("refetch");
+    const requestId = beginRequest("liveQuery");
     if (requestId === null) return;
     const generation = state.loadGeneration + 1;
     const remoteMachine = state.remoteMachine;
@@ -1799,7 +1805,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadedChannels.size === 0 &&
       nextCoverageGaps.length > 0;
     clearVisibleRequestPublication(requestId);
-    activeRefetchRequestId = null;
+    activeLiveQueryRequestId = null;
     set({
       ...merged,
       channels: finalState.channels.map((channel) => ({
@@ -1895,9 +1901,13 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     for (const status of activeStatuses) activeTailModes.set(status.channel, status.mode);
     activeTailChannels = currentTailChannels;
     pendingTailStarts.delete(requestId);
+    if (currentTailChannels.size === 0) {
+      activeTailRequestId = null;
+      activeTailSourceRequestId = null;
+    }
     set((current) => ({
       tailMode: aggregateTailMode([...activeTailModes.values()]),
-      tailRequestId: requestId,
+      tailRequestId: activeTailRequestId,
       tailChannels: new Set(currentTailChannels),
       tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, gaps),
     }));

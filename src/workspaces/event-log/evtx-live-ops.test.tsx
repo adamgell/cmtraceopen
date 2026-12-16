@@ -629,6 +629,25 @@ describe("event-log live operations", () => {
     });
   });
 
+  it("allows consecutive clears after all live tail starts reject", async () => {
+    invoke
+      .mockRejectedValueOnce(new Error("Application tail unavailable"))
+      .mockRejectedValueOnce(new Error("System tail unavailable"));
+    const statuses = await useEvtxStore.getState().startLiveTail();
+    expect(statuses.map((status) => status.active)).toEqual([false, false]);
+
+    for (const channel of ["Application", "System"]) {
+      expect(await useEvtxStore.getState().clearChannel(channel, true)).toEqual({
+        status: "cleared",
+      });
+      expect(invoke).toHaveBeenCalledWith("evtx_clear_channel", {
+        channel,
+        confirmed: true,
+        remoteMachine: null,
+      });
+    }
+  });
+
   it("releases live-tail ownership after clearing its last channel", async () => {
     useEvtxStore.setState({
       loadedChannels: new Set(["Application"]),
