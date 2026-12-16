@@ -59,6 +59,7 @@ function renderRow(overrides: Partial<Parameters<typeof LogRow>[0]> = {}) {
       gridTemplateColumns="40px 1fr"
       listFontSize={13}
       rowLineHeight={18}
+      logTextLineLimit={1}
       severityPalette={themeSeverityPalettes.light}
       highlightText=""
       highlightCaseSensitive={false}

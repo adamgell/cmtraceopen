@@ -90,6 +90,16 @@ describe("ui-store", () => {
       expect(useUiStore.getState().activeView).toBe("log");
     });
 
+    it("restores single-line Log Text when the saved limit is invalid", async () => {
+      useUiStore.getState().setLogTextLineLimit(4);
+      localStorage.setItem(
+        "cmtraceopen-ui-preferences",
+        JSON.stringify({ state: { logTextLineLimit: 99 } }),
+      );
+      await useUiStore.persist.rehydrate();
+      expect(useUiStore.getState().logTextLineLimit).toBe(1);
+    });
+
     it("rehydrates only Graph opt-in and discards transient authentication state", async () => {
       useUiStore.setState({
         graphApiEnabled: false,

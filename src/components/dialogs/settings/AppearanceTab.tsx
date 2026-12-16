@@ -4,6 +4,8 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   DEFAULT_LOG_DETAILS_FONT_SIZE,
   DEFAULT_LOG_LIST_FONT_SIZE,
+  DEFAULT_LOG_TEXT_LINE_LIMIT,
+  LOG_TEXT_LINE_LIMITS,
   MAX_LOG_DETAILS_FONT_SIZE,
   MAX_LOG_LIST_FONT_SIZE,
   MIN_LOG_DETAILS_FONT_SIZE,
@@ -19,10 +21,12 @@ interface SystemFontList {
 
 export function AppearanceTab() {
   const logListFontSize = useUiStore((state) => state.logListFontSize);
+  const logTextLineLimit = useUiStore((state) => state.logTextLineLimit);
   const logDetailsFontSize = useUiStore((state) => state.logDetailsFontSize);
   const fontFamily = useUiStore((state) => state.fontFamily);
   const themeId = useUiStore((state) => state.themeId);
   const setLogListFontSize = useUiStore((state) => state.setLogListFontSize);
+  const setLogTextLineLimit = useUiStore((state) => state.setLogTextLineLimit);
   const setLogDetailsFontSize = useUiStore(
     (state) => state.setLogDetailsFontSize
   );
@@ -120,6 +124,32 @@ export function AppearanceTab() {
         <div style={{ fontSize: "11px", color: tokens.colorNeutralForeground3, marginTop: "4px" }}>
           Quick actions: Ctrl/Cmd + =, Ctrl/Cmd + -, Ctrl/Cmd + 0
         </div>
+      </section>
+
+      <section style={{ marginBottom: "16px" }}>
+        <label htmlFor="log-text-line-limit" style={{ display: "block", fontSize: "13px", fontWeight: 700, marginBottom: "6px" }}>
+          Wrap Log Text
+        </label>
+        <select
+          id="log-text-line-limit"
+          value={logTextLineLimit}
+          onChange={(event) => setLogTextLineLimit(Number(event.target.value))}
+          style={{
+            width: "100%",
+            padding: "4px 8px",
+            fontSize: "12px",
+            border: `1px solid ${tokens.colorNeutralStroke1}`,
+            borderRadius: "4px",
+            background: tokens.colorNeutralBackground1,
+            color: tokens.colorNeutralForeground1,
+          }}
+        >
+          {LOG_TEXT_LINE_LIMITS.map((limit) => (
+            <option key={limit} value={limit}>
+              {limit === DEFAULT_LOG_TEXT_LINE_LIMIT ? "Off" : `${limit} lines`}
+            </option>
+          ))}
+        </select>
       </section>
 
       <section style={{ marginBottom: "16px" }}>
