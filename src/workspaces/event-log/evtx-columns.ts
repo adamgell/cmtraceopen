@@ -280,9 +280,10 @@ function fixedColumnValue(
     case "level":
       return record.level;
     case "timestamp":
-      return record.timestampEpoch === null
-        ? record.timestamp
-        : formatEventTime(record.timestampEpoch, timeZone, record.timestamp);
+      if (record.timestampEpoch === null) {
+        return record.originKind === "log" ? record.timestamp : "";
+      }
+      return formatEventTime(record.timestampEpoch, timeZone, record.timestamp);
     case "eventId":
       return String(record.eventId);
     case "recordId":

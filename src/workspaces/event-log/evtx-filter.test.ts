@@ -114,6 +114,16 @@ describe("quick filter modes", () => {
 });
 
 describe("quick filter semantics", () => {
+  it("excludes an unparsed Windows timestamp from quick filters and keeps the log stamp searchable", () => {
+    const event = record({ originKind: "event", timestamp: "raw-timestamp-only", timestampEpoch: null });
+    const log = record({
+      id: 2, eventRecordId: 3, originKind: "log",
+      timestamp: "Jul 29 09:15:32", timestampEpoch: null,
+    });
+    expect(visible(quick({ query: log.timestamp }), [event, log])).toEqual([log]);
+    expect(visible(quick({ query: event.timestamp }), [event, log])).toEqual([]);
+  });
+
   it("honours case sensitivity", () => {
     expect(visible(quick({ query: "boot" }))).toHaveLength(1);
     expect(visible(quick({ query: "boot", caseSensitive: true }))).toHaveLength(0);

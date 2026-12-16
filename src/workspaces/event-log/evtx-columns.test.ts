@@ -171,6 +171,15 @@ describe("columnValue", () => {
 });
 
 describe("the timestamp column", () => {
+  it("leaves an unparsed Windows timestamp blank in both zones", () => {
+    for (const originKind of ["event", undefined] as const) {
+      const event = record({ originKind, timestamp: "raw-timestamp-only", timestampEpoch: null });
+      for (const zone of ["utc", "local"] as const) {
+        expect(columnValue(event, "timestamp", zone)).toBe("");
+      }
+    }
+  });
+
   it("keeps a yearless archive stamp and still formats genuine epoch zero", () => {
     const source = "logs.zip::mixed.log";
     const yearless = record({
