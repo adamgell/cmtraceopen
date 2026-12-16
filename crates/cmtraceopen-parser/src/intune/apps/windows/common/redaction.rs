@@ -968,7 +968,7 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
     if value.len() > MAX_REDACTION_TEXT_BYTES {
         return None;
     }
-    if !value.contains("<![CDATA[") {
+    if !value.contains('<') || (!value.contains('&') && !value.contains("<![CDATA[")) {
         return Some(Cow::Borrowed(value));
     }
 
@@ -989,8 +989,8 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
             cursor = span.end;
             continue;
         }
-        // A label and its value may occupy different spans of one XML text node.
-        if cursor != start {
+        // Match decoded labels even when the text node uses entities without CDATA.
+        if cursor != start || value[cursor..span.start].contains('&') {
             text.push_str(&decode_entity_value(&value[cursor..span.start]));
             let masked = redact_security_event_fields(&text);
             if masked.as_ref() != text.as_str() {

@@ -442,14 +442,15 @@ fn identity_value_len(input: &str) -> Option<usize> {
     let value = ASSIGNMENT_VALUE_RE.find(input)?;
     // An empty identity field can be followed by an unquoted error label.
     let spelling = value.as_str().trim_start();
-    let starts_status_field =
-        status_field(spelling) && input[value.end()..].trim_start().starts_with([':', '=']);
-    if starts_status_field
-        || spelling.eq_ignore_ascii_case("errorcode")
-        || ERROR_CONTEXT_MARKERS
-            .iter()
-            .any(|label| spelling.eq_ignore_ascii_case(label))
-    {
+    let rest = input[value.end()..].trim_start_matches([' ', '\t']);
+    let starts_status_field = status_field(spelling) && rest.starts_with([':', '=']);
+    let starts_error_field = !rest.is_empty()
+        && !rest.starts_with([',', ';', '.', '\r', '\n'])
+        && (spelling.eq_ignore_ascii_case("errorcode")
+            || ERROR_CONTEXT_MARKERS
+                .iter()
+                .any(|label| spelling.eq_ignore_ascii_case(label)));
+    if starts_status_field || starts_error_field {
         return None;
     }
     Some(value.end())
@@ -602,6 +603,17 @@ fn has_error_context(message: &str, start: usize, end: usize) -> bool {
         .any(|marker| context.contains(marker))
 }
 
+fn blank_identity_ranges<'a>(message: &'a str, identifiers: &[Vec<Range<usize>>]) -> Cow<'a, str> {
+    if identifiers.iter().all(Vec::is_empty) {
+        return Cow::Borrowed(message);
+    }
+    let mut bytes = message.as_bytes().to_vec();
+    for range in identifiers.iter().flatten() {
+        bytes[range.clone()].fill(b' ');
+    }
+    Cow::Owned(String::from_utf8(bytes).expect("identifier ranges are complete UTF-8 spans"))
+}
+
 /// Enrich every plausible error token in a message. Known spans are consulted first through the
 /// shared detector; the wider token scan then keeps unknown and malformed forms lossless too.
 pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
@@ -620,15 +632,7 @@ pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
     let message = token_input.as_ref();
     // Exclude identifier text from context without moving byte offsets. Keep the
     // scanner input separate so the shared detector's UTF-16 spans stay valid.
-    let context = if identifiers.iter().any(|ranges| !ranges.is_empty()) {
-        let mut bytes = message.as_bytes().to_vec();
-        for range in identifiers.iter().flatten() {
-            bytes[range.clone()].fill(b' ');
-        }
-        Cow::Owned(String::from_utf8(bytes).expect("identifier ranges are complete UTF-8 spans"))
-    } else {
-        Cow::Borrowed(message)
-    };
+    let context = blank_identity_ranges(message, &identifiers);
     let mut candidates = detect_error_code_spans(message)
         .into_iter()
         .filter_map(|span| {
@@ -1092,9 +1096,18 @@ pub fn event_data_summary_value(value: &str) -> Cow<'_, str> {
     if value.chars().nth(80).is_none() {
         return Cow::Borrowed(value);
     }
-    let mut head: String = value.chars().take(77).collect();
-    head.push_str("...");
-    Cow::Owned(head)
+    let cut = value.char_indices().nth(77).unwrap().0;
+    let head = diagnosis_display_text_prefix(value, cut);
+    if head.len() < cut {
+        // Make room for the whole marker within the 80-character summary.
+        let marker = value[head.len()..].split_inclusive(']').next().unwrap();
+        if let Some(room) = 77usize.checked_sub(marker.chars().count()) {
+            let shorter = value.char_indices().nth(room).unwrap().0;
+            let prefix = diagnosis_display_text_prefix(head, shorter);
+            return Cow::Owned(format!("{prefix}...{marker}"));
+        }
+    }
+    Cow::Owned(format!("{head}..."))
 }
 
 fn blank_rendered_identity_fields<'a>(
@@ -1128,12 +1141,13 @@ fn blank_rendered_identity_fields<'a>(
         };
         // Match the complete structured value before looking for the next
         // field, since the native fallback can render separators in a value.
-        let value = tail[separator + 1..].trim_start_matches([' ', '\t']);
+        let horizontal = |ch: char| ch.is_whitespace() && !matches!(ch, '\r' | '\n');
+        let value = tail[separator + 1..].trim_start_matches(horizontal);
         let end = values
             .iter()
             .filter_map(|known| {
-                let known = known.trim();
-                let rest = value.strip_prefix(known)?.trim_start_matches([' ', '\t']);
+                let known = known.trim_matches(horizontal);
+                let rest = value.strip_prefix(known)?.trim_start_matches(horizontal);
                 (rest.is_empty() || rest.starts_with([';', '\r', '\n']))
                     .then_some(message.len() - value.len() + known.len())
             })
@@ -1711,7 +1725,19 @@ fn redact_diagnostic_xml(value: &str) -> String {
     crate::intune::apps::windows::common::redact_xml_text(&mask_sensitive_xml(value))
 }
 
+fn starts_xml_markup(after_lt: &str) -> bool {
+    after_lt.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | ':' | '/' | '!' | '?'))
+}
+
+fn contains_xml_markup(value: &str) -> bool {
+    value.split('<').skip(1).any(starts_xml_markup)
+}
+
 fn mask_sensitive_xml(value: &str) -> String {
+    mask_xml_layer(value, true)
+}
+
+fn mask_xml_layer(value: &str, inspect_cdata: bool) -> String {
     const SENSITIVE_FIELDS: &str = concat!(
         "Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|",
         "SerialKey|Serial|ApiKey|Api_Key|ApiSecret|Api_Secret|AccessToken|",
@@ -1729,13 +1755,19 @@ fn mask_sensitive_xml(value: &str) -> String {
         Regex::new(&format!(r"(?i)\A(?:{SENSITIVE_FIELDS})\z"))
             .expect("diagnosis sensitive XML field regex")
     });
-    if !value.contains('<') {
+    if !contains_xml_markup(value) {
         return value.to_owned();
     }
 
-    // Reader offsets exclude the BOM. Slice the same BOM-free input the reader sees.
+    // Keep reader offsets aligned with the source even for prose containing comparisons.
     let value = value.trim_start_matches('\u{feff}');
-    let mut reader = Reader::from_str(value);
+    let mut input = Cow::Borrowed(value);
+    for (index, _) in value.match_indices('<') {
+        if !starts_xml_markup(&value[index + 1..]) {
+            input.to_mut().replace_range(index..index + 1, " ");
+        }
+    }
+    let mut reader = Reader::from_str(input.as_ref());
     reader.config_mut().check_comments = true;
     let mut masked = String::with_capacity(value.len());
     let mut copied = 0;
@@ -1744,6 +1776,28 @@ fn mask_sensitive_xml(value: &str) -> String {
         let (element, empty) = match reader.read_event() {
             Ok(Event::Start(element)) => (element, false),
             Ok(Event::Empty(element)) => (element, true),
+            Ok(Event::CData(data)) if inspect_cdata => {
+                static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
+                    Regex::new(r"<(?:[\p{L}_:][^<>]*>|\?)").expect("embedded XML markup regex")
+                });
+                let end = reader.buffer_position() as usize - "]]>".len();
+                let body = &value[end - data.into_inner().len()..end];
+                if !MARKUP.is_match(body) {
+                    continue;
+                }
+                masked.push_str(&value[copied..start]);
+                masked.push_str("<![CDATA[");
+                masked.push_str(&mask_xml_layer(body, false));
+                masked.push_str("]]>");
+                copied = reader.buffer_position() as usize;
+                continue;
+            }
+            Ok(Event::PI(_)) => {
+                masked.push_str(&value[copied..start]);
+                masked.push_str("[redacted]");
+                copied = reader.buffer_position() as usize;
+                continue;
+            }
             Ok(Event::Eof) => break,
             Err(_) => {
                 masked.push_str(&value[copied..start]);
@@ -1816,7 +1870,7 @@ fn visit_normalized_event_text(
         let projected = redact_text_parts(group[0], &group[1..]);
         if projected == REDACTION_OVERSIZE_MARKER {
             // An omitted opening tag could conceal the meaning of later fragments.
-            if group.iter().any(|part| part.contains('<')) {
+            if group.iter().any(|part| contains_xml_markup(part)) {
                 break;
             }
             group.clear();
@@ -1827,7 +1881,7 @@ fn visit_normalized_event_text(
             // Split only between complete fields. Never scan the continuation of
             // a truncated tag or an open sensitive value as independent evidence.
             if let Some(start) = text.rfind('<') {
-                if !text[start..].contains('>') {
+                if starts_xml_markup(&text[start + 1..]) && !text[start..].contains('>') {
                     text.truncate(start);
                     break;
                 }
@@ -1844,7 +1898,7 @@ fn visit_normalized_event_text(
         }
         text.push_str(&projected);
     }
-    if text.contains('<') {
+    if contains_xml_markup(&text) {
         text = mask_sensitive_xml(&text);
         if text.len() > MAX_REDACTION_TEXT_BYTES {
             text.clear();
@@ -1909,6 +1963,7 @@ fn adapt_event_entry_for_family(
     let mut seen = std::collections::BTreeSet::new();
     visit_normalized_event_text(&entry.message, &token_fields, |mut text, last| {
         let visible = blank_redaction_tokens(&text);
+        let visible = blank_identity_ranges(&visible, &[correlation_id_ranges(&text)]);
         explicit_failure_signal |= explicit_failure(&visible);
         explicit_success_signal |= explicit_success(&visible);
         if last && !raw_xml.is_empty() {
@@ -2424,7 +2479,12 @@ fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String 
         let mut projected = String::with_capacity(redacted.len());
         let mut copied_until = 0;
         for (start, _) in redacted.match_indices('[') {
-            let Some((token, _)) = split_leading_token(&redacted[start..]) else {
+            let tail = &redacted[start..];
+            let token = if tail.starts_with("[redacted]") {
+                "[redacted]"
+            } else if let Some((token, _)) = split_leading_token(tail) {
+                token
+            } else {
                 continue;
             };
             projected.push_str(&redacted[copied_until..start].replace(machine, replacement));

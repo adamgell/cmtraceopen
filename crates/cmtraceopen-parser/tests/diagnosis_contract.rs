@@ -361,7 +361,12 @@ fn colon_delimited_event_data_keeps_correlation_ids_out_of_error_tokens() {
 
 #[test]
 fn event_data_fallback_summary_keeps_correlation_ids_out_of_error_tokens() {
-    for value in ["flag=0x80070490", "flag=0x80070490; note"] {
+    for value in [
+        "flag=0x80070490",
+        "flag=0x80070490; note",
+        "\u{a0}flag=0x80070490",
+        "flag=0x80070490\u{a0}",
+    ] {
         let event = adapt_event_entry_with_data(
             event_entry(&format!(
                 "Parent Activity ID: {value}; ErrorCode: 0x80070005"
@@ -953,6 +958,77 @@ fn credential_xml_keeps_only_the_verified_sibling_code() {
 }
 
 #[test]
+fn diagnosis_plain_comparison_keeps_the_code_and_incomplete_xml_hides_it() {
+    let message = "Free space < 5 GB; ErrorCode=0x80070005";
+    let event = adapt_event_entry_with_data(event_entry(message), &["Status=Success".into()]);
+    let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+    assert_eq!(codes, ["0x80070005"]);
+    let summary =
+        redacted_display_projection(summarize_cross_source(vec![event], Vec::new(), Vec::new()));
+    assert!(summary.findings.iter().any(|f| {
+        f.class == FindingClass::ContradictoryEvidence && f.summary.contains(message)
+    }));
+
+    let hidden = adapt_event_entry_with_data(
+        event_entry("<CredentialData>fixture 0x80070490"),
+        &["Status=Success".into()],
+    );
+    assert!(hidden.error_tokens.is_empty());
+    assert!(hidden
+        .findings
+        .iter()
+        .all(|f| f.class != FindingClass::ContradictoryEvidence));
+}
+
+#[test]
+fn diagnosis_session_id_words_are_not_outcome_language() {
+    for (status, message, contradiction) in [
+        ("Success", "Enrollment for SessionId=failed", false),
+        ("Failed", "Enrollment for SessionId=completed", false),
+        ("Success", "Enrollment failed for SessionId=completed", true),
+        ("Failed", "Enrollment completed for SessionId=failed", true),
+    ] {
+        let mut entry = event_entry(message);
+        entry.severity = EventLogSeverity::Information;
+        let event = adapt_event_entry_with_data(entry, &[format!("Status={status}")]);
+        assert_eq!(
+            event
+                .findings
+                .iter()
+                .any(|f| f.class == FindingClass::ContradictoryEvidence),
+            contradiction,
+            "{status} {message}"
+        );
+        assert_eq!(
+            event
+                .findings
+                .iter()
+                .any(|f| f.class == FindingClass::ConfirmedFailure),
+            status == "Failed" && !contradiction,
+            "{status} {message}"
+        );
+    }
+}
+
+#[test]
+fn diagnosis_machine_replacement_preserves_xml_redaction_marker() {
+    let mut entry = event_entry("From redacted <Password>fixture</Password>");
+    entry.computer = Some("redacted".into());
+    let event = adapt_event_entry_with_data(entry, &["Status=Failed".into()]);
+    let summary =
+        redacted_display_projection(summarize_cross_source(vec![event], Vec::new(), Vec::new()));
+    let text = &summary
+        .findings
+        .iter()
+        .find(|f| f.class == FindingClass::ConfirmedFailure)
+        .expect("failed MDM status")
+        .summary;
+    assert!(text.starts_with("From [host:"), "{text}");
+    assert!(text.contains("<Password>[redacted]</Password>"), "{text}");
+    assert!(!text.contains("fixture"), "{text}");
+}
+
+#[test]
 fn nested_secret_does_not_contradict_mdm_success() {
     let mut entry = event_entry("MDM enrollment event received");
     entry.severity = EventLogSeverity::Information;
@@ -1069,11 +1145,13 @@ fn multiline_message_masks_the_account_in_tokens_and_projected_findings() {
 #[test]
 fn xml_account_boundaries_keep_only_the_adjacent_error_code() {
     for field in [
+        r#"<Message>Account&#x20;Name: 0x80070490</Message>"#,
         r#"<Data Name="Message">Account Name: <![CDATA[0x80070490]]></Data>"#,
         r#"<Data Name="Message"><![CDATA[Account Name: ]]>0x80070490</Data>"#,
         r#"<Data Name="Account Name">0x80070490</Data>"#,
         r#"<Data Name="Account Name"><![CDATA[0x80070490]]></Data>"#,
         r#"<Data Name="SubjectDomainName">0xBDF</Data>"#,
+        r#"<Data Name="Message"><![CDATA[<Data Name="TargetUserName">0x80070490</Data>]]></Data>"#,
         r#"<Data Name="TargetUserName">0x80070490</Data>"#,
         r#"<Data Name="SubjectUserName">0x80070490</Data>"#,
     ] {
@@ -1100,6 +1178,28 @@ fn xml_account_boundaries_keep_only_the_adjacent_error_code() {
         assert!(!wire.contains("0x80070490"), "{field} {wire}");
         assert!(!wire.contains("0xBDF"), "{field} {wire}");
         assert!(wire.contains("0x80070005"), "{field} {wire}");
+    }
+}
+
+#[test]
+fn cdata_keeps_visible_error_codes_without_scanning_hidden_values() {
+    for body in [
+        "Status < 10, ErrorCode=0x80070005",
+        "<Password>0x80070490</Password><ErrorCode>0x80070005</ErrorCode>",
+        "<?fixture 0x80070490?><ErrorCode>0x80070005</ErrorCode>",
+    ] {
+        let xml = format!("<Event><Message><![CDATA[{body}]]></Message></Event>");
+        let event = adapt_event_entry_with_data_and_raw_xml(
+            event_entry("MDM enrollment event received"),
+            &[],
+            &xml,
+        );
+        let codes: Vec<_> = event
+            .error_tokens
+            .iter()
+            .map(|code| code.raw.as_str())
+            .collect();
+        assert_eq!(codes, ["0x80070005"], "{body}");
     }
 }
 
@@ -1241,6 +1341,23 @@ fn incomplete_xml_identity_preserves_an_error_introducer() {
         let tokens = enrich_error_tokens(message);
         let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
         assert_eq!(codes, [expected], "{message}");
+    }
+}
+
+#[test]
+fn wrapped_authority_preserves_literal_host_parentheses() {
+    use cmtraceopen_parser::error_db::lookup::contains_code_token;
+
+    assert!(contains_code_token(
+        "(https://mdm.example)error:1355",
+        "1355"
+    ));
+    for message in [
+        "(https://mdm)edge.example:1355/)",
+        "(see https://mdm)edge.example:1355)",
+        "(https://mdm)edge.example:1355?key=value)",
+    ] {
+        assert!(!contains_code_token(message, "1355"), "{message}");
     }
 }
 

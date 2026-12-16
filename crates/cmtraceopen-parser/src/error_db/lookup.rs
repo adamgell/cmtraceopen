@@ -33,7 +33,8 @@ pub(crate) fn is_code_token_at(text: &str, start: usize, end: usize, numeric: bo
     let after_ok = suffix.chars().next().is_none_or(|c| !is_code_token_char(c));
     before_ok
         && after_ok
-        && (!numeric || (!is_dotted_component(prefix, suffix) && !follows_url_authority(prefix)))
+        && (!numeric
+            || (!is_dotted_component(prefix, suffix) && !follows_url_authority(prefix, suffix)))
 }
 
 fn is_dotted_component(prefix: &str, suffix: &str) -> bool {
@@ -47,7 +48,7 @@ fn is_dotted_component(prefix: &str, suffix: &str) -> bool {
             .is_some_and(is_code_token_char)
 }
 
-fn follows_url_authority(prefix: &str) -> bool {
+fn follows_url_authority(prefix: &str, suffix: &str) -> bool {
     let Some(before_port) = prefix.strip_suffix(':') else {
         return false;
     };
@@ -58,7 +59,7 @@ fn follows_url_authority(prefix: &str) -> bool {
         .filter(|(_, authority)| {
             let leading_end = before_port.len() - authority.len() - "://".len();
             !authority.contains(['/', '?', '#'])
-                && !closes_url_wrapper(&before_port[..leading_end], authority)
+                && !closes_url_wrapper(&before_port[..leading_end], authority, suffix)
         })
         .and_then(|(_, authority)| authority.rsplit('@').next())
         .is_some_and(|host| {
@@ -70,12 +71,21 @@ fn follows_url_authority(prefix: &str) -> bool {
         })
 }
 
-fn closes_url_wrapper(leading: &str, authority: &str) -> bool {
+fn closes_url_wrapper(leading: &str, authority: &str, suffix: &str) -> bool {
     let mut depth = 0usize;
     for byte in authority.bytes() {
         match byte {
             b'(' => depth += 1,
-            b')' if depth == 0 => return has_open_url_wrapper(leading),
+            b')' if depth == 0 => {
+                // The closing wrapper may follow the port or path instead.
+                let wrapped_port = suffix.starts_with(')')
+                    || (suffix.starts_with(['/', '?', '#'])
+                        && suffix
+                            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+                            .next()
+                            .is_some_and(|tail| tail.contains(')')));
+                return !wrapped_port && has_open_url_wrapper(leading);
+            }
             b')' => depth -= 1,
             _ => {}
         }

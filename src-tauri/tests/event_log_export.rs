@@ -32,6 +32,11 @@ fn structured_account_name_in_native_fallback_does_not_contradict_mdm_success() 
 }
 
 #[test]
+fn native_fallback_parent_activity_with_nonbreaking_space_is_not_an_error() {
+    check_native_fallback_identity("Success", "ParentActivityId", "\u{a0}flag=0x80070490");
+}
+
+#[test]
 fn native_fallback_workstation_does_not_contradict_mdm_success() {
     check_native_fallback_identity("Success", "Workstation Name", "0x80070490");
 }
@@ -104,6 +109,28 @@ fn check_native_fallback_identity(status: &str, name: &str, value: &str) {
         }
         fields.reverse();
     }
+}
+
+#[test]
+fn native_fallback_keeps_the_complete_upn_token_before_status() {
+    let prefix = "x".repeat(70);
+    let upn = "fixture-user@example.invalid";
+    let mut event = record("");
+    event.event_data = serde_json::from_value(json!([
+        {"name": "Message", "value": format!("{prefix} {upn}")},
+        {"name": "Status", "value": "0x80070005"}
+    ]))
+    .unwrap();
+    event.message = build_event_data_summary(&event.event_data);
+    let json = export_records(&[event], ExportFormat::Json).unwrap();
+    let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+    let row = &rows[0];
+    let token = row.event_data[0].value.rsplit_once(' ').unwrap().1;
+    assert!(token.starts_with("[upn:") && token.ends_with(']'));
+    assert!(!json.contains(upn));
+    assert!(row.message.ends_with("; Status: 0x80070005"));
+    assert!(row.message.contains(token), "{}", row.message);
+    assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
 }
 
 #[test]
