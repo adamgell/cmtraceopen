@@ -139,8 +139,10 @@ describe("DsregcmdWorkspace fixtures", () => {
     const stalePrtCard = screen.getAllByRole("article").find(
       (card) => within(card).queryByText("Azure AD PRT appears stale") !== null,
     );
-    expect(stalePrtCard).toBeDefined();
-    const stalePrtContent = within(stalePrtCard!);
+    if (!stalePrtCard) {
+      throw new Error("Expected an article for the stale Azure AD PRT finding");
+    }
+    const stalePrtContent = within(stalePrtCard);
     expect(stalePrtContent.getByText("Evidence")).toBeInTheDocument();
     expect(stalePrtContent.getByText("Next checks")).toBeInTheDocument();
     expect(stalePrtContent.getByText("Suggested fixes")).toBeInTheDocument();

@@ -602,7 +602,7 @@ fn stage_live_capture_bundle(stdout: &str) -> Result<LiveCaptureBundle, crate::e
     })?;
 
     simulate_bundle_io_delay("capture-registry-export");
-    export_live_registry_evidence(&evidence_registry);
+    export_live_registry_evidence(&evidence_registry)?;
 
     // Phase 3: Active diagnostics (connectivity + SCP)
     let evidence_connectivity = bundle_path.join("evidence").join("connectivity");
@@ -810,13 +810,13 @@ fn reserve_capture_bundle_root(
 }
 
 #[cfg(target_os = "windows")]
-fn export_live_registry_evidence(registry_root: &Path) {
+fn export_live_registry_evidence(registry_root: &Path) -> std::io::Result<()> {
     let Ok(reg_path) = resolve_system32_binary("reg.exe") else {
         log::warn!(
             "event=dsregcmd_registry_export_skipped reason=reg_not_found registry_root={}",
             registry_root.display()
         );
-        return;
+        return Ok(());
     };
 
     for export in LIVE_CAPTURE_REGISTRY_EXPORTS {
@@ -829,25 +829,19 @@ fn export_live_registry_evidence(registry_root: &Path) {
                 "/y",
             ])
             .output();
-        settle_registry_export(export.key_path, &output_path, outcome);
+        settle_registry_export(export.key_path, &output_path, outcome)?;
     }
+    Ok(())
 }
 
-/// Keep or discard one `reg export` output file from the command's outcome,
-/// and return whether it was kept.
-///
-/// Only a successful exit keeps the file. A non-zero exit or a failure to start
-/// discards it: a failed export can leave a partial file, and a partial
-/// Enrollments export would parse as "no enrollment". With the file gone, the
-/// registry readers see the artifact as not collected (`None`, #883). The live
-/// capture calls this for every export, so this is the whole decision and the
-/// tests exercise it on every host.
+/// Return whether the export was kept. If a failed export cannot be discarded,
+/// stop capture so a partial file cannot be analyzed as registry evidence.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn settle_registry_export(
     key_path: &str,
     output_path: &Path,
     outcome: std::io::Result<std::process::Output>,
-) -> bool {
+) -> std::io::Result<bool> {
     match outcome {
         Ok(output) if output.status.success() => {
             log::info!(
@@ -855,7 +849,7 @@ fn settle_registry_export(
                 key_path,
                 output_path.display()
             );
-            true
+            return Ok(true);
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -866,8 +860,6 @@ fn settle_registry_export(
                 output.status.code().unwrap_or_default(),
                 stderr
             );
-            discard_failed_registry_export(output_path);
-            false
         }
         Err(error) => {
             log::error!(
@@ -876,23 +868,20 @@ fn settle_registry_export(
                 output_path.display(),
                 error
             );
-            discard_failed_registry_export(output_path);
-            false
         }
     }
-}
 
-/// Remove what a failed `reg export` left behind (see `settle_registry_export`).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn discard_failed_registry_export(output_path: &Path) {
     match std::fs::remove_file(output_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => log::error!(
-            "event=dsregcmd_registry_export_discard_failed file={} error={}",
-            output_path.display(),
-            error
-        ),
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            log::error!(
+                "event=dsregcmd_registry_export_discard_failed file={} error={}",
+                output_path.display(),
+                error
+            );
+            Err(error)
+        }
     }
 }
 
@@ -2039,7 +2028,8 @@ mod tests {
                 r"HKLM\SOFTWARE\Microsoft\Enrollments",
                 &output,
                 outcome(),
-            );
+            )
+            .expect("discard partial registry export");
 
             assert!(!kept, "{name}");
             assert!(!output.exists(), "{name}");
@@ -2057,7 +2047,24 @@ mod tests {
             r"HKLM\SOFTWARE\Microsoft\Enrollments",
             &missing,
             reg_output(1),
-        ));
+        )
+        .expect("missing export needs no cleanup"));
+    }
+
+    #[test]
+    fn enrollments_export_cleanup_failure_stops_capture() {
+        let bundle = tempfile::tempdir().expect("create temporary bundle");
+        let output = bundle.path().join("enrollments.reg");
+        std::fs::create_dir(&output).expect("block file removal with a directory");
+        for outcome in [reg_output(1), Err(std::io::ErrorKind::NotFound.into())] {
+            let result = super::settle_registry_export(
+                r"HKLM\SOFTWARE\Microsoft\Enrollments",
+                &output,
+                outcome,
+            );
+            assert!(result.is_err(), "capture must stop if cleanup failed");
+            assert!(output.is_dir());
+        }
     }
 
     #[test]
@@ -2068,7 +2075,8 @@ mod tests {
             r"HKLM\SOFTWARE\Microsoft\Enrollments",
             &output,
             reg_output(0),
-        );
+        )
+        .expect("keep successful registry export");
 
         assert!(kept);
         assert!(output.exists());
