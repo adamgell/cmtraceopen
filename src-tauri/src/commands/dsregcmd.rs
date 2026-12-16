@@ -300,6 +300,13 @@ fn load_scheduled_task_evidence_from_bundle(
         .join("scheduled-tasks")
         .join("enterprise-mgmt-tasks.json");
     match std::fs::read_to_string(&path) {
+        Ok(json) if !json.trim_start().starts_with('{') => {
+            log::warn!(
+                "event=dsregcmd_scheduled_tasks_parse_failed path={} error=expected_object",
+                ARTIFACT_SCHEDULED_TASKS
+            );
+            None
+        }
         Ok(json) => match serde_json::from_str(&json) {
             Ok(evidence) => Some(evidence),
             Err(error) => {
@@ -1919,8 +1926,13 @@ mod tests {
         let folder = bundle.path().join("evidence").join("scheduled-tasks");
         std::fs::create_dir_all(&folder).unwrap();
         let artifact = folder.join("enterprise-mgmt-tasks.json");
-        std::fs::write(&artifact, "{}").unwrap();
-        assert!(super::load_scheduled_task_evidence_from_bundle(bundle.path()).is_none());
+        for invalid in ["{}", "[[]]"] {
+            std::fs::write(&artifact, invalid).unwrap();
+            assert!(
+                super::load_scheduled_task_evidence_from_bundle(bundle.path()).is_none(),
+                "{invalid}"
+            );
+        }
         std::fs::write(&artifact, r#"{"enterpriseMgmtGuids":[]}"#).unwrap();
         let observed = super::load_scheduled_task_evidence_from_bundle(bundle.path()).unwrap();
         assert!(observed.enterprise_mgmt_guids.is_empty());

@@ -261,15 +261,11 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
         || content.lines().any(|line| {
             let line = line.trim();
-            line.strip_prefix('[').is_some_and(|key| {
-                !line.ends_with(']') && enrollment_child_key(key.trim_start()).is_some()
-            })
+            line.starts_with('[') && !line.ends_with(']')
         })
     {
         return None;
     }
-    let registry = parse_reg_snapshot(&content);
-
     // Each distinct GUID in file order, with its name as first written.
     let mut seen = HashSet::new();
     let mut guids = Vec::new();
@@ -282,54 +278,55 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
         }
     }
 
-    // The named values of every first-level key of each GUID.
-    let mut values_by_guid: HashMap<String, Vec<&HashMap<String, RegistryValue>>> = HashMap::new();
-    for (key_path, values) in &registry {
-        if let Some((enrollment_key, _, guid)) = enrollment_key_of(key_path) {
-            if enrollment_key.len() == key_path.len() {
-                values_by_guid
-                    .entry(guid.to_ascii_lowercase())
-                    .or_default()
-                    .push(values);
-            }
-        }
+    #[derive(Default)]
+    struct EnrollmentValues {
+        upn: Option<Option<String>>,
+        provider_id: Option<Option<String>>,
+        state: Option<Option<u32>>,
     }
 
-    // A malformed value is evidence that the state could not be read.
-    // Collect it before the generic snapshot parser discards invalid values.
-    let mut states = HashMap::new();
+    // Preserve repeated values before the generic snapshot parser overwrites them.
+    let mut values_by_guid = HashMap::<String, EnrollmentValues>::new();
     for (key_path, name, value) in reg_named_values(&content) {
-        if !name.eq_ignore_ascii_case("EnrollmentState") {
-            continue;
-        }
         let Some((first_level_key, _, guid)) = enrollment_key_of(key_path) else {
             continue;
         };
         if first_level_key.len() != key_path.len() {
             continue;
         }
-        let vote = value
-            .and_then(parse_registry_value)
-            .as_ref()
-            .and_then(registry_dword);
-        let current = states.entry(guid.to_ascii_lowercase()).or_insert(vote);
-        if *current != vote {
-            *current = None;
+        let fields = values_by_guid.entry(guid.to_ascii_lowercase()).or_default();
+        if name.eq_ignore_ascii_case("EnrollmentState") {
+            let state = value
+                .and_then(parse_registry_value)
+                .as_ref()
+                .and_then(registry_dword);
+            record_vote(&mut fields.state, state);
+        } else if name.eq_ignore_ascii_case("UPN") || name.eq_ignore_ascii_case("ProviderID") {
+            let Some(value) = value.and_then(parse_registry_value) else {
+                continue;
+            };
+            let text = match value {
+                RegistryValue::String(text) => text,
+                RegistryValue::Dword(number) => number.to_string(),
+            };
+            let field = if name.eq_ignore_ascii_case("UPN") {
+                &mut fields.upn
+            } else {
+                &mut fields.provider_id
+            };
+            record_vote(field, Some(text));
         }
     }
 
     let enrollments = guids
         .into_iter()
         .map(|(canonical, segment)| {
-            let values = values_by_guid
-                .get(&canonical)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
+            let fields = values_by_guid.remove(&canonical).unwrap_or_default();
             DsregcmdEnrollmentEntry {
                 guid: Some(segment.to_string()),
-                upn: agreed(values.iter().map(|v| extract_string_value(v, "UPN"))),
-                provider_id: agreed(values.iter().map(|v| extract_string_value(v, "ProviderID"))),
-                enrollment_state: states.get(&canonical).copied().flatten(),
+                upn: fields.upn.flatten(),
+                provider_id: fields.provider_id.flatten(),
+                enrollment_state: fields.state.flatten(),
             }
         })
         .collect::<Vec<_>>();
@@ -342,18 +339,14 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
     })
 }
 
-/// The one value every present value agrees on: `None` when there is none or
-/// when two of them differ, whatever their order.
-fn agreed<T: PartialEq>(values: impl Iterator<Item = Option<T>>) -> Option<T> {
-    let mut agreed = None;
-    for value in values.flatten() {
-        match &agreed {
-            None => agreed = Some(value),
-            Some(existing) if *existing == value => {}
-            Some(_) => return None,
-        }
+/// Outer None means unseen. Once a value is malformed or disputed, the inner
+/// None keeps it unknown regardless of later observations.
+fn record_vote<T: PartialEq>(field: &mut Option<Option<T>>, vote: Option<T>) {
+    match field {
+        None => *field = Some(vote),
+        Some(current) if *current != vote => *current = None,
+        Some(_) => {}
     }
-    agreed
 }
 
 const ENROLLMENTS_ROOT_KEY: &str = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments";
@@ -928,6 +921,9 @@ mod tests {
     #[test]
     fn enrollments_export_unfinished_child_header_is_not_collected() {
         for key in [
+            "[",
+            r"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enroll",
+            r"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments",
             r"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB",
             r"[hkey_local_machine\software\microsoft\enrollments\aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb",
             r"[ HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB",
@@ -1073,6 +1069,26 @@ mod tests {
             let evidence = collected(&export_with_root(&body));
             assert_eq!(evidence.enrollment_count, 1, "{body}");
             assert_eq!(evidence.enrollments[0].enrollment_state, Some(1), "{body}");
+        }
+    }
+
+    #[test]
+    fn enrollments_export_identical_headers_reconcile_each_field() {
+        let key = r"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB]";
+        let entry = |upn: &str, provider: &str| {
+            format!("{key}\r\n\"EnrollmentState\"=dword:00000001\r\n\"UPN\"=\"{upn}\"\r\n\"ProviderID\"=\"{provider}\"\r\n\r\n")
+        };
+        let a = entry("user@contoso.test", "MS DM Server");
+        let b = entry("deeper@contoso.test", "Deeper Provider");
+        for body in [format!("{a}{b}"), format!("{b}{a}")] {
+            let evidence = collected(&export_with_root(&body));
+            assert_eq!(evidence.enrollment_count, 1);
+            let item = &evidence.enrollments[0];
+            assert_eq!(item.enrollment_state, Some(1));
+            assert_eq!(
+                (item.upn.as_deref(), item.provider_id.as_deref()),
+                (None, None)
+            );
         }
     }
 

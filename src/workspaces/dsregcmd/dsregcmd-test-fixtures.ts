@@ -12,6 +12,8 @@ import { buildPolicyEvidence } from "./dsregcmd-test-builders";
 const MDM_URL = "https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc";
 const MDM_COMPLIANCE_URL = "https://portal.manage.microsoft.com/?portalAction=Compliance";
 const ENROLLMENT_GUID = "11111111-1111-1111-1111-111111111111";
+const TENANT_ID = "[tenant:fc846d1f1b86a9a3]";
+const TENANT_DOMAIN = "[tenant:eeee7ceef56f88f3]";
 const CAPTURED_AT = "2026-01-15T12:00:00.000Z";
 const PRT_UPDATED_AT = "2026-01-15T06:00:00Z";
 const JOIN_TYPE_LABEL = "Hybrid Entra ID Joined";
@@ -36,7 +38,7 @@ function fixtureFacts(): DsregcmdFacts {
       enterpriseJoined: null,
     },
     deviceDetails: {
-      deviceId: null,
+      deviceId: "[device:eb2c6693f4bc2eb9]",
       thumbprint: null,
       deviceCertificateValidity: "[ 2025-04-15 12:00:00.000 UTC -- 2026-04-15 12:00:00.000 UTC ]",
       keyContainerId: null,
@@ -45,7 +47,7 @@ function fixtureFacts(): DsregcmdFacts {
       deviceAuthStatus: "SUCCESS",
     },
     tenantDetails: {
-      tenantId: null,
+      tenantId: TENANT_ID,
       tenantName: null,
       domainName: null,
       idp: null,
@@ -322,7 +324,7 @@ export function analysisResult(withBundleEvidence = true): DsregcmdAnalysisResul
       enrollments: [
         {
           guid: ENROLLMENT_GUID,
-          upn: "user@contoso.com",
+          upn: "[upn:ecb5521e7522bf06]",
           providerId: "MS DM Server",
           enrollmentState: 1,
         },
@@ -341,10 +343,10 @@ export function analysisResult(withBundleEvidence = true): DsregcmdAnalysisResul
       ],
       scpQuery: {
         scpFound: true,
-        tenantDomain: "contoso.com",
-        azureadId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        tenantDomain: TENANT_DOMAIN,
+        azureadId: TENANT_ID,
         keywords: ["aADDomainName"],
-        domainController: "dc01.contoso.com",
+        domainController: `dc01.${TENANT_DOMAIN}`,
         error: null,
       },
     },
