@@ -12,9 +12,9 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - Migrated first-party Rust timestamps to Jiff. Parser consumers using typed timestamps should update their imports and constructors.
-- **DsRegCmd splits MDM URL presence from registry-confirmed enrollment (#869)**: `DsregcmdDerived` gains `mdm_urls_present` (public field; struct literals need `mdm_urls_present: None`), and `mdm_enrolled` now means registry-confirmed enrollment: `Some(true)` on an enrollment confirmed by an EnterpriseMgmt task GUID, `Some(false)` only when the Enrollments export was read, holds no enrollment, and no EnterpriseMgmt task is listed, and `None` when the evidence is missing, unreadable or conflicting. `enrollment-missing-on-joined` fires exactly when `mdm_enrolled` is `Some(false)` on an Entra-joined device. See the [migration notes](crates/cmtraceopen-parser/README.md#versioning). In the DsRegCmd workspace:
-  - The verdict summary uses `mdmEnrolled` from the registry and task evidence.
-  - The MDM Signals card reads URL presence from `mdmUrlsPresent`. Pending the owner's decision, `mdmEnrolled === false` reads "Not enrolled" (a warning on Entra-joined devices), and a registry-confirmed enrollment without URLs reads "Registry only".
+- **DsRegCmd separates MDM URL presence from confirmed enrollment (#869)**. `DsregcmdDerived` gains the public field `mdm_urls_present`. Add `mdm_urls_present: None` to struct literals. See the [migration notes](crates/cmtraceopen-parser/README.md#versioning).
+  - `mdm_enrolled` is `Some(true)` when a registry entry has a reconciled `EnrollmentState` of 1 and a matching EnterpriseMgmt task GUID. `Some(false)` requires a readable Enrollments export with no entries and a successful EnterpriseMgmt query that returned an empty list. Missing task evidence or a nonempty query with no usable GUIDs leaves enrollment unknown (`None`).
+  - The verdict summary uses `mdmEnrolled`. The MDM Signals card uses `mdmUrlsPresent` for URL presence. It shows “Not enrolled” for a negative verdict and “Registry only” for confirmed enrollment without URLs. Only a negative verdict on an Entra-joined device raises `enrollment-missing-on-joined`.
 
 ### Fixed
 

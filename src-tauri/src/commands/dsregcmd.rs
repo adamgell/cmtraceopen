@@ -966,7 +966,7 @@ fn parse_enterprise_mgmt_task_guids(stdout: &[u8]) -> Option<Vec<String>> {
     const PREFIX: &str = "\\Microsoft\\Windows\\EnterpriseMgmt\\";
     let paths: Vec<String> = serde_json::from_slice(stdout).ok()?;
     let mut guids = std::collections::BTreeSet::new();
-    for path in paths {
+    for path in &paths {
         let prefix = path.get(..PREFIX.len())?;
         if !prefix.eq_ignore_ascii_case(PREFIX) || !path.ends_with('\\') {
             return None;
@@ -981,6 +981,10 @@ fn parse_enterprise_mgmt_task_guids(stdout: &[u8]) -> Option<Vec<String>> {
         if let Some(guid) = crate::dsregcmd::extended::unbraced_guid(folder) {
             guids.insert(guid.to_ascii_lowercase());
         }
+    }
+    // Only an explicitly empty query establishes that no tasks were found.
+    if !paths.is_empty() && guids.is_empty() {
+        return None;
     }
     Some(guids.into_iter().collect())
 }
@@ -1841,6 +1845,13 @@ mod tests {
         assert_eq!(read_empty.derived.mdm_enrolled, None);
         assert_eq!(read_empty.derived.confirmed_enrollment_count, None);
         assert!(!missing(&read_empty));
+
+        let malformed = include_bytes!("../../tests/fixtures/enterprise-mgmt-malformed-guid.json");
+        let tasks = super::classify_enterprise_mgmt_tasks(native_task_output(0, malformed));
+        let result = analyze_with_tasks(Some(root_only), false, tasks.as_ref());
+        assert_eq!(result.derived.mdm_enrolled, None);
+        assert_eq!(result.derived.confirmed_enrollment_count, None);
+        assert!(!missing(&result));
 
         for code in [0, 1] {
             let tasks = super::classify_enterprise_mgmt_tasks(native_task_output(code, b"[]"));
