@@ -795,7 +795,7 @@ describe("log-store", () => {
   });
 
   describe("find functionality", () => {
-    it("findNext cycles through matches", () => {
+    it.each(["single-file", "diff"] as const)("findNext cycles through matches in %s mode", (sourceOpenMode) => {
       const entries = [
         makeEntry({ id: 1, message: "error in module A" }),
         makeEntry({ id: 2, message: "info message" }),
@@ -809,6 +809,7 @@ describe("log-store", () => {
 
       expect(useLogStore.getState().findMatchIds).toHaveLength(2);
       expect(useLogStore.getState().findMatchIds).toEqual([1, 3]);
+      useLogStore.setState({ sourceOpenMode });
 
       useLogStore.getState().findNext("test");
       expect(useLogStore.getState().findCurrentIndex).toBe(1);
@@ -819,7 +820,7 @@ describe("log-store", () => {
       expect(useLogStore.getState().selectedId).toBe(1);
     });
 
-    it("findPrevious cycles backwards", () => {
+    it.each(["single-file", "diff"] as const)("findPrevious cycles backwards in %s mode", (sourceOpenMode) => {
       const entries = [
         makeEntry({ id: 1, message: "error A" }),
         makeEntry({ id: 2, message: "error B" }),
@@ -827,6 +828,7 @@ describe("log-store", () => {
       useLogStore.getState().setEntries(entries);
       useLogStore.getState().setFindQuery("error");
       useLogStore.getState().recomputeFindMatches();
+      useLogStore.setState({ sourceOpenMode });
 
       useLogStore.getState().findPrevious("test");
       expect(useLogStore.getState().findCurrentIndex).toBe(1);

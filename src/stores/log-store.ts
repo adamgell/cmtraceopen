@@ -806,6 +806,16 @@ export function getTailSourceOpenMode(state: {
   return state.sourceOpenMode === "diff" ? state.preDiffSourceOpenMode : state.sourceOpenMode;
 }
 
+export function getSelectedLogEntry(state: LogState): LogEntry | null {
+  const { selectedId, sourceOpenMode, diffState, entries } = state;
+  if (selectedId === null) return null;
+  if (sourceOpenMode === "diff") {
+    return diffState?.entriesA.find((entry) => entry.id === selectedId) ??
+      diffState?.entriesB.find((entry) => entry.id === selectedId) ?? null;
+  }
+  return entries.find((entry) => entry.id === selectedId) ?? null;
+}
+
 /** Debounced version of recomputeAndSetMatches for keystroke-driven updates. */
 let recomputeTimer: ReturnType<typeof setTimeout> | null = null;
 const RECOMPUTE_DEBOUNCE_MS = 150;
@@ -1377,13 +1387,13 @@ export const useLogStore = create<LogState>((set, get) => ({
   recomputeFindMatches: () => recomputeAndSetMatches(),
   findNext: (_trigger) => {
     const state = get();
-    if (state.sourceOpenMode === "diff" || state.findMatchIds.length === 0) return;
+    if (state.findMatchIds.length === 0) return;
     const nextIndex = (state.findCurrentIndex + 1) % state.findMatchIds.length;
     set({ findCurrentIndex: nextIndex, selectedId: state.findMatchIds[nextIndex] });
   },
   findPrevious: (_trigger) => {
     const state = get();
-    if (state.sourceOpenMode === "diff" || state.findMatchIds.length === 0) return;
+    if (state.findMatchIds.length === 0) return;
     const prevIndex = state.findCurrentIndex <= 0
       ? state.findMatchIds.length - 1
       : state.findCurrentIndex - 1;

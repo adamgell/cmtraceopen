@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { allocateTailWatchEpoch, listLogSourceFolder, parseFilesBatch, startTail, stopTail, pauseTail, resumeTail, type TailWatchStart } from "../lib/commands";
 import { loadLogSource } from "../lib/log-source";
 import { deferred } from "../test-utils/deferred";
-import { useLogStore } from "../stores/log-store";
+import { getSelectedLogEntry, useLogStore } from "../stores/log-store";
 import type {
   AggregateSourceFile,
   FolderListingResult,
@@ -1624,6 +1624,7 @@ describe("merged tab live tailing", () => {
     expect(messages()).toContain("replacement");
     expect(useLogStore.getState().diffState).toBe(snapshot);
     expect(useLogStore.getState().selectedId).toBe(selectedId);
+    expect(getSelectedLogEntry(useLogStore.getState())).toBe(snapshot.entriesA[0]);
   });
 
   it("stops the retained tails when another source replaces the compared view", async () => {
