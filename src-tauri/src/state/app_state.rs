@@ -95,9 +95,9 @@ pub struct AppState {
     /// Workers and watcher epoch watermarks keyed by file path.
     pub(crate) tail_sessions: Mutex<HashMap<PathBuf, TailSessionSlot>>,
     tail_watch_epoch: AtomicU64,
-    /// File paths passed as CLI arguments at startup via OS file association.
-    /// Consumed (cleared) on first retrieval so they are only processed once.
-    pub initial_file_paths: Mutex<Vec<String>>,
+    /// Startup arguments and Finder selections waiting for the first claim.
+    /// Some(empty) still accepts documents. None means startup was claimed.
+    pub initial_file_paths: Mutex<Option<Vec<String>>>,
     /// App-owned workspace selected by a validated startup argument.
     /// Consumed on first retrieval so the launch intent is applied once.
     pub initial_workspace: Mutex<Option<String>>,
@@ -179,7 +179,7 @@ impl AppState {
             open_files: Mutex::new(HashMap::new()),
             tail_sessions: Mutex::new(HashMap::new()),
             tail_watch_epoch: AtomicU64::new(0),
-            initial_file_paths: Mutex::new(initial_file_paths),
+            initial_file_paths: Mutex::new(Some(initial_file_paths)),
             initial_workspace: Mutex::new(initial_workspace),
             initial_elevation_restore: Mutex::new(initial_elevation_restore),
             second_launch_paths: Mutex::new(Vec::new()),
@@ -199,6 +199,15 @@ impl AppState {
             #[cfg(feature = "event-log")]
             event_log_query_cancels: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Claim startup even when no files were supplied on the command line.
+    pub fn take_initial_file_paths(&self) -> Result<Vec<String>, crate::error::AppError> {
+        let mut slot = self
+            .initial_file_paths
+            .lock()
+            .map_err(|error| crate::error::AppError::State(error.to_string()))?;
+        Ok(slot.take().unwrap_or_default())
     }
 
     /// Takes the file paths a second launch handed over, clearing them.
