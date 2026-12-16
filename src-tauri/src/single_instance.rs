@@ -57,6 +57,25 @@ fn parse_forwarded_open_request(
     }
 }
 
+/// Finder delivers document URLs independently of the process arguments.
+#[cfg(any(target_os = "macos", test))]
+fn parse_opened_urls(urls: &[tauri::Url]) -> ForwardedOpenRequest {
+    let paths = urls
+        .iter()
+        .filter(|url| url.scheme() == "file" && url.host().is_none())
+        .filter_map(|url| url.to_file_path().ok()?.into_os_string().into_string().ok())
+        .collect();
+    ForwardedOpenRequest { paths }
+}
+
+#[cfg(any(target_os = "macos", all(test, not(target_os = "windows"))))]
+pub(crate) fn handle_opened_urls<R: Runtime>(app: &AppHandle<R>, urls: &[tauri::Url]) {
+    let request = parse_opened_urls(urls);
+    if !request.paths.is_empty() {
+        handle(app, request);
+    }
+}
+
 /// Resolves a forwarded path against the directory the second launch ran in.
 ///
 /// An absolute path is already what the second launch meant and is handed on

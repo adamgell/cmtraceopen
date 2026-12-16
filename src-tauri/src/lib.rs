@@ -534,8 +534,14 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
 
-    #[cfg(feature = "esp-diagnostics")]
+    #[cfg(any(target_os = "macos", feature = "esp-diagnostics"))]
     app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls, .. } = &event {
+            single_instance::handle_opened_urls(app_handle, urls);
+        }
+
+        #[cfg(feature = "esp-diagnostics")]
         if matches!(
             event,
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
@@ -547,7 +553,7 @@ pub fn run() {
         }
     });
 
-    #[cfg(not(feature = "esp-diagnostics"))]
+    #[cfg(not(any(target_os = "macos", feature = "esp-diagnostics")))]
     app.run(|_, _| {});
 }
 
