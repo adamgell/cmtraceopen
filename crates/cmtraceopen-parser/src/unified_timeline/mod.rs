@@ -70,7 +70,7 @@ impl TimelineSeverity {
 }
 
 /// Where a timeline item came from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 // Growable: a third kind of source, such as a registry export or an ETW trace read directly, is a
 // plausible addition. Marking it now keeps that a minor change.
 #[non_exhaustive]
@@ -295,7 +295,8 @@ pub fn coverage_state(reason: &str) -> TimelineCoverageState {
         || lower == "process start identity requires a nonzero process id"
     {
         TimelineCoverageState::Absent
-    } else if lower.starts_with("conflicting explicit identity aliases for ")
+    } else if lower == REUSED_EVENT_RECORD_REASON
+        || lower.starts_with("conflicting explicit identity aliases for ")
         || lower.starts_with("multiple exact identity candidates remain: ")
     {
         TimelineCoverageState::Skipped
@@ -496,12 +497,14 @@ fn validated_process_start(value: Option<&str>) -> Option<String> {
 /// The native record number identifies multiple occurrences within the same source scope.
 pub const REUSED_EVENT_RECORD_ID: &str = "recordId";
 
+const REUSED_EVENT_RECORD_REASON: &str =
+    "reused event record numbers were excluded as exact correlation evidence";
+
 /// Coverage when a record number cannot identify one occurrence in the loaded data.
 pub fn event_record_reuse_gap() -> TimelineCoverageGap {
     TimelineCoverageGap {
         source: "timeline-record-id-collision".to_string(),
-        reason: "reused event record numbers were excluded as exact correlation evidence"
-            .to_string(),
+        reason: REUSED_EVENT_RECORD_REASON.to_string(),
     }
 }
 
@@ -898,9 +901,6 @@ fn correlate_observations_inner<'a>(
         let Some(machine) = observation.machine else {
             continue;
         };
-        if by_id.contains_key(&observation.origin_id) {
-            continue;
-        }
         for key in observation.exact_keys {
             let kind = correlation_kind(&key.kind);
             if kind == TimelineCorrelationKeyKind::ProviderChannelEventRecord {
@@ -939,7 +939,7 @@ fn correlate_observations_inner<'a>(
                 "exact {kind:?} identity group exceeds the {MAX_CORRELATION_GROUP_MEMBERS}-member correlation limit"
             ))
         } else if pair_count > relation_budget {
-            relation_budget = 0;
+            // A skipped group consumes no relations. Smaller groups may still fit.
             Some(format!(
                 "correlation relation budget of {MAX_CORRELATION_RELATIONS} was reached"
             ))
@@ -1339,7 +1339,34 @@ pub fn correlate_origins_with_omissions<'a>(
     origins: impl IntoIterator<Item = &'a TimelineOrigin>,
     omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
-    let origins = origins.into_iter().collect::<Vec<_>>();
+    use std::collections::HashSet;
+
+    // Navigation IDs can differ between copies and can coincide across distinct events.
+    // Keep only retained evidence in the indexes, even when omissions are unbounded.
+    let mut digests = HashSet::new();
+    let mut public_events = HashSet::new();
+    let origins = origins
+        .into_iter()
+        .filter(|&origin| match origin {
+            TimelineOrigin::Event {
+                observation_digest: Some(digest),
+                ..
+            } => digests.insert(digest),
+            TimelineOrigin::Event { .. } => {
+                public_events.insert(origin);
+                true
+            }
+            TimelineOrigin::Log { .. } => true,
+        })
+        .collect::<Vec<_>>();
+    let omitted_origins = omitted_origins.into_iter().filter(|&origin| match origin {
+        TimelineOrigin::Event {
+            observation_digest: Some(digest),
+            ..
+        } => !digests.contains(digest),
+        TimelineOrigin::Event { .. } => !public_events.contains(origin),
+        TimelineOrigin::Log { .. } => false,
+    });
     let reused_record_key = has_reused_event_record_numbers(origins.iter().copied());
     let observations = origins
         .into_iter()

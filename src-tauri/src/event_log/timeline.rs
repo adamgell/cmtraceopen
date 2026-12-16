@@ -320,6 +320,93 @@ fn component_of(provider: &str) -> Option<String> {
     normalized_provenance(provider)
 }
 
+struct ObservationWriter(Sha256);
+
+impl std::io::Write for ObservationWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn observation_digest(record: &EvtxRecord) -> [u8; 32] {
+    // The grid index and mapped columns are mutable. Use one lossless record number
+    // and all original evidence, including fields absent from the timeline preview.
+    let EvtxRecord {
+        id: _,
+        mapped: _,
+        event_record_id: _,
+        event_record_id_text: _,
+        timestamp,
+        timestamp_epoch,
+        provider,
+        channel,
+        event_id,
+        level,
+        computer,
+        message,
+        event_data,
+        raw_xml,
+        source_label,
+        origin_kind,
+        task,
+        opcode,
+        process_id,
+        activity_id,
+        related_activity_id,
+        session_id,
+        device_id,
+        user_id,
+        process_start_time,
+        thread_id,
+        user_sid,
+        keywords,
+    } = record;
+    let number = usable_record_id_text(record)
+        .map(|value| value.trim_start_matches('0').to_owned())
+        .unwrap_or_else(|| record.event_record_id.to_string());
+    let fields = (
+        (
+            number,
+            timestamp,
+            timestamp_epoch,
+            provider,
+            channel,
+            event_id,
+            level,
+            computer,
+            event_data,
+            source_label,
+            origin_kind,
+        ),
+        (
+            task,
+            opcode,
+            process_id,
+            activity_id,
+            related_activity_id,
+            session_id,
+            device_id,
+            user_id,
+            process_start_time,
+            thread_id,
+            user_sid,
+            keywords,
+        ),
+    );
+    let mut writer = ObservationWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, &fields).expect("event evidence is serializable");
+    for text in [message, raw_xml] {
+        writer.0.update((text.len() as u64).to_le_bytes());
+        writer.0.update(text.as_bytes());
+    }
+    writer.0.finalize().into()
+}
+
 fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
     if record.origin_kind == EvtxOriginKind::Log {
         return TimelineOrigin::Log {
@@ -333,7 +420,7 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         };
     }
 
-    let mut origin = TimelineOrigin::Event {
+    TimelineOrigin::Event {
         stable_id: stable_event_id_with_occurrence(record, occurrence),
         source: record.source_label.clone(),
         machine: machine_of(&record.computer),
@@ -349,37 +436,10 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         process_start_time: record.process_start_time.clone(),
         identity_conflicts: identity_conflicts_for(record),
         event_id: record.event_id,
-        // The stable ID already identifies the record. Decimal transport spelling and
-        // the potentially rounded numeric mirror must not distinguish observations.
-        record_id: 0,
-        record_id_text: None,
-        observation_digest: None,
-    };
-    let digest = carries_meaningful_correlation_identity(&origin).then(|| {
-        let timestamp = parsed_timestamp_epoch(record);
-        let metadata = (
-            &origin,
-            timestamp,
-            timestamp.is_none().then(|| record.timestamp.trim()),
-            severity_of(record.level),
-        );
-        let mut hash = Sha256::new();
-        hash.update(serde_json::to_vec(&metadata).expect("timeline origin is serializable"));
-        hash.update(record.message.as_bytes());
-        <[u8; 32]>::from(hash.finalize())
-    });
-    if let TimelineOrigin::Event {
-        record_id,
-        record_id_text: text,
-        observation_digest,
-        ..
-    } = &mut origin
-    {
-        *record_id = record.event_record_id;
-        *text = record_id_text(record);
-        *observation_digest = digest;
+        record_id: record.event_record_id,
+        record_id_text: record_id_text(record),
+        observation_digest: Some(observation_digest(record)),
     }
-    origin
 }
 
 fn parsed_timestamp_epoch(record: &EvtxRecord) -> Option<i64> {
@@ -444,11 +504,18 @@ fn event_occurrences<'a>(
     // Borrow the IDs during planning so large input retains no second owned copy of every ID.
     let mut by_id = HashMap::new();
     for origin in origins.clone() {
-        if let TimelineOrigin::Event { stable_id, .. } = origin {
-            let (total, _) = by_id
-                .entry(event_origin_base_id(stable_id))
-                .or_insert((0, 0));
-            *total += 1;
+        if let TimelineOrigin::Event {
+            stable_id,
+            observation_digest,
+            ..
+        } = origin
+        {
+            let (first, reused, _) = by_id.entry(event_origin_base_id(stable_id)).or_insert((
+                observation_digest,
+                false,
+                0,
+            ));
+            *reused |= *first != observation_digest;
         }
     }
     origins
@@ -456,14 +523,14 @@ fn event_occurrences<'a>(
             let TimelineOrigin::Event { stable_id, .. } = origin else {
                 return EventOccurrence::default();
             };
-            let (total, next) = by_id
+            let (_, reused, next) = by_id
                 .get_mut(event_origin_base_id(stable_id))
                 .expect("event occurrence was counted");
             let index = *next;
             *next += 1;
             EventOccurrence {
                 index,
-                repeated: *total > 1,
+                repeated: *reused,
             }
         })
         .collect()

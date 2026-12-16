@@ -158,6 +158,12 @@ fn duplicate_event_rows_do_not_corroborate_themselves() {
         .collect::<Vec<_>>();
     assert_ne!(ids[0], ids[1]);
     assert!(built.edges.is_empty(), "{:?}", built.edges);
+    assert!(cmtraceopen_parser::unified_timeline::correlate_timeline(
+        &built.items,
+        &built.unplaced
+    )
+    .0
+    .is_empty());
 
     let mut later = first.clone();
     later.timestamp_epoch = 2_000;
@@ -271,5 +277,113 @@ fn event_observation_ignores_decimal_transport_spelling() {
             origin_id(&timeline.items[1].origin)
         );
         assert!(timeline.edges.is_empty(), "{:?}", timeline.edges);
+    }
+}
+
+#[cfg(feature = "event-log")]
+mod native_observation_identity {
+    use super::activity_event;
+    use app_lib::event_log::maps::MappedColumn;
+    use app_lib::event_log::models::{EvtxField, EvtxRecord};
+    use app_lib::event_log::timeline::{append, build};
+    use cmtraceopen_parser::unified_timeline::{
+        event_record_reuse_gap, origin_id, TimelineCorrelationStrength, UnifiedTimeline,
+    };
+
+    fn both(rows: &[EvtxRecord]) -> [UnifiedTimeline; 2] {
+        let mut split = build(&[], &rows[..1]);
+        append(&mut split, &[], &rows[1..]);
+        [build(&[], rows), split]
+    }
+
+    fn competing(change: impl FnOnce(&mut EvtxRecord)) {
+        let first = activity_event();
+        let mut second = first.clone();
+        change(&mut second);
+        let mut peer = first.clone();
+        peer.event_record_id += 1;
+        for timeline in both(&[first, second, peer]) {
+            assert_eq!(timeline.items.len(), 3);
+            assert!(timeline.coverage_gaps.contains(&event_record_reuse_gap()));
+            assert_eq!(timeline.edges.len(), 3, "{:?}", timeline.edges);
+            assert!(timeline
+                .edges
+                .iter()
+                .all(|edge| edge.strength == TimelineCorrelationStrength::Ambiguous));
+        }
+    }
+
+    #[test]
+    fn different_thread() {
+        competing(|row| row.thread_id = Some(4321));
+    }
+
+    #[test]
+    fn different_payload() {
+        competing(|row| {
+            row.event_data.push(EvtxField {
+                name: "PayloadData1".into(),
+                value: "other-secret".into(),
+            });
+        });
+    }
+
+    #[test]
+    fn different_xml() {
+        competing(|row| {
+            row.raw_xml =
+                "<Event><System><EventRecordID>1234</EventRecordID></System></Event>".into();
+        });
+    }
+
+    #[test]
+    fn different_timestamp_text_at_same_millisecond() {
+        competing(|row| row.timestamp = "1970-01-01T00:00:01.000Z".into());
+    }
+
+    fn copies(first: EvtxRecord, second: EvtxRecord) {
+        for timeline in both(&[first, second]) {
+            assert_eq!(timeline.items.len(), 2);
+            assert_ne!(
+                origin_id(&timeline.items[0].origin),
+                origin_id(&timeline.items[1].origin)
+            );
+            assert!(timeline.edges.is_empty());
+            assert!(!timeline.coverage_gaps.contains(&event_record_reuse_gap()));
+        }
+    }
+
+    #[test]
+    fn numbered_copies_are_not_record_reuse() {
+        let first = activity_event();
+        copies(first.clone(), first);
+    }
+
+    #[test]
+    fn numbered_copies_without_activity_are_not_record_reuse() {
+        let mut first = activity_event();
+        first.activity_id = None;
+        copies(first.clone(), first);
+    }
+
+    #[test]
+    fn mutable_grid_fields_and_decimal_spelling_are_not_evidence() {
+        let first = activity_event();
+        let mut second = first.clone();
+        second.id = 99;
+        second.event_record_id_text = Some("0001234".into());
+        second.mapped.push(MappedColumn {
+            property: "PayloadData1".into(),
+            text: "first".into(),
+            complete: true,
+        });
+        copies(first, second);
+    }
+
+    #[test]
+    fn missing_record_copies_do_not_corroborate_each_other() {
+        let mut first = activity_event();
+        first.event_record_id = 0;
+        copies(first.clone(), first);
     }
 }

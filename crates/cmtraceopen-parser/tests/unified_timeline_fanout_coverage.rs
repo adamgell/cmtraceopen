@@ -201,3 +201,76 @@ fn direct_endpoint_gap_retains_attribution_with_skipped_exact_group() {
     assert_eq!(affected.confidence, TimelineCorrelationConfidence::Unknown);
     assert_eq!(affected.coverage.gap.as_ref(), Some(&direct_gap));
 }
+
+#[test]
+fn skipped_exact_group_leaves_unused_capacity_for_an_independent_pair() {
+    // 225 members need 25,200 relations. The group cannot fit even before
+    // any relations are emitted. The later independent pair needs only one.
+    let mut observations = (0..225)
+        .map(|index| observation(&format!("bulk-{index}"), &[(ActivityId, "bulk")]))
+        .collect::<Vec<_>>();
+    observations.extend([
+        observation("control-a", &[(ActivityId, "control")]),
+        observation("control-b", &[(ActivityId, "control")]),
+    ]);
+
+    let (edges, gaps) = correlate_observations(&observations);
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].from_id, "control-a");
+    assert_eq!(edges[0].to_id.as_deref(), Some("control-b"));
+    assert_eq!(edges[0].strength, TimelineCorrelationStrength::Exact);
+    assert_eq!(
+        edges[0].coverage.state,
+        TimelineCorrelationCoverageState::Covered
+    );
+    assert_eq!(gaps.len(), 225);
+    assert!(gaps.iter().all(|gap| gap.source.starts_with("bulk-")
+        && gap.reason.contains("relation budget")
+        && coverage_state(&gap.reason) == TimelineCoverageState::Capped));
+
+    observations.reverse();
+    assert_eq!(correlate_observations(&observations), (edges, gaps));
+}
+
+#[test]
+fn omitted_reused_id_disproves_a_unique_partner_but_a_replay_does_not() {
+    use cmtraceopen_parser::unified_timeline::{correlate_origins_with_omissions, TimelineOrigin};
+
+    let event = |id: &str, record: u64, event_id: u32| -> TimelineOrigin {
+        serde_json::from_value(serde_json::json!({
+            "kind": "event", "stableId": id, "source": "Live", "machine": "TESTHOST",
+            "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+            "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+            "eventId": event_id, "recordId": record, "activityId": "shared-activity"
+        }))
+        .expect("event origin")
+    };
+    let a = event("activity-a", 7, 76);
+    let b = event("activity-b", 8, 77);
+    let competitor = event("activity-a", 7, 78);
+    let (replayed, _) = correlate_origins_with_omissions([&a, &b], [&a]);
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].strength, TimelineCorrelationStrength::Exact);
+    assert_eq!(
+        replayed[0].coverage.state,
+        TimelineCorrelationCoverageState::Covered
+    );
+
+    let (edges, gaps) = correlate_origins_with_omissions([&a, &b], [&competitor]);
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].strength, TimelineCorrelationStrength::Ambiguous);
+    assert_eq!(edges[0].confidence, TimelineCorrelationConfidence::Unknown);
+    let gap = edges[0].coverage.gap.as_ref().expect("omitted peer");
+    assert_eq!(coverage_state(&gap.reason), TimelineCoverageState::Capped);
+    assert!(gaps.contains(gap));
+}
+
+#[test]
+fn excluded_reused_record_numbers_are_skipped_evidence() {
+    use cmtraceopen_parser::unified_timeline::event_record_reuse_gap;
+
+    assert_eq!(
+        coverage_state(&event_record_reuse_gap().reason),
+        TimelineCoverageState::Skipped
+    );
+}
