@@ -488,10 +488,12 @@ fn has_rotation_failure_signature(content: &str) -> bool {
     for line in content.lines() {
         if let Some(captures) = rotation_re().captures(line) {
             let message = &captures["message"];
-            if rotation_header_states_failure(message) {
+            let states_failure = rotation_header_states_failure(message);
+            relevant_header = (states_failure || context.is_match(message))
+                && crate::timestamp::parse_rfc3339_zoned(&captures["timestamp"]).is_ok();
+            if relevant_header && states_failure {
                 return true;
             }
-            relevant_header = context.is_match(message);
         } else if relevant_header && dotnet_exception_re().is_match(line.trim_start()) {
             return true;
         }

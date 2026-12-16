@@ -242,6 +242,37 @@ fn a_device_inventory_selection_without_a_dialect_degrades_instead_of_panicking(
 }
 
 #[test]
+fn invalid_offset_cannot_supply_or_inherit_rotation_evidence() {
+    let unrelated = "Completed an unrelated service operation.";
+    let hint = "Could not roll the inventory log over.";
+    for (first, second) in [
+        (unrelated, "Unhandled exception in service."),
+        (hint, "Unhandled exception in service."),
+        (unrelated, hint),
+        (unrelated, "Failed to rotate Device Inventory log."),
+    ] {
+        let content = format!(
+            "2026-07-30T13:05:00.0000000-04:00 {first}\n\
+             2026-07-30T13:05:01.1234567-04:90 {second}\n\
+             System.Exception: Access to the path is denied."
+        );
+        for path in ["unrelated.log", "IntuneDeviceInventory.log"] {
+            assert_eq!(detect_dialect(path, &content), None, "{path}: {content}");
+        }
+        let mixed = format!("{content}\n{ROTATION_FAILURE}");
+        let dialect = DeviceInventoryLogDialect::RotationFailure;
+        assert_eq!(detect_dialect("unrelated.log", &mixed), Some(dialect));
+        let (rows, errors) = parse_content("unrelated.log", &mixed, dialect);
+        assert_eq!(errors, 1);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].timestamp, None);
+        assert_eq!(rows[1].timezone_offset, None);
+        assert!(rows[1].message.contains("System.Exception"));
+        assert_eq!(rows[2].timezone_offset, Some(-240));
+    }
+}
+
+#[test]
 fn generic_iso_exception_needs_inventory_evidence_in_its_own_header() {
     for first in [
         "Completed an unrelated service operation.",
