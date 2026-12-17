@@ -19,6 +19,9 @@ const COVERAGE_GAP_KINDS: Record<EvtxCoverageGapKind, true> = {
   unsupported: true,
   accessDenied: true,
   missing: true,
+  unmatchedWildcard: true,
+  wildcardUnsupported: true,
+  wildcardAccessDenied: true,
   invalidPattern: true,
   limitReached: true,
   empty: true,
@@ -205,6 +208,7 @@ function legacyGapKind(reason: string): EvtxCoverageGapKind {
     /\bstopped\s+after\s+\d[\d,]*\s+events?\b[\s,;:()-]*the\s+channel\s+could\s+not\s+be\s+read\s+further\b/.test(
       lower
     ) ||
+    /^source manifest (?:aggregate )?(?:record|byte) budget of \d+ (?:records|bytes)(?: and byte budget of \d+ bytes)? (?:was|were) exhausted\b/.test(lower) ||
     /(shortfall|not reached|not received|not delivered|delivery|limit|capped|truncat|maximum)/.test(
       lower
     )
@@ -379,6 +383,9 @@ function isEventLogSourceCoverage(value: unknown): value is EventLogSourceCovera
       candidate.kind === "accessDenied" ||
       candidate.kind === "missing" ||
       candidate.kind === "empty" ||
+      candidate.kind === "unmatchedWildcard" ||
+      candidate.kind === "wildcardUnsupported" ||
+      candidate.kind === "wildcardAccessDenied" ||
       candidate.kind === "invalidPattern" ||
       candidate.kind === "limitReached") &&
     typeof candidate.path === "string" &&

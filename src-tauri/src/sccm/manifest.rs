@@ -3,13 +3,13 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path};
 
-use chrono::DateTime;
 use cmtraceopen_parser::sccm::{
     assess_client_intake, SccmArtifact, SccmClientIntakeArtifact, SccmClientIntakeBundle,
     SccmClientIntakeCaptureGap, SccmRole, SccmRotation, SccmTaskSequencePathClass,
     SccmTaskSequenceProvenance, SCCM_DIAGNOSTICS_SCHEMA_VERSION,
     SCCM_TASK_SEQUENCE_CLIENT_PATH_EVIDENCE_TOKEN, SCCM_TASK_SEQUENCE_PROVENANCE_VERSION,
 };
+use cmtraceopen_parser::timestamp::parse_rfc3339;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -1060,8 +1060,8 @@ fn canonical_basename(value: &str) -> String {
 fn is_utc_rfc3339(value: &str) -> bool {
     value.len() <= 64
         && value.is_ascii()
-        && DateTime::parse_from_rfc3339(value)
-            .is_ok_and(|timestamp| timestamp.offset().local_minus_utc() == 0)
+        && (value.ends_with(['Z', 'z']) || value.ends_with("+00:00") || value.ends_with("-00:00"))
+        && parse_rfc3339(value).is_ok()
 }
 
 fn is_supported_encoding(value: &str) -> bool {

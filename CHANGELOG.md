@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- Removed Chrono from the Rust lockfile by limiting Tauri's serde_with dependency to its macros.
+- Updated the EVTX reader, ZIP archive reader, bundled SQLite library, and dependencies for cookies, JSON, and URLs to address security advisories.
+
+### Changed
+
+- **Find match contrast (#890)** now uses an outline so the severity text keeps its original background and contrast.
+- Migrated first-party Rust timestamps to Jiff. Parser consumers using typed timestamps should update their imports and constructors.
+
+### Fixed
+
+- **DNS logging restoration (#731)**: Disable restores the five diagnostic settings saved before CMTrace Open enabled logging, including settings that were already enabled. Recovery survives restart, remains available after opening logs, and refuses automatic changes when the saved state is invalid or the server configuration conflicts. Logging configured outside the app has no Disable action.
+
 ## [1.6.3] - 2026-10-20
 
 ### Removed

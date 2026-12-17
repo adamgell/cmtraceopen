@@ -227,9 +227,9 @@ fn parse_dhcp_datetime(date: &str, time: &str) -> (Option<i64>, Option<String>) 
     let m: u32 = time_parts[1].parse().unwrap_or(0);
     let s: u32 = time_parts[2].parse().unwrap_or(0);
 
-    let timestamp = chrono::NaiveDate::from_ymd_opt(yr, mon, day)
-        .and_then(|d| d.and_hms_opt(h, m, s))
-        .map(|dt| dt.and_utc().timestamp_millis());
+    let timestamp = crate::parser::civil_date(yr, mon, day)
+        .and_then(|d| crate::parser::civil_time(d, h, m, s, 0))
+        .map(crate::parser::utc_millis);
 
     let display = Some(format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
