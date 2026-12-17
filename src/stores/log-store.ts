@@ -563,6 +563,32 @@ function representedLine(merged: MergedTabState, path: string): number {
   return merged.representedThrough?.[path] ?? 0;
 }
 
+function canShareImeLine(entry: LogEntry): boolean {
+  return entry.format === "Ccm" ||
+    (entry.format === "Plain" && entry.tags?.includes("cmtrace:unparsed-ime-record") === true);
+}
+
+function freshMergedRows(
+  incoming: readonly LogEntry[], displayed: readonly LogEntry[], filePath: string, through: number,
+): LogEntry[] {
+  // IME can emit another record before LF, even on a multiline record's last line.
+  let lastRecord: number | undefined;
+  if (incoming.some(row => row.lineNumber === through && canShareImeLine(row))) {
+    for (const row of displayed) {
+      if (row.filePath !== filePath || row.retiredSource || row.sourceRecordId === undefined ||
+          !canShareImeLine(row) || entryEndLine(row) !== through) continue;
+      lastRecord = Math.max(lastRecord ?? -1, row.sourceRecordId);
+    }
+  }
+  return incoming.filter(row => {
+    if (row.lineNumber > through) return true;
+    if (row.lineNumber !== through || !canShareImeLine(row) || lastRecord === undefined ||
+        row.sourceRecordId === undefined || row.sourceRecordId <= lastRecord) return false;
+    lastRecord = row.sourceRecordId;
+    return true;
+  });
+}
+
 function withTailCursor(
   merged: MergedTabState, filePath: string, observed: number, represented: number,
 ): MergedTabState {
@@ -573,19 +599,61 @@ function withTailCursor(
   };
 }
 
-/** State fields to publish after a merged tab's timeline changes. */
-function withMergedEntries(
-  merged: MergedTabState,
-  mergedEntries: LogEntry[],
-): Pick<LogState, "mergedTabState" | "entries"> {
+/** Keep both watcher histories, but show a verified physical record only once. */
+function projectMerged(merged: MergedTabState, state?: LogState) {
+  const { mergedEntries, tailEvents, fileVisibility } = merged;
+  const identityOf = (row: LogEntry) => row.retiredSource
+    ? row.retiredSource.identity
+    : tailEvents?.[row.filePath]?.sourceIdentity;
+  const owners = new Map<string, string>();
+  const shared = new Set<string>();
+  for (const row of mergedEntries) {
+    const identity = identityOf(row);
+    if (!identity || row.sourceRecordId === undefined) continue;
+    const owner = owners.get(identity);
+    if (owner === undefined) owners.set(identity, row.filePath);
+    else if (owner !== row.filePath) shared.add(identity);
+  }
+
+  const excluded = new Set<number>();
+  let selection: number | undefined;
+  if (shared.size) {
+    const preferred = new Map<string, LogEntry>();
+    // Prefer a visible copy, then the live one that still supports source navigation.
+    const priority = (row: LogEntry) =>
+      (fileVisibility[row.filePath] !== false ? 2 : 0) + (row.retiredSource ? 0 : 1);
+    for (const row of mergedEntries) {
+      const identity = identityOf(row);
+      if (!identity || !shared.has(identity) || row.sourceRecordId === undefined) continue;
+      // Paths can differ. Require the same generation, ordinal, line and full contents.
+      const key = sourceRowContent({ ...row, filePath: identity, retiredSource: undefined });
+      const copy = preferred.get(key);
+      if (!copy) {
+        preferred.set(key, row);
+        continue;
+      }
+      if (copy.filePath === row.filePath) continue;
+      const [keep, omit] = priority(row) > priority(copy) ? [row, copy] : [copy, row];
+      preferred.set(key, keep);
+      excluded.add(omit.id);
+      if (state?.sourceOpenMode === "merged" && (selection ?? state.selectedId) === omit.id &&
+          fileVisibility[keep.filePath] !== false) selection = keep.id;
+    }
+  }
+  const excludedAliasIds = excluded.size ? excluded : undefined;
   return {
-    mergedTabState: {
-      ...merged,
-      mergedEntries,
-      cacheKey: buildMergeCacheKey(merged.sourceFilePaths, countEntriesByFile(mergedEntries)),
-    },
-    entries: filterByVisibility(mergedEntries, merged.fileVisibility),
+    mergedTabState: { ...merged, excludedAliasIds },
+    entries: filterByVisibility(mergedEntries, fileVisibility, excludedAliasIds),
+    ...(selection === undefined ? {} : { selectedId: selection }),
   };
+}
+
+function withMergedEntries(state: LogState, merged: MergedTabState, mergedEntries: LogEntry[]) {
+  return projectMerged({
+    ...merged,
+    mergedEntries,
+    cacheKey: buildMergeCacheKey(merged.sourceFilePaths, countEntriesByFile(mergedEntries)),
+  }, state);
 }
 
 function compareMergedLogEntries(
@@ -1610,7 +1678,7 @@ export const useLogStore = create<LogState>((set, get) => ({
 
     set((state) => ({
       ...retireOrdinaryWatches(state),
-      mergedTabState: {
+      ...projectMerged({
         sourceFilePaths: validPaths,
         colorAssignments,
         fileVisibility,
@@ -1620,8 +1688,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         sourceTails,
         tailCursors,
         representedThrough: tailCursors,
-      },
-      entries: filterByVisibility(merged, fileVisibility),
+      }),
       sourceOpenMode: "merged" as SourceOpenMode,
       selectedId: null,
       correlatedEntries: [],
@@ -1679,15 +1746,12 @@ export const useLogStore = create<LogState>((set, get) => ({
         (resetReplay || (entry.lineNumber > lowerBound && entry.lineNumber <= replayEnd))
       );
       const readbackRows = batch.entries.filter((entry) => entry.lineNumber <= cursor);
-      const readbackByLine = new Map(readbackRows.map((entry) => [entry.lineNumber, entry]));
-      replay = readbackByLine.size === readbackRows.length &&
+      const readbackByRecord = new Map(readbackRows.map(entry => [entry.sourceRecordId, entry]));
+      replay = !readbackByRecord.has(undefined) && readbackByRecord.size === readbackRows.length &&
         displayedRows.length === readbackRows.length && displayedRows.every((entry) => {
-          const readback = readbackByLine.get(entry.lineNumber);
-          if (!readback) return false;
-          if (offsetReplay && (entry.sourceRecordId === undefined || entry.sourceRecordId !== readback.sourceRecordId)) {
-            return false;
-          }
-          readbackByLine.delete(entry.lineNumber);
+          const readback = readbackByRecord.get(entry.sourceRecordId);
+          if (!readback || readback.lineNumber !== entry.lineNumber) return false;
+          readbackByRecord.delete(entry.sourceRecordId);
           const content = sourceRowContent(readback);
           if (content === sourceRowContent(entry)) return true;
 
@@ -1718,15 +1782,26 @@ export const useLogStore = create<LogState>((set, get) => ({
       if (batch.entries.length === 0) replayThroughLine = replayAfter;
       else if (offsetReplay && replay && replayEnd > replayAfter) replayThroughLine = replayEnd;
     }
-    set({
-      mergedTabState: {
-        ...merged,
-        tailEvents: {
-          ...merged.tailEvents,
-          [filePath]: { epoch, sequence, sourceIdentity, seedLine, replayThroughLine },
-        },
+    const next = {
+      ...merged,
+      tailEvents: {
+        ...merged.tailEvents,
+        [filePath]: { epoch, sequence, sourceIdentity, seedLine, replayThroughLine },
       },
-    });
+    };
+    // An identity-only receipt can establish or withdraw proof without adding a row.
+    if (!payload.reset && previous?.sourceIdentity !== sourceIdentity && merged.mergedEntries.some(row => {
+      const identity = row.retiredSource ? row.retiredSource.identity : merged.tailEvents?.[row.filePath]?.sourceIdentity;
+      return row.filePath !== filePath && identity !== undefined &&
+        (identity === sourceIdentity || identity === previous?.sourceIdentity);
+    })) {
+      const updated = projectMerged(next, state);
+      set({ ...updated, pendingScrollTarget: carryPendingScrollTarget(state, updated.entries) });
+      recomputeAndSetMatches();
+      get().updateCorrelation();
+    } else {
+      set({ mergedTabState: next });
+    }
     const proofMatches = replacedIdentity !== undefined &&
       (previous?.sourceIdentity === undefined || previous.sourceIdentity === replacedIdentity);
     const reset = payload.reset && !(resetReplay && replay);
@@ -1748,7 +1823,7 @@ export const useLogStore = create<LogState>((set, get) => ({
 
       const cursor = merged.tailCursors?.[filePath] ?? 0;
       const represented = representedLine(merged, filePath);
-      const fresh = newEntries.filter((entry) => entry.lineNumber > represented);
+      const fresh = freshMergedRows(newEntries, merged.mergedEntries, filePath, represented);
       const nextRepresented = maxEntryEndLine(fresh, represented);
       const nextCursor = Math.max(cursor, observedThroughLine ?? 0, nextRepresented);
       if (fresh.length === 0) {
@@ -1768,6 +1843,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         ...added,
       ];
       const updated = withMergedEntries(
+        state,
         withTailCursor({ ...merged, nextEntryId: merged.nextEntryId + added.length }, filePath, nextCursor, nextRepresented),
         replaceFileInMerge(merged.mergedEntries, filePath, fileEntries),
       );
@@ -1798,6 +1874,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       mergedEntries[index] = amendedEntry;
       const cursor = merged.tailCursors?.[filePath] ?? 0;
       const updated = withMergedEntries(
+        state,
         withTailCursor(
           merged, filePath, Math.max(cursor, amendment.continuationEndLine),
           Math.max(representedLine(merged, filePath), amendment.continuationEndLine),
@@ -1841,8 +1918,9 @@ export const useLogStore = create<LogState>((set, get) => ({
           retiredRows[result.index] = result.amendedEntry;
           oldCursor = Math.max(oldCursor, amendment.continuationEndLine);
         }
-        for (const entry of retiredFinalBatch?.entries ?? []) {
-          if (entry.lineNumber > oldCursor) retiredRows.push({ ...entry, filePath, id: nextId++ });
+        const finalRows = freshMergedRows(retiredFinalBatch?.entries ?? [], retiredRows, filePath, oldCursor);
+        for (const entry of finalRows) {
+          retiredRows.push({ ...entry, filePath, id: nextId++ });
         }
         remaining = replaceFileInMerge(
           remaining.filter((entry) => entry.filePath !== filePath),
@@ -1864,9 +1942,9 @@ export const useLogStore = create<LogState>((set, get) => ({
       if (retiredSource && retiredFinalBatch && (retiredFinalBatch.readIncomplete || retiredFinalBatch.parseErrors > 0)) {
         next.partialArchiveSources = new Set(merged.partialArchiveSources).add(filePath);
       }
-      const updated = withMergedEntries(next, mergedEntries);
+      const updated = withMergedEntries(state, next, mergedEntries);
       const selectionWasRemoved = state.sourceOpenMode !== "diff" && state.selectedId !== null &&
-        !updated.entries.some((entry) => entry.id === state.selectedId);
+        !updated.entries.some(entry => entry.id === (updated.selectedId ?? state.selectedId));
       return {
         ...updated,
         pendingScrollTarget: carryPendingScrollTarget(state, updated.entries, filePath),
@@ -1897,8 +1975,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         [filePath]: visible,
       };
       return {
-        mergedTabState: { ...state.mergedTabState, fileVisibility },
-        entries: filterByVisibility(state.mergedTabState.mergedEntries, fileVisibility),
+        ...projectMerged({ ...state.mergedTabState, fileVisibility }),
         selectedId: null,
         correlatedEntries: [],
       };
@@ -1914,8 +1991,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         fileVisibility[fp] = visible;
       }
       return {
-        mergedTabState: { ...state.mergedTabState, fileVisibility },
-        entries: visible ? state.mergedTabState.mergedEntries : [],
+        ...projectMerged({ ...state.mergedTabState, fileVisibility }),
         selectedId: null,
         correlatedEntries: [],
       };
@@ -1952,7 +2028,8 @@ export const useLogStore = create<LogState>((set, get) => ({
       state.mergedTabState.mergedEntries,
       selectedEntry,
       state.correlationWindowMs,
-      state.mergedTabState.colorAssignments
+      state.mergedTabState.colorAssignments,
+      state.mergedTabState.excludedAliasIds,
     );
     useLogStore.setState({ correlatedEntries: correlated });
   },

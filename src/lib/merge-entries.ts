@@ -10,6 +10,8 @@ export interface MergedTabState {
   colorAssignments: Record<string, string>;
   fileVisibility: Record<string, boolean>;
   mergedEntries: LogEntry[];
+  /** Display IDs of proven archive aliases omitted from this view and correlation. */
+  excludedAliasIds?: ReadonlySet<number>;
   nextEntryId: number;
   cacheKey: string;
   /**
@@ -211,9 +213,10 @@ export function findMergedActiveLine(
 
 export function filterByVisibility(
   entries: LogEntry[],
-  visibility: Record<string, boolean>
+  visibility: Record<string, boolean>,
+  excludedAliasIds?: ReadonlySet<number>,
 ): LogEntry[] {
-  return entries.filter((e) => visibility[e.filePath] !== false);
+  return entries.filter(entry => visibility[entry.filePath] !== false && !excludedAliasIds?.has(entry.id));
 }
 
 export function countEntriesByFile(
@@ -235,7 +238,8 @@ export function findCorrelatedEntries(
   entries: LogEntry[],
   targetEntry: LogEntry,
   windowMs: number,
-  colorAssignments: Record<string, string>
+  colorAssignments: Record<string, string>,
+  excludedAliasIds?: ReadonlySet<number>,
 ): CorrelatedEntry[] {
   if (targetEntry.timestamp == null) return [];
 
@@ -279,7 +283,7 @@ export function findCorrelatedEntries(
     const timestamp = entry.timestamp;
     if (timestamp == null) continue;
     if (entry.filePath === targetEntry.filePath) continue;
-    if (entry.id === targetEntry.id) continue;
+    if (entry.id === targetEntry.id || excludedAliasIds?.has(entry.id)) continue;
 
     results.push({
       entry,

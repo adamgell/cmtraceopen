@@ -577,6 +577,34 @@ impl TailReader {
     }
 
     #[cfg(windows)]
+    fn retired_end_without_writer(file: &std::fs::File, end: u64) -> bool {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            ReOpenFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+            FILE_SHARE_READ,
+        };
+
+        // Only probe the held archive. Exclude writers during the length check.
+        // A later reopen is outside this snapshot.
+        // SAFETY: file owns the borrowed handle throughout the call.
+        let reopened = unsafe {
+            ReOpenFile(
+                HANDLE(file.as_raw_handle()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                FILE_FLAGS_AND_ATTRIBUTES::default(),
+            )
+        };
+        let Ok(handle) = reopened else {
+            return false;
+        };
+        // SAFETY: ReOpenFile returned a new owned handle. Drop it after this check.
+        let probe = unsafe { std::fs::File::from_raw_handle(handle.0) };
+        probe.metadata().is_ok_and(|metadata| metadata.len() == end)
+    }
+
+    #[cfg(windows)]
     fn read_retired_input(
         &mut self,
         file: &mut std::fs::File,
@@ -585,7 +613,7 @@ impl TailReader {
     ) -> Result<(TailBatch, bool), crate::error::AppError> {
         let start = self.byte_offset;
         let mut batch = TailBatch::empty(false);
-        let mut read_incomplete = !self.pending_scalar_bytes.is_empty();
+        let read_incomplete;
         if end != start {
             let len = usize::try_from(end - start).map_err(|_| {
                 std::io::Error::other("Retired log suffix exceeds addressable memory")
@@ -603,19 +631,18 @@ impl TailReader {
                 self.encoding
             };
             let mut decoded = self.decode_tail_bytes(buffer, encoding, false, true)?;
-            // The open archive may still have a writer. A sampled length is
-            // not a terminal boundary when it changes during the bounded read.
             read_incomplete = decoded.malformed
                 || !decoded.pending_scalar_bytes.is_empty()
-                || file.metadata()?.len() != end;
+                || !Self::retired_end_without_writer(file, end);
             if read_incomplete {
                 // Only complete lines are safe without a verified end.
                 let delimiter = decoded.text.rfind('\n').map_or(0, |index| index + 1);
                 decoded.text.truncate(delimiter);
             }
             batch = self.apply_decoded_tail(decoded, encoding, end, now, batch, !read_incomplete);
-        } else if file.metadata()?.len() != end {
-            read_incomplete = true;
+        } else {
+            read_incomplete = !self.pending_scalar_bytes.is_empty()
+                || !Self::retired_end_without_writer(file, end);
         }
         if !read_incomplete {
             batch.append(self.finalize_retired_input());
@@ -638,8 +665,8 @@ impl TailReader {
     #[cfg(windows)]
     fn finalize_retired_input(&mut self) -> TailBatch {
         let mut batch = TailBatch::empty(false);
-        // A verified archived file has reached a terminal boundary even when
-        // its last physical line has no newline. The logical framers flush below.
+        // The snapshot ended without an outstanding writer. Its last physical
+        // line may lack a newline. The logical framers flush below.
         if !self.pending_fragment.is_empty()
             && !company_portal_logical_framing(&self.parser_selection)
             && inventory_logical_dialect(&self.parser_selection).is_none()

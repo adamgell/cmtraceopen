@@ -29,6 +29,51 @@ fn retired_growth_after_length_sample_marks_coverage_incomplete() {
     assert_eq!(batch.observed_through_line, Some(1));
 }
 
+#[cfg(windows)]
+#[test]
+fn retired_writer_can_finish_a_row_after_the_reset() {
+    use std::io::Write;
+
+    let lines: Vec<_> = include_str!("../../../tests/corpus/simple/clean/basic.log")
+        .lines()
+        .collect();
+    let (prefix, suffix) = lines[2].split_once("$$").unwrap();
+    for buffered in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A.log");
+        let archive = path.with_extension("lo_");
+        fs::write(&path, format!("{}\n", lines[0])).unwrap();
+        let mut reader = TailReader::new(path.clone(), 0, ResolvedParser::plain_text(), 0, 1);
+        assert_eq!(reader.read_new_entries().unwrap().entries.len(), 1);
+        let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(writer, "{}\n{prefix}", lines[1]).unwrap();
+        let mut old = Vec::new();
+        if buffered {
+            old.extend(reader.read_new_entries().unwrap().entries);
+        }
+        fs::rename(&path, &archive).unwrap();
+        fs::write(&path, format!("{}\n", lines[0])).unwrap();
+        let reset = reader.read_new_entries().unwrap();
+        writeln!(writer, "$${suffix}").unwrap();
+        drop(writer);
+        assert_eq!(
+            fs::read_to_string(&archive).unwrap().lines().last(),
+            Some(lines[2])
+        );
+        assert!(reset.reset);
+        assert_eq!(reset.entries[0].line_number, 1);
+        let retired = reset.retired_final_batch.expect("retired read evidence");
+        assert!(retired.read_incomplete, "buffered={buffered}");
+        assert_eq!(
+            retired.batch.observed_through_line,
+            (!buffered).then_some(2)
+        );
+        old.extend(retired.batch.entries);
+        assert_eq!(old.len(), 1, "buffered={buffered}");
+        assert_eq!(old[0].message, lines[1]);
+    }
+}
+
 #[test]
 fn tail_counter_limits_preserve_the_safe_prefix_and_report_omissions() {
     let dir = tempfile::tempdir().unwrap();
