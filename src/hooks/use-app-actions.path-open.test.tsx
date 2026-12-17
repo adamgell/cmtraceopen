@@ -98,38 +98,52 @@ describe("openPathForActiveWorkspace event-log", () => {
     expect(useEvtxStore.getState().loadError).toBeNull();
   });
 
-  it("skips folder fallback when publishing the file error starts a newer query", async () => {
-    const { useEvtxStore } = await import("../workspaces/event-log/evtx-store");
-    useEvtxStore.getState().reset();
-    const { result } = renderHook(() => useAppActions());
-    const path = "C:/Windows/System32/winevt/Logs";
-    let replacement: Promise<void> | undefined;
-    const unsubscribe = useEvtxStore.subscribe((state, previous) => {
-      // The parse failed and the opener is notifying its error subscribers.
-      if (state.loadError === "not a file" && previous.loadError === state.loadError) {
-        unsubscribe();
-        replacement = state.queryChannels(["System"]);
-      }
-    });
-    try {
-      const [drop] = await Promise.allSettled([result.current.openPathForActiveWorkspace(path)]);
-      expect(replacement).toBeDefined();
-      const query = vi.mocked(invoke).mock.calls.find(([name]) => name === "evtx_query_channels");
-      expect(query).toBeDefined();
-      const { requestId } = query![1] as { requestId: string };
-      listeners.get("evtx-record-stream-complete")!({
-        payload: { channel: "System", requestId, sequenceCount: 0, totalRecords: 0 },
-      });
-      await replacement;
-      expect(expandEventLogSources).not.toHaveBeenCalled();
-      expect(drop.status).toBe("fulfilled");
-      expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({ channels: ["System"] }));
-      expect(useEvtxStore.getState().loadedChannels.has("System")).toBe(true);
-      expect(useEvtxStore.getState().isLoading).toBe(false);
-      expect(useEvtxStore.getState().loadError).toBeNull();
-    } finally {
-      unsubscribe();
+  it.each(["published error", "queued error", "initial generation"] as const)(
+    "skips obsolete file work and folder fallback when a query starts at %s", async (timing) => {
+      const { useEvtxStore } = await import("../workspaces/event-log/evtx-store");
       useEvtxStore.getState().reset();
-    }
-  });
+      const beforeParse = timing === "initial generation";
+      if (beforeParse) {
+        vi.mocked(invoke).mockReset().mockResolvedValueOnce({
+          records: [], channels: [], totalRecords: 0, parseErrors: 0, errorMessages: [],
+        });
+      }
+      const { result } = renderHook(() => useAppActions());
+      const path = "C:/Windows/System32/winevt/Logs";
+      let replacement: Promise<void> | undefined;
+      const unsubscribe = useEvtxStore.subscribe((state, previous) => {
+        const trigger = beforeParse
+          ? state.loadGeneration !== previous.loadGeneration
+          : state.loadError === "not a file" && previous.loadError === state.loadError;
+        if (!trigger) return;
+        unsubscribe();
+        const start = () => { replacement = state.queryChannels(["System"]); };
+        if (timing === "queued error") queueMicrotask(start);
+        else start();
+      });
+      try {
+        const [drop] = await Promise.allSettled([result.current.openPathForActiveWorkspace(path)]);
+        expect(replacement).toBeDefined();
+        const query = vi.mocked(invoke).mock.calls.find(([name]) => name === "evtx_query_channels");
+        expect(query).toBeDefined();
+        const { requestId } = query![1] as { requestId: string };
+        listeners.get("evtx-record-stream-complete")!({
+          payload: { channel: "System", requestId, sequenceCount: 0, totalRecords: 0 },
+        });
+        await replacement;
+        expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual(
+          beforeParse ? ["evtx_query_channels"] : ["evtx_parse_files", "evtx_query_channels"],
+        );
+        expect(expandEventLogSources).not.toHaveBeenCalled();
+        expect(drop.status).toBe("fulfilled");
+        expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({ channels: ["System"] }));
+        expect(useEvtxStore.getState().loadedChannels.has("System")).toBe(true);
+        expect(useEvtxStore.getState().isLoading).toBe(false);
+        expect(useEvtxStore.getState().loadError).toBeNull();
+      } finally {
+        unsubscribe();
+        useEvtxStore.getState().reset();
+      }
+    },
+  );
 });

@@ -425,7 +425,7 @@ export function useAppActions(): AppActionHandlers {
 
       const workspaceDefinition = getWorkspace(activeWorkspace);
       if (workspaceDefinition.onOpenPath) {
-        await workspaceDefinition.onOpenPath(path);
+        await workspaceDefinition.onOpenPath(path, trigger);
         return;
       }
       if (workspaceDefinition.onOpenSource) {

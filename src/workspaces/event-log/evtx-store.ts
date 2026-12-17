@@ -425,12 +425,12 @@ let activeTailSourceRequestId: string | null = null;
 let activeTailChannels = new Set<string>();
 const activeTailModes = new Map<string, EvtxLiveMode>();
 const pendingTailStarts = new Map<string, Set<string>>();
-const pendingTailStopsByRequest = new Set<string>();
+// A callback resumes Stop after startup publishes its channels. Null means Stop is in flight.
+const pendingTailStopsByRequest = new Map<string, (() => void) | null>();
 
-function resolveTailStart(requestId: string, channel: string): void {
-  const channels = pendingTailStarts.get(requestId);
-  channels?.delete(channel);
-  if (channels?.size === 0) pendingTailStarts.delete(requestId);
+function finishTailStart(requestId: string): void {
+  pendingTailStarts.delete(requestId);
+  pendingTailStopsByRequest.get(requestId)?.();
 }
 
 function captureTailSequenceSnapshot(requestId: string, channel: string): void {
@@ -1862,7 +1862,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     activeTailRequestId = requestId;
     activeTailSourceRequestId = sourceRequestId;
     activeTailChannels = new Set(channels);
-    pendingTailStarts.set(requestId, new Set(channels));
+    const startingChannels = new Set(channels);
+    pendingTailStarts.set(requestId, startingChannels);
     const startedChannels = new Set<string>();
     const statuses = await Promise.all(
       channels.map(async (channel) => {
@@ -1878,13 +1879,13 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             remoteMachine,
           });
           startedChannels.add(channel);
-          resolveTailStart(requestId, channel);
+          startingChannels.delete(channel);
           if (!isCurrentTailStart(requestId, sourceRequestId)) {
             cleanupStaleTailStart(requestId, sourceRequestId, [channel]);
           }
           return status;
         } catch (error) {
-          resolveTailStart(requestId, channel);
+          startingChannels.delete(channel);
           if (isCurrentTailStart(requestId, sourceRequestId)) {
             activeTailChannels.delete(channel);
           }
@@ -1901,9 +1902,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         }
       })
     );
+    finishTailStart(requestId);
     if (!isCurrentTailStart(requestId, sourceRequestId)) {
       cleanupStaleTailStart(requestId, sourceRequestId, startedChannels);
-      pendingTailStarts.delete(requestId);
       return [];
     }
     const gaps = statuses.flatMap((status) => status.coverageGaps);
@@ -1912,7 +1913,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     activeTailModes.clear();
     for (const status of activeStatuses) activeTailModes.set(status.channel, status.mode);
     activeTailChannels = currentTailChannels;
-    pendingTailStarts.delete(requestId);
     if (currentTailChannels.size === 0) {
       activeTailRequestId = null;
       activeTailSourceRequestId = null;
@@ -1930,7 +1930,14 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const requestId = state.tailRequestId;
     const sourceRequestId = activeRequestId;
     if (!requestId || isEventLogSourceClearing(state) || pendingTailStopsByRequest.has(requestId)) return;
-    const channels = [...state.tailChannels];
+    if (pendingTailStarts.has(requestId)) {
+      await new Promise<void>((resolve) => { pendingTailStopsByRequest.set(requestId, resolve); });
+      if (!isCurrentTailStart(requestId, sourceRequestId)) {
+        pendingTailStopsByRequest.delete(requestId);
+        return;
+      }
+    }
+    const channels = [...get().tailChannels];
     const sequenceSnapshots = new Map(
       channels.map((channel) => {
         const key = tailSequenceKey(requestId, channel);
@@ -1941,7 +1948,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         return [channel, received] as const;
       })
     );
-    pendingTailStopsByRequest.add(requestId);
+    pendingTailStopsByRequest.set(requestId, null);
     let outcomes: TailStopOutcome[];
     try {
       outcomes = await Promise.all(channels.map((channel) => stopTailRequest(requestId, channel)));
@@ -2198,7 +2205,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           const message = error instanceof Error ? error.message : String(error);
           gaps = [`${channel}: live tail unavailable (${message})`];
         } finally {
-          resolveTailStart(requestId, channel);
+          finishTailStart(requestId);
         }
         if (!ownsClearTail()) {
           if (status?.active) cleanupStaleTailStart(requestId, sourceRequestId, [channel]);

@@ -514,6 +514,43 @@ describe("event-log live operations", () => {
     expect(after.tailChannels).toEqual(new Set(["System"]));
   });
 
+  it("stops both watches when Stop is requested mid-startup after an Application batch", async () => {
+    const systemStart = deferred<void>();
+    const applicationStop = deferred<void>();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_start_tail" && args.channel === "System") await systemStart.promise;
+      if (name === "evtx_stop_tail" && args.channel === "Application") await applicationStop.promise;
+      return defaultInvoke(name, args);
+    });
+
+    const startup = useEvtxStore.getState().startLiveTail();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "evtx_start_tail", expect.objectContaining({ channel: "System" }),
+    ));
+    const requestId = invoke.mock.calls.find(([name]) => name === "evtx_start_tail")![1].requestId;
+    listeners.get("evtx-tail-batch")!({
+      payload: {
+        requestId, channel: "Application", sequence: 0, mode: "subscription",
+        records: [tailRecord(11)], coverageGaps: [],
+      },
+    });
+
+    let stopping!: Promise<void>;
+    await act(async () => { stopping = useEvtxStore.getState().stopLiveTail(); });
+    await act(async () => { systemStart.resolve(undefined); });
+    applicationStop.resolve(undefined);
+    await Promise.all([startup, stopping]);
+
+    for (const channel of ["Application", "System"]) {
+      expect(invoke).toHaveBeenCalledWith(
+        "evtx_stop_tail", expect.objectContaining({ channel, requestId }),
+      );
+    }
+    expect(useEvtxStore.getState().tailRequestId).toBeNull();
+    expect(useEvtxStore.getState().tailChannels.size).toBe(0);
+  });
+
   it("waits for all live-tail starts before clearing a channel with an early batch", async () => {
     const pending = deferred<EvtxTailStatus>();
     const defaultInvoke = invoke.getMockImplementation()!;

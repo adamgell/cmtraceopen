@@ -1,6 +1,7 @@
 // src/workspaces/event-log/index.ts
 import { lazy } from "react";
 import { useUiStore } from "../../stores/ui-store";
+import type { EventLogOpenSource } from "./open-event-log-source";
 import type { WorkspaceDefinition } from "../types";
 
 export const eventLogWorkspace: WorkspaceDefinition = {
@@ -25,35 +26,38 @@ export const eventLogWorkspace: WorkspaceDefinition = {
     folder: "Open EVTX folder...",
     placeholder: "Open event log source...",
   },
-  onOpenSource: async (source, trigger) => {
-    useUiStore.getState().ensureWorkspaceVisible("event-log", trigger);
-    // Lazy: evtx-store registers Tauri event listeners at module load.
-    let sourceModuleLoaded = false;
-    try {
-      const { openEventLogSource } = await import("./open-event-log-source");
-      sourceModuleLoaded = true;
-      await openEventLogSource(source);
-    } catch (error) {
-      console.error("[event-log] failed to open source", {
-        source,
-        trigger,
-        error,
-      });
-      // The opener publishes failures while it still owns the source. Publishing
-      // them again here can overwrite a query started by an error subscriber.
-      if (!sourceModuleLoaded) {
-        try {
-          const { useEvtxStore } = await import("./evtx-store");
-          useEvtxStore.getState().setLoadError(
-            error instanceof Error ? error.message : String(error),
-          );
-        } catch (storeError) {
-          console.error("[event-log] failed to record load error", storeError);
-        }
-      }
-      if (trigger === "drag-drop.path-open") {
-        throw error;
+  onOpenSource: openSource,
+  onOpenPath: (path, trigger = "drag-drop.path-open") => openSource({ kind: "path", path }, trigger),
+};
+
+async function openSource(source: EventLogOpenSource, trigger: string): Promise<void> {
+  useUiStore.getState().ensureWorkspaceVisible("event-log", trigger);
+  // Lazy: evtx-store registers Tauri event listeners at module load.
+  let sourceModuleLoaded = false;
+  try {
+    const { openEventLogSource } = await import("./open-event-log-source");
+    sourceModuleLoaded = true;
+    await openEventLogSource(source);
+  } catch (error) {
+    console.error("[event-log] failed to open source", {
+      source,
+      trigger,
+      error,
+    });
+    // The opener publishes failures while it still owns the source. Publishing
+    // them again here can overwrite a query started by an error subscriber.
+    if (!sourceModuleLoaded) {
+      try {
+        const { useEvtxStore } = await import("./evtx-store");
+        useEvtxStore.getState().setLoadError(
+          error instanceof Error ? error.message : String(error),
+        );
+      } catch (storeError) {
+        console.error("[event-log] failed to record load error", storeError);
       }
     }
-  },
-};
+    if (trigger === "drag-drop.path-open") {
+      throw error;
+    }
+  }
+}

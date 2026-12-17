@@ -1,4 +1,4 @@
-import { expandEventLogSources } from "../../lib/commands";
+import { expandEventLogSources, inspectPathKind } from "../../lib/commands";
 import type { LogSource } from "../../types/log";
 import { type EventLogSourceOpenOperation, useEvtxStore } from "./evtx-store";
 import type {
@@ -8,6 +8,7 @@ import type {
 } from "./types";
 
 export type EventLogOpenSource =
+  | { kind: "path"; path: string }
   | { kind: "file"; path: string }
   | { kind: "folder"; path: string }
   | { kind: "wildcard"; path: string }
@@ -91,7 +92,38 @@ export async function openEventLogSources(
 /** Open a single source while preserving known-source folder discovery. */
 export async function openEventLogSource(source: EventLogOpenSource): Promise<void> {
   const operation = useEvtxStore.getState().beginSourceOpen();
+  try {
+    // Publishing the initial generation can synchronously start a newer query.
+    if (!isCurrentSourceOpen(operation)) return;
+    if (source.kind !== "path") {
+      await openSourceAttempt(source, operation);
+      return;
+    }
 
+    const { path } = source;
+    const kind = await inspectPathKind(path).catch(() => "unknown" as const);
+    if (!isCurrentSourceOpen(operation)) return;
+    if (kind !== "unknown") {
+      await openSourceAttempt({ kind, path }, operation);
+      return;
+    }
+
+    try {
+      await openSourceAttempt({ kind: "file", path }, operation);
+    } catch {
+      // An error subscriber can queue a query before this rejection reaches us.
+      if (!isCurrentSourceOpen(operation)) return;
+      await openEventLogSource({ kind: "folder", path });
+    }
+  } finally {
+    operation.finish();
+  }
+}
+
+async function openSourceAttempt(
+  source: Exclude<EventLogOpenSource, { kind: "path" }>,
+  operation: EventLogSourceOpenOperation,
+): Promise<void> {
   try {
     if (
       source.kind === "wildcard" ||
@@ -138,11 +170,6 @@ export async function openEventLogSource(source: EventLogOpenSource): Promise<vo
     useEvtxStore
       .getState()
       .setLoadError(error instanceof Error ? error.message : String(error));
-    // A subscriber can start a new query while the error is published.
-    // Rejecting this superseded file open would retry the folder over it.
-    if (source.kind === "file" && !isCurrentSourceOpen(operation)) return;
     throw error;
-  } finally {
-    operation.finish();
   }
 }
