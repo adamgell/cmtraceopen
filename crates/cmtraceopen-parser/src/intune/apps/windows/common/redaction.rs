@@ -1037,18 +1037,22 @@ fn caseless_equal(left: &str, right: &str) -> bool {
 /// the comparison is: same number of folded characters, each expanding to the
 /// same uppercase.
 pub(crate) fn caseless_key(value: &str) -> String {
-    /// A control character no case mapping can produce, so it cannot collide
-    /// with an expansion and needs no escaping.
-    const SEPARATOR: char = '\u{1}';
-
     let mut key = String::with_capacity(value.len());
-    for (index, character) in fold_with_offsets(value).into_iter().enumerate() {
-        if index > 0 {
-            key.push(SEPARATOR);
-        }
-        key.extend(character.folded.to_uppercase());
+    for source in value.chars() {
+        append_caseless_char(&mut key, source);
     }
     key
+}
+
+/// Extend the same key one whole source character at a time. A prefix lookup
+/// must never accept just part of a multi-character lowercase expansion.
+pub(crate) fn append_caseless_char(key: &mut String, source: char) {
+    for folded in source.to_lowercase() {
+        if !key.is_empty() {
+            key.push('\u{1}');
+        }
+        key.extend(folded.to_uppercase());
+    }
 }
 
 /// Mask the sensitive spans inside a free-text value.

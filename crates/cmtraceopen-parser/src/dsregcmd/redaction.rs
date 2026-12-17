@@ -80,11 +80,14 @@
 //! a fifth (Ruling 5). A lane that forked the derivation would keep the unkeyed
 //! one, and the fix would not reach it.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
+use aho_corasick::{AhoCorasick, BuildError};
+
 use crate::intune::apps::windows::common::{
-    caseless_key, find_ignore_case, fold_with_offsets, redact_field_value, redact_text,
-    redact_text_with_field_spans, redact_text_with_spans, FoldedChar,
+    append_caseless_char, caseless_key, redact_field_value, redact_text,
+    redact_text_with_field_spans, redact_text_with_spans,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
@@ -126,27 +129,10 @@ const MIN_UNBOUNDED_LITERAL_BYTES: usize = 6;
 const MIN_SCRUBBED_IDENTIFIER_BYTES: usize = 4;
 
 struct ClassifiedLiteral {
+    kind: &'static str,
     canonical: String,
     token: String,
     requires_boundary: bool,
-}
-
-impl ClassifiedLiteral {
-    fn next_match(
-        &self,
-        haystack: &str,
-        folded: &[FoldedChar],
-        mut from: usize,
-    ) -> Option<(usize, usize)> {
-        while let Some((start, end)) = find_ignore_case(haystack, &self.canonical, folded, from) {
-            if !self.requires_boundary || on_token_boundary(haystack, start, end) {
-                return Some((start, end));
-            }
-            // The next occurrence can overlap the rejected one.
-            from = start + haystack[start..].chars().next()?.len_utf8();
-        }
-        None
-    }
 }
 
 fn on_token_boundary(haystack: &str, start: usize, end: usize) -> bool {
@@ -179,12 +165,13 @@ fn on_token_boundary(haystack: &str, start: usize, end: usize) -> bool {
 struct IdentityLiterals {
     // The matcher picks the longest span at the leftmost position independently of key order.
     values: BTreeMap<String, ClassifiedLiteral>,
+    matcher: OnceCell<Result<AhoCorasick, BuildError>>,
 }
 
 impl IdentityLiterals {
     /// Classify an identifier using its original trimmed length. Canonical case
     /// mapping can expand a spelling past the boundary threshold.
-    fn push_identifier(&mut self, value: &str, kind: &str) {
+    fn push_identifier(&mut self, value: &str, kind: &'static str) {
         let literal = value.trim();
         if literal.len() < MIN_SCRUBBED_IDENTIFIER_BYTES {
             return;
@@ -202,7 +189,7 @@ impl IdentityLiterals {
     }
 
     /// Classify a display name, which may be a short ordinary word.
-    fn push_display_name(&mut self, value: &str, kind: &str) {
+    fn push_display_name(&mut self, value: &str, kind: &'static str) {
         let literal = value.trim();
         if literal.len() < MIN_UNBOUNDED_LITERAL_BYTES {
             return;
@@ -211,12 +198,14 @@ impl IdentityLiterals {
     }
 
     /// Preserve the first token and the more conservative rule for equal spellings.
-    fn insert(&mut self, literal: &str, kind: &str, requires_boundary: bool) {
+    fn insert(&mut self, literal: &str, kind: &'static str, requires_boundary: bool) {
+        self.matcher.take();
         let canonical = canonical_identity(literal);
         self.values
             .entry(caseless_key(&canonical))
             .and_modify(|entry| entry.requires_boundary |= requires_boundary)
             .or_insert_with(|| ClassifiedLiteral {
+                kind,
                 canonical,
                 token: identity_token(literal, kind),
                 requires_boundary,
@@ -226,11 +215,12 @@ impl IdentityLiterals {
     /// The token this identity already reached, when it is one of the classified
     /// ones. Caseless-equal spellings are one identity, so they all reach the
     /// token the table minted for the first of them.
+    fn classified(&self, value: &str) -> Option<&ClassifiedLiteral> {
+        self.values.get(&caseless_key(&canonical_identity(value)))
+    }
+
     fn token_for(&self, value: &str) -> Option<&str> {
-        let canonical = canonical_identity(value);
-        self.values
-            .get(&caseless_key(&canonical))
-            .map(|classified| classified.token.as_str())
+        self.classified(value).map(|entry| entry.token.as_str())
     }
 
     /// Replace every occurrence of a classified literal, whatever its case.
@@ -245,43 +235,60 @@ impl IdentityLiterals {
             return value.to_string();
         }
 
-        // One folded view of the text, shared by every literal. The fold is the
-        // grammar's, not this lane's.
-        let folded = fold_with_offsets(value);
+        // Reuse one search automaton across all source gaps in this projection.
+        // A long repeated prefix must not restart a search at every source byte.
+        let Ok(matcher) = self
+            .matcher
+            .get_or_init(|| AhoCorasick::new(self.values.keys()))
+        else {
+            return "[redacted]".to_owned();
+        };
+
+        // A key can expand a source character. Accept only matches whose
+        // endpoints coincide with the start and end of whole source characters.
+        let mut key = String::with_capacity(value.len());
+        let mut spans = Vec::new();
+        for (start, ch) in value.char_indices() {
+            let key_start = key.len() + usize::from(!key.is_empty());
+            append_caseless_char(&mut key, ch);
+            spans.push((key_start..key.len(), start..start + ch.len_utf8()));
+        }
+
+        // A longer match may be ineligible at its boundary, and raw token
+        // spellings cannot shield identifiers. Filter before breaking ties.
+        let mut matches = BTreeMap::new();
+        for hit in matcher.find_overlapping_iter(&key) {
+            let literal = &self.values[&key[hit.range()]];
+            if literal.canonical == literal.token {
+                continue;
+            }
+            let Ok(first) = spans.binary_search_by_key(&hit.start(), |(range, _)| range.start)
+            else {
+                continue;
+            };
+            let Ok(last) = spans.binary_search_by_key(&hit.end(), |(range, _)| range.end) else {
+                continue;
+            };
+            let start = spans[first].1.start;
+            let end = spans[last].1.end;
+            if literal.requires_boundary && !on_token_boundary(value, start, end) {
+                continue;
+            }
+            let best = matches
+                .entry(start)
+                .or_insert((end, literal.token.as_str()));
+            if end > best.0 {
+                *best = (end, &literal.token);
+            }
+        }
         let mut scrubbed = String::with_capacity(value.len());
         let mut cursor = 0;
-
-        // Keep the first eligible match for each literal. The source never
-        // changes, so later candidates remain valid and exhausted searches
-        // need not scan the whole suffix again for every replacement.
-        let mut candidates: Vec<_> = self
-            .values
-            .values()
-            .filter(|literal| literal.canonical != literal.token)
-            .filter_map(|literal| {
-                let span = literal.next_match(value, &folded, 0)?;
-                Some((literal, span))
-            })
-            .collect();
-        while let Some(&(literal, (start, end))) = candidates
-            .iter()
-            .min_by_key(|(_, (start, end))| (*start, std::cmp::Reverse(*end)))
-        {
-            scrubbed.push_str(&value[cursor..start]);
-            scrubbed.push_str(&literal.token);
-            cursor = end;
-            candidates.retain_mut(|(candidate, span)| {
-                if span.0 >= cursor {
-                    return true;
-                }
-                // A displaced candidate can overlap its own next occurrence.
-                // Resume at the winner's end, even if the old span extended past it.
-                let Some(next) = candidate.next_match(value, &folded, cursor) else {
-                    return false;
-                };
-                *span = next;
-                true
-            });
+        for (start, (end, token)) in matches {
+            if start >= cursor {
+                scrubbed.push_str(&value[cursor..start]);
+                scrubbed.push_str(token);
+                cursor = end;
+            }
         }
         scrubbed.push_str(&value[cursor..]);
         scrubbed
@@ -315,12 +322,9 @@ fn canonical_identity(value: &str) -> String {
 /// value with no distinctive shape is minted through the shared minter.
 fn identity_token(value: &str, kind: &str) -> String {
     let canonical = canonical_identity(value);
-    let shaped = redact_text(&canonical);
-    if shaped == canonical {
-        redact_field_value(kind, &canonical)
-    } else {
-        shaped
-    }
+    // Whole grammar tokens are already masked. A partial match still leaves
+    // source text, so mask the complete shaped value as one typed identity.
+    redact_field_value(kind, &redact_text(&canonical))
 }
 
 /// The projection: the classification above, applied to a whole analysis.
@@ -354,8 +358,13 @@ impl Projection {
     fn identity(&self, value: &Option<String>, kind: &str) -> Option<String> {
         value
             .as_deref()
-            .map(|value| match self.literals.token_for(value) {
-                Some(token) => token.to_string(),
+            .map(|value| match self.literals.classified(value) {
+                // Raw mask spellings can contain other identities. Recheck them
+                // using the first classification, even across different fields.
+                Some(entry) if entry.token == entry.canonical => {
+                    redact_field_value(entry.kind, &self.literals.scrub(&entry.token))
+                }
+                Some(entry) => entry.token.clone(),
                 None => identity_token(value, kind),
             })
     }

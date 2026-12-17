@@ -600,6 +600,78 @@ fn generated_tokens_survive_beside_identical_raw_lookalikes() {
 }
 
 #[test]
+fn raw_tenant_token_cannot_publish_a_classified_domain_in_its_payload() {
+    let raw = "[host:deadbeefdeadbeef]";
+    let capture = STATUS_CAPTURE
+        .replace(
+            "TenantName : contoso.onmicrosoft.com",
+            &format!("TenantName : {raw}"),
+        )
+        .replace(DEVICE_ID, raw)
+        .replace(ON_PREM_DOMAIN, "deadbeef")
+        .replace(
+            "AADSTS50126 Invalid username or password for adele.vance@contoso.onmicrosoft.com",
+            raw,
+        );
+    let evaluated_at = "2025-01-01T00:00:00Z".parse().unwrap();
+    for analysis in [
+        analyze_text(&capture, evaluated_at).unwrap(),
+        analyze_text_with_evidence(&capture, DsregcmdBundleEvidence::default(), evaluated_at)
+            .unwrap(),
+    ] {
+        let name = analysis
+            .facts
+            .tenant_details
+            .tenant_name
+            .as_deref()
+            .unwrap();
+        assert!(!name.contains("deadbeef"), "identity leaked in {name}");
+        assert!(name.starts_with("[tenant:"));
+        assert_eq!(
+            analysis.facts.device_details.device_id.as_deref(),
+            Some(name)
+        );
+        let published = serde_json::to_string(&analysis).unwrap();
+        assert!(!published.contains("deadbeef"));
+        let again = cmtraceopen_parser::dsregcmd::redacted_analysis(&analysis);
+        assert_eq!(serde_json::to_string(&again).unwrap(), published);
+    }
+    assert!(!redacted_status_text(&capture).contains("deadbeef"));
+}
+
+#[test]
+fn a_partially_shaped_tenant_name_is_masked_as_one_identity() {
+    let capture = STATUS_CAPTURE
+        .replace(
+            "TenantName : contoso.onmicrosoft.com",
+            "TenantName : PORT alice@contoso.example",
+        )
+        .replace(ON_PREM_DOMAIN, "PORT");
+    let at = "2025-01-01T00:00:00Z".parse().unwrap();
+    for analysis in [
+        analyze_text(&capture, at).unwrap(),
+        analyze_text_with_evidence(&capture, DsregcmdBundleEvidence::default(), at).unwrap(),
+    ] {
+        let name = analysis
+            .facts
+            .tenant_details
+            .tenant_name
+            .as_deref()
+            .unwrap();
+        assert!(
+            name.starts_with("[tenant:"),
+            "partial identity leaked in {name}"
+        );
+        assert!(!name.to_lowercase().contains("port"));
+        let again = cmtraceopen_parser::dsregcmd::redacted_analysis(&analysis);
+        assert_eq!(
+            serde_json::to_string(&again).unwrap(),
+            serde_json::to_string(&analysis).unwrap()
+        );
+    }
+}
+
+#[test]
 fn displaced_domain_matches_resume_at_the_winners_end() {
     let input = concat!(
         " DomainName : abcdef\n",
