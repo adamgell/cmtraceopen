@@ -315,6 +315,9 @@ pub struct EvtxArchiveMember {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     pub outcome: EvtxArchiveMemberOutcome,
+    /// Only the bounded metadata summary represents more than one member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omitted_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

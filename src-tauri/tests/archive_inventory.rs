@@ -112,4 +112,43 @@ fn inventory_cap_preserves_only_the_unread_directory_symlink_gap() {
     let summary = result.archive_members.last().unwrap();
     assert_eq!(summary.path, "<archive member metadata: 2 omitted>");
     assert_eq!(serde_json::to_value(summary.outcome).unwrap(), "limit");
+    assert_eq!(serde_json::to_value(summary).unwrap()["omittedCount"], 2);
+}
+
+#[test]
+fn dos_host_fifo_members_are_unsupported_even_with_a_directory_name() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("fifo.zip");
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("fifo.bin", options).unwrap();
+    writer.add_directory("fifo/", options).unwrap();
+    let mut bytes = writer.finish().unwrap().into_inner();
+    let headers: Vec<_> = bytes
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, w)| (w == b"PK\x01\x02").then_some(i))
+        .collect();
+    assert_eq!(headers.len(), 2);
+    for central in headers {
+        bytes[central + 5] = 0;
+        bytes[central + 38..central + 42].copy_from_slice(&(0o010644_u32 << 16).to_le_bytes());
+    }
+    std::fs::write(&path, bytes).unwrap();
+    let result = parse_evtx_files(
+        &[path.to_string_lossy().into_owned()],
+        &RwLock::new(MapRegistry::new()),
+        &RwLock::new(ProviderStore::default()),
+    )
+    .unwrap();
+    assert_eq!(result.archive_members.len(), 2);
+    assert_eq!(result.coverage_gaps.len(), 2);
+    assert_eq!(result.parse_errors, 2);
+    for member in &result.archive_members {
+        assert_eq!(serde_json::to_value(member.outcome).unwrap(), "unsupported");
+        assert!(member.sha256.is_none());
+        assert!(result.coverage_gaps.iter().any(|gap| {
+            gap.kind == EvtxCoverageGapKind::Unsupported && gap.source == member.path
+        }));
+    }
 }

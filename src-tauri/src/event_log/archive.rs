@@ -317,9 +317,15 @@ where
         };
         let normalized_label = format!("{source}::{member_name}");
 
-        if crate::zip_entry::stored_unix_mode(&entry)
-            .is_some_and(|mode| (mode & 0o170000) == 0o120000)
-        {
+        let stored_type = crate::zip_entry::stored_unix_mode(&entry).map(|mode| mode & 0o170000);
+        let unsupported = match stored_type {
+            None | Some(0) => None,
+            Some(0o040000) if is_directory => None,
+            Some(0o100000) if !is_directory => None,
+            Some(0o120000) => Some("symbolic-link archive members are not followed"),
+            _ => Some("special or inconsistent archive member type"),
+        };
+        if let Some(reason) = unsupported {
             push_metadata(
                 &mut result,
                 normalized_label.clone(),
@@ -331,7 +337,7 @@ where
                 &mut result,
                 &normalized_label,
                 EvtxCoverageGapKind::Unsupported,
-                "symbolic-link archive members are not followed",
+                reason,
             );
             continue;
         }
@@ -954,6 +960,7 @@ fn push_metadata(
         kind,
         sha256,
         outcome,
+        omitted_count: None,
     });
 }
 
@@ -1668,6 +1675,7 @@ mod tests {
             kind: EvtxArchiveMemberKind::Text,
             sha256: Some("abc123".into()),
             outcome: EvtxArchiveMemberOutcome::Unsupported,
+            omitted_count: None,
         };
 
         assert_eq!(metadata.path, "logs/app.log");

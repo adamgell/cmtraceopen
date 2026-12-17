@@ -133,6 +133,13 @@ describe("assertParseResultShape", () => {
     ).toThrow(/invalid archive member at index 0/);
   });
 
+  it.each([0, -1, 0.5, "2", Number.MAX_SAFE_INTEGER])("rejects invalid omitted count %s", (omittedCount) => {
+    expect(() => assertParseResultShape({
+      records: [], channels: [],
+      archiveMembers: [{ path: "<metadata summary>", kind: "binary", outcome: "limit", omittedCount }],
+    })).toThrow(/invalid archive member at index 0/);
+  });
+
   it("preserves failed directory outcomes", () => {
     const archiveMembers = [
       { path: "bundle.zip::logs", kind: "directory", outcome: "malformed" },

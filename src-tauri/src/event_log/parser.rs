@@ -1761,6 +1761,7 @@ where
         }
         archive_members.push(EvtxArchiveMember {
             path: format!("<archive member metadata: {omitted_archive_members} omitted>"),
+            omitted_count: Some(omitted_archive_members),
             kind: EvtxArchiveMemberKind::Binary,
             sha256: None,
             outcome: EvtxArchiveMemberOutcome::Limit,

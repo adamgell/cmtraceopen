@@ -129,6 +129,7 @@ export interface EvtxArchiveMember {
   kind: EvtxArchiveMemberKind;
   sha256?: string;
   outcome: EvtxArchiveMemberOutcome;
+  omittedCount?: number;
 }
 export interface EvtxParseResult {
   records: EvtxRecord[];

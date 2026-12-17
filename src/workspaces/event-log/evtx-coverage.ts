@@ -66,6 +66,9 @@ function isArchiveMember(value: unknown): value is EvtxArchiveMember {
     ARCHIVE_MEMBER_OUTCOMES.includes(
       member.outcome as (typeof ARCHIVE_MEMBER_OUTCOMES)[number]
     ) &&
+    (member.omittedCount === undefined ||
+      (member.outcome === "limit" && member.kind === "binary" && member.sha256 === undefined &&
+        Number.isSafeInteger(member.omittedCount) && member.omittedCount > 0 && member.omittedCount <= 0xffff_ffff)) &&
     (member.outcome !== "inventoryOnly" ||
       (member.kind === "directory" && member.sha256 === undefined) ||
       ((member.kind === "registry" || member.kind === "binary") && member.sha256 !== undefined)) &&
