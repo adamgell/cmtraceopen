@@ -83,8 +83,14 @@ function configureInvoke() {
   });
 }
 
+const stream = vi.hoisted(() => ({
+  complete: undefined as ((event: { payload: unknown }) => void) | undefined,
+}));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn().mockResolvedValue(() => undefined),
+  listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
+    if (name === "evtx-record-stream-complete") stream.complete = handler;
+    return () => undefined;
+  }),
 }));
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({
@@ -159,7 +165,7 @@ import { defaultColumnConfig, visibleColumns } from "./evtx-columns";
 import { EventLogWorkspace } from "./EventLogWorkspace";
 import { ChannelPicker } from "./ChannelPicker";
 import { EvtxDetailPane } from "./EvtxDetailPane";
-import { EvtxFilterBar, eventLogTimeWindowSnapshotLabel } from "./EvtxFilterBar";
+import { EvtxFilterBar } from "./EvtxFilterBar";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { SourcePicker } from "./SourcePicker";
 import {
@@ -1051,7 +1057,9 @@ describe("EventLogWorkspace fixtures", () => {
     "loading status",
   ] as const)(
     "keeps the relative time snapshot when %s changes",
-    (presentation) => {
+    async (presentation) => {
+      const complete = stream.complete;
+      if (!complete) throw new Error("Missing event stream completion listener");
       vi.useFakeTimers();
       const snapshotTime = Date.parse("2026-08-18T13:00:00.000Z");
       const laterTime = snapshotTime + 30_000;
@@ -1070,7 +1078,8 @@ describe("EventLogWorkspace fixtures", () => {
         });
         render(<EventLogWorkspace />);
 
-        const snapshotLabel = eventLogTimeWindowSnapshotLabel("1h", snapshotTime);
+        const originalRecords = useEvtxStore.getState().records;
+        const snapshotLabel = `Last hour · as of ${new Date(snapshotTime).toLocaleString()}`;
         expect(screen.getByText(snapshotLabel)).toBeVisible();
         expect(recordGridRows(document.body)).toHaveLength(1);
 
@@ -1114,21 +1123,33 @@ describe("EventLogWorkspace fixtures", () => {
         expect(recordGridRows(document.body)).toHaveLength(1);
         expect(screen.getByText(snapshotLabel)).toBeVisible();
 
-        act(() =>
-          useEvtxStore.setState((state) => ({ records: [...state.records] })),
-        );
+        expect(useEvtxStore.getState().records).toBe(originalRecords);
+        const [boundary] = originalRecords;
+        invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+          if (command === "load_markers") return null;
+          if (command !== "evtx_query_channels") return undefined;
+          complete({ payload: { channel: boundary.channel, requestId: args?.requestId, sequenceCount: 0, totalRecords: 1 } });
+          return { records: [boundary], channels: [], coverageGaps: [] };
+        });
+        await act(async () => {
+          const refresh = useEvtxStore.getState().refreshLoadedChannels();
+          // Run the stream's terminal grace timer against the same clock as Date.now().
+          await vi.advanceTimersByTimeAsync(100);
+          await refresh;
+        });
+        expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({ channels: [boundary.channel] }));
+        const state = useEvtxStore.getState();
+        expect(state.loadError).toBeNull();
+        expect(state.loadedChannels.has(boundary.channel)).toBe(true);
+        expect(state.records.map((row) => row.eventRecordId)).toEqual([boundary.eventRecordId]);
         expect(recordGridRows(document.body)).toHaveLength(0);
-        expect(
-          screen.getByText(eventLogTimeWindowSnapshotLabel("1h", laterTime)),
-        ).toBeVisible();
+        expect(screen.getByText(`Last hour · as of ${new Date(laterTime).toLocaleString()}`)).toBeVisible();
 
         const windowChangeTime = laterTime + 30_000;
         vi.setSystemTime(windowChangeTime);
         act(() => useEvtxStore.setState({ timeWindow: "24h" }));
         expect(recordGridRows(document.body)).toHaveLength(1);
-        expect(
-          screen.getByText(eventLogTimeWindowSnapshotLabel("24h", windowChangeTime)),
-        ).toBeVisible();
+        expect(screen.getByText(`Last 24 hours · as of ${new Date(windowChangeTime).toLocaleString()}`)).toBeVisible();
       } finally {
         vi.useRealTimers();
       }
