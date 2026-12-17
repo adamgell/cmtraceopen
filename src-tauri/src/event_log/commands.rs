@@ -1438,15 +1438,15 @@ pub(crate) fn diagnosis_coverage_state(
     kind: EvtxCoverageGapKind,
 ) -> cmtraceopen_parser::diagnosis::CoverageState {
     match kind {
-        EvtxCoverageGapKind::Unsupported => {
+        EvtxCoverageGapKind::Unsupported | EvtxCoverageGapKind::WildcardUnsupported => {
             cmtraceopen_parser::diagnosis::CoverageState::Unsupported
         }
-        EvtxCoverageGapKind::AccessDenied => {
+        EvtxCoverageGapKind::AccessDenied | EvtxCoverageGapKind::WildcardAccessDenied => {
             cmtraceopen_parser::diagnosis::CoverageState::AccessDenied
         }
-        EvtxCoverageGapKind::Missing | EvtxCoverageGapKind::Empty => {
-            cmtraceopen_parser::diagnosis::CoverageState::Absent
-        }
+        EvtxCoverageGapKind::Missing
+        | EvtxCoverageGapKind::UnmatchedWildcard
+        | EvtxCoverageGapKind::Empty => cmtraceopen_parser::diagnosis::CoverageState::Absent,
         EvtxCoverageGapKind::LimitReached | EvtxCoverageGapKind::Limit => {
             cmtraceopen_parser::diagnosis::CoverageState::Capped
         }

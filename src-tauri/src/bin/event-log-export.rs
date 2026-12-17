@@ -174,6 +174,9 @@ impl Cli {
                     SourceCoverage::Unsupported { reason, .. }
                     | SourceCoverage::AccessDenied { reason, .. }
                     | SourceCoverage::Missing { reason, .. }
+                    | SourceCoverage::UnmatchedWildcard { reason, .. }
+                    | SourceCoverage::WildcardUnsupported { reason, .. }
+                    | SourceCoverage::WildcardAccessDenied { reason, .. }
                     | SourceCoverage::Empty { reason, .. }
                     | SourceCoverage::InvalidPattern { reason, .. }
                     | SourceCoverage::LimitReached { reason, .. } => reason.trim().is_empty(),
@@ -769,6 +772,9 @@ fn source_coverage_path(coverage: &SourceCoverage) -> &str {
         SourceCoverage::Unsupported { path, .. }
         | SourceCoverage::AccessDenied { path, .. }
         | SourceCoverage::Missing { path, .. }
+        | SourceCoverage::UnmatchedWildcard { path, .. }
+        | SourceCoverage::WildcardUnsupported { path, .. }
+        | SourceCoverage::WildcardAccessDenied { path, .. }
         | SourceCoverage::Empty { path, .. }
         | SourceCoverage::InvalidPattern { path, .. }
         | SourceCoverage::LimitReached { path, .. } => path,
@@ -783,6 +789,9 @@ fn source_coverage_message(coverage: &SourceCoverage) -> String {
             SourceCoverage::Unsupported { reason, .. }
             | SourceCoverage::AccessDenied { reason, .. }
             | SourceCoverage::Missing { reason, .. }
+            | SourceCoverage::UnmatchedWildcard { reason, .. }
+            | SourceCoverage::WildcardUnsupported { reason, .. }
+            | SourceCoverage::WildcardAccessDenied { reason, .. }
             | SourceCoverage::Empty { reason, .. }
             | SourceCoverage::InvalidPattern { reason, .. }
             | SourceCoverage::LimitReached { reason, .. } => reason,
