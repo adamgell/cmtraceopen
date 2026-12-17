@@ -365,6 +365,40 @@ fn short_domain_fields_preserve_physical_lines_and_missing_values() {
     }
 }
 
+fn published_scp(controller: &str, error: &str) -> Value {
+    let evidence = DsregcmdBundleEvidence {
+        active_evidence: Some(DsregcmdActiveEvidence {
+            scp_query: Some(DsregcmdScpQueryResult {
+                domain_controller: Some(controller.into()),
+                error: Some(error.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let result = analyze_text_with_evidence(STATUS_CAPTURE, evidence, Utc::now()).unwrap();
+    serde_json::to_value(result).unwrap()["activeEvidence"]["scpQuery"].take()
+}
+
+#[test]
+fn scp_controller_uses_one_host_token_for_field_and_bounded_mentions() {
+    let scp = published_scp("DC01", "RPC failed at (dC01), Dc01. Next DC010");
+    let token = redact_field_value("host", "dc01");
+    assert_eq!(scp["domainController"], token);
+    assert_eq!(
+        scp["error"],
+        format!("RPC failed at ({token}), {token}. Next DC010")
+    );
+}
+
+#[test]
+fn scp_controller_below_the_floor_is_still_masked_in_its_typed_field() {
+    let scp = published_scp("DC1", "RPC unavailable");
+    assert_eq!(scp["domainController"], redact_field_value("host", "dc1"));
+    assert_eq!(scp["error"], "RPC unavailable");
+}
+
 /// Evidence a native collector attaches to the analysis carries the same
 /// identifiers, and it is attached inside the crate so the published value is
 /// projected either way. This is the path the desktop command takes.

@@ -740,7 +740,7 @@ impl Projection {
             tenant_domain: self.identity(&scp.tenant_domain, KIND_TENANT),
             azuread_id: self.identity(&scp.azuread_id, KIND_TENANT),
             keywords: self.texts(&scp.keywords),
-            domain_controller: self.text_opt(&scp.domain_controller),
+            domain_controller: self.identity(&scp.domain_controller, KIND_HOST),
             error: self.text_opt(&scp.error),
         }
     }
@@ -949,6 +949,9 @@ fn collect_active_evidence_into(
         }
         if let Some(azuread_id) = scp.azuread_id.as_deref() {
             literals.push_identifier(azuread_id, KIND_TENANT);
+        }
+        if let Some(controller) = scp.domain_controller.as_deref() {
+            literals.push_identifier(controller, KIND_HOST);
         }
     }
 }
