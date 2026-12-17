@@ -1549,7 +1549,12 @@ impl TailReader {
         self.next_line = start.saturating_add(physical_lines);
         for (i, entry) in entries.iter_mut().enumerate() {
             let line = start.saturating_add(entry.line_number.saturating_sub(1));
-            if self.next_id > MAX_SAFE_RECORD_ID || line == u32::MAX {
+            // Coverage ends at next_line - 1. Check the whole rendered row,
+            // counting line breaks only when the byte length could reach the limit.
+            let remaining = (u32::MAX - line) as usize;
+            let exceeds_coverage = entry.message.len() >= remaining
+                && entry.message.matches('\n').count() >= remaining;
+            if self.next_id > MAX_SAFE_RECORD_ID || exceeds_coverage {
                 let omitted = entries.len() - i;
                 entries.truncate(i);
                 return u32::try_from(omitted).unwrap_or(u32::MAX);
@@ -1606,6 +1611,11 @@ fn append_initial_continuation(
 
     if pending.capped {
         return false;
+    }
+
+    if line_number == u32::MAX {
+        pending.capped = true;
+        return true;
     }
 
     let required_bytes = 1usize.saturating_add(line.len());

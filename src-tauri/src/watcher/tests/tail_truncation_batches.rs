@@ -54,6 +54,54 @@ fn tail_counter_limits_preserve_the_safe_prefix_and_report_omissions() {
 }
 
 #[test]
+fn exhausted_lines_keep_only_whole_company_portal_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Log_1.log");
+    let header = concat!(
+        "2024-11-15T16:50:07.2850341Z  INFO  Event  None  0  ",
+        "1487dc30-3bb0-46bf-98ee-76771bd9953e  12-0-0  [Sync] A\n"
+    );
+    let second = header.replace("[Sync] A", "[Sync] B");
+    fs::write(&path, format!("{header}{second}continuation\n{header}")).unwrap();
+    let mut reader = TailReader::new(path, 0, ResolvedParser::company_portal(), 0, u32::MAX - 2);
+    let batch = reader.read_new_entries().unwrap();
+    assert_eq!(batch.entries.len(), 1);
+    assert_eq!(batch.entries[0].line_number, u32::MAX - 2);
+    assert_eq!(batch.entries[0].message, "[Sync] A");
+    assert_eq!(batch.observed_through_line, Some(u32::MAX - 1));
+    assert_eq!(batch.parse_errors, 1);
+}
+
+#[test]
+fn exhausted_lines_cap_an_initial_continuation_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Log_1.log");
+    fs::write(&path, "first\nsecond\nthird\n").unwrap();
+    let initial = InitialLogicalRecord {
+        entry_id: 0,
+        entry_line_number: u32::MAX - 2,
+        next_continuation_line: u32::MAX - 1,
+        message_utf16_len: 8,
+    };
+    let mut reader = TailReader::new_with_initial_logical_record(
+        path,
+        0,
+        ResolvedParser::company_portal(),
+        1,
+        u32::MAX - 1,
+        initial,
+    );
+    let batch = reader.read_new_entries().unwrap();
+    assert_eq!(batch.parse_errors, 1);
+    assert_eq!(batch.amendments.len(), 1);
+    let amendment = &batch.amendments[0];
+    assert_eq!(amendment.message_suffix, "\nfirst");
+    assert_eq!(amendment.continuation_start_line, u32::MAX - 1);
+    assert_eq!(amendment.continuation_end_line, u32::MAX - 1);
+    assert_eq!(reader.read_new_entries().unwrap().parse_errors, 0);
+}
+
+#[test]
 fn stale_seed_company_portal_reset_waits_for_idle() {
     assert_stale_seed_reset(false);
 }
