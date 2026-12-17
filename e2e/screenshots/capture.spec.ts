@@ -167,7 +167,7 @@ async function writeStatusBarComposite(
   const sheet = await page.context().newPage();
   try {
     await sheet.setContent(html);
-    const images = sheet.locator(".row img");
+    const images = sheet.getByRole("img");
     await images.evaluateAll((elements) =>
       Promise.all(elements.map((element) => (element as HTMLImageElement).decode())),
     );
