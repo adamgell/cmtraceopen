@@ -34,6 +34,53 @@ fn start_controlled(state: &AppState, path: &Path, epoch: u64, seed: &str) -> Ar
 }
 
 #[test]
+fn ordinary_ime_tail_keeps_the_opening_physical_line_until_its_lf() {
+    use std::io::Write;
+
+    let corpus =
+        include_str!("../../../tests/corpus/timeline/scenario_win32app_failure/AgentExecutor.log");
+    let lines: Vec<_> = corpus.lines().take(2).collect();
+    let attributes = lines[0].replace(" date=", "\ndate=");
+    for (initial, ending, separator, expected_line) in [
+        (lines[0], "", "", 1),
+        (lines[0], "", "\n", 2),
+        (lines[0], "\n", "", 2),
+        (attributes.as_str(), "", "", 2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AgentExecutor.log");
+        std::fs::write(&path, format!("{initial}{ending}")).unwrap();
+        let state = AppState::new(vec![]);
+        let parsed = open_log_file_impl(path.to_str().unwrap(), &state).unwrap();
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.total_lines as usize, initial.lines().count());
+        assert!(!parsed.entries[0].message.contains('\n'));
+        let start =
+            OrdinaryTailSeed::decode_for_path(parsed.ordinary_tail_seed.as_deref().unwrap(), &path)
+                .unwrap();
+        let mut reader = tail::TailReader::new(
+            path.clone(),
+            start.byte_offset,
+            start.parser_selection,
+            start.next_id,
+            start.next_line,
+        );
+        reader.seed_file_identity(start.file_identity);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "{separator}{}", lines[1]).unwrap();
+        drop(file);
+        let batch = reader.read_new_entries().unwrap();
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.entries[0].id, parsed.entries[0].id + 1);
+        assert_eq!(batch.entries[0].line_number, expected_line);
+        assert_eq!(batch.observed_through_line, Some(expected_line));
+    }
+}
+
+#[test]
 fn ordinary_tail_controls_require_an_issued_epoch_and_an_exclusive_token() {
     let state = AppState::new(vec![]);
     assert!(tail_lease(&state, None, Some(1)).is_err());

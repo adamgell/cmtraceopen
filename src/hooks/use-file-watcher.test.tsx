@@ -157,6 +157,31 @@ describe("useFileWatcher tail start state", () => {
     );
   });
 
+  it("keeps physical coverage for a same-line IME append before merging a tab", async () => {
+    const filePath = "/logs/AgentExecutor.log";
+    const first: LogEntry = { ...multilineEntry(), filePath, format: "Ccm", message: "Initial" };
+    useLogStore.setState({
+      openFilePath: filePath,
+      sourceOpenMode: "single-file",
+      ordinaryTailSeed: "fixture-seed",
+      formatDetected: "Ccm",
+      byteOffset: 512,
+      totalLines: 1,
+      entries: [first],
+    });
+    renderHook(() => useFileWatcher());
+    await waitFor(() => expect(startTailMock).toHaveBeenCalled());
+    act(() => {
+      eventMocks.tailListener?.({ payload: emptyTailPayload({
+        filePath,
+        entries: [{ ...first, id: 1, message: "Recovered" }],
+        observedThroughLine: 1,
+      }) });
+    });
+    expect(useLogStore.getState().entries).toHaveLength(2);
+    expect(useLogStore.getState().totalLines).toBe(1);
+  });
+
   it("applies a duplicate logical-record amendment only once", async () => {
     useLogStore.setState({
       openFilePath: "/logs/Log_1.log",
@@ -1044,6 +1069,45 @@ describe("merged tab live tailing", () => {
       expect(live().slice(0, 2).map((row) => row.id)).toEqual(ids);
       expect(useLogStore.getState().selectedId).toBe(ids[0]);
       expect(useLogStore.getState().mergedTabState?.tailCursors?.[IME]).toBe(4);
+    },
+  );
+
+  it.each(["matching", "missing", "changed"] as const)(
+    "checks an IME replacement replay with a new same-line record (%s)", async mode => {
+      await mountMerged();
+      const first: LogEntry = { ...tailed(AGENT, 1, 5_000, "Initial"), format: "Ccm", sourceRecordId: 0 };
+      const second: LogEntry = { ...tailed(AGENT, 1, 6_000, "Recovered"), format: "Ccm", id: 1, sourceRecordId: 1 };
+      const reset = {
+        filePath: AGENT, reset: true, ordinaryTailSequence: 1,
+        replacedIdentity: fileIdentity(0), sourceIdentity: fileIdentity(1),
+      };
+      emit({ ...reset, entries: [first], retiredSource: { path: "/logs/AgentExecutor.lo_" } });
+      const archived = entryWithMessage("agent start");
+      const selected = entryWithMessage(first.message);
+      act(() => useLogStore.getState().selectEntry(selected.id));
+      const epoch = ordinaryTailEpoch(AGENT);
+      act(() => useLogStore.setState({ formatDetected: "Plain" }));
+      await waitFor(() => expect(ordinaryTailEpoch(AGENT)).toBeGreaterThan(epoch));
+
+      const replay = mode === "changed" ? { ...first, severity: "Warning" as const } : first;
+      const entries = mode === "missing" ? [second] : [replay, second];
+      emit({ ...reset, entries });
+
+      const state = useLogStore.getState();
+      const live = state.entries.filter(row => row.filePath === AGENT && !row.retiredSource);
+      expect(live.map(row => [row.sourceRecordId, row.severity])).toEqual(
+        entries.map(row => [row.sourceRecordId, row.severity]),
+      );
+      expect(entryWithMessage("agent start")).toBe(archived);
+      expect(archived.retiredSource?.identity).toBe(fileIdentity(0));
+      if (mode === "matching") {
+        expect(live[0].id).toBe(selected.id);
+        expect(live[1].id).not.toBe(selected.id);
+        expect(state.selectedId).toBe(selected.id);
+      } else {
+        expect(live.some(row => row.id === selected.id)).toBe(false);
+        expect(state.selectedId).toBeNull();
+      }
     },
   );
 

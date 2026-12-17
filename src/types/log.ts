@@ -201,6 +201,8 @@ export interface FirewallRecord {
 export interface RetiredLogSource {
   path: string;
   identity: string;
+  /** In-place reset count before this generation was archived. */
+  generation?: number;
 }
 
 export interface LogEntry {

@@ -202,10 +202,13 @@ pub struct NativeAggregateParseResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub child_errors: Vec<PathDiagnostic>,
 }
-fn prepare_open_result(artifacts: parser::NativeParseArtifacts) -> (NativeParseResult, OpenFile) {
+fn prepare_open_result(
+    artifacts: parser::NativeParseArtifacts,
+) -> (NativeParseResult, OpenFile, u32) {
     let parser::NativeParseArtifacts {
         result,
         selection,
+        next_tail_line,
         identity,
         firewall,
     } = artifacts;
@@ -226,7 +229,7 @@ fn prepare_open_result(artifacts: parser::NativeParseArtifacts) -> (NativeParseR
         file_identity: identity,
         firewall,
     };
-    (response, opened)
+    (response, opened, next_tail_line)
 }
 
 fn next_record_id(entries: &[LogEntry]) -> u64 {
@@ -236,7 +239,7 @@ fn next_record_id(entries: &[LogEntry]) -> u64 {
 fn ordinary_tail_seed(
     opened: &OpenFile,
     next_id: u64,
-    total_lines: u32,
+    next_line: u32,
 ) -> Result<Option<String>, crate::error::AppError> {
     if matches!(
         opened.parser_selection.parser,
@@ -250,7 +253,7 @@ fn ordinary_tail_seed(
             byte_offset: opened.byte_offset,
             parser_selection: opened.parser_selection.clone(),
             next_id,
-            next_line: total_lines.saturating_add(1),
+            next_line,
             initial_logical_record: opened.initial_logical_record.clone(),
             file_identity: opened.file_identity,
         },
@@ -285,9 +288,9 @@ pub(super) fn open_log_file_impl(
 ) -> Result<NativeParseResult, crate::error::AppError> {
     let artifacts = parser::parse_file_with_artifacts(path)
         .map_err(|reason| classify_open_failure(path, reason))?;
-    let (mut result, opened) = prepare_open_result(artifacts);
+    let (mut result, opened, next_line) = prepare_open_result(artifacts);
     result.ordinary_tail_seed =
-        ordinary_tail_seed(&opened, next_record_id(&result.entries), result.total_lines)?;
+        ordinary_tail_seed(&opened, next_record_id(&result.entries), next_line)?;
     let mut files = state
         .open_files
         .lock()
@@ -425,12 +428,9 @@ pub fn parse_files_batch(
     for item in results {
         match item {
             Ok(artifacts) => {
-                let (mut result, opened) = prepare_open_result(artifacts);
-                result.ordinary_tail_seed = ordinary_tail_seed(
-                    &opened,
-                    next_record_id(&result.entries),
-                    result.total_lines,
-                )?;
+                let (mut result, opened, next_line) = prepare_open_result(artifacts);
+                result.ordinary_tail_seed =
+                    ordinary_tail_seed(&opened, next_record_id(&result.entries), next_line)?;
                 remember_firewall_source(&mut open_files, opened);
                 parse_results.push(result);
             }
@@ -501,7 +501,7 @@ fn open_log_folder_aggregate_impl(
                 continue;
             }
         };
-        let (response, opened) = prepare_open_result(artifacts);
+        let (response, opened, next_line) = prepare_open_result(artifacts);
         let final_entry_line_number = response.entries.last().map(|entry| entry.line_number);
         let next_id = next_record_id(&response.entries);
         let result = response.result;
@@ -521,7 +521,7 @@ fn open_log_folder_aggregate_impl(
                 byte_offset: result.byte_offset,
             },
         });
-        open_file_states.push((opened, next_id, final_entry_line_number));
+        open_file_states.push((opened, next_id, next_line, final_entry_line_number));
     }
 
     let file_order: std::collections::HashMap<String, usize> = aggregate_files
@@ -546,7 +546,7 @@ fn open_log_folder_aggregate_impl(
             .open_files
             .lock()
             .map_err(|e| crate::error::AppError::State(e.to_string()))?;
-        for ((mut opened, next_id, final_entry_line_number), file) in
+        for ((mut opened, next_id, next_line, final_entry_line_number), file) in
             open_file_states.into_iter().zip(&mut aggregate_files)
         {
             if InitialLogicalRecord::supports_parser(&opened.parser_selection) {
@@ -565,7 +565,7 @@ fn open_log_folder_aggregate_impl(
                         )
                     });
             }
-            file.ordinary_tail_seed = ordinary_tail_seed(&opened, next_id, file.total_lines)?;
+            file.ordinary_tail_seed = ordinary_tail_seed(&opened, next_id, next_line)?;
             remember_firewall_source(&mut open_files, opened);
         }
     }
@@ -1594,7 +1594,7 @@ mod firewall_wire_tests {
         let path = dir.path().join("invented.log");
         std::fs::write(&path, SYNTHETIC).unwrap();
         let a = parser::parse_file_with_artifacts(path.to_str().unwrap()).unwrap();
-        let (response, opened) = prepare_open_result(a);
+        let (response, opened, _) = prepare_open_result(a);
         assert_eq!(
             response.firewall_session_id.as_deref(),
             Some(opened.firewall.as_ref().unwrap().session_id.as_str())
@@ -1607,7 +1607,7 @@ mod firewall_wire_tests {
             1
         );
         std::fs::write(&path, "ordinary text\n").unwrap();
-        let (response, opened) =
+        let (response, opened, _) =
             prepare_open_result(parser::parse_file_with_artifacts(path.to_str().unwrap()).unwrap());
         let wire = serde_json::to_value(&response).unwrap();
         assert!(wire.get("firewallSessionId").is_none());

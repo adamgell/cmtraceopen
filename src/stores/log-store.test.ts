@@ -956,6 +956,25 @@ describe("merged IME record identity", () => {
     expect(rows().map(row => row.sourceRecordId)).toEqual([0, 1]);
   });
 
+  it.each([false, true])("keeps an IME row after wrapped attributes in a snapshot (retired=%s)", retired => {
+    const store = useLogStore.getState();
+    // The timestamp attributes wrap, but the rendered message occupies just line 1.
+    setCachedTabSnapshot(filePath, {
+      ...getCachedTabSnapshot(filePath)!, entries: [first], totalLines: 2,
+    });
+    store.createMergedTab([filePath, sibling]);
+    const entries = [{ ...second, lineNumber: 2 }];
+    if (retired) {
+      store.resetMergedEntries(filePath, [], 0, { path: "/logs/AgentExecutor.lo_", identity: oldIdentity }, {
+        entries, amendments: [], observedThroughLine: 2, parseErrors: 0, readIncomplete: false,
+      });
+    } else {
+      store.appendMergedEntries(filePath, entries, 2);
+      store.appendMergedEntries(filePath, entries, 2);
+    }
+    expect(rows().map(row => row.sourceRecordId)).toEqual([0, 1]);
+  });
+
   it("retains the second same-line IME record flushed from the retired handle", () => {
     const store = useLogStore.getState();
     store.appendMergedEntries(filePath, [first], 1);
@@ -990,7 +1009,8 @@ describe("merged IME record identity", () => {
 });
 
 describe("merged watched archive", () => {
-  it.each(["live first", "archive first", "different identity", "different content"] as const)(
+  it.each(["live first", "archive first", "different identity", "different content",
+    "truncate live first", "truncate archive first"] as const)(
     "only shows a proven physical row once when both paths rotate (%s)", (order) => {
       const live = "/logs/A.log";
       const archive = "/logs/A.lo_";
@@ -1027,11 +1047,12 @@ describe("merged watched archive", () => {
         store.resetMergedEntries(filePath, entries, 1, update?.retiredSource);
       };
       const originals = () => useLogStore.getState().entries.filter(row => row.message === "original");
-      const sameFile = order === "live first" || order === "archive first";
+      const truncate = order.startsWith("truncate");
+      const sameFile = truncate || order === "live first" || order === "archive first";
       const expected = sameFile ? 1 : 2;
       const selected = originals()[0].id;
       useLogStore.setState({ selectedId: selected });
-      for (const path of order === "archive first" ? [archive, live] : [live, archive]) reset(path);
+      for (const path of order.endsWith("archive first") ? [archive, live] : [live, archive]) reset(path);
       const raw = useLogStore.getState().mergedTabState?.mergedEntries;
       expect(raw?.filter(row => row.message === "original")).toHaveLength(2);
       const active = originals().find(row => row.filePath === archive && !row.retiredSource);
@@ -1057,10 +1078,32 @@ describe("merged watched archive", () => {
       expect(originals()).toHaveLength(expected);
 
       if (!sameFile) return;
-      // The live archive itself rotates. The earlier generation is now retired under both paths.
+      if (truncate) {
+        const rewritten = [{ ...original, filePath: archive }];
+        const truncated = store.admitMergedTail({
+          filePath: archive, entries: rewritten, reset: true, ordinaryWatchEpoch: 2, ordinaryTailSequence: 2,
+          sourceIdentity: order === "truncate archive first" ? undefined : identity(1),
+          amendments: [], observedThroughLine: 1, parseErrors: 0,
+        });
+        expect(truncated?.reset).toBe(true);
+        store.resetMergedEntries(archive, rewritten, 1);
+        expect(originals()).toHaveLength(2);
+        expect(useLogStore.getState().selectedId).toBeNull();
+        for (const [index, sourceIdentity] of [undefined, identity(1)].entries()) {
+          store.admitMergedTail({
+            filePath: archive, entries: [], reset: false, ordinaryWatchEpoch: 2, ordinaryTailSequence: 3 + index,
+            sourceIdentity, amendments: [], observedThroughLine: 1, parseErrors: 0,
+          });
+          expect(originals()).toHaveLength(2);
+        }
+        store.setAllFileVisibility(false);
+        store.setAllFileVisibility(true);
+        expect(originals()).toHaveLength(2);
+      }
+      // Both are retired under distinct paths. Only an unchanged generation can be shared.
       const replacement = [{ ...original, filePath: archive, message: "later", timestamp: 200_000 }];
       const next = store.admitMergedTail({
-        filePath: archive, entries: replacement, reset: true, ordinaryWatchEpoch: 2, ordinaryTailSequence: 2,
+        filePath: archive, entries: replacement, reset: true, ordinaryWatchEpoch: 2, ordinaryTailSequence: truncate ? 5 : 2,
         sourceIdentity: identity(5), replacedIdentity: identity(1), retiredSource: { path: "/logs/A.older" },
         amendments: [], observedThroughLine: 1, parseErrors: 0,
       });
@@ -1068,15 +1111,15 @@ describe("merged watched archive", () => {
       const selectedArchive = originals()[0].id;
       useLogStore.setState({ selectedId: selectedArchive });
       store.resetMergedEntries(archive, replacement, 1, next?.retiredSource);
-      expect(originals()).toHaveLength(1);
+      expect(originals()).toHaveLength(truncate ? 2 : 1);
       expect(originals()[0].retiredSource?.identity).toBe(identity(1));
       expect(useLogStore.getState().selectedId).toBe(originals()[0].id);
-      expect(selectOriginal()).toEqual([]);
+      expect(selectOriginal()).toHaveLength(truncate ? 1 : 0);
       for (const hidden of [live, archive]) {
         store.setFileVisibility(hidden, false);
         expect(originals()).toHaveLength(1);
         expect(originals()[0].filePath).not.toBe(hidden);
-        expect(selectOriginal()).toEqual([]);
+        expect(selectOriginal()).toHaveLength(truncate ? 1 : 0);
         store.setFileVisibility(hidden, true);
       }
     },

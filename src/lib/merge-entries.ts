@@ -31,6 +31,8 @@ export interface MergedTabState {
     epoch: number;
     sequence: number;
     sourceIdentity?: string;
+    /** Same-identity resets observed during this merged session. */
+    generation?: number;
     /** Physical line covered by the original snapshot when this source first reported. */
     seedLine: number;
     /** Last verified line while this watch is replaying the snapshot's tail. */
@@ -76,7 +78,9 @@ export function buildMergeCacheKey(
 export function effectiveTimestamps(fileEntries: readonly LogEntry[]): (number | null)[] {
   const ordered = fileEntries
     .map((entry, index) => ({ entry, index }))
-    .sort((a, b) => a.entry.lineNumber - b.entry.lineNumber);
+    // A previous merge may have sorted same-line records by time.
+    .sort((a, b) => a.entry.lineNumber - b.entry.lineNumber ||
+      (a.entry.sourceRecordId ?? a.index) - (b.entry.sourceRecordId ?? b.index));
   const keys: (number | null)[] = new Array(fileEntries.length).fill(null);
 
   let carried: number | null | undefined;

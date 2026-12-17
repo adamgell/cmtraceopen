@@ -576,7 +576,9 @@ function freshMergedRows(
   if (incoming.some(row => row.lineNumber === through && canShareImeLine(row))) {
     for (const row of displayed) {
       if (row.filePath !== filePath || row.retiredSource || row.sourceRecordId === undefined ||
-          !canShareImeLine(row) || entryEndLine(row) !== through) continue;
+          !canShareImeLine(row) || entryEndLine(row) > through) continue;
+      // IME attributes can wrap beyond the rendered message. Use the source
+      // ordinal to admit a later record at the snapshot's physical boundary.
       lastRecord = Math.max(lastRecord ?? -1, row.sourceRecordId);
     }
   }
@@ -626,7 +628,10 @@ function projectMerged(merged: MergedTabState, state?: LogState) {
       const identity = identityOf(row);
       if (!identity || !shared.has(identity) || row.sourceRecordId === undefined) continue;
       // Paths can differ. Require the same generation, ordinal, line and full contents.
-      const key = sourceRowContent({ ...row, filePath: identity, retiredSource: undefined });
+      const generation = row.retiredSource
+        ? row.retiredSource.generation
+        : tailEvents?.[row.filePath]?.generation;
+      const key = sourceRowContent({ ...row, filePath: `${identity}:${generation ?? 0}`, retiredSource: undefined });
       const copy = preferred.get(key);
       if (!copy) {
         preferred.set(key, row);
@@ -1232,7 +1237,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       return {
         entries,
         pendingScrollTarget: carryPendingScrollTarget(state, entries),
-        totalLines: state.totalLines + newEntries.length,
+        totalLines: maxEntryEndLine(newEntries, state.totalLines),
         guidNameMap: mergeGuidNameMap(state.guidNameMap, newEntries),
       };
     });
@@ -1748,7 +1753,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       const readbackRows = batch.entries.filter((entry) => entry.lineNumber <= cursor);
       const readbackByRecord = new Map(readbackRows.map(entry => [entry.sourceRecordId, entry]));
       replay = !readbackByRecord.has(undefined) && readbackByRecord.size === readbackRows.length &&
-        displayedRows.length === readbackRows.length && displayedRows.every((entry) => {
+        displayedRows.every((entry) => {
           const readback = readbackByRecord.get(entry.sourceRecordId);
           if (!readback || readback.lineNumber !== entry.lineNumber) return false;
           readbackByRecord.delete(entry.sourceRecordId);
@@ -1775,6 +1780,12 @@ export const useLogStore = create<LogState>((set, get) => ({
           return canApplyTailAmendment(entry, replayAmendment) &&
             sourceRowContent({ ...applyTailAmendment(entry, replayAmendment), severity: readback.severity }) === content;
         });
+      // A complete IME record may have been appended to the last physical line.
+      // All displayed records must match before admitting any new ordinals there.
+      if (replay && readbackByRecord.size > 0) {
+        const extra = [...readbackByRecord.values()];
+        replay = freshMergedRows(extra, displayedRows, filePath, cursor).length === extra.length;
+      }
     }
     // A conflicting batch ends the proof. Never carry the old proof into a replacement.
     let replayThroughLine: number | undefined;
@@ -1782,11 +1793,28 @@ export const useLogStore = create<LogState>((set, get) => ({
       if (batch.entries.length === 0) replayThroughLine = replayAfter;
       else if (offsetReplay && replay && replayEnd > replayAfter) replayThroughLine = replayEnd;
     }
+    const reset = payload.reset && !(resetReplay && replay);
+    // An in-place rewrite keeps its filesystem identity but starts a new set of
+    // record ordinals. Carry that boundary across later renames and restarts.
+    let generation = previous?.generation ?? 0;
+    if (sourceIdentity && !sameSource) {
+      // Missing identity suspends alias matching without undoing a known reset.
+      if (previous?.sourceIdentity || replacedIdentity) generation = 0;
+      for (const receipt of Object.values(merged.tailEvents ?? {})) {
+        if (receipt.sourceIdentity === sourceIdentity) generation = Math.max(generation, receipt.generation ?? 0);
+      }
+      for (const row of merged.mergedEntries) {
+        if (row.retiredSource?.identity === sourceIdentity) {
+          generation = Math.max(generation, row.retiredSource.generation ?? 0);
+        }
+      }
+    }
+    if (reset && (sameSource || !replacedIdentity)) generation++;
     const next = {
       ...merged,
       tailEvents: {
         ...merged.tailEvents,
-        [filePath]: { epoch, sequence, sourceIdentity, seedLine, replayThroughLine },
+        [filePath]: { epoch, sequence, sourceIdentity, generation, seedLine, replayThroughLine },
       },
     };
     // An identity-only receipt can establish or withdraw proof without adding a row.
@@ -1804,13 +1832,15 @@ export const useLogStore = create<LogState>((set, get) => ({
     }
     const proofMatches = replacedIdentity !== undefined &&
       (previous?.sourceIdentity === undefined || previous.sourceIdentity === replacedIdentity);
-    const reset = payload.reset && !(resetReplay && replay);
     const verifiedReset = retiredSource && proofMatches && reset;
     return {
       sequence,
       reset,
       replayAmendment: replay ? replayAmendment : undefined,
-      retiredSource: verifiedReset ? { path: retiredSource.path, identity: replacedIdentity } : undefined,
+      retiredSource: verifiedReset ? {
+        path: retiredSource.path, identity: replacedIdentity,
+        ...(previous?.generation ? { generation: previous.generation } : {}),
+      } : undefined,
       retiredFinalBatch: verifiedReset ? retiredSource.finalBatch : undefined,
     };
   },

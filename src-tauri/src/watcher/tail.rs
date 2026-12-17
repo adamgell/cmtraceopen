@@ -812,7 +812,7 @@ impl TailReader {
         }
 
         let mut physical_lines = lines.len();
-        if !at_retired_end
+        if (!at_retired_end || !self.pending_fragment.is_empty())
             && matches!(
                 self.parser_selection.specialization,
                 Some(ParserSpecialization::Ime)
@@ -820,8 +820,8 @@ impl TailReader {
         {
             let consumed = &full_text[..full_text.len() - self.pending_fragment.len()];
             if !consumed.ends_with('\n') {
-                // IME can publish a complete record before its LF arrives. Report
-                // that line now, but let the later LF advance the cursor once.
+                // A later read or the retained suffix can still start on this
+                // same physical line. Let it advance the cursor exactly once.
                 physical_lines -= 1;
                 let offset = u32::try_from(physical_lines).unwrap_or(u32::MAX);
                 batch.observed_through_line = Some(self.next_line.saturating_add(offset));

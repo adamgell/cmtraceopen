@@ -524,7 +524,14 @@ fn verified_rollover_counts_the_ime_eof_record_as_a_physical_line() {
     let corpus =
         include_str!("../../../tests/corpus/timeline/scenario_win32app_failure/AgentExecutor.log");
     let lines: Vec<_> = corpus.lines().take(3).collect();
-    for terminator in ["", "\n"] {
+    let fragment = &lines[2][..20];
+    let cases: [(&str, &str, &[u32]); 4] = [
+        ("", "", &[2]),
+        ("\n", "", &[2]),
+        ("", fragment, &[2, 2]),
+        ("\n", fragment, &[2, 3]),
+    ];
+    for (separator, suffix, expected_lines) in cases {
         let dir = tempfile::tempdir().unwrap();
         let active = dir.path().join("AgentExecutor.log");
         let retired = dir.path().join("AgentExecutor.lo_");
@@ -539,7 +546,7 @@ fn verified_rollover_counts_the_ime_eof_record_as_a_physical_line() {
         assert_eq!(initial.observed_through_line, Some(1));
 
         let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
-        write!(file, "{}{terminator}", lines[1]).unwrap();
+        write!(file, "{}{separator}{suffix}", lines[1]).unwrap();
         drop(file);
         fs::rename(&active, &retired).unwrap();
         fs::rename(&staged, &active).unwrap();
@@ -551,12 +558,20 @@ fn verified_rollover_counts_the_ime_eof_record_as_a_physical_line() {
             .retired_final_batch
             .expect("verified retired final batch");
         assert!(!final_batch.read_incomplete);
-        assert_eq!(final_batch.batch.entries.len(), 1);
-        assert_eq!(final_batch.batch.entries[0].line_number, 2);
+        let citations: Vec<_> = final_batch
+            .batch
+            .entries
+            .iter()
+            .map(|entry| entry.line_number)
+            .collect();
+        assert_eq!(
+            citations, expected_lines,
+            "separator={separator:?}, suffix={suffix:?}"
+        );
         assert_eq!(
             final_batch.batch.observed_through_line,
-            Some(2),
-            "terminator={terminator:?}"
+            expected_lines.last().copied(),
+            "separator={separator:?}, suffix={suffix:?}"
         );
     }
 }

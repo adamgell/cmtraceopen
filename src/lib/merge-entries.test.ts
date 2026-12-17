@@ -102,6 +102,25 @@ describe("mergeEntries continuation lines", () => {
 });
 
 describe("replaceFileInMerge", () => {
+  it("keeps the continuation with the last same-line IME record after an append", () => {
+    const path = "AgentExecutor.log";
+    const merged = mergeEntries({
+      ime: [
+        { ...entry(path, 1, 5_000), id: 0, format: "Ccm" },
+        { ...entry(path, 1, 1_000), id: 1, format: "Ccm" },
+        { ...entry(path, 2, null), id: 2 },
+      ],
+    });
+    expect(merged.map(row => row.sourceRecordId)).toEqual([1, 2, 0]);
+    expect(merged[1].mergeTimestamp).toBe(1_000);
+
+    const next = replaceFileInMerge(merged, path, [
+      ...merged,
+      { ...entry(path, 3, 6_000), id: 3, sourceRecordId: 3 },
+    ]);
+    expect(next.find(row => row.sourceRecordId === 2)?.mergeTimestamp).toBe(1_000);
+  });
+
   it("slots one file's new lines into the merge and leaves other rows untouched", () => {
     const merged = mergeEntries({
       app: [entry("C:\\logs\\app.log", 1, 1_000)],
