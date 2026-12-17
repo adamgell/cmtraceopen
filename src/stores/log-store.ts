@@ -1716,20 +1716,35 @@ export const useLogStore = create<LogState>((set, get) => ({
 
     const previous = merged.tailEvents?.[filePath];
     if (previous?.epoch === epoch && sequence <= previous.sequence) return null;
-    if (!payload.reset && previous?.sourceIdentity && sourceIdentity &&
-        previous.sourceIdentity !== sourceIdentity) return null;
     const cursor = representedLine(merged, filePath);
     const seedLine = previous?.seedLine ?? cursor;
+    // A failed emission consumes a sequence number. Its batch could have
+    // replaced the entire file, so no later append can identify the cached rows.
+    const expectedSequence = previous?.epoch === epoch ? previous.sequence + 1 : 1;
+    const missedPublication = previous?.awaitingReset === true || sequence !== expectedSequence;
+    if (!payload.reset && missedPublication) {
+      set({ mergedTabState: {
+        ...merged,
+        partialArchiveSources: new Set(merged.partialArchiveSources).add(filePath),
+        tailEvents: {
+          ...merged.tailEvents,
+          [filePath]: { ...previous, epoch, sequence, seedLine, awaitingReset: true },
+        },
+      } });
+      return null;
+    }
+    if (!payload.reset && previous?.sourceIdentity && sourceIdentity &&
+        previous.sourceIdentity !== sourceIdentity) return null;
     const through = payload.observedThroughLine ?? 0;
     const sameSource = previous !== undefined && sourceIdentity !== undefined &&
       previous.sourceIdentity === sourceIdentity;
 
     // A replacement replays from byte zero. An unchanged source restarts at the
     // original snapshot offset and may deliver that replay in several batches.
-    const resetReplay = replacedIdentity !== undefined && sameSource && through >= cursor;
+    const resetReplay = !missedPublication && replacedIdentity !== undefined && sameSource && through >= cursor;
     // A restart can flush its last open record from the retired handle. Only
     // the old generation can prove a replay in that case.
-    const retiredBatch = payload.reset && !sameSource && replacedIdentity !== undefined &&
+    const retiredBatch = !missedPublication && payload.reset && !sameSource && replacedIdentity !== undefined &&
       previous?.sourceIdentity === replacedIdentity ? retiredSource?.finalBatch : undefined;
     const batch = retiredBatch ?? payload;
     const batchThrough = batch.observedThroughLine ?? 0;
@@ -1796,10 +1811,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       else if (offsetReplay && replay && replayEnd > replayAfter) replayThroughLine = replayEnd;
     }
     const reset = payload.reset && !(resetReplay && replay);
-    // Sequence numbers start at one and advance before publication. Missing
-    // events can hide a rewrite even if the same file identity reappears.
-    const expectedSequence = previous?.epoch === epoch ? previous.sequence + 1 : 1;
-    const archiveGap = sequence !== expectedSequence ||
+    const archiveGap = missedPublication ||
       (previous !== undefined && previous.epoch !== epoch && !previous.sourceIdentity);
     const proofMatches = replacedIdentity !== undefined && !archiveGap &&
       (previous?.sourceIdentity === undefined || previous.sourceIdentity === replacedIdentity);
@@ -1843,7 +1855,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     }
     const next = {
       ...merged,
-      ...(reset && replacedIdentity && archiveGap
+      ...(missedPublication || (reset && replacedIdentity && archiveGap)
         ? { partialArchiveSources: new Set(merged.partialArchiveSources).add(filePath) }
         : {}),
       retainedGenerations,

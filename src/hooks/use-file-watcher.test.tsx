@@ -77,12 +77,18 @@ function multilineEntry(): LogEntry {
   };
 }
 
-let nextTailSequence = 0;
+const tailSequences = new Map<string, number>();
+beforeEach(() => { tailSequences.clear(); });
 
 function emptyTailPayload(overrides: Partial<TailPayload> = {}): TailPayload {
+  const filePath = overrides.filePath ?? "/logs/Log_1.log";
+  const epoch = overrides.ordinaryWatchEpoch ?? ordinaryTailEpoch(filePath);
+  const key = JSON.stringify([filePath, epoch]);
+  const sequence = overrides.ordinaryTailSequence ?? (tailSequences.get(key) ?? 0) + 1;
+  tailSequences.set(key, Math.max(sequence, tailSequences.get(key) ?? 0));
   return {
-    ordinaryWatchEpoch: ordinaryTailEpoch(overrides.filePath ?? "/logs/Log_1.log"),
-    ordinaryTailSequence: ++nextTailSequence,
+    ordinaryWatchEpoch: epoch,
+    ordinaryTailSequence: sequence,
     amendments: [],
     filePath: "/logs/Log_1.log",
     parseErrors: 0,
