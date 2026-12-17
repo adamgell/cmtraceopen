@@ -297,6 +297,32 @@ fn short_domain_boundaries_survive_case_folding_and_deduplication() {
 }
 
 #[test]
+fn domain_history_keeps_first_token_and_strictest_boundary() {
+    // Equal under the scrub's case folding, but only the shorter spelling needs boundaries.
+    let short = "İaς";
+    let long = "i\u{307}aσ";
+    assert_eq!((short.len(), long.len()), (5, 6));
+    for (first, second) in [(short, long), (long, short)] {
+        let token = redact_field_value("tenant", &first.to_lowercase());
+        let input = format!(
+            " DomainName : {first}\n DomainName : {second}\n DomainName : n/a\n Server Message : x{short} {long}x ({short}) ({long})\n"
+        );
+        let expected = format!("x{short} {long}x ({token}) ({token})");
+        let at = "2025-01-01T00:00:00Z".parse().unwrap();
+        let facts = analyze_text(&input, at).unwrap().facts;
+        assert!(facts.tenant_details.domain_name.is_none());
+        assert_eq!(
+            facts.registration.server_message.as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            redacted_status_text(&input),
+            format!(" DomainName : {token}\n DomainName : {token}\n DomainName : n/a\n Server Message : {expected}\n")
+        );
+    }
+}
+
+#[test]
 fn short_domain_fields_preserve_physical_lines_and_missing_values() {
     let display_name = redact_field_value("tenant", "domainname");
     let domain = redact_field_value("tenant", "zx");

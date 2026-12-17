@@ -1008,17 +1008,9 @@ fn folded_chars_equal(left: char, right: char) -> bool {
     left == right || left.to_uppercase().eq(right.to_uppercase())
 }
 
-/// Whether two strings are the same text in any case.
-///
-/// The membership convenience both lanes use to decide that two spellings are
-/// one identity -- dsregcmd's classified-identity table and the Autopilot
-/// literal table -- so a table can never hold two entries that
-/// [`find_ignore_case`] would treat as one identity. Expressed over the same
-/// fold: the two folded views must be the same sequence of folded characters,
-/// one folded character per side, so `İ` equals the `i` plus U+0307 it
-/// lowercases to, and a pair whose case mapping changes length (`ß` against
-/// `SS`) is not equal.
-pub(crate) fn caseless_equal(left: &str, right: &str) -> bool {
+/// Independent comparison for checking the identity key against the scrubber.
+#[cfg(test)]
+fn caseless_equal(left: &str, right: &str) -> bool {
     let left = fold_with_offsets(left);
     let right = fold_with_offsets(right);
     left.len() == right.len()
@@ -1028,7 +1020,7 @@ pub(crate) fn caseless_equal(left: &str, right: &str) -> bool {
             .all(|(left, right)| folded_chars_equal(left.folded, right.folded))
 }
 
-/// One spelling that exactly the values [`caseless_equal`] calls equal share.
+/// Identity key for the case equivalence used by [`find_ignore_case`].
 ///
 /// A lane that files identities in a map needs a key, and a key that folds
 /// differently from the comparison is how one identity reaches two tokens:

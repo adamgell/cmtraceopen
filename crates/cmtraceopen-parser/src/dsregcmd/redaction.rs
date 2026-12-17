@@ -80,8 +80,10 @@
 //! a fifth (Ruling 5). A lane that forked the derivation would keep the unkeyed
 //! one, and the fix would not reach it.
 
+use std::collections::BTreeMap;
+
 use crate::intune::apps::windows::common::{
-    caseless_equal, find_ignore_case, fold_with_offsets, redact_field_value, redact_text,
+    caseless_key, find_ignore_case, fold_with_offsets, redact_field_value, redact_text,
     redact_text_with_field_spans, redact_text_with_spans, FoldedChar,
 };
 use crate::intune::apps::windows::ime::models::{
@@ -175,15 +177,8 @@ fn on_token_boundary(haystack: &str, start: usize, end: usize) -> bool {
 /// that write a case mapping out (`İ` against `i` plus U+0307).
 #[derive(Default)]
 struct IdentityLiterals {
-    /// Literal as classified, paired with its token, longest literal first.
-    ///
-    /// The scrub no longer depends on that order —
-    /// [`IdentityLiterals::leftmost_longest_match`] takes the longest match at
-    /// the leftmost position itself, so a literal that sits inside a longer one
-    /// still cannot cut the longer one in half — but the table is left in the
-    /// order it has always held rather than reshuffled for no observable
-    /// difference.
-    values: Vec<ClassifiedLiteral>,
+    // The matcher picks the longest span at the leftmost position independently of key order.
+    values: BTreeMap<String, ClassifiedLiteral>,
 }
 
 impl IdentityLiterals {
@@ -218,27 +213,14 @@ impl IdentityLiterals {
     /// Preserve the first token and the more conservative rule for equal spellings.
     fn insert(&mut self, literal: &str, kind: &str, requires_boundary: bool) {
         let canonical = canonical_identity(literal);
-        if let Some(classified) = self
-            .values
-            .iter_mut()
-            .find(|classified| caseless_equal(&classified.canonical, &canonical))
-        {
-            classified.requires_boundary |= requires_boundary;
-            return;
-        }
-
-        self.values.push(ClassifiedLiteral {
-            canonical,
-            token: identity_token(literal, kind),
-            requires_boundary,
-        });
-        self.values.sort_by(|left, right| {
-            right
-                .canonical
-                .len()
-                .cmp(&left.canonical.len())
-                .then_with(|| left.canonical.cmp(&right.canonical))
-        });
+        self.values
+            .entry(caseless_key(&canonical))
+            .and_modify(|entry| entry.requires_boundary |= requires_boundary)
+            .or_insert_with(|| ClassifiedLiteral {
+                canonical,
+                token: identity_token(literal, kind),
+                requires_boundary,
+            });
     }
 
     /// The token this identity already reached, when it is one of the classified
@@ -247,8 +229,7 @@ impl IdentityLiterals {
     fn token_for(&self, value: &str) -> Option<&str> {
         let canonical = canonical_identity(value);
         self.values
-            .iter()
-            .find(|classified| caseless_equal(&classified.canonical, &canonical))
+            .get(&caseless_key(&canonical))
             .map(|classified| classified.token.as_str())
     }
 
@@ -293,7 +274,7 @@ impl IdentityLiterals {
         cursor: usize,
     ) -> Option<(usize, usize, &'a str)> {
         let mut best: Option<(usize, usize, &'a str)> = None;
-        for literal in &self.values {
+        for literal in self.values.values() {
             // A raw token spelling must not shield shorter identifiers inside it.
             // The grammar has already separated its own generated spans.
             if literal.canonical == literal.token {
