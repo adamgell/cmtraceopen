@@ -58,7 +58,7 @@ pub(super) fn link_event_log_entries(result: &mut DsregcmdAnalysisResult) {
         if !entry.severity.is_error_or_warning() {
             continue;
         }
-        let message_lower = entry.message.to_ascii_lowercase();
+        let message_lower = crate::diagnosis::error_code_search_text(&entry.message);
         for (diagnostic_id, codes) in &coded {
             if !codes
                 .iter()

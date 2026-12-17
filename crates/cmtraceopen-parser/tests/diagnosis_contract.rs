@@ -35,6 +35,36 @@ fn event_entry(message: &str) -> EventLogEntry {
 }
 
 #[test]
+fn dsregcmd_links_hresult_once_and_ignores_session_id_before_bare_cr() {
+    use cmtraceopen_parser::dsregcmd::{analyze_text_with_evidence, DsregcmdBundleEvidence};
+    use cmtraceopen_parser::intune::apps::windows::ime::models::EventLogAnalysis;
+
+    let unrelated = event_entry("Session ID=0x801c0021\rHRESULT 0x80070005");
+    let mut matching = event_entry("Session ID=0x801c0021\rHRESULT 0x801c0021\rHRESULT 0x801c0021");
+    matching.id = 13;
+    let evidence = DsregcmdBundleEvidence {
+        event_log_analysis: Some(EventLogAnalysis {
+            entries: vec![unrelated, matching],
+            total_entry_count: 2,
+            error_entry_count: 2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let status = "\n AzureAdJoined : NO\n DomainJoined : YES\n AzureAdPrt : NO\n DRS Discovery Test : FAIL [0x801c0021]\n Client ErrorCode : 0x801c0021\n";
+    let result = analyze_text_with_evidence(status, evidence, jiff::Timestamp::UNIX_EPOCH)
+        .expect("capture parses");
+    let events = result.event_log_analysis.expect("event evidence");
+    let linked: Vec<_> = events
+        .correlation_links
+        .iter()
+        .filter(|link| link.linked_diagnostic_id.as_deref() == Some("drs-discovery-code"))
+        .map(|link| link.event_log_entry_id)
+        .collect();
+    assert_eq!(linked, [13]);
+}
+
+#[test]
 fn evidence_identity_round_trips_without_flattening_native_refs() {
     let intune = IntuneEvidenceRef {
         evidence_id: "ime-line-1".into(),
