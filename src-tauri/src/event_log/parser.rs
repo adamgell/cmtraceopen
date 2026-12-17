@@ -1449,7 +1449,7 @@ fn source_record_budget_gap(source: &str) -> EvtxCoverageGap {
         EvtxCoverageGapKind::Limit,
         format!(
             "source manifest record budget of {MAX_SOURCE_RECORDS} records was exhausted; \
-             later records/files were omitted"
+             remaining records in this source were omitted"
         ),
     )
 }
@@ -1814,11 +1814,10 @@ where
         let remaining = MAX_SOURCE_RECORDS.saturating_sub(*total_source_records);
         records.truncate(remaining);
         *parse_errors = (*parse_errors).saturating_add(1);
-        error_messages.push(format!(
-            "{source_path}: source manifest record budget of {MAX_SOURCE_RECORDS} records was exhausted; later files were not parsed"
-        ));
+        let gap = source_record_budget_gap(source_path);
+        error_messages.push(format_coverage_gap(&gap));
         if !*record_budget_gap_added {
-            coverage_gaps.push(source_record_budget_gap(source_path));
+            coverage_gaps.push(gap);
             *record_budget_gap_added = true;
         }
     }
@@ -2962,11 +2961,13 @@ mod tests {
             .find(|gap| gap.kind == EvtxCoverageGapKind::Limit)
             .expect("record budget gap");
         assert_eq!(gap.source, source);
+        assert_eq!(records.len(), 1);
+        assert_eq!(total_source_records, MAX_SOURCE_RECORDS);
         assert!(gap.reason.contains("record budget"));
-        assert!(gap.reason.contains("later records/files"));
-        assert_eq!(error_messages.len(), 2);
-        assert!(error_messages[0].contains("record budget"));
-        assert!(error_messages[1].contains("record budget"));
+        assert!(gap.reason.contains("remaining records in this source"));
+        assert!(!gap.reason.contains("files"), "{}", gap.reason);
+        let expected = format_coverage_gap(gap);
+        assert_eq!(error_messages, [expected.clone(), expected]);
     }
 
     #[test]

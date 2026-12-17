@@ -507,6 +507,19 @@ it.each([
   ).toEqual(coverageGaps);
 });
 
+it("classifies streamed record budget exhaustion separately from unreadable records", async () => {
+  const { mergeDiagnosisCoverageGaps } = await import("./evtx-coverage");
+  const budget = "source manifest record budget of 1000000 records was exhausted; remaining records in this source were omitted";
+  const aggregate = "source manifest aggregate byte budget of 536870912 bytes was exhausted; later records/files were omitted";
+  const unreadable = "one record was unreadable";
+  const messages = [`first.evtx: ${budget}`, `first.evtx: ${unreadable}`, `second.evtx: ${aggregate}`];
+  expect(mergeDiagnosisCoverageGaps([], [], messages, [])).toEqual([
+    { source: "first.evtx", kind: "limitReached", reason: budget },
+    { source: "first.evtx", kind: "record", reason: unreadable },
+    { source: "second.evtx", kind: "limitReached", reason: aggregate },
+  ]);
+});
+
 it("keeps manifest coverage visible when manifest parsing rejects", async () => {
   const manifest: EventLogSourceManifest = {
     entries: [{ sourceId: "missing", path: "/logs/missing.evtx", kind: "file" }],

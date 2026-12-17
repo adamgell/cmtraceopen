@@ -208,6 +208,7 @@ function legacyGapKind(reason: string): EvtxCoverageGapKind {
     /\bstopped\s+after\s+\d[\d,]*\s+events?\b[\s,;:()-]*the\s+channel\s+could\s+not\s+be\s+read\s+further\b/.test(
       lower
     ) ||
+    /^source manifest (?:aggregate )?(?:record|byte) budget of \d+ (?:records|bytes)(?: and byte budget of \d+ bytes)? (?:was|were) exhausted\b/.test(lower) ||
     /(shortfall|not reached|not received|not delivered|delivery|limit|capped|truncat|maximum)/.test(
       lower
     )
