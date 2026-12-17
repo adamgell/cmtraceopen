@@ -21,6 +21,7 @@ use crate::parser::{self, FileEncoding, ResolvedParser};
 
 const LOGICAL_RECORD_DEBOUNCE: Duration = Duration::from_millis(250);
 const MAX_PENDING_LOGICAL_RECORD_BYTES: usize = 1024 * 1024;
+const MAX_SAFE_RECORD_ID: u64 = (1 << 53) - 1;
 
 /// Minimal initial-parse state needed to continue the final Company Portal
 /// logical record without retaining or rereading the source file.
@@ -813,11 +814,11 @@ impl TailReader {
         let path_str = self.path.to_string_lossy().to_string();
         let (mut entries, parse_errors) =
             parser::parse_lines_with_selection(lines, &path_str, &self.parser_selection);
-        self.assign_physical_entry_identity(&mut entries, physical_lines);
+        let omitted = self.assign_entry_identity(&mut entries, physical_lines);
         TailBatch {
             entries,
             amendments: Vec::new(),
-            parse_errors,
+            parse_errors: parse_errors.saturating_add(omitted),
             observed_through_line: self.next_line.checked_sub(1).filter(|line| *line > 0),
             ..TailBatch::empty(false)
         }
@@ -1494,9 +1495,11 @@ impl TailReader {
             let parsed =
                 parser::parse_content_with_selection(&record.content, &path_str, selection);
             let mut record_entries = parsed.entries;
-            self.assign_framed_entry_identity(&mut record_entries, record.physical_lines);
+            let omitted = self.assign_entry_identity(&mut record_entries, record.physical_lines);
             entries.extend(record_entries);
-            parse_errors = parse_errors.saturating_add(parsed.parse_errors);
+            parse_errors = parse_errors
+                .saturating_add(parsed.parse_errors)
+                .saturating_add(omitted);
         }
 
         TailBatch {
@@ -1523,12 +1526,14 @@ impl TailReader {
         let (mut entries, projection_errors) =
             inventory::parse_framed_records(&path_str, &records, dialect);
         parser::annotate_error_code_spans(&mut entries);
-        self.assign_framed_entry_identity(&mut entries, physical_lines);
+        let omitted = self.assign_entry_identity(&mut entries, physical_lines);
 
         TailBatch {
             entries,
             amendments: Vec::new(),
-            parse_errors: framing_parse_errors.saturating_add(projection_errors),
+            parse_errors: framing_parse_errors
+                .saturating_add(projection_errors)
+                .saturating_add(omitted),
             observed_through_line: (physical_lines > 0)
                 .then(|| self.next_line.saturating_sub(1))
                 .filter(|line| *line > 0),
@@ -1536,34 +1541,24 @@ impl TailReader {
         }
     }
 
-    /// Number one framed batch's entries, then advance past all of its lines.
-    ///
-    /// A logical record spans its header plus every continuation beneath it, so
-    /// the next record starts at this record's first line plus its physical
-    /// line count, not plus its entry count. Advancing per entry would drift
-    /// below the real file position on the first multi-line record and keep
-    /// drifting, which would make "go to line" disagree between a tailed file
-    /// and the same file opened. Entries arrive carrying the line they sit on
-    /// within the record, which is what the whole-file parse assigns, so they
-    /// rebase onto the record's own start line.
-    fn assign_framed_entry_identity(&mut self, entries: &mut [LogEntry], physical_lines: u32) {
-        let record_start = self.next_line;
-        for entry in entries {
+    /// Assign source IDs while advancing by physical lines, including all
+    /// continuations of a logical record. Keep the representable prefix when
+    /// the IPC counters run out, so a bad row cannot invalidate a whole batch.
+    fn assign_entry_identity(&mut self, entries: &mut Vec<LogEntry>, physical_lines: u32) -> u32 {
+        let start = self.next_line;
+        self.next_line = start.saturating_add(physical_lines);
+        for (i, entry) in entries.iter_mut().enumerate() {
+            let line = start.saturating_add(entry.line_number.saturating_sub(1));
+            if self.next_id > MAX_SAFE_RECORD_ID || line == u32::MAX {
+                let omitted = entries.len() - i;
+                entries.truncate(i);
+                return u32::try_from(omitted).unwrap_or(u32::MAX);
+            }
             entry.id = self.next_id;
-            entry.line_number = record_start.saturating_add(entry.line_number.saturating_sub(1));
+            entry.line_number = line;
             self.next_id += 1;
         }
-        self.next_line = record_start.saturating_add(physical_lines);
-    }
-
-    fn assign_physical_entry_identity(&mut self, entries: &mut [LogEntry], physical_lines: u32) {
-        let batch_start = self.next_line;
-        for entry in entries {
-            entry.id = self.next_id;
-            entry.line_number = batch_start.saturating_add(entry.line_number.saturating_sub(1));
-            self.next_id += 1;
-        }
-        self.next_line = batch_start.saturating_add(physical_lines);
+        0
     }
 }
 
@@ -1875,8 +1870,12 @@ impl OrdinaryTailSeed {
         })?;
         // Record IDs are published as JavaScript numbers. Physical lines are
         // one-based and need room to advance on the first read.
-        if seed.start.next_id > 9_007_199_254_740_991
+        // Each source record and each consumed line needs at least one byte.
+        // The original read offset remains valid even if the path was replaced.
+        if seed.start.next_id > MAX_SAFE_RECORD_ID
+            || seed.start.next_id > seed.start.byte_offset
             || !(1..u32::MAX).contains(&seed.start.next_line)
+            || u64::from(seed.start.next_line - 1) > seed.start.byte_offset
         {
             return Err(crate::error::AppError::InvalidInput(
                 "Invalid ordinary tail counters".into(),

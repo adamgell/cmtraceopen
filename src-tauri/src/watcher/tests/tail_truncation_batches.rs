@@ -30,6 +30,30 @@ fn retired_growth_after_length_sample_marks_coverage_incomplete() {
 }
 
 #[test]
+fn tail_counter_limits_preserve_the_safe_prefix_and_report_omissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A.log");
+    fs::write(&path, "first\nsecond\n").unwrap();
+    for (first_id, first_line) in [(9_007_199_254_740_991u64, 1u32), (0, u32::MAX - 1)] {
+        let mut reader = TailReader::new(
+            path.clone(),
+            0,
+            ResolvedParser::plain_text(),
+            first_id,
+            first_line,
+        );
+        let batch = reader.read_new_entries().unwrap();
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.entries[0].id, first_id);
+        assert_eq!(batch.entries[0].line_number, first_line);
+        assert_eq!(batch.entries[0].message, "first");
+        assert!(batch.observed_through_line.unwrap() >= first_line);
+        assert_eq!(batch.parse_errors, 1);
+        assert!(reader.read_new_entries().unwrap().entries.is_empty());
+    }
+}
+
+#[test]
 fn stale_seed_company_portal_reset_waits_for_idle() {
     assert_stale_seed_reset(false);
 }

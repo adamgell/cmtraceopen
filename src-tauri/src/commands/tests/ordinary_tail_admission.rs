@@ -140,8 +140,12 @@ fn ordinary_tail_seed_rejects_unrepresentable_start_counters() {
     for (field, value) in [
         ("next_id", u64::MAX),
         ("next_id", 9_007_199_254_740_992),
+        ("next_id", 9_007_199_254_740_991),
+        ("next_id", PORTAL_CORPUS.len() as u64 + 1),
         ("next_line", 0),
         ("next_line", u64::from(u32::MAX)),
+        ("next_line", u64::from(u32::MAX - 1)),
+        ("next_line", PORTAL_CORPUS.len() as u64 + 2),
     ] {
         let mut seed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         seed["start"][field] = value.into();
