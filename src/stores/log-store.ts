@@ -1796,13 +1796,27 @@ export const useLogStore = create<LogState>((set, get) => ({
       else if (offsetReplay && replay && replayEnd > replayAfter) replayThroughLine = replayEnd;
     }
     const reset = payload.reset && !(resetReplay && replay);
+    // Without an identity, only consecutive delivery proves which file was replaced.
+    const unidentifiedGap = previous !== undefined && previous.sourceIdentity === undefined &&
+      (previous.epoch !== epoch || sequence !== previous.sequence + 1);
+    const proofMatches = replacedIdentity !== undefined && !unidentifiedGap &&
+      (previous?.sourceIdentity === undefined || previous.sourceIdentity === replacedIdentity);
     // An in-place rewrite keeps its filesystem identity but starts a new set of
     // record ordinals. Carry that boundary across later renames and restarts.
     let generation = previous?.generation ?? 0;
     let retainedGenerations = merged.retainedGenerations;
     if (sourceIdentity && !sameSource) {
-      // A restart can name the original snapshot as the replaced file.
-      if (previous?.sourceIdentity) generation = 0;
+      // Within one watch, the replacement identifies the preceding file even
+      // if its identity was unavailable at truncation. A restarted watch can
+      // name the original seed instead, so keep its pending generation.
+      if (reset && replacedIdentity && previous?.epoch === epoch && !previous.sourceIdentity) {
+        if (!unidentifiedGap && generation > (retainedGenerations?.get(replacedIdentity) ?? 0)) {
+          retainedGenerations = new Map(retainedGenerations).set(replacedIdentity, generation);
+        }
+        generation = 0;
+      } else if (previous?.sourceIdentity) {
+        generation = 0;
+      }
       for (const receipt of Object.values(merged.tailEvents ?? {})) {
         if (receipt.sourceIdentity === sourceIdentity) generation = Math.max(generation, receipt.generation ?? 0);
       }
@@ -1827,6 +1841,9 @@ export const useLogStore = create<LogState>((set, get) => ({
     }
     const next = {
       ...merged,
+      ...(reset && replacedIdentity && unidentifiedGap
+        ? { partialArchiveSources: new Set(merged.partialArchiveSources).add(filePath) }
+        : {}),
       retainedGenerations,
       tailEvents: {
         ...merged.tailEvents,
@@ -1846,8 +1863,6 @@ export const useLogStore = create<LogState>((set, get) => ({
     } else {
       set({ mergedTabState: next });
     }
-    const proofMatches = replacedIdentity !== undefined &&
-      (previous?.sourceIdentity === undefined || previous.sourceIdentity === replacedIdentity);
     const verifiedReset = retiredSource && proofMatches && reset;
     return {
       sequence,
