@@ -501,32 +501,42 @@ function mergeTailStopCoverage(
   );
 }
 
-// A stale cleanup failure stays visible until that exact request/channel stop succeeds. The key is
-// intentionally request-scoped so a retry cannot remove a current tail's unrelated gap.
-const staleTailStopFailures = new Map<string, string>();
-const tailStopGapOwners = new Map<string, Set<string>>();
+// Each request and channel owns at most one warning. Multiple watches can
+// share the same visible warning until the last of them recovers.
+const tailStopGapOwners = new Map<string, string>();
 
-function rememberTailStopGapOwner(gap: string, owner: string): void {
-  let owners = tailStopGapOwners.get(gap);
-  if (!owners) {
-    owners = new Set<string>();
-    tailStopGapOwners.set(gap, owners);
+function reconcileTailStopFailures(
+  existing: EvtxCoverageGap[],
+  outcomes: readonly TailStopOutcome[],
+): EvtxCoverageGap[] {
+  const released = new Set<string>();
+  const failures: EvtxCoverageGap[] = [];
+  for (const outcome of outcomes) {
+    const owner = tailSequenceKey(outcome.requestId, outcome.channel);
+    const previous = tailStopGapOwners.get(owner);
+    if (previous !== undefined) released.add(previous);
+    if (outcome.error !== undefined) {
+      const gap = tailStopGap(outcome, outcome.error);
+      tailStopGapOwners.set(owner, tailStopGapKey(gap));
+      failures.push(gap);
+    } else {
+      tailStopGapOwners.delete(owner);
+    }
   }
-  owners.add(owner);
+  for (const key of tailStopGapOwners.values()) released.delete(key);
+  const retained = released.size === 0 ? existing : existing.filter(
+    (gap) => gap.kind !== "tailStop" || !released.has(tailStopGapKey(gap)),
+  );
+  return failures.length > 0 ? mergeStructuredCoverageGaps(retained, failures) : retained;
 }
 
-function forgetTailStopGapOwner(gap: string, owner: string): boolean {
-  const owners = tailStopGapOwners.get(gap);
-  if (!owners?.delete(owner)) return false;
-  if (owners.size === 0) tailStopGapOwners.delete(gap);
-  return owners.size === 0;
-}
-
-function canUpdateStaleTailGap(requestId: string): boolean {
+function canUpdateStaleTailGap(outcome: TailStopOutcome): boolean {
   const state = useEvtxStore.getState();
   return (
-    (state.tailRequestId === null || state.tailRequestId === requestId) &&
-    (activeTailRequestId === null || activeTailRequestId === requestId)
+    state.sourceMode === "live" &&
+    matchesLiveCoverageSource(outcome.source, liveCoverageSource(state.remoteMachine, outcome.channel)) &&
+    (state.tailRequestId === null || state.tailRequestId === outcome.requestId) &&
+    (activeTailRequestId === null || activeTailRequestId === outcome.requestId)
   );
 }
 
@@ -619,37 +629,16 @@ function archiveRetiredTailStop(outcome: TailStopOutcome, key: string): void {
 
 function reportStaleTailStopOutcome(outcome: TailStopOutcome): void {
   if (!isLatestTailStop(outcome)) return;
-  const failureKey = tailSequenceKey(outcome.requestId, outcome.channel);
-  if (outcome.error) {
-    const gap = tailStopGap(outcome, outcome.error);
-    const key = tailStopGapKey(gap);
-    const previousGap = staleTailStopFailures.get(failureKey);
-    const removePrevious = previousGap !== undefined && previousGap !== key &&
-      forgetTailStopGapOwner(previousGap, failureKey);
-    staleTailStopFailures.set(failureKey, key);
-    rememberTailStopGapOwner(key, failureKey);
-    if (!canUpdateStaleTailGap(outcome.requestId)) return;
-    useEvtxStore.setState((state) => ({
-      tailCoverageGaps: mergeStructuredCoverageGaps(
-        removePrevious
-          ? state.tailCoverageGaps.filter((currentGap) => tailStopGapKey(currentGap) !== previousGap)
-          : state.tailCoverageGaps,
-        [gap],
-      ),
-    }));
-    return;
+  const key = tailSequenceKey(outcome.requestId, outcome.channel);
+  if (outcome.status) {
+    tailStopOperations.delete(key);
+    archiveRetiredTailStop(outcome, key);
+    pruneTailWatch(outcome.requestId);
+    if (!tailStopGapOwners.has(key)) return;
   }
-
-  tailStopOperations.delete(failureKey);
-  archiveRetiredTailStop(outcome, failureKey);
-  pruneTailWatch(outcome.requestId);
-  const gap = staleTailStopFailures.get(failureKey);
-  if (!gap) return;
-  staleTailStopFailures.delete(failureKey);
-  if (!forgetTailStopGapOwner(gap, failureKey)) return;
-  if (!canUpdateStaleTailGap(outcome.requestId)) return;
+  if (!canUpdateStaleTailGap(outcome)) return;
   useEvtxStore.setState((state) => ({
-    tailCoverageGaps: state.tailCoverageGaps.filter((currentGap) => tailStopGapKey(currentGap) !== gap),
+    tailCoverageGaps: reconcileTailStopFailures(state.tailCoverageGaps, [outcome]),
   }));
 }
 
@@ -839,15 +828,6 @@ function beginRequest({ preserveLoadedTailCoverage = false }: { preserveLoadedTa
   activeTailOwners.clear();
   activeTailModes.clear();
   activeRequestId = `event-log-${++requestGeneration}`;
-  // A new request supersedes every stale tail cleanup represented above. Remove its old failure
-  // records before clearing the gap-owner index, otherwise a later stop completion can retain
-  // request-scoped state that no longer has a visible owner.
-  for (const requestId of cleanupRequests.keys()) {
-    const prefix = `${requestId}\u0000`;
-    for (const failureKey of staleTailStopFailures.keys()) {
-      if (failureKey.startsWith(prefix)) staleTailStopFailures.delete(failureKey);
-    }
-  }
   // Drop the visible tail identity before any asynchronous stale-stop completion can observe it.
   // Some load paths (notably channel enumeration) do not otherwise rewrite these fields.
   tailStopGapOwners.clear();
@@ -2208,33 +2188,13 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       return;
     }
 
-    const clearedGaps: string[] = [];
-    const finalGaps: EvtxCoverageGap[] = [];
-    const completedStops: TailStopOutcome[] = [];
-    for (const outcome of outcomes) {
-      if (!isLatestTailStop(outcome)) continue;
-      if (outcome.error) {
-        const gap = tailStopGap(outcome, outcome.error);
-        rememberTailStopGapOwner(tailStopGapKey(gap), tailSequenceKey(outcome.requestId, outcome.channel));
-        finalGaps.push(gap);
-        continue;
-      }
-      const failureKey = tailSequenceKey(outcome.requestId, outcome.channel);
-      const previousGap = staleTailStopFailures.get(failureKey);
-      if (previousGap) {
-        staleTailStopFailures.delete(failureKey);
-        if (forgetTailStopGapOwner(previousGap, failureKey)) {
-          clearedGaps.push(previousGap);
-        }
-      }
-      completedStops.push(outcome);
-    }
+    const latestStops = outcomes.filter(isLatestTailStop);
+    const completedStops = latestStops.filter((outcome) => outcome.status !== undefined);
     for (const outcome of completedStops) {
       const key = tailSequenceKey(outcome.requestId, outcome.channel);
       tailStopOperations.delete(key);
       tailSequences.delete(key);
     }
-    const clearedGapSet = new Set(clearedGaps);
     const ownsStart = isCurrentTailStart(requestId, sourceRequestId);
     if (ownsStart) {
       for (const outcome of completedStops) {
@@ -2263,10 +2223,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       tailChannels: remainingChannels,
       tailCoverageGaps: completedStops.reduce(
         mergeTailStopCoverage,
-        mergeStructuredCoverageGaps(
-          current.tailCoverageGaps.filter((gap) => !clearedGapSet.has(tailStopGapKey(gap))),
-          finalGaps,
-        ),
+        reconcileTailStopFailures(current.tailCoverageGaps, latestStops),
       ),
     }));
   },
@@ -2292,37 +2249,21 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       if (wasTailing) {
         const key = tailSequenceKey(watchRequestId, channel);
         const outcome = await stopTailRequest(watchRequestId, channel);
-        if (outcome.error) {
-          const gap = tailStopGap(outcome, outcome.error);
-          rememberTailStopGapOwner(tailStopGapKey(gap), key);
-          if (
-            isLatestTailStop(outcome) &&
-            get().tailRequestId === requestId &&
-            isCurrentRequest(sourceRequestId) &&
-            activeTailRequestId === requestId &&
-            activeTailSourceRequestId === sourceRequestId
-          ) {
-            set((current) => ({
-              tailCoverageGaps: mergeStructuredCoverageGaps(current.tailCoverageGaps, [gap]),
-            }));
-          }
+        const latest = isLatestTailStop(outcome);
+        if (latest && outcome.status) tailStopOperations.delete(key);
+        if (latest && get().tailRequestId === requestId && isCurrentTailStart(requestId, sourceRequestId)) {
+          set((current) => ({
+            tailCoverageGaps: mergeTailStopCoverage(
+              reconcileTailStopFailures(current.tailCoverageGaps, [outcome]),
+              outcome,
+            ),
+          }));
+        }
+        if (outcome.error !== undefined) {
           return {
             status: "unavailable",
             detail: `${channel}: live tail stop failed (${outcome.error})`,
           };
-        }
-        if (outcome.status && isLatestTailStop(outcome)) {
-          tailStopOperations.delete(key);
-          if (
-            isCurrentRequest(sourceRequestId) &&
-            get().tailRequestId === requestId &&
-            activeTailRequestId === requestId &&
-            activeTailSourceRequestId === sourceRequestId
-          ) {
-            set((current) => ({
-              tailCoverageGaps: mergeTailStopCoverage(current.tailCoverageGaps, outcome),
-            }));
-          }
         }
         if (activeTailOwners.get(channel) === watchRequestId && isLatestTailStop(outcome)) {
           activeTailOwners.delete(channel);
@@ -2579,7 +2520,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
 
   reset: () => {
     const loadGeneration = get().loadGeneration + 1;
-    staleTailStopFailures.clear();
     preservedSelectedRecordKey = null;
     const requestId = beginRequest();
     invalidateAllStreamedRecords(requestId);

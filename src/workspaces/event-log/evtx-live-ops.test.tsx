@@ -536,6 +536,66 @@ describe("event-log live operations", () => {
     );
   });
 
+  it.each(["saved file", "different machine", "retained live source"])(
+    "scopes a late Stop failure to its original source after loading a %s",
+    async (target) => {
+      const channel = "Application";
+      const path = "Application.evtx";
+      const remoteMachine = target === "saved file" ? null : "LAB-A";
+      useEvtxStore.setState({ remoteMachine, loadedChannels: new Set([channel]) });
+      await useEvtxStore.getState().startLiveTail();
+      const requestId = requiredTailId();
+      const stop = deferred<unknown>();
+      const bridge = requiredInvoke();
+      let attempts = 0;
+      invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
+        if (name === "evtx_stop_tail" && args.requestId === requestId && args.channel === channel) {
+          if (++attempts === 1) return stop.promise;
+          return { requestId, channel, mode: "subscription", active: false, nextSequence: 0, coverageGaps: [] };
+        }
+        if (name === "evtx_parse_files") {
+          return { records: [], channels: [{ name: channel, eventCount: 0, sourceType: { file: { path } } }] };
+        }
+        if (name === "evtx_enumerate_remote_channels") {
+          return [{ name: channel, eventCount: 0, sourceType: { remote: { machine: args.machine } } }];
+        }
+        if (name === "evtx_query_remote_channels") {
+          const [queried] = args.channels as string[];
+          requiredListener("evtx-record-stream-complete")({
+            payload: { channel: queried, requestId: args.requestId, sequenceCount: 0, totalRecords: 0 },
+          });
+          return { records: [], channels: [{ name: queried, eventCount: 0, sourceType: { remote: { machine: args.machine } } }] };
+        }
+        return bridge(name, args);
+      });
+
+      const stopping = useEvtxStore.getState().stopLiveTail();
+      await waitFor(() => expect(attempts).toBe(1));
+      if (target === "saved file") await useEvtxStore.getState().parseFiles([path]);
+      else if (target === "different machine") await useEvtxStore.getState().enumerateRemoteChannels("LAB-B");
+      else await useEvtxStore.getState().queryChannels(["System"]);
+
+      const loaded = useEvtxStore.getState();
+      expect(loaded.tailRequestId).toBeNull();
+      expect(loaded.loadError).toBeNull();
+      expect(loaded.sourceMode).toBe(target === "saved file" ? "files" : "live");
+      expect(loaded.remoteMachine).toBe(target === "different machine" ? "LAB-B" : remoteMachine);
+      if (target === "saved file") expect(loaded.sourcePaths).toEqual([path]);
+      else expect(loaded.loadedChannels.has(channel)).toBe(true);
+
+      const error = "stale tail registry failure";
+      stop.reject(error);
+      await stopping;
+      const gaps = useEvtxStore.getState().tailCoverageGaps;
+      // Hiding an unrelated warning must leave the original native cleanup queued.
+      await useEvtxStore.getState().parseFiles([path]);
+      await waitFor(() => expect(attempts).toBe(2));
+      expect(gaps).toEqual(target === "retained live source"
+        ? [{ ...stopGap(error), source: "LAB-A/Application", remoteMachine: "LAB-A" }]
+        : []);
+    },
+  );
+
   it("does not apply a stale stop rejection to a newer request", async () => {
     useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
     const rejectStops = new Map<string, (error: unknown) => void>();
@@ -736,6 +796,57 @@ describe("event-log live operations", () => {
     failStop = false;
     await useEvtxStore.getState().stopLiveTail();
     expect(useEvtxStore.getState().tailRequestId).toBeNull();
+    expect(useEvtxStore.getState().tailCoverageGaps).not.toContainEqual(
+      stopGap("tail registry is unavailable")
+    );
+  });
+
+  it.each(["Stop", "Clear"])("resolves only the recovered watch on a %s retry", async (retry) => {
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = requiredTailId();
+    const bridge = requiredInvoke();
+    const error = "tail registry is unavailable";
+    const loss: EvtxCoverageGap = {
+      source: "Application", kind: "tailDelivery", reason: "Native emit failed", tailSequence: 0,
+    };
+    let recovered = false;
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_stop_tail" && args.requestId === requestId) {
+        if (!recovered || args.channel === "System") return Promise.reject(error);
+        return {
+          requestId, channel: "Application", mode: "subscription", active: false,
+          nextSequence: 2, coverageGaps: [loss, tailOmission("Application", 9)],
+        };
+      }
+      if (name === "evtx_clear_channel") {
+        return { channel: "Application", result: { status: "denied", detail: "Access denied" } };
+      }
+      return bridge(name, args);
+    });
+
+    for (const channel of ["Application", "System"]) {
+      expect(await useEvtxStore.getState().clearChannel(channel, true)).toMatchObject({ status: "unavailable" });
+    }
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(stopGap(error));
+    expect(invoke).not.toHaveBeenCalledWith("evtx_clear_channel", expect.anything());
+    recovered = true;
+    if (retry === "Clear") {
+      expect(await useEvtxStore.getState().clearChannel("Application", true)).toMatchObject({ status: "denied" });
+    } else {
+      await useEvtxStore.getState().stopLiveTail();
+    }
+
+    const state = useEvtxStore.getState();
+    const gaps = [...state.coverageDetails, ...state.tailCoverageGaps];
+    expect(gaps.filter((gap) => gap.kind === "tailStop")).toEqual([{ ...stopGap(error), source: "System" }]);
+    expect(gaps).toContainEqual({ ...loss, tailWatchGeneration: watchGeneration(requestId) });
+    expect(gaps).toContainEqual(expect.objectContaining({
+      source: "Application", kind: "tailReceiptMissing", tailSequence: 1,
+      tailWatchGeneration: watchGeneration(requestId),
+    }));
+    expect(gaps).toContainEqual(tailOmission("Application", 9));
+    invoke.mockImplementation(bridge);
+    await state.stopLiveTail();
   });
 
   it("does not clear a channel when stopping its live tail fails", async () => {
