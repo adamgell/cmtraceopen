@@ -2034,7 +2034,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           };
         } catch (error) {
           resolveTailStart(requestId, channel);
-          if (isCurrentTailStart(requestId, sourceRequestId)) activeTailOwners.delete(channel);
+          if (activeTailOwners.get(channel) === requestId) {
+            activeTailOwners.delete(channel);
+            activeTailModes.delete(channel);
+          }
           if (isInvalidEventLogTailResponse(error)) {
             observeStaleTailStop(requestId, channel);
           } else {
@@ -2061,18 +2064,27 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       pruneTailWatch(requestId);
       return [];
     }
-    const modes = statuses.map((status) => status.mode);
-    const gaps = statuses.flatMap((status) => status.coverageGaps);
-    const currentTailChannels = new Set(
-      statuses.filter((status) => status.active).map((status) => status.channel)
-    );
+    // Stop or Clear can retire or replace a watch while a sibling Start is pending.
+    const loadedChannels = get().loadedChannels;
+    const gaps: EvtxCoverageGap[] = [];
     for (const status of statuses) {
+      const owner = activeTailOwners.get(status.channel);
+      if (!loadedChannels.has(status.channel)) continue;
       if (status.active) {
-        activeTailModes.set(status.channel, status.mode);
-      } else {
-        activeTailOwners.delete(status.channel);
-        activeTailModes.delete(status.channel);
+        if (owner !== requestId) continue;
+        if (!activeTailModes.has(status.channel)) activeTailModes.set(status.channel, status.mode);
+      } else if (owner !== undefined) {
+        continue;
       }
+      gaps.push(...status.coverageGaps);
+    }
+    const currentTailChannels = new Set<string>();
+    const modes: EvtxLiveMode[] = [];
+    for (const channel of activeTailOwners.keys()) {
+      const mode = activeTailModes.get(channel);
+      if (mode === undefined) continue;
+      currentTailChannels.add(channel);
+      modes.push(mode);
     }
     pendingTailStarts.delete(requestId);
     set((current) => ({

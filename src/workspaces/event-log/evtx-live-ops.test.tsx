@@ -926,6 +926,59 @@ describe("event-log live operations", () => {
     }
   );
 
+  it.each(["partial Stop", "Clear"])(
+    "does not restore a retired channel when collective Start finishes after %s",
+    async (operation) => {
+      useEvtxStore.setState({ loadedChannels: new Set(["Application", "System", "Setup"]) });
+      const setupStarted = deferred<string>();
+      const setupReply = deferred<unknown>();
+      const bridge = invoke.getMockImplementation();
+      const emit = listeners.get("evtx-tail-batch");
+      if (!bridge || !emit) throw new Error("Expected a live tail bridge");
+      let watch: string | undefined;
+      let systemStops = 0;
+      invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+        if (name === "evtx_start_tail" && args.channel === "Setup") {
+          watch = String(args.requestId);
+          setupStarted.resolve(watch);
+          return setupReply.promise;
+        }
+        if (name === "evtx_stop_tail" && args.channel === "System" && args.requestId === watch) {
+          systemStops += 1;
+          if (operation === "partial Stop" && systemStops === 1) throw new Error("Stop unavailable");
+        }
+        return bridge(name, args);
+      });
+
+      const starting = useEvtxStore.getState().startLiveTail();
+      const requestId = await setupStarted.promise;
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      for (const [channel, mode] of [["Application", "subscription"], ["System", "polling"]] as const) {
+        emit({ payload: { requestId, channel, sequence: 0, mode, records: [], coverageGaps: [] } });
+      }
+      if (operation === "partial Stop") {
+        await useEvtxStore.getState().stopLiveTail();
+      } else {
+        expect(await useEvtxStore.getState().clearChannel("Application", true)).toEqual({ status: "cleared" });
+      }
+      expect(useEvtxStore.getState().tailChannels).toEqual(new Set(["System"]));
+      setupReply.resolve({
+        requestId, channel: "Setup", mode: "unsupported", active: false, nextSequence: 0,
+        coverageGaps: [{ source: "Setup", kind: "accessDenied", unreadChannel: "Setup", reason: "Access denied" }],
+      });
+      await starting;
+      const state = useEvtxStore.getState();
+      expect.soft(state.tailChannels).toEqual(new Set(["System"]));
+      expect.soft(state.tailMode).toBe("polling");
+      expect.soft(state.tailCoverageGaps).toContainEqual(expect.objectContaining({ source: "Setup", kind: "accessDenied" }));
+
+      await state.stopLiveTail();
+      expect(systemStops).toBe(operation === "partial Stop" ? 2 : 1);
+      expect(useEvtxStore.getState().tailChannels.size).toBe(0);
+      expect(useEvtxStore.getState().tailRequestId).toBeNull();
+    },
+  );
+
   it("releases registered siblings when Stop interrupts collective Start", async () => {
     const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
     const channels = ["Application", "Setup", "System"];
