@@ -117,6 +117,31 @@ describe("assertParseResultShape", () => {
     ]);
   });
 
+  it.each([
+    { path: "bundle.zip::Application.evtx", kind: "evtx", sha256: "a".repeat(64) },
+    { path: "bundle.zip::readme.txt", kind: "text", sha256: "a".repeat(64) },
+    { path: "bundle.zip::app.reg", kind: "registry" },
+    { path: "bundle.zip::app.bin", kind: "binary" },
+    { path: "bundle.zip::logs", kind: "directory", sha256: "a".repeat(64) },
+  ])("rejects invalid inventoryOnly provenance for $kind", (member) => {
+    expect(() =>
+      assertParseResultShape({
+        records: [],
+        channels: [],
+        archiveMembers: [{ ...member, outcome: "inventoryOnly" }],
+      })
+    ).toThrow(/invalid archive member at index 0/);
+  });
+
+  it("preserves failed directory outcomes", () => {
+    const archiveMembers = [
+      { path: "bundle.zip::logs", kind: "directory", outcome: "malformed" },
+      { path: "bundle.zip::link", kind: "directory", outcome: "unsupported" },
+    ];
+    const shape = assertParseResultShape({ records: [], channels: [], archiveMembers });
+    expect(shape.archiveMembers).toEqual(archiveMembers);
+  });
+
   it("rejects malformed archive member provenance instead of dropping it", () => {
     expect(() =>
       assertParseResultShape({

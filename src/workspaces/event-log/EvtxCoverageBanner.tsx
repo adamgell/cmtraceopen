@@ -42,8 +42,10 @@ export function EvtxCoverageBanner() {
   const archiveMemberMessages = useMemo(
     () => [
       ...displayedArchiveMembers.map(
-        ({ path, kind, outcome, sha256 }) =>
-          `${path}: ${kind} ${outcome}${sha256 ? ` (sha256:${sha256})` : ""}`
+        ({ path, kind, outcome, sha256 }) => {
+          const outcomeLabel = outcome === "inventoryOnly" ? "inventory only" : outcome;
+          return `${path}: ${kind} ${outcomeLabel}${sha256 ? ` (sha256:${sha256})` : ""}`;
+        }
       ),
       ...(omittedArchiveMembers > 0
         ? [`<archive member metadata: ${omittedArchiveMembers} omitted by display limit>`]
@@ -52,14 +54,14 @@ export function EvtxCoverageBanner() {
     [displayedArchiveMembers, omittedArchiveMembers]
   );
   const { fontSize, rowLineHeight } = getLogListMetrics(logListFontSize);
-  const summary =
-    gaps.length > 0
-      ? summarizeCoverageGaps(gaps)
-      : `${archiveMembers.length} archive member${archiveMembers.length === 1 ? "" : "s"} in this view`;
+  const hasGaps = gaps.length > 0;
+  const summary = hasGaps
+    ? summarizeCoverageGaps(gaps)
+    : `${archiveMembers.length} archive member${archiveMembers.length === 1 ? "" : "s"} in this view`;
 
   // The live region remains mounted so screen readers announce newly loaded gaps and member
   // provenance. An empty region stays unstyled and carries no children.
-  const empty = gaps.length === 0 && archiveMemberMessages.length === 0;
+  const empty = !hasGaps && archiveMemberMessages.length === 0;
 
   return (
     <div
@@ -77,9 +79,9 @@ export function EvtxCoverageBanner() {
               fontFamily: LOG_UI_FONT_FAMILY,
               fontSize,
               lineHeight: `${rowLineHeight}px`,
-              color: tokens.colorPaletteDarkOrangeForeground1,
-              backgroundColor: tokens.colorPaletteDarkOrangeBackground1,
-              borderBottom: `1px solid ${tokens.colorPaletteDarkOrangeBorderActive}`,
+              color: hasGaps ? tokens.colorPaletteDarkOrangeForeground1 : tokens.colorNeutralForeground2,
+              backgroundColor: hasGaps ? tokens.colorPaletteDarkOrangeBackground1 : tokens.colorNeutralBackground2,
+              borderBottom: `1px solid ${hasGaps ? tokens.colorPaletteDarkOrangeBorderActive : tokens.colorNeutralStroke2}`,
             }
       }
     >
