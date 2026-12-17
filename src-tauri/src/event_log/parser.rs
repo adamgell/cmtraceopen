@@ -2487,11 +2487,8 @@ where
         if let Some(event_record_id) = records.last().map(|record| record.event_record_id) {
             gap.set_event_record_id(event_record_id);
         }
+        messages.push(format_coverage_gap(&gap));
         coverage_gaps.push(gap);
-        messages.push(format!(
-            "{}: stopped at {} events, the most this reader loads from one file. The file holds more.",
-            source_label, MAX_ENTRIES_PER_FILE
-        ));
     }
     if parse_errors > 0 {
         messages.push(format!(
@@ -2710,6 +2707,15 @@ mod tests {
     #[test]
     fn source_prefixed_message_does_not_duplicate_member_source() {
         let source = "bundle.zip::logs/app.log";
+        let member = "bundle.zip::logs/Application.evtx";
+        let mut gap = EvtxCoverageGap::new(
+            member,
+            EvtxCoverageGapKind::Limit,
+            format!("reader stopped at {MAX_ENTRIES_PER_FILE} events; the source may contain more"),
+        );
+        gap.set_event_record_id(123456);
+        let message = format_coverage_gap(&gap);
+        assert_eq!(source_prefixed_message(member, message.clone()), message);
 
         assert_eq!(
             source_prefixed_message(source, format!("{source}: text member is empty")),
