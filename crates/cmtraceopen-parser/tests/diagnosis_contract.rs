@@ -981,6 +981,61 @@ fn diagnosis_plain_comparison_keeps_the_code_and_incomplete_xml_hides_it() {
 }
 
 #[test]
+fn diagnosis_identity_pipe_does_not_turn_a_session_value_into_failure() {
+    for fields in [Vec::new(), vec!["Status=Success".into()]] {
+        let mut entry = event_entry("Enrollment for SessionId=failed|RequestId=42");
+        entry.severity = EventLogSeverity::Information;
+        let event = adapt_event_entry_with_data(entry, &fields);
+        assert!(
+            event.findings.iter().all(|f| !matches!(
+                f.class,
+                FindingClass::ConfirmedFailure | FindingClass::ContradictoryEvidence
+            )),
+            "{fields:?} {:?}",
+            event.findings
+        );
+        assert_eq!(
+            event
+                .findings
+                .iter()
+                .any(|f| f.class == FindingClass::CoverageGap),
+            fields.is_empty(),
+            "{fields:?}"
+        );
+    }
+}
+
+#[test]
+fn diagnosis_identity_xml_name_references_preserve_the_sibling_error() {
+    for name in ["SessionId", "Session&#x49;d", "Session&#73;d"] {
+        for sibling in ["", r#"<Data Name="ErrorCode">0x80070005</Data>"#] {
+            let xml = format!(
+                r#"<Event><EventData><Data Name="{name}">0x80070490</Data>{sibling}</EventData></Event>"#
+            );
+            let mut entry = event_entry("MDM enrollment event received");
+            entry.severity = EventLogSeverity::Information;
+            let event =
+                adapt_event_entry_with_data_and_raw_xml(entry, &["Status=Success".into()], &xml);
+            let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+            let expected: &[&str] = if sibling.is_empty() {
+                &[]
+            } else {
+                &["0x80070005"]
+            };
+            assert_eq!(codes, expected, "{xml}");
+            assert_eq!(
+                event
+                    .findings
+                    .iter()
+                    .any(|f| f.class == FindingClass::ContradictoryEvidence),
+                !sibling.is_empty(),
+                "{xml}"
+            );
+        }
+    }
+}
+
+#[test]
 fn diagnosis_session_id_words_are_not_outcome_language() {
     for (status, message, contradiction) in [
         ("Success", "Enrollment for SessionId=failed", false),
@@ -1327,9 +1382,14 @@ fn error_code_label_after_empty_session_id_still_provides_context() {
 
 #[test]
 fn hresult_label_after_empty_session_id_still_provides_context() {
-    let tokens = enrich_error_tokens("SessionId= HRESULT DEADBEEF");
-    let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
-    assert_eq!(codes, ["DEADBEEF"]);
+    for message in [
+        "SessionId= HRESULT DEADBEEF",
+        "SessionId= HRESULT DEADBEEF; done",
+    ] {
+        let tokens = enrich_error_tokens(message);
+        let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+        assert_eq!(codes, ["DEADBEEF"], "{message}");
+    }
 }
 
 #[test]

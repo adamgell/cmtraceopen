@@ -444,8 +444,17 @@ fn identity_value_len(input: &str) -> Option<usize> {
     let spelling = value.as_str().trim_start();
     let rest = input[value.end()..].trim_start_matches([' ', '\t']);
     let starts_status_field = status_field(spelling) && rest.starts_with([':', '=']);
-    let starts_error_field = !rest.is_empty()
-        && !rest.starts_with([',', ';', '.', '\r', '\n'])
+    // A bare outcome word belongs to the identity unless it introduces an error value.
+    let hex_argument = rest.as_bytes().get(..8).is_some_and(|word| {
+        word.iter().all(u8::is_ascii_hexdigit)
+            && rest
+                .as_bytes()
+                .get(8)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+    });
+    let starts_error_field = (rest.starts_with([':', '=', '+', '-'])
+        || rest.starts_with(|c: char| c.is_ascii_digit())
+        || hex_argument)
         && (spelling.eq_ignore_ascii_case("errorcode")
             || ERROR_CONTEXT_MARKERS
                 .iter()
@@ -542,7 +551,10 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
                     .or_else(|| attribute.get(3))
                     .expect("attribute value");
                 if name.eq_ignore_ascii_case("name") {
-                    named_identity.get_or_insert_with(|| is_correlation_id_name(value.as_str()));
+                    named_identity.get_or_insert_with(|| {
+                        quick_xml::escape::unescape(value.as_str())
+                            .is_ok_and(|label| is_correlation_id_name(&label))
+                    });
                 } else if is_correlation_id_name(name) && !value.is_empty() {
                     ranges
                         .push(attributes.start() + value.start()..attributes.start() + value.end());
