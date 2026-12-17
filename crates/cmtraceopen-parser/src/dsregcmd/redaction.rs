@@ -251,46 +251,40 @@ impl IdentityLiterals {
         let mut scrubbed = String::with_capacity(value.len());
         let mut cursor = 0;
 
-        while let Some((start, end, token)) = self.leftmost_longest_match(value, &folded, cursor) {
+        // Keep the first eligible match for each literal. The source never
+        // changes, so later candidates remain valid and exhausted searches
+        // need not scan the whole suffix again for every replacement.
+        let mut candidates: Vec<_> = self
+            .values
+            .values()
+            .filter(|literal| literal.canonical != literal.token)
+            .filter_map(|literal| {
+                let span = literal.next_match(value, &folded, 0)?;
+                Some((literal, span))
+            })
+            .collect();
+        while let Some(&(literal, (start, end))) = candidates
+            .iter()
+            .min_by_key(|(_, (start, end))| (*start, std::cmp::Reverse(*end)))
+        {
             scrubbed.push_str(&value[cursor..start]);
-            scrubbed.push_str(token);
+            scrubbed.push_str(&literal.token);
             cursor = end;
+            candidates.retain_mut(|(candidate, span)| {
+                if span.0 >= cursor {
+                    return true;
+                }
+                // A displaced candidate can overlap its own next occurrence.
+                // Resume at the winner's end, even if the old span extended past it.
+                let Some(next) = candidate.next_match(value, &folded, cursor) else {
+                    return false;
+                };
+                *span = next;
+                true
+            });
         }
         scrubbed.push_str(&value[cursor..]);
         scrubbed
-    }
-
-    /// The leftmost match, longest at that position, as `(start, end, token)`
-    /// with byte offsets into `haystack` itself.
-    ///
-    /// Each literal asks the grammar's cursor search for its next occurrence at
-    /// or after `cursor`; the leftmost of those answers wins, and a tie there
-    /// goes to the longest match, so a literal that sits inside a longer one can
-    /// never cut the longer one in half.
-    fn leftmost_longest_match<'a>(
-        &'a self,
-        haystack: &str,
-        folded: &[FoldedChar],
-        cursor: usize,
-    ) -> Option<(usize, usize, &'a str)> {
-        let mut best: Option<(usize, usize, &'a str)> = None;
-        for literal in self.values.values() {
-            // A raw token spelling must not shield shorter identifiers inside it.
-            // The grammar has already separated its own generated spans.
-            if literal.canonical == literal.token {
-                continue;
-            }
-            let Some((start, end)) = literal.next_match(haystack, folded, cursor) else {
-                continue;
-            };
-            let replaces = best.is_none_or(|(best_start, best_end, _)| {
-                start < best_start || (start == best_start && end > best_end)
-            });
-            if replaces {
-                best = Some((start, end, literal.token.as_str()));
-            }
-        }
-        best
     }
 }
 

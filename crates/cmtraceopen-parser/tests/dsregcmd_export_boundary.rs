@@ -598,3 +598,22 @@ fn generated_tokens_survive_beside_identical_raw_lookalikes() {
         assert!(redacted_status_text(&capture).contains(&format!("Server Message : {expected}")));
     }
 }
+
+#[test]
+fn displaced_domain_matches_resume_at_the_winners_end() {
+    let input = concat!(
+        " DomainName : abcdef\n",
+        " DomainName : abcdefgh\n",
+        " DomainName : ghghgh\n",
+        " Server Message : abcdefghghghgh abcdef\n",
+    );
+    let short = redact_field_value("tenant", "abcdef");
+    let long = redact_field_value("tenant", "abcdefgh");
+    let displaced = redact_field_value("tenant", "ghghgh");
+    assert_eq!(
+        redacted_status_text(input),
+        format!(
+            " DomainName : {short}\n DomainName : {long}\n DomainName : {displaced}\n Server Message : {long}{displaced} {short}\n"
+        )
+    );
+}
