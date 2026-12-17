@@ -1716,20 +1716,35 @@ export const useLogStore = create<LogState>((set, get) => ({
 
     const previous = merged.tailEvents?.[filePath];
     if (previous?.epoch === epoch && sequence <= previous.sequence) return null;
-    if (!payload.reset && previous?.sourceIdentity && sourceIdentity &&
-        previous.sourceIdentity !== sourceIdentity) return null;
     const cursor = representedLine(merged, filePath);
     const seedLine = previous?.seedLine ?? cursor;
+    // A failed emission consumes a sequence number. Its batch could have
+    // replaced the entire file, so no later append can identify the cached rows.
+    const expectedSequence = previous?.epoch === epoch ? previous.sequence + 1 : 1;
+    const missedPublication = previous?.awaitingReset === true || sequence !== expectedSequence;
+    if (!payload.reset && missedPublication) {
+      set({ mergedTabState: {
+        ...merged,
+        partialArchiveSources: new Set(merged.partialArchiveSources).add(filePath),
+        tailEvents: {
+          ...merged.tailEvents,
+          [filePath]: { ...previous, epoch, sequence, seedLine, awaitingReset: true },
+        },
+      } });
+      return null;
+    }
+    if (!payload.reset && previous?.sourceIdentity && sourceIdentity &&
+        previous.sourceIdentity !== sourceIdentity) return null;
     const through = payload.observedThroughLine ?? 0;
     const sameSource = previous !== undefined && sourceIdentity !== undefined &&
       previous.sourceIdentity === sourceIdentity;
 
     // A replacement replays from byte zero. An unchanged source restarts at the
     // original snapshot offset and may deliver that replay in several batches.
-    const resetReplay = replacedIdentity !== undefined && sameSource && through >= cursor;
+    const resetReplay = !missedPublication && replacedIdentity !== undefined && sameSource && through >= cursor;
     // A restart can flush its last open record from the retired handle. Only
     // the old generation can prove a replay in that case.
-    const retiredBatch = payload.reset && !sameSource && replacedIdentity !== undefined &&
+    const retiredBatch = !missedPublication && payload.reset && !sameSource && replacedIdentity !== undefined &&
       previous?.sourceIdentity === replacedIdentity ? retiredSource?.finalBatch : undefined;
     const batch = retiredBatch ?? payload;
     const batchThrough = batch.observedThroughLine ?? 0;
@@ -1796,10 +1811,9 @@ export const useLogStore = create<LogState>((set, get) => ({
       else if (offsetReplay && replay && replayEnd > replayAfter) replayThroughLine = replayEnd;
     }
     const reset = payload.reset && !(resetReplay && replay);
-    // Without an identity, only consecutive delivery proves which file was replaced.
-    const unidentifiedGap = previous !== undefined && previous.sourceIdentity === undefined &&
-      (previous.epoch !== epoch || sequence !== previous.sequence + 1);
-    const proofMatches = replacedIdentity !== undefined && !unidentifiedGap &&
+    const archiveGap = missedPublication ||
+      (previous !== undefined && previous.epoch !== epoch && !previous.sourceIdentity);
+    const proofMatches = replacedIdentity !== undefined && !archiveGap &&
       (previous?.sourceIdentity === undefined || previous.sourceIdentity === replacedIdentity);
     // An in-place rewrite keeps its filesystem identity but starts a new set of
     // record ordinals. Carry that boundary across later renames and restarts.
@@ -1810,7 +1824,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       // if its identity was unavailable at truncation. A restarted watch can
       // name the original seed instead, so keep its pending generation.
       if (reset && replacedIdentity && previous?.epoch === epoch && !previous.sourceIdentity) {
-        if (!unidentifiedGap && generation > (retainedGenerations?.get(replacedIdentity) ?? 0)) {
+        if (!archiveGap && generation > (retainedGenerations?.get(replacedIdentity) ?? 0)) {
           retainedGenerations = new Map(retainedGenerations).set(replacedIdentity, generation);
         }
         generation = 0;
@@ -1841,7 +1855,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     }
     const next = {
       ...merged,
-      ...(reset && replacedIdentity && unidentifiedGap
+      ...(missedPublication || (reset && replacedIdentity && archiveGap)
         ? { partialArchiveSources: new Set(merged.partialArchiveSources).add(filePath) }
         : {}),
       retainedGenerations,

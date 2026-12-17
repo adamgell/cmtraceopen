@@ -32,6 +32,8 @@ export interface MergedTabState {
   tailEvents?: Record<string, {
     epoch: number;
     sequence: number;
+    /** A missed publication can hide a replacement until the next complete reset. */
+    awaitingReset?: boolean;
     sourceIdentity?: string;
     /** Same-identity resets observed during this merged session. */
     generation?: number;

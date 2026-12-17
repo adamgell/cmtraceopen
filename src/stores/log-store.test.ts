@@ -932,8 +932,75 @@ describe("merged IME record identity", () => {
     state.createMergedTab([filePath, sibling]);
   });
 
-  it.each(["adjacent", "missed event", "restarted"])(
-    "binds unidentified rows to a replacement only with continuous delivery (%s)", mode => {
+  it.each([false, true])("does not relabel cached rows after a missed first replacement (restart=%s)", restart => {
+    const store = useLogStore.getState();
+    const snapshot = getCachedTabSnapshot(filePath);
+    if (!snapshot) throw new Error("Expected the cached AgentExecutor snapshot");
+    setCachedTabSnapshot(filePath, { ...snapshot, entries: [first], totalLines: 1 });
+    store.createMergedTab([filePath, sibling]);
+    store.beginOrdinaryWatches(new Map([[filePath, 1]]));
+    const append = (epoch: number, sequence: number, line: number) => store.admitMergedTail({
+      filePath, reset: false, ordinaryWatchEpoch: epoch, ordinaryTailSequence: sequence,
+      sourceIdentity: newIdentity, amendments: [], observedThroughLine: line, parseErrors: 0,
+      entries: [{ ...second, lineNumber: line, id: line - 1, sourceRecordId: line - 1 }],
+    });
+    // Publication one replaced the cached file but never reached the store.
+    expect(append(1, 2, 2)).toBeNull();
+    expect(useLogStore.getState().mergedTabState?.partialArchiveSources?.has(filePath)).toBe(true);
+    expect(append(1, 3, 3)).toBeNull();
+    if (restart) {
+      store.beginOrdinaryWatches(new Map([[filePath, 2]]));
+      expect(append(2, 1, 4)).toBeNull();
+    }
+    expect(rows().map(row => row.message)).toEqual([first.message]);
+    const freshIdentity = newIdentity.slice(0, -1) + "2";
+    const replacement = {
+      filePath, reset: true, ordinaryWatchEpoch: restart ? 2 : 1, ordinaryTailSequence: restart ? 2 : 4,
+      replacedIdentity: newIdentity, sourceIdentity: freshIdentity, retiredSource: { path: "/logs/AgentExecutor.lo_" },
+      entries: [{ ...second, id: 0, sourceRecordId: 0 }], amendments: [], observedThroughLine: 1, parseErrors: 0,
+    };
+    const update = store.admitMergedTail(replacement);
+    expect(update?.reset).toBe(true);
+    expect(update?.retiredSource).toBeUndefined();
+    store.resetMergedEntries(filePath, replacement.entries, 1, update?.retiredSource);
+    expect(rows().map(row => row.message)).toEqual([second.message]);
+    const next = store.admitMergedTail({
+      ...replacement, ordinaryTailSequence: replacement.ordinaryTailSequence + 1,
+      replacedIdentity: freshIdentity, sourceIdentity: oldIdentity, entries: [first],
+    });
+    expect(next?.retiredSource?.identity).toBe(freshIdentity);
+    expect(useLogStore.getState().mergedTabState?.partialArchiveSources?.has(filePath)).toBe(true);
+  });
+
+  it.each([1, 2])("requires the first watcher publication to retire cached rows (sequence %i)", sequence => {
+    const store = useLogStore.getState();
+    const snapshot = getCachedTabSnapshot(filePath);
+    if (!snapshot) throw new Error("Expected the cached AgentExecutor snapshot");
+    setCachedTabSnapshot(filePath, { ...snapshot, entries: [first], totalLines: 1 });
+    store.createMergedTab([filePath, sibling]);
+    store.beginOrdinaryWatches(new Map([[filePath, 1]]));
+    const update = store.admitMergedTail({
+      filePath, reset: true, ordinaryWatchEpoch: 1, ordinaryTailSequence: sequence,
+      replacedIdentity: oldIdentity, sourceIdentity: newIdentity,
+      retiredSource: { path: "/logs/AgentExecutor.lo_" },
+      entries: [second], amendments: [], observedThroughLine: 1, parseErrors: 0,
+    });
+    expect(update?.reset).toBe(true);
+    store.resetMergedEntries(filePath, [second], 1, update?.retiredSource);
+    expect(rows().map(row => row.message)).toContain(second.message);
+    if (sequence === 1) {
+      expect(update?.retiredSource?.identity).toBe(oldIdentity);
+      expect(rows().map(row => row.message)).toContain(first.message);
+    } else {
+      expect(update?.retiredSource).toBeUndefined();
+      expect(rows().map(row => row.message)).not.toContain(first.message);
+    }
+    expect(useLogStore.getState().mergedTabState?.partialArchiveSources?.has(filePath) ?? false)
+      .toBe(sequence > 1);
+  });
+
+  it.each(["adjacent", "missed event", "known identity gap", "restarted"])(
+    "binds cached rows to a replacement only with continuous delivery (%s)", mode => {
       const store = useLogStore.getState();
       store.beginOrdinaryWatches(new Map([[filePath, 1], [sibling, 2]]));
       const common = { reset: true, amendments: [], observedThroughLine: 1, parseErrors: 0 };
@@ -943,6 +1010,7 @@ describe("merged IME record identity", () => {
       });
       const unknown = store.admitMergedTail({
         ...common, filePath, entries: [first], ordinaryWatchEpoch: 1, ordinaryTailSequence: 1,
+        sourceIdentity: mode === "known identity gap" ? oldIdentity : undefined,
       });
       expect(unknown?.reset).toBe(true);
       store.resetMergedEntries(filePath, [first], 1);
@@ -950,7 +1018,7 @@ describe("merged IME record identity", () => {
       if (epoch === 3) store.beginOrdinaryWatches(new Map([[filePath, epoch], [sibling, 2]]));
       const replacement = store.admitMergedTail({
         ...common, filePath, entries: [second], ordinaryWatchEpoch: epoch,
-        ordinaryTailSequence: mode === "restarted" ? 1 : mode === "missed event" ? 3 : 2,
+        ordinaryTailSequence: mode === "restarted" ? 1 : mode === "adjacent" ? 2 : 3,
         sourceIdentity: newIdentity, replacedIdentity: oldIdentity,
         retiredSource: { path: "/logs/AgentExecutor.lo_" },
       });
@@ -964,7 +1032,7 @@ describe("merged IME record identity", () => {
         expect(tab?.partialArchiveSources?.has(filePath)).toBeFalsy();
       } else {
         expect(replacement?.retiredSource).toBeUndefined();
-        expect(tab?.retainedGenerations?.has(oldIdentity)).toBeFalsy();
+        expect(tab?.retainedGenerations?.get(oldIdentity)).toBe(mode === "known identity gap" ? 1 : undefined);
         expect(tab?.partialArchiveSources?.has(filePath)).toBe(true);
       }
     },
@@ -1198,7 +1266,8 @@ describe("merged watched archive", () => {
         }
         for (const [index, sourceIdentity] of [undefined, identity(1)].entries()) {
           store.admitMergedTail({
-            filePath: archive, entries: [], reset: false, ordinaryWatchEpoch: archiveEpoch, ordinaryTailSequence: 3 + index,
+            filePath: archive, entries: [], reset: false, ordinaryWatchEpoch: archiveEpoch,
+            ordinaryTailSequence: (archiveEpoch === 3 ? 2 : 3) + index,
             sourceIdentity, amendments: [], observedThroughLine: 1, parseErrors: 0,
           });
           expect(originals()).toHaveLength(2);
@@ -1210,7 +1279,8 @@ describe("merged watched archive", () => {
       // Both are retired under distinct paths. Only an unchanged generation can be shared.
       const replacement = [{ ...original, filePath: archive, message: "later", timestamp: 200_000 }];
       const next = store.admitMergedTail({
-        filePath: archive, entries: replacement, reset: true, ordinaryWatchEpoch: archiveEpoch, ordinaryTailSequence: truncate ? 5 : 2,
+        filePath: archive, entries: replacement, reset: true, ordinaryWatchEpoch: archiveEpoch,
+        ordinaryTailSequence: archiveEpoch === 3 ? 4 : truncate ? 5 : 2,
         sourceIdentity: identity(5), replacedIdentity: identity(1), retiredSource: { path: "/logs/A.older" },
         amendments: [], observedThroughLine: 1, parseErrors: 0,
       });
