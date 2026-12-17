@@ -596,6 +596,36 @@ describe("event-log live operations", () => {
     expect(useEvtxStore.getState().tailMode).toBe("polling");
   });
 
+  it("keeps the final tail batch during Stop before a denied Clear", async () => {
+    const defaultInvoke = invoke.getMockImplementation()!;
+    await useEvtxStore.getState().startLiveTail();
+    invoke.mockImplementationOnce(async (name, args) => {
+      expect(name).toBe("evtx_stop_tail");
+      expect(args.channel).toBe("Application");
+      const handler = listeners.get("evtx-tail-batch")!;
+      for (const channel of ["System", "Application"]) {
+        handler({ payload: {
+          requestId: args.requestId, channel, sequence: 0,
+          mode: channel === "System" ? "polling" : "subscription",
+          records: [{ ...tailRecord(11), channel }], coverageGaps: [],
+        } });
+      }
+      return defaultInvoke(name, args);
+    }).mockResolvedValueOnce({
+      channel: "Application", result: { status: "denied", detail: "Clear denied" },
+    });
+    const result = await useEvtxStore.getState().clearChannel("Application", true);
+    const after = useEvtxStore.getState();
+    await after.stopLiveTail();
+
+    expect(result.status).toBe("denied");
+    expect(after.tailChannels).toEqual(new Set(["Application", "System"]));
+    expect(after.records.map((r) => `${r.channel}:${r.eventRecordId}`).sort()).toEqual([
+      "Application:11", "System:11",
+    ]);
+    expect(after.tailCoverageGaps).not.toContain("Application: live tail batch 0 was not received");
+  });
+
   it("uses the restored watch's mode after a denied clear", async () => {
     useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
     const defaultInvoke = invoke.getMockImplementation()!;

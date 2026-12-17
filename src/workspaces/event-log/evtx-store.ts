@@ -388,6 +388,7 @@ function stopTailRequest(requestId: string, channel: string): Promise<TailStopOu
         if (tailStopLatestAttempts.get(key) === attempt) {
           tailStopInFlight.delete(key);
           forgetTailStop(requestId, channel);
+          if (activeTailRequestId === requestId) activeTailChannels.delete(channel);
           tailSequences.delete(key);
           tailSequenceSnapshots.delete(key);
         }
@@ -2077,7 +2078,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           tailSequenceSnapshots.get(key) ?? tailSequences.get(key) ?? []
         );
         tailSequenceSnapshots.set(key, received);
-        if (activeTailRequestId === requestId) activeTailChannels.delete(channel);
         const outcome = await stopTailRequest(requestId, channel);
         if (outcome.error) {
           const gap = `${channel}: live tail stop failed (${outcome.error})`;
@@ -2092,13 +2092,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             set((current) => ({
               tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, [gap]),
             }));
-          }
-          if (
-            isLatestTailStop(outcome) &&
-            activeTailRequestId === requestId &&
-            activeTailSourceRequestId === sourceRequestId
-          ) {
-            activeTailChannels.add(channel);
           }
           return {
             status: "unavailable",
@@ -2810,6 +2803,8 @@ listen<EvtxTailBatch>("evtx-tail-batch", (event) => {
     }
   }
   sequences.add(payload.sequence);
+  // Native Stop can flush one last batch before returning its final sequence.
+  tailSequenceSnapshots.get(key)?.add(payload.sequence);
   activeTailModes.set(payload.channel, payload.mode);
   if (payload.coverageGaps.length > 0) missing.push(...payload.coverageGaps);
 

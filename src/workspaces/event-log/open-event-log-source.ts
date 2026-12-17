@@ -138,6 +138,9 @@ export async function openEventLogSource(source: EventLogOpenSource): Promise<vo
     useEvtxStore
       .getState()
       .setLoadError(error instanceof Error ? error.message : String(error));
+    // A subscriber can start a new query while the error is published.
+    // Rejecting this superseded file open would retry the folder over it.
+    if (source.kind === "file" && !isCurrentSourceOpen(operation)) return;
     throw error;
   } finally {
     operation.finish();
