@@ -1798,8 +1798,9 @@ export const useLogStore = create<LogState>((set, get) => ({
     // record ordinals. Carry that boundary across later renames and restarts.
     let generation = previous?.generation ?? 0;
     if (sourceIdentity && !sameSource) {
-      // Missing identity suspends alias matching without undoing a known reset.
-      if (previous?.sourceIdentity || replacedIdentity) generation = 0;
+      // On a restart replacedIdentity can refer to the original snapshot.
+      // Only a known previous identity can prove a different current file.
+      if (previous?.sourceIdentity) generation = 0;
       for (const receipt of Object.values(merged.tailEvents ?? {})) {
         if (receipt.sourceIdentity === sourceIdentity) generation = Math.max(generation, receipt.generation ?? 0);
       }

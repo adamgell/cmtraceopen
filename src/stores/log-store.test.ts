@@ -1078,6 +1078,7 @@ describe("merged watched archive", () => {
       expect(originals()).toHaveLength(expected);
 
       if (!sameFile) return;
+      let archiveEpoch = 2;
       if (truncate) {
         const rewritten = [{ ...original, filePath: archive }];
         const truncated = store.admitMergedTail({
@@ -1089,9 +1090,24 @@ describe("merged watched archive", () => {
         store.resetMergedEntries(archive, rewritten, 1);
         expect(originals()).toHaveLength(2);
         expect(useLogStore.getState().selectedId).toBeNull();
+        if (order === "truncate archive first") {
+          // The watch restarts from its original seed after the identity gap.
+          archiveEpoch = 3;
+          store.beginOrdinaryWatches(new Map([[live, 1], [archive, archiveEpoch]]));
+          const restart = store.admitMergedTail({
+            filePath: archive, entries: rewritten, reset: true,
+            ordinaryWatchEpoch: archiveEpoch, ordinaryTailSequence: 1,
+            sourceIdentity: identity(1), replacedIdentity: identity(2),
+            amendments: [], observedThroughLine: 1, parseErrors: 0,
+          });
+          expect(restart).not.toBeNull();
+          if (restart?.reset) store.resetMergedEntries(archive, rewritten, 1, restart.retiredSource);
+          else store.appendMergedEntries(archive, rewritten, 1);
+          expect(originals()).toHaveLength(2);
+        }
         for (const [index, sourceIdentity] of [undefined, identity(1)].entries()) {
           store.admitMergedTail({
-            filePath: archive, entries: [], reset: false, ordinaryWatchEpoch: 2, ordinaryTailSequence: 3 + index,
+            filePath: archive, entries: [], reset: false, ordinaryWatchEpoch: archiveEpoch, ordinaryTailSequence: 3 + index,
             sourceIdentity, amendments: [], observedThroughLine: 1, parseErrors: 0,
           });
           expect(originals()).toHaveLength(2);
@@ -1103,7 +1119,7 @@ describe("merged watched archive", () => {
       // Both are retired under distinct paths. Only an unchanged generation can be shared.
       const replacement = [{ ...original, filePath: archive, message: "later", timestamp: 200_000 }];
       const next = store.admitMergedTail({
-        filePath: archive, entries: replacement, reset: true, ordinaryWatchEpoch: 2, ordinaryTailSequence: truncate ? 5 : 2,
+        filePath: archive, entries: replacement, reset: true, ordinaryWatchEpoch: archiveEpoch, ordinaryTailSequence: truncate ? 5 : 2,
         sourceIdentity: identity(5), replacedIdentity: identity(1), retiredSource: { path: "/logs/A.older" },
         amendments: [], observedThroughLine: 1, parseErrors: 0,
       });
