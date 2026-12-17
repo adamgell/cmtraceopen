@@ -53,10 +53,16 @@ function unpairedReads(sources: Record<string, string>): string[] {
       },
       JSXOpeningElement(node) {
         if (code(node.name) !== "StatCard") return;
-        const attrs = new Map(node.attributes.flatMap((a) =>
-          a.type === "JSXAttribute" && a.value?.type === "JSXExpressionContainer"
-            ? [[code(a.name), a.value.expression] as const] : [],
-        ));
+        const attrs = new Map<string, ESTree.Node>();
+        for (const attr of node.attributes) {
+          if (attr.type === "JSXSpreadAttribute") {
+            attrs.clear();
+          } else if (attr.value?.type === "JSXExpressionContainer") {
+            attrs.set(code(attr.name), attr.value.expression);
+          } else {
+            attrs.delete(code(attr.name));
+          }
+        }
         pair(attrs.get("color"), attrs.get("bgColor"));
       },
       CallExpression(node) {
@@ -89,6 +95,7 @@ it.each([
   `const style = { "color": severityPalette.error.text, 'backgroundColor': severityPalette.error.background };`,
   `const style = { ...defaults, ["color"]: severityPalette.error.text, ['backgroundColor']: severityPalette.error.background };`,
   "const style = { ...defaults, color: severityPalette.error.text, backgroundColor: severityPalette.error.background };",
+  "const card = <StatCard {...defaults} color={severityPalette.warning.text} bgColor={severityPalette.warning.background} />;",
 ])("allows a paired indexed severity style in %s", (source) => {
   expect(unpairedReads({ "/src/example.tsx": source })).toEqual([]);
 });
@@ -105,6 +112,9 @@ it.each([
 });
 
 it.each([
+  "const card = <StatCard color={severityPalette.warning.text} bgColor={severityPalette.warning.background} {...overrides} />;",
+  "const card = <StatCard color={severityPalette.warning.text} {...overrides} bgColor={severityPalette.warning.background} />;",
+  'const card = <StatCard color={severityPalette.warning.text} bgColor={severityPalette.warning.background} bgColor="#ffffff" />;',
   "const style = { color: severityPalette.error.text, [backgroundColor]: severityPalette.error.background };",
   "const style = { color: severityPalette.error.text, backgroundColor: severityPalette.error[background] };",
   "const { text } = severityPalette.error; const style = { color: text };",
