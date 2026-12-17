@@ -558,9 +558,19 @@ function sourceRowContent(entry: LogEntry): string {
   return JSON.stringify([source, errorCodeSpans]);
 }
 
-/** A merged tab state with one source's replay cursor moved to `line`. */
-function withTailCursor(merged: MergedTabState, filePath: string, line: number): MergedTabState {
-  return { ...merged, tailCursors: { ...merged.tailCursors, [filePath]: line } };
+/** The replay boundary includes only the accepted snapshot and rows since emitted. */
+function representedLine(merged: MergedTabState, path: string): number {
+  return merged.representedThrough?.[path] ?? 0;
+}
+
+function withTailCursor(
+  merged: MergedTabState, filePath: string, observed: number, represented: number,
+): MergedTabState {
+  return {
+    ...merged,
+    tailCursors: { ...merged.tailCursors, [filePath]: observed },
+    representedThrough: { ...merged.representedThrough, [filePath]: represented },
+  };
 }
 
 /** State fields to publish after a merged tab's timeline changes. */
@@ -1608,6 +1618,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         cacheKey,
         sourceTails,
         tailCursors,
+        representedThrough: tailCursors,
       },
       entries: filterByVisibility(merged, fileVisibility),
       sourceOpenMode: "merged" as SourceOpenMode,
@@ -1632,50 +1643,82 @@ export const useLogStore = create<LogState>((set, get) => ({
     if (previous?.epoch === epoch && sequence <= previous.sequence) return null;
     if (!payload.reset && previous?.sourceIdentity && sourceIdentity &&
         previous.sourceIdentity !== sourceIdentity) return null;
+    const cursor = representedLine(merged, filePath);
+    const seedLine = previous?.seedLine ?? cursor;
+    const through = payload.observedThroughLine ?? 0;
+    const sameSource = previous !== undefined && sourceIdentity !== undefined &&
+      previous.sourceIdentity === sourceIdentity;
+
+    // A replacement replays from byte zero. An unchanged source restarts at the
+    // original snapshot offset and may deliver that replay in several batches.
+    const resetReplay = replacedIdentity !== undefined && sameSource && through >= cursor;
+    let replayAfter: number | undefined;
+    if (!payload.reset && sameSource && payload.parseErrors === 0) {
+      if (epoch > previous.epoch && sequence === 1) replayAfter = seedLine;
+      if (epoch === previous.epoch && sequence === previous.sequence + 1) {
+        replayAfter = previous.replayThroughLine;
+      }
+    }
+    const offsetReplay = replayAfter !== undefined && replayAfter < cursor &&
+      payload.entries.some((entry) => entry.lineNumber <= cursor);
+    let replay = false;
+    let replayAmendment: ReplayAmendment | undefined;
+    if (resetReplay || offsetReplay) {
+      const lowerBound = replayAfter ?? 0;
+      const displayedRows = merged.mergedEntries.filter((entry) =>
+        entry.filePath === filePath && !entry.retiredSource &&
+        (resetReplay || (entry.lineNumber > lowerBound && entry.lineNumber <= through))
+      );
+      const readbackRows = payload.entries.filter((entry) => entry.lineNumber <= cursor);
+      const readbackByLine = new Map(readbackRows.map((entry) => [entry.lineNumber, entry]));
+      replay = readbackByLine.size === readbackRows.length &&
+        displayedRows.length === readbackRows.length && displayedRows.every((entry) => {
+          const readback = readbackByLine.get(entry.lineNumber);
+          if (!readback) return false;
+          if (offsetReplay && (entry.sourceRecordId === undefined || entry.sourceRecordId !== readback.sourceRecordId)) {
+            return false;
+          }
+          readbackByLine.delete(entry.lineNumber);
+          const content = sourceRowContent(readback);
+          if (content === sourceRowContent(entry)) return true;
+
+          // A restarted reader can close the last displayed record with new physical lines.
+          if (replayAmendment || !readback.message.startsWith(entry.message + "\n")) return false;
+          const start = entry.message.length;
+          const endLine = entryEndLine(readback);
+          if (entryEndLine(entry) !== cursor || endLine <= cursor || endLine > through) return false;
+          if (payload.entries.some((row) => row.lineNumber > cursor && row.lineNumber <= endLine)) return false;
+          replayAmendment = {
+            severity: readback.severity,
+            entryId: readback.id,
+            entryLineNumber: entry.lineNumber,
+            continuationStartLine: cursor + 1,
+            continuationEndLine: endLine,
+            messageUtf16Start: start,
+            messageSuffix: readback.message.slice(start),
+            errorCodeSpans: (readback.errorCodeSpans ?? []).filter((span) => span.end > start),
+          };
+          // Unknown header levels are inferred from the complete logical message.
+          return canApplyTailAmendment(entry, replayAmendment) &&
+            sourceRowContent({ ...applyTailAmendment(entry, replayAmendment), severity: readback.severity }) === content;
+        });
+    }
+    // A conflicting batch ends the proof for this lease. Empty notifications
+    // cannot verify additional rows, so retain only the prior boundary.
+    let replayThroughLine: number | undefined;
+    if (through < cursor && replayAfter !== undefined) {
+      if (payload.entries.length === 0) replayThroughLine = replayAfter;
+      else if (offsetReplay && replay && through > replayAfter) replayThroughLine = through;
+    }
     set({
       mergedTabState: {
         ...merged,
-        tailEvents: { ...merged.tailEvents, [filePath]: { epoch, sequence, sourceIdentity } },
+        tailEvents: {
+          ...merged.tailEvents,
+          [filePath]: { epoch, sequence, sourceIdentity, seedLine, replayThroughLine },
+        },
       },
     });
-
-    // A new lease can re-read the active replacement from byte zero. It can
-    // also miss an in-place rewrite between leases, even at the same line count.
-    let replay = false;
-    let replayAmendment: ReplayAmendment | undefined;
-    const cursor = merged.tailCursors?.[filePath] ?? 0;
-    if (replacedIdentity !== undefined && sourceIdentity !== undefined &&
-        previous?.sourceIdentity === sourceIdentity &&
-        (payload.observedThroughLine ?? 0) >= cursor) {
-      const displayedRows = merged.mergedEntries.filter((entry) => entry.filePath === filePath && !entry.retiredSource);
-      const readbackRows = payload.entries.filter((entry) => entry.lineNumber <= cursor);
-      const readbackByLine = new Map(readbackRows.map((entry) => [entry.lineNumber, entry]));
-      replay = displayedRows.length === readbackRows.length && displayedRows.every((entry) => {
-        const readback = readbackByLine.get(entry.lineNumber);
-        if (!readback) return false;
-        const content = sourceRowContent(readback);
-        if (content === sourceRowContent(entry)) return true;
-
-        // A restarted reader can close the last displayed record with new physical lines.
-        if (replayAmendment || !readback.message.startsWith(entry.message + "\n")) return false;
-        const start = entry.message.length;
-        const endLine = entryEndLine(readback);
-        if (payload.entries.some((row) => row.lineNumber > cursor && row.lineNumber <= endLine)) return false;
-        replayAmendment = {
-          severity: readback.severity,
-          entryId: readback.id,
-          entryLineNumber: entry.lineNumber,
-          continuationStartLine: cursor + 1,
-          continuationEndLine: endLine,
-          messageUtf16Start: start,
-          messageSuffix: readback.message.slice(start),
-          errorCodeSpans: (readback.errorCodeSpans ?? []).filter((span) => span.end > start),
-        };
-        // Unknown header levels are inferred from the complete logical message.
-        return canApplyTailAmendment(entry, replayAmendment) &&
-          sourceRowContent({ ...applyTailAmendment(entry, replayAmendment), severity: readback.severity }) === content;
-      });
-    }
     const proofMatches = replacedIdentity !== undefined &&
       (previous?.sourceIdentity === undefined || previous.sourceIdentity === replacedIdentity);
     const verifiedReset = retiredSource && proofMatches && payload.reset && !replay;
@@ -1694,15 +1737,15 @@ export const useLogStore = create<LogState>((set, get) => ({
       const merged = state.mergedTabState;
       if (!merged || !merged.sourceFilePaths.includes(filePath)) return state;
 
-      // Lines at or below the cursor were already merged; a restarted watcher
-      // replays them from the original snapshot offset.
       const cursor = merged.tailCursors?.[filePath] ?? 0;
-      const fresh = newEntries.filter((entry) => entry.lineNumber > cursor);
-      const nextCursor = maxEntryEndLine(fresh, Math.max(cursor, observedThroughLine ?? 0));
+      const represented = representedLine(merged, filePath);
+      const fresh = newEntries.filter((entry) => entry.lineNumber > represented);
+      const nextRepresented = maxEntryEndLine(fresh, represented);
+      const nextCursor = Math.max(cursor, observedThroughLine ?? 0, nextRepresented);
       if (fresh.length === 0) {
         return nextCursor === cursor
           ? state
-          : { mergedTabState: withTailCursor(merged, filePath, nextCursor) };
+          : { mergedTabState: withTailCursor(merged, filePath, nextCursor, represented) };
       }
 
       appended = true;
@@ -1716,7 +1759,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         ...added,
       ];
       const updated = withMergedEntries(
-        withTailCursor({ ...merged, nextEntryId: merged.nextEntryId + added.length }, filePath, nextCursor),
+        withTailCursor({ ...merged, nextEntryId: merged.nextEntryId + added.length }, filePath, nextCursor, nextRepresented),
         replaceFileInMerge(merged.mergedEntries, filePath, fileEntries),
       );
       return {
@@ -1746,7 +1789,10 @@ export const useLogStore = create<LogState>((set, get) => ({
       mergedEntries[index] = amendedEntry;
       const cursor = merged.tailCursors?.[filePath] ?? 0;
       const updated = withMergedEntries(
-        withTailCursor(merged, filePath, Math.max(cursor, amendment.continuationEndLine)),
+        withTailCursor(
+          merged, filePath, Math.max(cursor, amendment.continuationEndLine),
+          Math.max(representedLine(merged, filePath), amendment.continuationEndLine),
+        ),
         mergedEntries,
       );
       return {
@@ -1772,7 +1818,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       let nextId = merged.nextEntryId;
       if (retiredSource) {
         const retiredRows = merged.mergedEntries.filter(isLiveSourceRow);
-        let oldCursor = merged.tailCursors?.[filePath] ?? 0;
+        let oldCursor = representedLine(merged, filePath);
         for (const amendment of retiredFinalBatch?.amendments ?? []) {
           const result = mergedTailAmendment(retiredRows, filePath, amendment);
           if (!result) continue;
@@ -1796,10 +1842,13 @@ export const useLogStore = create<LogState>((set, get) => ({
       // The file restarted from line 1, so the cursor restarts with it.
       const cursor = maxEntryEndLine(fresh, observedThroughLine ?? 0);
       const mergedEntries = replaceFileInMerge(remaining, filePath, fresh);
-      const updated = withMergedEntries(
-        withTailCursor({ ...merged, nextEntryId: nextId + fresh.length }, filePath, cursor),
-        mergedEntries,
+      const next = withTailCursor(
+        { ...merged, nextEntryId: nextId + fresh.length }, filePath, cursor, maxEntryEndLine(fresh, 0),
       );
+      if (retiredSource && retiredFinalBatch && (retiredFinalBatch.readIncomplete || retiredFinalBatch.parseErrors > 0)) {
+        next.partialArchiveSources = new Set(merged.partialArchiveSources).add(filePath);
+      }
+      const updated = withMergedEntries(next, mergedEntries);
       const selectionWasRemoved = state.sourceOpenMode !== "diff" && state.selectedId !== null &&
         !updated.entries.some((entry) => entry.id === state.selectedId);
       return {

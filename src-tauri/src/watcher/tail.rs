@@ -439,10 +439,13 @@ impl TailReader {
         let _ = (file, reset);
     }
 
-    /// Read new content from the file since last read, parse into entries.
-    /// Returns the new entries plus a `reset` flag and updates internal byte_offset.
-    pub fn read_new_entries(&mut self) -> Result<TailBatch, crate::error::AppError> {
-        let now = Instant::now();
+    #[cfg(test)]
+    pub(crate) fn read_new_entries(&mut self) -> Result<TailBatch, crate::error::AppError> {
+        self.read_new_entries_at(Instant::now())
+    }
+
+    /// Read new content and evaluate the continuation debounce at the supplied instant.
+    fn read_new_entries_at(&mut self, now: Instant) -> Result<TailBatch, crate::error::AppError> {
         let mut file = std::fs::File::open(&self.path).map_err(crate::error::AppError::Io)?;
         let metadata = file.metadata().map_err(crate::error::AppError::Io)?;
         let file_size = metadata.len();
@@ -1735,11 +1738,19 @@ fn collect_complete_ime_lines<'a>(text: &'a str, pending_fragment: &mut String) 
 
 fn emit_read_tail_batches(
     tail_reader: &mut TailReader,
+    on_new_entries: impl FnMut(TailBatch, u64),
+) {
+    emit_read_tail_batches_at(tail_reader, Instant::now(), on_new_entries);
+}
+
+fn emit_read_tail_batches_at(
+    tail_reader: &mut TailReader,
+    now: Instant,
     mut on_new_entries: impl FnMut(TailBatch, u64),
 ) {
     let retired_first_id = tail_reader.first_generation_id;
     let retired_identity = tail_reader.file_identity;
-    if let Ok(mut batch) = tail_reader.read_new_entries() {
+    if let Ok(mut batch) = tail_reader.read_new_entries_at(now) {
         let first_read = std::mem::take(&mut tail_reader.first_publisher_read);
         if batch.reset && tail_reader.deferred_reset.is_some() {
             // A verified second rollover can complete the held generation on its old handle.
@@ -1893,7 +1904,24 @@ where
     let paused_clone = paused.clone();
     let watch_path = path.clone();
 
-    std::thread::spawn(move || {
+    // Register before admission can replace the current session. Watching the
+    // directory keeps replacements at the same path observable.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = RecommendedWatcher::new(tx, Config::default()).map_err(|error| {
+        crate::error::AppError::Internal(format!("Unable to create file watcher: {error}"))
+    })?;
+    let watch_dir = watch_path.parent().unwrap_or(Path::new("."));
+    watcher
+        .watch(watch_dir, RecursiveMode::NonRecursive)
+        .map_err(|error| {
+            crate::error::AppError::Internal(format!(
+                "Unable to watch {}: {error}",
+                watch_dir.display()
+            ))
+        })?;
+
+    std::thread::Builder::new().spawn(move || {
+        let _watcher = watcher;
         let mut tail_reader = match initial_logical_record {
             Some(initial_logical_record) => TailReader::new_with_initial_logical_record(
                 path,
@@ -1905,29 +1933,8 @@ where
             ),
             None => TailReader::new(path, byte_offset, parser_selection, next_id, next_line),
         };
-        // Seed before the watcher starts: the first read is triggered by an event
-        // that can arrive long after construction.
+        // The first notification may already be queued when the reader starts.
         tail_reader.seed_file_identity(file_identity);
-
-        // Create a channel for notify events
-        let (tx, rx) = std::sync::mpsc::channel();
-
-        let mut watcher = match RecommendedWatcher::new(tx, Config::default()) {
-            Ok(w) => w,
-            Err(e) => {
-                log::error!("Failed to create file watcher: {}", e);
-                return;
-            }
-        };
-
-        // Watch the parent directory (some systems don't notify on file-level watch
-        // when the file is recreated/rotated)
-        let watch_dir = watch_path.parent().unwrap_or(Path::new("."));
-        if let Err(e) = watcher.watch(watch_dir, RecursiveMode::NonRecursive) {
-            log::error!("Failed to start watching {}: {}", watch_dir.display(), e);
-            return;
-        }
-
         log::info!("Tail watcher started for {}", watch_path.display());
 
         // Also do a periodic poll as a fallback (some editors/log writers
@@ -1984,7 +1991,7 @@ where
                 }
             }
         }
-    });
+    })?;
 
     Ok(TailSession { stop_flag, paused })
 }

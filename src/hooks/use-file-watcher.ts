@@ -23,9 +23,14 @@ interface SourceWatch {
   ordinaryTailSeed?: string;
 }
 
-function launchSourceWatch(path: string, start: TailWatchStart) {
+function launchSourceWatch(
+  path: string,
+  start: TailWatchStart,
+  onFailure: (error: unknown) => void = err => console.error("Failed to start tail:", err),
+  onStarted?: () => void,
+) {
   const control = "ordinaryWatchEpoch" in start ? start.ordinaryWatchEpoch : start.firewallControl;
-  startTail(path, start).then(async () => {
+  startTail(path, start).then(() => {
     const current = useLogStore.getState();
     const firewall = current.firewallSources[path];
     const stillActive = typeof control === "number"
@@ -33,8 +38,10 @@ function launchSourceWatch(path: string, start: TailWatchStart) {
       : firewall?.active && sameFirewallControl(firewall, control);
     if (!stillActive) return;
     // The first pause may arrive before the native worker is ready.
-    await (current.isPaused ? pauseTail : resumeTail)(path, control);
-  }).catch(err => console.error("Failed to start tail:", err));
+    void (current.isPaused ? pauseTail : resumeTail)(path, control)
+      .catch(err => console.error("Failed to synchronize tail pause state:", err));
+    onStarted?.();
+  }, onFailure);
 }
 
 function startSourceWatches(watches: SourceWatch[], generation: number): () => void {
@@ -48,6 +55,50 @@ function startSourceWatches(watches: SourceWatch[], generation: number): () => v
   const stopWatch = (path: string, control: TailWatchControl) => {
     stopTail(path, control).catch(err => console.error("Failed to stop tail:", err));
   };
+
+  const retries = new Set<ReturnType<typeof setTimeout>>();
+  const mergedTails = useLogStore.getState().mergedTabState?.sourceTails;
+  function startMerged(path: string, ordinaryTailSeed: string, epoch: number, retry = true) {
+    const owns = () => {
+      const state = useLogStore.getState();
+      return isCurrent() && getTailSourceOpenMode(state) === "merged" &&
+        state.mergedTabState?.sourceTails === mergedTails && state.ordinaryWatchEpochs.get(path) === epoch;
+    };
+    const publish = (failed: boolean) => {
+      if (!owns()) return;
+      useLogStore.setState(state => {
+        const merged = state.mergedTabState;
+        if (!merged || (!failed && !merged.unavailableTails?.has(path))) return state;
+        const unavailableTails = new Set(merged.unavailableTails);
+        const ordinaryWatchEpochs = new Map(state.ordinaryWatchEpochs);
+        if (failed) {
+          unavailableTails.add(path);
+          ordinaryWatchEpochs.delete(path);
+        } else {
+          unavailableTails.delete(path);
+        }
+        return { ordinaryWatchEpochs, mergedTabState: { ...merged, unavailableTails } };
+      });
+    };
+    const failed = () => {
+      if (!owns()) return;
+      if (!retry) return publish(true);
+      const timer = setTimeout(() => {
+        retries.delete(timer);
+        if (!owns()) return;
+        // Native admission consumes even a failed epoch. Retry only this path.
+        void allocateTailWatchEpoch().then(nextEpoch => {
+          if (!owns()) return;
+          ordinaryWatches = new Map(ordinaryWatches).set(path, nextEpoch);
+          const state = useLogStore.getState();
+          state.beginOrdinaryWatches(new Map(state.ordinaryWatchEpochs).set(path, nextEpoch));
+          startMerged(path, ordinaryTailSeed, nextEpoch, false);
+        }, () => publish(true));
+      }, 250);
+      retries.add(timer);
+    };
+    if (owns()) launchSourceWatch(path, { ordinaryWatchEpoch: epoch, ordinaryTailSeed }, failed, () => publish(false));
+  }
 
   for (const watch of watches) {
     if (!isCurrent()) break;
@@ -69,7 +120,11 @@ function startSourceWatches(watches: SourceWatch[], generation: number): () => v
       for (const [path, ordinaryTailSeed] of ordinarySources) {
         if (!isCurrent()) break;
         if (currentWatchControl(path, true) === epoch) {
-          launchSourceWatch(path, { ordinaryWatchEpoch: epoch, ordinaryTailSeed });
+          if (mergedTails && getTailSourceOpenMode(useLogStore.getState()) === "merged") {
+            startMerged(path, ordinaryTailSeed, epoch);
+          } else {
+            launchSourceWatch(path, { ordinaryWatchEpoch: epoch, ordinaryTailSeed });
+          }
         }
       }
       for (const [path, sessionId] of firewallSourceIds) {
@@ -86,6 +141,7 @@ function startSourceWatches(watches: SourceWatch[], generation: number): () => v
 
   return () => {
     disposed = true;
+    retries.forEach(timer => clearTimeout(timer));
     useLogStore.getState().endOrdinaryWatches(ordinaryWatches);
     ordinaryWatches.forEach((epoch, path) => stopWatch(path, epoch));
     firewallWatches.forEach((control, path) => {
@@ -325,14 +381,6 @@ export function useFileWatcher() {
           applyMergedTail(() => {
             const { retiredSource, retiredFinalBatch } = admitted;
             resetMergedEntries(filePath, newEntries, observedThroughLine, retiredSource, retiredFinalBatch);
-            if (retiredFinalBatch?.readIncomplete) {
-              console.warn(`Could not read all retired log rows for ${filePath}`);
-            }
-            if (retiredFinalBatch && retiredFinalBatch.parseErrors > 0) {
-              console.warn(
-                `Retired log parsing reported ${retiredFinalBatch.parseErrors} coverage gap(s) for ${filePath}`,
-              );
-            }
           });
           return;
         }
@@ -345,7 +393,7 @@ export function useFileWatcher() {
           applyMergedTail(() => amendMergedEntry(filePath, amendment));
         }
 
-        // Also called for an empty batch, so the replay cursor still advances.
+        // Read coverage can advance before an open record is emitted.
         applyMergedTail(() => appendMergedEntries(filePath, newEntries, observedThroughLine));
         return;
       }

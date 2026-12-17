@@ -40,18 +40,17 @@ fn assert_stale_seed_reset(next_header: bool) {
     );
     reader.seed_file_identity(Some(seed));
     let mut emitted = Vec::new();
-    emit_read_tail_batches(&mut reader, |batch, id| emitted.push((batch, id)));
+    let mut now = Instant::now();
+    emit_read_tail_batches_at(&mut reader, now, |batch, id| emitted.push((batch, id)));
     assert!(emitted.is_empty(), "the second record is still held");
 
     if next_header {
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
         write!(file, "first continuation\n{header}").unwrap();
-        reader.pending_logical_record.as_mut().unwrap().last_updated = Instant::now();
     } else {
-        reader.pending_logical_record.as_mut().unwrap().last_updated =
-            Instant::now() - LOGICAL_RECORD_DEBOUNCE;
+        now += LOGICAL_RECORD_DEBOUNCE;
     }
-    emit_read_tail_batches(&mut reader, |batch, id| emitted.push((batch, id)));
+    emit_read_tail_batches_at(&mut reader, now, |batch, id| emitted.push((batch, id)));
     let [(reset, first_id)] = emitted.as_slice() else {
         panic!("expected one complete reset");
     };

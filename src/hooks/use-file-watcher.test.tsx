@@ -1,5 +1,6 @@
 import { firewallSnapshot, firewallPayload } from "../test-utils/firewall";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { MergeLegendBar } from "../components/log-view/MergeLegendBar";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { allocateTailWatchEpoch, listLogSourceFolder, parseFilesBatch, startTail, stopTail, pauseTail, resumeTail, type TailWatchStart } from "../lib/commands";
 import { loadLogSource } from "../lib/log-source";
@@ -1227,6 +1228,48 @@ describe("merged tab live tailing", () => {
     expect(useLogStore.getState().entries).toBe(state.entries);
   });
 
+  it.each([
+    { readIncomplete: true, parseErrors: 0, verified: true, partial: true },
+    { readIncomplete: false, parseErrors: 2, verified: true, partial: true },
+    { readIncomplete: false, parseErrors: 0, verified: true, partial: false },
+    { readIncomplete: true, parseErrors: 2, verified: false, partial: false },
+  ])("shows partial coverage only for verified rollover gaps ($readIncomplete, $parseErrors, $verified)", async ({ readIncomplete, parseErrors, verified, partial }) => {
+    await mountMerged();
+    render(<MergeLegendBar />);
+    const ime = () => screen.getByRole("button", { name: /IntuneManagementExtension\.log/ });
+    const agent = () => screen.getByRole("button", { name: /AgentExecutor\.log/ });
+    emit({ filePath: IME, ordinaryTailSequence: 1, sourceIdentity: fileIdentity(0), observedThroughLine: 2 });
+    emit({
+      filePath: IME, ordinaryTailSequence: 2, reset: true,
+      replacedIdentity: fileIdentity(verified ? 0 : 8), sourceIdentity: fileIdentity(1),
+      retiredSource: {
+        path: "/logs/ime-archive.lo_",
+        finalBatch: { entries: [], amendments: [], observedThroughLine: 2, parseErrors, readIncomplete },
+      },
+      entries: [tailed(IME, 1, 5_000, "replacement header")],
+    });
+    expect(entryWithMessage("replacement header").filePath).toBe(IME);
+    expect(agent()).not.toHaveTextContent(/partial coverage/i);
+    if (!partial) {
+      expect(ime()).not.toHaveTextContent(/partial coverage/i);
+      return;
+    }
+    expect(ime()).toHaveTextContent(/partial coverage/i);
+    expect(screen.getByText(/partial coverage/i)).toBeVisible();
+    emit({
+      filePath: IME, ordinaryTailSequence: 3, reset: true,
+      replacedIdentity: fileIdentity(1), sourceIdentity: fileIdentity(2),
+      retiredSource: { path: "/logs/ime-archive.lo_" },
+      entries: [tailed(IME, 1, 6_000, "generation 2")],
+    });
+    expect(entryWithMessage("generation 2").filePath).toBe(IME);
+    expect(ime()).toHaveTextContent(/partial coverage/i);
+    act(() => useLogStore.getState().closeMergedTab());
+    expect(screen.queryByText(/partial coverage/i)).toBeNull();
+    act(() => seedMergedTab());
+    expect(ime()).not.toHaveTextContent(/partial coverage/i);
+  });
+
   it("keeps the latest proven retired generation per source and clears an evicted selection", async () => {
     await mountMerged();
     const initial = entryWithMessage("ime start");
@@ -1510,6 +1553,147 @@ describe("merged tab live tailing", () => {
 
     expect(useLogStore.getState().entries).toBe(before);
     expect(messages()).toContain("agent start");
+  });
+
+  it.each([
+    ["alone", false, false],
+    ["matching prefix", false, false],
+    ["conflicting prefix", false, true],
+    ["split matching prefix", true, false],
+    ["split conflicting prefix", true, true],
+  ] as const)(
+    "checks a same-file Company Portal replay after restart (%s)", async (mode, split, conflict) => {
+      await mountMerged();
+      const batch = { filePath: AGENT, sourceIdentity: fileIdentity(0), ordinaryTailSequence: 1, reset: false };
+      const prefix = mode === "alone" ? [] : [{ ...tailed(AGENT, 2, 3_000, "[Sync] started"), id: 1 }];
+      const header = {
+        ...tailed(AGENT, 2 + prefix.length, 3_500, "[Sync] finished"), id: 1 + prefix.length,
+      };
+      // The first watcher debounced the header before the continuation arrived.
+      emit({ ...batch, entries: [...prefix, header] });
+      const live = () => useLogStore.getState().entries.filter((row) => row.filePath === AGENT);
+      const before = live();
+      const selected = entryWithMessage(header.message);
+      expect(selected.sourceRecordId).toBe(header.id);
+      expect(selected.id).not.toBe(header.id);
+      act(() => useLogStore.getState().selectEntry(selected.id));
+      const epoch = ordinaryTailEpoch(AGENT);
+      act(() => useLogStore.setState({ formatDetected: "Plain" }));
+      await waitFor(() => expect(ordinaryTailEpoch(AGENT)).toBeGreaterThan(epoch));
+
+      // The new watcher starts after snapshot line 1 and emits complete logical rows.
+      const extended = { ...header, message: header.message + "\nfirst continuation" };
+      const replay = conflict ? prefix.map((row) => ({ ...row, message: "agent finished" })) : prefix;
+      if (split) {
+        emit({ ...batch, entries: replay });
+        emit({ ...batch, ordinaryTailSequence: 2, entries: [extended] });
+      } else {
+        emit({ ...batch, entries: [...replay, extended] });
+      }
+
+      const expected = conflict ? before : [...before.slice(0, -1), { ...selected, message: extended.message }];
+      expect(live()).toMatchObject(expected);
+      const state = useLogStore.getState();
+      expect(state.mergedTabState?.mergedEntries.filter((row) => row.filePath === AGENT)).toMatchObject(expected);
+      expect(state.selectedId).toBe(selected.id);
+      if (!conflict) expect(state.mergedTabState?.tailCursors?.[AGENT]).toBe(header.lineNumber + 1);
+    },
+  );
+
+  it("keeps a row emitted after its open header was observed exactly once", async () => {
+    await mountMerged();
+    const batch = { filePath: IME, sourceIdentity: fileIdentity(0), observedThroughLine: 3 };
+    emit({ ...batch, ordinaryTailSequence: 1, entries: [] });
+    const row = tailed(IME, 3, 5_000, "[Sync] finished");
+    emit({ ...batch, ordinaryTailSequence: 2, entries: [row] });
+    const displayed = entryWithMessage(row.message);
+    emit({ ...batch, ordinaryTailSequence: 3, entries: [row] });
+    expect(useLogStore.getState().entries.filter((entry) => entry.message === row.message)).toEqual([displayed]);
+  });
+
+  it.each([true, false])("isolates a rejected merged Start and reports exhausted retries (recovers=%s)", async (recovers) => {
+    vi.useFakeTimers();
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let attempts = 0;
+    startTailMock.mockImplementation(async (path) => {
+      if (path === IME && (++attempts === 1 || !recovers)) throw new Error("watch unavailable");
+    });
+    try {
+      seedMergedTab();
+      renderHook(() => useFileWatcher());
+      render(<MergeLegendBar />);
+      await act(async () => { await vi.runAllTimersAsync(); });
+      expect(startTailMock.mock.calls.filter(([path]) => path === AGENT)).toHaveLength(1);
+      const starts = startTailMock.mock.calls.filter(([path]) => path === IME);
+      expect(starts).toHaveLength(2);
+      expect(ordinaryTailEpoch(IME)).toBeGreaterThan(Number(startControl(starts[0][1])));
+      expect(useLogStore.getState().ordinaryWatchEpochs.get(AGENT)).toBe(ordinaryTailEpoch(AGENT));
+      expect(screen.getByRole("button", { name: /AgentExecutor\.log/ })).not.toHaveTextContent(/not live/i);
+      const ime = screen.getByRole("button", { name: /IntuneManagementExtension\.log/ });
+      if (recovers) {
+        expect(attempts).toBe(2);
+        expect(useLogStore.getState().ordinaryWatchEpochs.get(IME)).toBe(ordinaryTailEpoch(IME));
+        expect(ime).not.toHaveTextContent(/not live/i);
+      } else {
+        expect(useLogStore.getState().ordinaryWatchEpochs.has(IME)).toBe(false);
+        expect(ime).toHaveTextContent(/not live/i);
+      }
+    } finally {
+      cleanup();
+      startTailMock.mockImplementation(async () => undefined);
+      error.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["unmount", "new lease"])("abandons a stale merged retry after %s", async (mode) => {
+    vi.useFakeTimers();
+    startTailMock.mockRejectedValueOnce(new Error("watch unavailable"));
+    try {
+      seedMergedTab();
+      const hook = renderHook(() => useFileWatcher());
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(startTailMock).toHaveBeenCalledTimes(2);
+      if (mode === "unmount") {
+        hook.unmount();
+        await vi.runAllTimersAsync();
+        expect(allocateTailWatchEpoch).toHaveBeenCalledTimes(1);
+      } else {
+        const allocation = deferred<number>();
+        vi.mocked(allocateTailWatchEpoch).mockReturnValueOnce(allocation.promise);
+        await act(async () => { await vi.runAllTimersAsync(); });
+        expect(allocateTailWatchEpoch).toHaveBeenCalledTimes(2);
+        const stale = ++nextNativeEpoch;
+        const replacement = ++nextNativeEpoch;
+        const state = useLogStore.getState();
+        act(() => state.beginOrdinaryWatches(new Map(state.ordinaryWatchEpochs).set(IME, replacement)));
+        await act(async () => { allocation.resolve(stale); });
+        expect(useLogStore.getState().ordinaryWatchEpochs.get(IME)).toBe(replacement);
+      }
+      expect(startTailMock).toHaveBeenCalledTimes(2);
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("amends the original Company Portal row before emitting the next header once", async () => {
+    await mountMerged();
+    const batch = { filePath: AGENT, sourceIdentity: fileIdentity(0) };
+    const original = entryWithMessage("agent start");
+    emit({ ...batch, observedThroughLine: 2 });
+    expect(entryWithMessage(original.message)).toBe(original);
+    const suffix = "\nfirst continuation\nsecond continuation";
+    emit({ ...batch, observedThroughLine: 3, amendments: [{
+      entryId: 0, entryLineNumber: 1, continuationStartLine: 2, continuationEndLine: 3,
+      messageUtf16Start: original.message.length, messageSuffix: suffix, errorCodeSpans: [],
+    }] });
+    expect(entryWithMessage(original.message + suffix).id).toBe(original.id);
+    const header = { ...tailed(AGENT, 4, 5_000, "[Sync] finished"), id: 1 };
+    emit({ ...batch, entries: [header] });
+    emit({ ...batch, entries: [header] });
+    expect(useLogStore.getState().entries.filter(row => row.filePath === AGENT).map(row => row.message))
+      .toEqual([original.message + suffix, header.message]);
   });
 
   it("drops lines a restarted watcher replays from the snapshot offset", async () => {

@@ -135,6 +135,36 @@ fn ordinary_tail_seed_round_trips_native_identifiers_and_binds_the_path() {
 }
 
 #[test]
+fn ordinary_watcher_setup_failure_preserves_the_active_session() {
+    let (state, dir, path, seed) = portal_state();
+    let previous = start_controlled(&state, &path, 1, &seed);
+    // The accepted parse is valid, but its parent directory can no longer be watched.
+    dir.close().unwrap();
+    let result = admit_tail_start(
+        &state,
+        &path,
+        &TailSessionLease::Ordinary(2),
+        Some(&seed),
+        |launch| {
+            let TailLaunch::Ordinary(start, _) = launch else {
+                panic!("expected an ordinary watcher");
+            };
+            tail::start_tail_session(path.clone(), start, |_, _| {})
+        },
+    );
+
+    assert!(
+        result.is_err(),
+        "watch registration failure must reach the caller"
+    );
+    assert!(!previous.load(Ordering::Relaxed));
+    assert!(matches!(
+        state.tail_sessions.lock().unwrap()[&path].active.as_ref(),
+        Some((TailSessionLease::Ordinary(1), _))
+    ));
+}
+
+#[test]
 fn ordinary_renderer_reload_allocates_a_new_epoch_for_the_same_path() {
     let (state, _dir, path, seed) = portal_state();
     let previous_epoch = state.allocate_tail_watch_epoch().unwrap();

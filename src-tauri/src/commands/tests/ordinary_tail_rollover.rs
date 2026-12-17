@@ -101,6 +101,7 @@ fn ordinary_watcher_reports_verified_retired_path_and_replacement_line_one() {
     let watch_a = WatchedSource::start(&active, 1);
     let watch_b = WatchedSource::start(&untouched, 2);
     let initial_a = watch_a.event(|event| event["entries"][0]["message"] == lines[0]);
+    assert_eq!(initial_a.payload["ordinaryTailSequence"], 1);
     let initial_b = watch_b.event(|event| event["entries"][0]["message"] == lines[1]);
 
     fs::rename(&active, &retired).unwrap();
@@ -109,6 +110,7 @@ fn ordinary_watcher_reports_verified_retired_path_and_replacement_line_one() {
     assert_ne!(identity(&active), original);
 
     let reset = watch_a.event(|event| event["reset"] == true);
+    assert_eq!(reset.payload["ordinaryTailSequence"], 2);
     let replacement = &reset.payload["entries"][0];
     assert_eq!(replacement["message"], lines[2]);
     assert_eq!(replacement["lineNumber"], 1);

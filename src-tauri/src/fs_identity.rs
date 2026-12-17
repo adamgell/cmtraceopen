@@ -38,20 +38,51 @@ pub fn file_identity(_file: &File, metadata: &Metadata) -> Option<FileIdentity> 
     })
 }
 
+#[cfg(any(windows, test))]
+fn uses_64_bit_file_index(filesystem: &str) -> bool {
+    ["NTFS", "FAT", "FAT32", "exFAT"]
+        .iter()
+        .any(|name| filesystem.eq_ignore_ascii_case(name))
+}
+
 #[cfg(target_os = "windows")]
 pub fn file_identity(file: &File, _metadata: &Metadata) -> Option<FileIdentity> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetVolumeInformationByHandleW, BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
     };
 
+    let handle = HANDLE(file.as_raw_handle());
+    let mut name = [0u16; 261];
+    // SAFETY: the live file owns the handle and the name buffer is writable.
+    unsafe {
+        GetVolumeInformationByHandleW(handle, None, None, None, None, Some(&mut name)).ok()?;
+    }
+    let end = name.iter().position(|&unit| unit == 0)?;
+    let filesystem = String::from_utf16(&name[..end]).ok()?;
+    if uses_64_bit_file_index(&filesystem) {
+        // Compare the volume and both words of the file index. An index alone
+        // cannot prove a rename, especially on FAT where a rename may change it.
+        let mut information = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is live and the output structure is writable.
+        unsafe { GetFileInformationByHandle(handle, &mut information).ok()? };
+        let index =
+            (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
+        return Some(FileIdentity {
+            volume: u64::from(information.dwVolumeSerialNumber),
+            index: u128::from(index).to_le_bytes(),
+        });
+    }
+
+    // ReFS needs a 128-bit ID. Do not narrow IDs on unfamiliar filesystems.
     let mut information = FILE_ID_INFO::default();
-    // SAFETY: the handle is borrowed from the live `File`, and the output
-    // points to a valid initialized structure for the duration of the call.
+    // SAFETY: the handle is borrowed from the live file and the output buffer
+    // matches the size and alignment of the requested information class.
     unsafe {
         GetFileInformationByHandleEx(
-            HANDLE(file.as_raw_handle()),
+            handle,
             FileIdInfo,
             std::ptr::from_mut(&mut information).cast(),
             std::mem::size_of::<FILE_ID_INFO>() as u32,
@@ -122,6 +153,16 @@ mod tests {
         volume: 1,
         index: 3u128.to_le_bytes(),
     };
+
+    #[test]
+    fn filesystem_selects_the_file_index_width() {
+        for name in ["NTFS", "FAT", "FAT32", "exFAT", "ntfs"] {
+            assert!(uses_64_bit_file_index(name), "{name}");
+        }
+        for name in ["ReFS", "unknown", ""] {
+            assert!(!uses_64_bit_file_index(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_different_identity_at_the_same_path_is_a_replacement() {

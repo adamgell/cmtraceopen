@@ -18,13 +18,22 @@ export interface MergedTabState {
    * the watcher does not restart (and re-read lines) on every tail batch.
    */
   sourceTails?: Record<string, string>;
-  /**
-   * Highest physical line merged from each tailed source. A watcher restart
-   * re-reads from the `sourceTails` offset, so lines at or below this cursor
-   * are replays and are dropped. A truncation/rotation reset restarts it.
-   */
+  /** Physical coverage may include data before a logical record closes. */
   tailCursors?: Record<string, number>;
-  tailEvents?: Record<string, { epoch: number; sequence: number; sourceIdentity?: string }>;
+  /** Only records already represented in the timeline suppress replay. */
+  representedThrough?: Record<string, number>;
+  unavailableTails?: ReadonlySet<string>;
+  /** Sources with incomplete archived rows during this merged session. */
+  partialArchiveSources?: ReadonlySet<string>;
+  tailEvents?: Record<string, {
+    epoch: number;
+    sequence: number;
+    sourceIdentity?: string;
+    /** Physical line covered by the original snapshot when this source first reported. */
+    seedLine: number;
+    /** Last verified line while this watch is replaying the snapshot's tail. */
+    replayThroughLine?: number;
+  }>;
 }
 
 export interface CorrelatedEntry {
