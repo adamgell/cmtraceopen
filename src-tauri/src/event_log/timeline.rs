@@ -610,36 +610,6 @@ fn apply_event_occurrence(
     }
 }
 
-fn ordered_records(records: &[EvtxRecord]) -> Vec<(&EvtxRecord, TimelineOrigin)> {
-    let mut ordered: Vec<_> = records
-        .iter()
-        .map(|record| {
-            let mut origin = origin_of(record, 0);
-            compact_timeline_origin(&mut origin);
-            let timestamp = parsed_timestamp_epoch(record).unwrap_or(0);
-            let severity = severity_of(record.level);
-            (record, origin, timestamp, severity)
-        })
-        .collect();
-    // Stable two-pass sorting preserves the canonical `(timestamp, origin, message, severity)`
-    // ordering without caching a second owned copy of every message.
-    ordered.sort_by(|left, right| {
-        left.0
-            .message
-            .cmp(&right.0.message)
-            .then_with(|| left.3.cmp(&right.3))
-    });
-    ordered.sort_by(|left, right| {
-        left.2
-            .cmp(&right.2)
-            .then_with(|| origin_sort_cmp(&left.1, &right.1))
-    });
-    ordered
-        .into_iter()
-        .map(|(record, origin, _, _)| (record, origin))
-        .collect()
-}
-
 fn carries_meaningful_correlation_identity(origin: &TimelineOrigin) -> bool {
     match origin {
         TimelineOrigin::Log { .. } => false,
@@ -1001,9 +971,28 @@ impl TimelineBuilder {
                 .cmp(&right.sort_timestamp)
                 .then_with(|| origin_sort_cmp(left.origin(), right.origin()))
         });
-        let occurrences = event_occurrences(self.events.iter().map(PendingEvent::origin), 0);
         let mut placed = self.log_placed;
         let mut unplaced = self.log_unplaced;
+        let retained = placed
+            .iter()
+            .map(|item| &item.origin)
+            .chain(unplaced.iter().map(|item| &item.origin))
+            .filter(|origin| matches!(origin, TimelineOrigin::Event { .. }));
+        let retained_len = retained.clone().count();
+        let mut occurrences = event_occurrences(
+            retained.chain(self.events.iter().map(PendingEvent::origin)),
+            retained_len,
+        )
+        .into_iter();
+        for (origin, occurrence) in placed
+            .iter_mut()
+            .map(|item| &mut item.origin)
+            .chain(unplaced.iter_mut().map(|item| &mut item.origin))
+            .filter(|origin| matches!(origin, TimelineOrigin::Event { .. }))
+            .zip(&mut occurrences)
+        {
+            apply_event_occurrence(origin, occurrence, false);
+        }
 
         for (mut pending, occurrence) in self.events.into_iter().zip(occurrences) {
             apply_event_occurrence(pending.origin_mut(), occurrence, true);
@@ -1015,6 +1004,12 @@ impl TimelineBuilder {
 
         let mut timeline = merge(placed, unplaced);
         refresh_correlations(&mut timeline);
+        timeline.projection = cmtraceopen_parser::unified_timeline::TimelineProjection {
+            compacted_items: self.bounded_projection_item_count,
+            projected_messages: self.projected_message_count,
+            original_bytes: self.projected_message_original_bytes,
+            placeholder_bytes: self.projected_message_bytes,
+        };
         if self.bounded_projection_item_count > 0 {
             timeline.coverage_gaps.push(
                 cmtraceopen_parser::unified_timeline::TimelineCoverageGap {
@@ -1074,41 +1069,57 @@ pub fn build(entries: &[LogEntry], records: &[EvtxRecord]) -> UnifiedTimeline {
 
 /// Appends new log and event records while preserving existing placed and unplaced items.
 pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[EvtxRecord]) {
-    let mut placed = std::mem::take(&mut timeline.items);
-    let mut unplaced = std::mem::take(&mut timeline.unplaced);
+    let prior_counts = timeline.projection;
+    let displayed_bytes: usize = timeline.items.iter().map(|item| item.message.len()).sum();
+    let mut builder = TimelineBuilder {
+        retained_message_preview_bytes: displayed_bytes
+            .saturating_sub(prior_counts.placeholder_bytes)
+            .min(MAX_TIMELINE_MESSAGE_PREVIEW_BYTES),
+        bounded_projection_item_count: prior_counts.compacted_items,
+        projected_message_count: prior_counts.projected_messages,
+        projected_message_original_bytes: prior_counts.original_bytes,
+        projected_message_bytes: prior_counts.placeholder_bytes,
+        log_placed: std::mem::take(&mut timeline.items),
+        log_unplaced: std::mem::take(&mut timeline.unplaced),
+        ..TimelineBuilder::default()
+    };
     for entry in entries {
-        match from_log_entry(entry) {
-            Ok(item) => placed.push(item),
-            Err(item) => unplaced.push(*item),
+        builder.push_log_entry(entry);
+    }
+    for record in records {
+        builder.push_event_record(record);
+    }
+
+    let mut prior = std::mem::take(&mut timeline.coverage_gaps);
+    // Replace only gaps whose native counts are carried into this build.
+    for (source, count) in [
+        (
+            TIMELINE_ITEM_PROJECTION_SOURCE,
+            prior_counts.compacted_items,
+        ),
+        (
+            TIMELINE_MESSAGE_PROJECTION_SOURCE,
+            prior_counts.projected_messages,
+        ),
+    ] {
+        if count > 0 {
+            if let Some(index) = prior.iter().position(|gap| gap.source == source) {
+                prior.remove(index);
+            }
         }
     }
-    let ordered = ordered_records(records);
-    let mut occurrences = event_occurrences(
-        placed
-            .iter()
-            .map(|item| &item.origin)
-            .chain(unplaced.iter().map(|item| &item.origin))
-            .chain(ordered.iter().map(|(_, origin)| origin)),
-        placed.len() + unplaced.len(),
-    )
-    .into_iter();
-    for (origin, occurrence) in placed
-        .iter_mut()
-        .map(|item| &mut item.origin)
-        .chain(unplaced.iter_mut().map(|item| &mut item.origin))
-        .zip(&mut occurrences)
-    {
-        apply_event_occurrence(origin, occurrence, false);
-    }
-    for ((record, mut origin), occurrence) in ordered.into_iter().zip(occurrences) {
-        apply_event_occurrence(&mut origin, occurrence, true);
-        match from_event_with_origin(record, origin) {
-            Ok(item) => placed.push(item),
-            Err(item) => unplaced.push(*item),
-        }
-    }
-    *timeline = merge(placed, unplaced);
-    refresh_correlations(timeline);
+    *timeline = builder.finish();
+    timeline
+        .coverage_gaps
+        .extend(prior.into_iter().filter(|gap| {
+            matches!(
+                gap.source.as_str(),
+                TIMELINE_ITEM_PROJECTION_SOURCE
+                    | TIMELINE_MESSAGE_PROJECTION_SOURCE
+                    | "timeline-transport-projection"
+                    | "event-record-identity"
+            )
+        }));
 }
 
 #[cfg(test)]

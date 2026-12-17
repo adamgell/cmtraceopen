@@ -371,6 +371,19 @@ pub struct TimelineCorrelationEdge {
     pub coverage: TimelineCorrelationCoverage,
 }
 
+/// Native counters used to carry one preview budget across multiple appends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TimelineProjection {
+    /// Rows with bounded list-view fields.
+    pub compacted_items: usize,
+    /// Messages replaced by placeholders.
+    pub projected_messages: usize,
+    /// Original message bytes replaced.
+    pub original_bytes: usize,
+    /// Bytes occupied by placeholders, outside the retained preview budget.
+    pub placeholder_bytes: usize,
+}
+
 /// A merged timeline plus everything that could not be placed on it or assessed for correlation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -385,6 +398,9 @@ pub struct UnifiedTimeline {
     /// Missing/unsupported identity coverage that prevents a stronger conclusion.
     #[serde(default)]
     pub coverage_gaps: Vec<TimelineCoverageGap>,
+    /// Restored gaps without native counters remain independent of new projections.
+    #[serde(skip)]
+    pub projection: TimelineProjection,
 }
 
 impl UnifiedTimeline {
@@ -1502,9 +1518,10 @@ pub fn correlate_origins_with_omissions<'a>(
 
     // Index retained rows only. Native digests remain authoritative when both exist.
     #[derive(Default)]
-    struct Retained {
-        native: bool,
-        original: bool,
+    struct Retained<'a> {
+        native_digest: Option<&'a [u8; 32]>,
+        multiple_digests: bool,
+        original: Option<&'a TimelineOrigin>,
         copy: bool,
     }
     let mut digests = HashMap::new();
@@ -1514,21 +1531,33 @@ pub fn correlate_origins_with_omissions<'a>(
     for origin in origins {
         if let Some((key, digest, is_copy)) = event(origin) {
             let group = retained.entry(key).or_default();
-            group.native |= digest.is_some();
-            group.original |= !is_copy;
+            if !is_copy {
+                group.original = Some(origin);
+            }
             group.copy |= is_copy && digest.is_some();
             if let Some(digest) = digest {
+                group.multiple_digests |= group
+                    .native_digest
+                    .replace(digest)
+                    .is_some_and(|previous| previous != digest);
                 let slot = *digests.entry(digest).or_insert(selected.len());
                 if let Some(current) = selected.get_mut(slot) {
-                    if !is_copy
-                        && matches!(
-                            current,
-                            TimelineOrigin::Event {
-                                duplicate_of: Some(_),
-                                ..
-                            }
-                        )
-                    {
+                    // The same digest may appear before and after record-number reuse
+                    // was discovered. Preserve that evidence in either snapshot order.
+                    let priority = |row: &TimelineOrigin| match row {
+                        TimelineOrigin::Event {
+                            identity_conflicts,
+                            duplicate_of,
+                            ..
+                        } => (
+                            identity_conflicts
+                                .iter()
+                                .any(|name| name == REUSED_EVENT_RECORD_ID),
+                            duplicate_of.is_none(),
+                        ),
+                        _ => unreachable!("only events have native digests"),
+                    };
+                    if priority(origin) > priority(current) {
                         *current = origin;
                     }
                     continue;
@@ -1540,14 +1569,23 @@ pub fn correlate_origins_with_omissions<'a>(
         selected.push(origin);
     }
     let mut origins = selected;
-    origins.retain(|&origin| {
-        let Some((key, None, is_copy)) = event(origin) else {
+    origins.retain_mut(|origin| {
+        let Some((key, digest, is_copy)) = event(origin) else {
             return true;
         };
         let Some(group) = retained.get_mut(&key) else {
             return true;
         };
-        if group.copy || (is_copy && group.original) {
+        if digest.is_some() {
+            // Only an unambiguous native copy can stand in for a restored original.
+            if is_copy && !group.multiple_digests {
+                if let Some(original) = group.original {
+                    *origin = original;
+                }
+            }
+            return true;
+        }
+        if group.copy || (is_copy && group.original.is_some()) {
             return false;
         }
         group.copy |= is_copy;
@@ -1563,7 +1601,7 @@ pub fn correlate_origins_with_omissions<'a>(
         let Some(group) = retained.get(&key) else {
             return true;
         };
-        if digest.is_some() && group.native {
+        if digest.is_some() && group.native_digest.is_some() {
             return true;
         }
         !is_copy && !group.copy && !public_events.contains(origin)
@@ -2007,6 +2045,7 @@ pub fn merge(
         unplaced,
         edges: Vec::new(),
         coverage_gaps: Vec::new(),
+        projection: TimelineProjection::default(),
     }
 }
 

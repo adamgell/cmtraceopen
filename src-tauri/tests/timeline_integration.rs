@@ -214,7 +214,7 @@ fn duplicate_event_rows_do_not_corroborate_themselves() {
 #[cfg(feature = "event-log")]
 #[test]
 fn event_observation_is_independent_of_preview_budget() {
-    use app_lib::event_log::timeline::build;
+    use app_lib::event_log::timeline::{append, build};
 
     let first = activity_event();
     let mut filler = first.clone();
@@ -225,18 +225,33 @@ fn event_observation_is_independent_of_preview_budget() {
     for index in 0..8192 {
         filler.event_record_id = 2_000 + index;
         if index == 8191 {
-            filler.message.truncate(8 * 1024 - first.message.len());
+            filler.message.truncate(8 * 1024 - first.message.len() - 1);
         }
         records.push(filler.clone());
     }
     records.extend([first.clone(), first]);
-    let timeline = build(&[], &records);
+    let mut timeline = build(&[], &records);
     assert_eq!(timeline.items.len(), records.len());
     let pair = &timeline.items[..2];
     assert!(pair.iter().all(|row| row.timestamp_ms == 1_000));
     assert!(pair.iter().any(|row| row.message == "first"));
     assert!(pair.iter().any(|row| row.message.contains("digest=")));
-    assert!(timeline.edges.is_empty(), "{:?}", timeline.edges);
+
+    // A projected placeholder must not consume the final byte of preview budget.
+    filler.message = "y".into();
+    filler.event_record_id = 12_000;
+    append(&mut timeline, &[], &[filler]);
+    assert!(timeline.items.iter().any(|row| row.message == "y"));
+    let mut gaps = timeline
+        .coverage_gaps
+        .iter()
+        .filter(|gap| gap.source == "timeline-message-projection");
+    assert!(gaps
+        .next()
+        .unwrap()
+        .reason
+        .contains("67108864 preview bytes"));
+    assert!(gaps.next().is_none());
 }
 
 #[cfg(feature = "event-log")]
@@ -415,14 +430,45 @@ mod native_observation_identity {
     fn native_copy_order_preserves_the_selected_original_endpoint() {
         use cmtraceopen_parser::unified_timeline::correlate_origins;
 
-        let (native, _) = original_copy_and_peer();
-        let original = &native.items[0].origin;
+        let (native, restored) = original_copy_and_peer();
         let copy = &native.items[1].origin;
         let peer = &native.items[2].origin;
+        for original in [&native.items[0].origin, &restored.items[0].origin] {
+            let expected = correlate_origins([original, peer]);
+            assert_eq!(expected.0.len(), 1);
+            for rows in [[original, copy, peer], [copy, original, peer]] {
+                assert_eq!(correlate_origins(rows), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn native_copy_order_preserves_reuse_discovered_after_append() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_origins, has_reused_event_record_numbers,
+        };
+
+        let (before, _) = original_copy_and_peer();
+        let mut after = before.clone();
+        let mut later = activity_event();
+        later.timestamp_epoch = 3_000;
+        append(&mut after, &[], &[later]);
+        let restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&after).unwrap()).unwrap();
+
+        let old_copy = &before.items[1].origin;
+        let new_copy = &after.items[1].origin;
+        let original = &restored.items[0].origin;
+        let peer = &after.items[2].origin;
+        assert_eq!(origin_id(old_copy), origin_id(new_copy));
+        assert!(!has_reused_event_record_numbers([old_copy]));
+        assert!(has_reused_event_record_numbers([new_copy]));
         let expected = correlate_origins([original, peer]);
         assert_eq!(expected.0.len(), 1);
-        for rows in [[original, copy, peer], [copy, original, peer]] {
-            assert_eq!(correlate_origins(rows), expected);
+        assert!(expected.1.contains(&event_record_reuse_gap()));
+        for copies in [[new_copy, old_copy], [old_copy, new_copy]] {
+            let result = correlate_origins(copies.into_iter().chain([original, peer]));
+            assert_eq!(result, expected);
         }
     }
 
@@ -573,6 +619,14 @@ mod native_observation_identity {
         for timeline in both(&[row.clone(), row]) {
             assert_eq!(timeline.items.len(), 2);
             assert!(timeline.edges.is_empty());
+            assert!(
+                timeline.coverage_gaps.iter().any(|gap| {
+                    gap.source == "timeline-item-projection"
+                        && gap.reason.contains("2 timeline items")
+                }),
+                "{:?}",
+                timeline.coverage_gaps
+            );
             let restored: UnifiedTimeline =
                 serde_json::from_str(&serde_json::to_string(&timeline).unwrap()).unwrap();
             let (edges, _) = correlate_timeline(&restored.items, &restored.unplaced);
