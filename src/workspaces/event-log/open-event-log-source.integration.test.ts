@@ -16,6 +16,9 @@ vi.mock("../../lib/commands", async (importOriginal) => ({
   clearEventLogChannel,
   expandEventLogSources,
 }));
+vi.mock("../../stores/ui-store", () => ({
+  useUiStore: { getState: () => ({ ensureWorkspaceVisible: vi.fn() }) },
+}));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 const listeners = vi.hoisted(
   () => new Map<string, (event: { payload: unknown }) => void>(),
@@ -423,6 +426,47 @@ describe("source-open integration", () => {
     expect(useEvtxStore.getState().loadError).toBe(
       "Enter a valid remote computer name.",
     );
+  });
+
+  it("does not republish a folder error over the query its subscriber started", async () => {
+    const { eventLogWorkspace } = await import("./index");
+    const complete = listeners.get("evtx-record-stream-complete");
+    if (!complete) throw new Error("Missing live query completion listener");
+    const channel = "Application";
+    const info = { name: channel, eventCount: 0, sourceType: "live" as const };
+    const reply = deferred<EvtxParseResult>();
+    const error = new Error("expansion unavailable");
+    useEvtxStore.setState({ sourceMode: "live", channels: [info] });
+    invoke.mockReturnValueOnce(reply.promise);
+    expandEventLogSources.mockRejectedValueOnce(error);
+    let query!: Promise<void>;
+    const unsubscribe = useEvtxStore.subscribe((state) => {
+      if (state.loadError !== error.message) return;
+      unsubscribe();
+      query = state.queryChannels([channel]);
+    });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(eventLogWorkspace.onOpenSource!(
+        { kind: "folder", path: "/logs/unavailable" }, "drag-drop.path-open",
+      )).rejects.toBe(error);
+    } finally {
+      unsubscribe();
+      log.mockRestore();
+    }
+    const pending = useEvtxStore.getState();
+    expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({ channels: [channel] }));
+    const { requestId } = invoke.mock.calls.find(([name]) => name === "evtx_query_channels")![1];
+    complete({ payload: { channel, requestId, sequenceCount: 0, totalRecords: 0 } });
+    reply.resolve({ records: [], channels: [info], totalRecords: 0, parseErrors: 0, errorMessages: [] });
+    await query;
+
+    expect(pending.isLoading).toBe(true);
+    expect(pending.loadError).toBeNull();
+    const settled = useEvtxStore.getState();
+    expect(settled.isLoading).toBe(false);
+    expect(settled.loadError).toBeNull();
+    expect(settled.loadedChannels).toEqual(new Set([channel]));
   });
 
   it.each(["ordinary", "automatic"] as const)("keeps an %s streamed query loading after a folder expansion fails", async (mode) => {

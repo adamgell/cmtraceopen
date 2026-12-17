@@ -1839,10 +1839,15 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (state.sourceMode !== "live" || isEventLogSourceClearing(state)) return [];
     const channels = [...state.loadedChannels];
     if (channels.length === 0) return [];
+    const sourceRequestId = activeRequestId;
+    const generation = tailGeneration;
     tailStopGapOwners.clear();
     set({ tailCoverageGaps: [] });
+    // Store subscribers can synchronously clear this source or start a newer request.
+    if (!isCurrentRequest(sourceRequestId) || generation !== tailGeneration || isEventLogSourceClearing(get())) {
+      return [];
+    }
 
-    const sourceRequestId = activeRequestId;
     const filterSnapshot = snapshotFilterInputs(
       state.timeWindow,
       state.filterEventIds,

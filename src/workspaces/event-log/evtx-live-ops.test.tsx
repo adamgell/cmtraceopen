@@ -286,6 +286,37 @@ describe("event-log live operations", () => {
     expect(after.tailRequestId).toBeNull();
   });
 
+  it("does not register a watch when a Start subscriber clears the only channel", async () => {
+    const channel = "Application";
+    const pending = deferred<{ channel: string; result: { status: "cleared" } }>();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
+      name === "evtx_clear_channel" ? pending.promise : defaultInvoke(name, args)
+    );
+    useEvtxStore.setState({ loadedChannels: new Set([channel]), records: [tailRecord(11)] });
+    const state = useEvtxStore.getState();
+    let clear!: ReturnType<typeof state.clearChannel>;
+    const unsubscribe = useEvtxStore.subscribe(() => {
+      unsubscribe();
+      clear = state.clearChannel(channel, true);
+    });
+    const starting = state.startLiveTail();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "evtx_clear_channel", expect.objectContaining({ channel }),
+    ));
+    pending.resolve({ channel, result: { status: "cleared" } });
+    const [result] = await Promise.all([clear, starting]);
+    const after = useEvtxStore.getState();
+    await after.stopLiveTail();
+
+    expect(result).toEqual({ status: "cleared" });
+    expect(after.records).toEqual([]);
+    expect(after.loadedChannels.size).toBe(0);
+    expect(after.tailRequestId).toBeNull();
+    expect(after.tailChannels.size).toBe(0);
+    expect(invoke).not.toHaveBeenCalledWith("evtx_start_tail", expect.objectContaining({ channel }));
+  });
+
   it("does not start an invisible watch while the only loaded channel is being cleared", async () => {
     const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
     const defaultInvoke = invoke.getMockImplementation()!;

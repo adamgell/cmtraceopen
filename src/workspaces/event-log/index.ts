@@ -28,8 +28,10 @@ export const eventLogWorkspace: WorkspaceDefinition = {
   onOpenSource: async (source, trigger) => {
     useUiStore.getState().ensureWorkspaceVisible("event-log", trigger);
     // Lazy: evtx-store registers Tauri event listeners at module load.
+    let sourceModuleLoaded = false;
     try {
       const { openEventLogSource } = await import("./open-event-log-source");
+      sourceModuleLoaded = true;
       await openEventLogSource(source);
     } catch (error) {
       console.error("[event-log] failed to open source", {
@@ -37,13 +39,17 @@ export const eventLogWorkspace: WorkspaceDefinition = {
         trigger,
         error,
       });
-      try {
-        const { useEvtxStore } = await import("./evtx-store");
-        useEvtxStore.getState().setLoadError(
-          error instanceof Error ? error.message : String(error),
-        );
-      } catch (storeError) {
-        console.error("[event-log] failed to record load error", storeError);
+      // The opener publishes failures while it still owns the source. Publishing
+      // them again here can overwrite a query started by an error subscriber.
+      if (!sourceModuleLoaded) {
+        try {
+          const { useEvtxStore } = await import("./evtx-store");
+          useEvtxStore.getState().setLoadError(
+            error instanceof Error ? error.message : String(error),
+          );
+        } catch (storeError) {
+          console.error("[event-log] failed to record load error", storeError);
+        }
       }
       if (trigger === "drag-drop.path-open") {
         throw error;
