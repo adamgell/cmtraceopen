@@ -926,7 +926,7 @@ describe("event-log live operations", () => {
     }
   );
 
-  it.each(["partial Stop", "Clear"])(
+  it.each(["partial Stop", "Clear", "Clear before sibling delivery"])(
     "does not restore a retired channel when collective Start finishes after %s",
     async (operation) => {
       useEvtxStore.setState({ loadedChannels: new Set(["Application", "System", "Setup"]) });
@@ -954,6 +954,7 @@ describe("event-log live operations", () => {
       const requestId = await setupStarted.promise;
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       for (const [channel, mode] of [["Application", "subscription"], ["System", "polling"]] as const) {
+        if (operation === "Clear before sibling delivery" && channel === "System") continue;
         emit({ payload: { requestId, channel, sequence: 0, mode, records: [], coverageGaps: [] } });
       }
       if (operation === "partial Stop") {
@@ -961,7 +962,9 @@ describe("event-log live operations", () => {
       } else {
         expect(await useEvtxStore.getState().clearChannel("Application", true)).toEqual({ status: "cleared" });
       }
-      expect(useEvtxStore.getState().tailChannels).toEqual(new Set(["System"]));
+      if (operation !== "Clear before sibling delivery") {
+        expect(useEvtxStore.getState().tailChannels).toEqual(new Set(["System"]));
+      }
       setupReply.resolve({
         requestId, channel: "Setup", mode: "unsupported", active: false, nextSequence: 0,
         coverageGaps: [{ source: "Setup", kind: "accessDenied", unreadChannel: "Setup", reason: "Access denied" }],

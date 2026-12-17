@@ -2285,12 +2285,11 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             activeTailSourceRequestId === sourceRequestId);
       if (canMutateCurrentTail && "result" in completion && completion.result.status === "cleared") {
         discardRetiringTailCoverage(new Set([channel]));
-        const remainingTailChannels = new Set(
-          [...currentAfterClear.tailChannels].filter((name) => name !== channel)
-        );
+        // A registered sibling need not have emitted its first batch yet.
+        const hasSiblingWatch = activeTailOwners.size > 0;
         if (
           wasTailing &&
-          remainingTailChannels.size === 0 &&
+          !hasSiblingWatch &&
           activeTailRequestId === requestId &&
           activeTailSourceRequestId === sourceRequestId
         ) {
@@ -2317,7 +2316,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             ),
             tailCoverageGaps: current.tailCoverageGaps.filter((gap) => !matchesLiveCoverageSource(gap, clearedTailSource)),
             tailMode: tailChannels.size > 0 ? aggregateTailMode([...activeTailModes.values()]) : null,
-            tailRequestId: tailChannels.size > 0 ? current.tailRequestId : null,
+            tailRequestId: tailChannels.size > 0 || hasSiblingWatch ? current.tailRequestId : null,
             tailChannels,
           };
         });
