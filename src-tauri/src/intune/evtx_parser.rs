@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use cmtraceopen_parser::diagnosis::error_code_search_text;
 use cmtraceopen_parser::error_db::lookup::contains_code_token;
 use evtx::EvtxParser;
 use quick_xml::events::{BytesDecl, BytesRef, BytesStart, Event};
@@ -1407,6 +1408,16 @@ fn correlate_by_time_window_channel(
     }
 }
 
+fn matches_error_code(message: &str, lower_codes: &[String]) -> bool {
+    let matches = |text: &str| {
+        lower_codes
+            .iter()
+            .any(|code| contains_code_token(text, code))
+    };
+    // Most entries have no candidate. Scan identity fields only on a whole-token hit.
+    matches(&message.to_ascii_lowercase()) && matches(&error_code_search_text(message))
+}
+
 /// Strategy 2: For each IME event with an error code, find event log entries
 /// whose message contains that error code.
 fn correlate_by_error_code(
@@ -1425,7 +1436,7 @@ fn correlate_by_error_code(
         let ime_ndt = parse_timestamp_loose(&ime_ts);
 
         for entry in entries {
-            if !contains_code_token(&entry.message.to_ascii_lowercase(), &error_code) {
+            if !matches_error_code(&entry.message, std::slice::from_ref(&error_code)) {
                 continue;
             }
 
@@ -1544,11 +1555,7 @@ fn correlate_diagnostics(
                 continue;
             }
 
-            let lower_msg = entry.message.to_ascii_lowercase();
-            let has_match = lower_codes
-                .iter()
-                .any(|code| contains_code_token(&lower_msg, code));
-            if !has_match {
+            if !matches_error_code(&entry.message, &lower_codes) {
                 continue;
             }
 

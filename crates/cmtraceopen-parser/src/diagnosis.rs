@@ -599,11 +599,11 @@ fn utf16_slice(value: &str, start: usize, end: usize) -> Option<(usize, &str)> {
 }
 fn has_error_context(message: &str, start: usize, end: usize) -> bool {
     let context_start = message[..start]
-        .rfind(['.', ';', '\n'])
+        .rfind(['.', ';', '\r', '\n'])
         .map(|index| index + 1)
         .unwrap_or(0);
     let context_end = message[end..]
-        .find(['.', ';', '\n'])
+        .find(['.', ';', '\r', '\n'])
         .map(|index| end + index)
         .unwrap_or(message.len());
     let context = message
@@ -626,14 +626,34 @@ fn blank_identity_ranges<'a>(message: &'a str, identifiers: &[Vec<Range<usize>>]
     Cow::Owned(String::from_utf8(bytes).expect("identifier ranges are complete UTF-8 spans"))
 }
 
-/// Enrich every plausible error token in a message. Known spans are consulted first through the
-/// shared detector; the wider token scan then keeps unknown and malformed forms lossless too.
-pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
+fn error_exclusion_ranges(message: &str) -> [Vec<Range<usize>>; 3] {
+    static SOURCE_PORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?imR)^[ \t]*Source[ \t]+Port[ \t]*:[ \t]*([0-9]+)\b")
+            .expect("rendered source port regex")
+    });
     let guids = guid_re()
         .find_iter(message)
         .map(|matched| matched.range())
-        .collect::<Vec<_>>();
-    let identifiers = [guids, correlation_id_ranges(message)];
+        .collect();
+    let ports = SOURCE_PORT
+        .captures_iter(message)
+        .map(|caps| caps.get(1).expect("port digits").range())
+        .collect();
+    [guids, correlation_id_ranges(message), ports]
+}
+
+/// Prepare an event message for whole-token matching against known error codes.
+/// Blank only excluded spans so another occurrence of the same code remains searchable.
+pub fn error_code_search_text(message: &str) -> String {
+    let mut text = blank_identity_ranges(message, &error_exclusion_ranges(message)).into_owned();
+    text.make_ascii_lowercase();
+    text
+}
+
+/// Enrich every plausible error token in a message. Known spans are consulted first through the
+/// shared detector; the wider token scan then keeps unknown and malformed forms lossless too.
+pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
+    let identifiers = error_exclusion_ranges(message);
     let overlaps_identifier = |start, end| {
         identifiers.iter().any(|ranges| {
             let index = ranges.partition_point(|range| range.end <= start);

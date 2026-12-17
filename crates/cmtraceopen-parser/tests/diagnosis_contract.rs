@@ -432,6 +432,33 @@ fn fallback_details_exclude_a_dotted_activity_id_from_error_tokens() {
 }
 
 #[test]
+fn rendered_failure_context_stops_at_the_source_port_line_boundary() {
+    for end in ["\r", "\n", "\r\n"] {
+        for message in [
+            format!("Failure Reason:\t-{end}Source Port:\t12345"),
+            format!("Source Port:\t12345{end}Failure Reason:\t-"),
+        ] {
+            assert!(enrich_error_tokens(&message).is_empty(), "{message:?}");
+            let event = adapt_event_entry(event_entry(&message));
+            assert!(event.error_tokens.is_empty(), "{message:?}");
+        }
+    }
+}
+
+#[test]
+fn session_identity_cannot_supply_a_standalone_event_error() {
+    let identity = "SessionId=0x80070005";
+    assert!(enrich_error_tokens(identity).is_empty());
+    let event = adapt_event_entry(event_entry(identity));
+    assert!(event.error_tokens.is_empty());
+
+    let message = format!("{identity}\rHRESULT 0x80070490");
+    let event = adapt_event_entry(event_entry(&message));
+    let raw: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+    assert_eq!(raw, ["0x80070490"]);
+}
+
+#[test]
 fn bare_numeric_tokens_require_local_error_context() {
     let tokens =
         enrich_error_tokens("No error was reported. Policy version 20260818 applied deadbeef");
