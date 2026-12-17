@@ -1,0 +1,255 @@
+use super::*;
+use crate::commands::parsing::TailPayload;
+use std::fs;
+
+const INVENTORY: &str =
+    include_str!("../../../tests/corpus/intune_device_inventory/clean/InventoryAdaptor.log_");
+
+#[test]
+fn stale_seed_company_portal_reset_waits_for_idle() {
+    assert_stale_seed_reset(false);
+}
+
+#[test]
+fn stale_seed_company_portal_reset_waits_for_next_header() {
+    assert_stale_seed_reset(true);
+}
+
+fn assert_stale_seed_reset(next_header: bool) {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Log_1.log");
+    let header = concat!(
+        "2024-11-15T16:50:07.2850341Z  INFO  Event  None  0  ",
+        "1487dc30-3bb0-46bf-98ee-76771bd9953e  12-0-0  [Sync] started\n"
+    );
+    fs::write(&path, header).unwrap();
+    let old = fs::File::open(&path).unwrap();
+    let seed = file_identity(&old, &old.metadata().unwrap()).unwrap();
+    drop(old);
+    fs::rename(&path, path.with_extension("lo_")).unwrap();
+    let last = header.replace("started", "finished");
+    fs::write(&path, format!("{header}{last}")).unwrap();
+    let mut reader = TailReader::new(
+        path.clone(),
+        header.len() as u64,
+        ResolvedParser::company_portal(),
+        1,
+        2,
+    );
+    reader.seed_file_identity(Some(seed));
+    let mut emitted = Vec::new();
+    emit_read_tail_batches(&mut reader, |batch, id| emitted.push((batch, id)));
+    assert!(emitted.is_empty(), "the second record is still held");
+
+    if next_header {
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(file, "first continuation\n{header}").unwrap();
+        reader.pending_logical_record.as_mut().unwrap().last_updated = Instant::now();
+    } else {
+        reader.pending_logical_record.as_mut().unwrap().last_updated =
+            Instant::now() - LOGICAL_RECORD_DEBOUNCE;
+    }
+    emit_read_tail_batches(&mut reader, |batch, id| emitted.push((batch, id)));
+    let [(reset, first_id)] = emitted.as_slice() else {
+        panic!("expected one complete reset");
+    };
+    assert!(reset.reset);
+    assert_eq!(reset.replaced_identity, Some(seed));
+    assert_eq!(reset.source_identity, reader.file_identity);
+    assert_eq!(*first_id, 1);
+    assert_eq!(reset.entries.len(), 2);
+    assert_eq!(reset.entries[0].message, "[Sync] started");
+    assert_eq!(reset.entries[1].line_number, 2);
+    if next_header {
+        assert_eq!(
+            reset.entries[1].message,
+            "[Sync] finished\nfirst continuation"
+        );
+        assert_eq!(reset.observed_through_line, Some(3));
+    } else {
+        assert_eq!(reset.entries[1].message, "[Sync] finished");
+        assert_eq!(reset.observed_through_line, Some(2));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn stale_seed_company_portal_retries_verified_rollover_after_repair() {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Log_1.log");
+    let identity = || {
+        let file = fs::File::open(&path).unwrap();
+        file_identity(&file, &file.metadata().unwrap()).unwrap()
+    };
+    let header = concat!(
+        "2024-11-15T16:50:07.2850341Z  INFO  Event  None  0  ",
+        "1487dc30-3bb0-46bf-98ee-76771bd9953e  12-0-0  [Sync] started\n"
+    );
+    fs::write(&path, header).unwrap();
+    let seed = identity();
+    fs::rename(&path, temp.path().join("seed.lo_")).unwrap();
+    let last = header.replace("started", "finished");
+    fs::write(&path, format!("{header}{last}")).unwrap();
+    let previous = identity();
+    let mut reader = TailReader::new(
+        path.clone(),
+        header.len() as u64,
+        ResolvedParser::company_portal(),
+        1,
+        2,
+    );
+    reader.seed_file_identity(Some(seed));
+    let mut emitted = Vec::new();
+    emit_read_tail_batches(&mut reader, |batch, id| emitted.push((batch, id)));
+    assert!(emitted.is_empty());
+    assert!(reader.deferred_reset.is_some());
+
+    // Only the verified retired handle can complete the record with this unread line.
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "first continuation").unwrap();
+    drop(file);
+    fs::rename(&path, path.with_extension("lo_")).unwrap();
+    let repaired = header.replace("started", "repaired").repeat(2);
+    let mut corrupt = repaired.as_bytes().to_vec();
+    corrupt.push(0xff);
+    fs::write(&path, corrupt).unwrap();
+    let replacement = identity();
+    assert_ne!(previous, replacement);
+
+    // A failed read must not consume the old generation or publish a partial reset.
+    for _ in 0..2 {
+        emit_read_tail_batches(&mut reader, |batch, id| emitted.push((batch, id)));
+        assert!(emitted.is_empty());
+        assert_eq!(reader.file_identity, Some(previous));
+    }
+    fs::write(&path, repaired).unwrap();
+    assert_eq!(identity(), replacement);
+    emit_read_tail_batches(&mut reader, |batch, id| emitted.push((batch, id)));
+    let [(middle, middle_id), (current, current_id)] = emitted.as_slice() else {
+        panic!("expected the completed retired generation followed by the repaired reset");
+    };
+    assert!(middle.reset);
+    assert_eq!(middle.replaced_identity, Some(seed));
+    assert_eq!(middle.source_identity, Some(previous));
+    assert_eq!(*middle_id, 1);
+    assert_eq!(middle.entries.len(), 2);
+    assert_eq!(middle.entries[0].message, "[Sync] started");
+    assert_eq!(
+        middle.entries[1].message,
+        "[Sync] finished\nfirst continuation"
+    );
+    assert_eq!(middle.observed_through_line, Some(3));
+    assert!(current.reset);
+    assert_eq!(current.replaced_identity, Some(previous));
+    assert_eq!(current.source_identity, Some(replacement));
+    assert_eq!(*current_id, 3);
+    assert_eq!(current.entries.len(), 1);
+    assert_eq!(current.entries[0].message, "[Sync] repaired");
+    assert_eq!(current.entries[0].line_number, 1);
+    let archived = current.retired_source.as_ref().unwrap().open().unwrap();
+    assert_eq!(
+        file_identity(&archived, &archived.metadata().unwrap()),
+        Some(previous)
+    );
+    if let Some(retired) = &current.retired_final_batch {
+        assert!(retired.batch.entries.is_empty());
+    }
+}
+
+#[test]
+fn truncation_retry_keeps_retired_rows_out_of_current_reset_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("InventoryAdaptor.log_");
+    let old = INVENTORY
+        .replace("Completed action", "Old completed action")
+        .repeat(3);
+    fs::write(&path, &old).unwrap();
+    let selection =
+        ResolvedParser::intune_device_inventory(DeviceInventoryLogDialect::InventoryAdaptor);
+    let mut reader = TailReader::new(path.clone(), 0, selection.clone(), 0, 1);
+    let initial = reader.read_new_entries().unwrap();
+    let last_published_id = initial.entries.last().unwrap().id;
+    assert!(reader.pending_logical_record.is_some());
+
+    fs::write(&path, [0xff]).unwrap();
+    assert!(reader.read_new_entries().is_err());
+    // Regrow the same file beyond the old byte position without adding physical lines.
+    let repaired = INVENTORY
+        .replace("Adapter result:", "New adapter result:")
+        .replace("value", &"value".repeat(old.len()))
+        .repeat(2);
+    assert!(repaired.len() > old.len());
+    fs::write(&path, repaired).unwrap();
+
+    let clean = TailReader::new(path, 0, selection, 0, 1)
+        .read_new_entries()
+        .unwrap();
+    assert!(clean.entries[0].message.starts_with("New adapter result:"));
+    assert!(clean.observed_through_line.unwrap() < old.lines().count() as u32);
+    let mut emitted = Vec::new();
+    emit_read_tail_batches(&mut reader, |batch, first_id| {
+        emitted.push((batch, first_id))
+    });
+    let [(retired, retired_first_id), (reset, replacement_first_id)] = emitted.as_slice() else {
+        panic!("expected a retired append followed by the replacement reset");
+    };
+    assert!(!retired.reset);
+    assert_eq!(*retired_first_id, 0);
+    assert_eq!(
+        retired.entries[0].id - retired_first_id,
+        last_published_id + 1
+    );
+    assert!(reset.reset);
+    let lines = |batch: &TailBatch| {
+        batch
+            .entries
+            .iter()
+            .map(|entry| entry.line_number)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (reset.observed_through_line, lines(reset)),
+        (clean.observed_through_line, lines(&clean)),
+        "the reset must carry only replacement rows and physical coverage"
+    );
+    assert!(reset.entries[0].message.starts_with("New adapter result:"));
+    assert!(reset.amendments.is_empty());
+    assert_eq!(reset.parse_errors, clean.parse_errors);
+    assert_eq!(reset.entries[0].id, last_published_id + 2);
+    let ordinals = reset
+        .entries
+        .iter()
+        .map(|entry| entry.id - replacement_first_id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ordinals,
+        clean
+            .entries
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>()
+    );
+
+    let wire = emitted
+        .into_iter()
+        .map(|(batch, first_id)| {
+            serde_json::to_value(TailPayload::ordinary(
+                "InventoryAdaptor.log_".into(),
+                1,
+                batch,
+                first_id,
+            ))
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        wire[0]["entries"][0]["sourceRecordId"],
+        last_published_id + 1
+    );
+    assert_eq!(wire[1]["entries"][0]["sourceRecordId"], 0);
+    assert_eq!(wire[1]["entries"][0]["id"], last_published_id + 2);
+}

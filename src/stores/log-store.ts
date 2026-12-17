@@ -5,6 +5,8 @@ import type {
   FirewallControlToken,
   ParseResult,
   TailPayload,
+  RetiredLogSource,
+  RetiredTailFinalBatch,
   AggregateSourceFile,
   EvidenceBundleMetadata,
   FolderEntry,
@@ -29,7 +31,11 @@ import {
   type CorrelatedEntry,
   assignFileColors,
   buildMergeCacheKey,
+  countEntriesByFile,
+  entryEndLine,
+  maxEntryEndLine,
   mergeEntries,
+  replaceFileInMerge,
   filterByVisibility,
   findCorrelatedEntries,
 } from "../lib/merge-entries";
@@ -40,6 +46,7 @@ import {
   type DiffSource,
   classifyEntries,
   filterByTimeRange,
+  getDiffDisplayEntries,
 } from "../lib/diff-entries";
 
 export type { MergedTabState, CorrelatedEntry };
@@ -127,6 +134,8 @@ function canApplyTailAmendment(
   );
 }
 
+type ReplayAmendment = TailEntryAmendment & Pick<LogEntry, "severity">;
+
 function applyTailAmendment(
   entry: LogEntry,
   amendment: TailEntryAmendment,
@@ -139,6 +148,42 @@ function applyTailAmendment(
       ...amendment.errorCodeSpans,
     ],
   };
+}
+
+function mergedTailAmendment(
+  entries: readonly LogEntry[],
+  filePath: string,
+  amendment: TailEntryAmendment,
+) {
+  const index = entries.findIndex((entry) =>
+    entry.filePath === filePath && !entry.retiredSource &&
+    entry.lineNumber === amendment.entryLineNumber,
+  );
+  if (index < 0) return null;
+  const entry = entries[index];
+  const start = amendment.messageUtf16Start;
+  const end = entry.message.length;
+  let fresh = amendment;
+  if (start < end) {
+    // A restarted reader can send old and new lines in one amendment.
+    // Verify the original boundary and the complete replayed text before trimming.
+    if (
+      entry.message[start] !== "\n" ||
+      !amendment.messageSuffix.startsWith(entry.message.slice(start)) ||
+      !canApplyTailAmendment({ ...entry, message: entry.message.slice(0, start) }, amendment)
+    ) return null;
+
+    fresh = {
+      ...amendment,
+      continuationStartLine: entry.lineNumber + entry.message.split("\n").length,
+      messageUtf16Start: end,
+      messageSuffix: amendment.messageSuffix.slice(end - start),
+      // Absolute spans crossing the join stay here so the strict check rejects them.
+      errorCodeSpans: amendment.errorCodeSpans.filter((span) => span.end > end),
+    };
+  }
+  if (!canApplyTailAmendment(entry, fresh)) return null;
+  return { index, amendedEntry: applyTailAmendment(entry, fresh) };
 }
 
 const LAST_SORT_ORDER = Number.MAX_SAFE_INTEGER;
@@ -200,7 +245,7 @@ function getSearchableText(entry: LogEntry, columns: ColumnId[]): string {
  * Scan all entries and return ordered array of matching entry IDs.
  */
 function computeFindMatches(
-  entries: LogEntry[],
+  entries: readonly LogEntry[],
   query: string,
   caseSensitive: boolean,
   useRegex: boolean,
@@ -507,6 +552,32 @@ function buildAggregateFileOrder(files: AggregateSourceFile[]): Record<string, n
   return Object.fromEntries(files.map((file, index) => [file.filePath, index]));
 }
 
+/** Compare native row contents independently of merged display coordinates. */
+function sourceRowContent(entry: LogEntry): string {
+  const { id: _id, mergeTimestamp: _mergeTimestamp, errorCodeSpans = [], ...source } = entry;
+  return JSON.stringify([source, errorCodeSpans]);
+}
+
+/** A merged tab state with one source's replay cursor moved to `line`. */
+function withTailCursor(merged: MergedTabState, filePath: string, line: number): MergedTabState {
+  return { ...merged, tailCursors: { ...merged.tailCursors, [filePath]: line } };
+}
+
+/** State fields to publish after a merged tab's timeline changes. */
+function withMergedEntries(
+  merged: MergedTabState,
+  mergedEntries: LogEntry[],
+): Pick<LogState, "mergedTabState" | "entries"> {
+  return {
+    mergedTabState: {
+      ...merged,
+      mergedEntries,
+      cacheKey: buildMergeCacheKey(merged.sourceFilePaths, countEntriesByFile(mergedEntries)),
+    },
+    entries: filterByVisibility(mergedEntries, merged.fileVisibility),
+  };
+}
+
 function compareMergedLogEntries(
   left: LogEntry,
   right: LogEntry,
@@ -635,7 +706,7 @@ interface LogState {
   selectedSourceFilePath: string | null;
   /** Included files when the active source is loaded as an aggregate folder stream. */
   aggregateFiles: AggregateSourceFile[];
-  /** Changes only when an aggregate source is explicitly loaded or replaced. */
+  /** Changes when an accepted tail source or its initial rows are replaced. */
   aggregateTailGeneration: number;
   /** User-visible source loading/selection state. */
   sourceStatus: SourceStatus;
@@ -647,8 +718,9 @@ interface LogState {
   findRegexError: string | null;
   findMatchIds: number[];
   findCurrentIndex: number;
-  /** Byte offset in the file after initial parse — used to start tailing */
+  /** Byte offset reached by the accepted file parse. */
   byteOffset: number;
+  ordinaryTailSeed?: string;
   /** Which columns to show — derived from detected parser, not a user preference. */
   activeColumns: ColumnId[];
   /** Folder loading progress (0–1) while progressive loading is active, null otherwise. */
@@ -668,19 +740,24 @@ interface LogState {
   autoCorrelate: boolean;
   correlatedEntries: CorrelatedEntry[];
   diffState: DiffState | null;
+  /** The retained view to resume when its comparison closes. */
+  preDiffSourceOpenMode: Exclude<SourceOpenMode, "diff">;
   /** One navigation request against the loaded entries at the time it was submitted. */
   pendingScrollTarget: { filePath: string; lineNumber: number; entries: LogEntry[] } | null;
 
   firewallSources: Record<string, FirewallSourceState>;
+  ordinaryWatchEpochs: ReadonlyMap<string, number>;
+  beginOrdinaryWatches: (watches: ReadonlyMap<string, number>) => void;
+  endOrdinaryWatches: (watches: ReadonlyMap<string, number>) => void;
   registerFirewallSource: (snapshot: ParseResult) => void;
-  beginFirewallWatch: (filePath: string) => FirewallControlToken | undefined;
+  beginFirewallWatch: (filePath: string, epoch: number) => FirewallControlToken | undefined;
   endFirewallWatch: (filePath: string, token: FirewallControlToken) => void;
   applyFirewallTail: (payload: TailPayload) => void;
 
   hasActiveSource: () => boolean;
   canRefreshSource: () => boolean;
   hasFindSession: () => boolean;
-  setEntries: (entries: LogEntry[]) => void;
+  setEntries: (entries: LogEntry[], ordinaryTailSeed?: string) => void;
   appendEntries: (entries: LogEntry[]) => void;
   /** Append a validated bounded suffix to an incomplete rendered record. */
   amendEntry: (amendment: TailEntryAmendment) => void;
@@ -733,6 +810,25 @@ interface LogState {
   setPendingScrollTarget: (target: { filePath: string; lineNumber: number } | null) => void;
   createMergedTab: (sourceFilePaths: string[]) => void;
   closeMergedTab: () => void;
+  /** Insert tailed lines from one source file into the merged timeline. */
+  appendMergedEntries: (filePath: string, entries: LogEntry[], observedThroughLine?: number | null) => void;
+  /** Apply a tailed continuation to a multi-line record in the merged timeline. */
+  amendMergedEntry: (filePath: string, amendment: TailEntryAmendment, replaySeverity?: LogEntry["severity"]) => void;
+  /** One merged source was truncated/rotated: replace its lines with the fresh read. */
+  admitMergedTail: (payload: TailPayload) => {
+    sequence: number;
+    reset: boolean;
+    replayAmendment?: ReplayAmendment;
+    retiredSource?: RetiredLogSource;
+    retiredFinalBatch?: RetiredTailFinalBatch;
+  } | null;
+  resetMergedEntries: (
+    filePath: string,
+    entries: LogEntry[],
+    observedThroughLine?: number | null,
+    retiredSource?: RetiredLogSource,
+    retiredFinalBatch?: RetiredTailFinalBatch,
+  ) => void;
   setFileVisibility: (filePath: string, visible: boolean) => void;
   setAllFileVisibility: (visible: boolean) => void;
   setCorrelationWindowMs: (ms: number) => void;
@@ -743,6 +839,31 @@ interface LogState {
   setDiffDisplayMode: (mode: "side-by-side" | "unified") => void;
 }
 
+/** The source whose rows are retained underneath a comparison. */
+export function getTailSourceOpenMode(state: {
+  sourceOpenMode: SourceOpenMode;
+  preDiffSourceOpenMode: Exclude<SourceOpenMode, "diff">;
+}): Exclude<SourceOpenMode, "diff"> {
+  return state.sourceOpenMode === "diff" ? state.preDiffSourceOpenMode : state.sourceOpenMode;
+}
+
+export function hasDisplayedEntries(state: LogState): boolean {
+  const comparison = state.sourceOpenMode === "diff" ? state.diffState : null;
+  return comparison
+    ? comparison.entriesA.length > 0 || comparison.entriesB.length > 0
+    : state.entries.length > 0;
+}
+
+export function getSelectedLogEntry(state: LogState): LogEntry | null {
+  const { selectedId, sourceOpenMode, diffState, entries } = state;
+  if (selectedId === null) return null;
+  if (sourceOpenMode === "diff") {
+    return diffState?.entriesA.find((entry) => entry.id === selectedId) ??
+      diffState?.entriesB.find((entry) => entry.id === selectedId) ?? null;
+  }
+  return entries.find((entry) => entry.id === selectedId) ?? null;
+}
+
 /** Debounced version of recomputeAndSetMatches for keystroke-driven updates. */
 let recomputeTimer: ReturnType<typeof setTimeout> | null = null;
 const RECOMPUTE_DEBOUNCE_MS = 150;
@@ -751,13 +872,18 @@ function debouncedRecomputeAndSetMatches(): void {
   if (recomputeTimer !== null) clearTimeout(recomputeTimer);
   recomputeTimer = setTimeout(() => {
     recomputeTimer = null;
-    recomputeAndSetMatches();
+    recomputeAndSetMatches(true);
   }, RECOMPUTE_DEBOUNCE_MS);
 }
 
 /** Recompute matches and update store state. Called on query/option changes. */
-function recomputeAndSetMatches(): void {
+function recomputeAndSetMatches(selectMatch = false): void {
   const state = useLogStore.getState();
+  if (state.sourceOpenMode === "diff" && !selectMatch) return;
+  if (selectMatch && recomputeTimer !== null) {
+    clearTimeout(recomputeTimer);
+    recomputeTimer = null;
+  }
   const query = state.findQuery.trim();
 
   if (!query) {
@@ -779,13 +905,26 @@ function recomputeAndSetMatches(): void {
     }
   }
 
+  const comparison = state.sourceOpenMode === "diff" ? state.diffState : null;
+  const entries = comparison ? getDiffDisplayEntries(comparison) : state.entries;
   const matchIds = computeFindMatches(
-    state.entries,
+    entries,
     query,
     state.findCaseSensitive,
     state.findUseRegex,
-    state.activeColumns
+    comparison ? ["dateTime", "component"] : state.activeColumns
   );
+
+  if (!selectMatch && state.selectedId !== null) {
+    const previousMatch = state.findMatchIds[state.findCurrentIndex];
+    const selectedIndex = matchIds.indexOf(state.selectedId);
+    useLogStore.setState({
+      findMatchIds: matchIds,
+      findCurrentIndex: selectedIndex >= 0 ? selectedIndex : matchIds.indexOf(previousMatch),
+      findRegexError: null,
+    });
+    return;
+  }
 
   // Try to keep current position near the previously selected entry
   let newIndex = -1;
@@ -796,9 +935,9 @@ function recomputeAndSetMatches(): void {
         newIndex = idx;
       } else {
         // Find the nearest match after the current selection by entry order
-        const selectedEntryIdx = state.entries.findIndex((e) => e.id === state.selectedId);
+        const selectedEntryIdx = entries.findIndex((e) => e.id === state.selectedId);
         if (selectedEntryIdx >= 0) {
-          const entryIdToIndex = new Map(state.entries.map((e, i) => [e.id, i]));
+          const entryIdToIndex = new Map(entries.map((e, i) => [e.id, i]));
           let candidateIndex = -1;
           for (let i = 0; i < matchIds.length; i++) {
             const matchEntryIdx = entryIdToIndex.get(matchIds[i]);
@@ -823,6 +962,16 @@ function recomputeAndSetMatches(): void {
     findRegexError: null,
     ...(newIndex >= 0 ? { selectedId: matchIds[newIndex] } : {}),
   });
+  if (selectMatch && state.sourceOpenMode === "merged") {
+    useLogStore.getState().updateCorrelation();
+  }
+}
+
+function retireOrdinaryWatches(state: LogState) {
+  return {
+    ordinaryWatchEpochs: new Map<string, number>(),
+    aggregateTailGeneration: state.aggregateTailGeneration + 1,
+  };
 }
 
 function carryPendingScrollTarget(
@@ -836,6 +985,17 @@ function carryPendingScrollTarget(
 }
 
 export const useLogStore = create<LogState>((set, get) => ({
+  ordinaryWatchEpochs: new Map(),
+  beginOrdinaryWatches: (ordinaryWatchEpochs) => set({ ordinaryWatchEpochs }),
+  endOrdinaryWatches: (watches) => set((state) => {
+    let remaining: Map<string, number> | undefined;
+    for (const [path, epoch] of watches) {
+      if (state.ordinaryWatchEpochs.get(path) !== epoch) continue;
+      remaining ??= new Map(state.ordinaryWatchEpochs);
+      remaining.delete(path);
+    }
+    return remaining ? { ordinaryWatchEpochs: remaining } : state;
+  }),
   firewallSources: {},
   registerFirewallSource: (snapshot) => set(state => {
     const sources = { ...state.firewallSources };
@@ -844,12 +1004,12 @@ export const useLogStore = create<LogState>((set, get) => ({
     else delete sources[snapshot.filePath];
     return { firewallSources: sources };
   }),
-  beginFirewallWatch: (filePath) => {
+  beginFirewallWatch: (filePath, epoch) => {
     let token: FirewallControlToken | undefined;
     set(state => {
       const source = state.firewallSources[filePath];
-      if (!source || source.watchEpoch >= Number.MAX_SAFE_INTEGER) return state;
-      token = { sourceSessionId: source.sessionId, watchEpoch: source.watchEpoch + 1 };
+      if (!source || !Number.isSafeInteger(epoch) || epoch <= source.watchEpoch) return state;
+      token = { sourceSessionId: source.sessionId, watchEpoch: epoch };
       return { firewallSources: { ...state.firewallSources, [filePath]: { ...source, watchEpoch: token.watchEpoch, active: true } } };
     });
     return token;
@@ -863,8 +1023,12 @@ export const useLogStore = create<LogState>((set, get) => ({
     let applied = false;
     let acceptedSource: FirewallSourceState | undefined;
     set(state => {
-      const aggregate = state.sourceOpenMode === "aggregate-folder";
-      if (aggregate ? !state.aggregateFiles.some(file => file.filePath === payload.filePath) : state.openFilePath !== payload.filePath) return state;
+      const mode = getTailSourceOpenMode(state);
+      const aggregate = mode === "aggregate-folder";
+      const ownsSource = aggregate
+        ? state.aggregateFiles.some(file => file.filePath === payload.filePath)
+        : mode === "single-file" && state.openFilePath === payload.filePath;
+      if (!ownsSource) return state;
       const source = state.firewallSources[payload.filePath];
       if (!source) return state;
       const reconciled = reconcileFirewallRows(state.entries, source, payload, aggregate);
@@ -888,16 +1052,18 @@ export const useLogStore = create<LogState>((set, get) => ({
         firewallSources: { ...state.firewallSources, [payload.filePath]: reconciled.source },
         totalLines: aggregate ? aggregateFiles.reduce((sum, file) => sum + file.totalLines, 0) : payload.reset ? observed : Math.max(state.totalLines, observed),
         guidNameMap: buildGuidNameMap(entries),
-        selectedId: state.selectedId !== null && !entries.some(row => row.id === state.selectedId) ? null : state.selectedId };
+        selectedId: state.sourceOpenMode !== "diff" && state.selectedId !== null &&
+          !entries.some(row => row.id === state.selectedId) ? null : state.selectedId };
     });
     if (applied) {
       const state = get();
       const cached = getCachedTabSnapshot(payload.filePath);
       const source = state.firewallSources[payload.filePath];
-      const aggregate = state.sourceOpenMode === "aggregate-folder";
+      const mode = getTailSourceOpenMode(state);
+      const aggregate = mode === "aggregate-folder";
       const ownsView = aggregate
         ? state.aggregateFiles.some(file => file.filePath === payload.filePath)
-        : state.openFilePath === payload.filePath;
+        : mode === "single-file" && state.openFilePath === payload.filePath;
       // Subscribers can replace the source or active view during publication.
       if (cached && source && source === acceptedSource && ownsView) {
         const entries = state.entries
@@ -955,6 +1121,7 @@ export const useLogStore = create<LogState>((set, get) => ({
   autoCorrelate: true,
   correlatedEntries: [],
   diffState: null,
+  preDiffSourceOpenMode: null,
   pendingScrollTarget: null,
 
   hasActiveSource: () => {
@@ -966,16 +1133,19 @@ export const useLogStore = create<LogState>((set, get) => ({
     return !state.isLoading && hasSourceContext(state.activeSource, state.openFilePath);
   },
   hasFindSession: () => get().findQuery.trim().length > 0 && get().findMatchIds.length > 0,
-  setEntries: (entries) => {
+  setEntries: (entries, ordinaryTailSeed) => {
     set((state) => ({
+      ...retireOrdinaryWatches(state),
+      ordinaryTailSeed,
       entries,
       guidNameMap: buildGuidNameMap(entries),
       selectedId:
-        state.selectedId !== null && !entries.some((entry) => entry.id === state.selectedId)
+        state.sourceOpenMode !== "diff" && state.selectedId !== null &&
+        !entries.some((entry) => entry.id === state.selectedId)
           ? null
           : state.selectedId,
     }));
-    recomputeAndSetMatches();
+    if (get().sourceOpenMode !== "diff") recomputeAndSetMatches(true);
   },
   appendEntries: (newEntries) => {
     set((state) => {
@@ -1027,7 +1197,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       totalLines: newEntries.length,
       guidNameMap: buildGuidNameMap(newEntries),
       selectedId:
-        state.selectedId !== null &&
+        state.sourceOpenMode !== "diff" && state.selectedId !== null &&
         !newEntries.some((entry) => entry.id === state.selectedId)
           ? null
           : state.selectedId,
@@ -1208,7 +1378,7 @@ export const useLogStore = create<LogState>((set, get) => ({
             : entries.length,
         guidNameMap: buildGuidNameMap(entries),
         selectedId:
-          state.selectedId !== null &&
+          state.sourceOpenMode !== "diff" && state.selectedId !== null &&
           !remaining.some((entry) => entry.id === state.selectedId)
             ? null
             : state.selectedId,
@@ -1225,14 +1395,25 @@ export const useLogStore = create<LogState>((set, get) => ({
   setFormatDetected: (format) => set({ formatDetected: format }),
   setParserSelection: (selection) => set({ parserSelection: selection }),
   setTotalLines: (count) => set({ totalLines: count }),
-  setSourceOpenMode: (mode) => set({ sourceOpenMode: mode }),
+  setSourceOpenMode: (mode) => set((state) => ({
+    sourceOpenMode: mode,
+    ...(mode !== "diff" && mode !== getTailSourceOpenMode(state)
+      ? retireOrdinaryWatches(state)
+      : {}),
+  })),
   setAggregateFiles: (files) =>
     set((state) => ({
+      ...retireOrdinaryWatches(state),
       aggregateFiles: files,
-      aggregateTailGeneration: state.aggregateTailGeneration + 1,
     })),
   setOpenFilePath: (path) =>
-    set({ openFilePath: path, selectedSourceFilePath: path }),
+    set((state) => ({
+      ...(path !== state.openFilePath && getTailSourceOpenMode(state) === "single-file"
+        ? retireOrdinaryWatches(state)
+        : {}),
+      openFilePath: path,
+      selectedSourceFilePath: path,
+    })),
   setActiveSource: (source) => set({ activeSource: source }),
   setSourceEntries: (entries) => set({ sourceEntries: entries }),
   setBundleMetadata: (metadata) => set({ bundleMetadata: metadata }),
@@ -1242,7 +1423,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       knownSourceToolbarFamilies: buildToolbarKnownSourceFamilies(sources),
     }),
   setSelectedSourceFilePath: (path) =>
-    set({ selectedSourceFilePath: path, openFilePath: path }),
+    get().setOpenFilePath(path),
   setSourceStatus: (status) => set({ sourceStatus: status }),
   clearSourceStatus: () =>
     set({
@@ -1265,18 +1446,19 @@ export const useLogStore = create<LogState>((set, get) => ({
   },
   setFindCaseSensitive: (sensitive) => {
     set({ findCaseSensitive: sensitive });
-    recomputeAndSetMatches();
+    recomputeAndSetMatches(true);
   },
   setFindUseRegex: (useRegex) => {
     set({ findUseRegex: useRegex });
-    recomputeAndSetMatches();
+    recomputeAndSetMatches(true);
   },
-  recomputeFindMatches: () => recomputeAndSetMatches(),
+  recomputeFindMatches: () => recomputeAndSetMatches(true),
   findNext: (_trigger) => {
     const state = get();
     if (state.findMatchIds.length === 0) return;
     const nextIndex = (state.findCurrentIndex + 1) % state.findMatchIds.length;
     set({ findCurrentIndex: nextIndex, selectedId: state.findMatchIds[nextIndex] });
+    if (state.sourceOpenMode === "merged") get().updateCorrelation();
   },
   findPrevious: (_trigger) => {
     const state = get();
@@ -1285,6 +1467,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       ? state.findMatchIds.length - 1
       : state.findCurrentIndex - 1;
     set({ findCurrentIndex: prevIndex, selectedId: state.findMatchIds[prevIndex] });
+    if (state.sourceOpenMode === "merged") get().updateCorrelation();
   },
   clearFind: () => set({
     findQuery: "",
@@ -1293,7 +1476,8 @@ export const useLogStore = create<LogState>((set, get) => ({
     findRegexError: null,
   }),
   clearActiveFile: () =>
-    set({
+    set((state) => ({
+      ...retireOrdinaryWatches(state),
       entries: [],
       selectedId: null,
       isPaused: false,
@@ -1304,20 +1488,22 @@ export const useLogStore = create<LogState>((set, get) => ({
       openFilePath: null,
       selectedSourceFilePath: null,
       aggregateFiles: [],
-      aggregateTailGeneration: 0,
       activeColumns: DEFAULT_COLUMNS,
       byteOffset: 0,
+      ordinaryTailSeed: undefined,
       guidNameMap: {},
       mergedTabState: null,
       correlatedEntries: [],
       diffState: null,
+      preDiffSourceOpenMode: null,
       findMatchIds: [],
       findCurrentIndex: -1,
       findRegexError: null,
       pendingScrollTarget: null,
-    }),
+    })),
   clear: () =>
-    set({
+    set((state) => ({
+      ...retireOrdinaryWatches(state),
       firewallSources: {},
       entries: [],
       selectedId: null,
@@ -1334,13 +1520,13 @@ export const useLogStore = create<LogState>((set, get) => ({
       knownSourceToolbarFamilies: [],
       selectedSourceFilePath: null,
       aggregateFiles: [],
-      aggregateTailGeneration: 0,
       activeColumns: DEFAULT_COLUMNS,
       sourceStatus: {
         kind: "idle",
         message: "Ready",
       },
       byteOffset: 0,
+      ordinaryTailSeed: undefined,
       folderLoadProgress: null,
       folderLoadRequestId: null,
       folderLoadCurrentFile: null,
@@ -1350,11 +1536,12 @@ export const useLogStore = create<LogState>((set, get) => ({
       mergedTabState: null,
       correlatedEntries: [],
       diffState: null,
+      preDiffSourceOpenMode: null,
       findMatchIds: [],
       findCurrentIndex: -1,
       findRegexError: null,
       pendingScrollTarget: null,
-    }),
+    })),
   setFolderLoadRequestId: (requestId) => set({ folderLoadRequestId: requestId }),
   setFolderLoadProgress: (progress) =>
     set(
@@ -1380,12 +1567,19 @@ export const useLogStore = create<LogState>((set, get) => ({
   createMergedTab: (sourceFilePaths) => {
     const entriesByFile: Record<string, LogEntry[]> = {};
     const entryCounts: Record<string, number> = {};
-
+    const sourceTails: Record<string, string> = {};
+    const tailCursors: Record<string, number> = {};
     for (const fp of sourceFilePaths) {
       const snapshot = getCachedTabSnapshot(fp);
       if (snapshot) {
         entriesByFile[fp] = snapshot.entries;
         entryCounts[fp] = snapshot.entries.length;
+        // Firewall sources reconcile rows through their own session-owned
+        // path, which does not know about merged tabs, so they stay a
+        // snapshot here rather than being tailed.
+        if (snapshot.ordinaryTailSeed === undefined) continue;
+        sourceTails[fp] = snapshot.ordinaryTailSeed;
+        tailCursors[fp] = snapshot.totalLines;
       }
     }
 
@@ -1403,29 +1597,231 @@ export const useLogStore = create<LogState>((set, get) => ({
     const merged = mergeEntries(entriesByFile);
     const cacheKey = buildMergeCacheKey(validPaths, entryCounts);
 
-    set({
+    set((state) => ({
+      ...retireOrdinaryWatches(state),
       mergedTabState: {
         sourceFilePaths: validPaths,
         colorAssignments,
         fileVisibility,
         mergedEntries: merged,
+        nextEntryId: merged.length,
         cacheKey,
+        sourceTails,
+        tailCursors,
       },
       entries: filterByVisibility(merged, fileVisibility),
       sourceOpenMode: "merged" as SourceOpenMode,
       selectedId: null,
       correlatedEntries: [],
+    }));
+    recomputeAndSetMatches(true);
+  },
+
+  admitMergedTail: (payload) => {
+    const { filePath, ordinaryWatchEpoch: epoch, ordinaryTailSequence: sequence,
+      sourceIdentity, replacedIdentity, retiredSource } = payload;
+    const state = get();
+    const merged = state.mergedTabState;
+    if (!merged || !merged.sourceFilePaths.includes(filePath) ||
+        epoch === undefined || state.ordinaryWatchEpochs.get(filePath) !== epoch ||
+        sequence === undefined) {
+      return null;
+    }
+
+    const previous = merged.tailEvents?.[filePath];
+    if (previous?.epoch === epoch && sequence <= previous.sequence) return null;
+    if (!payload.reset && previous?.sourceIdentity && sourceIdentity &&
+        previous.sourceIdentity !== sourceIdentity) return null;
+    set({
+      mergedTabState: {
+        ...merged,
+        tailEvents: { ...merged.tailEvents, [filePath]: { epoch, sequence, sourceIdentity } },
+      },
     });
+
+    // A new lease can re-read the active replacement from byte zero. It can
+    // also miss an in-place rewrite between leases, even at the same line count.
+    let replay = false;
+    let replayAmendment: ReplayAmendment | undefined;
+    const cursor = merged.tailCursors?.[filePath] ?? 0;
+    if (replacedIdentity !== undefined && sourceIdentity !== undefined &&
+        previous?.sourceIdentity === sourceIdentity &&
+        (payload.observedThroughLine ?? 0) >= cursor) {
+      const displayedRows = merged.mergedEntries.filter((entry) => entry.filePath === filePath && !entry.retiredSource);
+      const readbackRows = payload.entries.filter((entry) => entry.lineNumber <= cursor);
+      const readbackByLine = new Map(readbackRows.map((entry) => [entry.lineNumber, entry]));
+      replay = displayedRows.length === readbackRows.length && displayedRows.every((entry) => {
+        const readback = readbackByLine.get(entry.lineNumber);
+        if (!readback) return false;
+        const content = sourceRowContent(readback);
+        if (content === sourceRowContent(entry)) return true;
+
+        // A restarted reader can close the last displayed record with new physical lines.
+        if (replayAmendment || !readback.message.startsWith(entry.message + "\n")) return false;
+        const start = entry.message.length;
+        const endLine = entryEndLine(readback);
+        if (payload.entries.some((row) => row.lineNumber > cursor && row.lineNumber <= endLine)) return false;
+        replayAmendment = {
+          severity: readback.severity,
+          entryId: readback.id,
+          entryLineNumber: entry.lineNumber,
+          continuationStartLine: cursor + 1,
+          continuationEndLine: endLine,
+          messageUtf16Start: start,
+          messageSuffix: readback.message.slice(start),
+          errorCodeSpans: (readback.errorCodeSpans ?? []).filter((span) => span.end > start),
+        };
+        // Unknown header levels are inferred from the complete logical message.
+        return canApplyTailAmendment(entry, replayAmendment) &&
+          sourceRowContent({ ...applyTailAmendment(entry, replayAmendment), severity: readback.severity }) === content;
+      });
+    }
+    const proofMatches = replacedIdentity !== undefined &&
+      (previous?.sourceIdentity === undefined || previous.sourceIdentity === replacedIdentity);
+    const verifiedReset = retiredSource && proofMatches && payload.reset && !replay;
+    return {
+      sequence,
+      reset: payload.reset && !replay,
+      replayAmendment: replay ? replayAmendment : undefined,
+      retiredSource: verifiedReset ? { path: retiredSource.path, identity: replacedIdentity } : undefined,
+      retiredFinalBatch: verifiedReset ? retiredSource.finalBatch : undefined,
+    };
+  },
+
+  appendMergedEntries: (filePath, newEntries, observedThroughLine = null) => {
+    let appended = false;
+    set((state) => {
+      const merged = state.mergedTabState;
+      if (!merged || !merged.sourceFilePaths.includes(filePath)) return state;
+
+      // Lines at or below the cursor were already merged; a restarted watcher
+      // replays them from the original snapshot offset.
+      const cursor = merged.tailCursors?.[filePath] ?? 0;
+      const fresh = newEntries.filter((entry) => entry.lineNumber > cursor);
+      const nextCursor = maxEntryEndLine(fresh, Math.max(cursor, observedThroughLine ?? 0));
+      if (fresh.length === 0) {
+        return nextCursor === cursor
+          ? state
+          : { mergedTabState: withTailCursor(merged, filePath, nextCursor) };
+      }
+
+      appended = true;
+      const added = fresh.map((entry, index) => ({
+        ...entry,
+        filePath,
+        id: merged.nextEntryId + index,
+      }));
+      const fileEntries = [
+        ...merged.mergedEntries.filter((entry) => entry.filePath === filePath && !entry.retiredSource),
+        ...added,
+      ];
+      const updated = withMergedEntries(
+        withTailCursor({ ...merged, nextEntryId: merged.nextEntryId + added.length }, filePath, nextCursor),
+        replaceFileInMerge(merged.mergedEntries, filePath, fileEntries),
+      );
+      return {
+        ...updated,
+        pendingScrollTarget: carryPendingScrollTarget(state, updated.entries),
+        guidNameMap: mergeGuidNameMap(state.guidNameMap, fresh),
+      };
+    });
+    if (appended) {
+      recomputeAndSetMatches();
+      useLogStore.getState().updateCorrelation();
+    }
+  },
+
+  amendMergedEntry: (filePath, amendment, replaySeverity) => {
+    let amendmentApplied = false;
+    set((state) => {
+      const merged = state.mergedTabState;
+      if (!merged) return state;
+      const result = mergedTailAmendment(merged.mergedEntries, filePath, amendment);
+      if (!result) return state;
+
+      amendmentApplied = true;
+      const { index, amendedEntry } = result;
+      if (replaySeverity !== undefined) amendedEntry.severity = replaySeverity;
+      const mergedEntries = [...merged.mergedEntries];
+      mergedEntries[index] = amendedEntry;
+      const cursor = merged.tailCursors?.[filePath] ?? 0;
+      const updated = withMergedEntries(
+        withTailCursor(merged, filePath, Math.max(cursor, amendment.continuationEndLine)),
+        mergedEntries,
+      );
+      return {
+        ...updated,
+        pendingScrollTarget: carryPendingScrollTarget(state, updated.entries),
+        guidNameMap: mergeGuidNameMap(state.guidNameMap, [amendedEntry]),
+      };
+    });
+    if (amendmentApplied) {
+      recomputeAndSetMatches();
+      useLogStore.getState().updateCorrelation();
+    }
+  },
+
+  resetMergedEntries: (filePath, newEntries, observedThroughLine = null, retiredSource, retiredFinalBatch) => {
+    set((state) => {
+      const merged = state.mergedTabState;
+      if (!merged || !merged.sourceFilePaths.includes(filePath)) return state;
+
+      const isLiveSourceRow = (entry: LogEntry) => entry.filePath === filePath && !entry.retiredSource;
+      // Keep one proven retired generation per source, alongside its replacement.
+      let remaining = merged.mergedEntries.filter((entry) => !isLiveSourceRow(entry));
+      let nextId = merged.nextEntryId;
+      if (retiredSource) {
+        const retiredRows = merged.mergedEntries.filter(isLiveSourceRow);
+        let oldCursor = merged.tailCursors?.[filePath] ?? 0;
+        for (const amendment of retiredFinalBatch?.amendments ?? []) {
+          const result = mergedTailAmendment(retiredRows, filePath, amendment);
+          if (!result) continue;
+          retiredRows[result.index] = result.amendedEntry;
+          oldCursor = Math.max(oldCursor, amendment.continuationEndLine);
+        }
+        for (const entry of retiredFinalBatch?.entries ?? []) {
+          if (entry.lineNumber > oldCursor) retiredRows.push({ ...entry, filePath, id: nextId++ });
+        }
+        remaining = replaceFileInMerge(
+          remaining.filter((entry) => entry.filePath !== filePath),
+          filePath,
+          retiredRows.map((entry) => ({ ...entry, retiredSource })),
+        );
+      }
+      const fresh = newEntries.map((entry, index) => ({
+        ...entry,
+        filePath,
+        id: nextId + index,
+      }));
+      // The file restarted from line 1, so the cursor restarts with it.
+      const cursor = maxEntryEndLine(fresh, observedThroughLine ?? 0);
+      const mergedEntries = replaceFileInMerge(remaining, filePath, fresh);
+      const updated = withMergedEntries(
+        withTailCursor({ ...merged, nextEntryId: nextId + fresh.length }, filePath, cursor),
+        mergedEntries,
+      );
+      const selectionWasRemoved = state.sourceOpenMode !== "diff" && state.selectedId !== null &&
+        !updated.entries.some((entry) => entry.id === state.selectedId);
+      return {
+        ...updated,
+        pendingScrollTarget: carryPendingScrollTarget(state, updated.entries, filePath),
+        guidNameMap: buildGuidNameMap(mergedEntries),
+        ...(selectionWasRemoved ? { selectedId: null, correlatedEntries: [] } : {}),
+      };
+    });
+    recomputeAndSetMatches();
+    useLogStore.getState().updateCorrelation();
   },
 
   closeMergedTab: () => {
-    set({
+    set((state) => ({
+      ...retireOrdinaryWatches(state),
       mergedTabState: null,
       entries: [],
       sourceOpenMode: null,
       selectedId: null,
       correlatedEntries: [],
-    });
+    }));
   },
 
   setFileVisibility: (filePath, visible) => {
@@ -1442,7 +1838,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         correlatedEntries: [],
       };
     });
-    recomputeAndSetMatches();
+    recomputeAndSetMatches(true);
   },
 
   setAllFileVisibility: (visible) => {
@@ -1459,7 +1855,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         correlatedEntries: [],
       };
     });
-    recomputeAndSetMatches();
+    recomputeAndSetMatches(true);
   },
 
   setCorrelationWindowMs: (ms) => {
@@ -1474,7 +1870,7 @@ export const useLogStore = create<LogState>((set, get) => ({
 
   updateCorrelation: () => {
     const state = useLogStore.getState();
-    if (!state.mergedTabState || !state.autoCorrelate || state.selectedId == null) {
+    if (state.sourceOpenMode !== "merged" || !state.mergedTabState || !state.autoCorrelate || state.selectedId == null) {
       if (state.correlatedEntries.length > 0) {
         useLogStore.setState({ correlatedEntries: [] });
       }
@@ -1521,7 +1917,12 @@ export const useLogStore = create<LogState>((set, get) => ({
     const { commonKeys, onlyAKeys, onlyBKeys, entryClassification, stats } =
       classifyEntries(entriesA, entriesB);
 
+    const state = get();
     set({
+      // Replacing an active comparison keeps its original return view.
+      preDiffSourceOpenMode: state.sourceOpenMode === "diff"
+        ? state.preDiffSourceOpenMode
+        : state.sourceOpenMode,
       diffState: {
         mode: sourceA.filePath === sourceB.filePath ? "time-range" : "two-file",
         sourceA,
@@ -1537,21 +1938,36 @@ export const useLogStore = create<LogState>((set, get) => ({
       },
       sourceOpenMode: "diff" as SourceOpenMode,
       selectedId: null,
+      correlatedEntries: [],
     });
+    recomputeAndSetMatches(true);
   },
 
   closeDiff: () => {
-    set({
+    const wasComparing = get().sourceOpenMode === "diff";
+    set((state) => ({
       diffState: null,
-      sourceOpenMode: null,
-      selectedId: null,
-    });
+      // A tab switch may already have selected a different view.
+      sourceOpenMode: state.sourceOpenMode === "diff"
+        ? state.preDiffSourceOpenMode
+        : state.sourceOpenMode,
+      preDiffSourceOpenMode: null,
+      selectedId: state.sourceOpenMode === "diff" ? null : state.selectedId,
+    }));
+    if (wasComparing) recomputeAndSetMatches(true);
   },
 
   setDiffDisplayMode: (mode) => {
     set((state) => {
-      if (!state.diffState) return {};
-      return { diffState: { ...state.diffState, displayMode: mode } };
+      if (!state.diffState || state.diffState.displayMode === mode) return state;
+      const diffState = { ...state.diffState, displayMode: mode };
+      if (state.sourceOpenMode !== "diff" || state.findMatchIds.length === 0) return { diffState };
+      const current = state.findMatchIds[state.findCurrentIndex];
+      const matches = new Set(state.findMatchIds);
+      const findMatchIds = getDiffDisplayEntries(diffState)
+        .filter((entry) => matches.has(entry.id))
+        .map((entry) => entry.id);
+      return { diffState, findMatchIds, findCurrentIndex: findMatchIds.indexOf(current) };
     });
   },
 }));

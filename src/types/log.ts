@@ -198,13 +198,29 @@ export interface FirewallRecord {
   truncated: boolean;
 }
 
+export interface RetiredLogSource {
+  path: string;
+  identity: string;
+}
+
 export interface LogEntry {
   firewall?: FirewallRecord | null;
   id: number;
+  /** Parser record number within the current generation of the source file. */
+  sourceRecordId?: number;
+  /** Physical destination proved by the watcher. The row keeps its logical source. */
+  retiredSource?: RetiredLogSource;
   lineNumber: number;
   message: string;
   component: string | null;
   timestamp: number | null;
+  /**
+   * Set only by `mergeEntries`: the time this entry sorts at in a merged view.
+   * Equals `timestamp`, or for an untimestamped line, the timestamp of the
+   * nearest timestamped line in the same file (so a stack-trace line stays
+   * with its record). Null when the whole file has no timestamps.
+   */
+  mergeTimestamp?: number | null;
   timestampDisplay: string | null;
   severity: Severity;
   thread: number | null;
@@ -274,6 +290,8 @@ export interface FirewallSourceMetadata {
 }
 
 export interface ParseResult extends FirewallSourceMetadata {
+  /** Native watch state from this parse. The viewer carries it unchanged. */
+  ordinaryTailSeed?: string;
   entries: LogEntry[];
   formatDetected: LogFormat;
   parserSelection: ParserSelectionInfo;
@@ -291,6 +309,7 @@ export interface ParseResult extends FirewallSourceMetadata {
 }
 
 export interface AggregateParsedFileResult extends FirewallSourceMetadata {
+  ordinaryTailSeed?: string;
   filePath: string;
   totalLines: number;
   parseErrors: number;
@@ -332,8 +351,22 @@ export interface TailEntryAmendment {
   errorCodeSpans: ErrorCodeSpan[];
 }
 
+/** Final content read from the verified old handle as part of a rollover. */
+export interface RetiredTailFinalBatch {
+  entries: LogEntry[];
+  amendments: TailEntryAmendment[];
+  observedThroughLine: number | null;
+  parseErrors: number;
+  readIncomplete: boolean;
+}
+
 /** Payload emitted by the Rust tail watcher */
 export interface TailPayload {
+  ordinaryWatchEpoch?: number;
+  ordinaryTailSequence?: number;
+  sourceIdentity?: string;
+  replacedIdentity?: string;
+  retiredSource?: { path: string; finalBatch?: RetiredTailFinalBatch };
   firewallControl?: FirewallControlToken;
   firewallReplacements?: FirewallRowReplacement[];
   firewallCoverage?: FirewallCoverage;
@@ -347,9 +380,8 @@ export interface TailPayload {
   observedThroughLine: number | null;
   parserSelection?: ParserSelectionInfo;
   /**
-   * True when the tailed file was truncated/rotated: `entries` are a fresh read
-   * from the start of the file and any previously received entries for this file
-   * are now stale. Consumers must replace, not append, their existing view.
+   * Signals a fresh read from line 1 after truncation or replacement.
+   * Retiring existing rows requires the corresponding native rollover proof.
    */
   reset: boolean;
 }

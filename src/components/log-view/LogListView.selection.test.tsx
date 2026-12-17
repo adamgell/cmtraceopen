@@ -153,6 +153,29 @@ describe("LogListView selection and jump fixtures", () => {
     expect(useLogStore.getState().pendingScrollTarget).toBeNull();
   });
 
+  it("selects the active file row when retired and sibling rows share its line", () => {
+    const active = makeEntry(3, "Active row");
+    useLogStore.setState({
+      sourceOpenMode: "merged",
+      entries: [
+        { ...makeEntry(1, "Retired row"), lineNumber: 30, retiredSource: {
+          path: "C:/Windows/CCM/Logs/AppEnforce.lo_",
+          identity: "retired-test-source",
+        } },
+        { ...makeEntry(2, "Sibling row"), lineNumber: 30, filePath: "C:/Windows/CCM/Logs/Other.log" },
+        active,
+      ],
+    });
+
+    render(<LogListView />);
+    act(() => {
+      useLogStore.getState().setPendingScrollTarget({ filePath: active.filePath, lineNumber: active.lineNumber });
+    });
+
+    expect(useLogStore.getState().selectedId).toBe(active.id);
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+  });
+
   it("selects the requested file's exact line in an aggregate with repeated line numbers", () => {
     const target = makeEntry(3);
     const otherFile = { ...makeEntry(2), lineNumber: 30, filePath: "C:/Windows/CCM/Logs/AppDiscovery.log" };
@@ -170,6 +193,22 @@ describe("LogListView selection and jump fixtures", () => {
     expect(useLogStore.getState().pendingScrollTarget).toBeNull();
   });
 
+  it("does not jump to an archived row when the active line is missing", () => {
+    const retired = { ...makeEntry(3), retiredSource: {
+      path: "C:/Windows/CCM/Logs/AppEnforce.lo_",
+      identity: "retired-test-source",
+    } };
+    useLogStore.setState({ sourceOpenMode: "merged", entries: [retired] });
+    render(<LogListView />);
+    act(() => {
+      useLogStore.getState().setPendingScrollTarget({ filePath: retired.filePath, lineNumber: retired.lineNumber });
+    });
+
+    expect(useLogStore.getState().selectedId).toBeNull();
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(screen.getByRole("status", { name: "Go to log line" })).toHaveTextContent("is not in the current source");
+  });
+
   it("honors the merged tab's file visibility for exact navigation", () => {
     const target = makeEntry(3);
     const otherFile = { ...makeEntry(2), lineNumber: 30, filePath: "C:/Windows/CCM/Logs/AppDiscovery.log" };
@@ -184,6 +223,7 @@ describe("LogListView selection and jump fixtures", () => {
         colorAssignments: {},
         fileVisibility: { [otherFile.filePath]: true, [target.filePath]: true },
         mergedEntries: rows,
+        nextEntryId: 4,
         cacheKey: paths.join("|"),
       },
     });
