@@ -1600,6 +1600,54 @@ describe("merged tab live tailing", () => {
     },
   );
 
+  it.each(["whole", "split", "split conflict", "held", "conflicting prefix", "wrong record"] as const)(
+    "checks a restarted Company Portal replay flushed during rollover (%s)", async (mode) => {
+      await mountMerged();
+      const batch = { filePath: AGENT, sourceIdentity: fileIdentity(0), ordinaryTailSequence: 1 };
+      const prefix = { ...tailed(AGENT, 2, 3_000, "[Sync] started"), id: 1, sourceRecordId: 1 };
+      const header = { ...tailed(AGENT, 3, 3_500, "[Sync] finished"), id: 2, sourceRecordId: 2 };
+      emit({ ...batch, entries: [prefix, header] });
+      const selected = entryWithMessage(header.message);
+      act(() => useLogStore.getState().selectEntry(selected.id));
+      const epoch = ordinaryTailEpoch(AGENT);
+      act(() => useLogStore.setState({ formatDetected: "Plain" }));
+      await waitFor(() => expect(ordinaryTailEpoch(AGENT)).toBeGreaterThan(epoch));
+
+      const split = mode === "split" || mode === "split conflict" || mode === "held";
+      if (split) emit({
+        ...batch, entries: [mode === "split conflict" ? { ...prefix, message: "other" } : prefix],
+        observedThroughLine: mode === "held" ? header.lineNumber : prefix.lineNumber,
+      });
+      const extended = {
+        ...header, message: header.message + "\nfirst continuation",
+        sourceRecordId: mode === "wrong record" ? 8 : 2,
+      };
+      const replay = mode === "conflicting prefix" ? { ...prefix, message: "other" } : prefix;
+      const trailer = { ...tailed(AGENT, 5, 4_500, "last archive row"), id: 3, sourceRecordId: 3 };
+      emit({
+        filePath: AGENT, reset: true, ordinaryTailSequence: split ? 2 : 1,
+        replacedIdentity: fileIdentity(0), sourceIdentity: fileIdentity(1),
+        entries: [tailed(AGENT, 1, 5_000, "new generation")],
+        retiredSource: { path: "/logs/AgentExecutor.lo_", finalBatch: {
+          entries: split ? [extended, trailer] : [replay, extended, trailer],
+          amendments: [], observedThroughLine: 5, parseErrors: 0, readIncomplete: false,
+        } },
+      });
+
+      const state = useLogStore.getState();
+      const matched = mode === "whole" || mode === "split" || mode === "held";
+      const archived = state.entries.filter((row) => row.filePath === AGENT && row.retiredSource);
+      expect(archived.map((row) => row.message)).toEqual([
+        "agent start", prefix.message, matched ? extended.message : header.message, trailer.message,
+      ]);
+      expect(archived[2]).toMatchObject({ id: selected.id, sourceRecordId: 2, retiredSource: { identity: fileIdentity(0) } });
+      expect(state.selectedId).toBe(selected.id);
+      expect(state.mergedTabState?.tailCursors?.[AGENT]).toBe(1);
+      expect(state.entries.filter((row) => row.filePath === AGENT && !row.retiredSource).map((row) => row.message))
+        .toEqual(["new generation"]);
+    },
+  );
+
   it("keeps a row emitted after its open header was observed exactly once", async () => {
     await mountMerged();
     const batch = { filePath: IME, sourceIdentity: fileIdentity(0), observedThroughLine: 3 };
@@ -1610,6 +1658,32 @@ describe("merged tab live tailing", () => {
     emit({ ...batch, ordinaryTailSequence: 3, entries: [row] });
     expect(useLogStore.getState().entries.filter((entry) => entry.message === row.message)).toEqual([displayed]);
   });
+
+  it.each(["ordinary", "firewall snapshot", "unmount"] as const)(
+    "reports initial merged epoch allocation failure only for affected sources (%s)", async (mode) => {
+      const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        seedMergedTab({ firewallPaths: mode === "firewall snapshot" ? [AGENT] : [] });
+        vi.mocked(allocateTailWatchEpoch).mockRejectedValueOnce(new Error("epoch unavailable"));
+        const hook = renderHook(() => useFileWatcher());
+        render(<MergeLegendBar />);
+        if (mode === "unmount") hook.unmount();
+        await act(async () => { await Promise.resolve(); });
+
+        expect(allocateTailWatchEpoch).toHaveBeenCalledOnce();
+        expect(startTailMock).not.toHaveBeenCalled();
+        expect(useLogStore.getState().ordinaryWatchEpochs.size).toBe(0);
+        const ime = screen.getByRole("button", { name: /IntuneManagementExtension\.log/ });
+        const agent = screen.getByRole("button", { name: /AgentExecutor\.log/ });
+        if (mode === "unmount") expect(ime).not.toHaveTextContent(/not live/i);
+        else expect(ime).toHaveTextContent(/not live/i);
+        if (mode === "ordinary") expect(agent).toHaveTextContent(/not live/i);
+        else expect(agent).not.toHaveTextContent(/not live/i);
+      } finally {
+        error.mockRestore();
+      }
+    },
+  );
 
   it.each([true, false])("isolates a rejected merged Start and reports exhausted retries (recovers=%s)", async (recovers) => {
     vi.useFakeTimers();

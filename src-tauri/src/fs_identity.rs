@@ -48,13 +48,51 @@ fn uses_64_bit_file_index(filesystem: &str) -> bool {
 #[cfg(target_os = "windows")]
 pub fn file_identity(file: &File, _metadata: &Metadata) -> Option<FileIdentity> {
     use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
+    };
     use windows::Win32::Storage::FileSystem::{
         FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
         GetVolumeInformationByHandleW, BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
     };
 
     let handle = HANDLE(file.as_raw_handle());
+    // FileIdInfo can succeed on shares that cannot report their filesystem name.
+    let mut information = FILE_ID_INFO::default();
+    // SAFETY: the live file owns the handle and the buffer matches the requested class.
+    let result = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            std::ptr::from_mut(&mut information).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    match result {
+        Ok(()) => {
+            return Some(FileIdentity {
+                volume: information.VolumeSerialNumber,
+                index: information.FileId.Identifier,
+            });
+        }
+        Err(error) => {
+            // A transient read error must not switch identity representations.
+            let unsupported = [
+                ERROR_INVALID_FUNCTION,
+                ERROR_INVALID_PARAMETER,
+                ERROR_NOT_SUPPORTED,
+            ];
+            if !unsupported
+                .iter()
+                .any(|code| error.code() == code.to_hresult())
+            {
+                return None;
+            }
+        }
+    }
+
+    // When the class is unsupported, only a known 64-bit filesystem can
+    // establish identity from the basic index. Never narrow an unknown or ReFS ID.
     let mut name = [0u16; 261];
     // SAFETY: the live file owns the handle and the name buffer is writable.
     unsafe {
@@ -62,36 +100,16 @@ pub fn file_identity(file: &File, _metadata: &Metadata) -> Option<FileIdentity> 
     }
     let end = name.iter().position(|&unit| unit == 0)?;
     let filesystem = String::from_utf16(&name[..end]).ok()?;
-    if uses_64_bit_file_index(&filesystem) {
-        // Compare the volume and both words of the file index. An index alone
-        // cannot prove a rename, especially on FAT where a rename may change it.
-        let mut information = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the handle is live and the output structure is writable.
-        unsafe { GetFileInformationByHandle(handle, &mut information).ok()? };
-        let index =
-            (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
-        return Some(FileIdentity {
-            volume: u64::from(information.dwVolumeSerialNumber),
-            index: u128::from(index).to_le_bytes(),
-        });
+    if !uses_64_bit_file_index(&filesystem) {
+        return None;
     }
-
-    // ReFS needs a 128-bit ID. Do not narrow IDs on unfamiliar filesystems.
-    let mut information = FILE_ID_INFO::default();
-    // SAFETY: the handle is borrowed from the live file and the output buffer
-    // matches the size and alignment of the requested information class.
-    unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileIdInfo,
-            std::ptr::from_mut(&mut information).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-        .ok()?;
-    }
+    let mut basic = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is live and the output structure is writable.
+    unsafe { GetFileInformationByHandle(handle, &mut basic).ok()? };
+    let index = (u64::from(basic.nFileIndexHigh) << 32) | u64::from(basic.nFileIndexLow);
     Some(FileIdentity {
-        volume: information.VolumeSerialNumber,
-        index: information.FileId.Identifier,
+        volume: u64::from(basic.dwVolumeSerialNumber),
+        index: u128::from(index).to_le_bytes(),
     })
 }
 

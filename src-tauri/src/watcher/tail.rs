@@ -602,13 +602,19 @@ impl TailReader {
                 self.encoding
             };
             let mut decoded = self.decode_tail_bytes(buffer, encoding, false, true)?;
-            read_incomplete = decoded.malformed || !decoded.pending_scalar_bytes.is_empty();
+            // The open archive may still have a writer. A sampled length is
+            // not a terminal boundary when it changes during the bounded read.
+            read_incomplete = decoded.malformed
+                || !decoded.pending_scalar_bytes.is_empty()
+                || file.metadata()?.len() != end;
             if read_incomplete {
-                // A corrupt suffix cannot establish the end of an open physical line.
+                // Only complete lines are safe without a verified end.
                 let delimiter = decoded.text.rfind('\n').map_or(0, |index| index + 1);
                 decoded.text.truncate(delimiter);
             }
             batch = self.apply_decoded_tail(decoded, encoding, end, now, batch, !read_incomplete);
+        } else if file.metadata()?.len() != end {
+            read_incomplete = true;
         }
         if !read_incomplete {
             batch.append(self.finalize_retired_input());
@@ -1867,6 +1873,15 @@ impl OrdinaryTailSeed {
         let seed = serde_json::from_str::<Self>(encoded).map_err(|_| {
             crate::error::AppError::InvalidInput("Invalid ordinary tail seed".into())
         })?;
+        // Record IDs are published as JavaScript numbers. Physical lines are
+        // one-based and need room to advance on the first read.
+        if seed.start.next_id > 9_007_199_254_740_991
+            || !(1..u32::MAX).contains(&seed.start.next_line)
+        {
+            return Err(crate::error::AppError::InvalidInput(
+                "Invalid ordinary tail counters".into(),
+            ));
+        }
         if seed.path != path
             || matches!(
                 seed.start.parser_selection.parser,

@@ -554,8 +554,8 @@ function buildAggregateFileOrder(files: AggregateSourceFile[]): Record<string, n
 
 /** Compare native row contents independently of merged display coordinates. */
 function sourceRowContent(entry: LogEntry): string {
-  const { id: _id, mergeTimestamp: _mergeTimestamp, errorCodeSpans = [], ...source } = entry;
-  return JSON.stringify([source, errorCodeSpans]);
+  const { id: _id, mergeTimestamp: _mergeTimestamp, sourceRecordId, errorCodeSpans = [], ...source } = entry;
+  return JSON.stringify([sourceRecordId, source, errorCodeSpans]);
 }
 
 /** The replay boundary includes only the accepted snapshot and rows since emitted. */
@@ -838,6 +838,7 @@ interface LogState {
     observedThroughLine?: number | null,
     retiredSource?: RetiredLogSource,
     retiredFinalBatch?: RetiredTailFinalBatch,
+    retiredReplay?: ReplayAmendment,
   ) => void;
   setFileVisibility: (filePath: string, visible: boolean) => void;
   setAllFileVisibility: (visible: boolean) => void;
@@ -1652,24 +1653,32 @@ export const useLogStore = create<LogState>((set, get) => ({
     // A replacement replays from byte zero. An unchanged source restarts at the
     // original snapshot offset and may deliver that replay in several batches.
     const resetReplay = replacedIdentity !== undefined && sameSource && through >= cursor;
+    // A restart can flush its last open record from the retired handle. Only
+    // the old generation can prove a replay in that case.
+    const retiredBatch = payload.reset && !sameSource && replacedIdentity !== undefined &&
+      previous?.sourceIdentity === replacedIdentity ? retiredSource?.finalBatch : undefined;
+    const batch = retiredBatch ?? payload;
+    const batchThrough = batch.observedThroughLine ?? 0;
     let replayAfter: number | undefined;
-    if (!payload.reset && sameSource && payload.parseErrors === 0) {
+    if (previous && (retiredBatch || (!payload.reset && sameSource)) && batch.parseErrors === 0) {
       if (epoch > previous.epoch && sequence === 1) replayAfter = seedLine;
       if (epoch === previous.epoch && sequence === previous.sequence + 1) {
         replayAfter = previous.replayThroughLine;
       }
     }
     const offsetReplay = replayAfter !== undefined && replayAfter < cursor &&
-      payload.entries.some((entry) => entry.lineNumber <= cursor);
+      batch.entries.some((entry) => entry.lineNumber <= cursor);
+    // Read coverage may include the next header before its row is emitted.
+    const replayEnd = offsetReplay ? maxEntryEndLine(batch.entries, 0) : 0;
     let replay = false;
     let replayAmendment: ReplayAmendment | undefined;
     if (resetReplay || offsetReplay) {
       const lowerBound = replayAfter ?? 0;
       const displayedRows = merged.mergedEntries.filter((entry) =>
         entry.filePath === filePath && !entry.retiredSource &&
-        (resetReplay || (entry.lineNumber > lowerBound && entry.lineNumber <= through))
+        (resetReplay || (entry.lineNumber > lowerBound && entry.lineNumber <= replayEnd))
       );
-      const readbackRows = payload.entries.filter((entry) => entry.lineNumber <= cursor);
+      const readbackRows = batch.entries.filter((entry) => entry.lineNumber <= cursor);
       const readbackByLine = new Map(readbackRows.map((entry) => [entry.lineNumber, entry]));
       replay = readbackByLine.size === readbackRows.length &&
         displayedRows.length === readbackRows.length && displayedRows.every((entry) => {
@@ -1686,8 +1695,8 @@ export const useLogStore = create<LogState>((set, get) => ({
           if (replayAmendment || !readback.message.startsWith(entry.message + "\n")) return false;
           const start = entry.message.length;
           const endLine = entryEndLine(readback);
-          if (entryEndLine(entry) !== cursor || endLine <= cursor || endLine > through) return false;
-          if (payload.entries.some((row) => row.lineNumber > cursor && row.lineNumber <= endLine)) return false;
+          if (entryEndLine(entry) !== cursor || endLine <= cursor || endLine > batchThrough) return false;
+          if (batch.entries.some((row) => row.lineNumber > cursor && row.lineNumber <= endLine)) return false;
           replayAmendment = {
             severity: readback.severity,
             entryId: readback.id,
@@ -1703,12 +1712,11 @@ export const useLogStore = create<LogState>((set, get) => ({
             sourceRowContent({ ...applyTailAmendment(entry, replayAmendment), severity: readback.severity }) === content;
         });
     }
-    // A conflicting batch ends the proof for this lease. Empty notifications
-    // cannot verify additional rows, so retain only the prior boundary.
+    // A conflicting batch ends the proof. Never carry the old proof into a replacement.
     let replayThroughLine: number | undefined;
-    if (through < cursor && replayAfter !== undefined) {
-      if (payload.entries.length === 0) replayThroughLine = replayAfter;
-      else if (offsetReplay && replay && through > replayAfter) replayThroughLine = through;
+    if (!payload.reset && replayAfter !== undefined && replayEnd < cursor) {
+      if (batch.entries.length === 0) replayThroughLine = replayAfter;
+      else if (offsetReplay && replay && replayEnd > replayAfter) replayThroughLine = replayEnd;
     }
     set({
       mergedTabState: {
@@ -1721,10 +1729,11 @@ export const useLogStore = create<LogState>((set, get) => ({
     });
     const proofMatches = replacedIdentity !== undefined &&
       (previous?.sourceIdentity === undefined || previous.sourceIdentity === replacedIdentity);
-    const verifiedReset = retiredSource && proofMatches && payload.reset && !replay;
+    const reset = payload.reset && !(resetReplay && replay);
+    const verifiedReset = retiredSource && proofMatches && reset;
     return {
       sequence,
-      reset: payload.reset && !replay,
+      reset,
       replayAmendment: replay ? replayAmendment : undefined,
       retiredSource: verifiedReset ? { path: retiredSource.path, identity: replacedIdentity } : undefined,
       retiredFinalBatch: verifiedReset ? retiredSource.finalBatch : undefined,
@@ -1807,7 +1816,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     }
   },
 
-  resetMergedEntries: (filePath, newEntries, observedThroughLine = null, retiredSource, retiredFinalBatch) => {
+  resetMergedEntries: (filePath, newEntries, observedThroughLine = null, retiredSource, retiredFinalBatch, retiredReplay) => {
     set((state) => {
       const merged = state.mergedTabState;
       if (!merged || !merged.sourceFilePaths.includes(filePath)) return state;
@@ -1819,6 +1828,13 @@ export const useLogStore = create<LogState>((set, get) => ({
       if (retiredSource) {
         const retiredRows = merged.mergedEntries.filter(isLiveSourceRow);
         let oldCursor = representedLine(merged, filePath);
+        if (retiredReplay) {
+          const result = mergedTailAmendment(retiredRows, filePath, retiredReplay);
+          if (result) {
+            retiredRows[result.index] = { ...result.amendedEntry, severity: retiredReplay.severity };
+            oldCursor = retiredReplay.continuationEndLine;
+          }
+        }
         for (const amendment of retiredFinalBatch?.amendments ?? []) {
           const result = mergedTailAmendment(retiredRows, filePath, amendment);
           if (!result) continue;

@@ -242,7 +242,11 @@ fn admit_tail_start(
     let session = match launch(start) {
         Ok(session) => session,
         Err(error) => {
-            if let (TailSessionLease::Firewall(control), Some(owner)) = (lease, owner) {
+            if let TailSessionLease::Ordinary(epoch) = lease {
+                // Fence older starts, but let this failed launch be retried.
+                // Stop raises the watermark again if the caller cancels.
+                slot.watch_high_water = epoch.saturating_sub(1);
+            } else if let (TailSessionLease::Firewall(control), Some(owner)) = (lease, owner) {
                 owner.stop(Some(control));
             }
             return Err(error);

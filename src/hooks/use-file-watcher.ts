@@ -86,7 +86,7 @@ function startSourceWatches(watches: SourceWatch[], generation: number): () => v
       const timer = setTimeout(() => {
         retries.delete(timer);
         if (!owns()) return;
-        // Native admission consumes even a failed epoch. Retry only this path.
+        // Use a fresh epoch for this path so late callbacks cannot win the retry.
         void allocateTailWatchEpoch().then(nextEpoch => {
           if (!owns()) return;
           ordinaryWatches = new Map(ordinaryWatches).set(path, nextEpoch);
@@ -136,7 +136,20 @@ function startSourceWatches(watches: SourceWatch[], generation: number): () => v
         firewallWatches.set(path, control);
         if (isCurrent()) launchSourceWatch(path, { firewallControl: control });
       }
-    }).catch(err => console.error("Failed to allocate tail watcher epoch:", err));
+    }, err => {
+      if (!isCurrent()) return;
+      console.error("Failed to allocate tail watcher epoch:", err);
+      if (!mergedTails || ordinarySources.size === 0) return;
+      useLogStore.setState(state => {
+        const merged = state.mergedTabState;
+        if (getTailSourceOpenMode(state) !== "merged" || merged?.sourceTails !== mergedTails) return state;
+        const unavailableTails = new Set(merged.unavailableTails);
+        for (const path of ordinarySources.keys()) {
+          if (!state.ordinaryWatchEpochs.has(path)) unavailableTails.add(path);
+        }
+        return { mergedTabState: { ...merged, unavailableTails } };
+      });
+    });
   }
 
   return () => {
@@ -380,7 +393,7 @@ export function useFileWatcher() {
         if (admitted.reset) {
           applyMergedTail(() => {
             const { retiredSource, retiredFinalBatch } = admitted;
-            resetMergedEntries(filePath, newEntries, observedThroughLine, retiredSource, retiredFinalBatch);
+            resetMergedEntries(filePath, newEntries, observedThroughLine, retiredSource, retiredFinalBatch, admitted.replayAmendment);
           });
           return;
         }

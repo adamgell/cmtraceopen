@@ -135,6 +135,27 @@ fn ordinary_tail_seed_round_trips_native_identifiers_and_binds_the_path() {
 }
 
 #[test]
+fn ordinary_tail_seed_rejects_unrepresentable_start_counters() {
+    let (_state, _dir, path, encoded) = portal_state();
+    for (field, value) in [
+        ("next_id", u64::MAX),
+        ("next_id", 9_007_199_254_740_992),
+        ("next_line", 0),
+        ("next_line", u64::from(u32::MAX)),
+    ] {
+        let mut seed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        seed["start"][field] = value.into();
+        assert!(
+            matches!(
+                OrdinaryTailSeed::decode_for_path(&seed.to_string(), &path),
+                Err(AppError::InvalidInput(_))
+            ),
+            "accepted {field} = {value}"
+        );
+    }
+}
+
+#[test]
 fn ordinary_watcher_setup_failure_preserves_the_active_session() {
     let (state, dir, path, seed) = portal_state();
     let previous = start_controlled(&state, &path, 1, &seed);
@@ -162,6 +183,38 @@ fn ordinary_watcher_setup_failure_preserves_the_active_session() {
         state.tail_sessions.lock().unwrap()[&path].active.as_ref(),
         Some((TailSessionLease::Ordinary(1), _))
     ));
+}
+
+#[test]
+fn failed_ordinary_launch_allows_only_an_uncancelled_retry() {
+    for cancelled in [false, true] {
+        let (state, _dir, path, seed) = portal_state();
+        let previous = start_controlled(&state, &path, 1, &seed);
+        let lease = TailSessionLease::Ordinary(3);
+        let result = admit_tail_start(&state, &path, &lease, Some(&seed), |_| {
+            Err(AppError::State("watch setup failed".into()))
+        });
+        assert!(result.is_err());
+        admit_tail_start(
+            &state,
+            &path,
+            &TailSessionLease::Ordinary(2),
+            Some(&seed),
+            |_| panic!("older lease cannot replace the active watcher"),
+        )
+        .unwrap();
+        if cancelled {
+            control_tail(&state, &path, &lease, TailControl::Stop).unwrap();
+        }
+        let mut launched = false;
+        admit_tail_start(&state, &path, &lease, Some(&seed), |_| {
+            launched = true;
+            Ok(tail::TailSession::controlled().0)
+        })
+        .unwrap();
+        assert_eq!(launched, !cancelled);
+        assert_eq!(previous.load(Ordering::Relaxed), !cancelled);
+    }
 }
 
 #[test]

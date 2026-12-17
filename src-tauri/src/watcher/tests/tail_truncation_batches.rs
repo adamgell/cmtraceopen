@@ -5,6 +5,30 @@ use std::fs;
 const INVENTORY: &str =
     include_str!("../../../tests/corpus/intune_device_inventory/clean/InventoryAdaptor.log_");
 
+#[cfg(windows)]
+#[test]
+fn retired_growth_after_length_sample_marks_coverage_incomplete() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A.lo_");
+    fs::write(&path, "closed row\nopen").unwrap();
+    let mut reader = TailReader::new(path.clone(), 0, ResolvedParser::plain_text(), 0, 1);
+    let mut held = fs::File::open(&path).unwrap();
+    let end = held.metadata().unwrap().len();
+    let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(writer, " row").unwrap();
+    drop(writer);
+
+    let (batch, incomplete) = reader
+        .read_retired_input(&mut held, end, Instant::now())
+        .unwrap();
+    assert!(incomplete, "archive grew beyond the sampled read boundary");
+    assert_eq!(batch.entries.len(), 1);
+    assert_eq!(batch.entries[0].message, "closed row");
+    assert_eq!(batch.observed_through_line, Some(1));
+}
+
 #[test]
 fn stale_seed_company_portal_reset_waits_for_idle() {
     assert_stale_seed_reset(false);
