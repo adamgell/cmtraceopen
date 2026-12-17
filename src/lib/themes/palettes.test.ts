@@ -5,6 +5,33 @@ import type { ThemeId } from "./types";
 
 const WCAG_AA_TEXT = 4.5;
 
+// This source convention catches new standalone reads, including indexed
+// severity lookups. Render tests verify the actual surfaces at selection time.
+it("keeps severity text and status foreground next to the matching background", () => {
+  const sources = import.meta.glob<string>(["/src/**/*.{ts,tsx}", "!/src/**/*.test.*"], {
+    query: "?raw", import: "default", eager: true,
+  });
+  const unpaired: string[] = [];
+  for (const [path, source] of Object.entries(sources)) {
+    if (!/\b(?:severityPalette|LogSeverityPalette|themeSeverityPalettes)\b/.test(source)) continue;
+    const lines = source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "").split(/\r?\n/);
+    for (const [index, line] of lines.entries()) {
+      for (const match of line.matchAll(/([\w$.]+(?:\[[^\]]+\])?)\.(?:text|foreground)\b/g)) {
+        const owner = match[1];
+        // Event Log words have dedicated neutral-surface tokens. Its selection
+        // and badge stroke have their own contrast tests in evtx-visual-tokens.
+        if (path.endsWith("/evtx-visual-tokens.ts") &&
+            (owner === "eventLog" || owner === "selection" || line.trim() === "border: palette.warning.text,")) continue;
+        const nearby = lines.slice(Math.max(0, index - 2), index + 3);
+        if (!nearby.some((part) => part.includes(owner + ".background"))) {
+          unpaired.push(path + " " + line.trim());
+        }
+      }
+    }
+  }
+  expect(unpaired).toEqual([]);
+});
+
 function relativeLuminance(hex: string): number {
   const match = /^#([0-9a-f]{6})$/i.exec(hex);
   if (!match) throw new Error(`Expected #RRGGBB, got ${hex}`);
