@@ -82,6 +82,9 @@ export type EvtxCoverageGapKind =
   | "unsupported"
   | "accessDenied"
   | "missing"
+  | "unmatchedWildcard"
+  | "wildcardUnsupported"
+  | "wildcardAccessDenied"
   | "invalidPattern"
   | "limitReached"
   | "empty"
@@ -113,9 +116,10 @@ export interface EvtxCoverageGap {
   providerMessage?: ProviderMessageCoverage;
 }
 
-export type EvtxArchiveMemberKind = "evtx" | "text" | "registry" | "binary";
+export type EvtxArchiveMemberKind = "evtx" | "text" | "registry" | "binary" | "directory";
 export type EvtxArchiveMemberOutcome =
   | "parsed"
+  | "inventoryOnly"
   | "unsupported"
   | "malformed"
   | "duplicate"
@@ -125,6 +129,7 @@ export interface EvtxArchiveMember {
   kind: EvtxArchiveMemberKind;
   sha256?: string;
   outcome: EvtxArchiveMemberOutcome;
+  omittedCount?: number;
 }
 export interface EvtxParseResult {
   records: EvtxRecord[];
@@ -154,6 +159,9 @@ export type EventLogSourceCoverage =
   | { kind: "accessDenied"; path: string; reason: string }
   | { kind: "missing"; path: string; reason: string }
   | { kind: "empty"; path: string; reason: string }
+  | { kind: "unmatchedWildcard"; path: string; reason: string }
+  | { kind: "wildcardUnsupported"; path: string; reason: string }
+  | { kind: "wildcardAccessDenied"; path: string; reason: string }
   | { kind: "invalidPattern"; path: string; reason: string }
   | { kind: "limitReached"; path: string; reason: string };
 

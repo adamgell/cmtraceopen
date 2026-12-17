@@ -814,6 +814,38 @@ describe("EventLogWorkspace fixtures", () => {
     useEvtxStore.getState().reset();
   });
 
+  it.each([false, true])("keeps archive inventory separate from unread coverage (refused=%s)", async (refused) => {
+    const sha256 = "a".repeat(64);
+    const source = "bundle.zip::logs/link.bin";
+    const reason = `unsupported binary member retained as inventory (sha256:${sha256})`;
+    const gap = { source, kind: "unsupported", reason };
+    const archiveMembers = [
+      { path: "bundle.zip::logs", kind: "directory", outcome: "inventoryOnly" },
+      { path: "bundle.zip::logs/app.reg", kind: "registry", outcome: "inventoryOnly", sha256 },
+      { path: "bundle.zip::logs/app.bin", kind: "binary", outcome: "inventoryOnly", sha256 },
+      ...(refused ? [{ path: source, kind: "binary", outcome: "unsupported" }] : []),
+    ];
+    invoke.mockResolvedValueOnce({
+      records: [], channels: [], totalRecords: 0, parseErrors: refused ? 1 : 0,
+      archiveMembers,
+      coverageGaps: refused ? [gap] : [],
+      errorMessages: refused ? [`${source}: ${reason}`] : [],
+    });
+    await useEvtxStore.getState().parseFiles(["bundle.zip"]);
+    expect(useEvtxStore.getState().coverageDetails).toEqual(refused ? [gap] : []);
+    expect(useEvtxStore.getState().archiveMembers).toEqual(archiveMembers);
+    render(<EventLogWorkspace />);
+    expect(screen.getByText(`Archive member provenance (${archiveMembers.length})`)).toBeInTheDocument();
+    expect(screen.getByText("bundle.zip::logs: directory inventory only")).toBeInTheDocument();
+    if (refused) {
+      expect(screen.getByText("1 gap in this view")).toBeInTheDocument();
+      expect(screen.getByText(`${source}: ${reason}`)).toBeInTheDocument();
+    } else {
+      expect(screen.getByText("3 archive members in this view")).toBeInTheDocument();
+      expect(screen.queryByText(/\bgaps? in this view/)).not.toBeInTheDocument();
+    }
+  });
+
   it("shows the Windows Logs / Applications tree with select controls", () => {
     seedFixtureEvents();
     render(<EventLogWorkspace />);

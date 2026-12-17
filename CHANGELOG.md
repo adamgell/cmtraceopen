@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- Secure Boot elevation passes file paths as literal arguments and preserves PowerShell output and exit codes, including when a path contains spaces, apostrophes or brackets (#682).
 - Removed Chrono from the Rust lockfile by limiting Tauri's serde_with dependency to its macros.
 - Updated the EVTX reader, ZIP archive reader, bundled SQLite library, and dependencies for cookies, JSON, and URLs to address security advisories.
 
