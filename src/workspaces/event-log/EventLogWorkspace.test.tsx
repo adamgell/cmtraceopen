@@ -83,8 +83,14 @@ function configureInvoke() {
   });
 }
 
+const stream = vi.hoisted(() => ({
+  complete: undefined as ((event: { payload: unknown }) => void) | undefined,
+}));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn().mockResolvedValue(() => undefined),
+  listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
+    if (name === "evtx-record-stream-complete") stream.complete = handler;
+    return () => undefined;
+  }),
 }));
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({
@@ -1048,6 +1054,114 @@ describe("EventLogWorkspace fixtures", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each([
+    "column order",
+    "display time zone",
+    "event text search",
+    "quick filter",
+    "selected channels",
+    "loading status",
+  ] as const)(
+    "keeps the relative time snapshot when %s changes",
+    async (presentation) => {
+      const complete = stream.complete;
+      if (!complete) throw new Error("Missing event stream completion listener");
+      vi.useFakeTimers();
+      const snapshotTime = Date.parse("2026-08-18T13:00:00.000Z");
+      const laterTime = snapshotTime + 30_000;
+      vi.setSystemTime(snapshotTime);
+      try {
+        seedFixtureEvents();
+        useEvtxStore.setState({
+          records: [
+            {
+              ...RECORD,
+              timestamp: "2026-08-18T12:00:00.001Z",
+              timestampEpoch: snapshotTime - 60 * 60 * 1000 + 1,
+            },
+          ],
+          timeWindow: "1h",
+        });
+        render(<EventLogWorkspace />);
+
+        const originalRecords = useEvtxStore.getState().records;
+        const snapshotLabel = `Last hour · as of ${new Date(snapshotTime).toLocaleString()}`;
+        expect(screen.getByText(snapshotLabel)).toBeVisible();
+        expect(recordGridRows(document.body)).toHaveLength(1);
+
+        vi.setSystemTime(laterTime);
+        switch (presentation) {
+          case "column order":
+            act(() => useEvtxStore.getState().moveColumnBy("level", 1));
+            expect(useEvtxStore.getState().columnConfig.order.slice(0, 2)).toEqual([
+              "timestamp",
+              "level",
+            ]);
+            break;
+          case "display time zone":
+            fireEvent.click(screen.getByTitle(/Click for UTC/));
+            expect(useEvtxStore.getState().timeZoneMode).toBe("utc");
+            break;
+          case "event text search":
+            fireEvent.change(screen.getByRole("textbox", { name: "Search events" }), {
+              target: { value: "Example" },
+            });
+            expect(useEvtxStore.getState().filterSearch).toBe("Example");
+            break;
+          case "quick filter":
+            fireEvent.change(screen.getByRole("textbox", { name: "Quick filter query" }), {
+              target: { value: "Example" },
+            });
+            expect(useEvtxStore.getState().quickFilter.query).toBe("Example");
+            break;
+          case "selected channels":
+            act(() => useEvtxStore.getState().toggleChannel("System"));
+            expect(useEvtxStore.getState().selectedChannels.has("System")).toBe(false);
+            break;
+          case "loading status":
+            act(() => useEvtxStore.setState({ isLoading: true }));
+            expect(useEvtxStore.getState().isLoading).toBe(true);
+            expect(screen.getByText(snapshotLabel)).toBeVisible();
+            act(() => useEvtxStore.setState({ isLoading: false }));
+            break;
+        }
+
+        expect(recordGridRows(document.body)).toHaveLength(1);
+        expect(screen.getByText(snapshotLabel)).toBeVisible();
+
+        expect(useEvtxStore.getState().records).toBe(originalRecords);
+        const [boundary] = originalRecords;
+        invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+          if (command === "load_markers") return null;
+          if (command !== "evtx_query_channels") return undefined;
+          complete({ payload: { channel: boundary.channel, requestId: args?.requestId, sequenceCount: 0, totalRecords: 1 } });
+          return { records: [boundary], channels: [], coverageGaps: [] };
+        });
+        await act(async () => {
+          const refresh = useEvtxStore.getState().refreshLoadedChannels();
+          // Run the stream's terminal grace timer against the same clock as Date.now().
+          await vi.advanceTimersByTimeAsync(100);
+          await refresh;
+        });
+        expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({ channels: [boundary.channel] }));
+        const state = useEvtxStore.getState();
+        expect(state.loadError).toBeNull();
+        expect(state.loadedChannels.has(boundary.channel)).toBe(true);
+        expect(state.records.map((row) => row.eventRecordId)).toEqual([boundary.eventRecordId]);
+        expect(recordGridRows(document.body)).toHaveLength(0);
+        expect(screen.getByText(`Last hour · as of ${new Date(laterTime).toLocaleString()}`)).toBeVisible();
+
+        const windowChangeTime = laterTime + 30_000;
+        vi.setSystemTime(windowChangeTime);
+        act(() => useEvtxStore.setState({ timeWindow: "24h" }));
+        expect(recordGridRows(document.body)).toHaveLength(1);
+        expect(screen.getByText(`Last 24 hours · as of ${new Date(windowChangeTime).toLocaleString()}`)).toBeVisible();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("gives level filters descriptive state to keyboard and screen-reader users", () => {
     seedFixtureEvents();
