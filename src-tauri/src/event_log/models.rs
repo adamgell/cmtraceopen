@@ -292,12 +292,15 @@ pub enum EvtxArchiveMemberKind {
     Text,
     Registry,
     Binary,
+    Directory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EvtxArchiveMemberOutcome {
     Parsed,
+    /// A directory or successfully inventoried file outside the event sources.
+    InventoryOnly,
     Unsupported,
     Malformed,
     Duplicate,
@@ -312,6 +315,9 @@ pub struct EvtxArchiveMember {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     pub outcome: EvtxArchiveMemberOutcome,
+    /// Only the bounded metadata summary represents more than one member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omitted_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

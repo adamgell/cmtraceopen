@@ -33,9 +33,10 @@ const COVERAGE_GAP_KINDS: Record<EvtxCoverageGapKind, true> = {
   limit: true,
   cancelled: true,
 };
-const ARCHIVE_MEMBER_KINDS = ["evtx", "text", "registry", "binary"] as const;
+const ARCHIVE_MEMBER_KINDS = ["evtx", "text", "registry", "binary", "directory"] as const;
 const ARCHIVE_MEMBER_OUTCOMES = [
   "parsed",
+  "inventoryOnly",
   "unsupported",
   "malformed",
   "duplicate",
@@ -65,6 +66,12 @@ function isArchiveMember(value: unknown): value is EvtxArchiveMember {
     ARCHIVE_MEMBER_OUTCOMES.includes(
       member.outcome as (typeof ARCHIVE_MEMBER_OUTCOMES)[number]
     ) &&
+    (member.omittedCount === undefined ||
+      (member.outcome === "limit" && member.kind === "binary" && member.sha256 === undefined &&
+        Number.isSafeInteger(member.omittedCount) && member.omittedCount > 0 && member.omittedCount <= 0xffff_ffff)) &&
+    (member.outcome !== "inventoryOnly" ||
+      (member.kind === "directory" && member.sha256 === undefined) ||
+      ((member.kind === "registry" || member.kind === "binary") && member.sha256 !== undefined)) &&
     (member.sha256 === undefined ||
       (typeof member.sha256 === "string" && /^[0-9a-fA-F]{64}$/.test(member.sha256)))
   );

@@ -1761,21 +1761,11 @@ where
         }
         archive_members.push(EvtxArchiveMember {
             path: format!("<archive member metadata: {omitted_archive_members} omitted>"),
+            omitted_count: Some(omitted_archive_members),
             kind: EvtxArchiveMemberKind::Binary,
             sha256: None,
             outcome: EvtxArchiveMemberOutcome::Limit,
         });
-        let gap = EvtxCoverageGap::new(
-            "<archive metadata>",
-            EvtxCoverageGapKind::Limit,
-            format!(
-                "archive member metadata limit of {MAX_ARCHIVE_MEMBER_METADATA} rows omitted \
-                 {omitted_archive_members} member outcomes"
-            ),
-        );
-        parse_errors = parse_errors.saturating_add(1);
-        error_messages.push(format_coverage_gap(&gap));
-        coverage_gaps.push(gap);
     }
     bound_result_coverage(&mut coverage_gaps, &mut error_messages);
 
