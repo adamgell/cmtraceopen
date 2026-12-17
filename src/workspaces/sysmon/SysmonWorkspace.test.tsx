@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { getAllThemes } from "../../lib/themes";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SysmonWorkspace } from "./SysmonWorkspace";
 import { useSysmonStore } from "./sysmon-store";
@@ -103,6 +104,30 @@ beforeEach(() => {
 });
 
 describe("SysmonWorkspace fixtures", () => {
+  it.each(getAllThemes())("keeps Sysmon severity colors paired in $id", ({ id, severityPalette }) => {
+    const labels = [["Error", "error"], ["Warning", "warning"], ["Info", "info"]] as const;
+    useUiStore.setState({ themeId: id });
+    useSysmonStore.getState().setResults({
+      ...analysis(),
+      events: labels.map(([severity], index) => ({ ...event(), id: index + 1, severity })),
+    });
+    render(<SysmonWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: /Events/ }));
+
+    for (const [label, kind] of labels) {
+      const row = screen.getByRole("button", { name: new RegExp(label) });
+      const pair = severityPalette[kind];
+      for (const selected of [false, true]) {
+        if (selected) fireEvent.click(row);
+        expect(row).toHaveAttribute("aria-selected", String(selected));
+        expect(within(row).getByText(label)).toHaveStyle({
+          color: pair.text,
+          backgroundColor: pair.background,
+        });
+      }
+    }
+  });
+
   it("SYSMON-001 shows the empty analyze state then dashboard after a result", () => {
     render(<SysmonWorkspace />);
 

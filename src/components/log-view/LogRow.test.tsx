@@ -3,7 +3,7 @@ import type { ComponentProps } from "react";
 import { describe, it, expect, vi } from "vitest";
 import { LogRow } from "./LogRow";
 import { getColumnDef } from "../../lib/column-config";
-import { themeSeverityPalettes } from "../../lib/themes/palettes";
+import { getAllThemes, lightTheme } from "../../lib/themes";
 import { contrastRatio } from "../../lib/color-contrast";
 import type { LogEntry, Severity } from "../../types/log";
 
@@ -32,10 +32,10 @@ function renderRow(
   overrides: Partial<LogEntry> = {},
   options: Partial<Pick<
     ComponentProps<typeof LogRow>,
-    "isFindMatch" | "isSelected" | "severityPalette" | "isMultiSelected" | "marker"
+    "isFindMatch" | "isSelected" | "theme" | "isMultiSelected" | "marker"
+    | "isCorrelated" | "correlationColor" | "mergeFileColor"
   >> = {},
 ) {
-  const palette = themeSeverityPalettes.light;
   const { container } = render(
     <LogRow
       entry={{ ...makeEntry(severity), ...overrides }}
@@ -47,7 +47,7 @@ function renderRow(
       listFontSize={13}
       rowLineHeight={18}
       logTextLineLimit={1}
-      severityPalette={palette}
+      theme={lightTheme}
       highlightText=""
       highlightCaseSensitive={false}
       onClick={vi.fn()}
@@ -69,23 +69,65 @@ function toHex(channels: number[]): string {
 }
 
 function rowFillHex(row: HTMLElement): string {
-  const background = cssColorChannels(row.style.backgroundColor);
-  if (!row.style.backgroundImage) return toHex(background);
-
-  // The previous highlight painted a flat color as a gradient with two identical stops.
-  const overlay = row.style.backgroundImage.match(/^linear-gradient\((rgba\([^)]+\)), \1\)$/)?.[1];
-  if (!overlay) throw new Error(`Unexpected row fill: ${row.style.backgroundImage}`);
-  const [red, green, blue, alpha] = cssColorChannels(overlay);
-  const tint = [red, green, blue];
-  return toHex(background.map((channel, index) => channel * (1 - alpha) + tint[index] * alpha));
+  let fill = cssColorChannels(row.style.backgroundColor);
+  const layers = row.style.backgroundImage;
+  if (!layers || layers === "none") return toHex(fill);
+  for (const layer of layers.split(/,\s*(?=linear-gradient\()/).reverse()) {
+    const stop = /^linear-gradient\((.+),\s*\1\)$/.exec(layer)?.[1];
+    if (!stop) throw new Error("Unexpected row fill " + layer);
+    const sample = document.createElement("span");
+    sample.style.color = stop;
+    const tint = cssColorChannels(sample.style.color);
+    const alpha = tint[3] ?? 1;
+    fill = fill.map((channel, i) => channel * (1 - alpha) + tint[i] * alpha);
+  }
+  return toHex(fill);
 }
 
-describe.each(Object.entries(themeSeverityPalettes))("Find match contrast in %s", (_theme, palette) => {
+describe("Solarized Dark Warning overlays", () => {
+  const theme = getAllThemes().find(({ id }) => id === "solarized-dark");
+  if (!theme) throw new Error("Expected the Solarized Dark theme");
+  const marker = { lineId: 1, category: "confirmed", color: "#4ade80", added: "2026-01-01T00:00:00Z" };
+  const mergeFileColor = theme.severityPalette.mergeColors[0];
+  const correlation = { isCorrelated: true, correlationColor: mergeFileColor, mergeFileColor };
+
+  it.each([
+    ["Confirmed marker", { marker }],
+    ["correlation", correlation],
+    ["multi-selection", { isMultiSelected: true }],
+    ["Confirmed marker and multi-selection", { marker, isMultiSelected: true }],
+    ["correlation and multi-selection", { ...correlation, isMultiSelected: true }],
+  ] as const)("keeps the message and severity dot readable with %s", (_, options) => {
+    const row = renderRow("Warning", {}, { theme, ...options });
+    const fill = rowFillHex(row);
+    expect(fill.toLowerCase()).not.toBe(theme.severityPalette.warning.background.toLowerCase());
+    const message = row.querySelector<HTMLElement>(".col-message");
+    const dot = row.querySelector<HTMLElement>('[aria-label="Warning"] > span');
+    if (!message) throw new Error("Expected the Warning row message");
+    if (!dot) throw new Error("Expected the Warning severity dot");
+    const dotStyle = getComputedStyle(dot);
+    const dotColor = dotStyle.backgroundColor.toLowerCase() === "currentcolor"
+      ? dotStyle.color : dotStyle.backgroundColor;
+    expect.soft(contrastRatio(toHex(cssColorChannels(getComputedStyle(message).color)), fill)).toBeGreaterThanOrEqual(4.5);
+    expect.soft(contrastRatio(toHex(cssColorChannels(dotColor)), fill)).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe.each(getAllThemes())("Log row contrast in $id", (theme) => {
+  it.each([false, true])("keeps the selected text and dot visible with Find match %s", (isFindMatch) => {
+    const row = renderRow("Info", {}, { theme, isSelected: true, isFindMatch });
+    const foreground = toHex(cssColorChannels(row.style.color));
+    expect(contrastRatio(foreground, theme.fluentTheme.colorBrandBackground)).toBeGreaterThanOrEqual(4.5);
+    const dot = row.querySelector<HTMLElement>('[aria-label="Info"] > span');
+    if (!dot) throw new Error("Expected the Info severity dot");
+    expect(dot.style.backgroundColor.toLowerCase()).toBe("currentcolor");
+  });
+
   it.each(["Error", "Warning", "Info", "Success"] as const)(
     "keeps %s row text at a 4.5:1 contrast ratio",
     (severity) => {
-      const plain = renderRow(severity, {}, { severityPalette: palette });
-      const match = renderRow(severity, {}, { isFindMatch: true, severityPalette: palette });
+      const plain = renderRow(severity, {}, { theme });
+      const match = renderRow(severity, {}, { isFindMatch: true, theme });
       const background = rowFillHex(match);
       expect(contrastRatio(toHex(cssColorChannels(match.style.color)), background)).toBeGreaterThanOrEqual(4.5);
       expect(background).toBe(rowFillHex(plain));

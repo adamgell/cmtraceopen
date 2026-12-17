@@ -90,10 +90,8 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
   const logTextLineLimit = useUiStore((s) => s.logTextLineLimit);
   const fontFamily = useUiStore((s) => s.fontFamily);
   const themeId = useUiStore((s) => s.themeId);
-  const severityPalette = useMemo(
-    () => getThemeById(themeId).severityPalette,
-    [themeId]
-  );
+  const theme = getThemeById(themeId);
+  const { severityPalette } = theme;
   const filteredIds = useFilterStore((s) => s.filteredIds);
 
   // Column preferences from ui-store (persisted)
@@ -1090,7 +1088,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
                     listFontSize={listMetrics.fontSize}
                     rowLineHeight={listMetrics.rowLineHeight}
                     logTextLineLimit={logTextLineLimit}
-                    severityPalette={severityPalette}
+                    theme={theme}
                     highlightText={highlightText}
                     highlightCaseSensitive={highlightCaseSensitive}
                     onClick={handleRowClick}
