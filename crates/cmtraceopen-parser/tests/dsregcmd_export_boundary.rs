@@ -315,11 +315,28 @@ fn short_domain_fields_preserve_physical_lines_and_missing_values() {
 
     let earlier = redact_field_value("tenant", "port");
     let later = redact_field_value("tenant", "cache");
-    let repeated = " DomainName : PORT\n DomainName : CACHE\n DomainName : n/a\n";
-    assert_eq!(
-        redacted_status_text(repeated),
-        format!(" DomainName : {earlier}\n DomainName : {later}\n DomainName : n/a\n")
-    );
+    for ending in ["", " DomainName : n/a\n"] {
+        let repeated = format!(
+            " DomainName : PORT\n DomainName : CACHE\n{ending} Server Message : discovery failed for (port), CACHE. Next: support, cacheable, PORT.local and peer.CACHE\n"
+        );
+        let expected = format!(
+            "discovery failed for ({earlier}), {later}. Next: support, cacheable, PORT.local and peer.CACHE"
+        );
+        let evaluated_at = "2025-01-01T00:00:00Z".parse().expect("valid fixture time");
+        let analysis = analyze_text(&repeated, evaluated_at).expect("capture parses");
+        assert_eq!(
+            analysis.facts.registration.server_message.as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            analysis.facts.tenant_details.domain_name.as_deref(),
+            ending.is_empty().then_some(later.as_str())
+        );
+        assert_eq!(
+            redacted_status_text(&repeated),
+            format!(" DomainName : {earlier}\n DomainName : {later}\n{ending} Server Message : {expected}\n")
+        );
+    }
 }
 
 /// Evidence a native collector attaches to the analysis carries the same
@@ -488,6 +505,35 @@ fn raw_token_lookalikes_are_scrubbed_through_every_public_export() {
             "raw lookalike survived: {status}"
         );
     }
+}
+
+#[test]
+fn a_token_shaped_tenant_name_cannot_shield_raw_narrative_text() {
+    let shaped = cmtraceopen_parser::intune::apps::windows::common::redact_text(
+        "ComputerName=fixture-device",
+    );
+    let token = shaped.strip_prefix("ComputerName=").unwrap();
+    assert!(token.starts_with("[host:"));
+    let capture = STATUS_CAPTURE
+        .replace(
+            "TenantName : contoso.onmicrosoft.com",
+            &format!("TenantName : {token}"),
+        )
+        .replace(ON_PREM_DOMAIN, "host")
+        .replace(
+            "AADSTS50126 Invalid username or password for adele.vance@contoso.onmicrosoft.com",
+            &format!("é {token}; ComputerName=fixture-device; host τέλος"),
+        );
+    let domain = redact_field_value("tenant", "host");
+    let raw = token.replacen("host", &domain, 1);
+    let expected = format!("é {raw}; ComputerName={token}; {domain} τέλος");
+    let evaluated_at = "2025-01-01T00:00:00Z".parse().expect("valid fixture time");
+    let analysis = analyze_text(&capture, evaluated_at).expect("capture parses");
+    assert_eq!(
+        analysis.facts.registration.server_message.as_deref(),
+        Some(expected.as_str())
+    );
+    assert!(redacted_status_text(&capture).contains(&format!("Server Message : {expected}")));
 }
 
 /// Equal token bytes can have different origins in one exported message.

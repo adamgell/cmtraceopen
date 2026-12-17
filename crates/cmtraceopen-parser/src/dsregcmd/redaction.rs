@@ -197,6 +197,15 @@ impl IdentityLiterals {
         self.insert(literal, kind, literal.len() < MIN_UNBOUNDED_LITERAL_BYTES);
     }
 
+    // Facts keep only the final value, but earlier domains can still occur in prose.
+    fn collect_status_domains(&mut self, capture: &str) {
+        for line in capture.lines() {
+            if let Some(range) = super::parser::status_domain_name_range(line) {
+                self.push_identifier(&line[range], KIND_TENANT);
+            }
+        }
+    }
+
     /// Classify a display name, which may be a short ordinary word.
     fn push_display_name(&mut self, value: &str, kind: &str) {
         let literal = value.trim();
@@ -285,6 +294,11 @@ impl IdentityLiterals {
     ) -> Option<(usize, usize, &'a str)> {
         let mut best: Option<(usize, usize, &'a str)> = None;
         for literal in &self.values {
+            // A raw token spelling must not shield shorter identifiers inside it.
+            // The grammar has already separated its own generated spans.
+            if literal.canonical == literal.token {
+                continue;
+            }
             let Some((start, end)) = literal.next_match(haystack, folded, cursor) else {
                 continue;
             };
@@ -374,9 +388,23 @@ impl Projection {
 
 /// Project a fully assembled analysis into the form callers may publish.
 pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisResult {
-    let projection = Projection {
-        literals: collect_identity_literals(result),
-    };
+    project_analysis(result, collect_identity_literals(result))
+}
+
+pub(super) fn redacted_capture_analysis(
+    result: &DsregcmdAnalysisResult,
+    capture: &str,
+) -> DsregcmdAnalysisResult {
+    let mut literals = collect_identity_literals(result);
+    literals.collect_status_domains(capture);
+    project_analysis(result, literals)
+}
+
+fn project_analysis(
+    result: &DsregcmdAnalysisResult,
+    literals: IdentityLiterals,
+) -> DsregcmdAnalysisResult {
+    let projection = Projection { literals };
 
     DsregcmdAnalysisResult {
         facts: projection.facts(&result.facts),
@@ -901,6 +929,7 @@ fn capture_literals(capture_output: &str) -> IdentityLiterals {
     let mut literals = IdentityLiterals::default();
     if let Ok(facts) = super::parser::parse_dsregcmd(capture_output) {
         collect_fact_literals(&facts, &mut literals);
+        literals.collect_status_domains(capture_output);
     }
     literals
 }
