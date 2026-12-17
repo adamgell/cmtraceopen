@@ -514,6 +514,49 @@ describe("event-log live operations", () => {
     expect(after.tailChannels).toEqual(new Set(["System"]));
   });
 
+  it("stops each watch once when reset interrupts Stop during startup", async () => {
+    const systemStart = deferred<void>();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    const stopped: string[] = [];
+    let requestId: unknown;
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_start_tail" && args.channel === "System") {
+        requestId = args.requestId;
+        await systemStart.promise;
+      }
+      if (name === "evtx_stop_tail" && args.requestId === requestId) {
+        const channel = String(args.channel);
+        stopped.push(channel);
+        if (stopped.indexOf(channel) !== stopped.length - 1) {
+          throw new Error(`live tail for ${channel} was not found`);
+        }
+      }
+      return defaultInvoke(name, args);
+    });
+
+    let startup!: Promise<EvtxTailStatus[]>;
+    await act(async () => { startup = useEvtxStore.getState().startLiveTail(); });
+    expect(requestId).toBeDefined();
+    listeners.get("evtx-tail-batch")!({
+      payload: {
+        requestId, channel: "Application", sequence: 0, mode: "subscription",
+        records: [tailRecord(11)], coverageGaps: [],
+      },
+    });
+    expect(useEvtxStore.getState().tailRequestId).toBe(requestId);
+    const stopping = useEvtxStore.getState().stopLiveTail();
+    await act(async () => { useEvtxStore.getState().reset(); });
+    expect(stopped).toEqual(["Application"]);
+
+    await act(async () => {
+      systemStart.resolve(undefined);
+      await Promise.all([startup, stopping]);
+    });
+    expect(stopped).toEqual(["Application", "System"]);
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual([]);
+    expect(useEvtxStore.getState().tailRequestId).toBeNull();
+  });
+
   it("stops both watches when Stop is requested mid-startup after an Application batch", async () => {
     const systemStart = deferred<void>();
     const applicationStop = deferred<void>();

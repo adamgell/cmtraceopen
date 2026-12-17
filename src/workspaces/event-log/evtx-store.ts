@@ -1864,7 +1864,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     activeTailChannels = new Set(channels);
     const startingChannels = new Set(channels);
     pendingTailStarts.set(requestId, startingChannels);
-    const startedChannels = new Set<string>();
     const statuses = await Promise.all(
       channels.map(async (channel) => {
         try {
@@ -1878,9 +1877,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             ),
             remoteMachine,
           });
-          startedChannels.add(channel);
           startingChannels.delete(channel);
-          if (!isCurrentTailStart(requestId, sourceRequestId)) {
+          if (isCurrentTailStart(requestId, sourceRequestId)) {
+            if (!status.active) activeTailChannels.delete(channel);
+          } else if (status.active) {
             cleanupStaleTailStart(requestId, sourceRequestId, [channel]);
           }
           return status;
@@ -1903,10 +1903,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       })
     );
     finishTailStart(requestId);
-    if (!isCurrentTailStart(requestId, sourceRequestId)) {
-      cleanupStaleTailStart(requestId, sourceRequestId, startedChannels);
-      return [];
-    }
+    if (!isCurrentTailStart(requestId, sourceRequestId)) return [];
     const gaps = statuses.flatMap((status) => status.coverageGaps);
     const activeStatuses = statuses.filter((status) => status.active);
     const currentTailChannels = new Set(activeStatuses.map((status) => status.channel));
