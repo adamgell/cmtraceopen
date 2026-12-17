@@ -237,6 +237,17 @@ fn event_observation_is_independent_of_preview_budget() {
     assert!(pair.iter().any(|row| row.message == "first"));
     assert!(pair.iter().any(|row| row.message.contains("digest=")));
 
+    assert!(timeline.edges.is_empty(), "{:?}", timeline.edges);
+
+    let mut selected = timeline.clone();
+    selected
+        .items
+        .retain(|row| !row.message.contains("digest="));
+    let mut two = filler.clone();
+    two.event_record_id = 12_001;
+    two.message = "yy".into();
+    append(&mut selected, &[], &[two]);
+    assert!(selected.items.iter().all(|row| row.message != "yy"));
     // A projected placeholder must not consume the final byte of preview budget.
     filler.message = "y".into();
     filler.event_record_id = 12_000;
@@ -469,6 +480,13 @@ mod native_observation_identity {
         for copies in [[new_copy, old_copy], [old_copy, new_copy]] {
             let result = correlate_origins(copies.into_iter().chain([original, peer]));
             assert_eq!(result, expected);
+        }
+        let original_before_reuse = &before.items[0].origin;
+        for rows in [
+            [original_before_reuse, new_copy, peer],
+            [new_copy, original_before_reuse, peer],
+        ] {
+            assert_eq!(correlate_origins(rows), expected);
         }
     }
 

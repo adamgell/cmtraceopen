@@ -1008,6 +1008,7 @@ impl TimelineBuilder {
             compacted_items: self.bounded_projection_item_count,
             projected_messages: self.projected_message_count,
             original_bytes: self.projected_message_original_bytes,
+            retained_bytes: self.retained_message_preview_bytes,
             placeholder_bytes: self.projected_message_bytes,
         };
         if self.bounded_projection_item_count > 0 {
@@ -1071,10 +1072,14 @@ pub fn build(entries: &[LogEntry], records: &[EvtxRecord]) -> UnifiedTimeline {
 pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[EvtxRecord]) {
     let prior_counts = timeline.projection;
     let displayed_bytes: usize = timeline.items.iter().map(|item| item.message.len()).sum();
+    // Selections can remove placeholders without freeing retained preview bytes.
+    let retained = if prior_counts.projected_messages > 0 {
+        displayed_bytes.min(prior_counts.retained_bytes)
+    } else {
+        displayed_bytes
+    };
     let mut builder = TimelineBuilder {
-        retained_message_preview_bytes: displayed_bytes
-            .saturating_sub(prior_counts.placeholder_bytes)
-            .min(MAX_TIMELINE_MESSAGE_PREVIEW_BYTES),
+        retained_message_preview_bytes: retained.min(MAX_TIMELINE_MESSAGE_PREVIEW_BYTES),
         bounded_projection_item_count: prior_counts.compacted_items,
         projected_message_count: prior_counts.projected_messages,
         projected_message_original_bytes: prior_counts.original_bytes,

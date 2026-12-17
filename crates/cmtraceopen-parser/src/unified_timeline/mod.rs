@@ -372,6 +372,7 @@ pub struct TimelineCorrelationEdge {
 }
 
 /// Native counters used to carry one preview budget across multiple appends.
+/// Use the default value for timelines constructed without native preview accounting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TimelineProjection {
     /// Rows with bounded list-view fields.
@@ -380,6 +381,8 @@ pub struct TimelineProjection {
     pub projected_messages: usize,
     /// Original message bytes replaced.
     pub original_bytes: usize,
+    /// Preview bytes retained before placeholder substitution.
+    pub retained_bytes: usize,
     /// Bytes occupied by placeholders, outside the retained preview budget.
     pub placeholder_bytes: usize,
 }
@@ -1525,6 +1528,7 @@ pub fn correlate_origins_with_omissions<'a>(
         copy: bool,
     }
     let mut digests = HashMap::new();
+    let mut reused_digests = HashSet::new();
     let mut public_events = HashSet::new();
     let mut retained = HashMap::<_, Retained>::new();
     let mut selected: Vec<&TimelineOrigin> = Vec::new();
@@ -1536,24 +1540,29 @@ pub fn correlate_origins_with_omissions<'a>(
             }
             group.copy |= is_copy && digest.is_some();
             if let Some(digest) = digest {
+                if matches!(origin, TimelineOrigin::Event { identity_conflicts, .. }
+                    if identity_conflicts.iter().any(|name| name == REUSED_EVENT_RECORD_ID))
+                {
+                    reused_digests.insert(digest);
+                }
                 group.multiple_digests |= group
                     .native_digest
                     .replace(digest)
                     .is_some_and(|previous| previous != digest);
                 let slot = *digests.entry(digest).or_insert(selected.len());
                 if let Some(current) = selected.get_mut(slot) {
-                    // The same digest may appear before and after record-number reuse
-                    // was discovered. Preserve that evidence in either snapshot order.
+                    // Keep the selected original as endpoint. A later copy can
+                    // still disqualify the record number independently of that choice.
                     let priority = |row: &TimelineOrigin| match row {
                         TimelineOrigin::Event {
                             identity_conflicts,
                             duplicate_of,
                             ..
                         } => (
+                            duplicate_of.is_none(),
                             identity_conflicts
                                 .iter()
                                 .any(|name| name == REUSED_EVENT_RECORD_ID),
-                            duplicate_of.is_none(),
                         ),
                         _ => unreachable!("only events have native digests"),
                     };
@@ -1606,13 +1615,24 @@ pub fn correlate_origins_with_omissions<'a>(
         }
         !is_copy && !group.copy && !public_events.contains(origin)
     });
-    let reused_record_key = has_reused_event_record_numbers(origins.iter().copied());
+    let reused_record_key =
+        !reused_digests.is_empty() || has_reused_event_record_numbers(origins.iter().copied());
     let conflicting_ids = conflicting_event_ids(&origins);
     let observations = origins
         .iter()
         .copied()
         .filter(|origin| !is_transport_projected(origin))
-        .map(observation_from_origin)
+        .map(|origin| {
+            let mut observation = observation_from_origin(origin);
+            if matches!(origin, TimelineOrigin::Event { observation_digest: Some(digest), .. }
+                if reused_digests.contains(digest))
+            {
+                observation.exact_keys.retain(|key| {
+                    key.kind != TimelineCorrelationKeyKind::ProviderChannelEventRecord
+                });
+            }
+            observation
+        })
         .collect::<Vec<_>>();
     let projected = origins
         .into_iter()
