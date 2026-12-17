@@ -74,9 +74,7 @@ fn run_script(script_content: &str) -> Result<ScriptExecutionResult, AppError> {
     let stderr_str = stderr_path.to_string_lossy().to_string();
     let exitcode_str = exitcode_path.to_string_lossy().to_string();
 
-    // Write a small wrapper script that the elevated process will execute.
-    // It runs the real script, redirects all streams (including Write-Host
-    // via *>&1) to the stdout capture file, and writes the exit code.
+    // The wrapper captures Write-Host and other output separately from errors.
     let mut wrapper_file = tempfile::Builder::new()
         .suffix("_wrapper.ps1")
         .tempfile()
@@ -118,26 +116,30 @@ fn run_script(script_content: &str) -> Result<ScriptExecutionResult, AppError> {
         .output()
         .map_err(AppError::Io)?;
 
-    // Read captured output from the temp files.
-    let stdout_content = std::fs::read_to_string(&*stdout_path).unwrap_or_default();
-    let stderr_content = std::fs::read_to_string(&*stderr_path).unwrap_or_default();
-    let exit_code = std::fs::read_to_string(&*exitcode_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .unwrap_or(-1);
+    read_captured_result(&stdout_path, &stderr_path, &exitcode_path)
+}
 
-    // Temp paths are cleaned up on drop.
-    drop(script_path);
-    drop(stdout_path);
-    drop(stderr_path);
-    drop(exitcode_path);
-    drop(wrapper_path);
-    drop(launcher_path);
+#[cfg(any(target_os = "windows", test))]
+fn read_captured_result(
+    stdout_path: &std::path::Path,
+    stderr_path: &std::path::Path,
+    exitcode_path: &std::path::Path,
+) -> Result<ScriptExecutionResult, AppError> {
+    let read_stream = |path: &std::path::Path| -> Result<String, AppError> {
+        let bytes = std::fs::read(path).map_err(AppError::Io)?;
+        // Windows PowerShell redirects to BOM-marked UTF-16LE. pwsh writes UTF-8.
+        Ok(encoding_rs::UTF_8.decode(&bytes).0.into_owned())
+    };
+    let exit_code = std::fs::read_to_string(exitcode_path)
+        .map_err(AppError::Io)?
+        .trim()
+        .parse()
+        .unwrap_or(-1);
 
     Ok(ScriptExecutionResult {
         exit_code,
-        stdout: stdout_content,
-        stderr: stderr_content,
+        stdout: read_stream(stdout_path)?,
+        stderr: read_stream(stderr_path)?,
     })
 }
 
@@ -199,6 +201,23 @@ fn launch_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn capture_reader_decodes_utf16_and_utf8_without_a_bom_in_the_result() {
+        let root = tempfile::tempdir().unwrap();
+        let stdout = root.path().join("stdout");
+        let stderr = root.path().join("stderr");
+        let exitcode = root.path().join("exitcode");
+        fs::write(&stdout, [0xff, 0xfe, 0xe9, 0]).unwrap();
+        fs::write(&stderr, "stderr preserved").unwrap();
+        fs::write(&exitcode, "").unwrap();
+
+        let result = read_captured_result(&stdout, &stderr, &exitcode).unwrap();
+        assert_eq!(result.stdout, "é");
+        assert_eq!(result.stderr, "stderr preserved");
+        assert_eq!(result.exit_code, -1);
+    }
 
     #[test]
     #[cfg_attr(
@@ -206,8 +225,6 @@ mod tests {
         ignore = "requires Windows PowerShell 5.1; run explicitly with pwsh for a local transport check"
     )]
     fn native_launch_preserves_paths_and_captures_a_failing_script() {
-        use std::fs;
-
         let root = tempfile::tempdir().unwrap();
         let directory = root
             .path()
@@ -230,7 +247,7 @@ mod tests {
         fs::write(&wrapper, RUN_CAPTURED_SCRIPT).unwrap();
         fs::write(
             &script,
-            "Write-Output 'stdout preserved'\nWrite-Error 'stderr preserved' -ErrorAction Continue\nexit 23\n",
+            "Write-Output 'stdout preserved'\nWrite-Host 'host preserved'\nWrite-Error 'stderr preserved'\nexit 23\n",
         )
         .unwrap();
         // run_script reserves each capture file before starting PowerShell.
@@ -262,9 +279,11 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(stdout.is_file());
-        assert!(stderr.is_file());
-        assert_eq!(fs::read_to_string(exitcode).unwrap(), "23");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("transport verified"));
+        let result = read_captured_result(&stdout, &stderr, &exitcode).unwrap();
+        assert_eq!(result.exit_code, 23);
+        assert!(result.stdout.contains("stdout preserved"), "{result:?}");
+        assert!(result.stdout.contains("host preserved"), "{result:?}");
+        assert!(result.stderr.contains("stderr preserved"), "{result:?}");
+        assert!(!result.stdout.contains("stderr preserved"), "{result:?}");
     }
 }

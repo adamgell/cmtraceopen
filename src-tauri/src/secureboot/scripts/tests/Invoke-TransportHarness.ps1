@@ -35,14 +35,3 @@ function Start-Process {
 }
 
 & $env:CMTRACE_TEST_LAUNCHER @PSBoundParameters
-
-if ((Get-Content -LiteralPath $StdoutPath -Raw) -notmatch 'stdout preserved') {
-    throw 'The target stdout did not reach the requested capture file.'
-}
-if ((Get-Content -LiteralPath $StderrPath -Raw) -notmatch 'stderr preserved') {
-    throw 'The target stderr did not reach the requested capture file.'
-}
-if ((Get-Content -LiteralPath $ExitCodePath -Raw) -ne '23') {
-    throw 'The target exit code did not reach the requested capture file.'
-}
-Write-Output 'transport verified'
