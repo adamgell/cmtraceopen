@@ -1034,7 +1034,7 @@ describe("event-log live operations", () => {
     expect(useEvtxStore.getState().tailRequestId).toBeNull();
   });
 
-  it("releases registered siblings when Stop interrupts collective Start", async () => {
+  it.each(["quiet", "delivered", "started"])("releases registered siblings when Stop interrupts collective Start (%s)", async (sibling) => {
     const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
     const channels = ["Application", "Setup", "System"];
     useEvtxStore.setState((state) => ({
@@ -1078,7 +1078,7 @@ describe("event-log live operations", () => {
         if (channel === "Application") await applicationStop.promise;
         return {
           requestId, channel, mode, active: false,
-          nextSequence: channel === "Application" ? 1 : 0,
+          nextSequence: channel === "Application" || sibling === "delivered" ? 1 : 0,
           coverageGaps: channel === "System" ? [tailOmission("System", 9)] : [],
         };
       }
@@ -1108,9 +1108,20 @@ describe("event-log live operations", () => {
 
     systemStart.resolve(undefined);
     await nextTask();
+    if (sibling === "delivered") {
+      emit({ payload: {
+        requestId, channel: "System", sequence: 0, mode: "subscription",
+        records: [{ ...tailRecord(12), channel: "System" }], coverageGaps: [],
+      } });
+      expect(useEvtxStore.getState().tailChannels.has("System")).toBe(true);
+    } else if (sibling === "started") {
+      setupStart.resolve(undefined);
+      await starting;
+      expect(useEvtxStore.getState().tailChannels.has("System")).toBe(true);
+    }
     applicationStop.resolve(undefined);
     await nextTask();
-    setupStart.resolve(undefined);
+    if (sibling !== "started") setupStart.resolve(undefined);
     await Promise.all([starting, stopping]);
     await nextTask();
 
@@ -1124,11 +1135,12 @@ describe("event-log live operations", () => {
     expect.soft([...registered]).toEqual([]);
 
     const state = useEvtxStore.getState();
-    expect(state.records.map(({ channel, eventRecordId }) => [channel, eventRecordId]))
-      .toEqual([["Application", 11]]);
-    expect(state.tailRequestId).toBeNull();
-    expect(state.tailChannels.size).toBe(0);
-    expect(state.tailCoverageGaps).toContainEqual(tailOmission("System", 9));
+    const expectedRows = sibling === "delivered" ? [["Application", 11], ["System", 12]] : [["Application", 11]];
+    expect(state.records.map(({ channel, eventRecordId }) => [channel, eventRecordId]).sort()).toEqual(expectedRows);
+    expect.soft(state.tailRequestId).toBeNull();
+    expect.soft(state.tailChannels.size).toBe(0);
+    expect(state.tailCoverageGaps.filter((gap) => gap.source === "System" && gap.kind === "tailDiagnosticsCoalesced"))
+      .toEqual([tailOmission("System", 9)]);
   });
 
   it("accepts sequence zero after restarting the live tail with a fresh request", async () => {

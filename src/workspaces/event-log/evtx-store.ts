@@ -2248,7 +2248,14 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const remainingChannels = new Set(
       [...current.tailChannels].filter((channel) => activeTailOwners.has(channel)),
     );
-    if (ownsStart && remainingChannels.size === 0) supersedeActiveTailStart(current);
+    // A sibling first published during Stop still belongs to the interrupted Start.
+    const keepStart = [...remainingChannels].some((channel) =>
+      state.tailChannels.has(channel) || activeTailOwners.get(channel) !== requestId,
+    );
+    if (ownsStart && !keepStart) {
+      supersedeActiveTailStart(current);
+      remainingChannels.clear();
+    }
     for (const outcome of completedStops) pruneTailWatch(outcome.requestId);
     set((current) => ({
       tailMode: remainingChannels.size > 0 ? aggregateTailMode([...activeTailModes.values()]) : null,
