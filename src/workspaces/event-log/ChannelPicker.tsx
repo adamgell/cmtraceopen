@@ -248,6 +248,7 @@ export function ChannelPicker() {
                   <Button
                     size="small"
                     appearance="primary"
+                    disabled={clearingSource}
                     onClick={loadSelectedChannels}
                     style={{ flex: 1, fontSize: `${metrics.fontSize}px` }}
                   >

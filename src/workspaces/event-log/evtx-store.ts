@@ -1655,6 +1655,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
   loadSelectedChannels: async () => {
     const state = get();
+    if (state.sourceMode === "live" && isEventLogSourceClearing(state)) return;
     const unloaded = [...state.selectedChannels].filter(
       (channel) => !state.loadedChannels.has(channel)
     );

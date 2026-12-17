@@ -227,6 +227,64 @@ describe("event-log live operations", () => {
     },
   );
 
+  it.each(["button", "stale callback"])("keeps a confirmed Clear in control during Load 1 via %s", async (trigger) => {
+    const stopped = deferred<void>();
+    const defaultInvoke = invoke.getMockImplementation()!;
+    const terminal = listeners.get("evtx-record-stream-complete");
+    if (!terminal) throw new Error("Event Logs stream listener is missing");
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_stop_tail" && args.channel === "Application") await stopped.promise;
+      if (name !== "evtx_query_channels") return defaultInvoke(name, args);
+      queueMicrotask(() => terminal({ payload: {
+        channel: "System", requestId: args.requestId, sequenceCount: 0, totalRecords: 1,
+      } }));
+      return {
+        records: [{ ...tailRecord(12), channel: "System" }],
+        channels: [{ name: "System", eventCount: 1, sourceType: "live" }],
+        totalRecords: 1, parseErrors: 0, errorMessages: [],
+      };
+    });
+    useEvtxStore.setState({ loadedChannels: new Set(["Application"]), records: [tailRecord(11)] });
+    await useEvtxStore.getState().startLiveTail();
+    const before = useEvtxStore.getState();
+    const picker = render(<ChannelPicker />);
+    confirmChannelClear();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "evtx_stop_tail", expect.objectContaining({ channel: "Application" }),
+    ));
+    const pending = useEvtxStore.getState().clearingMachines.get(null);
+    const load = picker.getByRole("button", { name: "Load 1" }) as HTMLButtonElement;
+    const disabled = load.disabled;
+    let request: Promise<void> | undefined;
+    if (trigger === "button") fireEvent.click(load);
+    else act(() => { request = before.loadSelectedChannels(); });
+    const during = useEvtxStore.getState();
+    await act(async () => {
+      stopped.resolve();
+      await pending;
+      await request;
+    });
+    await waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
+
+    expect(before.tailRequestId).not.toBeNull();
+    expect(during.tailRequestId).toBe(before.tailRequestId);
+    expect(during.loadGeneration).toBe(before.loadGeneration);
+    expect(disabled).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("evtx_clear_channel", {
+      channel: "Application", confirmed: true, remoteMachine: null,
+    });
+    expect(invoke.mock.calls.some(([name]) => name === "evtx_query_channels")).toBe(false);
+    expect(useEvtxStore.getState().records.some(row => row.eventRecordId === 11)).toBe(false);
+    act(() => useEvtxStore.getState().setSelectedChannels(new Set(["System"])));
+    fireEvent.click(picker.getByRole("button", { name: "Load 1" }));
+    await waitFor(() => expect(useEvtxStore.getState().loadedChannels).toEqual(new Set(["System"])));
+    expect(invoke.mock.calls.filter(([name]) => name === "evtx_clear_channel" || name === "evtx_query_channels")
+      .map(([name, args]) => [name, args.channels ?? args.channel])).toEqual([
+      ["evtx_clear_channel", "Application"], ["evtx_query_channels", ["System"]],
+    ]);
+    expect(useEvtxStore.getState().records.map(row => [row.channel, row.eventRecordId])).toEqual([["System", 12]]);
+  });
+
   it("blocks Stop during Clear and retains the unaffected watch after success", async () => {
     const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
     const defaultInvoke = invoke.getMockImplementation()!;
