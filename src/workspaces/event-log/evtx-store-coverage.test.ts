@@ -1915,8 +1915,8 @@ describe("remote event sources", () => {
     ]);
   });
 
-  it.each(["lab\0host", "\\\\\tlab-host", "\\\\\u0085lab-host", "\\\\  "])(
-    "rejects a control character or empty remote machine before IPC (%j)",
+  it.each(["lab\0host", "\\\\\tlab-host", "\\\\\u0085lab-host", "\\\\  ", "LAB-A/extra", "\\\\LAB-A\\extra"])(
+    "rejects an invalid remote machine before IPC (%j)",
     async (machine) => {
       await useEvtxStore.getState().enumerateRemoteChannels(machine);
 
