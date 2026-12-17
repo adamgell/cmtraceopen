@@ -538,7 +538,7 @@ fn security_event_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r"(?im)(?P<label>(?:^|[:=])[ \t]*(?:(?P<account>(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain))|Workstation[ \t]+Name|(?P<address>Source[ \t]+Network[ \t]+Address))[ \t]*:[ \t]*)(?P<value>[^\r\n]*)",
+            r"(?imR)(?P<label>(?:^|[:=])[ \t]*(?:(?P<account>(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain))|Workstation[ \t]+Name|(?P<address>Source[ \t]+Network[ \t]+Address))[ \t]*:[ \t]*)(?P<value>[^\r\n]*)",
         )
         .expect("rendered Security event field regex must compile")
     })
@@ -1376,6 +1376,24 @@ mod tests {
         assert!(masked
             .contains("\tNetwork Account Domain:\t\r\n\tAuthentication Package:\tNegotiate\r\n"));
         assert_eq!(super::redact_text(&masked), masked);
+    }
+
+    #[test]
+    fn security_logon_masks_domains_after_each_line_ending() {
+        for end in ["\r", "\n", "\r\n"] {
+            let message =
+                format!("\tAccount Name:\tAdministrator{end}\tAccount Domain:\tWORKGROUP\r\n");
+            let masked = super::redact_text(&message);
+            assert_eq!(
+                masked,
+                format!(
+                    "\tAccount Name:\t{}{end}\tAccount Domain:\t{}\r\n",
+                    super::redact_field_value("account", "Administrator"),
+                    super::redact_field_value("account", "WORKGROUP"),
+                )
+            );
+            assert_eq!(super::redact_text(&masked), masked);
+        }
     }
 
     #[test]
