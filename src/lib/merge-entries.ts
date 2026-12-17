@@ -27,6 +27,8 @@ export interface MergedTabState {
   unavailableTails?: ReadonlySet<string>;
   /** Sources with incomplete archived rows during this merged session. */
   partialArchiveSources?: ReadonlySet<string>;
+  /** Latest rewrite observed while older copies of a file remain in the merged view. */
+  retainedGenerations?: ReadonlyMap<string, number>;
   tailEvents?: Record<string, {
     epoch: number;
     sequence: number;

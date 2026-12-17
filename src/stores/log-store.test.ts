@@ -959,9 +959,9 @@ describe("merged IME record identity", () => {
   it.each([false, true])("keeps an IME row after wrapped attributes in a snapshot (retired=%s)", retired => {
     const store = useLogStore.getState();
     // The timestamp attributes wrap, but the rendered message occupies just line 1.
-    setCachedTabSnapshot(filePath, {
-      ...getCachedTabSnapshot(filePath)!, entries: [first], totalLines: 2,
-    });
+    const snapshot = getCachedTabSnapshot(filePath);
+    if (!snapshot) throw new Error("Expected the cached AgentExecutor snapshot");
+    setCachedTabSnapshot(filePath, { ...snapshot, entries: [first], totalLines: 2 });
     store.createMergedTab([filePath, sibling]);
     const entries = [{ ...second, lineNumber: 2 }];
     if (retired) {
@@ -1010,7 +1010,8 @@ describe("merged IME record identity", () => {
 
 describe("merged watched archive", () => {
   it.each(["live first", "archive first", "different identity", "different content",
-    "truncate live first", "truncate archive first"] as const)(
+    "truncate live first", "truncate archive first",
+    "round trip unchanged", "round trip empty truncate"] as const)(
     "only shows a proven physical row once when both paths rotate (%s)", (order) => {
       const live = "/logs/A.log";
       const archive = "/logs/A.lo_";
@@ -1048,7 +1049,8 @@ describe("merged watched archive", () => {
       };
       const originals = () => useLogStore.getState().entries.filter(row => row.message === "original");
       const truncate = order.startsWith("truncate");
-      const sameFile = truncate || order === "live first" || order === "archive first";
+      const roundTrip = order.startsWith("round trip");
+      const sameFile = roundTrip || truncate || order === "live first" || order === "archive first";
       const expected = sameFile ? 1 : 2;
       const selected = originals()[0].id;
       useLogStore.setState({ selectedId: selected });
@@ -1078,6 +1080,44 @@ describe("merged watched archive", () => {
       expect(originals()).toHaveLength(expected);
 
       if (!sameFile) return;
+      if (roundTrip) {
+        const emptied = order === "round trip empty truncate";
+        let sequence = 1;
+        if (emptied) {
+          const empty = store.admitMergedTail({
+            filePath: archive, entries: [], reset: true, ordinaryWatchEpoch: 2, ordinaryTailSequence: ++sequence,
+            sourceIdentity: identity(1), amendments: [], observedThroughLine: null, parseErrors: 0,
+          });
+          expect(empty?.reset).toBe(true);
+          store.resetMergedEntries(archive, [], null);
+          expect(originals()).toHaveLength(1);
+        }
+        const replaceArchive = (from: number, to: number, entry: typeof original) => {
+          const entries = [{ ...entry, filePath: archive }];
+          const update = store.admitMergedTail({
+            filePath: archive, entries, reset: true, ordinaryWatchEpoch: 2, ordinaryTailSequence: ++sequence,
+            sourceIdentity: identity(to), replacedIdentity: identity(from),
+            retiredSource: { path: `/logs/A.spare-${from}` },
+            amendments: [], observedThroughLine: 1, parseErrors: 0,
+          });
+          expect(update?.reset).toBe(true);
+          expect(update?.retiredSource?.identity).toBe(identity(from));
+          store.resetMergedEntries(archive, entries, 1, update?.retiredSource);
+        };
+        // Moving an empty file aside leaves no retired row to carry the rewrite boundary.
+        replaceArchive(1, 5, { ...original, message: "later", timestamp: 200_000 });
+        expect(originals()).toHaveLength(1);
+        expect(useLogStore.getState().mergedTabState?.mergedEntries.filter(row =>
+          row.filePath === archive && row.retiredSource?.identity === identity(1)
+        )).toHaveLength(emptied ? 0 : 1);
+        replaceArchive(5, 1, original);
+        expect(useLogStore.getState().mergedTabState?.mergedEntries.filter(row =>
+          row.message === "original"
+        )).toHaveLength(2);
+        expect(originals()).toHaveLength(emptied ? 2 : 1);
+        expect(selectOriginal()).toHaveLength(emptied ? 1 : 0);
+        return;
+      }
       let archiveEpoch = 2;
       if (truncate) {
         const rewritten = [{ ...original, filePath: archive }];

@@ -601,12 +601,14 @@ function withTailCursor(
   };
 }
 
+function mergedRowIdentity(merged: MergedTabState, row: LogEntry) {
+  return row.retiredSource ? row.retiredSource.identity : merged.tailEvents?.[row.filePath]?.sourceIdentity;
+}
+
 /** Keep both watcher histories, but show a verified physical record only once. */
 function projectMerged(merged: MergedTabState, state?: LogState) {
   const { mergedEntries, tailEvents, fileVisibility } = merged;
-  const identityOf = (row: LogEntry) => row.retiredSource
-    ? row.retiredSource.identity
-    : tailEvents?.[row.filePath]?.sourceIdentity;
+  const identityOf = (row: LogEntry) => mergedRowIdentity(merged, row);
   const owners = new Map<string, string>();
   const shared = new Set<string>();
   for (const row of mergedEntries) {
@@ -1797,22 +1799,35 @@ export const useLogStore = create<LogState>((set, get) => ({
     // An in-place rewrite keeps its filesystem identity but starts a new set of
     // record ordinals. Carry that boundary across later renames and restarts.
     let generation = previous?.generation ?? 0;
+    let retainedGenerations = merged.retainedGenerations;
     if (sourceIdentity && !sameSource) {
-      // On a restart replacedIdentity can refer to the original snapshot.
-      // Only a known previous identity can prove a different current file.
+      // A restart can name the original snapshot as the replaced file.
       if (previous?.sourceIdentity) generation = 0;
       for (const receipt of Object.values(merged.tailEvents ?? {})) {
         if (receipt.sourceIdentity === sourceIdentity) generation = Math.max(generation, receipt.generation ?? 0);
       }
+      // Keep rewrite history only for identities still represented in this tab.
+      const retained = new Map<string, number>();
       for (const row of merged.mergedEntries) {
         if (row.retiredSource?.identity === sourceIdentity) {
           generation = Math.max(generation, row.retiredSource.generation ?? 0);
         }
+        if (!retainedGenerations) continue;
+        const identity = mergedRowIdentity(merged, row);
+        const latest = identity && retainedGenerations.get(identity);
+        if (identity && latest) retained.set(identity, latest);
       }
+      generation = Math.max(generation, retained.get(sourceIdentity) ?? 0);
+      retainedGenerations = retained.size ? retained : undefined;
     }
     if (reset && (sameSource || !replacedIdentity)) generation++;
+    // A truncated file can move away empty, leaving no row to record the rewrite.
+    if ((reset || !sameSource) && sourceIdentity && generation > (retainedGenerations?.get(sourceIdentity) ?? 0)) {
+      retainedGenerations = new Map(retainedGenerations).set(sourceIdentity, generation);
+    }
     const next = {
       ...merged,
+      retainedGenerations,
       tailEvents: {
         ...merged.tailEvents,
         [filePath]: { epoch, sequence, sourceIdentity, generation, seedLine, replayThroughLine },
@@ -1820,7 +1835,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     };
     // An identity-only receipt can establish or withdraw proof without adding a row.
     if (!payload.reset && previous?.sourceIdentity !== sourceIdentity && merged.mergedEntries.some(row => {
-      const identity = row.retiredSource ? row.retiredSource.identity : merged.tailEvents?.[row.filePath]?.sourceIdentity;
+      const identity = mergedRowIdentity(merged, row);
       return row.filePath !== filePath && identity !== undefined &&
         (identity === sourceIdentity || identity === previous?.sourceIdentity);
     })) {
