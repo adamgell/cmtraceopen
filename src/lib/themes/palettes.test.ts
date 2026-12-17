@@ -16,20 +16,33 @@ function unpairedReads(sources: Record<string, string>): string[] {
     expect(errors).toEqual([]);
     const code = (node: ESTree.Node) => source.slice(node.start, node.end);
     const paired = new Set<number>();
+    function staticName(key: ESTree.Node, computed = false): string | undefined {
+      if (key.type === "Identifier" && !computed) return key.name;
+      if (key.type === "Literal" && typeof key.value === "string") return key.value;
+      return undefined;
+    }
     function pair(fg?: ESTree.Node, bg?: ESTree.Node) {
       if (fg?.type !== "MemberExpression" || bg?.type !== "MemberExpression") return;
-      if (code(bg.property) === "background" && code(fg.object) === code(bg.object)) {
+      if (staticName(bg.property, bg.computed) === "background" && code(fg.object) === code(bg.object)) {
         paired.add(fg.start);
       }
     }
     const logRow = path.endsWith("/log-view/LogRow.tsx");
     const eventLog = path.endsWith("/event-log/evtx-visual-tokens.ts");
-    const isInk = (key: ESTree.Node) => /^(?:text|foreground)$/.test(code(key).replace(/['"]/g, ""));
+    const isInk = (key: ESTree.Node) => /^(?:text|foreground)$/.test(staticName(key) ?? "");
     new Visitor({
       ObjectExpression(node) {
-        const fields = new Map(node.properties.flatMap((p) =>
-          p.type === "Property" ? [[code(p.key), p.value] as const] : [],
-        ));
+        const fields = new Map<string, ESTree.Node>();
+        for (const p of node.properties) {
+          const name = p.type === "Property" ? staticName(p.key, p.computed) : undefined;
+          if (p.type !== "Property" || name === undefined) {
+            // A spread or dynamic key may replace any earlier field.
+            fields.clear();
+            continue;
+          }
+          if (name === "background") fields.delete("backgroundColor");
+          fields.set(name, p.value);
+        }
         pair(fields.get("color"), fields.get("backgroundColor"));
         pair(fields.get("rowText"), fields.get("rowBackground"));
         pair(fields.get("foreground"), fields.get("background"));
@@ -70,12 +83,30 @@ function unpairedReads(sources: Record<string, string>): string[] {
   return violations;
 }
 
-it("allows a paired indexed severity style", () => {
-  const source = "const style = { color: severityPalette[kind].text, backgroundColor: severityPalette[kind].background };";
+it.each([
+  "const style = { color: severityPalette[kind].text, backgroundColor: severityPalette[kind].background };",
+  `const style = { color: severityPalette[kind]["text"], backgroundColor: severityPalette[kind]["background"] };`,
+  `const style = { "color": severityPalette.error.text, 'backgroundColor': severityPalette.error.background };`,
+  `const style = { ...defaults, ["color"]: severityPalette.error.text, ['backgroundColor']: severityPalette.error.background };`,
+  "const style = { ...defaults, color: severityPalette.error.text, backgroundColor: severityPalette.error.background };",
+])("allows a paired indexed severity style in %s", (source) => {
   expect(unpairedReads({ "/src/example.tsx": source })).toEqual([]);
 });
 
 it.each([
+  `...{ backgroundColor: "#ffffff" }`,
+  "...overrides",
+  `[key]: "#ffffff"`,
+  `["backgroundColor"]: "#ffffff"`,
+  `background: "#ffffff"`,
+])("rejects a severity fill followed by %s", (override) => {
+  const source = `const style = { color: severityPalette.error.text, backgroundColor: severityPalette.error.background, ${override} };`;
+  expect(unpairedReads({ "/src/example.tsx": source })).toEqual(["/src/example.tsx severityPalette.error.text"]);
+});
+
+it.each([
+  "const style = { color: severityPalette.error.text, [backgroundColor]: severityPalette.error.background };",
+  "const style = { color: severityPalette.error.text, backgroundColor: severityPalette.error[background] };",
   "const { text } = severityPalette.error; const style = { color: text };",
   "const { foreground: ink } = severityPalette.status.warning; const style = { color: ink };",
   "const style = { color: severityPalette.error.text, borderColor: severityPalette.error.background };",

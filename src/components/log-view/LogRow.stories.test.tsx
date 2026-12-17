@@ -112,7 +112,8 @@ describe("LogRow error codes and markers", () => {
 
     fireEvent.contextMenu(gutter);
     expect(screen.getByText("Bug")).toBeInTheDocument();
-    const menu = screen.getByText("Bug").parentElement!.parentElement!;
+    const menu = screen.getByText("Bug").parentElement?.parentElement;
+    if (!menu) throw new Error("Expected the marker menu around Bug");
     expect(menu.style.color).toBe(tokens.colorNeutralForeground1);
     expect(screen.getByText("Investigate")).toBeInTheDocument();
     expect(screen.getByText("Confirmed")).toBeInTheDocument();

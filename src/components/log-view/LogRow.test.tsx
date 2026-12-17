@@ -85,7 +85,8 @@ function rowFillHex(row: HTMLElement): string {
 }
 
 describe("Solarized Dark Warning overlays", () => {
-  const theme = getAllThemes().find(({ id }) => id === "solarized-dark")!;
+  const theme = getAllThemes().find(({ id }) => id === "solarized-dark");
+  if (!theme) throw new Error("Expected the Solarized Dark theme");
   const marker = { lineId: 1, category: "confirmed", color: "#4ade80", added: "2026-01-01T00:00:00Z" };
   const mergeFileColor = theme.severityPalette.mergeColors[0];
   const correlation = { isCorrelated: true, correlationColor: mergeFileColor, mergeFileColor };
@@ -100,8 +101,10 @@ describe("Solarized Dark Warning overlays", () => {
     const row = renderRow("Warning", {}, { theme, ...options });
     const fill = rowFillHex(row);
     expect(fill.toLowerCase()).not.toBe(theme.severityPalette.warning.background.toLowerCase());
-    const message = row.querySelector<HTMLElement>(".col-message")!;
-    const dot = row.querySelector<HTMLElement>('[aria-label="Warning"] > span')!;
+    const message = row.querySelector<HTMLElement>(".col-message");
+    const dot = row.querySelector<HTMLElement>('[aria-label="Warning"] > span');
+    if (!message) throw new Error("Expected the Warning row message");
+    if (!dot) throw new Error("Expected the Warning severity dot");
     const dotStyle = getComputedStyle(dot);
     const dotColor = dotStyle.backgroundColor.toLowerCase() === "currentcolor"
       ? dotStyle.color : dotStyle.backgroundColor;
@@ -115,7 +118,8 @@ describe.each(getAllThemes())("Log row contrast in $id", (theme) => {
     const row = renderRow("Info", {}, { theme, isSelected: true, isFindMatch });
     const foreground = toHex(cssColorChannels(row.style.color));
     expect(contrastRatio(foreground, theme.fluentTheme.colorBrandBackground)).toBeGreaterThanOrEqual(4.5);
-    const dot = row.querySelector<HTMLElement>('[aria-label="Info"] > span')!;
+    const dot = row.querySelector<HTMLElement>('[aria-label="Info"] > span');
+    if (!dot) throw new Error("Expected the Info severity dot");
     expect(dot.style.backgroundColor.toLowerCase()).toBe("currentcolor");
   });
 
