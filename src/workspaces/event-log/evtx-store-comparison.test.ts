@@ -1207,6 +1207,34 @@ describe("what fixes the anchor of a live comparison", () => {
     expect(outcome.result.channelsWithGaps).toEqual(["System"]);
   });
 
+  it("keeps a possible start gap when the wall clock steps back after evaluation", async () => {
+    let elapsed = 0;
+    const monotonic = vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+    try {
+      vi.setSystemTime(ANCHOR);
+      invoke.mockImplementation(async (name: string, rawArgs: unknown) => {
+        if (name !== "evtx_query_channels") return undefined;
+        elapsed = 30 * 60 * 1000;
+        vi.setSystemTime(ANCHOR + elapsed);
+        const result = streamedReply(rawArgs as QueryArgs, []);
+        vi.setSystemTime(ANCHOR + 5 * 60 * 1000);
+        return result;
+      });
+      await withClockRunning(useEvtxStore.getState().queryChannels(["System"]));
+    } finally {
+      monotonic.mockRestore();
+      installBridge();
+    }
+    useEvtxStore.setState({ selectedChannels: new Set(["System"]) });
+    await compareAll(1);
+    const outcome = settled();
+    expect(outcome.status).toBe("partial");
+    if (outcome.status !== "partial") return;
+    expect(outcome.result.prior.anchorEpoch).toBe(ANCHOR);
+    expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+    expect(outcome.result.gaps[0]).toContain("System may be missing up to 30 min");
+  });
+
   it("bounds the evaluation of a refreshed channel the same way", async () => {
     vi.setSystemTime(ANCHOR);
     invoke.mockImplementation(async (_name: string, rawArgs: unknown) => {
@@ -1510,8 +1538,8 @@ describe("comparing loaded files with their previous period", () => {
     expect(outcome.status).toBe("partial");
     if (outcome.status === "partial") {
       expect(outcome.result.gaps).toEqual([
-        "System.evtx chunk 12: chunk 12 could not be parsed",
         "C:/logs/Security.evtx: access denied",
+        "System.evtx chunk 12: chunk 12 could not be parsed",
       ]);
     }
     expect(invoke).not.toHaveBeenCalled();
@@ -1917,18 +1945,29 @@ describe("the anchor of a live comparison", () => {
   it("does not count its own queries as a read of the current period", async () => {
     await loadLiveAt(["System"], ANCHOR - 3 * HOUR);
     vi.setSystemTime(ANCHOR + HOUR);
-
+    const requests = new Set<string>();
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const run = comparePreviousPeriod(ANCHOR + HOUR);
-      await vi.waitFor(() => expect(comparisonQueries().length).toBeGreaterThanOrEqual(2));
-      const latest = comparisonQueries().slice(-2);
+      const pending = () => comparisonQueries().filter((query) => !requests.has(query.args.requestId));
+      await vi.waitFor(() => expect(pending()).toHaveLength(2));
+      const latest = pending();
+      const requestId = latest[0].args.requestId;
+      requests.add(requestId);
       for (const query of latest) {
-        complete(query.args.channels[0], 0, 0, query.args.requestId);
+        expect(query.args.requestId).toBe(requestId);
+        expect(JSON.stringify(query.args.filter.time)).toBe(windowJson(ANCHOR - 3 * HOUR));
+        complete(query.args.channels[0], 0, 0, requestId);
         query.resolve(reply(0));
       }
       await run;
-      // Application was read three hours after System, however often the previous period is read.
-      expect(settled().status).toBe("partial");
+      const outcome = settled();
+      expect(outcome.status).toBe("partial");
+      if (outcome.status === "partial") {
+        expect(outcome.result.channelsWithGaps).toEqual(["Application"]);
+        expect(outcome.result.gaps).toEqual([
+          `Current period: Application was read at ${iso(ANCHOR)}, 3 h after the comparison anchor ${iso(ANCHOR - 3 * HOUR)}, so the first 3 h of its current period is not covered.`,
+        ]);
+      }
     }
   });
 

@@ -110,6 +110,49 @@ pub struct ChannelScan {
     pub cancelled: bool,
 }
 
+impl ChannelScan {
+    /// Mark the start of a comparison as unverified unless the retained log reaches it.
+    /// A younger log alone cannot distinguish inactivity from discarded history.
+    pub fn note_comparison_retention(&mut self, channel: &str, from: &str, oldest: Option<&str>) {
+        let start = from.parse::<jiff::Timestamp>().ok();
+        let first = oldest.and_then(|time| time.parse::<jiff::Timestamp>().ok());
+        let reason = match (start, first) {
+            (Some(start), Some(first)) if first <= start => return,
+            (Some(_), Some(_)) => "the oldest retained event is newer than the comparison start",
+            _ => "the oldest retained event time could not be verified",
+        };
+        self.gaps.push(format!(
+            "{channel}: {reason}. Earlier events may be missing."
+        ));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn oldest_retained_time(session: Option<EVT_HANDLE>, channel: &HSTRING) -> Option<String> {
+    use windows::Win32::System::EventLog::EvtQueryForwardDirection;
+
+    // Use the same session and channel, independently of all comparison filters.
+    let query = OwnedEvtHandle::new(unsafe {
+        EvtQuery(
+            session,
+            channel,
+            &HSTRING::from("*"),
+            EvtQueryChannelPath.0 | EvtQueryForwardDirection.0,
+        )
+        .ok()?
+    });
+    let mut handles = [0isize];
+    let mut returned = 0;
+    unsafe { EvtNext(query.raw(), &mut handles, 1_000, 0, &mut returned) }.ok()?;
+    if returned != 1 {
+        return None;
+    }
+    let event = OwnedEvtHandle::new(EVT_HANDLE(handles[0]));
+    let xml = render_event_xml(event.raw()).ok()?;
+    let parsed = parse_event_xml(&xml).ok()?;
+    extract_system_fields(&parsed).time_created
+}
+
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct QueryPathStatus {
@@ -1310,6 +1353,15 @@ fn query_channel_inner(
         cancelled,
     };
     append_query_status_gaps(&mut scan, &query_statuses);
+    if comparison_projection.is_some() && !scan.cancelled && !is_cancelled.load(Ordering::Relaxed) {
+        if let Some(cmtraceopen_parser::event_query::TimeWindow::Between {
+            from: Some(from), ..
+        }) = &filter.time
+        {
+            let oldest = oldest_retained_time(session, &channel_hstring);
+            scan.note_comparison_retention(&coverage_channel, from, oldest.as_deref());
+        }
+    }
     log::info!(
         "event=evtx_live_query_done channel=\"{channel}\" records={} unparsable={unparsable} unrenderable={unrenderable} record_gaps={} provider_gaps={}",
         scan.records.len(),

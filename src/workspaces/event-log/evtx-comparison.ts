@@ -177,6 +177,8 @@ export interface ComparisonTally {
   unplacedChannels: ReadonlySet<string>;
   /** Visible records stamped outside the previous period. Expected from files, a fault from a query. */
   outsideWindowRecords: number;
+  /** A live reader returning an event outside the window cannot establish an empty period. */
+  outsideWindowChannels: ReadonlySet<string>;
 }
 
 export interface ComparisonAggregator {
@@ -204,6 +206,7 @@ export function createAggregator(
   let unplacedRecords = 0;
   const unplacedChannels = new Set<string>();
   let outsideWindowRecords = 0;
+  const outsideWindowChannels = new Set<string>();
   const levels = emptyLevels();
   const channels = new Map<string, number>();
   const distinctEvents = new Set<string>();
@@ -219,6 +222,7 @@ export function createAggregator(
           unplacedChannels.add(candidate.channel);
         } else if (candidate.timestampEpoch < period.fromMs || candidate.timestampEpoch > period.toMs) {
           outsideWindowRecords++;
+          outsideWindowChannels.add(candidate.channel);
         } else {
           total++;
           levels[candidate.level]++;
@@ -244,6 +248,7 @@ export function createAggregator(
         unplacedRecords,
         unplacedChannels: new Set(unplacedChannels),
         outsideWindowRecords,
+        outsideWindowChannels: new Set(outsideWindowChannels),
       };
     },
   };
@@ -494,7 +499,7 @@ function entryNoun(capture: Pick<FilesCapture, "holdsEvents">, number: "one" | "
   return number === "one" ? "log line" : "log lines";
 }
 
-/** The most captures, or channels, one refusal names; the rest are counted. */
+/** Limit the capture summary. Recovery instructions still list every affected channel. */
 const MAX_NAMED_CAPTURES = 5;
 
 /** Character-code order, the same in every locale, so what a refusal names never depends on one. */
@@ -554,7 +559,7 @@ function refusalDetail(
   const remaining = all.some((capture) => !leaving.includes(capture.channel));
   sentences.push(
     remaining
-      ? `Deselect ${nameUpToTheCap(leaving)} to compare the other channels.`
+      ? `Deselect ${leaving.sort(byCharacterCode).join(", ")} to compare the other channels.`
       : "No selected channel has entries that can be compared."
   );
   return sentences.join(" ");
@@ -819,7 +824,7 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     carried.set(formatCoverageGap(gap), gap.source);
   }
   for (const entry of input.sourceCoverage) carried.set(`${entry.path}: ${entry.reason}`, entry.path);
-  gaps.push(...limitGapLines([...carried.keys()]));
+  gaps.push(...limitGapLines([...carried.keys()].sort(byCharacterCode)));
 
   if (tally.unplacedRecords > 0) gaps.push(unplacedGap(tally.unplacedRecords, "files"));
 
@@ -1067,9 +1072,10 @@ function endActiveSession(): void {
 
 function missingSequences(stream: ChannelStream): number {
   if (!stream.terminal) return 0;
-  let missing = 0;
-  for (let sequence = 0; sequence < stream.terminal.sequenceCount; sequence++) {
-    if (!stream.sequences.has(sequence)) missing++;
+  const expected = stream.terminal.sequenceCount;
+  let missing = expected;
+  for (const sequence of stream.sequences) {
+    if (Number.isSafeInteger(sequence) && sequence >= 0 && sequence < expected) missing--;
   }
   return missing;
 }
@@ -1081,7 +1087,7 @@ function expectedEvents(stream: ChannelStream): number | null {
 function describeChannel(channel: string, stream: ChannelStream): void {
   if (stream.failure !== undefined) {
     stream.gaps = [`${channel}: ${stream.failure}`];
-    stream.unread = true;
+    stream.unread = stream.received === 0;
     return;
   }
   const reply = stream.reply;
@@ -1098,6 +1104,9 @@ function describeChannel(channel: string, stream: ChannelStream): void {
   }
   if (stream.terminal) {
     const missing = missingSequences(stream);
+    if (stream.sequences.size > stream.terminal.sequenceCount - missing) {
+      gaps.push(`${channel}: a batch arrived outside the reader's declared sequence range`);
+    }
     if (missing > 0) {
       gaps.push(
         `${channel}: ${missing} ${plural(missing, "batch of events was", "batches of events were")} not received`
@@ -1161,7 +1170,8 @@ function finishIfSettled(session: ActiveSession): void {
       !counted.has(channel) &&
       stream !== undefined &&
       stream.gaps.length === 0 &&
-      !tally.unplacedChannels.has(channel)
+      !tally.unplacedChannels.has(channel) &&
+      !tally.outsideWindowChannels.has(channel)
     ) {
       counted.set(channel, 0);
     }
@@ -1171,7 +1181,8 @@ function finishIfSettled(session: ActiveSession): void {
     (channel) =>
       (session.streams.get(channel)?.gaps.length ?? 0) > 0 ||
       session.currentPeriodHoleChannels.has(channel) ||
-      tally.unplacedChannels.has(channel)
+      tally.unplacedChannels.has(channel) ||
+      tally.outsideWindowChannels.has(channel)
   );
 
   const outcome: ComparisonOutcome =
@@ -1230,6 +1241,7 @@ function trySettleChannel(
   const expected = expectedEvents(stream);
   const reconciled =
     stream.terminal !== undefined &&
+    stream.sequences.size === stream.terminal.sequenceCount &&
     missingSequences(stream) === 0 &&
     expected !== null &&
     stream.received >= expected;

@@ -446,6 +446,17 @@ let activeRequestId = "initial";
  * which never reach a merge, leave it alone.
  */
 const channelReadEpochs = new Map<string, ChannelRead>();
+
+function beginChannelRead(): () => ChannelRead {
+  const issuedEpoch = Date.now();
+  const started = performance.now();
+  return () => ({
+    issuedEpoch,
+    // A clock correction must not hide time spent evaluating the live query.
+    repliedEpoch: Math.max(Date.now(), issuedEpoch + Math.ceil(performance.now() - started)),
+  });
+}
+
 let tailGeneration = 0;
 let activeTailRequestId: string | null = null;
 let activeTailSourceRequestId: string | null = null;
@@ -1237,7 +1248,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             const context = remoteMachine ? `${remoteMachine}/${ch}` : ch;
             resetStreamedRecords([ch], requestId);
             try {
-              const issuedEpoch = Date.now();
+              const finishRead = beginChannelRead();
               const result = await invokeEventQuery<EvtxParseResult>(
                 requestId,
                 remoteMachine,
@@ -1249,7 +1260,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
                   filterSnapshot.filterLevels
                 )
               );
-              const read: ChannelRead = { issuedEpoch, repliedEpoch: Date.now() };
+              const read = finishRead();
               observeStreamReply(ch, requestId, { kind: "success" });
               if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
               await waitForStreamReconciliation(ch, requestId);
@@ -1428,7 +1439,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       MAX_CONCURRENT_CHANNEL_QUERIES,
       async (ch) => {
         try {
-          const issuedEpoch = Date.now();
+          const finishRead = beginChannelRead();
           const result = await invokeEventQuery<EvtxParseResult>(
             requestId,
             remoteMachine,
@@ -1440,7 +1451,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
               filterSnapshot.filterLevels
             )
           );
-          const read: ChannelRead = { issuedEpoch, repliedEpoch: Date.now() };
+          const read = finishRead();
           observeStreamReply(ch, requestId, { kind: "success" });
           return { channel: ch, result, error: null as string | null, read };
         } catch (e) {
@@ -1631,7 +1642,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           return { channel, result: null, error: null, stale: true, read: null };
         }
         try {
-          const issuedEpoch = Date.now();
+          const finishRead = beginChannelRead();
           const result = await invokeEventQuery<EvtxParseResult>(
             requestId,
             remoteMachine,
@@ -1643,7 +1654,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
               filterSnapshot.filterLevels
             )
           );
-          const read: ChannelRead = { issuedEpoch, repliedEpoch: Date.now() };
+          const read = finishRead();
           observeStreamReply(channel, requestId, { kind: "success" });
           return { channel, result, error: null, stale: false, read };
         } catch (error) {

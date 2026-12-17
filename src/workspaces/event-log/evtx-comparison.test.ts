@@ -1020,7 +1020,7 @@ describe("what a refusal or a gap says of a capture", () => {
       );
       expect(detail).toBe(
         `${NOT_COVERED} These do not span it: A.evtx (A), B.evtx (B), C.evtx (C), D.evtx (D), E.evtx (E), and 2 more. ` +
-          "Deselect A, B, C, D, E, and 2 more to compare the other channels."
+          "Deselect A, B, C, D, E, F, G to compare the other channels."
       );
     });
   });
@@ -1041,9 +1041,10 @@ describe("what a refusal or a gap says of a capture", () => {
       expect(detail).not.toContain("more");
     });
 
-    it("counts the channels beyond the cap, one past it", () => {
+    it("names every channel to deselect even when the capture summary is capped", () => {
       const detail = failing(["A", "B", "C", "D", "E", "F"]);
-      expect(detail.endsWith("Deselect A, B, C, D, E, and 1 more to compare the other channels.")).toBe(true);
+      expect(detail).toContain("and 1 more. ");
+      expect(detail.endsWith("Deselect A, B, C, D, E, F to compare the other channels.")).toBe(true);
     });
 
     it("names each channel once however many of its captures fail", () => {
@@ -1167,7 +1168,7 @@ describe("what a refusal or a gap says of a capture", () => {
       const detail = lateDetail(names);
       expect(detail).toBe(
         `${NOT_COVERED} These do not span it: A.evtx (A), B.evtx (B), C.evtx (C), D.evtx (D), E.evtx (E), and 2 more. ` +
-          "Deselect A, B, C, D, E, and 2 more to compare the other channels."
+          "Deselect A, B, C, D, E, F, G to compare the other channels."
       );
       expect(lateDetail([...names].reverse())).toBe(detail);
     });
@@ -1592,6 +1593,30 @@ describe("compareLoadedFiles", () => {
       reason: "chunk 12 could not be parsed",
       chunkId: 12,
       ...overrides,
+    });
+
+    it("sorts carried gaps before capping them and keeps every affected channel", () => {
+      const channels = ["A", "B", "C", "D", "E", "F"];
+      const records = channels.flatMap((channel) =>
+        [priorFor().fromMs - HOUR, ANCHOR].map((timestampEpoch) =>
+          record({ channel, sourceLabel: `${channel}.evtx`, timestampEpoch })
+        )
+      );
+      const gaps = channels.map((channel) => chunkGap({ source: `${channel}.evtx` }));
+      for (const coverageDetails of [gaps, [...gaps].reverse()]) {
+        const outcome = compareLoadedFiles(input(records, {
+          visibility: visibility({ selectedChannels: new Set(channels) }),
+          coverageDetails,
+        }));
+        expect(outcome.status).toBe("partial");
+        if (outcome.status !== "partial") return;
+        expect(outcome.result.channelsWithGaps).toEqual(channels);
+        expect(outcome.result.counts.channels.size).toBe(0);
+        expect(outcome.result.gaps).toEqual([
+          ...channels.slice(0, 5).map((c) => `${c}.evtx chunk 12: chunk 12 could not be parsed`),
+          "and 1 more not shown.",
+        ]);
+      }
     });
 
     it("publishes the channels compared and those a hole or a short capture leaves untrustworthy", () => {
@@ -2104,6 +2129,21 @@ describe("a live comparison", () => {
     expect(outcome.result.gaps).toEqual(["System: more events arrived than the reader reported"]);
   });
 
+  it("reports a batch beyond the marker's sequence count even when event totals agree", () => {
+    const session = begin({ channels: ["System"] });
+    batch(session, "System", 0, systemEvents(1));
+    batch(session, "System", 1, systemEvents(1));
+    terminal(session, "System", 1, 2);
+    session.replied("System", reply(2));
+    vi.runAllTimers();
+    const outcome = settled();
+    expect(outcome.status).toBe("partial");
+    if (outcome.status !== "partial") return;
+    expect(outcome.result.counts.total).toBe(2);
+    expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+    expect(outcome.result.gaps).toContainEqual(expect.stringMatching(/^System: .*batch/i));
+  });
+
   it("reports conflicting totals when every promised batch matches the reply", () => {
     const session = begin({ channels: ["System"] });
     batch(session, "System", 0, systemEvents(2));
@@ -2605,6 +2645,19 @@ describe("a live comparison", () => {
       expect(outcome.result.gaps).toEqual(["Application: Access is denied."]);
     });
 
+    it("keeps a delivered batch when the only channel subsequently fails", () => {
+      const session = begin({ channels: ["System"] });
+      batch(session, "System", 0, systemEvents(1));
+      session.failed("System", "Read interrupted.");
+      const outcome = settled();
+      expect(outcome.status).toBe("partial");
+      if (outcome.status !== "partial") return;
+      expect(outcome.result.counts.channels.get("System")).toBe(1);
+      expect(outcome.result.unreadChannels).toEqual([]);
+      expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+      expect(outcome.result.gaps).toEqual(["System: Read interrupted."]);
+    });
+
     it("is unavailable, never a table of zeros, when no channel could be read", () => {
       const session = begin();
       session.failed("System", "Access is denied.");
@@ -2698,6 +2751,17 @@ describe("a live comparison", () => {
         );
       }
     });
+  });
+
+  it("withholds a zero only for the channel that returned an out-of-period event", () => {
+    const session = begin();
+    deliver(session, "System", systemEvents(1, { timestampEpoch: priorFor().toMs + 1 }));
+    deliver(session, "Application", []);
+    const outcome = settled();
+    expect(outcome.status).toBe("partial");
+    if (outcome.status !== "partial") return;
+    expect(Object.fromEntries(outcome.result.counts.channels)).toEqual({ Application: 0 });
+    expect(outcome.result.channelsWithGaps).toEqual(["System"]);
   });
 
   it("reports events stamped outside the previous period as a fault, not as counts", () => {
