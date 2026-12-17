@@ -25,8 +25,8 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           if [[ $BUILD == finder ]]; then
-            gh api repos/adamgell/cmtraceopen/actions/artifacts/17062115039/zip > build.zip
-            echo '48a552012ff6c2904c2ea6eb5f03abf1f9fe123549b8642b68f8eda8beee47dc  build.zip' | shasum -a 256 -c -
+            gh api repos/adamgell/cmtraceopen/actions/artifacts/17064944176/zip > build.zip
+            echo 'a2299a91a182210fe89592aa4bd559ad760e4f3276a805bda8f91c50c613b24b  build.zip' | shasum -a 256 -c -
             unzip -q build.zip -d build
             cp "$(find build -name '*.dmg' -type f -print -quit)" app.dmg
           else
