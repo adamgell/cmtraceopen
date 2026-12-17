@@ -1,3 +1,4 @@
+import { parseSync, Visitor, type ESTree } from "vite";
 import { describe, expect, it } from "vitest";
 
 import { themeSeverityPalettes } from "./palettes";
@@ -5,31 +6,90 @@ import type { ThemeId } from "./types";
 
 const WCAG_AA_TEXT = 4.5;
 
-// This source convention catches new standalone reads, including indexed
-// severity lookups. Render tests verify the actual surfaces at selection time.
-it("keeps severity text and status foreground next to the matching background", () => {
+// Use Vite's TSX parser so a border or an adjacent style can't stand in for
+// the background of the element that actually paints this text.
+function unpairedReads(sources: Record<string, string>): string[] {
+  const violations: string[] = [];
+  for (const [path, source] of Object.entries(sources)) {
+    if (!/\b(?:severityPalette|LogSeverityPalette|themeSeverityPalettes)\b/.test(source)) continue;
+    const { program, errors } = parseSync(path, source);
+    expect(errors).toEqual([]);
+    const code = (node: ESTree.Node) => source.slice(node.start, node.end);
+    const paired = new Set<number>();
+    function pair(fg?: ESTree.Node, bg?: ESTree.Node) {
+      if (fg?.type !== "MemberExpression" || bg?.type !== "MemberExpression") return;
+      if (code(bg.property) === "background" && code(fg.object) === code(bg.object)) {
+        paired.add(fg.start);
+      }
+    }
+    const logRow = path.endsWith("/log-view/LogRow.tsx");
+    const eventLog = path.endsWith("/event-log/evtx-visual-tokens.ts");
+    const isInk = (key: ESTree.Node) => /^(?:text|foreground)$/.test(code(key).replace(/['"]/g, ""));
+    new Visitor({
+      ObjectExpression(node) {
+        const fields = new Map(node.properties.flatMap((p) =>
+          p.type === "Property" ? [[code(p.key), p.value] as const] : [],
+        ));
+        pair(fields.get("color"), fields.get("backgroundColor"));
+        pair(fields.get("rowText"), fields.get("rowBackground"));
+        pair(fields.get("foreground"), fields.get("background"));
+        const stroke = fields.get("border");
+        if (eventLog && stroke && code(stroke) === "palette.warning.text") paired.add(stroke.start);
+        const dot = fields.get("backgroundColor");
+        if (logRow && dot && code(dot) === "pair.text" && fields.has("boxShadow")) paired.add(dot.start);
+      },
+      JSXOpeningElement(node) {
+        if (code(node.name) !== "StatCard") return;
+        const attrs = new Map(node.attributes.flatMap((a) =>
+          a.type === "JSXAttribute" && a.value?.type === "JSXExpressionContainer"
+            ? [[code(a.name), a.value.expression] as const] : [],
+        ));
+        pair(attrs.get("color"), attrs.get("bgColor"));
+      },
+      CallExpression(node) {
+        if (code(node.callee) === "readableOn") pair(node.arguments[1], node.arguments[0]);
+      },
+      VariableDeclarator(node) {
+        const expr = node.init;
+        if (logRow && code(node.id) === "preferred" && expr?.type === "ConditionalExpression" &&
+            code(expr.alternate) === "pair.text") paired.add(expr.alternate.start);
+      },
+      ObjectPattern(node) {
+        for (const p of node.properties) {
+          if (p.type === "Property" && isInk(p.key)) violations.push(path + " " + code(p));
+        }
+      },
+      MemberExpression(node) {
+        if (!isInk(node.property) || paired.has(node.start)) return;
+        // Event Log words and selections have separate surface contrast tests.
+        if (eventLog && ["eventLog.text", "selection.foreground"].includes(code(node))) return;
+        violations.push(path + " " + code(node));
+      },
+    }).visit(program);
+  }
+  return violations;
+}
+
+it("allows a paired indexed severity style", () => {
+  const source = "const style = { color: severityPalette[kind].text, backgroundColor: severityPalette[kind].background };";
+  expect(unpairedReads({ "/src/example.tsx": source })).toEqual([]);
+});
+
+it.each([
+  "const { text } = severityPalette.error; const style = { color: text };",
+  "const { foreground: ink } = severityPalette.status.warning; const style = { color: ink };",
+  "const style = { color: severityPalette.error.text, borderColor: severityPalette.error.background };",
+  "const style = { color: severityPalette[kind]['text'] };",
+  "const style = { color: severityPalette.error.text }; const other = { backgroundColor: severityPalette.error.background };",
+])("rejects standalone severity reads in %s", (source) => {
+  expect(unpairedReads({ "/src/example.tsx": source })).not.toEqual([]);
+});
+
+it("keeps severity foreground and background on the same surface", () => {
   const sources = import.meta.glob<string>(["/src/**/*.{ts,tsx}", "!/src/**/*.test.*"], {
     query: "?raw", import: "default", eager: true,
   });
-  const unpaired: string[] = [];
-  for (const [path, source] of Object.entries(sources)) {
-    if (!/\b(?:severityPalette|LogSeverityPalette|themeSeverityPalettes)\b/.test(source)) continue;
-    const lines = source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "").split(/\r?\n/);
-    for (const [index, line] of lines.entries()) {
-      for (const match of line.matchAll(/([\w$.]+(?:\[[^\]]+\])?)\.(?:text|foreground)\b/g)) {
-        const owner = match[1];
-        // Event Log words have dedicated neutral-surface tokens. Its selection
-        // and badge stroke have their own contrast tests in evtx-visual-tokens.
-        if (path.endsWith("/evtx-visual-tokens.ts") &&
-            (owner === "eventLog" || owner === "selection" || line.trim() === "border: palette.warning.text,")) continue;
-        const nearby = lines.slice(Math.max(0, index - 2), index + 3);
-        if (!nearby.some((part) => part.includes(owner + ".background"))) {
-          unpaired.push(path + " " + line.trim());
-        }
-      }
-    }
-  }
-  expect(unpaired).toEqual([]);
+  expect(unpairedReads(sources)).toEqual([]);
 });
 
 function relativeLuminance(hex: string): number {
