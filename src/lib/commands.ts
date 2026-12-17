@@ -1250,6 +1250,9 @@ const EVENT_LOG_SOURCE_COVERAGE_KINDS: readonly EventLogSourceCoverage["kind"][]
     "accessDenied",
     "missing",
     "empty",
+    "unmatchedWildcard",
+    "wildcardUnsupported",
+    "wildcardAccessDenied",
     "invalidPattern",
     "limitReached",
   ];

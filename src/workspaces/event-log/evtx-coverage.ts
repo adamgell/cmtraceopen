@@ -19,6 +19,9 @@ const COVERAGE_GAP_KINDS: Record<EvtxCoverageGapKind, true> = {
   unsupported: true,
   accessDenied: true,
   missing: true,
+  unmatchedWildcard: true,
+  wildcardUnsupported: true,
+  wildcardAccessDenied: true,
   invalidPattern: true,
   limitReached: true,
   empty: true,
@@ -379,6 +382,9 @@ function isEventLogSourceCoverage(value: unknown): value is EventLogSourceCovera
       candidate.kind === "accessDenied" ||
       candidate.kind === "missing" ||
       candidate.kind === "empty" ||
+      candidate.kind === "unmatchedWildcard" ||
+      candidate.kind === "wildcardUnsupported" ||
+      candidate.kind === "wildcardAccessDenied" ||
       candidate.kind === "invalidPattern" ||
       candidate.kind === "limitReached") &&
     typeof candidate.path === "string" &&
