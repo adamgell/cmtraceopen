@@ -95,6 +95,48 @@ fn neutral_correlation_keeps_both_endpoints_private_without_retained_evidence() 
 }
 
 #[test]
+fn remote_numeric_alias_preserves_windows_refusal_codes() {
+    let session = finalized_session(Vec::new());
+    for (code, detail) in [
+        ("5", "Access is denied"),
+        ("1314", "A required privilege is not held by the client"),
+    ] {
+        for machine in [format!("{code}."), code.to_string()] {
+            let status = format!(
+                "the Event Log service refused the channel query (Windows error {code}: {detail})"
+            );
+            let refusal = format!(
+                "cannot open remote session to {machine}: access denied ({detail}., error {code})"
+            );
+            for reason in [&status, &refusal] {
+                let mut gap = EvtxCoverageGap::new(
+                    format!("{machine}/Security"),
+                    EvtxCoverageGapKind::AccessDenied,
+                    reason.clone(),
+                );
+                gap.remote_machine = Some(machine.clone());
+                validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+                let summary = session.diagnosis_snapshot().unwrap().summarize(vec![gap]);
+                let published = summary
+                    .coverage_gaps
+                    .iter()
+                    .find(|gap| {
+                        gap.state == CoverageState::AccessDenied
+                            && gap.source == "[redacted]/Security"
+                    })
+                    .unwrap();
+                if reason == &status {
+                    assert_eq!(published.detail, status, "{machine}");
+                } else {
+                    assert!(published.detail.contains("session to [redacted]"));
+                    assert!(published.detail.ends_with(&format!("error {code})")));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn numeric_host_cannot_hide_missing_receipt_coordinates() {
     let mut event = mdm_success_record(1);
     event.computer = "18".into();

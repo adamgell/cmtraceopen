@@ -432,6 +432,13 @@ unsafe fn first_query_info_variant(buffer: &[u8]) -> Result<&EVT_VARIANT, String
     Ok(&*(buffer.as_ptr().cast::<EVT_VARIANT>()))
 }
 
+pub(super) fn remote_host_key(machine: &str) -> &str {
+    machine
+        .strip_suffix('.')
+        .filter(|name| name.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_')))
+        .unwrap_or(machine)
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn qualify_query_status_path(
     path: &str,
@@ -441,19 +448,23 @@ fn qualify_query_status_path(
     let path = path.trim();
     if let Some(machine) = remote_machine {
         let prefix = format!("{machine}/");
-        if coverage_channel
-            .strip_prefix(&prefix)
-            .is_some_and(|channel| {
-                path.eq_ignore_ascii_case(channel) || path.eq_ignore_ascii_case(coverage_channel)
-            })
-        {
+        let requested = coverage_channel.strip_prefix(&prefix);
+        // A bare channel can itself contain a slash.
+        if requested.is_some_and(|channel| path.eq_ignore_ascii_case(channel)) {
             return coverage_channel.to_string();
         }
         let channel = match path.split_once('/') {
-            Some((host, channel)) if host.eq_ignore_ascii_case(machine) => channel,
+            Some((host, channel))
+                if remote_host_key(host).eq_ignore_ascii_case(remote_host_key(machine)) =>
+            {
+                channel
+            }
             Some(_) => return path.to_string(),
             None => path,
         };
+        if requested.is_some_and(|name| channel.eq_ignore_ascii_case(name)) {
+            return coverage_channel.to_string();
+        }
         return format!("{prefix}{channel}");
     } else if path.eq_ignore_ascii_case(coverage_channel) {
         return coverage_channel.to_string();
@@ -3791,6 +3802,26 @@ mod portable_tests {
             !scan.gaps[0].message.contains("refused the channel query"),
             "inspection failures must not fabricate a second access-denied gap"
         );
+    }
+
+    #[test]
+    fn remote_status_root_dot_keeps_channel_ownership() {
+        for (machine, reported) in [
+            ("LAB-TAIL-A.example.", "lab-tail-a.example"),
+            ("LAB-TAIL-A.example", "lab-tail-a.example."),
+        ] {
+            let source = format!("{machine}/Microsoft-Windows-Example/Operational");
+            let qualify = |path: &str| qualify_query_status_path(path, &source, Some(machine));
+            let bare = "microsoft-windows-example/OPERATIONAL";
+            assert_eq!(qualify(bare), source);
+            let other = "lab-tail-a.example.other/System";
+            assert_eq!(qualify(other), other);
+            assert_eq!(qualify(&format!("{reported}/{bare}")), source);
+            assert_eq!(
+                qualify(&format!("{reported}/System")),
+                format!("{machine}/System")
+            );
+        }
     }
 
     #[test]
