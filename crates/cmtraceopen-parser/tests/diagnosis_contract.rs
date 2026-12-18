@@ -1325,6 +1325,51 @@ fn diagnosis_ignores_a_guid_split_across_cdata_and_keeps_the_following_error() {
 }
 
 #[test]
+fn diagnosis_joins_numeric_xml_references_in_guids_without_consuming_sibling_codes() {
+    for trace in [
+        "80070005<![CDATA[-abcd-efab-]]>abcd&#x2D;abcdefabcdef",
+        "80070005&#45;abcd-efab-abcd-abcdefabcdef",
+        "80070005-abcd-efab-abcd-abcdefabcde&#102;",
+    ] {
+        let xml = format!("<Event><Message>Error status {trace}&#x20;0x80070490</Message></Event>");
+        let event = adapt_event_entry_with_data_and_raw_xml(
+            event_entry("MDM enrollment event received"),
+            &[],
+            &xml,
+        );
+        let codes: Vec<_> = event
+            .error_tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect();
+        assert_eq!(codes, ["0x80070490"], "{trace}");
+    }
+}
+
+#[test]
+fn diagnosis_joins_numeric_xml_references_only_for_same_clause_decimal_context() {
+    for (separator, expected) in [
+        (" ", true),
+        ("&#x20;", true),
+        ("&#9;", true),
+        ("&#xA;", false),
+        ("&#13;", false),
+        ("&#46;", false),
+        ("&#x3B;", false),
+        (";", false),
+    ] {
+        let xml = format!("<Event><Message>Error status 80070005<![CDATA[-abcd-efab-abcd-abcdefabcdef]]>{separator}2147943568</Message></Event>");
+        let codes = enrich_error_tokens(&xml);
+        let raw: Vec<_> = codes.iter().map(|token| token.raw.as_str()).collect();
+        assert_eq!(
+            raw,
+            if expected { vec!["2147943568"] } else { vec![] },
+            "{separator}"
+        );
+    }
+}
+
+#[test]
 fn cdata_keeps_visible_error_codes_without_scanning_hidden_values() {
     for body in [
         "Status < 10, ErrorCode=0x80070005",

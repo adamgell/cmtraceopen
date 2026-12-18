@@ -626,27 +626,44 @@ fn blank_identity_ranges<'a>(message: &'a str, identifiers: &[Vec<Range<usize>>]
     Cow::Owned(String::from_utf8(bytes).expect("identifier ranges are complete UTF-8 spans"))
 }
 
-/// Adjacent XML text and CDATA belong to the same value. Keep the input intact
-/// for the token scanner and map only split GUIDs back to their original bytes.
-fn split_xml_guid_ranges(message: &str) -> Vec<Range<usize>> {
+/// Match GUIDs across XML text, CDATA and character references. Keep the original
+/// byte positions and blank horizontal space references so their semicolons
+/// do not end the surrounding error clause.
+fn xml_error_exclusions(message: &str) -> Vec<Range<usize>> {
     use quick_xml::{events::Event, Reader};
 
     let mut ranges = Vec::new();
-    if !message.contains("<![CDATA[") {
+    if !message.contains("<![CDATA[") && !message.contains("&#") {
         return ranges;
     }
     let xml = message.trim_start_matches('\u{feff}');
     let mut reader = Reader::from_str(xml);
     let mut depth = 0usize;
     let mut text = String::new();
-    let mut offsets = Vec::<(usize, usize)>::new();
+    // Joined start and the byte shifts at the two ends of this part. A single
+    // escaped digit can span several bytes in the source.
+    let mut offsets = Vec::<(usize, usize, usize)>::new();
     while let Ok(event) = reader.read_event() {
         let end = message.len() - xml.len() + reader.buffer_position() as usize;
+        let mut space = None;
         let span = match event {
             Event::Text(body) if depth > 0 => Some(end - body.into_inner().len()..end),
             Event::CData(body) if depth > 0 => {
                 let end = end - "]]>".len();
                 Some(end - body.into_inner().len()..end)
+            }
+            Event::GeneralRef(reference) if depth > 0 => {
+                let start = end - reference.len() - 2;
+                match reference.resolve_char_ref() {
+                    Ok(Some(ch)) if ch.is_ascii_hexdigit() || ch == '-' => {
+                        offsets.push((text.len(), start - text.len(), end - text.len() - 1));
+                        text.push(ch);
+                        continue;
+                    }
+                    Ok(Some(' ' | '\t')) => space = Some(start..end),
+                    _ => {}
+                }
+                None
             }
             Event::Start(_) => {
                 depth += 1;
@@ -660,22 +677,23 @@ fn split_xml_guid_ranges(message: &str) -> Vec<Range<usize>> {
             _ => None,
         };
         if let Some(span) = span {
-            offsets.push((text.len(), span.start - text.len()));
+            let shift = span.start - text.len();
+            offsets.push((text.len(), shift, shift));
             text.push_str(&message[span]);
             continue;
         }
         if offsets.len() > 1 {
-            let source = |byte: usize| {
-                let part = offsets.partition_point(|&(start, _)| start <= byte) - 1;
-                byte + offsets[part].1
-            };
             for matched in guid_re().find_iter(&text) {
-                let range = source(matched.start())..source(matched.end() - 1) + 1;
+                let first = offsets.partition_point(|&(at, _, _)| at <= matched.start()) - 1;
+                let last = offsets.partition_point(|&(at, _, _)| at < matched.end()) - 1;
+                let range = matched.start() + offsets[first].1..matched.end() + offsets[last].2;
                 if range.len() > matched.len() {
                     ranges.push(range);
                 }
             }
         }
+        // Preserve source order for the overlap search.
+        ranges.extend(space);
         text.clear();
         offsets.clear();
     }
@@ -699,7 +717,7 @@ fn error_exclusion_ranges(message: &str) -> [Vec<Range<usize>>; 4] {
         guids,
         correlation_id_ranges(message),
         ports,
-        split_xml_guid_ranges(message),
+        xml_error_exclusions(message),
     ]
 }
 
