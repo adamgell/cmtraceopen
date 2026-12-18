@@ -1017,7 +1017,8 @@ fn redact_raw_xml(xml: &str) -> String {
     if xml.len() > MAX_RAW_XML_BYTES {
         return OVERSIZED_RAW_XML_MARKER.to_owned();
     }
-    let Some(projected) = redact_split_xml_security_fields(xml) else {
+    let embedded = cmtraceopen_parser::diagnosis::mask_event_cdata_markup(xml);
+    let Some(projected) = redact_split_xml_security_fields(&embedded) else {
         return OVERSIZED_RAW_XML_MARKER.to_owned();
     };
     let xml = projected.as_ref();

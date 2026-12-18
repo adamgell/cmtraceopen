@@ -963,7 +963,89 @@ fn xml_markup_re() -> &'static Regex {
     })
 }
 
-/// Mask rendered Security fields split between ordinary XML text and CDATA.
+// Match against the decoded text, but preserve the boundaries outside each
+// replacement. Losing one can turn two separate strings into a new error code.
+fn project_split_xml_fields(text: &str, boundaries: &[usize]) -> Option<String> {
+    // Process matches in source order. CredentialData can span several words
+    // and takes priority over the shorter MSI assignment at the same offset.
+    let mut matches = [
+        security_event_field_re(),
+        credential_data_field_re(),
+        msi_property_re(),
+    ]
+    .map(|pattern| {
+        pattern
+            .captures_iter(text)
+            .map(|caps| {
+                let whole = caps.get(0).expect("field match");
+                let field = caps.name("property").unwrap_or(whole);
+                field.start()..whole.end()
+            })
+            .peekable()
+    });
+    let mut cuts = boundaries.iter().copied().peekable();
+    let mut output = String::new();
+    let mut copied = 0;
+    let mut next_cut = 0;
+    let mut copy_visible = |out: &mut String, mut start: usize, end: usize| {
+        while let Some(at) = cuts.next_if(|at| *at <= end) {
+            if at >= start && at > 0 && at < text.len() {
+                out.push_str(&encode_entity_value(&text[start..at]));
+                out.push_str("<![CDATA[]]>");
+                start = at;
+            }
+        }
+        out.push_str(&encode_entity_value(&text[start..end]));
+    };
+    let mut fields = std::iter::from_fn(|| {
+        let (kind, _) = matches
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(kind, stream)| stream.peek().map(|span| (kind, span.start)))
+            .min_by_key(|&(_, start)| start)?;
+        Some((kind, matches[kind].next().expect("peeked field")))
+    })
+    .peekable();
+    while let Some((kind, mut span)) = fields.next() {
+        // A rendered label can start inside a quoted credential. Never cut
+        // either value short when the two rules disagree about its end.
+        let mut crossing = false;
+        while let Some((other, next)) = fields.next_if(|(_, next)| next.start < span.end) {
+            if kind == 1 && other == 2 && next.start == span.start {
+                continue;
+            }
+            if next.end > span.end {
+                crossing = true;
+                span.end = next.end;
+            }
+        }
+        while boundaries.get(next_cut).is_some_and(|&at| at <= span.start) {
+            next_cut += 1;
+        }
+        let raw = &text[span.clone()];
+        let replacement = if crossing {
+            Cow::Owned(stable_token("sensitive", raw))
+        } else if kind == 0 {
+            redact_security_event_fields(raw)
+        } else if boundaries.get(next_cut).is_some_and(|&at| at < span.end) {
+            Cow::Owned(redact_shared_text(raw))
+        } else {
+            continue;
+        };
+        if replacement != raw {
+            copy_visible(&mut output, copied, span.start);
+            output.push_str(&encode_entity_value(&replacement));
+            copied = span.end;
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    copy_visible(&mut output, copied, text.len());
+    Some(output)
+}
+
+/// Mask rendered Security fields and credentials split between XML text and CDATA.
 /// Returns None if the input or projected XML exceeds the text limit.
 /// Callers still apply their normal per-node and attribute redaction rules.
 pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
@@ -977,6 +1059,7 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
     let mut output = String::new();
     let mut copied = 0;
     let mut text = String::new();
+    let mut boundaries = Vec::new();
     let mut start = 0;
     let mut cursor = 0;
     let spans = xml_markup_re()
@@ -987,23 +1070,26 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
         let tag = &value[span.clone()];
         if let Some(body) = tag.strip_prefix("<![CDATA[") {
             text.push_str(&decode_entity_value(&value[cursor..span.start]));
+            boundaries.push(text.len());
             text.push_str(body.strip_suffix("]]>").unwrap_or(body));
+            boundaries.push(text.len());
             cursor = span.end;
             continue;
         }
         // Match decoded labels even when the text node uses entities without CDATA.
         if cursor != start || value[cursor..span.start].contains('&') {
             text.push_str(&decode_entity_value(&value[cursor..span.start]));
-            let masked = redact_security_event_fields(&text);
-            if masked.as_ref() != text.as_str() {
+            boundaries.dedup();
+            if let Some(masked) = project_split_xml_fields(&text, &boundaries) {
                 output.push_str(&value[copied..start]);
-                output.push_str(&encode_entity_value(&masked));
+                output.push_str(&masked);
                 if output.len() > MAX_REDACTION_TEXT_BYTES {
                     return None;
                 }
                 copied = span.start;
             }
             text.clear();
+            boundaries.clear();
         }
         start = span.end;
         cursor = span.end;

@@ -182,6 +182,40 @@ fn xml_account_boundaries_hide_the_account_and_keep_the_adjacent_error_code() {
 }
 
 #[test]
+fn cdata_credentials_stay_private_in_all_xml_exports() {
+    let error = r#"<Data Name="ErrorCode">0x80070005</Data>"#;
+    let mut leaks = Vec::new();
+    for body in [
+        r#"<Password value="0x80070490"/>"#,
+        r#"<Pass]]><![CDATA[word value="0x80070490"/>"#,
+        r#"<Pass]]><![CDATA[word value="0x80070490""#,
+        "CredentialData=0x80070490",
+        "Creden]]><![CDATA[tialData=0x80070490",
+        "Pass]]><![CDATA[word=0x80070490; Account Name: 0xDEADBEEF",
+        r#"Pass]]><![CDATA[word="A error: 0x80070490; Account Name: 0xDEADBEEF" tail"#,
+    ] {
+        let mut event = record("MDM enrollment event received");
+        event.raw_xml = format!(
+            "<Event><Message><![CDATA[{body}]]></Message><EventData>{error}</EventData></Event>"
+        );
+        for format in [ExportFormat::Json, ExportFormat::Xml, ExportFormat::RawXml] {
+            let output = export_records(std::slice::from_ref(&event), format).unwrap();
+            let xml = if format == ExportFormat::Json {
+                let mut rows: Vec<EvtxRecord> = serde_json::from_str(&output).unwrap();
+                rows.remove(0).raw_xml
+            } else {
+                output
+            };
+            assert!(xml.contains(error), "{format:?} lost sibling for {body}");
+            if xml.contains("0x80070490") || xml.contains("0xDEADBEEF") {
+                leaks.push((body, format));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "credential exposure in {leaks:?}");
+}
+
+#[test]
 fn rendered_account_after_status_stays_private() {
     let message = "Status: Success; Account Name: fixture-account; Status: untrusted-tail\nErrorCode: 0x80070490";
     let json = export_records(&[record(message)], ExportFormat::Json).unwrap();

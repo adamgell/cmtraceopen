@@ -1644,6 +1644,12 @@ fn diagnosis_joins_numeric_xml_references_only_for_same_clause_decimal_context()
 #[test]
 fn truncated_credential_in_cdata_preserves_only_the_sibling_code() {
     for body in [
+        r#"<Password value="0x80070490"/>"#,
+        r#"<Pass]]><![CDATA[word value="0x80070490"/>"#,
+        "CredentialData=0x80070490",
+        "Creden]]><![CDATA[tialData=0x80070490",
+        "Pass]]><![CDATA[word=0x80070490; Account Name: 0xDEADBEEF",
+        r#"Pass]]><![CDATA[word="A error: 0x80070490; Account Name: 0xDEADBEEF" tail"#,
         r#"<Password value="0x80070490""#,
         r#"<Password]]><![CDATA[ value="0x80070490""#,
         r#"<Pass]]><![CDATA[word value="0x80070490""#,
@@ -1667,6 +1673,7 @@ fn truncated_credential_in_cdata_preserves_only_the_sibling_code() {
 fn cdata_keeps_visible_error_codes_without_scanning_hidden_values() {
     for body in [
         "Status < 10, ErrorCode=0x80070005",
+        "Account Name: Auditor\nErrorCode=0x80070005]]><![CDATA[A",
         "Status <]]><![CDATA[ 10, ErrorCode=0x80070005",
         "<Password>0x80070490</Password> ErrorCode=0x80070005]]><![CDATA[A",
         "<Password>0x80070490</Password><ErrorCode>0x80070005</ErrorCode>",

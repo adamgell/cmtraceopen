@@ -1895,7 +1895,15 @@ fn contains_xml_markup(value: &str) -> bool {
 }
 
 fn mask_sensitive_xml(value: &str) -> String {
-    mask_xml_layer(value, None, &BTreeMap::new())
+    mask_xml_layer(value, None, &BTreeMap::new(), false)
+}
+
+/// Mask embedded provider markup while leaving outer elements and attributes to the writer.
+pub fn mask_event_cdata_markup(xml: &str) -> Cow<'_, str> {
+    if !xml.contains("<![CDATA[") {
+        return Cow::Borrowed(xml);
+    }
+    Cow::Owned(mask_xml_layer(xml, None, &BTreeMap::new(), true))
 }
 
 type HiddenEventFields<'a> = BTreeMap<String, std::collections::BTreeSet<&'a str>>;
@@ -1955,6 +1963,7 @@ fn mask_xml_layer(
     value: &str,
     cdata_breaks: Option<&[usize]>,
     hidden: &HiddenEventFields<'_>,
+    cdata_only: bool,
 ) -> String {
     use quick_xml::{events::Event, Reader, XmlVersion};
 
@@ -2015,13 +2024,14 @@ fn mask_xml_layer(
         if let Some(from) = body_start.take() {
             if contains_xml_markup(&body) {
                 masked.push_str(&value[copied..from]);
-                masked.push_str(&mask_xml_layer(&body, Some(&boundaries), hidden));
+                masked.push_str(&mask_xml_layer(&body, Some(&boundaries), hidden, false));
                 copied = start - "]]>".len();
             }
             body.clear();
             boundaries.clear();
         }
         let (element, empty) = match event {
+            Ok(Event::Start(_) | Event::Empty(_) | Event::PI(_)) if cdata_only => continue,
             Ok(Event::Start(element)) => (element, false),
             Ok(Event::Empty(element)) => (element, true),
             Ok(Event::PI(_)) => {
@@ -2250,6 +2260,7 @@ fn adapt_event_entry_for_family(
             raw_xml,
             None,
             &hidden_xml,
+            false,
         ))
     };
     let mut explicit_failure_signal = false;
