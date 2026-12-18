@@ -147,6 +147,146 @@ fn native_fallback_keeps_status_when_identity_conflicts_are_appended() {
 }
 
 #[test]
+fn wrapped_upn_never_splits_a_complete_address_on_the_next_line() {
+    use cmtraceopen_parser::diagnosis::redact_event_message;
+
+    let projected = redact_event_message("incomplete@\nqa.user@lab.invalid HRESULT=0x80070005");
+    assert!(!projected.contains("qa.user"));
+    assert!(!projected.contains("lab.invalid"));
+    assert!(projected.ends_with("HRESULT=0x80070005"), "{projected}");
+}
+
+#[test]
+fn native_fallback_masks_a_wrapped_address_and_keeps_the_hresult() {
+    use app_lib::event_log::event_node::{extract_event_data, parse_event_xml};
+
+    let mut event = record("");
+    event.raw_xml = format!(
+        "<Event><EventData><Data Name='Exception'>{} qa@\r\nlab.invalid HRESULT=0x80070005</Data></EventData></Event>",
+        "x".repeat(73)
+    );
+    let root = parse_event_xml(&event.raw_xml).unwrap();
+    event.event_data = extract_event_data(&root).fields;
+    event.message = build_event_data_summary(&event.event_data);
+    assert!(event.event_data[0].value.contains("qa@\nlab.invalid"));
+    assert!(event.message.ends_with("qa@..."));
+
+    let json = export_records(&[event], ExportFormat::Json).unwrap();
+    let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+    assert!(rows[0].event_data[0].value.contains("HRESULT=0x80070005"));
+    assert!(!json.contains("qa@"), "address prefix survived export");
+    assert!(!json.contains("lab.invalid"), "domain survived export");
+}
+
+#[test]
+fn wrapped_upn_does_not_consume_a_dotted_credential_assignment() {
+    for separator in ["=", " = ", ": ", " : ", "\u{00a0}="] {
+        let mut event = record("");
+        let value = format!("qa@\nAuth.Password{separator}fixture-987 HRESULT=0x80070005");
+        event.event_data = serde_json::from_value(json!([
+            {"name": "Exception", "value": value}
+        ]))
+        .unwrap();
+        event.message = build_event_data_summary(&event.event_data);
+        let json = export_records(&[event], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        assert!(!json.contains("fixture-987"), "separator {separator:?}");
+        assert!(rows[0].event_data[0].value.contains("HRESULT=0x80070005"));
+    }
+}
+
+#[test]
+fn wrapped_upn_preserves_native_export_credential_labels() {
+    for (label, secret) in [
+        ("Password", "(fixture-987)"),
+        ("RefreshToken", "fixture-987"),
+        ("PrivateKey", "fixture-987"),
+        ("SecretKey", "fixture-987"),
+        ("BearerToken", "fixture-987"),
+        ("Password.Value", "fixture-987"),
+    ] {
+        let mut event = record("");
+        let value = format!("qa@\nAuth.{label}={secret} HRESULT=0x80070005");
+        event.event_data = serde_json::from_value(json!([
+            {"name": "Exception", "value": value}
+        ]))
+        .unwrap();
+        event.message = build_event_data_summary(&event.event_data);
+        let json = export_records(&[event], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        assert!(
+            !json.contains("fixture-987"),
+            "credential leaked for {label}"
+        );
+        assert!(
+            rows[0].event_data[0].value.ends_with("HRESULT=0x80070005"),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn wrapped_upn_does_not_consume_the_prefix_of_an_api_key_label() {
+    use cmtraceopen_parser::diagnosis::redact_event_message;
+
+    let projected = redact_event_message("qa@\nAuth.API_KEY=fixture-987 HRESULT=0x80070005");
+    assert!(!projected.contains("fixture-987"));
+    assert!(projected.ends_with("HRESULT=0x80070005"), "{projected}");
+}
+
+#[test]
+fn wrapped_upn_does_not_consume_a_spaced_tenant_assignment() {
+    use cmtraceopen_parser::diagnosis::redact_event_message;
+
+    let projected = redact_event_message("qa@\nAuth.Tenant Id=fixture-987 HRESULT=0x80070005");
+    assert!(!projected.contains("fixture-987"));
+    assert!(projected.ends_with("HRESULT=0x80070005"), "{projected}");
+}
+
+#[test]
+fn wrapped_upn_does_not_consume_a_dotted_upn_assignment() {
+    use cmtraceopen_parser::diagnosis::redact_event_message;
+
+    let projected = redact_event_message("qa@\nAuth.UPN=fixture-987\nHRESULT=0x80070005");
+    assert!(!projected.contains("fixture-987"));
+    assert!(projected.ends_with("HRESULT=0x80070005"), "{projected}");
+}
+
+#[test]
+fn wrapped_upn_keeps_the_next_line_outside_the_account_field() {
+    use cmtraceopen_parser::diagnosis::redact_event_message;
+
+    let projected = redact_event_message("UserName: qa@\nlab.invalid HRESULT=0x80070005");
+    assert!(!projected.contains("qa@"));
+    assert!(!projected.contains("lab.invalid"));
+    assert!(projected.ends_with("HRESULT=0x80070005"), "{projected}");
+}
+
+#[test]
+fn wrapped_upn_tokens_respect_blank_lines_and_the_next_status_field() {
+    let project = |value: &str| {
+        let mut event = record("");
+        event.event_data = serde_json::from_value(json!([
+            {"name": "Exception", "value": value},
+            {"name": "Status", "value": "0x80070005"}
+        ]))
+        .unwrap();
+        event.message = build_event_data_summary(&event.event_data);
+        let json = export_records(&[event], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        assert!(rows[0].message.ends_with("; Status: 0x80070005"));
+        assert_eq!(rows[0].event_data[1].value, "0x80070005");
+        rows[0].event_data[0].value.clone()
+    };
+    let token = project("qa@lab.invalid");
+    assert!(token.starts_with("[upn:") && token.ends_with(']'));
+    assert_eq!(project("qa@\n  lab.invalid"), token);
+    assert_eq!(project("qa@\r\n\tlab.invalid"), token);
+    let separate = "qa@\n\nlab.invalid";
+    assert_eq!(project(separate), separate);
+}
+
+#[test]
 fn native_fallback_keeps_the_complete_upn_token_before_status() {
     let prefix = "x".repeat(70);
     let upn = "fixture-user@example.invalid";

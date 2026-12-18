@@ -46,11 +46,16 @@ fn stable_token(kind: &str, value: &str) -> String {
     format!("[{kind}:{:016x}]", hash)
 }
 
-fn upn_re() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
+fn upn_patterns() -> &'static (Regex, Regex) {
+    static CELL: OnceLock<(Regex, Regex)> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-            .expect("UPN regex must compile")
+        let local = r"[A-Za-z0-9._%+\-]+@";
+        let domain = r"[A-Za-z0-9.\-]+\.[A-Za-z]{2,}";
+        (
+            Regex::new(&format!("{local}{domain}")).expect("UPN regex must compile"),
+            Regex::new(&format!(r"{local}(\r?\n[ \t]*){domain}"))
+                .expect("wrapped UPN regex must compile"),
+        )
     })
 }
 
@@ -1201,9 +1206,58 @@ fn redact_secret_and_upn_tokens(value: &str) -> String {
             stable_token("secret", token)
         }
     });
-    upn_re()
+    // A complete address on the next line owns its local part before a
+    // preceding, incomplete address can mistake it for a domain.
+    let (ordinary, wrapped) = upn_patterns();
+    let masked = ordinary.replace_all(&masked, |caps: &regex::Captures<'_>| {
+        stable_token("upn", &caps[0])
+    });
+    if !wrapped.is_match(&masked) {
+        return masked.into_owned();
+    }
+
+    // A dotted assignment can look like a domain, even when its value is
+    // outside the shared field grammar. Keep the whole key for native export.
+    static ASSIGNMENT: OnceLock<Regex> = OnceLock::new();
+    let assignment = ASSIGNMENT.get_or_init(|| {
+        Regex::new(r#"\A([\w.-]+)\s*["']?\s*([:=])"#).expect("assignment regex must compile")
+    });
+    wrapped
         .replace_all(&masked, |caps: &regex::Captures<'_>| {
-            stable_token("upn", &caps[0])
+            let matched = caps.get(0).expect("whole wrapped UPN match");
+            let wrap = caps.get(1).expect("UPN line break");
+            let line = masked[wrap.end()..]
+                .split(['\r', '\n'])
+                .next()
+                .unwrap_or_default();
+            let domain_len = matched.end() - wrap.end();
+            let assignment_key = assignment.captures(line).is_some_and(|key| {
+                &key[2] == "=" || crate::diagnosis::canonical_sensitive_label(&key[1]).is_some()
+            });
+            // A separate status field starts after the apparent domain. Only
+            // an overlapping field, such as Auth.Tenant Id, owns these bytes.
+            let overlaps_field = |pattern: &Regex| {
+                pattern
+                    .find(line)
+                    .is_some_and(|field| field.start() < domain_len)
+            };
+            if assignment_key
+                || overlaps_field(tenant_field_re())
+                || overlaps_field(account_field_re())
+                || overlaps_field(msi_property_re())
+                || overlaps_field(sensitive_field_re())
+                || overlaps_field(host_field_re())
+                || overlaps_field(credential_data_field_re())
+            {
+                let mut token = stable_token("upn", &masked[matched.start()..wrap.start()]);
+                token.push_str(&masked[wrap.start()..matched.end()]);
+                return token;
+            }
+            let mut token = stable_token("upn", &matched.as_str().replace(wrap.as_str(), ""));
+            if matched.end() < masked.len() {
+                token.push_str(wrap.as_str());
+            }
+            token
         })
         .into_owned()
 }
