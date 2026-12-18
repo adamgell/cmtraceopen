@@ -10,7 +10,7 @@ Built as a modern replacement for Microsoft's CMTrace.exe with added Intune and 
 
 Format auto-detection, severity color coding, and one-click Windows error-code lookup.
 
-![CMTrace Open log viewer showing a ConfigMgr deployment log with color-coded severities and an inline error-code lookup](screenshots/log-viewer.png)
+![CMTrace Open log viewer showing a ConfigMgr deployment log with color-coded severities and details for a selected error](screenshots/log-viewer.png)
 
 ### Intune Diagnostics
 

@@ -63,7 +63,9 @@ async function showLiveSnapshot(
   page: import("@playwright/test").Page,
   snapshot: EspDiagnosticsSnapshot = cloneSnapshot(),
 ): Promise<void> {
-  await page.evaluate(async (value) => {
+  // Pass JSON across the browser boundary to avoid Playwright recursively unboxing the snapshot type.
+  await page.evaluate(async (snapshotJson) => {
+    const value: EspDiagnosticsSnapshot = JSON.parse(snapshotJson);
     const { useEspDiagnosticsStore } =
       await import("/src/workspaces/esp-diagnostics/esp-diagnostics-store.ts");
     const store = useEspDiagnosticsStore.getState();
@@ -77,7 +79,7 @@ async function showLiveSnapshot(
       emittedAtUtc: value.generatedAtUtc,
       snapshot: value,
     });
-  }, snapshot);
+  }, JSON.stringify(snapshot));
 }
 
 async function installGraphFixture(
@@ -86,7 +88,8 @@ async function installGraphFixture(
   failureMessage: string | null = null,
 ): Promise<void> {
   await page.evaluate(
-    ({ value, failure }) => {
+    ({ overlayJson, failure }) => {
+      const value: EspGraphOverlay | null = JSON.parse(overlayJson);
       const testWindow = window as typeof window & {
         __e2e_esp_graph_requests__: EspGraphRequest[];
       };
@@ -100,7 +103,7 @@ async function installGraphFixture(
         return { ...value, requestId: args.request.requestId };
       };
     },
-    { value: overlay, failure: failureMessage },
+    { overlayJson: JSON.stringify(overlay), failure: failureMessage },
   );
 }
 
@@ -116,7 +119,8 @@ async function analyzeWithConnectedGraph(
       }),
     )
     .toBe(true);
-  await page.evaluate(async (value) => {
+  await page.evaluate(async (snapshotJson) => {
+    const value: EspDiagnosticsSnapshot = JSON.parse(snapshotJson);
     const { useUiStore } = await import("/src/stores/ui-store.ts");
     const ui = useUiStore.getState();
     ui.setGraphApiEnabled(true);
@@ -126,7 +130,7 @@ async function analyzeWithConnectedGraph(
     const store = useEspDiagnosticsStore.getState();
     store.beginAnalysis("e2e-graph-local");
     store.applyAnalysis("e2e-graph-local", value);
-  }, snapshot);
+  }, JSON.stringify(snapshot));
 }
 
 async function graphRequests(
@@ -503,11 +507,12 @@ test.describe("ESP Diagnostics workspace", () => {
 
     await page.goto("/");
     await dismissSplash(page);
-    await page.evaluate((snapshot) => {
+    await page.evaluate((snapshotJson) => {
+      const snapshot: EspDiagnosticsSnapshot = JSON.parse(snapshotJson);
       window.__e2e_ipc_overrides__["plugin:dialog|open"] = () =>
         "C:\\Evidence\\esp-demo.zip";
       window.__e2e_ipc_overrides__["analyze_esp_evidence"] = () => snapshot;
-    }, imported);
+    }, JSON.stringify(imported));
     await openEspWorkspace(page);
 
     await page
@@ -531,11 +536,12 @@ test.describe("ESP Diagnostics workspace", () => {
 
     await page.goto("/");
     await dismissSplash(page);
-    await page.evaluate((snapshot) => {
+    await page.evaluate((snapshotJson) => {
+      const snapshot: EspDiagnosticsSnapshot = JSON.parse(snapshotJson);
       window.__e2e_ipc_overrides__["plugin:dialog|open"] = () =>
         "C:\\Evidence\\esp-sparse-demo.zip";
       window.__e2e_ipc_overrides__["analyze_esp_evidence"] = () => snapshot;
-    }, imported);
+    }, JSON.stringify(imported));
     await openEspWorkspace(page);
 
     await page
@@ -604,7 +610,8 @@ test.describe("ESP Diagnostics workspace", () => {
 
     await page.goto("/");
     await dismissSplash(page);
-    await page.evaluate((value) => {
+    await page.evaluate((snapshotJson) => {
+      const value: EspDiagnosticsSnapshot = JSON.parse(snapshotJson);
       window.__e2e_ipc_overrides__["start_esp_diagnostics_session"] = (args: {
         requestId: string;
       }) => ({
@@ -615,7 +622,7 @@ test.describe("ESP Diagnostics workspace", () => {
         snapshot: value,
       });
       window.__e2e_ipc_overrides__["stop_esp_diagnostics_session"] = () => null;
-    }, snapshot);
+    }, JSON.stringify(snapshot));
     await openEspWorkspace(page);
 
     await page.getByRole("button", { name: "Start live diagnostics" }).click();
