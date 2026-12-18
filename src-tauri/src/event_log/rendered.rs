@@ -28,6 +28,34 @@ use super::{parse_timestamp_to_epoch_ms, sanitize_control_chars};
 /// rather than as an event that did not name its source.
 const UNKNOWN: &str = "Unknown";
 
+pub(super) struct RecordHeader {
+    pub provider: String,
+    pub event_id: u32,
+    pub level: EvtxLevel,
+    pub timestamp: String,
+    pub timestamp_epoch: i64,
+}
+
+pub(super) fn take_record_header(system: &mut SystemFields) -> RecordHeader {
+    // The extracted name already gives the manifest provider precedence over the
+    // classic source name. Apply the same missing-field defaults to all live rows.
+    let provider = system
+        .provider
+        .take()
+        .unwrap_or_else(|| UNKNOWN.to_string());
+    let event_id = system.event_id.unwrap_or(0);
+    let level = EvtxLevel::from_level_value(system.level.unwrap_or(0));
+    let timestamp = system.time_created.take().unwrap_or_default();
+    let timestamp_epoch = parse_timestamp_to_epoch_ms(&timestamp);
+    RecordHeader {
+        provider,
+        event_id,
+        level,
+        timestamp,
+        timestamp_epoch,
+    }
+}
+
 /// Builds a record from one rendered event.
 ///
 /// Returns `None` when the XML will not parse. The caller counts those rather than pushing a record
@@ -67,27 +95,21 @@ pub fn parse_xml_to_record(
 /// and record construction.
 pub fn record_from_parts(
     parsed: &EventNode,
-    system: SystemFields,
+    mut system: SystemFields,
     event_fields: EventFields,
     xml: &str,
     channel: &str,
     maps: &MapRegistry,
     rendered_message: Option<&str>,
 ) -> EvtxRecord {
-    // `Provider` carries `Name` for a manifest provider and `EventSourceName` for a classic one.
-    // Some carry both, and then `Name` is the identity. `extract_system_fields` already encodes
-    // that; the live path used to search the raw text for `Name=`, which also matches the tail of
-    // `EventSourceName=`.
-    let provider = system.provider.unwrap_or_else(|| UNKNOWN.to_string());
-    let event_id = system.event_id.unwrap_or(0);
-    // Defaulted to the same value the file path uses, so one event cannot show two severities
-    // depending on how it was opened. `EvtxLevel` maps every unrecognised value to Information, so
-    // this is Information in practice; it is written as 0 to keep the two paths textually identical
-    // if that mapping ever gains a distinct "unspecified" variant.
-    let level = EvtxLevel::from_level_value(system.level.unwrap_or(0));
+    let RecordHeader {
+        provider,
+        event_id,
+        level,
+        timestamp,
+        timestamp_epoch,
+    } = take_record_header(&mut system);
     let computer = system.computer.unwrap_or_else(|| UNKNOWN.to_string());
-    let timestamp = system.time_created.unwrap_or_default();
-    let timestamp_epoch = parse_timestamp_to_epoch_ms(&timestamp);
     let event_record_id = system.event_record_id.unwrap_or(0);
 
     // The live path renders its message with `EvtFormatMessage`, which does its own substitution
