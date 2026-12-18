@@ -943,56 +943,53 @@ pub fn retained_omissions<'a>(
     let mut pending = BTreeMap::new();
     for gap in gaps.iter().take(MAX_CORRELATION_GAPS).chain(edge_gaps) {
         if let Some(reason) = TimelineOmission::from_reason(&gap.reason) {
-            pending
-                .entry(gap.source.as_str())
-                .or_insert((reason.reason(), None));
+            pending.entry(gap.source.as_str()).or_insert(reason);
         }
     }
+    // A saved copy link is only one part of the observation identity. A
+    // conflicting original must neither inherit nor consume this row's gap.
+    let mut groups = HashMap::new();
     for (origin, omission) in retained.clone() {
-        if let (
-            TimelineOrigin::Event {
-                stable_id,
-                duplicate_of,
-                ..
-            },
-            Some(reason),
-        ) = (origin, omission)
-        {
-            let id = duplicate_of.as_ref().unwrap_or(stable_id);
-            pending
-                .entry(id.as_str())
-                .or_insert((reason.reason(), None));
-        }
-    }
-    if pending.is_empty() {
-        return Vec::new();
-    }
-    for (origin, _) in retained {
-        let TimelineOrigin::Event {
-            stable_id,
-            duplicate_of,
-            ..
-        } = origin
-        else {
-            continue;
-        };
-        for id in std::iter::once(stable_id).chain(duplicate_of.iter()) {
-            if let Some((_, best)) = pending.get_mut(id.as_str()) {
-                if best.is_none_or(|old| event_copy_priority(origin) > event_copy_priority(old)) {
-                    *best = Some(origin);
-                }
+        if let TimelineOrigin::Event { stable_id, .. } = origin {
+            let visible = pending.remove(stable_id.as_str());
+            if let Some(reason) = omission.or(visible) {
+                groups
+                    .entry(event_copy_key(origin))
+                    .or_insert((reason, origin));
             }
         }
     }
-    pending
+    if groups.is_empty() && pending.is_empty() {
+        return Vec::new();
+    }
+    for (origin, _) in retained {
+        let TimelineOrigin::Event { duplicate_of, .. } = origin else {
+            continue;
+        };
+        // Only a removed original can leave an unbound gap for a copy.
+        let key = event_copy_key(origin);
+        let group = match duplicate_of.as_deref().and_then(|id| pending.get(id)) {
+            Some(reason) => groups.entry(key).or_insert((*reason, origin)),
+            None => {
+                let Some(group) = groups.get_mut(&key) else {
+                    continue;
+                };
+                group
+            }
+        };
+        if event_copy_priority(origin) > event_copy_priority(group.1) {
+            group.1 = origin;
+        }
+    }
+    let mut witnesses: Vec<_> = groups
         .into_values()
-        .filter_map(|(reason, best)| {
-            Some(TimelineCoverageGap {
-                source: origin_id(best?),
-                reason: reason.to_owned(),
-            })
+        .map(|(reason, best)| TimelineCoverageGap {
+            source: origin_id(best),
+            reason: reason.reason().to_owned(),
         })
-        .collect()
+        .collect();
+    witnesses.sort_by(|left, right| left.source.cmp(&right.source));
+    witnesses
 }
 
 fn disambiguate_observation_ids(

@@ -801,45 +801,30 @@ fn refresh_correlations_with_limit(
             ))
         })
         .collect();
-    // A restored copy can stand in for its absent original. All its siblings
-    // still point to that original, including those outside the projection.
-    let mut restored_warnings = HashMap::new();
-    for (origin, representative) in restored_copies.into_values() {
-        if let TimelineOrigin::Event {
-            duplicate_of: Some(original),
-            ..
-        } = origin
-        {
-            if let Some(&warning) = warnings.get(representative.as_str()) {
-                restored_warnings.insert(original.clone(), warning);
-            }
-        }
-    }
+    drop(restored_copies);
     if !warnings.is_empty() {
+        // Expand the representative's warning only to equivalent rows. The
+        // same duplicate_of ID can occur on different restored activities.
+        let reasons: Vec<_> = {
+            let groups: HashMap<_, _> = all_origins()
+                .filter_map(|origin| {
+                    let TimelineOrigin::Event { stable_id, .. } = origin else {
+                        return None;
+                    };
+                    Some((event_copy_key(origin), *warnings.get(stable_id.as_str())?))
+                })
+                .collect();
+            all_origins()
+                .map(|origin| groups.get(&event_copy_key(origin)).copied())
+                .collect()
+        };
         let rows = timeline
             .items
             .iter_mut()
-            .map(|row| (&row.origin, &mut row.omission))
-            .chain(
-                timeline
-                    .unplaced
-                    .iter_mut()
-                    .map(|row| (&row.origin, &mut row.omission)),
-            );
-        for (origin, reason) in rows {
-            if let TimelineOrigin::Event {
-                stable_id,
-                duplicate_of,
-                ..
-            } = origin
-            {
-                *reason = warnings
-                    .get(stable_id.as_str())
-                    .or_else(|| warnings.get(duplicate_of.as_deref()?))
-                    .or_else(|| restored_warnings.get(duplicate_of.as_deref()?))
-                    .copied()
-                    .or(*reason);
-            }
+            .map(|row| &mut row.omission)
+            .chain(timeline.unplaced.iter_mut().map(|row| &mut row.omission));
+        for (row, reason) in rows.zip(reasons) {
+            *row = reason.or(*row);
         }
     }
     timeline.edges = edges;

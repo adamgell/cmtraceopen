@@ -1270,6 +1270,41 @@ mod native_observation_identity {
     }
 
     #[test]
+    fn restored_omission_stays_with_the_marked_activity_when_copy_links_conflict() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_timeline, TimelineCorrelationConfidence, TimelineOmission, TimelineOrigin,
+        };
+
+        for marked in [1, 0] {
+            let (_, mut selected) = original_copy_and_peer();
+            if let TimelineOrigin::Event { activity_id, .. } = &mut selected.items[0].origin {
+                *activity_id = Some("{second-activity}".into());
+            }
+            selected.items[marked].omission = Some(TimelineOmission::MissingPeer);
+            let (direct, _) = correlate_timeline(&selected.items, &selected.unplaced);
+            let mut unrelated = activity_event();
+            unrelated.activity_id = Some("{unrelated}".into());
+            unrelated.event_record_id += 100;
+            unrelated.timestamp_epoch = 4_000;
+            append(&mut selected, &[], &[unrelated]);
+            for edges in [&direct, &selected.edges] {
+                assert_eq!(edges.len(), 1);
+                if marked == 1 {
+                    assert_eq!(edges[0].strength, TimelineCorrelationStrength::Ambiguous);
+                    assert_eq!(edges[0].confidence, TimelineCorrelationConfidence::Unknown);
+                } else {
+                    assert_eq!(edges[0].strength, TimelineCorrelationStrength::Exact);
+                }
+            }
+            assert_eq!(
+                selected.items[marked].omission,
+                Some(TimelineOmission::MissingPeer)
+            );
+            assert_eq!(selected.items[1 - marked].omission, None);
+        }
+    }
+
+    #[test]
     fn restored_copy_with_conflicting_activity_remains_a_competitor() {
         use cmtraceopen_parser::unified_timeline::TimelineOrigin;
 
