@@ -209,6 +209,7 @@ export function EventLogWorkspace() {
   const timeWindow = useEvtxStore((s) => s.timeWindow);
   const isLoading = useEvtxStore((s) => s.isLoading);
   const loadError = useEvtxStore((s) => s.loadError);
+  const clearError = useEvtxStore((s) => s.deferredClearError);
   const logEntries = useLogStore((s) => s.entries);
   const activeLogSource = useLogStore((s) => s.activeSource);
   const logSourceOpenMode = useLogStore((s) => s.sourceOpenMode);
@@ -593,7 +594,7 @@ export function EventLogWorkspace() {
     return <SourcePicker />;
   }
 
-  const loadErrorAlert = loadError && (
+  const loadErrorAlert = (loadError || clearError) && (
     <div
       role="alert"
       style={{
@@ -602,6 +603,7 @@ export function EventLogWorkspace() {
       }}
     >
       {loadError}
+      {clearError && <div>{clearError.channel}: {clearError.message}</div>}
     </div>
   );
 

@@ -455,9 +455,10 @@ describe("event-log live operations", () => {
       recovery.filter(([command]) => command === "evtx_start_tail" || command === "evtx_stop_tail"),
     ).toEqual([
       ["evtx_stop_tail", expect.objectContaining({ channel: "Application", requestId: previousRequest })],
-      ["evtx_start_tail", expect.objectContaining({ channel: "Application", requestId: previousRequest })],
+      ["evtx_start_tail", expect.objectContaining({ channel: "Application", requestId: expect.any(String) })],
     ]);
     expect(after.tailChannels).toEqual(new Set(["Application", "System"]));
+    expect(recovery.find(([name]) => name === "evtx_start_tail")?.[1].requestId).not.toBe(previousRequest);
     expect(after.tailCoverageGaps).toContain("System: earlier diagnostic");
   });
 
@@ -772,6 +773,42 @@ describe("event-log live operations", () => {
     expect(after.tailCoverageGaps).not.toContain("Application: live tail batch 0 was not received");
   });
 
+  it("keeps a delayed pre-Clear batch from claiming a restored watch's sequence zero", async () => {
+    const { startLiveTail, clearChannel, stopLiveTail } = useEvtxStore.getState();
+    await startLiveTail();
+    const initial = useEvtxStore.getState().tailRequestId!;
+    const defaultInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
+      name === "evtx_clear_channel"
+        ? { channel: args.channel, result: { status: "denied", detail: "Clear denied" } }
+        : defaultInvoke(name, args)
+    );
+    expect((await clearChannel("Application", true)).status).toBe("denied");
+    const starts = invoke.mock.calls.filter(([name, args]) =>
+      name === "evtx_start_tail" && args.channel === "Application"
+    );
+    expect(starts).toHaveLength(2);
+    const restored = starts[1][1].requestId;
+    const deliver = (requestId: string, channel: string, id: number) => {
+      listeners.get("evtx-tail-batch")!({ payload: {
+        requestId, channel, sequence: 0, mode: "subscription",
+        records: [{ ...tailRecord(id), channel }], coverageGaps: [],
+      } });
+    };
+    deliver(initial, "Application", 11);
+    deliver(restored, "Application", 12);
+    deliver(restored, "Application", 13);
+    deliver(initial, "System", 14);
+    await stopLiveTail();
+    const state = useEvtxStore.getState();
+    expect(state.records.map((r) => r.eventRecordId).sort()).toEqual([12, 14]);
+    expect(restored).not.toBe(initial);
+    expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { requestId: restored, channel: "Application" });
+    expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { requestId: initial, channel: "System" });
+    expect(state.tailCoverageGaps).toContain("Application: live tail batch 0 was not received");
+    expect(state.tailChannels.size).toBe(0);
+  });
+
   it("retains finalized gaps when a restored watch fills its own batch gap", async () => {
     useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
     const { startLiveTail, clearChannel, stopLiveTail } = useEvtxStore.getState();
@@ -783,6 +820,8 @@ describe("event-log live operations", () => {
         channel: "Application", result: { status: "denied", detail: "Clear denied" },
       });
     expect((await clearChannel("Application", true)).status).toBe("denied");
+    const restored = invoke.mock.calls.filter(([name]) => name === "evtx_start_tail").at(-1)![1];
+    watch.requestId = restored.requestId;
     const original = ["Application: live tail batch 0 was not received"];
     expect(useEvtxStore.getState().tailCoverageGaps).toEqual(original);
     for (const sequence of [1, 0]) {
@@ -1867,6 +1906,47 @@ describe("event-log live operations", () => {
       expect(document.querySelector('[role="dialog"]')).toBeNull();
     },
   );
+
+  it.each(["denied", "rejected"])("retains a %s Clear alert across a deferred criteria refresh", async (kind) => {
+    const reply = deferred<void>();
+    const refresh = deferred<void>();
+    useEvtxStore.setState({ loadedChannels: new Set(["Application"]), records: [tailRecord(11)] });
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_clear_channel") {
+        await reply.promise;
+        if (kind === "rejected") throw new Error("RPC unavailable");
+        return { channel: "Application", result: { status: "denied", detail: "Application clear denied" } };
+      }
+      if (name !== "evtx_query_channels") throw new Error("Unexpected command");
+      await refresh.promise;
+      listeners.get("evtx-record-stream-complete")!({ payload: {
+        requestId: args.requestId, channel: "Application", sequenceCount: 0, totalRecords: 1,
+      } });
+      return {
+        records: [tailRecord(12)], channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+        totalRecords: 1, parseErrors: 0, errorMessages: [],
+      };
+    });
+    const picker = render(<ChannelPicker />);
+    confirmChannelClear();
+    await act(async () => { useEvtxStore.getState().setFilterEventIds("1000"); });
+    expect(invoke).not.toHaveBeenCalledWith("evtx_query_channels", expect.anything());
+    await act(async () => { reply.resolve(undefined); });
+    await waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(true));
+    const duringRefresh = useEvtxStore.getState().deferredClearError?.message;
+    picker.unmount();
+    refresh.resolve(undefined);
+    await waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
+    const expected = kind === "denied" ? "Application clear denied" : "Command 'evtx_clear_channel' failed.";
+    expect(duringRefresh).toContain(expected);
+    expect(useEvtxStore.getState().deferredClearError?.message).toContain(expected);
+    expect(useEvtxStore.getState().loadedChannels).toEqual(new Set(["Application"]));
+    invoke.mockResolvedValueOnce({ channel: "Application", result: { status: "cleared" } });
+    useEvtxStore.setState({ loadError: "Unrelated load error" });
+    expect((await useEvtxStore.getState().clearChannel("Application", true)).status).toBe("cleared");
+    expect(useEvtxStore.getState().deferredClearError).toBeNull();
+    expect(useEvtxStore.getState().loadError).toBe("Unrelated load error");
+  });
 
   it("announces a rejected clear without reopening confirmation", async () => {
     invoke.mockImplementation(async (name: string) => {

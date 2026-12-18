@@ -150,6 +150,139 @@ describe("cancelling an in-flight channel load", () => {
     expect(invoke).not.toHaveBeenCalledWith("evtx_query_channels", expect.anything());
   });
 
+  it.each([1, 5])("keeps a stopped remote refresh visible and starts no queued reads (%i channels)", async (count) => {
+    const machine = "lab-host";
+    const names = ["Security", "System", "Application", "Setup", "ForwardedEvents"].slice(0, count);
+    const initial = names.slice(0, 4);
+    const sourceType = { remote: { machine } };
+    const started: string[] = [];
+    const release = deferred<void>();
+    useEvtxStore.setState({
+      sourceMode: "live",
+      remoteMachine: machine,
+      channels: names.map((name) => ({ name, eventCount: 1, sourceType })),
+      loadedChannels: new Set(names),
+      selectedChannels: new Set(names),
+    });
+    invoke.mockImplementation(async (name: string, args: QueryArgs) => {
+      if (name !== "evtx_query_remote_channels") return undefined;
+      const channel = args.channels![0];
+      started.push(channel);
+      deliver(channel, 0, [{ ...recordFor(channel, 1), sourceLabel: `Remote: ${machine}` }], args.requestId);
+      await release.promise;
+      complete(channel, 1, 1, args.requestId);
+      const source = `${machine}/${channel}`;
+      const reason = "operator stopped the load after 1 events were fetched (the channel may hold more)";
+      return {
+        records: [], channels: [{ name: channel, eventCount: 1, sourceType }],
+        totalRecords: 1, parseErrors: 0, errorMessages: [`${source}: ${reason}`],
+        coverageGaps: [{ source, kind: "cancelled", reason }],
+      };
+    });
+
+    const refresh = useEvtxStore.getState().refreshLoadedChannels();
+    await vi.waitFor(() => expect(started).toEqual(initial));
+    await cancelActiveLoad();
+    release.resolve(undefined);
+    await refresh;
+
+    const state = useEvtxStore.getState();
+    expect(started).toEqual(initial);
+    expect(state.records.map((row) => row.channel).sort()).toEqual([...initial].sort());
+    expect(state.loadedChannels.size).toBe(0);
+    expect(state.selectedChannels).toEqual(new Set(names));
+    expect(state.coverageDetails).toContainEqual(expect.objectContaining({
+      source: "lab-host/Security", kind: "cancelled",
+    }));
+    for (const channel of names.slice(4)) {
+      expect(state.coverageDetails).toContainEqual(expect.objectContaining({
+        source: `${machine}/${channel}`, kind: "cancelled",
+        reason: "operator stopped the load before this channel was read",
+      }));
+    }
+    expect(state).toMatchObject({ sourceMode: "live", remoteMachine: machine, isLoading: false });
+  });
+
+  it.each([false, true])("keeps earlier retry evidence when Stop skips a channel (queued filter %s)", async (editFilter) => {
+    const channels = ["Security", "System", "Application", "Setup", "ForwardedEvents"];
+    const prior = { source: "ForwardedEvents", kind: "record" as const, reason: "earlier unreadable event" };
+    useEvtxStore.setState({
+      sourceMode: "live", selectedChannels: new Set(channels),
+      records: [recordFor(prior.source, 99)], coverageDetails: [prior],
+      coverageGaps: ["ForwardedEvents: earlier unreadable event"],
+    });
+    const release = deferred<void>();
+    const started: string[] = [];
+    invoke.mockImplementation(async (name: string, args: QueryArgs) => {
+      if (name !== "evtx_query_channels") return;
+      const channel = args.channels![0];
+      started.push(channel);
+      deliver(channel, 0, [recordFor(channel, 1)], args.requestId);
+      await release.promise;
+      complete(channel, 1, 1, args.requestId);
+      return {
+        records: [], channels: [{ name: channel, eventCount: 1, sourceType: "live" }],
+        totalRecords: 1, parseErrors: 0, errorMessages: [],
+        coverageGaps: [{ source: channel, kind: "cancelled", reason: "operator stopped the load" }],
+      };
+    });
+    const load = useEvtxStore.getState().queryChannels(channels);
+    await vi.waitFor(() => expect(started).toHaveLength(4));
+    if (editFilter) useEvtxStore.getState().setFilterEventIds("1000");
+    await cancelActiveLoad();
+    release.resolve(undefined);
+    await load;
+    const state = useEvtxStore.getState();
+    expect(started).toEqual(channels.slice(0, 4));
+    expect(state.coverageDetails).toContainEqual(prior);
+    expect(state.coverageDetails).toContainEqual(expect.objectContaining({ source: prior.source, kind: "cancelled" }));
+    expect(state.records.map((r) => r.eventRecordId)).toContain(99);
+    expect(state.isLoading).toBe(false);
+  });
+
+  it("holds queued reads until Stop settles and allows a retry after a rejected Stop", async () => {
+    const channels = ["Security", "System", "Application", "Setup", "ForwardedEvents"];
+    const firstFour = deferred<void>();
+    const last = deferred<void>();
+    const stop = deferred<void>();
+    const started: string[] = [];
+    let attempts = 0;
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    useEvtxStore.setState({ sourceMode: "live", selectedChannels: new Set(channels) });
+    invoke.mockImplementation(async (name: string, args: QueryArgs) => {
+      if (name === "evtx_cancel_channel_query") {
+        if (++attempts === 1) return stop.promise;
+        last.resolve(undefined);
+        return;
+      }
+      const channel = args.channels![0];
+      started.push(channel);
+      await (channel === "ForwardedEvents" ? last : firstFour).promise;
+      complete(channel, 0, 0, args.requestId);
+      return {
+        records: [], channels: [{ name: channel, eventCount: 0, sourceType: "live" }],
+        totalRecords: 0, parseErrors: 0, errorMessages: [],
+      };
+    });
+    try {
+      const load = useEvtxStore.getState().queryChannels(channels);
+      await vi.waitFor(() => expect(started).toEqual(channels.slice(0, 4)));
+      const pending = cancelActiveLoad();
+      firstFour.resolve(undefined);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(started).toEqual(channels.slice(0, 4));
+      stop.reject(new Error("cancel unavailable"));
+      await pending;
+      await vi.waitFor(() => expect(started).toEqual(channels));
+      await cancelActiveLoad();
+      await load;
+      expect(attempts).toBe(2);
+      expect(useEvtxStore.getState().isLoading).toBe(false);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   it("keeps the partial records, says the load was stopped, and leaves Load available", async () => {
     // A deliberately stopped read is a partial read. The rows that did arrive are real and stay
     // on screen; the gap says what was not fetched; and the channel must not count as loaded,
