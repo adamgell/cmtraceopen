@@ -191,6 +191,10 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
         (r#""EnrollmentState\\"=dword:00000006"#, Some(true)),
         (r#""EnrollmentState\=dword:00000006"#, None),
         (r#""EnrollmentState\"=dword:00000006"#, None),
+        (r#""EnrollmentState=Backup"="6""#, Some(true)),
+        (r#""EnrollmentState\""="6""#, Some(true)),
+        (r#""EnrollmentState\"="6""#, None),
+        (r#""EnrollmentState="6""#, None),
     ] {
         let other = entry.replace(r#""EnrollmentState"=dword:00000001"#, line);
         for body in [format!("{entry}{other}"), format!("{other}{entry}")] {

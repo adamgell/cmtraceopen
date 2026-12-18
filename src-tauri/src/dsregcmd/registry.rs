@@ -750,6 +750,10 @@ fn reg_field(line: &str) -> Option<(&str, Option<&str>)> {
         .trim_start()
         .strip_prefix('=')
         .map(str::trim);
+    // The opening quote of a string value can close a damaged name instead.
+    if value.is_none() && name.trim_end_matches('"').trim_end().ends_with('=') {
+        return None;
+    }
     Some((name, value))
 }
 
