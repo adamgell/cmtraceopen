@@ -145,7 +145,7 @@ fn ordinary_watcher_counts_a_deleted_split_scalar_once_on_shutdown() {
 }
 
 #[test]
-fn ordinary_watcher_reads_company_portal_continuations_before_debounce() {
+fn ordinary_watcher_preserves_company_portal_lines_across_notifications() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let active = dir.path().join("Log_1.log");
@@ -161,24 +161,55 @@ fn ordinary_watcher_reads_company_portal_continuations_before_debounce() {
         Some(identity(&active)),
         ResolvedParser::company_portal(),
     );
-    watch.event(|event| {
-        event["entries"][0]["message"]
-            .as_str()
-            .is_some_and(|s| s.contains("first"))
-    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let receive = || {
+        watch
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+            .payload
+    };
+    let first = receive();
+    assert_eq!(first["entries"][0]["message"], "[Sync] first");
+    assert_eq!(first["entries"].as_array().unwrap().len(), 1);
+    let detail = "System.Net.Http.HttpRequestException: response status 403";
     let mut writer = fs::OpenOptions::new().append(true).open(&active).unwrap();
-    writeln!(
-        writer,
-        "System.Net.Http.HttpRequestException: response status 403\n{header}third"
-    )
-    .unwrap();
+    writer
+        .write_all(format!("{detail}\n{header}third\n").as_bytes())
+        .unwrap();
     drop(writer);
-    let batch = watch.events.recv_timeout(Duration::from_secs(5)).unwrap();
-    let message = batch.payload["entries"][0]["message"].as_str().unwrap();
-    assert!(
-        message.contains("second") && message.contains("403"),
-        "{message}"
-    );
+
+    // If the writer was preempted, the debounce may already have flushed
+    // the second header. Preserve the physical lines in either case.
+    let mut rows = Vec::new();
+    let mut errors = 0;
+    while rows.len() < 3 {
+        let batch = receive();
+        assert_eq!(batch["reset"], false);
+        errors += batch["parseErrors"].as_u64().unwrap();
+        for entry in batch["entries"].as_array().unwrap() {
+            let line = entry["lineNumber"].as_u64().unwrap();
+            rows.push((line, entry["message"].as_str().unwrap().to_owned()));
+        }
+        if rows.last().is_some_and(|(line, _)| *line == 4) {
+            break;
+        }
+    }
+    let mut expected = vec![(2, "[Sync] second".to_string())];
+    if rows.len() == 3 {
+        expected.push((3, detail.to_owned()));
+        assert_eq!(errors, 1);
+    } else {
+        expected[0].1.push_str(&format!("\n{detail}"));
+        assert_eq!(errors, 0);
+    }
+    expected.push((4, "[Sync] third".to_string()));
+    assert_eq!(rows, expected);
+    watch.session.stop();
+    assert!(matches!(
+        watch.events.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
 }
 
 #[test]
@@ -288,36 +319,49 @@ fn ordinary_watcher_reads_despite_continuous_sibling_notifications() {
     let sibling = dir.path().join("B.log");
     write_line(&active, "first");
     let watch = WatchedSource::start(&active, 1);
-    let receive_while_busy = || {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            write_line(&sibling, "busy");
-            if let Ok(batch) = watch.events.recv_timeout(Duration::from_millis(40)) {
-                return batch.payload;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "sibling activity starved the watcher"
-            );
+    let receive_while_busy = |deadline: Instant| loop {
+        write_line(&sibling, "busy");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "sibling activity starved the watcher");
+        match watch
+            .events
+            .recv_timeout(remaining.min(Duration::from_millis(40)))
+        {
+            Ok(batch) => return batch.payload,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("watcher stopped"),
         }
     };
-    assert_eq!(receive_while_busy()["entries"][0]["message"], "first");
-    // The next read must make progress even with no quiet period after startup.
+    let initial = receive_while_busy(Instant::now() + Duration::from_secs(3));
+    assert_eq!(initial["entries"][0]["message"], "first");
+    assert_eq!(initial["entries"].as_array().unwrap().len(), 1);
+
     use std::io::Write;
-    let mut writer = fs::OpenOptions::new().append(true).open(&active).unwrap();
-    writeln!(writer, "second").unwrap();
-    drop(writer);
-    // Keep a short same-file burst inside the ordinary 500 ms poll interval.
-    // A worker which reads once per notification publishes a partial burst.
-    write_line(&sibling, "busy");
-    std::thread::sleep(Duration::from_millis(40));
-    let mut writer = fs::OpenOptions::new().append(true).open(&active).unwrap();
-    writeln!(writer, "third").unwrap();
-    drop(writer);
-    let next = receive_while_busy();
-    assert_eq!(next["entries"][0]["message"], "second");
-    assert_eq!(next["entries"][1]["message"], "third");
-    assert_eq!(next["reset"], false);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for message in ["second", "third"] {
+        let mut writer = fs::OpenOptions::new().append(true).open(&active).unwrap();
+        writer.write_all(format!("{message}\n").as_bytes()).unwrap();
+        drop(writer);
+        write_line(&sibling, "busy");
+    }
+    let mut rows = Vec::new();
+    while rows.len() < 2 {
+        let next = receive_while_busy(deadline);
+        assert_eq!(next["reset"], false);
+        assert_eq!(next["parseErrors"], 0);
+        for entry in next["entries"].as_array().unwrap() {
+            rows.push((
+                entry["lineNumber"].as_u64().unwrap(),
+                entry["message"].as_str().unwrap().to_owned(),
+            ));
+        }
+    }
+    assert_eq!(rows, [(2, "second".to_string()), (3, "third".to_string())]);
+    watch.session.stop();
+    assert!(matches!(
+        watch.events.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
 }
 
 #[test]

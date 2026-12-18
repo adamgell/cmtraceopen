@@ -1788,6 +1788,12 @@ fn inventory_logical_dialect(selection: &ResolvedParser) -> Option<DeviceInvento
     }
 }
 
+fn coalesce_tail_write(selection: &ResolvedParser, kind: &EventKind) -> bool {
+    !company_portal_logical_framing(selection)
+        && matches!(kind, EventKind::Modify(change)
+            if !matches!(change, notify::event::ModifyKind::Name(_)))
+}
+
 fn company_portal_logical_framing(selection: &ResolvedParser) -> bool {
     selection.record_framing == RecordFraming::LogicalRecord
         && selection.specialization.is_none()
@@ -2217,10 +2223,7 @@ where
                         // Coalesce bursts of ordinary writes before verifying the whole
                         // prefix. Rename, create and delete still get an immediate read.
                         // Company Portal must frame continuations before its debounce expires.
-                        if !company_portal_logical_framing(&tail_reader.parser_selection)
-                            && matches!(event.kind, EventKind::Modify(kind)
-                                if !matches!(kind, notify::event::ModifyKind::Name(_)))
-                        {
+                        if coalesce_tail_write(&tail_reader.parser_selection, &event.kind) {
                             dirty = true;
                             continue;
                         }
@@ -3267,6 +3270,39 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_writes_share_one_poll_and_portal_continuations_do_not_wait() {
+        use notify::event::{ModifyKind, RenameMode};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A.log");
+        fs::write(&path, "first\n").unwrap();
+        let plain = ResolvedParser::plain_text();
+        let mut reader = TailReader::new(path.clone(), 0, plain.clone(), 0, 1);
+        let start = Instant::now();
+        assert_eq!(reader.read_new_entries_at(start).unwrap().entries.len(), 1);
+        let modify = EventKind::Modify(ModifyKind::Any);
+        for message in ["second", "third"] {
+            let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(writer, "{message}").unwrap();
+            assert!(coalesce_tail_write(&plain, &modify));
+        }
+        let batch = reader
+            .read_new_entries_at(start + Duration::from_millis(500))
+            .unwrap();
+        assert!(!batch.reset);
+        assert_eq!(batch.entries.len(), 2);
+        assert_eq!(batch.entries[0].message, "second");
+        assert_eq!(batch.entries[1].message, "third");
+        assert!(!coalesce_tail_write(
+            &ResolvedParser::company_portal(),
+            &modify
+        ));
+        assert!(!coalesce_tail_write(
+            &plain,
+            &EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+        ));
+    }
+
+    #[test]
     fn test_tail_reader_preserves_company_portal_continuations_across_writes() {
         let path = unique_test_path("company-portal-split-logical-record");
         fs::write(&path, "").expect("should create empty Company Portal log");
@@ -3284,8 +3320,9 @@ mod tests {
         write!(file, "{first_header}").expect("should append Company Portal header");
         drop(file);
 
+        let start = Instant::now();
         let header_batch = reader
-            .read_new_entries()
+            .read_new_entries_at(start)
             .expect("header tail read should succeed");
         assert!(
             header_batch.entries.is_empty(),
@@ -3308,7 +3345,7 @@ mod tests {
         drop(file);
 
         let continuation_batch = reader
-            .read_new_entries()
+            .read_new_entries_at(start + LOGICAL_RECORD_DEBOUNCE - Duration::from_nanos(1))
             .expect("continuation tail read should succeed");
         assert_eq!(continuation_batch.parse_errors, 0);
         assert_eq!(continuation_batch.entries.len(), 1);
