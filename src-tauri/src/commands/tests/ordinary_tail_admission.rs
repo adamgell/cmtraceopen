@@ -81,6 +81,64 @@ fn ordinary_ime_tail_keeps_the_opening_physical_line_until_its_lf() {
 }
 
 #[test]
+fn ordinary_reset_restarts_at_the_rewritten_file_origin() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rewrite.log");
+    let initial = "ime start\nime later\n";
+    let rewritten = "replacement header\r\n";
+    assert_eq!(initial.len(), rewritten.len());
+    std::fs::write(&path, initial).unwrap();
+    let state = AppState::new(vec![]);
+    let parsed = open_log_file_impl(path.to_str().unwrap(), &state).unwrap();
+    let start =
+        OrdinaryTailSeed::decode_for_path(parsed.ordinary_tail_seed.as_deref().unwrap(), &path)
+            .unwrap();
+    let mut reader = tail::TailReader::new(
+        path.clone(),
+        start.byte_offset,
+        start.parser_selection,
+        start.next_id,
+        start.next_line,
+    );
+    reader.seed_file_identity(start.file_identity);
+    std::fs::write(&path, "").unwrap();
+    let batch = reader.read_new_entries().unwrap();
+    assert!(batch.reset);
+    let payload = TailPayload::ordinary(path.to_str().unwrap().to_owned(), 1, batch, start.next_id);
+    let wire = serde_json::to_value(payload).unwrap();
+    let encoded = wire["ordinaryTailSeed"].as_str().expect("fresh reset seed");
+    assert!(OrdinaryTailSeed::decode_for_path(encoded, &path.with_extension("other")).is_err());
+    let replay = OrdinaryTailSeed::decode_for_path(encoded, &path).unwrap();
+    assert_eq!(
+        (replay.byte_offset, replay.next_id, replay.next_line),
+        (0, 0, 1)
+    );
+    assert!(replay.initial_logical_record.is_none());
+    assert_eq!(replay.file_identity, start.file_identity);
+
+    std::fs::write(&path, rewritten).unwrap();
+    let (send, receive) = mpsc::channel();
+    let session = tail::start_tail_session(path.clone(), replay, move |batch, first_id| {
+        let _ = send.send(TailPayload::ordinary(String::new(), 2, batch, first_id));
+    })
+    .unwrap();
+    let replayed = receive.recv_timeout(Duration::from_secs(5));
+    session.stop();
+    let replayed = replayed.unwrap();
+    assert!(replayed.reset);
+    assert_eq!(replayed.entries.len(), 1);
+    assert_eq!(replayed.entries[0].entry.message, "replacement header");
+    assert_eq!(replayed.entries[0].source_record_id, Some(0));
+    assert_eq!(replayed.observed_through_line, Some(1));
+    let wire = serde_json::to_value(replayed).unwrap();
+    assert_eq!(wire["replayFromStart"], true);
+    assert!(wire.get("replacedIdentity").is_none());
+}
+
+#[test]
 fn ordinary_tail_controls_require_an_issued_epoch_and_an_exclusive_token() {
     let state = AppState::new(vec![]);
     assert!(tail_lease(&state, None, Some(1)).is_err());

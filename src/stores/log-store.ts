@@ -847,7 +847,7 @@ interface LogState {
   /** Append a validated bounded suffix to an incomplete rendered record. */
   amendEntry: (amendment: TailEntryAmendment) => void;
   /** Replace the single-file view after a tailed file was truncated/rotated. */
-  resetEntries: (entries: LogEntry[]) => void;
+  resetEntries: (entries: LogEntry[], ordinaryTailSeed?: string) => void;
   selectEntry: (id: number | null) => void;
   togglePause: () => void;
   setLoading: (loading: boolean) => void;
@@ -1274,12 +1274,13 @@ export const useLogStore = create<LogState>((set, get) => ({
       recomputeAndSetMatches();
     }
   },
-  resetEntries: (newEntries) => {
+  resetEntries: (newEntries, ordinaryTailSeed) => {
     // The tailed file was truncated/rotated: `newEntries` are a fresh read from
     // the start of the file, so replace the whole view instead of appending.
     // Without this, rotated logs accumulate forever and eventually OOM.
     set((state) => ({
       entries: newEntries,
+      ...(ordinaryTailSeed ? { ordinaryTailSeed, byteOffset: 0 } : {}),
       totalLines: newEntries.length,
       guidNameMap: buildGuidNameMap(newEntries),
       selectedId:
@@ -1655,6 +1656,8 @@ export const useLogStore = create<LogState>((set, get) => ({
     const entryCounts: Record<string, number> = {};
     const sourceTails: Record<string, string> = {};
     const tailCursors: Record<string, number> = {};
+    const representedThrough: Record<string, number> = {};
+    const tailEvents: NonNullable<MergedTabState["tailEvents"]> = {};
     for (const fp of sourceFilePaths) {
       const snapshot = getCachedTabSnapshot(fp);
       if (snapshot) {
@@ -1666,6 +1669,8 @@ export const useLogStore = create<LogState>((set, get) => ({
         if (snapshot.ordinaryTailSeed === undefined) continue;
         sourceTails[fp] = snapshot.ordinaryTailSeed;
         tailCursors[fp] = snapshot.totalLines;
+        representedThrough[fp] = snapshot.resetReceipt ? maxEntryEndLine(snapshot.entries, 0) : snapshot.totalLines;
+        if (snapshot.resetReceipt) tailEvents[fp] = { ...snapshot.resetReceipt, seedLine: 0 };
       }
     }
 
@@ -1694,7 +1699,8 @@ export const useLogStore = create<LogState>((set, get) => ({
         cacheKey,
         sourceTails,
         tailCursors,
-        representedThrough: tailCursors,
+        representedThrough,
+        tailEvents,
       }),
       sourceOpenMode: "merged" as SourceOpenMode,
       selectedId: null,
@@ -1722,7 +1728,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     // replaced the entire file, so no later append can identify the cached rows.
     const expectedSequence = previous?.epoch === epoch ? previous.sequence + 1 : 1;
     const missedPublication = previous?.awaitingReset === true || sequence !== expectedSequence;
-    if (!payload.reset && missedPublication) {
+    const awaitReplacement = () => {
       set({ mergedTabState: {
         ...merged,
         partialArchiveSources: new Set(merged.partialArchiveSources).add(filePath),
@@ -1732,7 +1738,8 @@ export const useLogStore = create<LogState>((set, get) => ({
         },
       } });
       return null;
-    }
+    };
+    if (!payload.reset && missedPublication) return awaitReplacement();
     if (!payload.reset && previous?.sourceIdentity && sourceIdentity &&
         previous.sourceIdentity !== sourceIdentity) return null;
     const through = payload.observedThroughLine ?? 0;
@@ -1741,7 +1748,8 @@ export const useLogStore = create<LogState>((set, get) => ({
 
     // A replacement replays from byte zero. An unchanged source restarts at the
     // original snapshot offset and may deliver that replay in several batches.
-    const resetReplay = !missedPublication && replacedIdentity !== undefined && sameSource && through >= cursor;
+    const resetReplay = !missedPublication && (replacedIdentity !== undefined || payload.replayFromStart) &&
+      sameSource && through >= cursor;
     // A restart can flush its last open record from the retired handle. Only
     // the old generation can prove a replay in that case.
     const retiredBatch = !missedPublication && payload.reset && !sameSource && replacedIdentity !== undefined &&
@@ -1749,13 +1757,13 @@ export const useLogStore = create<LogState>((set, get) => ({
     const batch = retiredBatch ?? payload;
     const batchThrough = batch.observedThroughLine ?? 0;
     let replayAfter: number | undefined;
-    if (previous && (retiredBatch || (!payload.reset && sameSource)) && batch.parseErrors === 0) {
+    if (previous && (retiredBatch || (!payload.reset && sameSource))) {
       if (epoch > previous.epoch && sequence === 1) replayAfter = seedLine;
       if (epoch === previous.epoch && sequence === previous.sequence + 1) {
         replayAfter = previous.replayThroughLine;
       }
     }
-    const offsetReplay = replayAfter !== undefined && replayAfter < cursor &&
+    const offsetReplay = batch.parseErrors === 0 && replayAfter !== undefined && replayAfter < cursor &&
       batch.entries.some((entry) => entry.lineNumber <= cursor);
     // Read coverage may include the next header before its row is emitted.
     const replayEnd = offsetReplay ? maxEntryEndLine(batch.entries, 0) : 0;
@@ -1804,14 +1812,18 @@ export const useLogStore = create<LogState>((set, get) => ({
         replay = freshMergedRows(extra, displayedRows, filePath, cursor).length === extra.length;
       }
     }
-    // A conflicting batch ends the proof. Never carry the old proof into a replacement.
+    // A restart must account for the rows between the seed and the displayed
+    // cursor before its new rows can extend that generation.
+    const failedReplay = replayAfter !== undefined && replayAfter < cursor &&
+      (batch.parseErrors > 0 || (batch.entries.length > 0 && !replay));
+    if (!payload.reset && failedReplay) return awaitReplacement();
     let replayThroughLine: number | undefined;
     if (!payload.reset && replayAfter !== undefined && replayEnd < cursor) {
       if (batch.entries.length === 0) replayThroughLine = replayAfter;
       else if (offsetReplay && replay && replayEnd > replayAfter) replayThroughLine = replayEnd;
     }
     const reset = payload.reset && !(resetReplay && replay);
-    const archiveGap = missedPublication ||
+    const archiveGap = missedPublication || failedReplay ||
       (previous !== undefined && previous.epoch !== epoch && !previous.sourceIdentity);
     const proofMatches = replacedIdentity !== undefined && !archiveGap &&
       (previous?.sourceIdentity === undefined || previous.sourceIdentity === replacedIdentity);

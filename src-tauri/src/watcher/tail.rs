@@ -105,6 +105,8 @@ pub struct TailBatch {
     pub reset: bool,
     pub(crate) source_identity: Option<FileIdentity>,
     pub(crate) replaced_identity: Option<FileIdentity>,
+    pub(crate) ordinary_tail_seed: Option<String>,
+    pub(crate) replay_from_start: bool,
     pub(crate) sequence: Option<u64>,
     #[cfg(windows)]
     pub(crate) retired_source: Option<Arc<VerifiedRetiredSource>>,
@@ -124,6 +126,8 @@ impl TailBatch {
             reset,
             source_identity: None,
             replaced_identity: None,
+            ordinary_tail_seed: None,
+            replay_from_start: false,
             sequence: None,
             #[cfg(windows)]
             retired_source: None,
@@ -221,6 +225,7 @@ struct InitialContinuationResult {
 enum PendingReset {
     Truncated,
     Replaced,
+    Replay,
 }
 
 /// A successful decode candidate. Carries are installed only after the read
@@ -507,6 +512,24 @@ impl TailReader {
         }
 
         if reset {
+            // The old offset is no longer a checkpoint for this generation.
+            // A restart must re-read even a pending fragment or an empty file.
+            batch.replay_from_start = self.pending_reset == Some(PendingReset::Replay);
+            batch.ordinary_tail_seed = Some(
+                OrdinaryTailSeed {
+                    path: self.path.clone(),
+                    start: TailStart {
+                        replay_from_start: true,
+                        byte_offset: 0,
+                        parser_selection: self.parser_selection.clone(),
+                        next_id: 0,
+                        next_line: 1,
+                        initial_logical_record: None,
+                        file_identity: current_identity,
+                    },
+                }
+                .encode()?,
+            );
             if self.pending_reset == Some(PendingReset::Replaced)
                 && identities_differ(self.file_identity, current_identity)
             {
@@ -1808,7 +1831,7 @@ fn emit_read_tail_batches_at(
         // Publishing its prefix as a reset would discard a still-valid selected row.
         if first_read
             && batch.reset
-            && batch.replaced_identity.is_some()
+            && (batch.replaced_identity.is_some() || batch.replay_from_start)
             && company_portal_logical_framing(&tail_reader.parser_selection)
             && (tail_reader.pending_logical_record.is_some()
                 || !tail_reader.pending_fragment.is_empty())
@@ -1876,6 +1899,7 @@ impl TailSession {
 /// including the identity of the file whose bytes produced `byte_offset`.
 #[derive(Serialize, serde::Deserialize)]
 pub struct TailStart {
+    pub replay_from_start: bool,
     pub byte_offset: u64,
     pub parser_selection: ResolvedParser,
     pub next_id: u64,
@@ -1910,6 +1934,8 @@ impl OrdinaryTailSeed {
         // Each source record and each consumed line needs at least one byte.
         // The original read offset remains valid even if the path was replaced.
         if seed.start.next_id > MAX_SAFE_RECORD_ID
+            || (seed.start.replay_from_start
+                && (seed.start.byte_offset != 0 || seed.start.initial_logical_record.is_some()))
             || seed.start.next_id > seed.start.byte_offset
             || !(1..u32::MAX).contains(&seed.start.next_line)
             || u64::from(seed.start.next_line - 1) > seed.start.byte_offset
@@ -1941,6 +1967,7 @@ where
     F: Fn(TailBatch, u64) + Send + 'static,
 {
     let TailStart {
+        replay_from_start,
         byte_offset,
         parser_selection,
         next_id,
@@ -1986,6 +2013,9 @@ where
         };
         // The first notification may already be queued when the reader starts.
         tail_reader.seed_file_identity(file_identity);
+        if replay_from_start {
+            tail_reader.pending_reset = Some(PendingReset::Replay);
+        }
         log::info!("Tail watcher started for {}", watch_path.display());
 
         // Also do a periodic poll as a fallback (some editors/log writers

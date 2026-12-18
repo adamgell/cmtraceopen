@@ -112,6 +112,16 @@ describe("parseTailPayload", () => {
     }))).toBeNull();
   });
 
+  it("binds replay checkpoints to ordinary resets only", () => {
+    const replay = payload({ reset: true, ordinaryTailSeed: "origin", replayFromStart: true });
+    expect(parseTailPayload(replay)).toEqual(replay);
+    expect(parseTailPayload({ ...replay, ordinaryTailSeed: "" })).toBeNull();
+    expect(parseTailPayload({ ...replay, ordinaryTailSeed: undefined })).toBeNull();
+    expect(parseTailPayload({ ...replay, reset: false })).toBeNull();
+    expect(parseTailPayload({ ...replay, replayFromStart: "true" })).toBeNull();
+    expect(parseTailPayload({ ...firewallPayload(), reset: true, ordinaryTailSeed: "origin" })).toBeNull();
+  });
+
   it("rejects competing ordinary and firewall controls", () => {
     expect(parseTailPayload({ ...firewallPayload(), ordinaryWatchEpoch: 1 })).toBeNull();
   });

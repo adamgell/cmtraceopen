@@ -352,6 +352,7 @@ export function parseTailPayload(value: unknown): TailPayload | null {
   const hasFirewall = ["firewallControl", "firewallReplacements", "firewallCoverage", "firewallDecoding"].some(key => value[key] !== undefined);
   if (hasFirewall) {
     if (value.ordinaryWatchEpoch !== undefined ||
+      value.ordinaryTailSeed !== undefined || value.replayFromStart !== undefined ||
       value.ordinaryTailSequence !== undefined || value.sourceIdentity !== undefined ||
       value.replacedIdentity !== undefined || value.retiredSource !== undefined ||
       !isFirewallControl(value.firewallControl) || !isFirewallCoverage(value.firewallCoverage) ||
@@ -371,6 +372,10 @@ export function parseTailPayload(value: unknown): TailPayload | null {
   } else if (
     !isSafeInteger(value.ordinaryWatchEpoch, 1) ||
     (value.ordinaryTailSequence !== undefined && !isSafeInteger(value.ordinaryTailSequence, 1)) ||
+    (value.ordinaryTailSeed !== undefined &&
+      (!value.reset || typeof value.ordinaryTailSeed !== "string" || !value.ordinaryTailSeed)) ||
+    (value.replayFromStart !== undefined &&
+      (value.replayFromStart !== true || !value.ordinaryTailSeed || value.replacedIdentity !== undefined)) ||
     (value.sourceIdentity !== undefined && !isFileIdentityToken(value.sourceIdentity)) ||
     (value.replacedIdentity !== undefined &&
       (!value.reset || !isFileIdentityToken(value.replacedIdentity) ||

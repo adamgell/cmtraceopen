@@ -1,9 +1,13 @@
 import { firewallSnapshot, firewallPayload } from "../test-utils/firewall";
-import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { useUiStore } from "../stores/ui-store";
+import { MacosDiagDefenderTab } from "../workspaces/macos-diag/MacosDiagDefenderTab";
+import { MacosDiagIntuneLogsTab } from "../workspaces/macos-diag/MacosDiagIntuneLogsTab";
+import { useMacosDiagStore } from "../workspaces/macos-diag/macos-diag-store";
 import { MergeLegendBar } from "../components/log-view/MergeLegendBar";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { allocateTailWatchEpoch, listLogSourceFolder, parseFilesBatch, startTail, stopTail, pauseTail, resumeTail, type TailWatchStart } from "../lib/commands";
-import { loadLogSource } from "../lib/log-source";
+import { allocateTailWatchEpoch, listLogSourceFolder, openLogFile, openLogSourceFile, parseFilesBatch, startTail, stopTail, pauseTail, resumeTail, type TailWatchStart } from "../lib/commands";
+import { loadLogSource, switchToTab } from "../lib/log-source";
 import { deferred } from "../test-utils/deferred";
 import { getSelectedLogEntry, useLogStore } from "../stores/log-store";
 import type {
@@ -15,7 +19,7 @@ import type {
   TailPayload,
 } from "../types/log";
 import { useFileWatcher } from "./use-file-watcher";
-import { getCachedTabSnapshot, setCachedTabSnapshot } from "../lib/tab-snapshot-cache";
+import { clearCachedTabSnapshot, getCachedTabSnapshot, setCachedTabSnapshot } from "../lib/tab-snapshot-cache";
 
 const PLAIN_SELECTION: ParserSelectionInfo = {
   parser: "plain",
@@ -48,6 +52,10 @@ let nextNativeEpoch = 0;
 
 vi.mock("../lib/commands", () => ({
   allocateTailWatchEpoch: vi.fn(async () => ++nextNativeEpoch),
+  openLogFile: vi.fn(),
+  openLogSourceFile: vi.fn(),
+  macosInspectDefender: vi.fn(),
+  macosScanIntuneLogs: vi.fn(),
   listLogSourceFolder: vi.fn(),
   parseFilesBatch: vi.fn(),
   startTail: vi.fn(async () => undefined),
@@ -917,6 +925,67 @@ describe("merged tab live tailing", () => {
       });
     });
   const messages = () => useLogStore.getState().entries.map((e) => e.message);
+  it.each([
+    { Tab: MacosDiagDefenderTab, name: "Open" },
+    { Tab: MacosDiagIntuneLogsTab, name: "Open in log viewer" },
+  ])("transfers merged watches to the macOS diagnostic file via $name", async ({ Tab, name }) => {
+    const ui = useUiStore.getState();
+    const diag = useMacosDiagStore.getState();
+    const file = {
+      path: "/logs/Log_1.log", fileName: "Log_1.log", sourceDirectory: "/logs",
+      sizeBytes: 512, modifiedUnixMs: null,
+    };
+    const source = { kind: "file" as const, path: file.path };
+    const result = {
+      entries: [multilineEntry()], filePath: file.path, formatDetected: "Timestamped" as const,
+      parserSelection: PLAIN_SELECTION, byteOffset: 512, fileSize: 512, modifiedUnixMs: null,
+      ordinaryTailSeed: "diagnostic-seed", totalLines: 3, parseErrors: 0,
+    };
+    vi.mocked(openLogFile).mockResolvedValue(result);
+    vi.mocked(openLogSourceFile).mockResolvedValue(result);
+    try {
+      useUiStore.setState({
+        currentPlatform: "macos", activeWorkspace: "macos-diag", activeView: "macos-diag",
+        openTabs: [], activeTabIndex: -1,
+      });
+      diag.setDefenderResult({ health: null, logFiles: [file], diagFiles: [] });
+      diag.setIntuneLogScan({ files: [file], scannedDirectories: ["/logs"], totalSizeBytes: 512 });
+      await mountMerged();
+      await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));
+      const oldEpoch = ordinaryTailEpoch(AGENT);
+      render(<Tab />);
+      fireEvent.click(screen.getByRole("button", { name }));
+      await waitFor(() => {
+        expect(useUiStore.getState().activeView).toBe("log");
+        expect(startTailMock.mock.calls.length).toBeGreaterThan(2);
+      });
+
+      // A late delivery and a fresh append from the prior merge must both be ignored.
+      const late = { filePath: AGENT, entries: [{ ...tailed(AGENT, 2, 3_000, "agent finished"), id: 1 }] };
+      emit({ ...late, ordinaryWatchEpoch: oldEpoch });
+      emit(late);
+      expect(messages()).toEqual([result.entries[0].message]);
+      const { openTabs, activeTabIndex } = useUiStore.getState();
+      expect(openTabs[activeTabIndex]).toMatchObject({ filePath: file.path, sourceContext: { source } });
+      const state = useLogStore.getState();
+      expect(state.activeSource).toEqual(source);
+      expect(state.sourceOpenMode).toBe("single-file");
+      expect(state.openFilePath).toBe(file.path);
+      expect([...state.ordinaryWatchEpochs.keys()]).toEqual([file.path]);
+      expect(startTailMock).toHaveBeenCalledWith(file.path, {
+        ordinaryWatchEpoch: state.ordinaryWatchEpochs.get(file.path), ordinaryTailSeed: result.ordinaryTailSeed,
+      });
+      expect(stopTailMock).toHaveBeenCalledWith(AGENT, oldEpoch);
+      expect(stopTailMock).toHaveBeenCalledWith(IME, oldEpoch);
+      expect(openLogSourceFile).toHaveBeenCalledWith(source);
+    } finally {
+      cleanup();
+      clearCachedTabSnapshot(file.path);
+      useMacosDiagStore.setState(diag, true);
+      useUiStore.setState(ui, true);
+    }
+  });
+
   function entryWithMessage(message: string): LogEntry {
     const found = useLogStore.getState().entries.find((e) => e.message === message);
     if (!found) throw new Error(`fixture row "${message}" is missing from the merged view`);
@@ -1029,6 +1098,83 @@ describe("merged tab live tailing", () => {
 
   const fileIdentity = (generation: number) =>
     "0000000000000001:" + generation.toString(16).padStart(32, "0");
+
+  it.each(["active", "inactive", "restored"])("merges the live single-file generation after truncation and equal-size regrowth (%s)", async mode => {
+    const ui = useUiStore.getState();
+    const parsed = (filePath: string, text: string) => {
+      const lines = text.trimEnd().split(/\r?\n/);
+      return {
+        filePath, formatDetected: "Plain" as const, parserSelection: PLAIN_SELECTION,
+        ordinaryTailSeed: text, byteOffset: text.length, fileSize: text.length,
+        modifiedUnixMs: null, totalLines: lines.length, parseErrors: 0,
+        entries: lines.map((message, id) => ({
+          ...tailed(filePath, id + 1, null, message), id, format: "Plain" as const,
+        })),
+      };
+    };
+    const initial = parsed(IME, "ime start\nime later\n");
+    const rewritten = parsed(IME, "replacement header\r\n");
+    expect(rewritten.fileSize).toBe(initial.byteOffset);
+    try {
+      useUiStore.setState({ openTabs: [], activeTabIndex: -1 });
+      for (const result of [parsed(AGENT, "agent start\n"), initial]) {
+        vi.mocked(openLogSourceFile).mockResolvedValueOnce(result);
+        expect(await loadLogSource({ kind: "file", path: result.filePath })).not.toBeNull();
+      }
+      renderHook(() => useFileWatcher());
+      await waitFor(() => {
+        expect(startTailMock).toHaveBeenCalledTimes(1);
+        expect(eventMocks.tailListener).not.toBeNull();
+      });
+      const source = { filePath: IME, sourceIdentity: fileIdentity(1) };
+      const origin = "verified IME reset seed";
+      const originalEpoch = ordinaryTailEpoch(IME);
+      emit({ ...source, reset: true, ordinaryTailSeed: origin, entries: [] });
+      expect(messages()).toEqual([]);
+      emit({ ...source, entries: rewritten.entries });
+      expect(messages()).toEqual(["replacement header"]);
+      expect(useLogStore.getState().totalLines).toBe(1);
+      if (mode !== "active") {
+        await act(async () => switchToTab(AGENT, null));
+        await waitFor(() => expect(startTailMock).toHaveBeenCalledWith(AGENT, expect.anything()));
+      }
+      if (mode === "restored") {
+        await act(async () => switchToTab(IME, null));
+        await waitFor(() => expect(ordinaryTailEpoch(IME)).toBeGreaterThan(originalEpoch));
+        expect(messages()).toEqual(["replacement header"]);
+        emit({ ...source, reset: true, ordinaryTailSeed: origin, replayFromStart: true, entries: rewritten.entries });
+        expect(messages()).toEqual(["replacement header"]);
+      }
+      const beforeMergeEpoch = ordinaryTailEpoch(IME);
+
+      act(() => useLogStore.getState().createMergedTab([IME, AGENT]));
+      await waitFor(() => expect(startTailMock).toHaveBeenCalledWith(AGENT, expect.anything()));
+      const merged = requireFixture(useLogStore.getState().mergedTabState, "merged tab");
+      expect({
+        rows: merged.mergedEntries.filter((row) => row.filePath === IME).map((row) => row.message),
+        cursor: merged.tailCursors?.[IME],
+        represented: merged.representedThrough?.[IME],
+        staleRestart: startTailMock.mock.calls.slice(1).some(([path, start]) =>
+          path === IME && "ordinaryTailSeed" in start && start.ordinaryTailSeed === initial.ordinaryTailSeed),
+      }).toEqual({ rows: ["replacement header"], cursor: 1, represented: 1, staleRestart: false });
+      await waitFor(() => expect(ordinaryTailEpoch(IME)).toBeGreaterThan(beforeMergeEpoch));
+      const restart = ordinaryTailEpoch(IME);
+      expect(startTailMock).toHaveBeenCalledWith(IME, { ordinaryTailSeed: origin, ordinaryWatchEpoch: restart });
+      const selected = entryWithMessage("replacement header");
+      act(() => useLogStore.getState().selectEntry(selected.id));
+      emit({ ...source, ordinaryWatchEpoch: originalEpoch, reset: true, entries: initial.entries });
+      emit({ ...source, ordinaryTailSeed: origin, reset: true, replayFromStart: true, entries: rewritten.entries });
+      expect(useLogStore.getState().selectedId).toBe(selected.id);
+      emit({ ...source, entries: [{ ...rewritten.entries[0], id: 1, lineNumber: 2, message: "after restart" }] });
+      expect(useLogStore.getState().entries.filter(row => row.filePath === IME).map(row => row.message))
+        .toEqual(["replacement header", "after restart"]);
+    } finally {
+      cleanup();
+      clearCachedTabSnapshot(IME);
+      clearCachedTabSnapshot(AGENT);
+      useUiStore.setState(ui, true);
+    }
+  });
 
   it.each(["continuation", "inferred severity", "same-line rewrite", "earlier rewrite", "earlier severity rewrite"] as const)(
     "checks Company Portal rows across a stale-seed restart (%s)", async (mode) => {
@@ -1618,17 +1764,41 @@ describe("merged tab live tailing", () => {
   });
 
   it("leaves firewall sources as a snapshot and ignores their tail events", async () => {
-    seedMergedTab({ firewallPaths: [AGENT] });
+    const snapshot = firewallSnapshot(AGENT);
+    setCachedTabSnapshot(AGENT, {
+      ...snapshot, sourceOpenMode: "single-file", selectedSourceFilePath: AGENT, activeColumns: ["message"],
+    });
+    setCachedTabSnapshot(IME, {
+      ordinaryTailSeed: IME, entries: [tailed(IME, 1, 1_000, "ime start")], totalLines: 1, byteOffset: 100,
+      formatDetected: "Timestamped", parserSelection: PLAIN_SELECTION, sourceOpenMode: "single-file",
+      selectedSourceFilePath: IME, activeColumns: ["message"],
+    });
+    useLogStore.getState().registerFirewallSource(snapshot);
+    useLogStore.setState({
+      openFilePath: AGENT, sourceOpenMode: "single-file", formatDetected: snapshot.formatDetected, entries: snapshot.entries,
+    });
     renderHook(() => useFileWatcher());
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledOnce());
+    const firewallControl = startControl(startTailMock.mock.calls[0][1]);
+    if (!firewallControl || typeof firewallControl === "number") throw new Error("Expected firewall watch control");
+    expect(firewallControl.sourceSessionId).toBe(snapshot.firewallSessionId);
+
+    act(() => useLogStore.getState().createMergedTab([IME, AGENT]));
     await waitFor(() => expect(startTailMock).toHaveBeenCalledWith(IME, { ordinaryTailSeed: IME, ordinaryWatchEpoch: expect.any(Number) }));
-    await waitFor(() => expect(eventMocks.tailListener).not.toBeNull());
-    expect(startTailMock.mock.calls.map((call) => call[0])).not.toContain(AGENT);
-    const before = useLogStore.getState().entries;
-
-    emit({ filePath: AGENT, entries: [tailed(AGENT, 2, 3_000, "firewall row")] });
-
-    expect(useLogStore.getState().entries).toBe(before);
-    expect(messages()).toContain("agent start");
+    expect(stopTailMock).toHaveBeenCalledWith(AGENT, firewallControl);
+    expect(startTailMock.mock.calls.map(([path]) => path)).toEqual([AGENT, IME]);
+    const before = useLogStore.getState();
+    expect(before.mergedTabState?.sourceTails).toEqual({ [IME]: IME });
+    const receive = requireFixture(eventMocks.tailListener, "tail listener");
+    const apply = vi.spyOn(before, "applyFirewallTail");
+    try {
+      act(() => receive({ payload: firewallPayload({ filePath: AGENT, firewallControl, reset: true, observedThroughLine: 0 }) }));
+      expect(apply).not.toHaveBeenCalled();
+      expect(useLogStore.getState().entries).toBe(before.entries);
+      expect(messages()).toContain(snapshot.entries[0].message);
+    } finally {
+      apply.mockRestore();
+    }
   });
 
   it.each([
@@ -1713,11 +1883,18 @@ describe("merged tab live tailing", () => {
       const state = useLogStore.getState();
       const matched = mode === "whole" || mode === "split" || mode === "held";
       const archived = state.entries.filter((row) => row.filePath === AGENT && row.retiredSource);
-      expect(archived.map((row) => row.message)).toEqual([
-        "agent start", prefix.message, matched ? extended.message : header.message, trailer.message,
-      ]);
-      expect(archived[2]).toMatchObject({ id: selected.id, sourceRecordId: 2, retiredSource: { identity: fileIdentity(0) } });
-      expect(state.selectedId).toBe(selected.id);
+      if (matched) {
+        expect(archived.map((row) => row.message)).toEqual([
+          "agent start", prefix.message, extended.message, trailer.message,
+        ]);
+        expect(archived[2]).toMatchObject({ id: selected.id, sourceRecordId: 2, retiredSource: { identity: fileIdentity(0) } });
+        expect(state.selectedId).toBe(selected.id);
+      } else {
+        // The old prefix and the trailer may belong to different rewrites of this file.
+        expect(archived).toEqual([]);
+        expect(state.selectedId).toBeNull();
+        expect(state.mergedTabState?.partialArchiveSources?.has(AGENT)).toBe(true);
+      }
       expect(state.mergedTabState?.tailCursors?.[AGENT]).toBe(1);
       expect(state.entries.filter((row) => row.filePath === AGENT && !row.retiredSource).map((row) => row.message))
         .toEqual(["new generation"]);
@@ -1845,6 +2022,45 @@ describe("merged tab live tailing", () => {
     expect(useLogStore.getState().entries.filter(row => row.filePath === AGENT).map(row => row.message))
       .toEqual([original.message + suffix, header.message]);
   });
+
+  it.each(["matching", "changed", "missing"] as const)(
+    "requires a verified prefix before appending a restarted merged tail (%s)", async mode => {
+      await mountMerged();
+      await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));
+      const batch = { filePath: AGENT, sourceIdentity: fileIdentity(0), ordinaryTailSequence: 1 };
+      const line2 = { ...tailed(AGENT, 2, 3_000, "agent finished"), id: 1 };
+      const line3 = { ...tailed(AGENT, 3, 3_500, "agent next"), id: 2 };
+      emit({ ...batch, entries: [line2] });
+      const before = messages();
+      const displayed = entryWithMessage(line2.message);
+      const epoch = ordinaryTailEpoch(AGENT);
+      act(() => useLogStore.setState({ formatDetected: "Plain" }));
+      await waitFor(() => expect(ordinaryTailEpoch(AGENT)).toBeGreaterThan(epoch));
+      const replay = mode === "changed" ? { ...line2, message: "[Sync] finished" } : line2;
+      emit({ ...batch, entries: mode === "missing" ? [line3] : [replay, line3] });
+      const merged = () => useLogStore.getState().mergedTabState;
+      if (mode === "matching") {
+        expect(messages()).toEqual(["ime start", "agent start", line2.message, line3.message, "ime later"]);
+        expect(entryWithMessage(line2.message).id).toBe(displayed.id);
+        expect(merged()?.representedThrough?.[AGENT]).toBe(3);
+        expect(merged()?.partialArchiveSources?.has(AGENT)).toBeFalsy();
+        return;
+      }
+      expect(messages()).toEqual(before);
+      expect(merged()?.representedThrough?.[AGENT]).toBe(2);
+      expect(merged()?.partialArchiveSources?.has(AGENT)).toBe(true);
+      emit({ ...batch, ordinaryTailSequence: 2, entries: [{ ...line3, id: 3, lineNumber: 4 }] });
+      expect(messages()).toEqual(before);
+      emit({
+        filePath: AGENT, reset: true, ordinaryTailSequence: 3,
+        replacedIdentity: batch.sourceIdentity, sourceIdentity: fileIdentity(1),
+        retiredSource: { path: "/logs/AgentExecutor.lo_" },
+        entries: [tailed(AGENT, 1, 5_000, "agent rotated")],
+      });
+      expect(messages()).toEqual(["ime start", "ime later", "agent rotated"]);
+      expect(merged()?.partialArchiveSources?.has(AGENT)).toBe(true);
+    },
+  );
 
   it("drops lines a restarted watcher replays from the snapshot offset", async () => {
     await mountMerged();

@@ -35,6 +35,10 @@ pub struct TailPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     ordinary_tail_sequence: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    ordinary_tail_seed: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_from_start: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     source_identity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replaced_identity: Option<String>,
@@ -107,6 +111,8 @@ impl TailPayload {
             reset: batch.reset,
             ordinary_watch_epoch: Some(epoch),
             ordinary_tail_sequence: batch.sequence,
+            ordinary_tail_seed: batch.ordinary_tail_seed,
+            replay_from_start: batch.replay_from_start.then_some(true),
             source_identity: batch.source_identity.map(|identity| identity.wire_token()),
             replaced_identity: batch
                 .replaced_identity
@@ -140,6 +146,8 @@ impl TailPayload {
             reset: batch.reset,
             ordinary_watch_epoch: None,
             ordinary_tail_sequence: None,
+            ordinary_tail_seed: None,
+            replay_from_start: None,
             source_identity: None,
             replaced_identity: None,
             retired_source: None,

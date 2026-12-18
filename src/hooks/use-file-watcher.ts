@@ -7,6 +7,7 @@ import {
   startTail, stopTail, pauseTail, resumeTail, type TailWatchControl, type TailWatchStart,
 } from "../lib/commands";
 import { parseTailPayload } from "../lib/tail-payload-validation";
+import { getCachedTabSnapshot, setCachedTabSnapshot } from "../lib/tab-snapshot-cache";
 
 function currentWatchControl(path: string, expectsOrdinary: boolean): TailWatchControl | undefined {
   const state = useLogStore.getState();
@@ -428,26 +429,39 @@ export function useFileWatcher() {
       }
 
       if (reset) {
-        applyWhileCurrent(() => resetEntries(newEntries));
+        applyWhileCurrent(() => resetEntries(newEntries, payload.ordinaryTailSeed));
         if (observedThroughLine !== null) {
           applyWhileCurrent(() => setTotalLines(observedThroughLine));
         }
-        return;
+      } else {
+        for (const amendment of amendments) {
+          applyWhileCurrent(() => amendEntry(amendment));
+        }
+        if (newEntries.length > 0) {
+          applyWhileCurrent(() => appendEntries(newEntries));
+        }
+        if (observedThroughLine !== null) {
+          applyWhileCurrent(() => setTotalLines(
+            Math.max(useLogStore.getState().totalLines, observedThroughLine),
+          ));
+        }
       }
 
-      for (const amendment of amendments) {
-        applyWhileCurrent(() => amendEntry(amendment));
-      }
-
-      if (newEntries.length > 0) {
-        applyWhileCurrent(() => appendEntries(newEntries));
-      }
-
-      if (observedThroughLine !== null) {
-        applyWhileCurrent(() => setTotalLines(
-          Math.max(useLogStore.getState().totalLines, observedThroughLine),
-        ));
-      }
+      // The opening parse remains a valid checkpoint only until the file resets.
+      // Retain the replacement rows even if the user switches tabs before merging.
+      applyWhileCurrent(() => {
+        const snapshot = getCachedTabSnapshot(filePath);
+        if (!snapshot || (!payload.ordinaryTailSeed && !snapshot.resetReceipt)) return;
+        const live = useLogStore.getState();
+        setCachedTabSnapshot(filePath, {
+          ...snapshot,
+          entries: live.entries,
+          totalLines: live.totalLines,
+          byteOffset: live.byteOffset,
+          ordinaryTailSeed: live.ordinaryTailSeed,
+          resetReceipt: { epoch, sequence: payload.ordinaryTailSequence ?? 0, sourceIdentity: payload.sourceIdentity },
+        });
+      });
     });
 
     return () => {

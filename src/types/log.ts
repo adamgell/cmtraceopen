@@ -364,6 +364,9 @@ export interface RetiredTailFinalBatch {
 
 /** Payload emitted by the Rust tail watcher */
 export interface TailPayload {
+  /** Path-bound native checkpoint for restarting a rewritten file at byte zero. */
+  ordinaryTailSeed?: string;
+  replayFromStart?: boolean;
   ordinaryWatchEpoch?: number;
   ordinaryTailSequence?: number;
   sourceIdentity?: string;

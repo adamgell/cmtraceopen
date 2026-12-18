@@ -250,6 +250,7 @@ fn ordinary_tail_seed(
     OrdinaryTailSeed {
         path: opened.path.clone(),
         start: TailStart {
+            replay_from_start: false,
             byte_offset: opened.byte_offset,
             parser_selection: opened.parser_selection.clone(),
             next_id,

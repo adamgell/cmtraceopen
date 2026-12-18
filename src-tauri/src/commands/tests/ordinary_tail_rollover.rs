@@ -33,6 +33,7 @@ impl WatchedSource {
         let session = start_tail_session(
             path.to_path_buf(),
             TailStart {
+                replay_from_start: false,
                 byte_offset,
                 parser_selection: ResolvedParser::plain_text(),
                 next_id: 0,
