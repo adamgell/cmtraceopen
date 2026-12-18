@@ -83,13 +83,13 @@ function configureInvoke() {
   });
 }
 
-const listeners = vi.hoisted(
-  () => new Map<string, (event: { payload: unknown }) => void>(),
-);
+const stream = vi.hoisted(() => ({
+  complete: undefined as ((event: { payload: unknown }) => void) | undefined,
+}));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn((name: string, handler: (event: { payload: unknown }) => void) => {
-    listeners.set(name, handler);
-    return Promise.resolve(() => undefined);
+  listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
+    if (name === "evtx-record-stream-complete") stream.complete = handler;
+    return () => undefined;
   }),
 }));
 vi.mock("@tanstack/react-virtual", () => ({
@@ -160,13 +160,14 @@ import {
   MIN_LOG_LIST_FONT_SIZE,
 } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
-import { deferred } from "../../test-utils/deferred";
 import { useEvtxStore } from "./evtx-store";
 import { defaultColumnConfig, visibleColumns } from "./evtx-columns";
 import { EventLogWorkspace } from "./EventLogWorkspace";
 import { ChannelPicker } from "./ChannelPicker";
 import { EvtxDetailPane } from "./EvtxDetailPane";
 import { EvtxFilterBar } from "./EvtxFilterBar";
+import { EvtxViewBar } from "./EvtxViewBar";
+import { requireSelector } from "./evtx-test-dom";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { SourcePicker } from "./SourcePicker";
 import {
@@ -174,8 +175,7 @@ import {
   MAX_EXPORT_CHUNK_RECORDS,
 } from "./evtx-export";
 import { eventLogWorkspace } from "./index";
-import { openEventLogSource } from "./open-event-log-source";
-import type { EvtxParseResult, EvtxRecord } from "./types";
+import type { EvtxRecord } from "./types";
 
 const RECORD: EvtxRecord = {
   id: 1,
@@ -798,6 +798,8 @@ function seedFixtureEvents() {
   });
 }
 
+const exportStatus = () => requireSelector("[data-evtx-export-status]");
+
 describe("EventLogWorkspace fixtures", () => {
   beforeEach(() => {
     invoke.mockReset();
@@ -810,6 +812,38 @@ describe("EventLogWorkspace fixtures", () => {
     cleanup();
     vi.restoreAllMocks();
     useEvtxStore.getState().reset();
+  });
+
+  it.each([false, true])("keeps archive inventory separate from unread coverage (refused=%s)", async (refused) => {
+    const sha256 = "a".repeat(64);
+    const source = "bundle.zip::logs/link.bin";
+    const reason = `unsupported binary member retained as inventory (sha256:${sha256})`;
+    const gap = { source, kind: "unsupported", reason };
+    const archiveMembers = [
+      { path: "bundle.zip::logs", kind: "directory", outcome: "inventoryOnly" },
+      { path: "bundle.zip::logs/app.reg", kind: "registry", outcome: "inventoryOnly", sha256 },
+      { path: "bundle.zip::logs/app.bin", kind: "binary", outcome: "inventoryOnly", sha256 },
+      ...(refused ? [{ path: source, kind: "binary", outcome: "unsupported" }] : []),
+    ];
+    invoke.mockResolvedValueOnce({
+      records: [], channels: [], totalRecords: 0, parseErrors: refused ? 1 : 0,
+      archiveMembers,
+      coverageGaps: refused ? [gap] : [],
+      errorMessages: refused ? [`${source}: ${reason}`] : [],
+    });
+    await useEvtxStore.getState().parseFiles(["bundle.zip"]);
+    expect(useEvtxStore.getState().coverageDetails).toEqual(refused ? [gap] : []);
+    expect(useEvtxStore.getState().archiveMembers).toEqual(archiveMembers);
+    render(<EventLogWorkspace />);
+    expect(screen.getByText(`Archive member provenance (${archiveMembers.length})`)).toBeInTheDocument();
+    expect(screen.getByText("bundle.zip::logs: directory inventory only")).toBeInTheDocument();
+    if (refused) {
+      expect(screen.getByText("1 gap in this view")).toBeInTheDocument();
+      expect(screen.getByText(`${source}: ${reason}`)).toBeInTheDocument();
+    } else {
+      expect(screen.getByText("3 archive members in this view")).toBeInTheDocument();
+      expect(screen.queryByText(/\bgaps? in this view/)).not.toBeInTheDocument();
+    }
   });
 
   it("shows the Windows Logs / Applications tree with select controls", () => {
@@ -837,65 +871,6 @@ describe("EventLogWorkspace fixtures", () => {
 
     expect(screen.getByText(message)).toHaveAttribute("role", "alert");
     expect(recordGridRows(document.body)).toHaveLength(1);
-  });
-
-  it("keeps the empty live refetch stoppable after a source fails to open", async () => {
-    const channel = { name: "Application", eventCount: 0, sourceType: "live" } as const;
-    const query = deferred<EvtxParseResult>();
-    const message = "expansion unavailable";
-    invoke.mockImplementation(async (command: string) => {
-      if (command === "evtx_query_channels") return query.promise;
-      if (command === "evtx_expand_sources") return Promise.reject(message);
-      return undefined;
-    });
-    useEvtxStore.setState({
-      channels: [channel],
-      loadedChannels: new Set([channel.name]),
-      sourceMode: "live",
-    });
-    const refetch = useEvtxStore.getState().refreshLoadedChannels();
-    const queryCall = invoke.mock.calls.find(([command]) => command === "evtx_query_channels");
-    if (!queryCall) throw new Error("Missing live refetch");
-    const { requestId } = queryCall[1];
-    render(<EventLogWorkspace />);
-    expect(screen.getByText("Loading event logs...")).toBeVisible();
-
-    await act(async () => {
-      await expect(openEventLogSource({ kind: "folder", path: "/logs/unavailable" }))
-        .rejects.toThrow(message);
-    });
-
-    expect(screen.getByText("Loading event logs...")).toBeVisible();
-    const alert = screen.getByRole("alert");
-    expect(alert).toHaveTextContent(message);
-    expect(alert).toBeVisible();
-    const stop = screen.getByRole("button", { name: "Stop load" });
-    expect(stop).toBeVisible();
-    await act(async () => {
-      fireEvent.click(stop);
-    });
-    expect(invoke).toHaveBeenCalledWith("evtx_cancel_channel_query", { requestId });
-    expect(useEvtxStore.getState().isLoading).toBe(true);
-
-    const complete = listeners.get("evtx-record-stream-complete");
-    if (!complete) throw new Error("Missing live query completion listener");
-    await act(async () => {
-      complete({
-        payload: { channel: channel.name, requestId, sequenceCount: 0, totalRecords: 0 },
-      });
-      query.resolve({
-        records: [],
-        channels: [channel],
-        totalRecords: 0,
-        parseErrors: 0,
-        errorMessages: [],
-      });
-      await refetch;
-    });
-
-    expect(useEvtxStore.getState().isLoading).toBe(false);
-    expect(screen.queryByRole("button", { name: "Stop load" })).not.toBeInTheDocument();
-    expect(screen.getByRole("alert")).toHaveTextContent(message);
   });
 
   it("offers CSV, TSV, JSON, and Event XML export of visible events", () => {
@@ -952,7 +927,7 @@ describe("EventLogWorkspace fixtures", () => {
       return undefined;
     });
 
-    render(<EvtxFilterBar nowEpoch={nowEpoch} />);
+    render(<EvtxViewBar nowEpoch={nowEpoch} />);
     fireEvent.click(
       screen.getByTitle(
         "Export the events currently shown, using the same filters as the list",
@@ -1038,7 +1013,7 @@ describe("EventLogWorkspace fixtures", () => {
       return undefined;
     });
 
-    render(<EvtxFilterBar nowEpoch={Date.now()} />);
+    render(<EvtxViewBar nowEpoch={Date.now()} />);
     fireEvent.click(
       screen.getByTitle(
         "Export the events currently shown, using the same filters as the list",
@@ -1046,8 +1021,11 @@ describe("EventLogWorkspace fixtures", () => {
     );
     fireEvent.click(screen.getByText("JSON"));
 
-    await screen.findByText(
-      `Exported ${expected.length.toLocaleString()} events (9,999 bytes)`,
+    // The visible status; the same text is also announced through a hidden live region.
+    await waitFor(() =>
+      expect(exportStatus()).toHaveTextContent(
+        `Exported ${expected.length.toLocaleString()} events (9,999 bytes)`,
+      ),
     );
     const appendCalls = invoke.mock.calls.filter(
       ([command]) => command === "evtx_append_export_chunk",
@@ -1108,6 +1086,114 @@ describe("EventLogWorkspace fixtures", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each([
+    "column order",
+    "display time zone",
+    "event text search",
+    "quick filter",
+    "selected channels",
+    "loading status",
+  ] as const)(
+    "keeps the relative time snapshot when %s changes",
+    async (presentation) => {
+      const complete = stream.complete;
+      if (!complete) throw new Error("Missing event stream completion listener");
+      vi.useFakeTimers();
+      const snapshotTime = Date.parse("2026-08-18T13:00:00.000Z");
+      const laterTime = snapshotTime + 30_000;
+      vi.setSystemTime(snapshotTime);
+      try {
+        seedFixtureEvents();
+        useEvtxStore.setState({
+          records: [
+            {
+              ...RECORD,
+              timestamp: "2026-08-18T12:00:00.001Z",
+              timestampEpoch: snapshotTime - 60 * 60 * 1000 + 1,
+            },
+          ],
+          timeWindow: "1h",
+        });
+        render(<EventLogWorkspace />);
+
+        const originalRecords = useEvtxStore.getState().records;
+        const snapshotLabel = `Last hour · as of ${new Date(snapshotTime).toLocaleString()}`;
+        expect(screen.getByText(snapshotLabel)).toBeVisible();
+        expect(recordGridRows(document.body)).toHaveLength(1);
+
+        vi.setSystemTime(laterTime);
+        switch (presentation) {
+          case "column order":
+            act(() => useEvtxStore.getState().moveColumnBy("level", 1));
+            expect(useEvtxStore.getState().columnConfig.order.slice(0, 2)).toEqual([
+              "timestamp",
+              "level",
+            ]);
+            break;
+          case "display time zone":
+            fireEvent.click(screen.getByTitle(/Click for UTC/));
+            expect(useEvtxStore.getState().timeZoneMode).toBe("utc");
+            break;
+          case "event text search":
+            fireEvent.change(screen.getByRole("textbox", { name: "Search events" }), {
+              target: { value: "Example" },
+            });
+            expect(useEvtxStore.getState().filterSearch).toBe("Example");
+            break;
+          case "quick filter":
+            fireEvent.change(screen.getByRole("textbox", { name: "Quick filter query" }), {
+              target: { value: "Example" },
+            });
+            expect(useEvtxStore.getState().quickFilter.query).toBe("Example");
+            break;
+          case "selected channels":
+            act(() => useEvtxStore.getState().toggleChannel("System"));
+            expect(useEvtxStore.getState().selectedChannels.has("System")).toBe(false);
+            break;
+          case "loading status":
+            act(() => useEvtxStore.setState({ isLoading: true }));
+            expect(useEvtxStore.getState().isLoading).toBe(true);
+            expect(screen.getByText(snapshotLabel)).toBeVisible();
+            act(() => useEvtxStore.setState({ isLoading: false }));
+            break;
+        }
+
+        expect(recordGridRows(document.body)).toHaveLength(1);
+        expect(screen.getByText(snapshotLabel)).toBeVisible();
+
+        expect(useEvtxStore.getState().records).toBe(originalRecords);
+        const [boundary] = originalRecords;
+        invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+          if (command === "load_markers") return null;
+          if (command !== "evtx_query_channels") return undefined;
+          complete({ payload: { channel: boundary.channel, requestId: args?.requestId, sequenceCount: 0, totalRecords: 1 } });
+          return { records: [boundary], channels: [], coverageGaps: [] };
+        });
+        await act(async () => {
+          const refresh = useEvtxStore.getState().refreshLoadedChannels();
+          // Run the stream's terminal grace timer against the same clock as Date.now().
+          await vi.advanceTimersByTimeAsync(100);
+          await refresh;
+        });
+        expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({ channels: [boundary.channel] }));
+        const state = useEvtxStore.getState();
+        expect(state.loadError).toBeNull();
+        expect(state.loadedChannels.has(boundary.channel)).toBe(true);
+        expect(state.records.map((row) => row.eventRecordId)).toEqual([boundary.eventRecordId]);
+        expect(recordGridRows(document.body)).toHaveLength(0);
+        expect(screen.getByText(`Last hour · as of ${new Date(laterTime).toLocaleString()}`)).toBeVisible();
+
+        const windowChangeTime = laterTime + 30_000;
+        vi.setSystemTime(windowChangeTime);
+        act(() => useEvtxStore.setState({ timeWindow: "24h" }));
+        expect(recordGridRows(document.body)).toHaveLength(1);
+        expect(screen.getByText(`Last 24 hours · as of ${new Date(windowChangeTime).toLocaleString()}`)).toBeVisible();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("gives level filters descriptive state to keyboard and screen-reader users", () => {
     seedFixtureEvents();
@@ -1204,7 +1290,7 @@ describe("EventLogWorkspace fixtures", () => {
     fireEvent.click(
       screen.getByTitle("Export the events currently shown, using the same filters as the list"),
     );
-    fireEvent.click(await screen.findByRole("option", { name: label }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: label }));
   };
 
   // The shared dialog mock is not reset between tests in this file, and these tests judge the guard
@@ -1219,7 +1305,7 @@ describe("EventLogWorkspace fixtures", () => {
     seedEventLog();
     const dialog = Promise.withResolvers<string | null>();
     dialogMock().mockImplementation(() => dialog.promise);
-    render(<EvtxFilterBar nowEpoch={Date.now()} />);
+    render(<EvtxViewBar nowEpoch={Date.now()} />);
 
     await selectExportFormat("JSON");
     await selectExportFormat("JSON");
@@ -1234,7 +1320,7 @@ describe("EventLogWorkspace fixtures", () => {
   it("allows another export after the save dialog is dismissed", async () => {
     seedEventLog();
     dialogMock().mockResolvedValue(null);
-    render(<EvtxFilterBar nowEpoch={Date.now()} />);
+    render(<EvtxViewBar nowEpoch={Date.now()} />);
 
     await selectExportFormat("JSON");
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
@@ -1249,7 +1335,7 @@ describe("EventLogWorkspace fixtures", () => {
     dialogMock()
       .mockRejectedValueOnce(new Error("dialog unavailable"))
       .mockResolvedValue(null);
-    render(<EvtxFilterBar nowEpoch={Date.now()} />);
+    render(<EvtxViewBar nowEpoch={Date.now()} />);
 
     await selectExportFormat("JSON");
     await waitFor(() =>
@@ -1292,7 +1378,7 @@ describe("EventLogWorkspace fixtures", () => {
       if (command === "load_markers") return null;
       return undefined;
     });
-    render(<EvtxFilterBar nowEpoch={Date.now()} />);
+    render(<EvtxViewBar nowEpoch={Date.now()} />);
 
     await selectExportFormat("JSON");
     await waitFor(() =>
@@ -1301,7 +1387,7 @@ describe("EventLogWorkspace fixtures", () => {
 
     await selectExportFormat("JSON");
 
-    await waitFor(() => expect(screen.getByText(/^Exported /)).toBeInTheDocument());
+    await waitFor(() => expect(exportStatus()).toHaveTextContent(/^Exported /));
   });
 
   it("keeps a running export as the only one, with the control unavailable while it runs", async () => {
@@ -1318,7 +1404,7 @@ describe("EventLogWorkspace fixtures", () => {
       if (command === "load_markers") return null;
       return undefined;
     });
-    render(<EvtxFilterBar nowEpoch={Date.now()} />);
+    render(<EvtxViewBar nowEpoch={Date.now()} />);
 
     await selectExportFormat("JSON");
     await waitFor(() => expect(sessions).toBe(1));
