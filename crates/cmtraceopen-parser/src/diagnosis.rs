@@ -2041,6 +2041,7 @@ pub fn adapt_event_entry_with_data(entry: EventLogEntry, event_data: &[String]) 
 
 fn redact_diagnostic_xml(value: &str) -> String {
     crate::intune::apps::windows::common::redact_xml_text(&mask_sensitive_xml(value), None)
+        .into_text()
 }
 
 fn starts_xml_markup(after_lt: &str) -> bool {
@@ -2710,6 +2711,7 @@ fn adapt_event_entry_for_family(
                 Some(&blank_repeats)
             },
         )
+        .into_text()
     };
     let mut explicit_failure_signal = false;
     let mut explicit_success_signal = false;
@@ -3236,35 +3238,52 @@ impl<'a> MachineReplacements<'a> {
 }
 
 fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
-    let mut redacted = redact_event_message(value);
-    if redacted == crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER {
-        return redacted;
-    }
-    for &(machine, replacement) in &machines.ordered {
-        if !redacted.contains(machine) {
-            continue;
-        }
+    use crate::intune::apps::windows::common::{redact_rendered_text_with_spans, redact_xml_text};
 
-        // Rescan after each replacement to protect tokens emitted earlier in this pass.
-        let mut projected = String::with_capacity(redacted.len());
-        let mut copied_until = 0;
-        for (start, _) in redacted.match_indices('[') {
-            let tail = &redacted[start..];
-            let token = if tail.starts_with("[redacted]") {
-                "[redacted]"
-            } else if let Some((token, _)) = split_leading_token(tail) {
-                token
-            } else {
+    if machines.ordered.is_empty() || value.len() > MAX_REDACTION_TEXT_BYTES {
+        return redact_event_message(value);
+    }
+    let xml = contains_xml_markup(value);
+    let tracked = if xml {
+        redact_xml_text(&mask_sensitive_xml(value), None)
+    } else {
+        redact_rendered_text_with_spans(value)
+    };
+    // The ordered table matches longest first. Scan each source segment once so
+    // neither generated redactions nor machine substitutions are scanned again.
+    tracked.map_source_gaps(|source, _, _| {
+        let mut out = String::with_capacity(source.len());
+        let mut cursor = 0;
+        for (at, _) in source.char_indices() {
+            if at < cursor {
+                continue;
+            }
+            let Some(&(name, replacement)) = machines
+                .ordered
+                .iter()
+                .find(|&&(name, _)| !name.is_empty() && source[at..].starts_with(name))
+            else {
                 continue;
             };
-            projected.push_str(&redacted[copied_until..start].replace(machine, replacement));
-            projected.push_str(token);
-            copied_until = start + token.len();
+            // Retain only the fixed XML marker and the label of an existing host
+            // token. The payload and arbitrary source labels remain maskable.
+            if source[..at].ends_with('[') {
+                let tail = &source[at - 1..];
+                if (xml && name == "redacted" && tail.starts_with("[redacted]"))
+                    || (name == "host"
+                        && tail.starts_with("[host:")
+                        && split_leading_token(tail).is_some())
+                {
+                    continue;
+                }
+            }
+            out.push_str(&source[cursor..at]);
+            out.push_str(replacement);
+            cursor = at + name.len();
         }
-        projected.push_str(&redacted[copied_until..].replace(machine, replacement));
-        redacted = projected;
-    }
-    redacted
+        out.push_str(&source[cursor..]);
+        out
+    })
 }
 
 fn redact_evidence(reference: &mut EvidenceRef, machines: &MachineReplacements<'_>) {

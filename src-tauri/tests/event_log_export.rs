@@ -282,8 +282,43 @@ fn wrapped_upn_tokens_respect_blank_lines_and_the_next_status_field() {
     assert!(token.starts_with("[upn:") && token.ends_with(']'));
     assert_eq!(project("qa@\n  lab.invalid"), token);
     assert_eq!(project("qa@\r\n\tlab.invalid"), token);
+    assert_eq!(project("qa@\r\tlab.invalid"), token);
+    assert_eq!(project("qa@\r\rlab.invalid"), "qa@\r\rlab.invalid");
     let separate = "qa@\n\nlab.invalid";
     assert_eq!(project(separate), separate);
+}
+
+#[test]
+fn split_upn_does_not_join_distinct_xml_fields() {
+    let mut event = record("MDM enrollment event received");
+    event.raw_xml = concat!(
+        "<Event><EventData><Data Name=\"Left\">qa@</Data>",
+        "<Data Name=\"Right\"><![CDATA[lab.invalid]]> HRESULT=0x80070005</Data>",
+        "</EventData></Event>"
+    )
+    .into();
+    let xml = export_records(&[event], ExportFormat::RawXml).unwrap();
+    assert!(xml.contains("qa@"), "{xml}");
+    assert!(xml.contains("lab.invalid"), "{xml}");
+    assert!(xml.contains("HRESULT=0x80070005"), "{xml}");
+}
+
+#[test]
+fn split_xml_upn_preserves_adjacent_status() {
+    for address in [
+        "qa@<![CDATA[lab.invalid]]>",
+        "qa@<!--provider-->lab.invalid",
+    ] {
+        let mut event = record("");
+        event.raw_xml = format!("<Event><Message>{address} HRESULT=0x80070005</Message></Event>");
+        let json = export_records(&[event], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        let xml = &rows[0].raw_xml;
+        assert!(!xml.contains("qa@"), "{xml}");
+        assert!(!xml.contains("lab.invalid"), "{xml}");
+        assert!(xml.contains("HRESULT=0x80070005"), "{xml}");
+        assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+    }
 }
 
 #[test]

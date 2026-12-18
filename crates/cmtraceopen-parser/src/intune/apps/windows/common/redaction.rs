@@ -54,6 +54,10 @@ struct GeneratedSpan {
 }
 
 impl RedactedText {
+    pub(crate) fn into_text(self) -> String {
+        self.text
+    }
+
     fn source(value: &str) -> Self {
         Self {
             text: value.to_owned(),
@@ -232,7 +236,7 @@ fn upn_patterns() -> &'static (Regex, Regex) {
         let domain = r"[A-Za-z0-9.\-]+\.[A-Za-z]{2,}";
         (
             Regex::new(&format!("{local}{domain}")).expect("UPN regex must compile"),
-            Regex::new(&format!(r"{local}(\r?\n[ \t]*){domain}"))
+            Regex::new(&format!(r"{local}((?:\r\n?|\n)[ \t]*){domain}"))
                 .expect("wrapped UPN regex must compile"),
         )
     })
@@ -372,7 +376,7 @@ fn msi_property_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?P<pre>^|[^\[])(?P<property>(?:\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|ACCESS_TOKEN|ACCESSTOKEN|TOKEN|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*=\s*|\b(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|ACCESS_TOKEN|ACCESSTOKEN|TOKEN|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*))(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>\]]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>\]]*$|\[[a-z]+:[0-9a-f]{16}\]|"(?:\\[^\r\n]|[^"\\\r\n])*["\\]?|'(?:\\[^\r\n]|[^'\\\r\n])*['\\]?|[^\s\r\n(][^\s\r\n]*)"#,
+            r#"(?P<pre>^|[^\[])(?P<property>(?:\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|(?:ACCESS|REFRESH|BEARER)_?TOKEN|TOKEN|(?:SECRET|PRIVATE)_?KEY|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*=\s*|\b(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|(?:ACCESS|REFRESH|BEARER)_?TOKEN|TOKEN|(?:SECRET|PRIVATE)_?KEY|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*))(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>\]]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>\]]*$|\[[a-z]+:[0-9a-f]{16}\]|"(?:\\[^\r\n]|[^"\\\r\n])*["\\]?|'(?:\\[^\r\n]|[^'\\\r\n])*['\\]?|[^\s\r\n(][^\s\r\n]*)"#,
 
         )
         .expect("msi property regex must compile")
@@ -473,7 +477,7 @@ fn nested_msi_property_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?P<pre>\[)(?P<property>\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|ACCESS_TOKEN|ACCESSTOKEN|TOKEN|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*)(?P<value>[^\r\n]+)"#,
+            r#"(?P<pre>\[)(?P<property>\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|(?:ACCESS|REFRESH|BEARER)_?TOKEN|TOKEN|(?:SECRET|PRIVATE)_?KEY|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*)(?P<value>[^\r\n]+)"#,
         )
         .expect("nested MSI property regex must compile")
     })
@@ -500,7 +504,7 @@ fn bracketed_msi_property_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?P<pre>^|[^\[])(?P<property>\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|ACCESS_TOKEN|ACCESSTOKEN|TOKEN|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\]\r\n]*|[^"'\]\r\n][^\]\r\n]*)\]"#,
+            r#"(?P<pre>^|[^\[])(?P<property>\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|(?:ACCESS|REFRESH|BEARER)_?TOKEN|TOKEN|(?:SECRET|PRIVATE)_?KEY|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\]\r\n]*|[^"'\]\r\n][^\]\r\n]*)\]"#,
         )
         .expect("bracketed MSI property regex must compile")
     })
@@ -1341,10 +1345,14 @@ pub(crate) fn redact_text_parts(message: &str, fields: &[&str]) -> String {
 
 /// Mask the sensitive spans inside a free-text value.
 pub fn redact_text(value: &str) -> String {
+    redact_rendered_text_with_spans(value).into_text()
+}
+
+pub(crate) fn redact_rendered_text_with_spans(value: &str) -> RedactedText {
     if value.len() > MAX_REDACTION_TEXT_BYTES {
-        return REDACTION_OVERSIZE_MARKER.to_owned();
+        return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
     }
-    redact_shared_text(&redact_security_event_fields(value))
+    redact_text_with_spans(&redact_security_event_fields(value))
 }
 
 fn xml_markup_re() -> &'static Regex {
@@ -1381,10 +1389,13 @@ fn project_rendered_fields(
     };
     // Process matches in source order. CredentialData can span several words
     // and takes priority over the shorter MSI assignment at the same offset.
+    // Match addresses across markup within this text node, never across sibling fields.
     let mut matches = [
         security_event_field_re(),
         credential_data_field_re(),
         msi_property_re(),
+        &upn_patterns().0,
+        &upn_patterns().1,
     ]
     .map(|pattern| {
         pattern
@@ -1414,6 +1425,7 @@ fn project_rendered_fields(
         let (kind, _) = matches
             .iter_mut()
             .enumerate()
+            .filter(|(kind, _)| *kind < 3 || xml_boundaries.is_some())
             .filter_map(|(kind, stream)| stream.peek().map(|span| (kind, span.start)))
             .min_by_key(|&(_, start)| start)?;
         Some((kind, matches[kind].next().expect("peeked field")))
@@ -1540,13 +1552,16 @@ pub(crate) fn project_xml_fields<'a>(
     (output.len() <= MAX_REDACTION_TEXT_BYTES).then_some(Cow::Owned(output))
 }
 
-pub(crate) fn redact_xml_text(value: &str, blank_repeats: Option<&CredentialMask<'_>>) -> String {
+pub(crate) fn redact_xml_text(
+    value: &str,
+    blank_repeats: Option<&CredentialMask<'_>>,
+) -> RedactedText {
     let Some(projected) = project_xml_fields(value, blank_repeats) else {
-        return REDACTION_OVERSIZE_MARKER.to_owned();
+        return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
     };
     let mut masked = String::with_capacity(projected.len());
     append_xml_security_fields(&mut masked, &projected);
-    redact_shared_text(&masked)
+    redact_text_with_spans(&masked)
 }
 
 fn append_xml_security_fields(masked: &mut String, value: &str) {

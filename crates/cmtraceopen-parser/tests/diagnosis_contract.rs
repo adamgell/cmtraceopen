@@ -1159,6 +1159,46 @@ fn configmgr_component_failure_has_operational_rule_identity() {
 }
 
 #[test]
+fn projected_machine_names_cannot_hide_in_raw_digest_lookalikes() {
+    for (machine, raw) in [
+        ("labnode", "[labnode:0123456789abcdef]"),
+        ("01234567", "[upn:0123456789abcdef]"),
+    ] {
+        let mut entry = event_entry("ordinary");
+        entry.computer = Some(machine.into());
+        let event = adapt_event_entry(entry);
+        let mut summary = summarize_cross_source(vec![event], Vec::new(), Vec::new());
+        summary.overview.headline = format!("{raw} 0x80070005 alice@contoso.example");
+        let projected = redacted_display_projection(summary);
+        let headline = &projected.overview.headline;
+        assert!(!headline.contains(machine), "{headline}");
+        assert!(
+            headline.ends_with(" 0x80070005 [upn:71502daf0141f764]"),
+            "{headline}"
+        );
+        assert_eq!(redacted_display_projection(projected.clone()), projected);
+    }
+}
+
+#[test]
+fn wrapped_account_before_a_compound_secret_keeps_only_the_real_hresult() {
+    use cmtraceopen_parser::diagnosis::{error_code_search_text, redact_event_message};
+
+    let message = "qa@\nAuth.RefreshToken=0xDEADBEEF HRESULT=0x80070005";
+    for projected in [
+        redact_event_message(message),
+        error_code_search_text(message),
+    ] {
+        assert!(
+            !projected.to_ascii_lowercase().contains("0xdeadbeef"),
+            "{projected}"
+        );
+        assert!(!projected.contains("qa@"), "{projected}");
+        assert!(projected.contains("0x80070005"), "{projected}");
+    }
+}
+
+#[test]
 fn cross_source_summary_exposes_non_causal_overview() {
     let event = adapt_event_entry(event_entry("Enrollment failed with 0x80070005"));
     let summary = summarize_cross_source(vec![event], Vec::new(), Vec::new());
