@@ -251,7 +251,7 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
         || content.lines().any(|line| {
             let line = line.trim();
-            line.starts_with('[') && !line.ends_with(']')
+            (line.starts_with('[') && !line.ends_with(']')) || enrollment_child_key(line).is_some()
         })
     {
         return None;
@@ -309,8 +309,10 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             let state = value
                 .filter(|_| raw_name.eq_ignore_ascii_case("\"EnrollmentState\""))
                 .and_then(parse_registry_value)
-                .as_ref()
-                .and_then(registry_dword);
+                .and_then(|value| match value {
+                    RegistryValue::Dword(state) => Some(state),
+                    RegistryValue::String(_) => None,
+                });
             record_vote(&mut fields.state, state);
         } else if name.eq_ignore_ascii_case("UPN") || name.eq_ignore_ascii_case("ProviderID") {
             let text = value

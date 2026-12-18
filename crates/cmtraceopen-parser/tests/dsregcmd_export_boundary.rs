@@ -709,6 +709,87 @@ fn published_tasks_mask_embedded_identity_literals() {
     }
 }
 
+const EMBEDDED_GUID: &str = "deadbeef-2222-3333-4444-555555555555";
+
+fn embedded_guid_without_mdm_urls(
+    registry: &str,
+    task: &str,
+) -> cmtraceopen_parser::dsregcmd::DsregcmdAnalysisResult {
+    use cmtraceopen_parser::dsregcmd::{
+        DsregcmdEnrollmentEntry, DsregcmdEnrollmentEvidence, DsregcmdScheduledTaskEvidence,
+    };
+
+    let capture = STATUS_CAPTURE
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("Mdm"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace(
+            "TenantName : contoso.onmicrosoft.com",
+            "TenantName : {deadbeef",
+        );
+    assert!(capture.contains("TenantName : {deadbeef"));
+    let evidence = DsregcmdBundleEvidence {
+        enrollment_evidence: Some(DsregcmdEnrollmentEvidence {
+            enrollment_count: 1,
+            enrollments: vec![DsregcmdEnrollmentEntry {
+                guid: Some(registry.into()),
+                enrollment_state: Some(1),
+                ..Default::default()
+            }],
+        }),
+        scheduled_task_evidence: Some(DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: vec![task.into()],
+        }),
+        ..Default::default()
+    };
+    let result = analyze_text_with_evidence(&capture, evidence, Timestamp::UNIX_EPOCH)
+        .expect("capture parses");
+    assert_eq!(result.derived.mdm_enrolled, Some(true));
+    assert_eq!(result.derived.confirmed_enrollment_count, Some(1));
+    assert_eq!(result.masked_task_matches(), &[vec![0]]);
+    result
+}
+
+#[test]
+fn published_tasks_mask_bare_guid_in_confirmation_evidence() {
+    let result = embedded_guid_without_mdm_urls(&format!("{{{EMBEDDED_GUID}}}"), EMBEDDED_GUID);
+    let diagnostic = result
+        .diagnostics
+        .iter()
+        .find(|item| item.id == "mdm-confirmed-via-registry")
+        .expect("the URL-free capture must produce the confirmation diagnostic");
+    let evidence = diagnostic.evidence.join("\n");
+    assert!(evidence.contains("EnterpriseMgmt scheduled task GUIDs"));
+    assert!(
+        !evidence.to_ascii_lowercase().contains("deadbeef"),
+        "diagnostic leaks the task GUID"
+    );
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("deadbeef"));
+}
+
+#[test]
+fn published_tasks_mask_bare_guid_in_registry_evidence() {
+    let result = embedded_guid_without_mdm_urls(EMBEDDED_GUID, &format!("{{{EMBEDDED_GUID}}}"));
+    let entry = &result.enrollment_evidence.as_ref().unwrap().enrollments[0];
+    assert!(
+        !entry
+            .guid
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("deadbeef"),
+        "registry entry leaks the enrollment GUID"
+    );
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("deadbeef"));
+}
+
 fn collect_strings(value: &Value, path: String, out: &mut Vec<(String, String)>) {
     match value {
         Value::String(text) => out.push((path, text.clone())),

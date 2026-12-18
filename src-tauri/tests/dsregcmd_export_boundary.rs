@@ -187,10 +187,14 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
 "#;
     let matching_tasks = r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"]}"#;
     let signed = entry.replace("00000001", "+0000001");
+    let bare = signed.replace("dword:", "");
     for body in [
         signed.clone(),
         format!("{entry}{signed}"),
         format!("{signed}{entry}"),
+        bare.clone(),
+        format!("{entry}{bare}"),
+        format!("{bare}{entry}"),
     ] {
         std::fs::write(&export, format!("{root}\r\n{body}")).unwrap();
         let result = analyze(matching_tasks);
@@ -233,6 +237,51 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
             "{artifact}"
         );
     }
+}
+
+fn assert_damaged_enrollment_header_is_unknown(previous: &str, artifact: &str) {
+    let bundle = tempfile::tempdir().unwrap();
+    let registry = bundle.path().join("evidence/registry");
+    let tasks = bundle.path().join("evidence/scheduled-tasks");
+    std::fs::create_dir_all(&registry).unwrap();
+    std::fs::create_dir_all(&tasks).unwrap();
+    let entry = format!("[{ENROLLMENTS}\\{DEVICE_ID}]\r\n\"EnrollmentState\"=dword:00000001\r\n");
+    let damaged = entry.strip_prefix('[').unwrap();
+    std::fs::write(
+        registry.join("enrollments.reg"),
+        format!("[{ENROLLMENTS}]\r\n{previous}{damaged}"),
+    )
+    .unwrap();
+    std::fs::write(tasks.join("enterprise-mgmt-tasks.json"), artifact).unwrap();
+    let result = tauri::async_runtime::block_on(analyze_dsregcmd(
+        STATUS_CAPTURE.to_owned(),
+        Some(bundle.path().to_str().unwrap().to_owned()),
+    ))
+    .unwrap();
+    assert_eq!(result.derived.mdm_enrolled, None);
+    assert_eq!(result.derived.confirmed_enrollment_count, None);
+    assert!(result.enrollment_evidence.is_none());
+    assert!(!result
+        .diagnostics
+        .iter()
+        .any(|d| d.id == "enrollment-missing-on-joined"));
+}
+
+#[test]
+fn damaged_enrollment_header_cannot_establish_absence() {
+    assert_damaged_enrollment_header_is_unknown(
+        "",
+        r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
+    );
+}
+
+#[test]
+fn damaged_enrollment_header_cannot_assign_state_to_the_previous_key() {
+    let previous = format!("[{ENROLLMENTS}\\{{11111111-2222-3333-4444-555555555555}}]\r\n");
+    assert_damaged_enrollment_header_is_unknown(
+        &previous,
+        r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"]}"#,
+    );
 }
 
 fn enrollment_export(

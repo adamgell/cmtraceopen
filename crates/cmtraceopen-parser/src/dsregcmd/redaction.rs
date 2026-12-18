@@ -283,6 +283,35 @@ struct Projection {
 }
 
 impl Projection {
+    fn classify_enrollment_keys(&mut self, result: &DsregcmdAnalysisResult) {
+        let registry = result
+            .enrollment_evidence
+            .iter()
+            .flat_map(|evidence| &evidence.enrollments)
+            .filter_map(|entry| entry.guid.as_deref());
+        let tasks = result
+            .scheduled_task_evidence
+            .iter()
+            .flat_map(|evidence| &evidence.enterprise_mgmt_guids)
+            .map(String::as_str);
+        let keys: std::collections::HashSet<_> = registry
+            .chain(tasks)
+            .filter_map(super::extended::enrollment_guid_key)
+            .collect();
+        for key in keys {
+            let braced = format!("{{{key}}}");
+            if self.text(&key) == key && self.text(&braced) == braced {
+                continue;
+            }
+            self.literals.push(&key, "sensitive");
+            // Keep the braces in this alias so a shorter literal starting at
+            // the opening brace cannot leave the rest of the key exposed.
+            if let Some(token) = self.literals.token_for(&key).map(str::to_owned) {
+                self.literals.values.push((braced, token));
+            }
+        }
+    }
+
     fn scheduled_tasks(
         &self,
         result: &DsregcmdAnalysisResult,
@@ -309,9 +338,7 @@ impl Projection {
             let Some(key) = enrollment_guid_key(&guid) else {
                 continue;
             };
-            // The registry and task may use different spellings of the same key.
-            let braced = format!("{{{key}}}");
-            if self.text(&key) == key && self.text(&braced) == braced {
+            if self.literals.token_for(&key).is_none() {
                 visible.push(guid);
             } else {
                 slots.insert(key, masked.len());
@@ -368,9 +395,10 @@ impl Projection {
 
 /// Project a fully assembled analysis into the form callers may publish.
 pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisResult {
-    let projection = Projection {
+    let mut projection = Projection {
         literals: collect_identity_literals(result),
     };
+    projection.classify_enrollment_keys(result);
     let (scheduled_task_evidence, masked_task_matches) = projection.scheduled_tasks(result);
 
     DsregcmdAnalysisResult {
