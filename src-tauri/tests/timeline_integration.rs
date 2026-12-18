@@ -864,6 +864,58 @@ mod native_observation_identity {
     }
 
     #[test]
+    fn surviving_omission_outlives_temporary_projection_displacement() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_origins_with_omissions, TimelineCorrelationConfidence,
+            MAX_TIMELINE_CORRELATION_ORIGINS,
+        };
+
+        let mut rows = vec![activity_event(); 4];
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.event_record_id += index as u64;
+        }
+        let mut timeline = build(&[], &rows[..3]);
+        let omitted = timeline.items.pop().unwrap();
+        (timeline.edges, timeline.coverage_gaps) = correlate_origins_with_omissions(
+            timeline.items.iter().map(|item| &item.origin),
+            [&omitted.origin],
+        );
+        let survivor = timeline.edges[0]
+            .coverage
+            .gap
+            .as_ref()
+            .unwrap()
+            .source
+            .clone();
+        timeline
+            .items
+            .retain(|item| origin_id(&item.origin) == survivor);
+        assert_eq!(timeline.items.len(), 1);
+
+        // Earlier unrelated records displace the survivor without removing it.
+        let mut noise = vec![activity_event(); MAX_TIMELINE_CORRELATION_ORIGINS];
+        for (index, row) in noise.iter_mut().enumerate() {
+            row.timestamp_epoch = 500;
+            row.event_record_id = 100_000 + index as u64;
+            row.activity_id = Some(format!("noise-{index}"));
+        }
+        append(&mut timeline, &[], &noise);
+        assert!(timeline.edges.is_empty());
+        assert_eq!(origin_id(&timeline.items.last().unwrap().origin), survivor);
+        timeline
+            .items
+            .retain(|item| origin_id(&item.origin) == survivor);
+        let mut restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&timeline).unwrap()).unwrap();
+        append(&mut restored, &[], &rows[3..]);
+        assert_eq!(restored.edges.len(), 1);
+        let edge = &restored.edges[0];
+        assert_eq!(edge.strength, TimelineCorrelationStrength::Ambiguous);
+        assert_eq!(edge.confidence, TimelineCorrelationConfidence::Unknown);
+        assert_eq!(edge.coverage.gap.as_ref().unwrap().source, survivor);
+    }
+
+    #[test]
     fn appending_at_the_gap_limit_preserves_an_omitted_peer_gap() {
         check_gap_limit_on_append(false);
     }

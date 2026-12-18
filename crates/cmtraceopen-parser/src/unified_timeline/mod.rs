@@ -1112,6 +1112,7 @@ fn correlate_observations_inner<'a>(
     // pairing. Retain at most one witness per retained group, never the omitted rows.
     let mut groups_with_omitted_peers = BTreeSet::new();
     let mut origins_with_omitted_peers = BTreeMap::new();
+    let mut displaced = BTreeMap::new();
     // An existing omission can weaken a fresh relation but cannot create one.
     // Details, overflow witnesses and both endpoints of each bounded edge.
     for gap in prior_gaps.iter().take(
@@ -1122,12 +1123,19 @@ fn correlate_observations_inner<'a>(
         };
         if let Some((id, _)) = by_id.get_key_value(&gap.source) {
             origins_with_omitted_peers.insert(id.as_str(), reason);
+        } else {
+            displaced.insert(gap.source.as_str(), reason);
         }
     }
     for origin in omitted_origins {
         records.observe(origin, false);
         let projected = is_transport_projected(origin);
         let observation = observation_from_origin(origin);
+        // An earlier append can push a survivor outside the projection. Keep
+        // its own warning only while the event is present, without pairing it.
+        if let Some((id, reason)) = displaced.remove_entry(observation.origin_id.as_str()) {
+            origins_with_omitted_peers.insert(id, reason);
+        }
         // After replay and copy filtering, even a projected row can conflict
         // with a retained navigation ID across different activities.
         if let Some((id, _)) = by_id.get_key_value(&observation.origin_id) {
