@@ -800,6 +800,8 @@ fn domain_gap_wrapped_identities_reach_typed_facts_and_mask_narrative() {
         ("Thumbprint", THUMBPRINT, "/deviceDetails/thumbprint"),
         ("TenantName", TENANT_DOMAIN, "/tenantDetails/tenantName"),
         ("TenantName", "[Lab North]", "/tenantDetails/tenantName"),
+        ("TenantName", "[Lab: North]", "/tenantDetails/tenantName"),
+        ("TenantName", "[Lab=North]", "/tenantDetails/tenantName"),
         ("TenantId", TENANT_ID, "/tenantDetails/tenantId"),
         ("DeviceId", DEVICE_ID, "/deviceDetails/deviceId"),
         ("User Identity", UPN, "/diagnostics/userIdentity"),
