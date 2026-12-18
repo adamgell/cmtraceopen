@@ -627,10 +627,12 @@ fn already_masked(value: &str) -> bool {
 /// trailing fragment is safe where under-masking a second identity is not,
 /// the same trade the `-Command` rule makes. A remainder that is itself a
 /// token (a previous pass's tail mask) is left alone for idempotence.
-fn split_leading_token(value: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_leading_token(value: &str) -> Option<(&str, &str)> {
     let rest = value.strip_prefix('[')?;
-    let end = rest.find(']')?;
-    if !is_token_body(&rest[..end]) {
+    // A nested opening bracket cannot be part of this token. Stop there so
+    // callers scanning successive openings do not revisit the same suffix.
+    let end = rest.find(['[', ']'])?;
+    if rest.as_bytes()[end] != b']' || !is_token_body(&rest[..end]) {
         return None;
     }
     // `end` indexes into `rest`, which starts one byte after the `[`, so the

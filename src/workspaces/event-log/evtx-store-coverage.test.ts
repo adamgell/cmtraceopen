@@ -25,6 +25,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
+import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 const { useEvtxStore, drainStreamedRecords, resetStreamedRecords } = await import("./evtx-store");
 
 /** Delivers a batch the way the backend emits one. */
@@ -685,6 +686,11 @@ describe("live batch delivery through initial and refresh loads", () => {
     expect(useEvtxStore.getState().coverageGaps).toContain(
       "Application: 1 of 2 events did not reach the view"
     );
+    expect(useEvtxStore.getState().coverageDetails).toContainEqual({
+      source: "Application",
+      kind: "limitReached",
+      reason: "1 of 2 events did not reach the view",
+    });
   });
   it("keeps streamed records while reporting enumeration parse gaps", async () => {
     invoke.mockImplementation(async (name: string) => {
@@ -2060,13 +2066,16 @@ describe("remote event sources", () => {
     ]);
   });
 
-  it("rejects control characters before sending a remote machine name", async () => {
-    await useEvtxStore.getState().enumerateRemoteChannels("lab\0host");
+  it.each(["lab\0host", "\\\\\tlab-host", "\\\\\u0085lab-host", "\\\\  ", "LAB-A/extra", "\\\\LAB-A\\extra"])(
+    "rejects an invalid remote machine before IPC (%j)",
+    async (machine) => {
+      await useEvtxStore.getState().enumerateRemoteChannels(machine);
 
-    expect(invoke).not.toHaveBeenCalled();
-    expect(useEvtxStore.getState().remoteMachine).toBeNull();
-    expect(useEvtxStore.getState().loadError).toBe("Enter a valid remote computer name.");
-  });
+      expect(invoke).not.toHaveBeenCalled();
+      expect(useEvtxStore.getState().remoteMachine).toBeNull();
+      expect(useEvtxStore.getState().loadError).toBe("Enter a valid remote computer name.");
+    },
+  );
 
   it("clears local data before a failed remote source switch", async () => {
     useEvtxStore.setState({
@@ -2086,6 +2095,21 @@ describe("remote event sources", () => {
     expect(state.coverageGaps).toEqual([
       "lab-host: remote source access denied (access denied)",
     ]);
+  });
+
+  it("qualifies remote enumeration denial once without inventing a channel", async () => {
+    const machine = "LAB-REDACTION-Q7";
+    const reason = `remote source access denied (${machine}, error 5)`;
+    invoke.mockRejectedValueOnce(new Error(`${machine}: ${reason}`));
+
+    await useEvtxStore.getState().enumerateRemoteChannels(machine);
+
+    const state = useEvtxStore.getState();
+    expect(state.records).toEqual([]);
+    expect(state.coverageGaps).toEqual([`${machine}: ${reason}`]);
+    expect(mergeDiagnosisCoverageGaps(
+      state.coverageDetails, [], state.coverageGaps, state.tailCoverageGaps,
+    )).toEqual([{ source: machine, remoteMachine: machine, kind: "accessDenied", reason }]);
   });
 
   it("records remote enumeration denial or unavailability as coverage", async () => {
@@ -2137,6 +2161,47 @@ describe("remote event sources", () => {
     expect(state.channels[0]?.eventCount).toBe(0);
     expect(state.coverageGaps).toEqual(["lab-host/Security: access denied"]);
   });
+  it.each([
+    ["enumerate", "rejected"],
+    ["manual", "rejected"],
+    ["manual", "malformed"],
+    ["refresh", "rejected"],
+    ["refresh", "malformed"],
+  ] as const)("retains the remote diagnosis owner after a %s query is %s", async (path, failure) => {
+    const machine = "lab-host";
+    const channel = "Security";
+    const channels = [{ name: channel, eventCount: 0, sourceType: { remote: { machine } } }];
+    useEvtxStore.setState({
+      sourceMode: "live",
+      remoteMachine: machine,
+      channels,
+      loadedChannels: new Set(path === "refresh" ? [channel] : []),
+      coverageDetails: [],
+      tailCoverageGaps: [],
+    });
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "evtx_enumerate_remote_channels") return channels;
+      if (name !== "evtx_query_remote_channels") return undefined;
+      if (failure === "rejected") throw new Error("access denied");
+      emitTerminal(channel, 0, 0);
+      return { records: [], channels, totalRecords: 0, parseErrors: 1, errorMessages: ["real gap", 42] };
+    });
+
+    if (path === "enumerate") await useEvtxStore.getState().enumerateRemoteChannels(machine);
+    else if (path === "refresh") await useEvtxStore.getState().refreshLoadedChannels();
+    else await useEvtxStore.getState().queryChannels([channel]);
+
+    const state = useEvtxStore.getState();
+    expect(state.records).toEqual([]);
+    const reason = failure === "rejected" ? "access denied" : "invalid errorMessages at index 1";
+    expect(state.loadError).toContain(reason);
+    expect(mergeDiagnosisCoverageGaps(
+      state.coverageDetails, [], state.coverageGaps, state.tailCoverageGaps,
+    )).toEqual([expect.objectContaining({
+      source: "lab-host/Security", remoteMachine: machine, reason: expect.stringContaining(reason),
+    })]);
+  });
+
   it("records a denied core channel during remote enumeration", async () => {
     invoke.mockImplementation(async (name: string) => {
       if (name === "evtx_enumerate_remote_channels") {

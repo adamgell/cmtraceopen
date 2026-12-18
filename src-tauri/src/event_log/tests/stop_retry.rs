@@ -26,13 +26,19 @@ fn lost_stop_reply_can_be_replayed_once_for_the_same_watch() {
     let request = "lost-stop-reply";
     let channel = "Application";
     let stopped = Arc::new(AtomicBool::new(false));
+    let mut failure = EvtxCoverageGap::new(
+        channel,
+        EvtxCoverageGapKind::TailDelivery,
+        "delivery failed".to_string(),
+    );
+    failure.tail_sequence = Some(6);
     let tail = ActiveTail {
         request_id: request.into(),
         channel: channel.into(),
         mode: EvtxLiveMode::Polling,
         stop: Arc::clone(&stopped),
         sequence: Arc::new(AtomicU64::new(7)),
-        coverage_gaps: Arc::new(Mutex::new(vec!["delivery failed".into()])),
+        coverage_gaps: Arc::new(Mutex::new(vec![failure.clone()])),
         subscription: None,
         context: None,
         session: None,
@@ -46,7 +52,7 @@ fn lost_stop_reply_can_be_replayed_once_for_the_same_watch() {
     assert!(stopped.load(Ordering::Acquire));
     assert!(!first.active);
     assert_eq!(first.next_sequence, 7);
-    assert_eq!(first.coverage_gaps, ["delivery failed"]);
+    assert_eq!(first.coverage_gaps, [failure]);
     assert!(stop_channel_tail(request, "System").is_err());
     let retry = stop_channel_tail(request, channel).expect("lost Stop reply");
     assert_eq!(

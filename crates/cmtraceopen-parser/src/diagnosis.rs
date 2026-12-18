@@ -6,7 +6,7 @@
 //! source-specific evidence that produced a conclusion.
 
 use crate::error_db::lookup::{detect_error_code_spans, lookup_error_code, ErrorLookupResult};
-use crate::intune::apps::windows::common::redact_text;
+use crate::intune::apps::windows::common::{redact_text, split_leading_token};
 use crate::intune::apps::windows::ime::models::{EventLogChannel, EventLogEntry, EventLogSeverity};
 use crate::intune::enrollment::windows::esp::{
     EspDiagnosticFinding, EspEvidenceRef, EspFindingConfidence, EspFindingSeverity,
@@ -1983,7 +1983,21 @@ fn redact_identifier(value: &str, machines: &BTreeMap<String, String>) -> String
             .then_with(|| left.0.cmp(right.0))
     });
     for (machine, replacement) in ordered {
-        redacted = redacted.replace(machine, replacement);
+        if !redacted.contains(machine) {
+            continue;
+        }
+        let mut projected = String::with_capacity(redacted.len());
+        let mut copied_until = 0;
+        for (start, _) in redacted.match_indices('[') {
+            let Some((token, _)) = split_leading_token(&redacted[start..]) else {
+                continue;
+            };
+            projected.push_str(&redacted[copied_until..start].replace(machine, replacement));
+            projected.push_str(token);
+            copied_until = start + token.len();
+        }
+        projected.push_str(&redacted[copied_until..].replace(machine, replacement));
+        redacted = projected;
     }
     redacted
 }
@@ -2036,11 +2050,29 @@ fn redact_evidence(reference: &mut EvidenceRef, machines: &BTreeMap<String, Stri
     }
 }
 
+/// Masks the normalized remote route without interpreting file paths as hosts.
+pub fn redacted_remote_source_label(source: &str) -> Option<String> {
+    use crate::intune::apps::windows::common::redact_field_value;
+
+    let machine = source.strip_prefix("Remote: ")?;
+    if machine.is_empty()
+        || machine.trim() != machine
+        || machine.contains(['/', '\\'])
+        || machine.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(format!("Remote: {}", redact_field_value("host", machine)))
+}
+
 fn collect_machines_from_evidence(
     reference: &EvidenceRef,
     machines: &mut BTreeMap<String, String>,
 ) {
     if let EvidenceRef::Event(value) = reference {
+        if let Some(masked) = redacted_remote_source_label(&value.source) {
+            machines.insert(value.source.clone(), masked);
+        }
         if let Some(machine) = value.machine.as_deref() {
             let (label, value) = machine.split_once('=').unwrap_or(("ComputerName", machine));
             let replacement = redact_labeled_value(label, value);
