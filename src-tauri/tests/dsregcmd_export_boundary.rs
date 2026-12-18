@@ -485,6 +485,8 @@ fn enrollment_export_malformed_state_names_leave_the_state_unknown() {
             "EnrollmentState\"",
             "\"\"EnrollmentState\"\"",
             "EnrollmentState",
+            r#"\"EnrollmentState\""#,
+            r#"\\EnrollmentState\\"#,
         ] {
             let malformed = other.replace("\"EnrollmentState\"", name);
             for body in [

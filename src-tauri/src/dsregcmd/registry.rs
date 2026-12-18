@@ -285,19 +285,15 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             {
                 return false;
             }
-            let name = match reg_field(line) {
-                Some((_, Some(value))) => {
-                    continuing_hex = value.ends_with('\\')
-                        && value
-                            .get(..3)
-                            .is_some_and(|s| s.eq_ignore_ascii_case("hex"));
-                    return false;
-                }
-                Some((name, None)) if name != "\"\"" => name,
-                _ => line.split(['=', ' ', '\t']).next().unwrap_or_default(),
-            };
+            let (name, value) = reg_field_or_damaged_name(line);
+            if let Some(value) = value {
+                continuing_hex = value.ends_with('\\')
+                    && value
+                        .get(..3)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("hex"));
+                return false;
+            }
             // Let reg_named_values record a damaged tracked name as an unknown vote.
-            let name = name.trim_matches(['"', '\\']);
             !["EnrollmentState", "UPN", "ProviderID"]
                 .iter()
                 .any(|known| name.eq_ignore_ascii_case(known))
@@ -788,6 +784,18 @@ fn reg_field(line: &str) -> Option<(&str, Option<&str>)> {
     Some((name, value))
 }
 
+// Validation and vote collection must recognize the same damaged names.
+// Remove escapes only when the row cannot supply a value. Valid names
+// containing quotes, backslashes or '=' remain distinct.
+fn reg_field_or_damaged_name(line: &str) -> (&str, Option<&str>) {
+    let name = match reg_field(line) {
+        Some((name, Some(value))) => return (name, Some(value)),
+        Some((name, None)) if name != "\"\"" => name,
+        _ => line.split(['=', ' ', '\t']).next().unwrap_or_default(),
+    };
+    (name.trim_matches(['"', '\\']), None)
+}
+
 fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
     let mut current_key = None;
     content.lines().filter_map(move |line| {
@@ -800,19 +808,7 @@ fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, Option<&
             return None;
         }
         let key = current_key?;
-        let (raw_name, value) = match reg_field(line) {
-            None | Some(("\"\"", None)) => {
-                let name = line
-                    .split_once('=')
-                    .or_else(|| line.split_once(char::is_whitespace))
-                    .map_or(line, |(name, _)| name.trim())
-                    .trim_end_matches('"');
-                // A dangling escape can consume the closing quote. Recover
-                // only the damaged name and never a value from this line.
-                (name.strip_suffix('\\').unwrap_or(name), None)
-            }
-            Some(field) => field,
-        };
+        let (raw_name, value) = reg_field_or_damaged_name(line);
         let name = raw_name.trim_matches('"');
         (!name.is_empty() && name != "@").then_some((key, raw_name, value))
     })
