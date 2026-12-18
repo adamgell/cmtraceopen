@@ -424,11 +424,12 @@ describe("DsregcmdSidebar on this page", () => {
         liveQuery: null,
       };
       const context = fixtureSourceContext();
+      if (!context.bundlePath) throw new Error("Expected an imported bundle path");
       useDsregcmdStore
         .getState()
         .setResults("AzureAdJoined : YES", result, {
           ...context,
-          source: { kind: "folder", path: context.bundlePath! },
+          source: { kind: "folder", path: context.bundlePath },
           requestedPath: context.bundlePath,
           displayLabel: "Imported capture",
           capturedAt: null,

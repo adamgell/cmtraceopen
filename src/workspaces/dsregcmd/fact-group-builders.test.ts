@@ -246,16 +246,24 @@ describe("Enrollment Status rows", () => {
       derived: buildDerived({
         joinType: joined ? "EntraIdJoined" : "NotJoined",
         mdmEnrolled,
-        confirmedEnrollmentCount: state === "confirmed" ? 1 : state === "case-a" ? 0 : null,
+        confirmedEnrollmentCount: state === "confirmed" ? 1 : state === "unconfirmed" ? null : 0,
       }),
       diagnostics: state === "negative" && joined ? [missingOnJoined] : [],
       enrollmentEvidence: { enrollmentCount: enrollments.length, enrollments },
       scheduledTaskEvidence:
         state === "confirmed" || state === "case-a"
           ? { enterpriseMgmtGuids: [MDM_GUID_VARIANT] }
-          : null,
+          : state === "negative"
+            ? { enterpriseMgmtGuids: [] }
+            : null,
     });
   }
+
+  it("uses observed empty tasks for a negative enrollment verdict", () => {
+    const result = parserState(true, "negative");
+    expect(result.scheduledTaskEvidence).toEqual({ enterpriseMgmtGuids: [] });
+    expect(result.derived.confirmedEnrollmentCount).toBe(0);
+  });
 
   const STATES = ["confirmed", "unconfirmed", "negative", "case-a"] as const;
   const CASES = [true, false].flatMap((joined) =>

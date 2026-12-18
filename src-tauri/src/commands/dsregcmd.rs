@@ -1,6 +1,6 @@
+use crate::dsregcmd::{bundle_file, registry, DsregcmdAnalysisResult};
 #[cfg(target_os = "windows")]
-use crate::dsregcmd::connectivity;
-use crate::dsregcmd::{registry, DsregcmdAnalysisResult};
+use crate::dsregcmd::{connectivity, plain_bundle_entry};
 
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "windows")]
@@ -222,14 +222,13 @@ fn simulate_bundle_io_delay(_stage: &str) {}
 fn load_active_evidence_from_bundle(
     bundle_path: &Path,
 ) -> Option<crate::dsregcmd::DsregcmdActiveEvidence> {
-    let connectivity_dir = bundle_path.join("evidence").join("connectivity");
-
-    let tests_path = connectivity_dir.join("endpoint-tests.json");
-    let scp_path = connectivity_dir.join("scp-query.json");
+    let read = |artifact| {
+        bundle_file(bundle_path, artifact).and_then(|path| std::fs::read_to_string(path).ok())
+    };
 
     let connectivity_tests: Vec<crate::dsregcmd::DsregcmdConnectivityResult> =
-        match std::fs::read_to_string(&tests_path) {
-            Ok(json) => match serde_json::from_str(&json) {
+        match read(ARTIFACT_ENDPOINT_TESTS) {
+            Some(json) => match serde_json::from_str(&json) {
                 Ok(tests) => tests,
                 Err(error) => {
                     log::warn!(
@@ -240,24 +239,24 @@ fn load_active_evidence_from_bundle(
                     Vec::new()
                 }
             },
-            Err(_) => Vec::new(),
+            None => Vec::new(),
         };
 
-    let scp_query: Option<crate::dsregcmd::DsregcmdScpQueryResult> =
-        match std::fs::read_to_string(&scp_path) {
-            Ok(json) => match serde_json::from_str(&json) {
-                Ok(query) => Some(query),
-                Err(error) => {
-                    log::warn!(
-                        "event=dsregcmd_scp_query_parse_failed path={} error={}",
-                        ARTIFACT_SCP_QUERY,
-                        error
-                    );
-                    None
-                }
-            },
-            Err(_) => None,
-        };
+    let scp_query: Option<crate::dsregcmd::DsregcmdScpQueryResult> = match read(ARTIFACT_SCP_QUERY)
+    {
+        Some(json) => match serde_json::from_str(&json) {
+            Ok(query) => Some(query),
+            Err(error) => {
+                log::warn!(
+                    "event=dsregcmd_scp_query_parse_failed path={} error={}",
+                    ARTIFACT_SCP_QUERY,
+                    error
+                );
+                None
+            }
+        },
+        None => None,
+    };
 
     if connectivity_tests.is_empty() && scp_query.is_none() {
         return None;
@@ -272,10 +271,7 @@ fn load_active_evidence_from_bundle(
 fn load_event_log_from_bundle(
     bundle_path: &Path,
 ) -> Option<crate::intune::apps::windows::ime::models::EventLogAnalysis> {
-    let path = bundle_path
-        .join("evidence")
-        .join("event-logs")
-        .join("dsregcmd-events.json");
+    let path = bundle_file(bundle_path, ARTIFACT_EVENT_LOGS)?;
     match std::fs::read_to_string(&path) {
         Ok(json) => match serde_json::from_str(&json) {
             Ok(analysis) => Some(analysis),
@@ -295,10 +291,7 @@ fn load_event_log_from_bundle(
 fn load_scheduled_task_evidence_from_bundle(
     bundle_path: &Path,
 ) -> Option<crate::dsregcmd::DsregcmdScheduledTaskEvidence> {
-    let path = bundle_path
-        .join("evidence")
-        .join("scheduled-tasks")
-        .join("enterprise-mgmt-tasks.json");
+    let path = bundle_file(bundle_path, ARTIFACT_SCHEDULED_TASKS)?;
     match std::fs::read_to_string(&path) {
         Ok(json) => match serde_json::from_str(&json) {
             Ok(evidence) => Some(evidence),
@@ -562,48 +555,16 @@ const ARTIFACT_SCHEDULED_TASKS: &str = "evidence/scheduled-tasks/enterprise-mgmt
 /// recorded in the pull request rather than implied away here.
 #[cfg(target_os = "windows")]
 fn stage_live_capture_bundle(stdout: &str) -> Result<LiveCaptureBundle, crate::error::AppError> {
-    let bundle_path = create_capture_bundle_root()?;
-    let evidence_command_output = bundle_path.join("evidence").join("command-output");
-    let evidence_registry = bundle_path.join("evidence").join("registry");
-    fs::create_dir_all(&evidence_command_output).map_err(|error| {
-        crate::error::AppError::Internal(format!(
-            "Failed to create the live capture command-output folder '{}': {}",
-            evidence_command_output.display(),
-            error
-        ))
-    })?;
-    fs::create_dir_all(&evidence_registry).map_err(|error| {
-        crate::error::AppError::Internal(format!(
-            "Failed to create the live capture registry folder '{}': {}",
-            evidence_registry.display(),
-            error
-        ))
-    })?;
+    stage_reserved_capture_bundle(create_capture_bundle_root()?, stdout, collect_live_evidence)
+}
 
-    let evidence_file_path = evidence_command_output.join("dsregcmd-status.txt");
-    fs::write(&evidence_file_path, stdout).map_err(|error| {
-        crate::error::AppError::Internal(format!(
-            "Failed to write the live dsregcmd capture to '{}': {}",
-            evidence_file_path.display(),
-            error
-        ))
-    })?;
-
-    let manifest_path = bundle_path.join("manifest.json");
-    fs::write(
-        &manifest_path,
-        "{\n  \"manifestPath\": \"manifest.json\",\n  \"source\": \"live-dsregcmd-capture\"\n}\n",
-    )
-    .map_err(|error| {
-        crate::error::AppError::Internal(format!(
-            "Failed to write the live capture manifest '{}': {}",
-            manifest_path.display(),
-            error
-        ))
-    })?;
-
+#[cfg(windows)]
+fn collect_live_evidence(
+    bundle_path: &Path,
+    evidence_registry: &Path,
+) -> Result<(), crate::error::AppError> {
     simulate_bundle_io_delay("capture-registry-export");
-    export_live_registry_evidence(&evidence_registry)?;
+    export_live_registry_evidence(evidence_registry)?;
 
     // Phase 3: Active diagnostics (connectivity + SCP)
     let evidence_connectivity = bundle_path.join("evidence").join("connectivity");
@@ -642,12 +603,69 @@ fn stage_live_capture_bundle(stdout: &str) -> Result<LiveCaptureBundle, crate::e
     // Phase 5: Scheduled task evidence (EnterpriseMgmt GUIDs), written only for
     // an assessable capture.
     simulate_bundle_io_delay("capture-scheduled-task-evidence");
-    write_scheduled_task_evidence(&bundle_path, collect_enterprise_mgmt_task_guids().as_ref())?;
+    write_scheduled_task_evidence(bundle_path, collect_enterprise_mgmt_task_guids().as_ref())?;
+    Ok(())
+}
 
+#[cfg(windows)]
+fn stage_reserved_capture_bundle(
+    bundle_path: PathBuf,
+    stdout: &str,
+    collect: impl FnOnce(&Path, &Path) -> Result<(), crate::error::AppError>,
+) -> Result<LiveCaptureBundle, crate::error::AppError> {
+    // Only the fresh directory exclusively reserved for this capture is ours to clean up.
+    let evidence_file_path = populate_capture(&bundle_path, stdout, collect).inspect_err(|_| {
+        if let Err(error) = fs::remove_dir_all(&bundle_path) {
+            log::warn!("event=dsregcmd_incomplete_capture_cleanup_failed error={error}");
+        }
+    })?;
     Ok(LiveCaptureBundle {
         bundle_path,
         evidence_file_path,
     })
+}
+
+#[cfg(windows)]
+fn populate_capture(
+    bundle_path: &Path,
+    stdout: &str,
+    collect: impl FnOnce(&Path, &Path) -> Result<(), crate::error::AppError>,
+) -> Result<PathBuf, crate::error::AppError> {
+    let evidence_command_output = bundle_path.join("evidence").join("command-output");
+    let evidence_registry = bundle_path.join("evidence").join("registry");
+    fs::create_dir_all(&evidence_command_output).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to create the live capture command-output folder '{}': {}",
+            evidence_command_output.display(),
+            error
+        ))
+    })?;
+    fs::create_dir_all(&evidence_registry).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to create the live capture registry folder '{}': {}",
+            evidence_registry.display(),
+            error
+        ))
+    })?;
+
+    let evidence_file_path = evidence_command_output.join("dsregcmd-status.txt");
+    fs::write(&evidence_file_path, stdout).map_err(|error| {
+        crate::error::AppError::Internal(format!(
+            "Failed to write the live dsregcmd capture to '{}': {}",
+            evidence_file_path.display(),
+            error
+        ))
+    })?;
+    collect(bundle_path, &evidence_registry)?;
+
+    // The resolver uses manifest presence as its completion signal. Publish it atomically.
+    let pending = bundle_path.join("manifest.pending");
+    fs::write(
+        &pending,
+        "{\n  \"manifestPath\": \"manifest.json\",\n  \"source\": \"live-dsregcmd-capture\"\n}\n",
+    )?;
+    fs::rename(pending, bundle_path.join(MANIFEST_FILE))?;
+    Ok(evidence_file_path)
 }
 
 /// Serialize and write one evidence value, propagating either failure so an
@@ -771,20 +789,6 @@ fn resolve_canonical_bundle_root_from_folder_path(folder_path: &Path) -> Option<
 }
 
 #[cfg(target_os = "windows")]
-fn plain_bundle_entry(path: &Path) -> Result<bool, crate::error::AppError> {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        _ => Err(crate::error::AppError::InvalidInput(format!(
-            "Cannot verify an unredirected dsregcmd bundle path '{}'.",
-            path.display()
-        ))),
-    }
-}
-
-#[cfg(target_os = "windows")]
 fn path_ends_with_directory(path: &Path, directory_name: &str) -> bool {
     path.file_name()
         .and_then(|value| value.to_str())
@@ -892,19 +896,23 @@ fn settle_registry_export(
     }
 }
 
-/// Observe registered tasks in the immediate GUID folders under EnterpriseMgmt.
-/// The inbox Task Scheduler provider reports tasks visible within this scope.
-#[cfg(target_os = "windows")]
-fn collect_enterprise_mgmt_task_guids() -> Option<crate::dsregcmd::DsregcmdScheduledTaskEvidence> {
-    const QUERY: &str = r#"
+#[cfg(windows)]
+const ENTERPRISE_MGMT_QUERY: &str = r#"
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = "$PSHOME\Modules"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$paths = @(ScheduledTasks\Get-ScheduledTask -TaskPath '\Microsoft\Windows\EnterpriseMgmt\*' |
+# A wildcard TaskPath with no match can throw. Filter a completed enumeration
+# so a provider error still fails the query and zero matches serialize as [].
+$paths = @(ScheduledTasks\Get-ScheduledTask |
+    Microsoft.PowerShell.Core\Where-Object { $_.TaskPath -like '\Microsoft\Windows\EnterpriseMgmt\*' } |
     Microsoft.PowerShell.Utility\Select-Object -ExpandProperty TaskPath -Unique)
 Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $paths -Compress
 "#;
 
+/// Observe registered tasks in the immediate GUID folders under EnterpriseMgmt.
+/// The inbox Task Scheduler provider reports tasks visible within this scope.
+#[cfg(target_os = "windows")]
+fn collect_enterprise_mgmt_task_guids() -> Option<crate::dsregcmd::DsregcmdScheduledTaskEvidence> {
     let powershell = match resolve_system32_binary(r"WindowsPowerShell\v1.0\powershell.exe") {
         Ok(path) => path,
         Err(error) => {
@@ -920,7 +928,7 @@ Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $paths -Compress
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                QUERY,
+                ENTERPRISE_MGMT_QUERY,
             ])
             .output(),
     )
@@ -1425,6 +1433,54 @@ extern "system" {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn failed_capture_is_never_selectable_as_a_bundle() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = super::reserve_capture_bundle_root(parent.path().join("capture")).unwrap();
+        let mut selectable = None;
+        let result = super::stage_reserved_capture_bundle(
+            root.clone(),
+            DSREGCMD_SAMPLE,
+            |bundle, registry| {
+                let output = registry.join("enrollments.reg");
+                std::fs::create_dir(&output).unwrap();
+                let error = super::settle_registry_export(
+                    r"HKLM\SOFTWARE\Microsoft\Enrollments",
+                    &output,
+                    reg_output(1),
+                )
+                .expect_err("a directory blocks partial export removal");
+                selectable = Some(super::resolve_folder_bundle_evidence(bundle).is_ok());
+                Err(error.into())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(selectable, Some(false));
+        assert!(super::resolve_folder_bundle_evidence(&root).is_err());
+        assert!(
+            !root.exists(),
+            "the reserved capture root should be cleaned up"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn completed_capture_becomes_selectable_only_after_collection() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = super::reserve_capture_bundle_root(parent.path().join("capture")).unwrap();
+        let result =
+            super::stage_reserved_capture_bundle(root.clone(), DSREGCMD_SAMPLE, |bundle, _| {
+                assert!(super::resolve_folder_bundle_evidence(bundle).is_err());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            super::resolve_folder_bundle_evidence(&root).unwrap(),
+            (root, result.evidence_file_path)
+        );
+    }
+
     #[test]
     fn an_existing_capture_root_cannot_be_reserved_again() {
         let directory = tempfile::tempdir().expect("temp dir");
@@ -1893,6 +1949,32 @@ mod tests {
                 "11111111-2222-3333-4444-555555555555",
                 "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb",
             ],
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn task_query_distinguishes_empty_scope_from_provider_failure_without_reading_live_tasks() {
+        let exe = super::resolve_system32_binary(r"WindowsPowerShell\v1.0\powershell.exe").unwrap();
+        let query = super::ENTERPRISE_MGMT_QUERY
+            .replace(r"ScheduledTasks\Get-ScheduledTask", "Read-FixtureTasks");
+        assert!(!query.to_ascii_lowercase().contains("get-scheduledtask"));
+        let run = |body: &str| {
+            let script = format!("function Read-FixtureTasks {{ param($TaskPath) if ($TaskPath) {{ throw 'no match' }} {body} }}\n{query}");
+            super::classify_enterprise_mgmt_tasks(
+                crate::process_util::hidden_command(&exe)
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                    .output(),
+            )
+        };
+        let empty = run(r"[pscustomobject]@{TaskPath='\Microsoft\Windows\Other\'}")
+            .expect("completed provider enumeration must allow zero matching tasks");
+        assert!(empty.enterprise_mgmt_guids.is_empty());
+        assert!(run("throw 'unavailable'").is_none());
+        let observed = run(r"[pscustomobject]@{TaskPath='\Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB\'}").unwrap();
+        assert_eq!(
+            observed.enterprise_mgmt_guids,
+            ["aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb"]
         );
     }
 

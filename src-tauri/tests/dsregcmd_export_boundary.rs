@@ -203,6 +203,114 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
     }
 }
 
+fn enrollment_export(
+    body: &str,
+) -> Option<cmtraceopen_parser::dsregcmd::DsregcmdEnrollmentEvidence> {
+    let bundle = tempfile::tempdir().unwrap();
+    let registry = bundle.path().join("evidence").join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let export =
+        format!("Windows Registry Editor Version 5.00\r\n\r\n[{ENROLLMENTS}]\r\n\r\n{body}");
+    std::fs::write(registry.join("enrollments.reg"), export).unwrap();
+    app_lib::dsregcmd::registry::load_enrollment_evidence(bundle.path())
+}
+
+const ENROLLMENTS: &str = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments";
+
+#[test]
+fn enrollment_export_rejects_malformed_guid_headers_without_losing_empty_root() {
+    for child in ["", r"\Status", r"\Context", r"\Ownership", r"Backup\{1234}"] {
+        let body = format!("[{ENROLLMENTS}{child}]");
+        assert_eq!(enrollment_export(&body).unwrap().enrollment_count, 0);
+    }
+    for child in [
+        format!("{{{DEVICE_ID}"),
+        format!("{DEVICE_ID}}}"),
+        DEVICE_ID[..DEVICE_ID.len() - 1].to_string(),
+        "{1234}".to_string(),
+    ] {
+        let key = format!(r"[{ENROLLMENTS}\{child}]");
+        assert_eq!(enrollment_export(&key), None, "{key}");
+        let mixed = format!("[{ENROLLMENTS}\\{DEVICE_ID}]\r\n{key}");
+        assert_eq!(enrollment_export(&mixed), None, "{mixed}");
+    }
+}
+
+#[test]
+fn enrollment_export_malformed_duplicate_clears_only_the_affected_identifier() {
+    let key = format!(r"[{ENROLLMENTS}\{DEVICE_ID}]");
+    let known = format!(
+        "{key}\r\n\"EnrollmentState\"=dword:00000001\r\n\"UPN\"=\"{UPN}\"\r\n\"ProviderID\"=\"MS DM Server\"\r\n"
+    );
+    for (name, upn, provider) in [
+        ("UPN", None, Some("MS DM Server")),
+        ("ProviderID", Some(UPN), None),
+    ] {
+        let cut = format!("{key}\r\n\"{name}\"\r\n");
+        for body in [format!("{known}{cut}"), format!("{cut}{known}")] {
+            let evidence = enrollment_export(&body).unwrap();
+            assert_eq!(evidence.enrollment_count, 1);
+            let entry = &evidence.enrollments[0];
+            assert_eq!(entry.enrollment_state, Some(1));
+            assert_eq!(entry.upn.as_deref(), upn, "{name}");
+            assert_eq!(entry.provider_id.as_deref(), provider, "{name}");
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn redirected_evidence_cannot_establish_a_negative_enrollment() {
+    for directory in ["evidence", "evidence/registry", "evidence/scheduled-tasks"] {
+        let bundle = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let root = bundle.path();
+        let registry = root.join("evidence/registry");
+        let tasks = root.join("evidence/scheduled-tasks");
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(
+            registry.join("enrollments.reg"),
+            format!("[{ENROLLMENTS}]\r\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            tasks.join("enterprise-mgmt-tasks.json"),
+            r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
+        )
+        .unwrap();
+        let analyze = || {
+            tauri::async_runtime::block_on(analyze_dsregcmd(
+                STATUS_CAPTURE.to_owned(),
+                Some(root.to_string_lossy().into_owned()),
+            ))
+            .unwrap()
+        };
+        assert_eq!(analyze().derived.mdm_enrolled, Some(false));
+        let link: std::path::PathBuf = root.join(directory).components().collect();
+        let target = other.path().join("foreign");
+        std::fs::rename(&link, &target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let result = analyze();
+        assert_eq!(result.derived.mdm_enrolled, None, "{directory}");
+        assert_eq!(result.derived.confirmed_enrollment_count, None);
+        assert!(!result
+            .diagnostics
+            .iter()
+            .any(|d| d.id == "enrollment-missing-on-joined"));
+    }
+}
+
 #[test]
 fn the_ipc_analysis_still_carries_the_diagnosis() {
     let published = ipc_json();

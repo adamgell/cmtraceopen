@@ -11,7 +11,6 @@ use crate::dsregcmd::models::{
     DsregcmdWhfbPolicyEvidence,
 };
 
-const REGISTRY_FOLDER: [&str; 2] = ["evidence", "registry"];
 const POLICYMANAGER_CURRENT_FILE: &str = "policymanager-device.reg";
 const POLICYMANAGER_PROVIDERS_FILE: &str = "policymanager-providers.reg";
 const HKCU_POLICIES_FILE: &str = "hkcu-policies.reg";
@@ -68,26 +67,17 @@ pub fn inspect_registry_snapshot_file(path: &Path) -> Option<RegistrySnapshotSum
 pub fn load_whfb_policy_evidence(bundle_path: &Path) -> DsregcmdWhfbPolicyEvidence {
     let mut evidence = DsregcmdWhfbPolicyEvidence::default();
 
-    let current_path = registry_file_path(bundle_path, POLICYMANAGER_CURRENT_FILE);
-    let provider_path = registry_file_path(bundle_path, POLICYMANAGER_PROVIDERS_FILE);
-    let hkcu_policies_path = registry_file_path(bundle_path, HKCU_POLICIES_FILE);
-    let hklm_policies_path = registry_file_path(bundle_path, HKLM_POLICIES_FILE);
-    let hkcu_microsoft_policies_path =
-        registry_file_path(bundle_path, HKCU_MICROSOFT_POLICIES_FILE);
-    let hklm_microsoft_policies_path =
-        registry_file_path(bundle_path, HKLM_MICROSOFT_POLICIES_FILE);
-
-    let current_registry = load_registry_map_or_empty(&current_path, &mut evidence.artifact_paths);
-    let provider_registry =
-        load_registry_map_or_empty(&provider_path, &mut evidence.artifact_paths);
-    let hkcu_policy_registry =
-        load_registry_map_or_empty(&hkcu_policies_path, &mut evidence.artifact_paths);
-    let hklm_policy_registry =
-        load_registry_map_or_empty(&hklm_policies_path, &mut evidence.artifact_paths);
-    let hkcu_microsoft_policy_registry =
-        load_registry_map_or_empty(&hkcu_microsoft_policies_path, &mut evidence.artifact_paths);
-    let hklm_microsoft_policy_registry =
-        load_registry_map_or_empty(&hklm_microsoft_policies_path, &mut evidence.artifact_paths);
+    let mut load = |name| {
+        registry_file_path(bundle_path, name)
+            .map(|path| load_registry_map_or_empty(&path, &mut evidence.artifact_paths))
+            .unwrap_or_default()
+    };
+    let current_registry = load(POLICYMANAGER_CURRENT_FILE);
+    let provider_registry = load(POLICYMANAGER_PROVIDERS_FILE);
+    let hkcu_policy_registry = load(HKCU_POLICIES_FILE);
+    let hklm_policy_registry = load(HKLM_POLICIES_FILE);
+    let hkcu_microsoft_policy_registry = load(HKCU_MICROSOFT_POLICIES_FILE);
+    let hklm_microsoft_policy_registry = load(HKLM_MICROSOFT_POLICIES_FILE);
 
     evidence.policy_enabled = build_policy_value(
         current_policy_value(&current_registry, "UsePassportForWork"),
@@ -186,7 +176,7 @@ pub fn load_whfb_policy_evidence(bundle_path: &Path) -> DsregcmdWhfbPolicyEviden
 }
 
 pub fn load_os_version_evidence(bundle_path: &Path) -> Option<DsregcmdOsVersionEvidence> {
-    let path = registry_file_path(bundle_path, OS_VERSION_FILE);
+    let path = registry_file_path(bundle_path, OS_VERSION_FILE)?;
     let registry = load_registry_map(&path)?;
 
     let mut evidence = DsregcmdOsVersionEvidence::default();
@@ -208,7 +198,7 @@ pub fn load_os_version_evidence(bundle_path: &Path) -> Option<DsregcmdOsVersionE
 }
 
 pub fn load_proxy_evidence(bundle_path: &Path) -> Option<DsregcmdProxyEvidence> {
-    let ie_path = registry_file_path(bundle_path, PROXY_INTERNET_SETTINGS_FILE);
+    let ie_path = registry_file_path(bundle_path, PROXY_INTERNET_SETTINGS_FILE)?;
 
     let ie_registry = load_registry_map(&ie_path)?;
 
@@ -255,7 +245,7 @@ pub fn load_proxy_evidence(bundle_path: &Path) -> Option<DsregcmdProxyEvidence> 
 /// still counts. Over-counting only makes the negative rarer; an undercount
 /// would read as "no enrollment" by mistake (#883).
 pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollmentEvidence> {
-    let path = registry_file_path(bundle_path, ENROLLMENTS_FILE);
+    let path = registry_file_path(bundle_path, ENROLLMENTS_FILE)?;
     let content = read_registry_export(&path)?;
     if !reg_key_headers(&content)
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
@@ -274,6 +264,16 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             let canonical = guid.to_ascii_lowercase();
             if seen.insert(canonical.clone()) {
                 guids.push((canonical, segment));
+            }
+        } else if let Some(child) = enrollment_child_key(key_path) {
+            // Context, Ownership and Status are ordinary metadata. A broken GUID
+            // could hide an enrollment, so it cannot support an empty result.
+            let segment = child.split('\\').next().unwrap_or_default();
+            if segment.contains(['{', '}'])
+                || (segment.contains('-')
+                    && segment.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()))
+            {
+                return None;
             }
         }
     }
@@ -302,19 +302,18 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 .and_then(registry_dword);
             record_vote(&mut fields.state, state);
         } else if name.eq_ignore_ascii_case("UPN") || name.eq_ignore_ascii_case("ProviderID") {
-            let Some(value) = value.and_then(parse_registry_value) else {
-                continue;
-            };
-            let text = match value {
-                RegistryValue::String(text) => text,
-                RegistryValue::Dword(number) => number.to_string(),
-            };
+            let text = value
+                .and_then(parse_registry_value)
+                .map(|value| match value {
+                    RegistryValue::String(text) => text,
+                    RegistryValue::Dword(number) => number.to_string(),
+                });
             let field = if name.eq_ignore_ascii_case("UPN") {
                 &mut fields.upn
             } else {
                 &mut fields.provider_id
             };
-            record_vote(field, Some(text));
+            record_vote(field, text);
         }
     }
 
@@ -437,13 +436,8 @@ fn annotate_missing_policy_evidence(evidence: &mut DsregcmdWhfbPolicyEvidence) {
     }
 }
 
-fn registry_file_path(bundle_path: &Path, file_name: &str) -> PathBuf {
-    REGISTRY_FOLDER
-        .iter()
-        .fold(bundle_path.to_path_buf(), |path, segment| {
-            path.join(segment)
-        })
-        .join(file_name)
+fn registry_file_path(bundle_path: &Path, file_name: &str) -> Option<PathBuf> {
+    super::bundle_file(bundle_path, &format!("evidence/registry/{file_name}"))
 }
 
 /// Read and parse one `.reg` export.
@@ -1154,18 +1148,9 @@ mod tests {
     }
 
     #[test]
-    fn enrollments_export_malformed_or_outside_keys_are_not_enrollments() {
+    fn enrollments_export_outside_keys_are_not_enrollments() {
         let evidence = collected(&export_with_root(
-            r#"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\{1234}]
-"EnrollmentState"=dword:00000001
-
-[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\AAAAAAAA-1111-2222-3333-BBBBBBBBBBB]
-"EnrollmentState"=dword:00000001
-
-[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\{AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB]
-"EnrollmentState"=dword:00000001
-
-[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\EnrollmentsBackup\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB]
+            r#"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\EnrollmentsBackup\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB]
 "EnrollmentState"=dword:00000001
 
 [HKEY_CURRENT_USER\SOFTWARE\Microsoft\Enrollments\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB]

@@ -441,6 +441,32 @@ fn published_tasks_reject_a_string_query_status_without_echoing_it() {
 }
 
 #[test]
+fn direct_enrollment_reduction_distinguishes_unassessable_tasks_from_observed_empty() {
+    use cmtraceopen_parser::dsregcmd::{
+        extended::apply_enrollment_cross_reference, DsregcmdAnalysisResult,
+        DsregcmdScheduledTaskEvidence,
+    };
+
+    let invalid = DsregcmdScheduledTaskEvidence {
+        enterprise_mgmt_guids: vec!["Schedule #1".into()],
+    };
+    for (tasks, enrolled, count) in [
+        (None, None, None),
+        (Some(Default::default()), Some(false), Some(0)),
+        (Some(invalid), None, None),
+    ] {
+        let mut result = DsregcmdAnalysisResult {
+            enrollment_evidence: Some(Default::default()),
+            scheduled_task_evidence: tasks,
+            ..Default::default()
+        };
+        apply_enrollment_cross_reference(&mut result);
+        assert_eq!(result.derived.mdm_enrolled, enrolled);
+        assert_eq!(result.derived.confirmed_enrollment_count, count);
+    }
+}
+
+#[test]
 fn published_tasks_distinguish_invalid_input_from_an_empty_query() {
     use cmtraceopen_parser::dsregcmd::{DsregcmdEnrollmentEvidence, DsregcmdScheduledTaskEvidence};
 

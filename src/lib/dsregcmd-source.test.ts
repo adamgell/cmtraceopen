@@ -94,7 +94,8 @@ it.each(["resolves", "rejects"])(
         derived: { mdmEnrolled: null, confirmedEnrollmentCount: null },
       },
     });
-    expect(getMdmState(state.result!).kind).toBe("urls-present");
+    if (!state.result) throw new Error("Expected the selected file analysis");
+    expect(getMdmState(state.result).kind).toBe("urls-present");
   },
 );
 
@@ -117,7 +118,8 @@ it("reports a superseded workspace open so it cannot be recorded as Recent", asy
     started.resolve(undefined);
     return late.promise;
   });
-  const open = dsregcmdWorkspace.onOpenSource!({ kind: "file", path: "C:\\old.txt" }, "test");
+  if (!dsregcmdWorkspace.onOpenSource) throw new Error("Expected a source handler");
+  const open = dsregcmdWorkspace.onOpenSource({ kind: "file", path: "C:\\old.txt" }, "test");
   await started.promise;
   await analyzeDsregcmdText("DomainJoined : NO");
   late.resolve(analysisResult());

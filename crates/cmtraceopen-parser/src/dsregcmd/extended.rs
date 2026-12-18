@@ -42,6 +42,9 @@ fn confirmed_enrollment_guids(result: &DsregcmdAnalysisResult) -> Option<HashSet
         .iter()
         .filter_map(|guid| enrollment_guid_key(guid))
         .collect();
+    if task_guids.is_empty() && !tasks.enterprise_mgmt_guids.is_empty() {
+        return None;
+    }
     let mut states = HashMap::<String, bool>::new();
     for entry in &enrollment.enrollments {
         let (Some(guid), Some(state)) = (
