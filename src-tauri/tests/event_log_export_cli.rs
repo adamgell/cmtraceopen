@@ -114,6 +114,42 @@ fn binary_exports_stdout_and_reports_coverage_to_stderr() {
 }
 
 #[test]
+fn binary_redacts_assignment_suffixes_after_closing_quotes() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let input = concat!(
+        "CredentialCustom=\"[account:0123456789abcdef]\"fixture-tail; EventID=4624\n",
+        "CredentialCustom='[sensitive:SensitiveXmlValue]'fixture-tail, EventID=4624\n",
+        "CredentialCustom=\"fixture-value\"fixture-tail EventID=4624\n",
+        "CredentialCustom=\"[sensitive:SensitiveXmlValue]\"[account:0123456789abcdef]fixture-tail; EventID=4624\n",
+        "CredentialCustom=\"[sensitive:SensitiveXmlValue]\"[account:0123456789abcdef]; EventID=4624\n",
+        "CredentialCustom=\"[sensitive:SensitiveXmlValue]\"fixture-before[account:0123456789abcdef]fixture-after; EventID=4624",
+    );
+    let manifest = manifest(&directory, "<Event />", input);
+    let output = Command::new(env!("CARGO_BIN_EXE_event-log-export"))
+        .args([
+            "--manifest",
+            manifest.to_str().expect("manifest path"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run event-log-export");
+    assert!(output.status.success(), "{output:?}");
+    let records: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON export");
+    assert_eq!(
+        records[0]["message"].as_str(),
+        Some(concat!(
+            "CredentialCustom=\"[account:0123456789abcdef][sensitive:SensitiveXmlValue]\"; EventID=4624\n",
+            "CredentialCustom='[sensitive:SensitiveXmlValue]', EventID=4624\n",
+            "CredentialCustom=\"[sensitive:SensitiveXmlValue]\" EventID=4624\n",
+            "CredentialCustom=\"[sensitive:SensitiveXmlValue]\"[account:0123456789abcdef]; EventID=4624\n",
+            "CredentialCustom=\"[sensitive:SensitiveXmlValue]\"[account:0123456789abcdef]; EventID=4624\n",
+            "CredentialCustom=\"[sensitive:SensitiveXmlValue]\"; EventID=4624",
+        ))
+    );
+}
+
+#[test]
 fn binary_exports_to_a_file_without_mixing_bytes_into_stdout() {
     let directory = tempfile::tempdir().expect("temp directory");
     let manifest = manifest(&directory, "<Event />", "safe");

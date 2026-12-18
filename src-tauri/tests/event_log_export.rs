@@ -1,0 +1,248 @@
+#![cfg(feature = "event-log")]
+
+use app_lib::event_log::{
+    export::{export_records, ExportFormat},
+    models::EvtxRecord,
+    rendered::build_event_data_summary,
+};
+use serde_json::json;
+
+fn record(message: &str) -> EvtxRecord {
+    serde_json::from_value(json!({
+        "id": 1,
+        "eventRecordId": 42,
+        "timestamp": "2026-08-09T12:00:00Z",
+        "timestampEpoch": 0,
+        "provider": "Provider",
+        "channel": "Application",
+        "eventId": 326,
+        "level": "Error",
+        "computer": "TESTHOST-01",
+        "message": message,
+        "sourceLabel": "events.evtx"
+    }))
+    .unwrap()
+}
+
+#[test]
+fn structured_account_name_in_native_fallback_does_not_contradict_mdm_success() {
+    for account in ["0x80070490", "failed"] {
+        check_native_fallback_identity("Success", "Account Name", account);
+    }
+}
+
+#[test]
+fn native_fallback_parent_activity_with_nonbreaking_space_is_not_an_error() {
+    check_native_fallback_identity("Success", "ParentActivityId", "\u{a0}flag=0x80070490");
+}
+
+#[test]
+fn native_fallback_workstation_does_not_contradict_mdm_success() {
+    check_native_fallback_identity("Success", "Workstation Name", "0x80070490");
+}
+
+#[test]
+fn native_fallback_network_address_is_hidden_on_mdm_failure() {
+    check_native_fallback_identity("Failed", "Source Network Address", "192.0.2.15");
+}
+
+fn check_native_fallback_identity(status: &str, name: &str, value: &str) {
+    use app_lib::event_log::models::EvtxField;
+    use cmtraceopen_parser::diagnosis::{adapt_event_entry_with_data, FindingClass};
+    use cmtraceopen_parser::intune::apps::windows::ime::models::{
+        EventLogChannel, EventLogEntry, EventLogSeverity,
+    };
+
+    use cmtraceopen_parser::diagnosis::{redacted_display_projection, summarize_cross_source};
+    let mut fields = [
+        EvtxField {
+            name: "Status".into(),
+            value: status.into(),
+        },
+        EvtxField {
+            name: name.into(),
+            value: value.into(),
+        },
+    ];
+    for _ in 0..2 {
+        let message = build_event_data_summary(&fields);
+        let entry = EventLogEntry {
+            id: 12,
+            channel: EventLogChannel::DeviceManagementOperational,
+            channel_display: "Microsoft-Windows-DeviceManagement/Operational".into(),
+            provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider".into(),
+            event_id: 75,
+            severity: EventLogSeverity::Information,
+            timestamp: "2026-08-18T12:00:00Z".into(),
+            computer: Some("WIN-TEST".into()),
+            message: message.clone(),
+            correlation_activity_id: None,
+            source_file: "MDM.evtx".into(),
+        };
+        let data = fields.each_ref().map(|f| format!("{}={}", f.name, f.value));
+        let event = adapt_event_entry_with_data(entry, &data);
+        assert!(
+            event.error_tokens.is_empty(),
+            "{message} {:?}",
+            event.error_tokens
+        );
+        if status == "Failed" {
+            assert!(event
+                .findings
+                .iter()
+                .any(|finding| finding.class == FindingClass::ConfirmedFailure));
+            let summary = redacted_display_projection(summarize_cross_source(
+                vec![event],
+                Vec::new(),
+                Vec::new(),
+            ));
+            let wire = serde_json::to_string(&summary).unwrap();
+            assert!(!wire.contains(value), "{message} {wire}");
+        } else {
+            assert!(
+                event.findings.iter().all(|finding| !matches!(
+                    finding.class,
+                    FindingClass::ContradictoryEvidence | FindingClass::ConfirmedFailure
+                )),
+                "{message}"
+            );
+        }
+        fields.reverse();
+    }
+}
+
+#[test]
+fn native_fallback_keeps_the_complete_upn_token_before_status() {
+    let prefix = "x".repeat(70);
+    let upn = "fixture-user@example.invalid";
+    let mut event = record("");
+    event.event_data = serde_json::from_value(json!([
+        {"name": "Message", "value": format!("{prefix} {upn}")},
+        {"name": "Status", "value": "0x80070005"}
+    ]))
+    .unwrap();
+    event.message = build_event_data_summary(&event.event_data);
+    let json = export_records(&[event], ExportFormat::Json).unwrap();
+    let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+    let row = &rows[0];
+    let token = row.event_data[0].value.rsplit_once(' ').unwrap().1;
+    assert!(token.starts_with("[upn:") && token.ends_with(']'));
+    assert!(!json.contains(upn));
+    assert!(row.message.ends_with("; Status: 0x80070005"));
+    assert!(row.message.contains(token), "{}", row.message);
+    assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+}
+
+#[test]
+fn nested_security_labels_are_masked_in_fields_and_fallback_descriptions() {
+    let text = "Account Name: fixture-account\r\nWorkstation Name: fixture-workstation";
+    let mut provider = record(text);
+    provider.event_data = serde_json::from_value(json!([
+        {"name": "Message", "value": text},
+        {"name": "Status", "value": "0x80070005"}
+    ]))
+    .unwrap();
+    provider.mapped = serde_json::from_value(json!([
+        {"property": "PayloadData1", "text": text, "complete": true}
+    ]))
+    .unwrap();
+    provider.raw_xml = format!(r#"<Event><Data Name="Message"><![CDATA[{text}]]></Data></Event>"#);
+    let mut fallback = provider.clone();
+    fallback.message = build_event_data_summary(&fallback.event_data);
+    let json = export_records(&[provider, fallback], ExportFormat::Json).unwrap();
+    let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+    let expected = &rows[0].message;
+    assert!(expected.contains("[account:") && expected.contains("[host:"));
+    for row in &rows {
+        assert_eq!(&row.event_data[0].value, expected);
+        assert_eq!(&row.mapped[0].text, expected);
+    }
+    assert!(rows[1].message.contains("[account:"));
+    assert!(rows[1].message.ends_with("; Status: 0x80070005"));
+    assert!(!json.contains("fixture-account"));
+    assert!(!json.contains("fixture-workstation"));
+    assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+}
+
+#[test]
+fn xml_account_boundaries_hide_the_account_and_keep_the_adjacent_error_code() {
+    let error = r#"<Data Name="ErrorCode">0x80070005</Data>"#;
+    for field in [
+        r#"<Data Name="Message">Account Name: <![CDATA[0x80070490]]></Data>"#,
+        r#"<Data Name="Message"><![CDATA[Account Name: ]]>0x80070490</Data>"#,
+        r#"<Data Name="Account Name">0x80070490</Data>"#,
+        r#"<Data Name="Account Name"><![CDATA[0x80070490]]></Data>"#,
+    ] {
+        let mut event = record("MDM enrollment event received");
+        event.raw_xml = format!("<Event><EventData>{field}{error}</EventData></Event>");
+        let xml = export_records(&[event], ExportFormat::RawXml).unwrap();
+        assert!(!xml.contains("0x80070490"), "{field} {xml}");
+        assert!(xml.contains(error), "{field} {xml}");
+    }
+}
+
+#[test]
+fn rendered_account_after_status_stays_private() {
+    let message = "Status: Success; Account Name: fixture-account; Status: untrusted-tail\nErrorCode: 0x80070490";
+    let json = export_records(&[record(message)], ExportFormat::Json).unwrap();
+    assert!(!json.contains("fixture-account"));
+    assert!(!json.contains("untrusted-tail"));
+    assert!(json.contains("0x80070490"));
+}
+
+#[test]
+fn decoded_literal_export_marker_cannot_alias_a_native_marker() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+
+    let native = "SerialNumber=[sensitive:SerialNumber]";
+    let encoded = "&#91;&#x65;xportmarker&#58;0000000000000000&#93;";
+    let raw = format!("{native}\n&quot;Password&quot;:&quot;{encoded}fixture-value&quot;");
+    let mut event = record(&raw);
+    event.raw_xml = format!(
+        "<Event><Message>{}</Message></Event>",
+        raw.replace('&', "&#38;")
+    );
+
+    let json = export_records(&[event], ExportFormat::Json).unwrap();
+    assert!(!json.contains("fixture-value"));
+    let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+    let masked = redact_field_value("sensitive", "fixture-value");
+    let expected = format!(
+        "{native}\n&quot;Password&quot;:&quot;[exportmarker:0000000000000000]{masked}&quot;"
+    );
+    assert_eq!(rows[0].message, expected);
+    assert_eq!(
+        rows[0].raw_xml,
+        format!(
+            "<Event><Message>{}</Message></Event>",
+            expected.replace('&', "&amp;")
+        )
+    );
+    assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+}
+
+#[test]
+fn repeated_exports_keep_identity_tokens_stable_before_prose() {
+    for field in ["ComputerName", "DeviceId", "TenantId"] {
+        let raw = format!("{field}=FIXTURE-C");
+        let first = export_records(&[record(&raw)], ExportFormat::Json).unwrap();
+        let masked: Vec<EvtxRecord> = serde_json::from_str(&first).unwrap();
+        let glued = format!("{}.fragment", masked[0].message);
+        let events = [record(&format!("{raw} event failed")), record(&glued)];
+        let json = export_records(&events, ExportFormat::Json).unwrap();
+        assert!(!json.contains("FIXTURE-C"));
+        assert!(!json.contains(".fragment"));
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        for (index, row) in rows.iter().enumerate() {
+            assert!(
+                row.message.starts_with(&masked[0].message),
+                "{field} row {index} lost the baseline identity token"
+            );
+        }
+        assert_eq!(
+            export_records(&rows, ExportFormat::Json).unwrap(),
+            json,
+            "{field}"
+        );
+    }
+}

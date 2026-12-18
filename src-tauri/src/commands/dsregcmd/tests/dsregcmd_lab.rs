@@ -1,0 +1,462 @@
+//! Uses local captures only. Keep both input files outside the checkout or in its ignored Logs/.
+//! Before setting either path, verify that both captures came from the same device and cover
+//! the same registration failure. Set CMTRACE_DSREGCMD_STATUS_FIXTURE to UTF-8 or BOM-marked
+//! UTF-16 dsregcmd /status text, and CMTRACE_DSREGCMD_EVTX_FIXTURE to the matching .evtx export.
+//! Leaving both variables unset deliberately skips replay. Partial or empty configuration is
+//! inconclusive.
+//!
+//! cargo test --locked -p cmtrace-open -j 2 --lib --no-default-features --features dsregcmd,collector local_bundle_error_code_report -- --nocapture --test-threads=2
+//!
+//! The offline EVTX parser builds messages from EventData or UserData fields. Windows provider
+//! message rendering is outside this replay. The counts describe only the supplied export and
+//! the code forms this parser exposes. Each class counts once per unlinked entry-diagnostic pair
+//! when a labeled number equals one of that diagnostic's codes.
+//! On Windows the temporary bundle lives under the current user's local application data.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::{env, fmt, fs};
+
+use regex::Regex;
+
+use super::super::{analyze_dsregcmd_blocking, ARTIFACT_EVENT_LOGS};
+use super::dsregcmd_test_env_lock;
+use crate::dsregcmd::DsregcmdAnalysisResult;
+use crate::intune::apps::windows::ime::models::{
+    EventLogAnalysisSource, EventLogCorrelationKind, EventLogEntry,
+};
+use crate::intune::evtx_parser::{build_event_log_analysis, parse_evtx_file};
+
+static LAB_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:hresult|(?:(?:client|server|join)[\s_-]*)?",
+        r"(?:error|result|status)(?:[\s_-]*code)?|failed(?:\s+with)?)",
+        r"(?:\s*[:=]\s*|\s+)[(\[]?\s*(0x[0-9a-f]+|[+-]?[0-9]+)",
+    ))
+    .unwrap()
+});
+
+fn hex_value(token: &str) -> Option<u32> {
+    let digits = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))?;
+    if digits.len() <= 8 {
+        u32::from_str_radix(digits, 16).ok()
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CodeForm {
+    Hexadecimal,
+    SignedDecimal,
+    UnsignedDecimal,
+}
+
+fn code_forms(message: &str) -> Vec<(u32, CodeForm)> {
+    LAB_CODE
+        .captures_iter(message)
+        .filter_map(|capture| {
+            let hit = capture.get(1)?;
+            let after = &message[hit.end()..];
+            // Exclude prefixes of longer identifiers, dotted names and fractional numbers.
+            if after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '\\'))
+                || after
+                    .strip_prefix('.')
+                    .and_then(|suffix| suffix.chars().next())
+                    .is_some_and(char::is_alphanumeric)
+            {
+                return None;
+            }
+
+            let token = hit.as_str();
+            if let Some(value) = hex_value(token) {
+                return Some((value, CodeForm::Hexadecimal));
+            }
+            let (value, form) = if token.starts_with('-') {
+                (token.parse::<i32>().ok()? as u32, CodeForm::SignedDecimal)
+            } else {
+                (token.parse::<u32>().ok()?, CodeForm::UnsignedDecimal)
+            };
+            (value & 0x8000_0000 != 0).then_some((value, form))
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct CodeReport {
+    coded_diagnostic_count: usize,
+    severity_entry_count: usize,
+    comparable_entry_count: usize,
+    comparable_pair_count: usize,
+    linked_pair_count: usize,
+    unlinked_forms: [usize; 3],
+}
+
+impl fmt::Display for CodeReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [hexadecimal, signed_decimal, unsigned_decimal] = self.unlinked_forms;
+        write!(
+            f,
+            concat!(
+                "coded diagnostics: {}\n",
+                "critical, error, or warning events: {}\n",
+                "comparable events: {}\n",
+                "comparable entry-diagnostic pairs: {}\n",
+                "linked entry-diagnostic pairs: {}\n",
+                "unlinked hexadecimal pairs: {}\n",
+                "unlinked signed decimal pairs: {}\n",
+                "unlinked unsigned decimal pairs: {}",
+            ),
+            self.coded_diagnostic_count,
+            self.severity_entry_count,
+            self.comparable_entry_count,
+            self.comparable_pair_count,
+            self.linked_pair_count,
+            hexadecimal,
+            signed_decimal,
+            unsigned_decimal,
+        )
+    }
+}
+
+const MISSING_DIAGNOSTICS: &str = "inconclusive: no coded DSRegCmd diagnostics";
+const MISSING_SEVERITY: &str = "inconclusive: no Critical, Error, or Warning events";
+const MISSING_COMPARISON: &str = "inconclusive: no scoped event exposes a diagnostic code";
+
+fn code_report(result: &DsregcmdAnalysisResult) -> Result<CodeReport, &'static str> {
+    let coded: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| {
+            let codes: HashSet<_> = diagnostic
+                .related_error_codes
+                .iter()
+                .filter_map(|code| hex_value(code))
+                .collect();
+            (!codes.is_empty()).then_some((diagnostic.id.as_str(), codes))
+        })
+        .collect();
+    if coded.is_empty() {
+        return Err(MISSING_DIAGNOSTICS);
+    }
+
+    let events = result
+        .event_log_analysis
+        .as_ref()
+        .ok_or("inconclusive: the bundle reader returned no event analysis")?;
+    let linked_pairs: HashSet<_> = events
+        .correlation_links
+        .iter()
+        .filter(|link| link.correlation_kind == EventLogCorrelationKind::ErrorCodeMatch)
+        .filter_map(|link| {
+            Some((
+                link.event_log_entry_id,
+                link.linked_diagnostic_id.as_deref()?,
+            ))
+        })
+        .collect();
+
+    let mut report = CodeReport {
+        coded_diagnostic_count: coded.len(),
+        ..CodeReport::default()
+    };
+    for entry in &events.entries {
+        if !entry.severity.is_error_or_warning() {
+            continue;
+        }
+        report.severity_entry_count += 1;
+        let forms = code_forms(&entry.message);
+        let pairs_before_entry = report.comparable_pair_count;
+        for (diagnostic, codes) in &coded {
+            if linked_pairs.contains(&(entry.id, *diagnostic)) {
+                report.linked_pair_count += 1;
+                report.comparable_pair_count += 1;
+                continue;
+            }
+            let mut pair_forms = [false; 3];
+            for &(value, form) in &forms {
+                if codes.contains(&value) {
+                    pair_forms[form as usize] = true;
+                }
+            }
+            if pair_forms.contains(&true) {
+                report.comparable_pair_count += 1;
+                for (count, present) in report.unlinked_forms.iter_mut().zip(pair_forms) {
+                    *count += usize::from(present);
+                }
+            }
+        }
+        if report.comparable_pair_count > pairs_before_entry {
+            report.comparable_entry_count += 1;
+        }
+    }
+    if report.severity_entry_count == 0 {
+        return Err(MISSING_SEVERITY);
+    }
+    if report.comparable_entry_count == 0 {
+        return Err(MISSING_COMPARISON);
+    }
+    Ok(report)
+}
+
+fn analyze_bundle(
+    status: &str,
+    entries: Vec<EventLogEntry>,
+) -> Result<DsregcmdAnalysisResult, &'static str> {
+    let analysis = build_event_log_analysis(entries, 1, EventLogAnalysisSource::Bundle, None)
+        .ok_or("inconclusive: no usable EVTX records")?;
+    let mut temp = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.permissions(fs::Permissions::from_mode(0o700));
+    }
+    temp.prefix("cmtrace-dsregcmd-lab-");
+    #[cfg(windows)]
+    let bundle = temp.tempdir_in(
+        env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or("the Windows local application data directory is unavailable")?,
+    );
+    #[cfg(not(windows))]
+    let bundle = temp.tempdir();
+    let bundle = bundle.map_err(|_| "could not create the temporary DSRegCmd bundle")?;
+    let result = (|| {
+        let path = bundle.path().join(ARTIFACT_EVENT_LOGS);
+        let parent = path.parent().ok_or("missing bundle evidence directory")?;
+        fs::create_dir_all(parent).map_err(|_| "could not create the event evidence directory")?;
+        let file =
+            fs::File::create(&path).map_err(|_| "could not create the event evidence file")?;
+        serde_json::to_writer(file, &analysis).map_err(|_| "could not write the event evidence")?;
+
+        let bundle_path = bundle.path().to_str().ok_or("unsupported temporary path")?;
+        let _guard = dsregcmd_test_env_lock()
+            .lock()
+            .map_err(|_| "could not lock the DSRegCmd test environment")?;
+        analyze_dsregcmd_blocking(status, Some(bundle_path))
+            .map_err(|_| "DSRegCmd bundle analysis failed")
+    })();
+    bundle
+        .close()
+        .map_err(|_| "could not remove the temporary DSRegCmd bundle")?;
+    result
+}
+
+type CapturePaths = (PathBuf, PathBuf);
+
+fn capture_paths(
+    status: Option<OsString>,
+    evtx: Option<OsString>,
+) -> Result<Option<CapturePaths>, &'static str> {
+    match (status, evtx) {
+        (None, None) => Ok(None),
+        (Some(status), Some(evtx)) if !status.is_empty() && !evtx.is_empty() => {
+            Ok(Some((PathBuf::from(status), PathBuf::from(evtx))))
+        }
+        _ => Err("inconclusive: both capture variables must be set to nonempty paths"),
+    }
+}
+
+#[test]
+fn local_bundle_error_code_report() {
+    let Some((status_path, evtx_path)) = capture_paths(
+        env::var_os("CMTRACE_DSREGCMD_STATUS_FIXTURE"),
+        env::var_os("CMTRACE_DSREGCMD_EVTX_FIXTURE"),
+    )
+    .unwrap_or_else(|reason| panic!("{reason}")) else {
+        eprintln!("SKIP: both DSRegCmd capture variables are unset");
+        return;
+    };
+    // The native offline parser logs paths and underlying parse errors when logging is enabled.
+    assert!(
+        log::max_level() == log::LevelFilter::Off,
+        "the private DSRegCmd bundle test requires application logging to be disabled"
+    );
+    let status_bytes =
+        fs::read(status_path).unwrap_or_else(|_| panic!("could not read the status capture"));
+    let (status, _, malformed) = encoding_rs::UTF_8.decode(&status_bytes);
+    assert!(
+        !malformed,
+        "status capture is not valid UTF-8 or BOM-marked UTF-16"
+    );
+    let entries = parse_evtx_file(&evtx_path, 0)
+        .unwrap_or_else(|_| panic!("could not open or parse the EVTX export"));
+    let result = analyze_bundle(&status, entries).unwrap_or_else(|reason| panic!("{reason}"));
+    let report = code_report(&result).unwrap_or_else(|reason| panic!("{reason}"));
+
+    println!("{report}");
+}
+
+use super::DSREGCMD_SAMPLE;
+use crate::intune::apps::windows::ime::models::{EventLogChannel, EventLogSeverity};
+
+fn synthetic_entry(severity: EventLogSeverity, message: &str) -> EventLogEntry {
+    // Same event shape as bundle_analysis_links_event_log_entries_to_diagnostics_on_load.
+    EventLogEntry {
+        id: 0,
+        channel: EventLogChannel::SystemLog,
+        channel_display: "System".into(),
+        provider: "Synthetic".into(),
+        event_id: 100,
+        severity,
+        timestamp: "2026-01-01T00:00:00.000Z".into(),
+        computer: None,
+        message: message.into(),
+        correlation_activity_id: None,
+        source_file: "System.evtx".into(),
+    }
+}
+
+#[test]
+fn synthetic_bundle_report_classifies_only_code_forms() {
+    use EventLogSeverity::{Critical, Error, Information, Warning};
+
+    let result = analyze_bundle(
+        DSREGCMD_SAMPLE,
+        vec![
+            synthetic_entry(Error, "Join pending, status [0X801C03F2]."),
+            synthetic_entry(Warning, "Join pending, status 2149319666."),
+            synthetic_entry(Error, "Join pending, status [-2145647630]."),
+            synthetic_entry(
+                Error,
+                "Join pending, status 0x80070005; ErrorCode: 2147942405; ErrorCode: 0x5.",
+            ),
+            synthetic_entry(
+                Warning,
+                "Join pending, status 0x801c03f21; x0x801c03f2; 0x801c03f2_ext; \
+                 S-1-5-2149319666; AccountId: 2971234567; ErrorCode: 4294967296; \
+                 RegistrationInstanceKey: 0x89ABCDEF; RegistrationInstanceKey: 2149319666; \
+                 Status: 0x89ABCDEF.example.test; Status: 2149319666.1.",
+            ),
+            synthetic_entry(Information, "Join pending, status 0x80070002."),
+            synthetic_entry(Critical, "Join pending, status 0x80070003."),
+        ],
+    )
+    .expect("analyze synthetic event evidence");
+    let report = code_report(&result).expect("compare synthetic event evidence");
+    let coded_count = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| !diagnostic.related_error_codes.is_empty())
+        .count();
+    assert_eq!(
+        report.to_string(),
+        format!(
+            concat!(
+                "coded diagnostics: {}\n",
+                "critical, error, or warning events: 6\n",
+                "comparable events: 3\n",
+                "comparable entry-diagnostic pairs: 3\n",
+                "linked entry-diagnostic pairs: 1\n",
+                "unlinked hexadecimal pairs: 0\n",
+                "unlinked signed decimal pairs: 1\n",
+                "unlinked unsigned decimal pairs: 1",
+            ),
+            coded_count,
+        )
+    );
+}
+
+#[test]
+fn synthetic_bundle_report_keeps_unlinked_code_for_another_diagnostic() {
+    let result = analyze_bundle(
+        DSREGCMD_SAMPLE,
+        vec![synthetic_entry(
+            EventLogSeverity::Error,
+            "Join pending, status 0x801c03f2; ErrorCode: 2149318689; ErrorCode: 02149318689.",
+        )],
+    )
+    .expect("analyze synthetic event evidence");
+    let report = code_report(&result).expect("compare synthetic event evidence");
+    assert_eq!(report.linked_pair_count, 1);
+    assert_eq!(report.comparable_entry_count, 1);
+    assert_eq!(report.comparable_pair_count, 2);
+    assert_eq!(report.unlinked_forms, [0, 0, 1]);
+}
+
+#[test]
+fn synthetic_bundle_report_excludes_unrelated_numeric_values() {
+    let result = analyze_bundle(
+        DSREGCMD_SAMPLE,
+        vec![
+            synthetic_entry(EventLogSeverity::Error, "Join pending, status 0x801c03f2."),
+            synthetic_entry(
+                EventLogSeverity::Warning,
+                "Join pending, status 0x89ABCDEF; ErrorCode: 2971234567.",
+            ),
+        ],
+    )
+    .expect("analyze synthetic event evidence");
+    let report = code_report(&result).expect("compare synthetic event evidence");
+    assert_eq!(report.comparable_entry_count, 1);
+    assert_eq!(report.comparable_pair_count, 1);
+    assert_eq!(report.unlinked_forms, [0, 0, 0]);
+}
+
+#[test]
+fn synthetic_bundle_report_includes_critical_events() {
+    let result = analyze_bundle(
+        DSREGCMD_SAMPLE,
+        vec![synthetic_entry(
+            EventLogSeverity::Critical,
+            "Join pending, status 0x801c03f2.",
+        )],
+    )
+    .expect("analyze synthetic event evidence");
+    let report = code_report(&result).expect("compare synthetic Critical event evidence");
+    assert_eq!(report.severity_entry_count, 1);
+    assert_eq!(report.comparable_entry_count, 1);
+    assert_eq!(report.comparable_pair_count, 1);
+    assert_eq!(report.linked_pair_count, 1);
+}
+
+#[test]
+fn synthetic_capture_configuration_requires_two_nonempty_paths_or_both_unset() {
+    assert!(matches!(capture_paths(None, None), Ok(None)));
+    assert!(capture_paths(Some("status".into()), None).is_err());
+    assert!(capture_paths(None, Some("events".into())).is_err());
+    assert!(capture_paths(Some("".into()), Some("".into())).is_err());
+    assert!(capture_paths(Some("".into()), Some("events".into())).is_err());
+    assert!(matches!(
+        capture_paths(Some("status".into()), Some("events".into())),
+        Ok(Some(_))
+    ));
+}
+
+#[test]
+fn synthetic_bundle_report_requires_comparable_evidence() {
+    let mut result = analyze_bundle(
+        DSREGCMD_SAMPLE,
+        vec![synthetic_entry(
+            EventLogSeverity::Information,
+            "Join pending, status 0x801c03f2.",
+        )],
+    )
+    .expect("analyze synthetic event evidence");
+    assert_eq!(code_report(&result).err(), Some(MISSING_SEVERITY));
+
+    let entry = &mut result.event_log_analysis.as_mut().unwrap().entries[0];
+    entry.severity = EventLogSeverity::Warning;
+    entry.message = "Join pending, status 0x80070005; RegistrationInstanceKey: 2149319666.".into();
+    assert_eq!(code_report(&result).err(), Some(MISSING_COMPARISON));
+
+    let entry = &mut result.event_log_analysis.as_mut().unwrap().entries[0];
+    entry.message = "Join pending, status 2149319666.".into();
+    let report = code_report(&result).expect("a comparable decimal form can have zero links");
+    assert_eq!(report.linked_pair_count, 0);
+    assert_eq!(report.comparable_pair_count, 1);
+    assert_eq!(report.unlinked_forms, [0, 0, 1]);
+
+    for diagnostic in &mut result.diagnostics {
+        diagnostic.related_error_codes.clear();
+    }
+    assert_eq!(code_report(&result).err(), Some(MISSING_DIAGNOSTICS));
+}
