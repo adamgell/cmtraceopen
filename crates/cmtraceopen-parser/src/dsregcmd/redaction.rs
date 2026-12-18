@@ -87,8 +87,8 @@ use aho_corasick::{AhoCorasick, BuildError};
 
 use crate::intune::apps::windows::common::{
     append_caseless_char, caseless_key, redact_field_value, redact_text,
-    redact_text_with_field_spans, redact_text_with_spans, MAX_REDACTION_INPUT_BYTES,
-    REMOVED_OVERSIZE,
+    redact_text_with_field_spans, redact_text_with_spans, MAX_REDACTION_TEXT_BYTES,
+    REDACTION_OVERSIZE_MARKER,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
@@ -284,7 +284,7 @@ impl IdentityLiterals {
         let mut remaining = MAX_MATCH_BYTES_PER_GAP;
         for hit in matcher.find_overlapping_iter(&key) {
             let Some(next) = remaining.checked_sub(hit.end() - hit.start()) else {
-                return REMOVED_OVERSIZE.to_owned();
+                return REDACTION_OVERSIZE_MARKER.to_owned();
             };
             remaining = next;
             let literal = &self.values[&key[hit.range()]];
@@ -471,8 +471,8 @@ fn project_analysis(
 /// read it back from a bundle, so masking where it is *stored* would change what
 /// they conclude rather than what they publish.
 pub fn redacted_status_text(input: &str) -> String {
-    if input.len() > MAX_REDACTION_INPUT_BYTES {
-        return REMOVED_OVERSIZE.to_owned();
+    if input.len() > MAX_REDACTION_TEXT_BYTES {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
     }
     let literals = capture_literals(input);
     let mut output = String::with_capacity(input.len());

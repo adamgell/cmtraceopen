@@ -123,6 +123,20 @@ fn published_analysis_json(capture: &str) -> String {
 }
 
 #[test]
+fn wrapped_upn_protects_only_the_generated_token_from_typed_literal_scrubbing() {
+    let capture = concat!(
+        " TenantName : 71502daf0141f764\r\n",
+        " Server Message : [upn:71502daf0141f764] alice@\r\n",
+        "contoso.example HRESULT=0x80070005\r\n",
+    );
+    let projected = redacted_status_text(capture);
+    assert!(!projected.contains("alice@"));
+    assert!(!projected.contains("contoso.example"));
+    assert_eq!(projected.matches("71502daf0141f764").count(), 1);
+    assert!(projected.contains(" [upn:71502daf0141f764]\r\n HRESULT=0x80070005"));
+}
+
+#[test]
 fn the_published_analysis_carries_no_planted_identity() {
     let published = published_analysis_json(STATUS_CAPTURE);
 
