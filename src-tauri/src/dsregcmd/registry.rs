@@ -247,15 +247,30 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
         || content.lines().any(|line| {
             let line = line.trim();
-            // A damaged opener can attach this key's values to the previous GUID.
-            line.contains('\0')
-                || (!line.starts_with([';', '#'])
-                    && (line.starts_with('[') || line.ends_with(']'))
-                    && !reg_key_header(line).is_some_and(|path| {
-                        path.get(..5)
-                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("HKEY_"))
-                    }))
-                || enrollment_child_key(line).is_some()
+            if line.contains('\0') {
+                return true;
+            }
+            if line.starts_with([';', '#']) {
+                return false;
+            }
+            if let Some(path) = reg_key_header(line) {
+                return !path
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("HKEY_"));
+            }
+            // A damaged header can lose both brackets. Never let its values
+            // bind to the preceding GUID. A registry value may quote a key path.
+            static VALUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r#"^(?:@|"(?:\\.|[^"\\])*")\s*="#)
+                    .expect("valid registry assignment")
+            });
+            !VALUE.is_match(line)
+                && (line.starts_with('[')
+                    || line.ends_with(']')
+                    || line
+                        .as_bytes()
+                        .windows(ENROLLMENTS_ROOT_KEY.len())
+                        .any(|part| part.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY.as_bytes())))
         })
     {
         return None;

@@ -321,6 +321,31 @@ fn enrollment_export_rejects_malformed_guid_headers_without_losing_empty_root() 
 }
 
 #[test]
+fn missing_both_header_delimiters_cannot_reassign_enrollment_state() {
+    let child = r"00000000-aaaa-4444-bbbb-111111111111";
+    let previous = format!(r"[{ENROLLMENTS}\{DEVICE_ID}]");
+    for prefix in ["", "!", "\u{fffd}", "]", "bad "] {
+        for root in [ENROLLMENTS.to_owned(), ENROLLMENTS.to_ascii_lowercase()] {
+            let damaged = format!("{prefix}{root}\\{child}\r\n\"EnrollmentState\"=dword:00000001");
+            assert_eq!(enrollment_export(&format!("{previous}\r\n{damaged}")), None);
+            assert_eq!(enrollment_export(&damaged), None);
+        }
+    }
+    for valid in [
+        format!(";!{ENROLLMENTS}\\{child}"),
+        format!("#!{ENROLLMENTS}\\{child}"),
+        format!("\"Note\"=\"!{ENROLLMENTS}\\{child}\""),
+        format!("\"Note=Backup\"=\"!{ENROLLMENTS}\\{child}\""),
+        format!("\"Note\\\"=Backup\" = \"!{ENROLLMENTS}\\{child}\""),
+        format!("@=\"!{ENROLLMENTS}\\{child}\""),
+    ] {
+        let evidence = enrollment_export(&format!("{previous}\r\n{valid}")).unwrap();
+        assert_eq!(evidence.enrollment_count, 1);
+        assert_eq!(evidence.enrollments[0].enrollment_state, None);
+    }
+}
+
+#[test]
 fn damaged_enrollment_opener_cannot_bind_a_child_state_to_a_prior_key() {
     let previous = format!(r"[{ENROLLMENTS}\{DEVICE_ID}]");
     let child = r"00000000-aaaa-4444-bbbb-111111111111";
