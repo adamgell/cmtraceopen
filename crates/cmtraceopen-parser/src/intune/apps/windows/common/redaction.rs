@@ -325,7 +325,24 @@ pub(crate) fn starts_redacted_field(line: &str) -> bool {
     let Some((key, _)) = switch.unwrap_or(line).split_once([':', '=']) else {
         return false;
     };
-    let key = key.trim_start_matches('{').trim().trim_matches(['"', '\'']);
+    let fields = [
+        (msi_property_re(), "property"),
+        (account_field_re(), "field"),
+        (host_field_re(), "field"),
+        (tenant_field_re(), "field"),
+        (sensitive_field_re(), "field"),
+    ];
+    if line.starts_with(['{', '[', '"', '\'', '\\', '&'])
+        && (escaped_json_field_re().is_match(line)
+            || entity_encoded_field_re().is_match(line)
+            || fields.iter().any(|(rule, _)| rule.is_match(line)))
+    {
+        return true;
+    }
+    let key = key
+        .trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '{' | '['))
+        .trim_end()
+        .trim_matches(['"', '\'', '\\']);
     if !key
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch.is_whitespace())
@@ -334,15 +351,7 @@ pub(crate) fn starts_redacted_field(line: &str) -> bool {
     }
     // Probe the label alone, even if the actual value starts on another line.
     let probe = format!("{key}=x");
-    [
-        (msi_property_re(), "property"),
-        (account_field_re(), "field"),
-        (host_field_re(), "field"),
-        (tenant_field_re(), "field"),
-        (sensitive_field_re(), "field"),
-    ]
-    .into_iter()
-    .any(|(rule, group)| {
+    fields.into_iter().any(|(rule, group)| {
         rule.captures(&probe)
             .and_then(|caps| caps.name(group))
             .is_some_and(|label| label.start() == 0)

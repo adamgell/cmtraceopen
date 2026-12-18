@@ -795,6 +795,46 @@ fn domain_gap_wrapped_domain_masks_the_value_and_narrative() {
 }
 
 #[test]
+fn domain_gap_wrapped_identities_reach_typed_facts_and_mask_narrative() {
+    for (label, marker, path) in [
+        ("Thumbprint", THUMBPRINT, "/deviceDetails/thumbprint"),
+        ("TenantName", TENANT_DOMAIN, "/tenantDetails/tenantName"),
+        ("TenantId", TENANT_ID, "/tenantDetails/tenantId"),
+        ("DeviceId", DEVICE_ID, "/deviceDetails/deviceId"),
+        ("User Identity", UPN, "/diagnostics/userIdentity"),
+    ] {
+        for eol in ["\n", "\r\n"] {
+            let prefix = format!(" {label} :{eol} DomainJoined : YES{eol} {label} :{eol}  ");
+            let input = format!(
+                "{prefix}{marker}{eol} Server Message : discovery failed for {marker}{eol}"
+            );
+            let status = redacted_status_text(&input);
+            let published = published_analysis_json(&input);
+            assert!(!status.contains(marker), "{label} in {status:?}");
+            assert!(!published.contains(marker), "{label} in published analysis");
+            let analysis: Value = serde_json::from_str(&published).unwrap();
+            let facts = &analysis["facts"];
+            let token = facts.pointer(path).and_then(Value::as_str).expect(label);
+            assert!(token.starts_with('[') && token.ends_with(']'), "{label}");
+            let message = format!("discovery failed for {token}");
+            assert_eq!(facts["joinState"]["domainJoined"], true);
+            assert_eq!(facts["registration"]["serverMessage"], message);
+            assert!(status.starts_with(&prefix), "{status:?}");
+            assert!(status.ends_with(&format!(" Server Message : {message}{eol}")));
+        }
+    }
+}
+
+#[test]
+fn wrapped_domain_does_not_claim_diagnostic_prose() {
+    let input = "DomainName :\n No domain controller was available.\n Server Message : No domain controller was available.\n";
+    let at = "2025-01-01T00:00:00Z".parse().unwrap();
+    let facts = analyze_text(input, at).unwrap().facts;
+    assert_eq!(facts.tenant_details.domain_name, None);
+    assert_eq!(redacted_status_text(input), input);
+}
+
+#[test]
 fn domain_gap_overlapping_domains_leave_no_fragment() {
     let input = format!(
         " DomainName : corp.contoso\n DomainName : {TENANT_DOMAIN}\n Server Message : discovery failed for corp.{TENANT_DOMAIN}. Next: corp.contoso{TENANT_DOMAIN}\n"
@@ -814,14 +854,17 @@ fn domain_gap_overlapping_domains_leave_no_fragment() {
 }
 
 #[test]
-fn domain_gap_blank_ids_preserve_command_switches() {
+fn domain_gap_blank_ids_preserve_switches_and_quoted_keys() {
     use cmtraceopen_parser::intune::apps::windows::common::redact_text;
 
-    for (switch, value) in [
+    for (label, value) in [
         ("-EncodedCommand:", "ZgBpAHgAdAB1AHIAZQA="),
         ("-Password", "fixture-private"),
+        ("\"RunAsUser\":", "fixture-user"),
+        ("\"ComputerName\":", COMPUTER_NAME),
+        ("\"Password\":", "fixture-private"),
     ] {
-        let field = format!("{switch} {value}");
+        let field = format!("{label} {value}");
         let masked = redact_text(&field);
         assert!(!masked.contains(value), "standalone {field:?}");
         for eol in ["\n", "\r\n"] {
@@ -912,6 +955,9 @@ fn blank_ids_cannot_swallow_shared_fields() {
             ("ComputerName : DC01", "DC01"),
             (r#"{"ComputerName": "DC01"}"#, "DC01"),
             (r#"{"Password": "fixture-private"}"#, "fixture-private"),
+            (r#"[{"Password": "fixture-private"}]"#, "fixture-private"),
+            (r#"[{"ComputerName": "DC01"}]"#, "DC01"),
+            (r#"{\"Password\": \"fixture-private\"}"#, "fixture-private"),
             ("RunAsUser = fixture-user", "fixture-user"),
             (
                 &format!("-Authorization:{eol} user_context=fixture-private"),

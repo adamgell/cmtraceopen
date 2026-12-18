@@ -44,15 +44,26 @@ pub(super) fn blank_field_boundaries(input: &str) -> impl Iterator<Item = usize>
     })
 }
 
-fn wrapped_domain(input: &str, start: usize) -> Option<std::ops::Range<usize>> {
+fn wrapped_identity(input: &str, start: usize, key: &str) -> Option<std::ops::Range<usize>> {
     let line = input.get(start..)?.lines().next()?;
     let row = line.trim();
+    let braced_id = matches!(key, "tenantid" | "deviceid") && row.ends_with('}');
     if row.is_empty()
         || row.contains([':', '='])
-        || row.starts_with(['+', '|', '{', '['])
+        || row.starts_with(['+', '|', '['])
+        || (row.starts_with('{') && !braced_id)
         || starts_redacted_field(row)
     {
         return None;
+    }
+    if key == "domainname" {
+        static DOMAIN: OnceLock<Regex> = OnceLock::new();
+        let domain = DOMAIN.get_or_init(|| {
+            Regex::new(r"^[\w-]+(?:\.[\w-]+)*\.?$").expect("valid wrapped domain regex")
+        });
+        if !domain.is_match(row) || !row.chars().any(char::is_alphanumeric) {
+            return None;
+        }
     }
     Some(start..start + line.len())
 }
@@ -64,9 +75,19 @@ fn status_fields(input: &str) -> impl Iterator<Item = (String, std::ops::Range<u
         .filter_map(move |fields| {
             let key = normalize_key(fields.get(1)?.as_str());
             let mut range = fields.get(2)?.range();
-            if key == "domainname" && range.is_empty() {
+            if range.is_empty()
+                && matches!(
+                    key.as_str(),
+                    "domainname"
+                        | "tenantname"
+                        | "tenantid"
+                        | "deviceid"
+                        | "thumbprint"
+                        | "useridentity"
+                )
+            {
                 // The field match includes an optional CR, leaving only LF to skip.
-                range = wrapped_domain(input, fields.get(0)?.end() + 1).unwrap_or(range);
+                range = wrapped_identity(input, fields.get(0)?.end() + 1, &key).unwrap_or(range);
             }
             let raw = &input[range.clone()];
             let start = range.start + (raw.len() - raw.trim_start().len());
