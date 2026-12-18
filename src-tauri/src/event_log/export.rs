@@ -8,7 +8,7 @@
 //! Formatting is deliberately separate from writing files, so the rules below are unit-testable
 //! without touching the filesystem.
 
-use cmtraceopen_parser::diagnosis::redact_event_message;
+use cmtraceopen_parser::diagnosis::{has_sensitive_xml_fragment, redact_event_message};
 use cmtraceopen_parser::intune::apps::windows::common::{
     decode_entity_value, redact_split_xml_security_fields, redact_text, split_leading_token,
     starts_event_status_assignment, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
@@ -815,46 +815,6 @@ const SENSITIVE_XML_LABELS: &[&str] = &[
     "CredentialData",
     "Authorization",
 ];
-
-fn has_sensitive_xml_fragment(name: &str) -> bool {
-    const FRAGMENTS: &[&str] = &[
-        "credential",
-        "key",
-        "passphrase",
-        "password",
-        "secret",
-        "token",
-        "userprincipal",
-        "username",
-    ];
-    let bytes = name.as_bytes();
-    let mut part_start = 0;
-    let mut index = 0;
-    while index <= bytes.len() {
-        let at_end = index == bytes.len();
-        let separator = !at_end && matches!(bytes[index], b'_' | b'-' | b'.');
-        let case_boundary = !at_end
-            && index > part_start
-            && bytes[index].is_ascii_uppercase()
-            && (bytes[index - 1].is_ascii_lowercase()
-                || (bytes[index - 1].is_ascii_uppercase()
-                    && bytes
-                        .get(index + 1)
-                        .is_some_and(|byte| byte.is_ascii_lowercase())));
-        if at_end || separator || case_boundary {
-            if part_start < index
-                && FRAGMENTS
-                    .iter()
-                    .any(|fragment| name[part_start..index].eq_ignore_ascii_case(fragment))
-            {
-                return true;
-            }
-            part_start = if separator { index + 1 } else { index };
-        }
-        index += 1;
-    }
-    false
-}
 
 fn canonical_sensitive_label(name: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("SensitiveXmlValue") {

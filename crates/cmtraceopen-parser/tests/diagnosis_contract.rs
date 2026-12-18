@@ -532,6 +532,8 @@ fn event_record_ids_do_not_create_error_links() {
         "{\"eventRecordId\":\n  1355,\"eventRecordIdText\":\n  \"1355\"}",
         "EventRecordID:\u{a0}1355",
         "Event Record ID:\u{a0}1355",
+        "Event Record ID\u{a0}:\u{a0}1355",
+        "Event\u{a0}Record ID:1355",
         "Event_Record_ID:\u{a0}1355",
     ] {
         assert!(
@@ -2208,6 +2210,7 @@ fn diagnosis_credential_attributes_preserve_message_and_sibling_error() {
 
     for attribute in [
         r#"Password="fixture-private-227""#,
+        r#"Password="fixture-private-227\""#,
         r#"rEfReShToKeN='fixture-private&#45;227'"#,
         r#"p:PrivateKey="0xDEADBEEF""#,
     ] {
@@ -2236,6 +2239,20 @@ fn diagnosis_credential_attributes_preserve_message_and_sibling_error() {
             assert!(output.contains("0x80070005"), "{attribute}");
         }
     }
+}
+
+#[test]
+fn diagnosis_credential_attributes_mask_custom_credentials() {
+    let xml = r#"<Event><Message CredentialCustom="0xDEADBEEF">safe</Message><ErrorCode>0x80070005</ErrorCode></Event>"#;
+    let event = adapt_event_entry_with_data(event_entry(xml), &["Status=Failed".into()]);
+    let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+    assert_eq!(codes, ["0x80070005"]);
+    let summary =
+        redacted_display_projection(summarize_cross_source(vec![event], Vec::new(), Vec::new()));
+    let wire = serde_json::to_string(&summary).unwrap();
+    assert!(!wire.contains("0xDEADBEEF"));
+    assert!(wire.contains(">safe</Message>"));
+    assert!(wire.contains("0x80070005"));
 }
 
 #[test]

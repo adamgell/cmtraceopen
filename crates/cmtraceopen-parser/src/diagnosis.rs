@@ -559,7 +559,7 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
                 name.chars()
                     .map(|ch| ch.to_string())
                     .collect::<Vec<_>>()
-                    .join(r"[\t\x20_.-]*")
+                    .join(r"[\t\x20\xA0_.-]*")
             })
             .collect::<Vec<_>>()
             .join("|");
@@ -569,8 +569,8 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
                 <!\[(?-i:CDATA)\[(?P<cdata>(?s:.*?))(?:\]\]>|\z)
                 | <(?P<element>(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*))
                     (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
-                | (?:^|[;\r\n])[\t\x20]*(?P<delimited>{spaced_names})[\t\x20]*[:=]
-                | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>[a-z_][a-z0-9_.-]*))[\t\x20]*[:=]
+                | (?:^|[;\r\n])[\t\x20\xA0]*(?P<delimited>{spaced_names})[\t\x20\xA0]*[:=]
+                | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>[a-z_][a-z0-9_.-]*))[\t\x20\xA0]*[:=]
             "#,
         ))
         .expect("diagnosis field boundary regex")
@@ -1994,8 +1994,27 @@ fn contains_xml_markup(value: &str) -> bool {
     value.split('<').skip(1).any(starts_xml_markup)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XmlMask {
+    Complete,
+    EventPart,
+    CdataOnly,
+}
+
 fn mask_sensitive_xml(value: &str) -> String {
-    mask_xml_layer(value, None, &BTreeMap::new(), false)
+    mask_xml_layer(value, None, &BTreeMap::new(), XmlMask::Complete)
+}
+
+pub(crate) fn mask_event_part_markup(value: &str) -> Cow<'_, str> {
+    if !value.contains('<') || (!value.contains('=') && !value.contains("<![CDATA[")) {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(mask_xml_layer(
+        value,
+        None,
+        &BTreeMap::new(),
+        XmlMask::EventPart,
+    ))
 }
 
 /// Mask embedded provider markup while leaving outer elements and attributes to the writer.
@@ -2003,7 +2022,12 @@ pub fn mask_event_cdata_markup(xml: &str) -> Cow<'_, str> {
     if !xml.contains("<![CDATA[") {
         return Cow::Borrowed(xml);
     }
-    Cow::Owned(mask_xml_layer(xml, None, &BTreeMap::new(), true))
+    Cow::Owned(mask_xml_layer(
+        xml,
+        None,
+        &BTreeMap::new(),
+        XmlMask::CdataOnly,
+    ))
 }
 
 type HiddenEventFields<'a> = BTreeMap<String, std::collections::BTreeSet<&'a str>>;
@@ -2042,6 +2066,47 @@ fn xml_field_text(source: &str) -> Option<String> {
     }
 }
 
+/// Match a credential component in a compound XML name using the export vocabulary.
+pub fn has_sensitive_xml_fragment(name: &str) -> bool {
+    const FRAGMENTS: &[&str] = &[
+        "credential",
+        "key",
+        "passphrase",
+        "password",
+        "secret",
+        "token",
+        "userprincipal",
+        "username",
+    ];
+    let bytes = name.as_bytes();
+    let mut part_start = 0;
+    let mut index = 0;
+    while index <= bytes.len() {
+        let at_end = index == bytes.len();
+        let separator = !at_end && matches!(bytes[index], b'_' | b'-' | b'.');
+        let case_boundary = !at_end
+            && index > part_start
+            && bytes[index].is_ascii_uppercase()
+            && (bytes[index - 1].is_ascii_lowercase()
+                || (bytes[index - 1].is_ascii_uppercase()
+                    && bytes
+                        .get(index + 1)
+                        .is_some_and(|byte| byte.is_ascii_lowercase())));
+        if at_end || separator || case_boundary {
+            if part_start < index
+                && FRAGMENTS
+                    .iter()
+                    .any(|fragment| name[part_start..index].eq_ignore_ascii_case(fragment))
+            {
+                return true;
+            }
+            part_start = if separator { index + 1 } else { index };
+        }
+        index += 1;
+    }
+    false
+}
+
 fn sensitive_xml_label(label: &str) -> bool {
     const SENSITIVE_FIELDS: &str = concat!(
         "Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|",
@@ -2067,7 +2132,7 @@ fn mask_xml_layer(
     value: &str,
     cdata_breaks: Option<&[usize]>,
     hidden: &HiddenEventFields<'_>,
-    cdata_only: bool,
+    mode: XmlMask,
 ) -> String {
     use quick_xml::{events::Event, Reader, XmlVersion};
 
@@ -2134,25 +2199,36 @@ fn mask_xml_layer(
             event => event,
         };
         if let Some(from) = body_start.take() {
-            if (!cdata_only && start > body_end) || contains_xml_markup(&body) {
+            if (mode == XmlMask::Complete && start > body_end) || contains_xml_markup(&body) {
                 masked.push_str(&value[copied..from]);
-                masked.push_str(&mask_xml_layer(&body, Some(&boundaries), hidden, false));
+                masked.push_str(&mask_xml_layer(
+                    &body,
+                    Some(&boundaries),
+                    hidden,
+                    XmlMask::Complete,
+                ));
                 masked.push_str("]]>");
                 // Leave trailing comments for the raw exporter to mask with their parent label.
-                copied = if cdata_only { body_end } else { start };
+                copied = if mode != XmlMask::Complete {
+                    body_end
+                } else {
+                    start
+                };
             }
             body.clear();
             boundaries.clear();
         }
         let (element, empty) = match event {
-            Ok(Event::Comment(_)) if !cdata_only => {
+            Ok(Event::Comment(_)) if mode == XmlMask::Complete => {
                 // Keep the text boundary for credential masking, but a comment is not evidence.
                 copy_visible(&mut masked, copied, start);
                 masked.push_str("<!---->");
                 copied = reader.buffer_position() as usize;
                 continue;
             }
-            Ok(Event::Start(_) | Event::Empty(_) | Event::PI(_)) if cdata_only => continue,
+            Ok(Event::Start(_) | Event::Empty(_)) if mode == XmlMask::CdataOnly => continue,
+            Ok(Event::PI(_)) if mode != XmlMask::Complete => continue,
+            Err(_) if mode == XmlMask::EventPart => break,
             Ok(Event::Start(element)) => (element, false),
             Ok(Event::Empty(element)) => (element, true),
             Ok(Event::PI(_)) => {
@@ -2188,7 +2264,8 @@ fn mask_xml_layer(
         let tag_end = reader.buffer_position() as usize;
         let mut attr_start = start + 1 + element.name().as_ref().len();
         let mut omitted_attrs = Vec::new();
-        let sensitive = sensitive_label(element.local_name().as_ref())
+        let sensitive = (mode == XmlMask::Complete
+            && sensitive_label(element.local_name().as_ref()))
             || element.attributes().with_checks(false).any(|attribute| {
                 let Ok(attribute) = attribute else {
                     return true;
@@ -2203,11 +2280,16 @@ fn mask_xml_layer(
                 }
                 let key = attribute.key.local_name();
                 if !attribute.key.as_ref().starts_with("xmlns:")
-                    && sensitive_xml_label(key.as_ref())
+                    && !key.as_ref().eq_ignore_ascii_case("key")
+                    && (sensitive_xml_label(key.as_ref())
+                        || has_sensitive_xml_fragment(key.as_ref()))
                 {
                     omitted_attrs.push(attr_start..end);
                 }
                 attr_start = end;
+                if mode == XmlMask::EventPart {
+                    return false;
+                }
                 if !["name", "key", "id"]
                     .iter()
                     .any(|label| key.as_ref().eq_ignore_ascii_case(label))
@@ -2225,6 +2307,9 @@ fn mask_xml_layer(
                 copied = attr.end;
             }
             continue;
+        }
+        if mode == XmlMask::EventPart {
+            break;
         }
         copy_visible(&mut masked, copied, start);
         let name = element.name();
@@ -2415,7 +2500,7 @@ fn adapt_event_entry_for_family(
             raw_xml,
             None,
             &hidden_xml,
-            false,
+            XmlMask::Complete,
         ))
     };
     let mut explicit_failure_signal = false;

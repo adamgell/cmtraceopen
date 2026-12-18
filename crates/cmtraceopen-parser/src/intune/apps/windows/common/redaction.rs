@@ -938,9 +938,9 @@ pub(crate) fn redact_text_parts(message: &str, fields: &[&str]) -> String {
         .chain(fields.iter().copied())
         .enumerate()
     {
-        // Reconstruct and mask embedded tags before projecting a neighboring
-        // split property can turn the tags into escaped text.
-        let embedded = crate::diagnosis::mask_event_cdata_markup(part);
+        // XML quotes close even after a literal backslash. Strip credential attributes
+        // before the assignment matcher can consume the following message and code.
+        let embedded = crate::diagnosis::mask_event_part_markup(part);
         let Some(projected) = redact_split_xml_security_fields(&embedded) else {
             return REDACTION_OVERSIZE_MARKER.to_owned();
         };
