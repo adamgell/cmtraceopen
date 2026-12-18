@@ -160,6 +160,7 @@ import {
   MIN_LOG_LIST_FONT_SIZE,
 } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
+import { deferred } from "../../test-utils/deferred";
 import { useEvtxStore } from "./evtx-store";
 import { defaultColumnConfig, visibleColumns } from "./evtx-columns";
 import { EventLogWorkspace } from "./EventLogWorkspace";
@@ -175,7 +176,8 @@ import {
   MAX_EXPORT_CHUNK_RECORDS,
 } from "./evtx-export";
 import { eventLogWorkspace } from "./index";
-import type { EvtxRecord } from "./types";
+import { openEventLogSource } from "./open-event-log-source";
+import type { EvtxParseResult, EvtxRecord } from "./types";
 
 const RECORD: EvtxRecord = {
   id: 1,
@@ -871,6 +873,159 @@ describe("EventLogWorkspace fixtures", () => {
 
     expect(screen.getByText(message)).toHaveAttribute("role", "alert");
     expect(recordGridRows(document.body)).toHaveLength(1);
+  });
+
+  it("announces a denied Clear once across a queued criteria refresh", async () => {
+    const channel = { name: "Application", eventCount: 0, sourceType: "live" } as const;
+    const message = "Application clear denied";
+    const clear = deferred<void>();
+    const refresh = deferred<EvtxParseResult>();
+    useEvtxStore.setState({
+      sourceMode: "live",
+      channels: [channel],
+      selectedChannels: new Set([channel.name]),
+      loadedChannels: new Set([channel.name]),
+    });
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "evtx_clear_channel") {
+        await clear.promise;
+        return { channel: channel.name, result: { status: "denied", detail: message } };
+      }
+      if (command === "evtx_query_channels") return refresh.promise;
+      return undefined;
+    });
+    const clearAlerts = () => screen.queryAllByRole("alert").filter((node) => node.textContent?.includes(message));
+    // Hold the queued refresh until the pane has rendered the denial.
+    const opening = useEvtxStore.getState().beginSourceOpen();
+    render(<EventLogWorkspace />);
+    const select = screen.getByRole("combobox", { name: "Channel to clear" });
+    fireEvent.change(select, { target: { value: channel.name } });
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Clear channel" }));
+    await act(async () => {
+      useEvtxStore.getState().setFilterEventIds("1000");
+      clear.resolve(undefined);
+    });
+    await waitFor(() => expect(select).toBeEnabled());
+    expect(select).toBeVisible();
+    expect(invoke).not.toHaveBeenCalledWith("evtx_query_channels", expect.anything());
+    const beforeRefresh = clearAlerts().length;
+    await act(async () => { opening.finish(); });
+    expect(await screen.findByText("Loading event logs...")).toBeVisible();
+    expect(select).not.toBeInTheDocument();
+    const duringRefresh = clearAlerts().length;
+    const query = invoke.mock.calls.find(([name]) => name === "evtx_query_channels");
+    if (!query || !stream.complete) throw new Error("Missing live query or stream listener");
+    const complete = stream.complete;
+    await act(async () => {
+      complete({ payload: { requestId: query[1].requestId, channel: channel.name, sequenceCount: 0, totalRecords: 0 } });
+      refresh.resolve({ records: [], channels: [channel], totalRecords: 0, parseErrors: 0, errorMessages: [] });
+    });
+    expect(await screen.findByRole("combobox", { name: "Channel to clear" })).toBeVisible();
+    expect([beforeRefresh, duringRefresh, clearAlerts().length]).toEqual([1, 1, 1]);
+  });
+
+  it.each(["denied", "rejected"])("shows a %s Clear alongside a failed remote refetch until the source changes", async (kind) => {
+    const refresh = deferred<never>();
+    const channel = "Application";
+    const machine = "lab-host";
+    const clearMessage = kind === "denied" ? "Application clear denied" : "Command 'evtx_clear_channel' failed.";
+    useEvtxStore.setState({
+      sourceMode: "live",
+      remoteMachine: machine,
+      channels: [{ name: channel, eventCount: 1, sourceType: { remote: { machine } } }],
+      selectedChannels: new Set([channel]),
+      loadedChannels: new Set([channel]),
+    });
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "evtx_clear_channel") {
+        if (kind === "rejected") throw new Error("RPC unavailable");
+        return { channel, result: { status: "denied", detail: clearMessage } };
+      }
+      if (command === "evtx_query_remote_channels") return refresh.promise;
+      if (command === "evtx_enumerate_remote_channels") return [];
+      return undefined;
+    });
+    const clear = useEvtxStore.getState().clearChannel(channel, true);
+    useEvtxStore.getState().setFilterEventIds("1000");
+    if (kind === "rejected") await expect(clear).rejects.toThrow(clearMessage);
+    else await expect(clear).resolves.toMatchObject({ status: "denied" });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "evtx_query_remote_channels", expect.objectContaining({ machine, channels: [channel] }),
+    ));
+    render(<EventLogWorkspace />);
+    expect(screen.getByRole("alert")).toHaveTextContent(clearMessage);
+
+    await act(async () => { refresh.reject(new Error("access denied")); });
+    expect(await screen.findByRole("button", { name: "Open .evtx files..." })).toBeVisible();
+    expect(useEvtxStore.getState().deferredClearError).toEqual({ channel, message: clearMessage });
+    const alerts = screen.getAllByRole("alert").map((node) => node.textContent).join("\n");
+    expect(alerts).toContain("lab-host/Application: access denied");
+    expect(alerts).toContain(`${channel}: ${clearMessage}`);
+    expect(alerts.split(clearMessage)).toHaveLength(2);
+
+    await act(async () => { await useEvtxStore.getState().enumerateRemoteChannels("new-host"); });
+    expect(useEvtxStore.getState().deferredClearError).toBeNull();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps the empty live refetch stoppable after a source fails to open", async () => {
+    const channel = { name: "Application", eventCount: 0, sourceType: "live" } as const;
+    const query = deferred<EvtxParseResult>();
+    const message = "expansion unavailable";
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "evtx_query_channels") return query.promise;
+      if (command === "evtx_expand_sources") return Promise.reject(message);
+      return undefined;
+    });
+    useEvtxStore.setState({
+      channels: [channel],
+      loadedChannels: new Set([channel.name]),
+      sourceMode: "live",
+    });
+    const refetch = useEvtxStore.getState().refreshLoadedChannels();
+    const queryCall = invoke.mock.calls.find(([command]) => command === "evtx_query_channels");
+    if (!queryCall) throw new Error("Missing live refetch");
+    const { requestId } = queryCall[1];
+    render(<EventLogWorkspace />);
+    expect(screen.getByText("Loading event logs...")).toBeVisible();
+
+    await act(async () => {
+      await expect(openEventLogSource({ kind: "folder", path: "/logs/unavailable" }))
+        .rejects.toThrow(message);
+    });
+
+    expect(screen.getByText("Loading event logs...")).toBeVisible();
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(message);
+    expect(alert).toBeVisible();
+    const stop = screen.getByRole("button", { name: "Stop load" });
+    expect(stop).toBeVisible();
+    await act(async () => {
+      fireEvent.click(stop);
+    });
+    expect(invoke).toHaveBeenCalledWith("evtx_cancel_channel_query", { requestId });
+    expect(useEvtxStore.getState().isLoading).toBe(true);
+
+    const complete = stream.complete;
+    if (!complete) throw new Error("Missing live query completion listener");
+    await act(async () => {
+      complete({
+        payload: { channel: channel.name, requestId, sequenceCount: 0, totalRecords: 0 },
+      });
+      query.resolve({
+        records: [],
+        channels: [channel],
+        totalRecords: 0,
+        parseErrors: 0,
+        errorMessages: [],
+      });
+      await refetch;
+    });
+
+    expect(useEvtxStore.getState().isLoading).toBe(false);
+    expect(screen.queryByRole("button", { name: "Stop load" })).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
   });
 
   it("offers CSV, TSV, JSON, and Event XML export of visible events", () => {

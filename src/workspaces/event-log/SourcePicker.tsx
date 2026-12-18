@@ -17,6 +17,7 @@ export function SourcePicker() {
   const enumerateRemoteChannels = useEvtxStore((s) => s.enumerateRemoteChannels);
   const isLoading = useEvtxStore((s) => s.isLoading);
   const loadError = useEvtxStore((s) => s.loadError);
+  const clearError = useEvtxStore((s) => s.deferredClearError);
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const remoteMachine = useEvtxStore((s) => s.remoteMachine);
   const currentPlatform = useUiStore((s) => s.currentPlatform);
@@ -231,7 +232,7 @@ export function SourcePicker() {
         </div>
       )}
 
-      {displayError && (
+      {(displayError || clearError) && (
         <div
           role="alert"
           style={{
@@ -243,6 +244,7 @@ export function SourcePicker() {
           }}
         >
           {displayError}
+          {clearError && <div>{clearError.channel}: {clearError.message}</div>}
         </div>
       )}
 
