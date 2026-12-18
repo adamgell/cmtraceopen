@@ -441,6 +441,19 @@ fn detects_rotation_failure_from_exception_evidence_without_the_literal_wording(
 }
 
 #[test]
+fn unqualified_rotation_exception_uses_only_the_next_nonblank_frame() {
+    let exception = "Could not roll the inventory log over.\nIOException: Access denied.";
+    let frame = "   at Synthetic.Inventory.Rotate()";
+    assert_rotation_dispatch(&format!("{exception}\n\n \t\n{frame}"));
+
+    for separator in ["unrelated diagnostic", "2026-07-30T13:06:00Z Other task."] {
+        let content =
+            format!("2026-07-30T13:05:01.1234567-04:00 {exception}\n\n{separator}\n{frame}");
+        assert_eq!(detect_dialect("unrelated.log", &content), None);
+    }
+}
+
+#[test]
 fn rotation_severity_comes_from_failure_evidence_not_from_every_header() {
     // A header with no failure wording and no exception beneath it is an
     // ordinary record: the dialect does not make every line an Error.

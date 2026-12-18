@@ -503,7 +503,12 @@ fn has_rotation_failure_signature(content: &str) -> bool {
         .expect("Device Inventory rotation context regex must compile")
     });
     let mut relevant_header = false;
-    let mut lines = content.lines().peekable();
+    // Blank stack continuations are retained by the parser but carry no
+    // evidence for or against a method frame during dialect detection.
+    let mut lines = content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .peekable();
     while let Some(line) = lines.next() {
         if let Some(captures) = rotation_re().captures(line) {
             let message = &captures["message"];
