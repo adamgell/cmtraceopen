@@ -700,6 +700,7 @@ fn xml_error_exclusions(message: &str) -> Vec<Range<usize>> {
     }
     let xml = message.trim_start_matches('\u{feff}');
     let mut reader = Reader::from_str(xml);
+    reader.config_mut().allow_dangling_amp = true;
     let mut depth = 0usize;
     let mut text = String::new();
     // Joined start and the byte shifts at the two ends of this part. A single
@@ -765,7 +766,16 @@ fn xml_error_exclusions(message: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-fn error_exclusion_ranges(message: &str) -> [Vec<Range<usize>>; 4] {
+fn error_exclusion_ranges(message: &str, xml_start: usize) -> [Vec<Range<usize>>; 4] {
+    // Rendered prose may contain malformed markup. Start a fresh reader at
+    // the provider boundary while retaining offsets in the combined message.
+    let (rendered, provider) = message.split_at(xml_start);
+    let mut xml = xml_error_exclusions(rendered);
+    xml.extend(
+        xml_error_exclusions(provider)
+            .into_iter()
+            .map(|range| xml_start + range.start..xml_start + range.end),
+    );
     static SOURCE_PORT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?imR)(?:^|[,;])[ \t]*Source[ \t]*Port[ \t]*[:=][ \t]*([0-9]+)\b")
             .expect("source port field regex")
@@ -778,12 +788,7 @@ fn error_exclusion_ranges(message: &str) -> [Vec<Range<usize>>; 4] {
         .captures_iter(message)
         .map(|caps| caps.get(1).expect("port digits").range())
         .collect();
-    [
-        guids,
-        correlation_id_ranges(message),
-        ports,
-        xml_error_exclusions(message),
-    ]
+    [guids, correlation_id_ranges(message), ports, xml]
 }
 
 /// Mask provider credentials and identities without changing diagnostic prose or code casing.
@@ -806,7 +811,9 @@ pub fn error_code_search_text(message: &str) -> String {
         return String::new();
     }
     let visible = blank_redaction_tokens(&projected);
-    let mut text = blank_identity_ranges(&visible, &error_exclusion_ranges(&visible)).into_owned();
+    let mut text =
+        blank_identity_ranges(&visible, &error_exclusion_ranges(&visible, visible.len()))
+            .into_owned();
     text.make_ascii_lowercase();
     text
 }
@@ -814,7 +821,11 @@ pub fn error_code_search_text(message: &str) -> String {
 /// Enrich every plausible error token in a message. Known spans are consulted first through the
 /// shared detector; the wider token scan then keeps unknown and malformed forms lossless too.
 pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
-    let identifiers = error_exclusion_ranges(message);
+    enrich_event_tokens(message, message.len())
+}
+
+fn enrich_event_tokens(message: &str, xml_start: usize) -> Vec<ErrorToken> {
+    let identifiers = error_exclusion_ranges(message, xml_start);
     let overlaps_identifier = |start, end| {
         identifiers.iter().any(|ranges| {
             let index = ranges.partition_point(|range| range.end <= start);
@@ -2656,11 +2667,12 @@ fn adapt_event_entry_for_family(
         let visible = blank_identity_ranges(&visible, &[correlation_id_ranges(&text)]);
         explicit_failure_signal |= explicit_failure(&visible);
         explicit_success_signal |= explicit_success(&visible);
+        let xml_start = text.len();
         if last && !visible_xml.is_empty() {
             text.push(' ');
             text.push_str(&visible_xml);
         }
-        for token in enrich_error_tokens(&text) {
+        for token in enrich_event_tokens(&text, xml_start) {
             if seen.insert(token.raw.clone()) {
                 errors.push(token);
             }
