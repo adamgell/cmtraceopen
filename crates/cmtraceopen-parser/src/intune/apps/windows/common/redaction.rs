@@ -26,7 +26,7 @@
 //! guard. The leading whitespace still belongs to the field, which the greedy
 //! `\s*` consumes first.
 
-const REMOVED_OVERSIZE: &str = "[redacted: oversized text omitted]";
+pub(crate) const REMOVED_OVERSIZE: &str = "[redacted: oversized text omitted]";
 const MAX_REDACTION_INPUT_BYTES: usize = 256 * 1024;
 // Ten bytes cover every decimal `u32` value and an `x` plus every hexadecimal
 // `u32` value. Longer numeric prefixes cannot decode to a Unicode scalar and
@@ -41,7 +41,16 @@ use regex::Regex;
 #[derive(Default)]
 pub(crate) struct RedactedText {
     text: String,
-    generated: Vec<std::ops::Range<usize>>,
+    generated: Vec<GeneratedSpan>,
+}
+
+#[derive(Clone, Copy)]
+struct GeneratedSpan {
+    start: usize,
+    end: usize,
+    // Source characters bordering the untouched text on either side.
+    first: Option<char>,
+    last: Option<char>,
 }
 
 impl RedactedText {
@@ -53,29 +62,39 @@ impl RedactedText {
         }
     }
 
-    fn generated(value: &str) -> Self {
+    fn generated(value: &str, original: &str) -> Self {
         let mut output = Self::default();
-        output.push_generated(value);
+        output.push_generated(value, original);
         output
     }
 
-    fn push_generated(&mut self, value: &str) {
-        let start = self.text.len();
-        self.text.push_str(value);
-        self.record_generated(start..self.text.len());
+    fn masked(kind: &str, original: &str) -> Self {
+        Self::generated(&stable_token(kind, original), original)
     }
 
-    fn record_generated(&mut self, range: std::ops::Range<usize>) {
-        if range.is_empty() {
+    fn push_generated(&mut self, value: &str, original: &str) {
+        let start = self.text.len();
+        self.text.push_str(value);
+        self.record_generated(GeneratedSpan {
+            start,
+            end: self.text.len(),
+            first: original.chars().next(),
+            last: original.chars().next_back(),
+        });
+    }
+
+    fn record_generated(&mut self, span: GeneratedSpan) {
+        if span.start == span.end {
             return;
         }
         if let Some(last) = self.generated.last_mut() {
-            if last.end == range.start {
-                last.end = range.end;
+            if last.end == span.start {
+                last.end = span.end;
+                last.last = span.last;
                 return;
             }
         }
-        self.generated.push(range);
+        self.generated.push(span);
     }
 
     fn copy_from(&mut self, source: &Self, range: std::ops::Range<usize>) {
@@ -88,10 +107,12 @@ impl RedactedText {
             .iter()
             .take_while(|span| span.start < range.end)
         {
-            self.record_generated(
-                offset + span.start.max(range.start) - range.start
-                    ..offset + span.end.min(range.end) - range.start,
-            );
+            self.record_generated(GeneratedSpan {
+                start: offset + span.start.max(range.start) - range.start,
+                end: offset + span.end.min(range.end) - range.start,
+                first: span.first.filter(|_| span.start >= range.start),
+                last: span.last.filter(|_| span.end <= range.end),
+            });
         }
     }
 
@@ -105,7 +126,11 @@ impl RedactedText {
         let offset = self.text.len();
         self.text.push_str(&value.text);
         for span in value.generated {
-            self.record_generated(offset + span.start..offset + span.end);
+            self.record_generated(GeneratedSpan {
+                start: offset + span.start,
+                end: offset + span.end,
+                ..span
+            });
         }
     }
 
@@ -120,7 +145,7 @@ impl RedactedText {
             .get(first)
             .is_some_and(|span| span.start <= range.start && span.end >= range.end)
         {
-            self.push_generated(value);
+            self.push_generated(value, &source.text[range]);
         } else {
             self.text.push_str(value);
         }
@@ -164,16 +189,26 @@ impl RedactedText {
         output
     }
 
-    pub(crate) fn map_source_text(self, mut scrub: impl FnMut(&str) -> String) -> String {
+    pub(crate) fn map_source_gaps(
+        self,
+        mut scrub: impl FnMut(&str, Option<char>, Option<char>) -> String,
+    ) -> String {
         let mut output = String::with_capacity(self.text.len());
         let mut cursor = 0;
+        let mut before = None;
         for span in self.generated {
-            output.push_str(&scrub(&self.text[cursor..span.start]));
-            output.push_str(&self.text[span.clone()]);
+            output.push_str(&scrub(&self.text[cursor..span.start], before, span.first));
+            output.push_str(&self.text[span.start..span.end]);
             cursor = span.end;
+            before = span.last;
         }
-        output.push_str(&scrub(&self.text[cursor..]));
+        output.push_str(&scrub(&self.text[cursor..], before, None));
         output
+    }
+
+    #[cfg(test)]
+    fn map_source_text(self, mut scrub: impl FnMut(&str) -> String) -> String {
+        self.map_source_gaps(|value, _, _| scrub(value))
     }
 }
 
@@ -621,7 +656,7 @@ fn project_quoted(value: &RedactedText, kind: &str, preserve_whole: bool) -> Red
         inner
     } else {
         preserve_token_mask_tail_tracked(&inner, kind)
-            .unwrap_or_else(|| RedactedText::generated(&stable_token(kind, &inner.text)))
+            .unwrap_or_else(|| RedactedText::masked(kind, &inner.text))
     };
     let mut output = RedactedText::default();
     if quote.is_some() {
@@ -646,7 +681,7 @@ fn project_trimmed(
         inner
     } else {
         preserve_token_mask_tail_tracked(&inner, kind)
-            .unwrap_or_else(|| RedactedText::generated(&stable_token(kind, &inner.text)))
+            .unwrap_or_else(|| RedactedText::masked(kind, &inner.text))
     };
     if keep_trailing {
         output.copy_from(&value, end..value.text.len());
@@ -741,7 +776,7 @@ fn tenant_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<field>\b(?:AAD)?Tenant\s*Id\s*["']?\s*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?|\[[^\]\r\n]*\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
+            r#"(?i)(?P<field>\b(?:AAD)?Tenant\s*Id\s*["']?\s*[:=][^\S\r\n]*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?|\[[^\]\r\n]*\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
         )
         .expect("tenant field regex must compile")
     })
@@ -840,7 +875,7 @@ fn preserve_token_mask_tail_tracked(value: &RedactedText, kind: &str) -> Option<
             cursor += next_token.len();
             continue;
         }
-        projected.push_generated(&stable_token(kind, rest_trimmed));
+        projected.push_generated(&stable_token(kind, rest_trimmed), rest_trimmed);
         return Some(projected);
     }
 }
@@ -1071,14 +1106,14 @@ pub(crate) fn redact_text_with_field_spans(
     replacements: impl Iterator<Item = (std::ops::Range<usize>, String)>,
 ) -> RedactedText {
     if value.len() > MAX_REDACTION_INPUT_BYTES {
-        return RedactedText::generated(REMOVED_OVERSIZE);
+        return RedactedText::generated(REMOVED_OVERSIZE, "");
     }
 
     let mut source = RedactedText::default();
     let mut cursor = 0;
     for (range, token) in replacements {
         source.text.push_str(&value[cursor..range.start]);
-        source.push_generated(&token);
+        source.push_generated(&token, &value[range.clone()]);
         cursor = range.end;
     }
     source.text.push_str(&value[cursor..]);
@@ -1090,12 +1125,10 @@ pub(crate) fn redact_text_with_field_spans(
         if is_redaction_token(matched.as_str()) {
             source.slice(matched.range())
         } else {
-            RedactedText::generated(&stable_token("secret", matched.as_str()))
+            RedactedText::masked("secret", matched.as_str())
         }
     });
-    let masked = masked.replace_all(upn_re(), |_, caps| {
-        RedactedText::generated(&stable_token("upn", &caps[0]))
-    });
+    let masked = masked.replace_all(upn_re(), |_, caps| RedactedText::masked("upn", &caps[0]));
     let masked = masked.replace_all(user_path_re(), |source, caps| {
         source.replace_value(caps, "user", |value| {
             // Keep the existing profile whitespace and whole-token policy.
@@ -1103,7 +1136,7 @@ pub(crate) fn redact_text_with_field_spans(
             if already_masked(&value.text[..end]) {
                 return value;
             }
-            let mut output = RedactedText::generated(&stable_token("user", &value.text[..end]));
+            let mut output = RedactedText::masked("user", &value.text[..end]);
             output.copy_from(&value, end..value.text.len());
             output
         })
@@ -1154,7 +1187,7 @@ pub(crate) fn redact_text_with_field_spans(
     });
     let masked = masked.replace_all(unc_host_re(), |source, caps| {
         source.replace_value(caps, "host", |value| {
-            RedactedText::generated(&stable_token("host", &value.text))
+            RedactedText::masked("host", &value.text)
         })
     });
     let masked = masked.replace_all(account_field_re(), |source, caps| {
@@ -1198,7 +1231,7 @@ pub(crate) fn redact_text_with_field_spans(
                     } else if already_masked(&value.text) {
                         value.slice(0..value.text.len())
                     } else {
-                        RedactedText::generated(&stable_token("secret", &value.text))
+                        RedactedText::masked("secret", &value.text)
                     }
                 },
             )
@@ -1210,7 +1243,10 @@ pub(crate) fn redact_text_with_field_spans(
         })
     });
     let masked = masked.replace_all(sid_re(), |_, caps| {
-        RedactedText::generated(&stable_token("sid", &caps[0].to_ascii_uppercase()))
+        RedactedText::generated(
+            &stable_token("sid", &caps[0].to_ascii_uppercase()),
+            &caps[0],
+        )
     });
     let masked = redact_encoded_fields(
         &masked,

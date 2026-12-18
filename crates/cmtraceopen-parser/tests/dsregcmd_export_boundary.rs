@@ -723,3 +723,58 @@ fn displaced_domain_matches_resume_at_the_winners_end() {
         )
     );
 }
+
+#[test]
+fn domain_gap_omits_only_the_exhausted_source_gap() {
+    let mut input = String::new();
+    for len in 6..=69 {
+        input.push_str(&format!(" DomainName : {}\n", "a".repeat(len)));
+    }
+    // The SID tokens delimit the exhausted gap. Even its readable ends must disappear.
+    let repeated = "a".repeat(32 * 1024);
+    input.push_str(&format!(
+        " DomainName : n/a\n TenantId : {TENANT_ID}\n Server Message : AADSTS50126 {USER_SID} proof row {repeated} discovery failed {USER_SID} Next: aaaaaa.\n"
+    ));
+    assert!(input.len() < 256 * 1024);
+    let sid = redact_field_value("sid", USER_SID);
+    let domain = redact_field_value("tenant", "aaaaaa");
+    let expected =
+        format!("AADSTS50126 {sid}[redacted: oversized text omitted]{sid} Next: {domain}.");
+    let at = "2025-01-01T00:00:00Z".parse().unwrap();
+    let facts = analyze_text(&input, at).unwrap().facts;
+    assert!(facts.tenant_details.domain_name.is_none());
+    assert!(facts.registration.server_message.as_deref() == Some(expected.as_str()));
+    assert!(redacted_status_text(&input).ends_with(&format!(" Server Message : {expected}\n")));
+}
+
+#[test]
+fn domain_gap_keeps_the_original_neighbor_across_a_masked_sid() {
+    let sid = "S-1-5-21-1-2-3";
+    let input = format!(" DomainName : PORT\n Server Message : PORT.{sid} Next: PORT.\n");
+    let domain = redact_field_value("tenant", "port");
+    let masked_sid = redact_field_value("sid", sid);
+    let expected = format!("PORT.{masked_sid} Next: {domain}.");
+    let at = "2025-01-01T00:00:00Z".parse().unwrap();
+    let facts = analyze_text(&input, at).unwrap().facts;
+    assert_eq!(
+        facts.registration.server_message.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        redacted_status_text(&input),
+        format!(" DomainName : {domain}\n Server Message : {expected}\n")
+    );
+}
+
+#[test]
+fn domain_gap_blank_tenant_keeps_the_next_label_and_masks_a_same_line_value() {
+    let domain = redact_field_value("tenant", "zx");
+    let tenant = redact_field_value("tenant", TENANT_ID);
+    for eol in ["\n", "\r\n"] {
+        let input = format!(" TenantId :{eol} DomainName : ZX{eol} TenantId : {TENANT_ID}{eol}");
+        assert_eq!(
+            redacted_status_text(&input),
+            format!(" TenantId :{eol} DomainName : {domain}{eol} TenantId : {tenant}{eol}")
+        );
+    }
+}

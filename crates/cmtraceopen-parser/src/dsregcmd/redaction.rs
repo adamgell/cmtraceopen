@@ -87,7 +87,7 @@ use aho_corasick::{AhoCorasick, BuildError};
 
 use crate::intune::apps::windows::common::{
     append_caseless_char, caseless_key, redact_field_value, redact_text,
-    redact_text_with_field_spans, redact_text_with_spans,
+    redact_text_with_field_spans, redact_text_with_spans, REMOVED_OVERSIZE,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
@@ -135,7 +135,16 @@ struct ClassifiedLiteral {
     requires_boundary: bool,
 }
 
-fn on_token_boundary(haystack: &str, start: usize, end: usize) -> bool {
+// Charge every overlapping hit before looking up its folded key.
+const MAX_MATCH_BYTES_PER_GAP: usize = 4 * 1024 * 1024;
+
+fn on_token_boundary(
+    haystack: &str,
+    start: usize,
+    end: usize,
+    before: Option<char>,
+    after: Option<char>,
+) -> bool {
     fn continues_identifier(mut neighbors: impl Iterator<Item = char>) -> bool {
         // A dot joins adjacent identifier components but can also end a sentence.
         let adjacent = match neighbors.next() {
@@ -146,8 +155,8 @@ fn on_token_boundary(haystack: &str, start: usize, end: usize) -> bool {
             .is_some_and(|character| character.is_alphanumeric() || matches!(character, '-' | '_'))
     }
 
-    !continues_identifier(haystack[..start].chars().rev())
-        && !continues_identifier(haystack[end..].chars())
+    !continues_identifier(haystack[..start].chars().rev().chain(before))
+        && !continues_identifier(haystack[end..].chars().chain(after))
 }
 
 /// Every identity value this lane classified, paired with the token that
@@ -231,6 +240,10 @@ impl IdentityLiterals {
     /// own would break the mail-address match on a principal name that contains
     /// it and leak the local part.
     fn scrub(&self, value: &str) -> String {
+        self.scrub_gap(value, None, None)
+    }
+
+    fn scrub_gap(&self, value: &str, before: Option<char>, after: Option<char>) -> String {
         if self.values.is_empty() {
             return value.to_string();
         }
@@ -257,7 +270,12 @@ impl IdentityLiterals {
         // A longer match may be ineligible at its boundary, and raw token
         // spellings cannot shield identifiers. Filter before breaking ties.
         let mut matches = BTreeMap::new();
+        let mut remaining = MAX_MATCH_BYTES_PER_GAP;
         for hit in matcher.find_overlapping_iter(&key) {
+            let Some(next) = remaining.checked_sub(hit.end() - hit.start()) else {
+                return REMOVED_OVERSIZE.to_owned();
+            };
+            remaining = next;
             let literal = &self.values[&key[hit.range()]];
             if literal.canonical == literal.token {
                 continue;
@@ -271,7 +289,7 @@ impl IdentityLiterals {
             };
             let start = spans[first].1.start;
             let end = spans[last].1.end;
-            if literal.requires_boundary && !on_token_boundary(value, start, end) {
+            if literal.requires_boundary && !on_token_boundary(value, start, end, before, after) {
                 continue;
             }
             let best = matches
@@ -336,7 +354,8 @@ impl Projection {
     /// A free-text field: the shared grammar first, then this lane's literal
     /// scrub.
     fn text(&self, value: &str) -> String {
-        redact_text_with_spans(value).map_source_text(|source| self.literals.scrub(source))
+        redact_text_with_spans(value)
+            .map_source_gaps(|source, before, after| self.literals.scrub_gap(source, before, after))
     }
 
     fn text_opt(&self, value: &Option<String>) -> Option<String> {
@@ -451,7 +470,7 @@ pub fn redacted_status_text(input: &str) -> String {
         Some((line_start + range.start..line_start + range.end, token))
     });
     redact_text_with_field_spans(input, short_domains)
-        .map_source_text(|source| literals.scrub(source))
+        .map_source_gaps(|source, before, after| literals.scrub_gap(source, before, after))
 }
 
 impl Projection {
