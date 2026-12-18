@@ -808,6 +808,21 @@ fn domain_gap_wrapped_identities_reach_typed_facts_and_mask_narrative() {
             "/tenantDetails/tenantName",
         ),
         ("TenantName", "[42] Lab North", "/tenantDetails/tenantName"),
+        (
+            "TenantName",
+            "Contoso [Lab: North]",
+            "/tenantDetails/tenantName",
+        ),
+        (
+            "TenantName",
+            "[42] [Lab: North]",
+            "/tenantDetails/tenantName",
+        ),
+        (
+            "TenantName",
+            "Contoso [Lab=North] Team",
+            "/tenantDetails/tenantName",
+        ),
         ("TenantId", TENANT_ID, "/tenantDetails/tenantId"),
         ("DeviceId", DEVICE_ID, "/deviceDetails/deviceId"),
         ("User Identity", UPN, "/diagnostics/userIdentity"),

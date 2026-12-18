@@ -73,12 +73,16 @@ fn wrapped_identity(input: &str, start: usize, key: &str) -> Option<std::ops::Ra
     }
     // A delimiter inside a tenant display name such as [Lab: North] is
     // part of the value. Outside the brackets it can introduce a new field.
-    let field_text = row
-        .strip_prefix('[')
-        .and_then(|name| name.split_once(']'))
-        .map_or(row, |(_, suffix)| suffix);
+    let mut depth = 0usize;
+    for ch in row.chars() {
+        match ch {
+            '[' if key == "tenantname" => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ':' | '=' if depth == 0 => return None,
+            _ => {}
+        }
+    }
     if row.is_empty()
-        || field_text.contains([':', '='])
         || row.starts_with(['+', '|'])
         || (row.starts_with('{') && !braced_id)
         || starts_redacted_field(row)
