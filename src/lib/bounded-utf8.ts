@@ -117,8 +117,23 @@ export function boundUtf8WithDigest(
   foldAscii = false,
 ): string {
   const prefixByteLimit = Math.max(0, byteLimit - DIGEST_SUFFIX_BYTE_LENGTH);
-  const scan = scanUtf8(value, prefixByteLimit, foldAscii);
+  let scan = scanUtf8(value, prefixByteLimit, foldAscii);
   if (scan.byteLength <= byteLimit) return value;
+  if (foldAscii) {
+    // Match the parser's trim().trim_end_matches('.') before hashing an identity.
+    // JS trim() treats U+0085 and U+FEFF differently from Rust.
+    const whitespace = /\p{White_Space}/u;
+    let start = 0;
+    let end = value.length;
+    while (start < end && whitespace.test(value[start])) start++;
+    while (end > start && whitespace.test(value[end - 1])) end--;
+    while (end > start && value[end - 1] === ".") end--;
+    if (start !== 0 || end !== value.length) {
+      value = value.slice(start, end);
+      scan = scanUtf8(value, prefixByteLimit, foldAscii);
+      if (scan.byteLength <= byteLimit) return value;
+    }
+  }
   if (DIGEST_SUFFIX_BYTE_LENGTH > byteLimit) {
     throw new Error("The UTF-8 bound is too small for its digest suffix.");
   }

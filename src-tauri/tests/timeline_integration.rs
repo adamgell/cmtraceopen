@@ -197,6 +197,53 @@ fn projected_long_session_disproves_an_exact_pair() {
 
 #[cfg(feature = "event-log")]
 #[test]
+fn projected_long_session_normalizes_omitted_peers_before_bounding() {
+    use app_lib::event_log::timeline::build;
+    use cmtraceopen_parser::unified_timeline::{
+        correlate_origins_with_omissions, TimelineCorrelationStrength, TimelineOrigin,
+        TRANSPORT_PROJECTED_EVENT,
+    };
+
+    let mut first = activity_event();
+    first.activity_id = None;
+    first.session_id = Some("s".repeat(300));
+    let mut second = first.clone();
+    second.event_record_id += 1;
+    let mut peer = second.clone();
+    peer.event_record_id += 1;
+    let pair = build(&[], &[first, second]);
+    assert_eq!(pair.edges[0].strength, TimelineCorrelationStrength::Exact);
+    for suffix in [".", " "] {
+        peer.session_id = Some(format!("{}{suffix}", "S".repeat(300)));
+        let mut omitted = build(&[], std::slice::from_ref(&peer))
+            .items
+            .remove(0)
+            .origin;
+        let TimelineOrigin::Event {
+            observation_digest,
+            identity_conflicts,
+            ..
+        } = &mut omitted
+        else {
+            panic!("expected event");
+        };
+        *observation_digest = None;
+        identity_conflicts.push(TRANSPORT_PROJECTED_EVENT.to_owned());
+        let (edges, _) = correlate_origins_with_omissions(
+            pair.items.iter().map(|item| &item.origin),
+            [&omitted],
+        );
+        assert_eq!(edges.len(), 1);
+        assert_eq!(
+            edges[0].strength,
+            TimelineCorrelationStrength::Ambiguous,
+            "suffix {suffix:?}"
+        );
+    }
+}
+
+#[cfg(feature = "event-log")]
+#[test]
 fn bounded_identity_releases_the_oversized_allocation() {
     use app_lib::event_log::timeline::build;
     use cmtraceopen_parser::unified_timeline::TimelineOrigin;
@@ -620,6 +667,49 @@ mod native_observation_identity {
     }
 
     #[test]
+    fn copy_only_append_keeps_the_endpoint_across_id_length_boundaries() {
+        use cmtraceopen_parser::unified_timeline::correlate_origins;
+
+        let mut first = activity_event();
+        first.source_label = "A".repeat(37);
+        first.computer = "TESTHOST".into();
+        first.channel = "Application".into();
+        let mut rows = vec![first.clone(); 11];
+        let mut peer = first.clone();
+        peer.event_record_id += 1;
+        peer.timestamp_epoch = 2_000;
+        rows.push(peer);
+        let mut native = build(&[], &rows);
+        native.items.retain(|item| {
+            let id = origin_id(&item.origin);
+            item.timestamp_ms == 2_000 || id.ends_with("-1") || id.ends_with("-10")
+        });
+        assert_eq!(native.items.len(), 3);
+        let (edges, gaps) = correlate_origins(native.items.iter().map(|item| &item.origin));
+        assert_eq!(edges.len(), 1);
+        assert_eq!(
+            edges,
+            correlate_origins(native.items.iter().filter_map(|item| {
+                (!origin_id(&item.origin).ends_with("-10")).then_some(&item.origin)
+            }))
+            .0
+        );
+        native.edges = edges.clone();
+        native.coverage_gaps = gaps;
+        let restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&native).unwrap()).unwrap();
+        let mut unrelated = first;
+        unrelated.event_record_id += 2;
+        unrelated.timestamp_epoch = 3_000;
+        unrelated.activity_id = Some("{second-activity}".into());
+        let after = [native, restored].map(|mut timeline| {
+            append(&mut timeline, &[], std::slice::from_ref(&unrelated));
+            timeline.edges
+        });
+        assert_eq!(after, [edges.clone(), edges]);
+    }
+
+    #[test]
     fn native_copy_order_preserves_the_selected_original_endpoint() {
         use cmtraceopen_parser::unified_timeline::correlate_origins;
 
@@ -683,6 +773,15 @@ mod native_observation_identity {
 
     #[test]
     fn appending_unrelated_events_preserves_an_omitted_peer_gap() {
+        check_omitted_peer_after_append(false);
+    }
+
+    #[test]
+    fn appending_with_process_gaps_preserves_an_omitted_peer_gap() {
+        check_omitted_peer_after_append(true);
+    }
+
+    fn check_omitted_peer_after_append(with_process_gaps: bool) {
         use cmtraceopen_parser::unified_timeline::{
             correlate_origins_with_omissions, TimelineCorrelationConfidence,
         };
@@ -692,6 +791,11 @@ mod native_observation_identity {
             row.event_record_id += index as u64;
             if index >= 3 {
                 row.activity_id = Some("{second-activity}".into());
+            }
+        }
+        if with_process_gaps {
+            for row in &mut rows[..2] {
+                row.process_start_time = Some("invalid".into());
             }
         }
         let mut partial = build(&[], &rows[..3]);
@@ -705,6 +809,17 @@ mod native_observation_identity {
         assert_eq!(prior.strength, TimelineCorrelationStrength::Ambiguous);
         let gap = prior.coverage.gap.as_ref().expect("omitted peer");
         assert!(partial.coverage_gaps.contains(gap));
+        let prior_gaps = partial.coverage_gaps.clone();
+        if with_process_gaps {
+            assert_eq!(
+                prior_gaps
+                    .iter()
+                    .filter(|g| g.reason.contains("process"))
+                    .count(),
+                2,
+                "{prior_gaps:?}"
+            );
+        }
 
         let control = build(&[], &rows[3..]);
         assert_eq!(control.edges.len(), 1);
@@ -724,6 +839,9 @@ mod native_observation_identity {
             assert_eq!(edge.confidence, TimelineCorrelationConfidence::Unknown);
             assert_eq!(edge.coverage, prior.coverage);
             assert!(selected.coverage_gaps.contains(gap));
+            for prior_gap in &prior_gaps {
+                assert!(selected.coverage_gaps.contains(prior_gap), "{prior_gap:?}");
+            }
         }
     }
 

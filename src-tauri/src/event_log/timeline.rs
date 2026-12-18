@@ -8,8 +8,8 @@
 
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
-    bundle_from_source, correlate_origins_with_prior_gaps, event_copy_key, event_origin_base_id,
-    event_record_reuse_gap, from_log_entry, has_reused_event_record_numbers,
+    bundle_from_source, correlate_origins_with_prior_gaps, event_copy_key, event_copy_priority,
+    event_origin_base_id, event_record_reuse_gap, from_log_entry, has_reused_event_record_numbers,
     is_transport_projected, merge, origin_sort_cmp, TimelineCoverageGap, TimelineItem,
     TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem, UnplacedReason,
     MAX_CORRELATION_GAPS, REUSED_EVENT_RECORD_ID, TRANSPORT_PROJECTED_EVENT,
@@ -92,13 +92,22 @@ fn compact_identity_field(value: &mut String, fold_ascii: bool) -> bool {
     if value.len() <= MAX_TIMELINE_IDENTITY_TEXT_BYTES {
         return false;
     }
-    let suffix = format!("…[truncated:{}]", compact_digest(value, fold_ascii));
+    let text = if fold_ascii {
+        value.trim().trim_end_matches('.')
+    } else {
+        value.as_str()
+    };
+    if text.len() <= MAX_TIMELINE_IDENTITY_TEXT_BYTES {
+        *value = text.to_owned();
+        return true;
+    }
+    let suffix = format!("…[truncated:{}]", compact_digest(text, fold_ascii));
     let mut end = MAX_TIMELINE_IDENTITY_TEXT_BYTES - suffix.len();
-    while !value.is_char_boundary(end) {
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
     // Release the original allocation when the session retains this row.
-    *value = format!("{}{}", &value[..end], suffix);
+    *value = format!("{}{}", &text[..end], suffix);
     true
 }
 
@@ -705,9 +714,12 @@ fn refresh_correlations_with_limit(
             ..
         } = origin
         {
-            restored_copies
+            let best = restored_copies
                 .entry(event_copy_key(origin))
-                .or_insert(stable_id);
+                .or_insert((origin, stable_id));
+            if event_copy_priority(origin) > event_copy_priority(best.0) {
+                *best = (origin, stable_id);
+            }
         }
     }
     if !restored_copies.is_empty() {
@@ -732,7 +744,10 @@ fn refresh_correlations_with_limit(
                 ..
             } => {
                 observation_digest.is_none()
-                    && restored_copies.get(&event_copy_key(origin)) == Some(&stable_id)
+                    && restored_copies
+                        .get(&event_copy_key(origin))
+                        .map(|(_, id)| *id)
+                        == Some(stable_id)
             }
             _ => true,
         })
@@ -980,17 +995,16 @@ impl TimelineBuilder {
             .filter(|origin| matches!(origin, TimelineOrigin::Event { .. }));
         // Only preexisting rows can own a saved gap. Index the bounded gap
         // list rather than copying the entire set of retained row IDs.
-        let mut pending: HashMap<_, _> = prior
-            .iter()
-            .take(MAX_CORRELATION_GAPS)
-            .map(|gap| (gap.source.as_str(), gap))
-            .collect();
+        let mut pending: HashMap<_, Vec<_>> = HashMap::new();
+        for gap in prior.iter().take(MAX_CORRELATION_GAPS) {
+            pending.entry(gap.source.as_str()).or_default().push(gap);
+        }
         let mut prior_gaps = Vec::new();
         if !pending.is_empty() {
             for origin in retained.clone() {
                 if let TimelineOrigin::Event { stable_id, .. } = origin {
-                    if let Some(gap) = pending.remove(stable_id.as_str()) {
-                        prior_gaps.push(gap);
+                    if let Some(gaps) = pending.remove(stable_id.as_str()) {
+                        prior_gaps.extend(gaps);
                     }
                 }
             }
@@ -1032,6 +1046,9 @@ impl TimelineBuilder {
         for (pending, occurrence) in self.events.iter_mut().zip(occurrences) {
             apply_event_occurrence(pending.origin_mut(), occurrence, true);
         }
+        copies.sort_unstable_by(|left, right| {
+            event_copy_priority(right).cmp(&event_copy_priority(left))
+        });
         for origin in copies
             .into_iter()
             .chain(self.events.iter_mut().map(PendingEvent::origin_mut))

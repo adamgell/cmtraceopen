@@ -1471,6 +1471,27 @@ pub fn correlate_origins<'a>(
     correlate_origins_with_omissions(origins, std::iter::empty())
 }
 
+/// Prefer an original, then any reuse warning, then the lowest decimal occurrence.
+/// Compare only equivalent observations. Non-event origins have no priority.
+pub fn event_copy_priority(origin: &TimelineOrigin) -> Option<impl Ord + '_> {
+    let TimelineOrigin::Event {
+        identity_conflicts,
+        duplicate_of,
+        stable_id,
+        ..
+    } = origin
+    else {
+        return None;
+    };
+    Some((
+        duplicate_of.is_none(),
+        identity_conflicts
+            .iter()
+            .any(|name| name == REUSED_EVENT_RECORD_ID),
+        std::cmp::Reverse((stable_id.len(), stable_id.as_str())),
+    ))
+}
+
 /// Public evidence for validating an explicit `duplicateOf` link.
 /// Equal keys alone cannot establish that two native events are copies.
 pub fn event_copy_key(origin: &TimelineOrigin) -> Option<impl Eq + std::hash::Hash + '_> {
@@ -1643,24 +1664,7 @@ pub fn correlate_origins_with_prior_gaps<'a>(
                 selected.len()
             };
             if let Some(&current) = selected.get(slot) {
-                // Prefer an original. For equivalent copies order decimal
-                // occurrence suffixes by length and then by value.
-                let priority = |row: &'a TimelineOrigin| match row {
-                    TimelineOrigin::Event {
-                        identity_conflicts,
-                        duplicate_of,
-                        stable_id,
-                        ..
-                    } => (
-                        duplicate_of.is_none(),
-                        identity_conflicts
-                            .iter()
-                            .any(|name| name == REUSED_EVENT_RECORD_ID),
-                        std::cmp::Reverse((stable_id.len(), stable_id.as_str())),
-                    ),
-                    _ => unreachable!("only event observations share a slot"),
-                };
-                if priority(origin) > priority(current) {
+                if event_copy_priority(origin) > event_copy_priority(current) {
                     selected[slot] = origin;
                 }
                 continue;
