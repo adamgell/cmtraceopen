@@ -20,7 +20,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- **DsRegCmd separates MDM URL presence from confirmed enrollment (#869)**. `DsregcmdDerived` gains the public field `mdm_urls_present`. Add `mdm_urls_present: None` to struct literals. See the [migration notes](crates/cmtraceopen-parser/README.md#versioning).
+- **DsRegCmd separates MDM URL presence from confirmed enrollment (#869)**. `DsregcmdDerived` gains two public fields. When no evidence was collected, add `mdm_urls_present: None` and `confirmed_enrollment_count: None` to struct literals. See the [migration notes](crates/cmtraceopen-parser/README.md#versioning).
   - `mdm_enrolled` is `Some(true)` when a registry entry has a reconciled `EnrollmentState` of 1 and a matching EnterpriseMgmt task GUID. `Some(false)` requires a readable Enrollments export with no entries and an empty EnterpriseMgmt task list with `querySucceeded` set to `true`. Missing task evidence or a nonempty query with no usable GUIDs leaves enrollment unknown (`None`).
   - The verdict summary uses `mdmEnrolled`. The MDM Signals card uses `mdmUrlsPresent` for URL presence. It shows “Not enrolled” for a negative verdict and “Registry only” for confirmed enrollment without URLs. Only a negative verdict on an Entra-joined device raises `enrollment-missing-on-joined`.
 - **Find match contrast (#890)** now uses an outline so the severity text keeps its original background and contrast.

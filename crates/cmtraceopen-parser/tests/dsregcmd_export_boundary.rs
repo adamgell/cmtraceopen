@@ -857,6 +857,27 @@ fn published_tasks_mask_embedded_identity_literals() {
 const EMBEDDED_GUID: &str = "deadbeef-2222-3333-4444-555555555555";
 
 #[test]
+fn braced_device_guid_outranks_a_tenant_prefix_without_enrollment_evidence() {
+    let braced = format!("{{{EMBEDDED_GUID}}}");
+    let capture = format!(
+        " AzureAdJoined : YES\n TenantName : {{deadbeef\n DeviceId : {braced}\n Server Message : discovery failed for {braced} then {EMBEDDED_GUID} and {{deadbeef\n"
+    );
+    let result = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+    let device = redact_field_value("device", EMBEDDED_GUID);
+    let tenant = redact_field_value("tenant", "{deadbeef");
+    assert_eq!(
+        result.facts.device_details.device_id.as_deref(),
+        Some(device.as_str())
+    );
+    let expected = format!("discovery failed for {device} then {device} and {tenant}");
+    assert_eq!(
+        result.facts.registration.server_message.as_deref(),
+        Some(expected.as_str())
+    );
+    assert!(redacted_status_text(&capture).ends_with(&format!(" Server Message : {expected}\n")));
+}
+
+#[test]
 fn published_tasks_mask_overwritten_capture_identities() {
     use cmtraceopen_parser::dsregcmd::DsregcmdScheduledTaskEvidence;
 

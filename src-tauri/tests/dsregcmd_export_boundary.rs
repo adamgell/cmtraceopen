@@ -373,6 +373,7 @@ fn enrollment_export_rejects_malformed_guid_headers_without_losing_empty_root() 
         format!("{{{DEVICE_ID}"),
         format!("{DEVICE_ID}}}"),
         DEVICE_ID[..DEVICE_ID.len() - 1].to_string(),
+        DEVICE_ID.replace('-', ""),
         "aAaAaAaG-1111-2222-3333-bBbBbBbBbBbB".to_string(),
         "aAaAaAa\u{FF27}-1111-2222-3333-bBbBbBbBbBbB".to_string(),
         DEVICE_ID.replacen('-', "\u{FF0D}", 1),
@@ -393,6 +394,7 @@ fn missing_both_header_delimiters_cannot_reassign_enrollment_state() {
         for root in [
             ENROLLMENTS.to_owned(),
             ENROLLMENTS.to_ascii_lowercase(),
+            ENROLLMENTS.replace('_', "-"),
             r"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Enrollments".to_owned(),
             r"HKEY_LOCAL_MACHINE\SOFTWARE\Other".to_owned(),
         ] {
@@ -495,6 +497,20 @@ fn enrollment_export_malformed_state_names_leave_the_state_unknown() {
                 assert_eq!(evidence.enrollments[0].enrollment_state, None, "{body}");
             }
         }
+    }
+}
+
+#[test]
+fn enrollment_export_unterminated_quoted_identifiers_are_unknown() {
+    let key = format!(r"[{ENROLLMENTS}\{DEVICE_ID}]");
+    for (name, value) in [("ProviderID", "MS DM Server"), ("UPN", UPN)] {
+        let body = format!("{key}\r\n\"EnrollmentState\"=dword:00000001\r\n\"{name}\"=\"{value}");
+        let evidence = enrollment_export(&body).unwrap();
+        assert_eq!(evidence.enrollment_count, 1);
+        let entry = &evidence.enrollments[0];
+        assert_eq!(entry.enrollment_state, Some(1));
+        assert_eq!(entry.provider_id, None, "{name}");
+        assert_eq!(entry.upn, None, "{name}");
     }
 }
 

@@ -222,7 +222,8 @@ impl IdentityLiterals {
     fn insert(&mut self, literal: &str, kind: &'static str, requires_boundary: bool) {
         self.matcher.take();
         let canonical = canonical_identity(literal);
-        self.values
+        let entry = self
+            .values
             .entry(caseless_key(&canonical))
             .and_modify(|entry| entry.requires_boundary |= requires_boundary)
             .or_insert_with(|| ClassifiedLiteral {
@@ -231,6 +232,12 @@ impl IdentityLiterals {
                 token: identity_token(literal, kind),
                 requires_boundary,
             });
+        // Match the full braced spelling before a shorter literal can claim the opening brace.
+        if let Some(guid) = super::extended::unbraced_guid(&entry.canonical) {
+            let alias = caseless_key(&format!("{{{guid}}}"));
+            let classified = entry.clone();
+            self.values.insert(alias, classified);
+        }
     }
 
     /// The token this identity already reached, when it is one of the classified
@@ -389,16 +396,11 @@ impl Projection {
         for key in keys {
             let braced = format!("{{{key}}}");
             if self.text(&key) != key || self.text(&braced) != braced {
-                masked.push((key, braced));
+                masked.push(key);
             }
         }
-        for (key, braced) in masked {
+        for key in masked {
             self.literals.push_identifier(&key, "sensitive");
-            // Canonicalization strips braces. Match the entire braced spelling too,
-            // so a shorter literal starting at the brace cannot expose the suffix.
-            if let Some(entry) = self.literals.classified(&key).cloned() {
-                self.literals.values.insert(caseless_key(&braced), entry);
-            }
         }
     }
 

@@ -243,6 +243,7 @@ pub fn load_proxy_evidence(bundle_path: &Path) -> Option<DsregcmdProxyEvidence> 
 pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollmentEvidence> {
     let path = registry_file_path(bundle_path, ENROLLMENTS_FILE)?;
     let content = read_registry_export(&path, true)?;
+    let mut continuing_hex = false;
     if !reg_key_headers(&content)
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
         || content.lines().any(|line| {
@@ -250,8 +251,17 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             if line.contains('\0') {
                 return true;
             }
-            if line.starts_with([';', '#']) {
+            if line.is_empty() || line.starts_with([';', '#']) {
                 return false;
+            }
+            if continuing_hex {
+                static HEX_ROW: std::sync::LazyLock<regex::Regex> =
+                    std::sync::LazyLock::new(|| {
+                        regex::Regex::new(r"(?i)^[0-9a-f]{2}(?:,\s*[0-9a-f]{2})*(?:,\s*\\)?$")
+                            .expect("valid registry hex continuation")
+                    });
+                continuing_hex = line.ends_with('\\');
+                return !HEX_ROW.is_match(line);
             }
             if let Some(path) = reg_key_header(line) {
                 let mut components = path.split('\\');
@@ -267,16 +277,32 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                     .iter()
                     .any(|known| hive.eq_ignore_ascii_case(known));
             }
-            // A damaged header can lose both brackets. Never let its values
-            // bind to the preceding GUID. A registry value may quote a key path.
-            !matches!(reg_field(line), Some((_, Some(_))))
-                && (line.starts_with('[')
-                    || line.ends_with(']')
-                    || line
-                        .as_bytes()
-                        .windows(5)
-                        .any(|part| part.eq_ignore_ascii_case(b"HKEY_")))
+            // A damaged header can lose the brackets and the spelling of its hive.
+            // Only recognized rows can safely continue the previous key.
+            let preamble = line.trim_start_matches('\u{feff}');
+            if preamble.eq_ignore_ascii_case("Windows Registry Editor Version 5.00")
+                || preamble.eq_ignore_ascii_case("REGEDIT4")
+            {
+                return false;
+            }
+            let name = match reg_field(line) {
+                Some((_, Some(value))) => {
+                    continuing_hex = value.ends_with('\\')
+                        && value
+                            .get(..3)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("hex"));
+                    return false;
+                }
+                Some((name, None)) if name != "\"\"" => name,
+                _ => line.split(['=', ' ', '\t']).next().unwrap_or_default(),
+            };
+            // Let reg_named_values record a damaged tracked name as an unknown vote.
+            let name = name.trim_matches(['"', '\\']);
+            !["EnrollmentState", "UPN", "ProviderID"]
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
         })
+        || continuing_hex
     {
         return None;
     }
@@ -294,6 +320,7 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             // could hide an enrollment, so it cannot support an empty result.
             let segment = child.split('\\').next().unwrap_or_default();
             if segment.contains(['{', '}'])
+                || (segment.len() == 32 && segment.bytes().all(|b| b.is_ascii_hexdigit()))
                 || segment
                     .split('-')
                     .map(|group| group.chars().count())
@@ -339,11 +366,15 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 });
             record_vote(&mut fields.state, state);
         } else if name.eq_ignore_ascii_case("UPN") || name.eq_ignore_ascii_case("ProviderID") {
+            static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r#"^"(?:\\.|[^"\\])*"$"#).expect("valid registry string")
+            });
             let text = value
+                .filter(|raw| QUOTED.is_match(raw))
                 .and_then(parse_registry_value)
-                .map(|value| match value {
-                    RegistryValue::String(text) => text,
-                    RegistryValue::Dword(number) => number.to_string(),
+                .and_then(|value| match value {
+                    RegistryValue::String(text) => Some(text),
+                    RegistryValue::Dword(_) => None,
                 });
             let field = if name.eq_ignore_ascii_case("UPN") {
                 &mut fields.upn
