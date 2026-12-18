@@ -567,6 +567,10 @@ function beginRequest(kind?: "liveQuery"): string | null {
   tailStopGapOwners.clear();
   cancelAllPendingStreams();
   tailSequences.clear();
+  // Register pending Stops before subscribers see the detached watch.
+  for (const [staleId, channels] of cleanupRequests) {
+    for (const channel of channels) observeStaleTailStop(staleId, channel);
+  }
   useEvtxStore.setState({
     tailMode: null,
     ...(kind !== "liveQuery" ? { deferredClearError: null } : {}),
@@ -574,9 +578,6 @@ function beginRequest(kind?: "liveQuery"): string | null {
     tailChannels: new Set<string>(),
     tailCoverageGaps: [],
   });
-  for (const [staleId, channels] of cleanupRequests) {
-    for (const channel of channels) observeStaleTailStop(staleId, channel);
-  }
   // Publishing the reset can synchronously start a newer request.
   return isCurrentRequest(requestId) ? requestId : null;
 }
@@ -1743,6 +1744,12 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     // The active live refetch can still settle while its native request is current.
     const requestId = beginRequest("liveQuery");
     if (requestId === null) return;
+    // A subscriber can start Clear while beginRequest publishes the tail reset.
+    if (state.sourceMode === "live" && isEventLogSourceClearing(get())) {
+      activeLiveQueryRequestId = null;
+      refreshRequested = true;
+      return;
+    }
     const generation = state.loadGeneration + 1;
     const remoteMachine = state.remoteMachine;
     const startTime = performance.now();

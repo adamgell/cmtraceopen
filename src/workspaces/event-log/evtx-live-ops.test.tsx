@@ -369,6 +369,141 @@ describe("event-log live operations", () => {
     expect(after.tailRequestId).toBeNull();
   });
 
+  it("blocks a synchronous Clear subscriber when enumeration detaches a live watch", async () => {
+    const channel = "Application";
+    useEvtxStore.setState({ loadedChannels: new Set([channel]) });
+    const { startLiveTail, enumerateChannels, clearChannel } = useEvtxStore.getState();
+    await startLiveTail();
+    const requestId = requireRequestId(useEvtxStore.getState().tailRequestId);
+    const stop = deferred<void>();
+    const bridge = requireBridge();
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_stop_tail" && args.requestId === requestId) await stop.promise;
+      if (name === "evtx_enumerate_channels") return [];
+      return bridge(name, args);
+    });
+    let attempt: ReturnType<typeof clearChannel> | undefined;
+    const unsubscribe = useEvtxStore.subscribe((state, previous) => {
+      if (previous.tailRequestId !== requestId || state.tailRequestId !== null) return;
+      unsubscribe();
+      attempt = clearChannel(channel, true);
+    });
+    const opening = enumerateChannels();
+    try {
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { requestId, channel }));
+      expect(attempt).toBeDefined();
+      expect(invoke).not.toHaveBeenCalledWith("evtx_clear_channel", expect.anything());
+    } finally {
+      unsubscribe();
+      await act(async () => {
+        stop.resolve(undefined);
+        await Promise.all([opening, attempt]);
+      });
+    }
+    expect(await attempt).toMatchObject({ status: "unavailable" });
+  });
+
+  it("keeps a synchronous Clear subscriber ahead of Refresh and never restores cleared rows", async () => {
+    const channel = "Application";
+    let rows = [tailRecord(11)];
+    useEvtxStore.setState({ loadedChannels: new Set([channel]), records: rows });
+    const { clearChannel, refreshLoadedChannels } = useEvtxStore.getState();
+    const releaseClear = deferred<void>();
+    const releaseRead = deferred<void>();
+    const complete = requireListener("evtx-record-stream-complete");
+    const bridge = requireBridge();
+    let earlyReads = 0;
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_clear_channel") {
+        await releaseClear.promise;
+        rows = [];
+      }
+      if (name !== "evtx_query_channels") return bridge(name, args);
+      const snapshot = rows;
+      if (snapshot.length) earlyReads++;
+      await releaseRead.promise;
+      complete({ payload: {
+        channel, requestId: requireRequestId(args.requestId), sequenceCount: 0, totalRecords: snapshot.length,
+      } });
+      return {
+        records: snapshot, channels: [{ name: channel, eventCount: snapshot.length, sourceType: "live" }],
+        totalRecords: snapshot.length, parseErrors: 0, errorMessages: [],
+      };
+    });
+    let clearing: ReturnType<typeof clearChannel> | undefined;
+    const unsubscribe = useEvtxStore.subscribe(() => {
+      unsubscribe();
+      clearing = clearChannel(channel, true);
+    });
+    const refreshing = refreshLoadedChannels();
+    try {
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+        "evtx_clear_channel", expect.objectContaining({ channel }),
+      ));
+    } finally {
+      unsubscribe();
+      releaseClear.resolve(undefined);
+      try {
+        await clearing;
+      } finally {
+        releaseRead.resolve(undefined);
+        await refreshing;
+      }
+    }
+    expect(await clearing).toEqual({ status: "cleared" });
+    expect(earlyReads).toBe(0);
+    expect(useEvtxStore.getState().records).toEqual([]);
+    expect(useEvtxStore.getState().isLoading).toBe(false);
+  });
+
+  it("refreshes System once after a synchronous Clear subscriber interrupts a queued filter edit", async () => {
+    const pending = deferred<{ channel: string; result: { status: "cleared" } }>();
+    const complete = requireListener("evtx-record-stream-complete");
+    useEvtxStore.setState({ records: [tailRecord(11)] });
+    invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_clear_channel") return pending.promise;
+      if (name !== "evtx_query_channels") throw new Error("Unexpected command");
+      const channel = Array.isArray(args.channels) ? args.channels[0] : undefined;
+      if (typeof channel !== "string") throw new Error("Missing query channel");
+      complete({ payload: {
+        channel, requestId: requireRequestId(args.requestId), sequenceCount: 0, totalRecords: 1,
+      } });
+      return {
+        records: [{ ...tailRecord(channel === "System" ? 12 : 11), channel, eventId: 1000 }],
+        channels: [{ name: channel, eventCount: 1, sourceType: "live" }],
+        totalRecords: 1, parseErrors: 0, errorMessages: [],
+      };
+    });
+    const { clearChannel, setFilterEventIds } = useEvtxStore.getState();
+    let clearing: ReturnType<typeof clearChannel> | undefined;
+    setFilterEventIds("1000");
+    const unsubscribe = useEvtxStore.subscribe(() => {
+      unsubscribe();
+      clearing = clearChannel("Application", true);
+    });
+    try {
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+        "evtx_clear_channel", expect.objectContaining({ channel: "Application" }),
+      ));
+      expect(invoke).not.toHaveBeenCalledWith("evtx_query_channels", expect.anything());
+    } finally {
+      unsubscribe();
+      await act(async () => {
+        pending.resolve({ channel: "Application", result: { status: "cleared" } });
+        await clearing;
+      });
+    }
+    expect(await clearing).toEqual({ status: "cleared" });
+    await waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
+    expect(invoke.mock.calls.filter(([name]) => name === "evtx_query_channels")).toEqual([
+      ["evtx_query_channels", expect.objectContaining({
+        channels: ["System"],
+        filter: expect.objectContaining({ eventIds: [{ kind: "single", id: 1000 }] }),
+      })],
+    ]);
+    expect(useEvtxStore.getState().records.map(row => [row.channel, row.eventRecordId])).toEqual([["System", 12]]);
+  });
+
   it("does not register a watch when a Start subscriber clears the only channel", async () => {
     const channel = "Application";
     const pending = deferred<{ channel: string; result: { status: "cleared" } }>();
