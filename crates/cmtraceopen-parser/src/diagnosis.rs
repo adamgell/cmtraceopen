@@ -420,7 +420,7 @@ fn is_correlation_id_name(name: &str) -> bool {
 
 fn is_xml_metadata_name(name: &str) -> bool {
     is_correlation_id_name(name)
-        || ["Source Port", "SourcePort", "EventRecordID"]
+        || ["Source Port", "SourcePort", "EventRecordID", "SystemTime"]
             .iter()
             .any(|label| name.trim().eq_ignore_ascii_case(label))
 }

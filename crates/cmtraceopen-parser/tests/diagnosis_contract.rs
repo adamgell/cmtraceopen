@@ -513,6 +513,27 @@ fn diagnosis_boundary_success_ignores_ports_and_record_ids() {
 }
 
 #[test]
+fn diagnosis_boundary_time_created_year_is_not_an_error_code() {
+    // Reduced from event-log-engine-input.json, record 89641.
+    let xml =
+        r#"<Event><System><TimeCreated SystemTime="2026-10-06T18:40:00.000Z"/></System></Event>"#;
+    let mut entry = event_entry("Auto MDM Enroll: Failed");
+    entry.id = 89641;
+    entry.event_id = 76;
+    let fields = ["Data=Auto MDM Enroll: Failed".into()];
+    let event = adapt_event_entry_with_data_and_raw_xml(entry, &fields, xml);
+    assert!(event
+        .findings
+        .iter()
+        .any(|finding| { finding.class == FindingClass::ConfirmedFailure }));
+    assert!(event.error_tokens.is_empty(), "{:?}", event.error_tokens);
+
+    let tokens = enrich_error_tokens(&format!("{xml} ErrorCode=2026"));
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].raw, "2026");
+}
+
+#[test]
 fn diagnosis_boundary_hidden_status_cannot_confirm_failure() {
     for (message, fields, xml) in [
         ("CredentialData:", vec!["Status=Failed".into()], ""),
