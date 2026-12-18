@@ -1968,7 +1968,7 @@ pub fn adapt_event_entry_with_data(entry: EventLogEntry, event_data: &[String]) 
 }
 
 fn redact_diagnostic_xml(value: &str) -> String {
-    crate::intune::apps::windows::common::redact_xml_text(&mask_sensitive_xml(value))
+    crate::intune::apps::windows::common::redact_xml_text(&mask_sensitive_xml(value), None)
 }
 
 fn starts_xml_markup(after_lt: &str) -> bool {
@@ -2289,17 +2289,10 @@ fn mask_xml_layer(
             event => event,
         };
         if let Some(from) = body_start.take() {
-            // Work on the joined body so a CDATA boundary cannot hide a repeated value.
-            // Blanking preserves byte offsets for the original section boundaries.
-            let rendered =
-                blank_rendered_identity_fields(&body, &RenderedFields::new(), &hidden.credentials);
-            if matches!(rendered, Cow::Owned(_))
-                || (mode == XmlMask::Complete && start > body_end)
-                || contains_xml_markup(&body)
-            {
+            if (mode == XmlMask::Complete && start > body_end) || contains_xml_markup(&body) {
                 masked.push_str(&value[copied..from]);
                 masked.push_str(&mask_xml_layer(
-                    &rendered,
+                    &body,
                     Some(&boundaries),
                     hidden,
                     XmlMask::Complete,
@@ -2316,19 +2309,6 @@ fn mask_xml_layer(
             boundaries.clear();
         }
         let (element, empty) = match event {
-            Ok(Event::Text(_)) if !hidden.credentials.is_empty() && cdata_breaks.is_none() => {
-                let end = reader.buffer_position() as usize;
-                if let Cow::Owned(text) = blank_rendered_identity_fields(
-                    &value[start..end],
-                    &RenderedFields::new(),
-                    &hidden.credentials,
-                ) {
-                    copy_visible(&mut masked, copied, start);
-                    masked.push_str(&text);
-                    copied = end;
-                }
-                continue;
-            }
             Ok(Event::Comment(_)) if mode == XmlMask::Complete => {
                 // Keep the text boundary for credential masking, but a comment is not evidence.
                 copy_visible(&mut masked, copied, start);
@@ -2624,12 +2604,23 @@ fn adapt_event_entry_for_family(
     } else if raw_xml.is_empty() {
         String::new()
     } else {
-        crate::intune::apps::windows::common::redact_xml_text(&mask_xml_layer(
-            raw_xml,
-            None,
-            &hidden_xml,
-            XmlMask::Complete,
-        ))
+        let xml = mask_xml_layer(raw_xml, None, &hidden_xml, XmlMask::Complete);
+        let blank_repeats = |text: &str| match blank_rendered_identity_fields(
+            text,
+            &RenderedFields::new(),
+            &hidden_xml.credentials,
+        ) {
+            Cow::Owned(masked) => Some(masked),
+            Cow::Borrowed(_) => None,
+        };
+        crate::intune::apps::windows::common::redact_xml_text(
+            &xml,
+            if hidden_xml.credentials.is_empty() {
+                None
+            } else {
+                Some(&blank_repeats)
+            },
+        )
     };
     let mut explicit_failure_signal = false;
     let mut explicit_success_signal = false;

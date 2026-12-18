@@ -983,7 +983,12 @@ fn project_rendered_fields(
     text: &str,
     xml_boundaries: Option<&[usize]>,
     decoded_entities: bool,
+    blank_repeats: Option<&CredentialMask<'_>>,
 ) -> Option<String> {
+    // A provider may repeat a structured credential across text, entities,
+    // comments and CDATA. Match once on the joined text, keeping byte offsets.
+    let blanked = blank_repeats.and_then(|mask| mask(text));
+    let text = blanked.as_deref().unwrap_or(text);
     let boundaries = xml_boundaries.unwrap_or_default();
     let append = |out: &mut String, value: &str| {
         if xml_boundaries.is_some() {
@@ -1064,7 +1069,7 @@ fn project_rendered_fields(
             copied = span.end;
         }
     }
-    if copied == 0 {
+    if copied == 0 && blanked.is_none() {
         return None;
     }
     copy_visible(&mut output, copied, text.len());
@@ -1075,11 +1080,21 @@ fn project_rendered_fields(
 /// Returns None if the input or projected XML exceeds the text limit.
 /// Callers still apply their normal per-node and attribute redaction rules.
 pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
+    project_xml_fields(value, None)
+}
+
+type CredentialMask<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
+fn project_xml_fields<'a>(
+    value: &'a str,
+    blank_repeats: Option<&CredentialMask<'_>>,
+) -> Option<Cow<'a, str>> {
     if value.len() > MAX_REDACTION_TEXT_BYTES {
         return None;
     }
-    if !value.contains('<')
-        || (!value.contains('&') && !value.contains("<![CDATA[") && !value.contains("<!--"))
+    if blank_repeats.is_none()
+        && (!value.contains('<')
+            || (!value.contains('&') && !value.contains("<![CDATA[") && !value.contains("<!--")))
     {
         return Some(Cow::Borrowed(value));
     }
@@ -1100,7 +1115,11 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
         let cdata = tag.strip_prefix("<![CDATA[");
         let joined = cdata.is_some() || tag.starts_with("<!--");
         let source = &value[cursor..span.start];
-        if joined || cursor != start || source.contains('&') {
+        if joined
+            || cursor != start
+            || source.contains('&')
+            || (blank_repeats.is_some() && !source.is_empty())
+        {
             let decoded = decode_entities(source, true);
             decoded_entities |= decoded.len() != source.len();
             text.push_str(&decoded);
@@ -1115,7 +1134,7 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
             }
             boundaries.dedup();
             if let Some(masked) =
-                project_rendered_fields(&text, Some(&boundaries), decoded_entities)
+                project_rendered_fields(&text, Some(&boundaries), decoded_entities, blank_repeats)
             {
                 output.push_str(&value[copied..start]);
                 output.push_str(&masked);
@@ -1138,8 +1157,8 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
     (output.len() <= MAX_REDACTION_TEXT_BYTES).then_some(Cow::Owned(output))
 }
 
-pub(crate) fn redact_xml_text(value: &str) -> String {
-    let Some(projected) = redact_split_xml_security_fields(value) else {
+pub(crate) fn redact_xml_text(value: &str, blank_repeats: Option<&CredentialMask<'_>>) -> String {
+    let Some(projected) = project_xml_fields(value, blank_repeats) else {
         return REDACTION_OVERSIZE_MARKER.to_owned();
     };
     let mut masked = String::with_capacity(projected.len());
@@ -1193,7 +1212,7 @@ fn redact_security_event_fields(value: &str) -> Cow<'_, str> {
     if !security_event_field_re().is_match(value) {
         return Cow::Borrowed(value);
     }
-    project_rendered_fields(value, None, false).map_or(Cow::Borrowed(value), Cow::Owned)
+    project_rendered_fields(value, None, false, None).map_or(Cow::Borrowed(value), Cow::Owned)
 }
 
 fn mask_rendered_labels(value: &str) -> Cow<'_, str> {

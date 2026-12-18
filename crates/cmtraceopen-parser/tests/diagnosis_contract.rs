@@ -2334,6 +2334,34 @@ fn diagnosis_masks_rendered_compound_credential_repeats() {
             "Enrollment failed",
             "<Event><Message><![CDATA[FooPassword:0xDEAD]]><![CDATA[BEEF]]></Message></Event>",
         ),
+        (
+            "Enrollment failed",
+            "<Event><Message>FooPass&#119;ord:0xDEADBEEF</Message></Event>",
+        ),
+        (
+            "Enrollment failed",
+            "<Event><Message>FooPass<!--segment-->word:0xDEADBEEF</Message></Event>",
+        ),
+        (
+            "Enrollment failed",
+            "<Event><Message>FooPassword:0xDEADBEEF <![CDATA[ErrorCode=0x80070005]]></Message></Event>",
+        ),
+        (
+            "Enrollment failed",
+            "<Event><Message>FooPassword:<![CDATA[0xDEADBEEF]]></Message></Event>",
+        ),
+        (
+            "Enrollment failed",
+            "<Event><Message><![CDATA[FooPassword:]]>0xDEADBEEF</Message></Event>",
+        ),
+        (
+            "Enrollment failed",
+            "<Event><Message>FooPass<![CDATA[word:0xDEAD]]>BEEF</Message></Event>",
+        ),
+        (
+            "Enrollment failed",
+            "<Event><Message>FooPassword:0xDEAD<![CDATA[BEEF]]></Message></Event>",
+        ),
     ] {
         let event = adapt_event_entry_with_data_and_raw_xml(
             event_entry(message),
