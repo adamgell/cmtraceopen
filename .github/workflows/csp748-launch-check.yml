@@ -1,0 +1,120 @@
+name: CSP production IPC check for 748
+on:
+  push:
+    branches: [codex/check-csp-748-97c32633]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: '5f355e290e50582d9acb6feeb4666a5bf6e26b0d'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: |
+          test "$(git rev-parse 'HEAD^{tree}')" = '54e252d37cb5fe10e885792b0e3024a1e5874c52'
+          node --test scripts/event-log-export-workflow.test.mjs scripts/prepare-appimage.test.mjs
+  launch:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: '5f355e290e50582d9acb6feeb4666a5bf6e26b0d'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
+        with:
+          targets: aarch64-apple-darwin
+      - name: Build the exact production preview
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == arm64 ]]
+          [[ "$(git rev-parse 'HEAD^{tree}')" == '54e252d37cb5fe10e885792b0e3024a1e5874c52' ]]
+          npm ci --no-audit --no-fund
+          export SOURCE_COMMIT="$(git rev-parse HEAD)"
+          npm run tauri -- build --target aarch64-apple-darwin --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          name='CMTrace Open.app'
+          identifier=com.cmtrace.open
+          ditto "src-tauri/target/aarch64-apple-darwin/release/bundle/macos/$name" "$RUNNER_TEMP/$name"
+          cd "$RUNNER_TEMP"
+          codesign --force --deep --sign - "$name"
+          codesign --verify --deep --strict "$name"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$name/Contents/Info.plist")" == "$identifier" ]]
+          printf 'APP_NAME=%s\nBUNDLE_ID=%s\n' "$name" "$identifier" >> "$GITHUB_ENV"
+      - name: Verify IPC responses, live delivery and warm open in one process
+        env:
+          BUILD: preview
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/$APP_NAME"
+          cold="$RUNNER_TEMP/IntuneMDMDaemon.log"
+          warm="$RUNNER_TEMP/Company Portal #日.log"
+          nonce=$((GITHUB_RUN_ID % 800 + 100))
+          sed "s/Reporting results/Cobalt $nonce/" src-tauri/tests/corpus/intune_macos/clean/IntuneMDMDaemon.log > "$cold"
+          cp crates/cmtraceopen-parser/tests/fixtures/intune/portal/macos/logs/5.2504.0/basic-records/CompanyPortal.log "$warm"
+          cat > "$RUNNER_TEMP/read.swift" <<'SWIFT'
+          import Vision
+          import Foundation
+          let request = VNRecognizeTextRequest()
+          request.recognitionLevel = .accurate
+          try VNImageRequestHandler(url: URL(fileURLWithPath: CommandLine.arguments[1])).perform([request])
+          let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ").lowercased()
+          let matched = CommandLine.arguments.dropFirst(3).filter { text.contains($0.lowercased()) }
+          let expected = Int(CommandLine.arguments[2])!
+          print("Recognized", matched.count, "of", CommandLine.arguments.count - 3, "row cues. Text regions:", request.results?.count ?? 0)
+          exit(matched.count >= expected ? 0 : 1)
+          SWIFT
+          swiftc "$RUNNER_TEMP/read.swift" -o "$RUNNER_TEMP/read"
+          logdir="$HOME/Library/Logs/$BUNDLE_ID"
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          first_pid=''
+          check() {
+            local doc=$1 phase=$2 observed=no visible=no
+            shift 2
+            open -a "$app" "$doc"
+            for i in {1..20}; do
+              sleep 1
+              if grep -RhF 'Tail watcher started for ' "$logdir" 2>/dev/null | grep -F -- "$(basename "$doc")" >/dev/null; then
+                observed=yes
+                break
+              fi
+            done
+            sleep 2
+            screencapture -x "$RUNNER_TEMP/$phase.png" || return 1
+            sips -Z 3600 "$RUNNER_TEMP/$phase.png" --out "$RUNNER_TEMP/large.png" >/dev/null
+            if "$RUNNER_TEMP/read" "$RUNNER_TEMP/large.png" "$@" || "$RUNNER_TEMP/read" "$RUNNER_TEMP/$phase.png" "$@"; then
+              visible=yes
+            fi
+            pid=$(pgrep -f "^$app/Contents/MacOS/$exe" || true)
+            echo "$BUILD $phase watcher=$observed visible=$visible pid=$pid"
+            [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+            if [[ "$phase" == cold ]]; then first_pid=$pid; else [[ "$first_pid" == "$pid" ]] || return 1; fi
+            [[ $observed == yes && $visible == yes ]]
+          }
+          check "$cold" cold 1 "Cobalt $nonce"
+          # The appended row cannot have come from the initial open.
+          printf '2026-07-29 09:10:13:100 | IntuneMDM-Daemon | I | 102 | AppInstaller | Amber %s\n' "$nonce" >> "$cold"
+          delivered=no
+          for i in {1..8}; do
+            sleep 2
+            [[ "$(pgrep -f "^$app/Contents/MacOS/$exe")" == "$first_pid" ]]
+            screencapture -x "$RUNNER_TEMP/live.png"
+            sips -Z 3600 "$RUNNER_TEMP/live.png" --out "$RUNNER_TEMP/large.png" >/dev/null
+            if "$RUNNER_TEMP/read" "$RUNNER_TEMP/large.png" 1 "Amber $nonce" || "$RUNNER_TEMP/read" "$RUNNER_TEMP/live.png" 1 "Amber $nonce"; then
+              delivered=yes
+              break
+            fi
+          done
+          echo "live append visible=$delivered pid=$first_pid"
+          [[ $delivered == yes ]]
+          check "$warm" warm 1 'Sync deferred' 'Sign-in requested' 'Company Portal version'
