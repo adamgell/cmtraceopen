@@ -236,7 +236,24 @@ pub struct DsregcmdDerived {
     pub phase_summary: String,
     pub capture_confidence: DsregcmdCaptureConfidence,
     pub capture_confidence_reason: String,
+    /// Registry-confirmed enrollment:
+    /// - Some(true) when at least one enrollment is confirmed by its
+    ///   reconciled registry state and matching EnterpriseMgmt task GUID.
+    /// - `Some(false)` only when the Enrollments export has no enrollments
+    ///   and a successful EnterpriseMgmt query lists no tasks.
+    /// - `None` when either collection is missing, an enrollment exists that
+    ///   no task confirms, or a listed task conflicts with an empty registry.
+    ///
+    /// URL presence never sets it; see `mdm_urls_present`.
     pub mdm_enrolled: Option<bool>,
+    /// Distinct enrollments corroborated in the capture. None means the
+    /// registry or scheduled-task evidence was not collected.
+    pub confirmed_enrollment_count: Option<u32>,
+    /// Whether the dsregcmd capture shows an `MdmUrl` or `MdmComplianceUrl`.
+    /// `Some(true)` or `None`: `None` when the capture does not show the fields
+    /// or shows them empty, `-` or `n/a`. URL presence does not prove
+    /// enrollment; see `mdm_enrolled`.
+    pub mdm_urls_present: Option<bool>,
     pub missing_mdm: Option<bool>,
     pub compliance_url_present: Option<bool>,
     pub missing_compliance_url: Option<bool>,
@@ -310,6 +327,10 @@ pub struct DsregcmdEnrollmentEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DsregcmdEnrollmentEvidence {
+    /// Enrollment registry keys: distinct GUID keys under the Enrollments root,
+    /// whatever their values or state. It errs high on purpose and feeds only
+    /// the negative MDM verdict. Positive claims require corroborating task
+    /// evidence.
     pub enrollment_count: u32,
     #[serde(default)]
     pub enrollments: Vec<DsregcmdEnrollmentEntry>,
@@ -347,8 +368,19 @@ pub struct DsregcmdActiveEvidence {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DsregcmdScheduledTaskEvidence {
-    #[serde(default)]
     pub enterprise_mgmt_guids: Vec<String>,
+}
+
+impl DsregcmdScheduledTaskEvidence {
+    pub(super) fn validated(mut self) -> Option<Self> {
+        // Only an originally empty query can prove that no tasks were present.
+        if self.enterprise_mgmt_guids.is_empty() {
+            return Some(self);
+        }
+        self.enterprise_mgmt_guids
+            .retain(|guid| super::extended::unbraced_guid(guid).is_some());
+        (!self.enterprise_mgmt_guids.is_empty()).then_some(self)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -417,7 +449,8 @@ impl DsregcmdBundleEvidence {
         result.proxy_evidence = proxy_evidence;
         result.enrollment_evidence = enrollment_evidence;
         result.active_evidence = active_evidence;
-        result.scheduled_task_evidence = scheduled_task_evidence;
+        result.scheduled_task_evidence =
+            scheduled_task_evidence.and_then(DsregcmdScheduledTaskEvidence::validated);
         result.event_log_analysis = event_log_analysis;
     }
 }

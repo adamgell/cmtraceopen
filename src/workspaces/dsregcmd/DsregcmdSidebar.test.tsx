@@ -42,13 +42,14 @@ vi.mock("@tanstack/react-virtual", () => ({
 const CAPTURED_AT = "2026-07-13T09:12:00.000Z";
 
 function seed(overrides: Partial<DsregcmdSourceContext> = {}, withEventLogs = true) {
-  const result = analysisResult();
+  const context = { ...fixtureSourceContext(), ...overrides };
+  const result = analysisResult(context.bundlePath !== null);
   if (!withEventLogs) {
     result.eventLogAnalysis = null;
   }
   useDsregcmdStore
     .getState()
-    .setResults("AzureAdJoined : YES", result, { ...fixtureSourceContext(), ...overrides });
+    .setResults("AzureAdJoined : YES", result, context);
   return result;
 }
 
@@ -65,7 +66,10 @@ afterEach(() => {
 
 describe("DsregcmdSidebar source card", () => {
   it("renders the neutral badge, label, kind line, and counts for a file", () => {
-    seed();
+    const result = seed(fixtureSourceContext("file"));
+    expect(result.eventLogAnalysis).toBeNull();
+    expect(result.enrollmentEvidence).toBeNull();
+    expect(result.derived.confirmedEnrollmentCount).toBeNull();
     render(<DsregcmdSidebar />);
 
     expect(screen.getByText("DSREGCMD")).toBeInTheDocument();
@@ -291,7 +295,7 @@ describe("DsregcmdSidebar on this page", () => {
   });
 
   it("disables Event logs accessibly when the source has no event log data", () => {
-    seed({}, false);
+    seed(fixtureSourceContext("file"), false);
     render(<DsregcmdSidebar />);
 
     const item = screen.getByRole("link", { name: /^Event logs/ });
@@ -394,7 +398,7 @@ describe("DsregcmdSidebar on this page", () => {
       result.eventLogAnalysis!.liveQuery!.perChannelEntryLimit = 200;
       result.eventLogAnalysis!.liveQuery!.channels = [
         { channel: "AadOperational", channelDisplay: "AAD", channelPath: "p", sourceFile: "f", status: "Success", entryCount: 200, errorMessage: null },
-      ] as never;
+      ];
       render(<DsregcmdSidebar />);
 
       const item = screen.getByRole("link", { name: /^Event logs/ });
@@ -416,15 +420,22 @@ describe("DsregcmdSidebar on this page", () => {
       const result = analysisResult();
       result.eventLogAnalysis = {
         ...result.eventLogAnalysis!,
-        totalEntryCount: 5,
+        sourceKind: "Bundle",
         liveQuery: null,
       };
+      const context = fixtureSourceContext();
       useDsregcmdStore
         .getState()
-        .setResults("AzureAdJoined : YES", result, fixtureSourceContext());
+        .setResults("AzureAdJoined : YES", result, {
+          ...context,
+          source: { kind: "folder", path: context.bundlePath! },
+          requestedPath: context.bundlePath,
+          displayLabel: "Imported capture",
+          capturedAt: null,
+        });
       render(<DsregcmdSidebar />);
 
-      expect(screen.getByRole("link", { name: /^Event logs/ })).toHaveTextContent("Event logs5");
+      expect(screen.getByRole("link", { name: /^Event logs/ })).toHaveTextContent("Event logs1");
     });
   });
 });
