@@ -12,34 +12,21 @@ use crate::timestamp::{
 struct TimelineEvent {
     event: IntuneEvent,
     parsed_time: Option<EvidenceTimestamp>,
-    source_identity: String,
-}
-
-#[derive(Hash, PartialEq, Eq)]
-struct PairedEventKey {
-    guid: Option<String>,
-    event_type: IntuneEventType,
-    source_identity: String,
 }
 
 #[derive(Hash, PartialEq, Eq)]
 struct ExactEventKey {
-    source_identity: String,
+    source_identity: std::path::PathBuf,
+    origin: super::models::EventOrigin,
     event_type: IntuneEventType,
     status: IntuneStatus,
     start_time: Option<String>,
     end_time: Option<String>,
     guid: Option<String>,
-    name: String,
-    detail: String,
+    display: Option<(String, String)>,
 }
 
-/// Sort events chronologically and deduplicate paired events.
-/// After `event_tracker::extract_events` has already paired start/end events,
-/// this function cleans up the timeline by:
-/// 1. Removing "end" events that were consumed by pairing
-/// 2. Sorting by start_time
-/// 3. Re-assigning sequential IDs
+/// Sort extracted events, deduplicate timestamped copies and assign sequential IDs.
 pub fn build_timeline(events: Vec<IntuneEvent>) -> Vec<IntuneEvent> {
     let mut timeline = deduplicate_events(events);
 
@@ -72,74 +59,69 @@ pub fn build_timeline(events: Vec<IntuneEvent>) -> Vec<IntuneEvent> {
     timeline.into_iter().map(|entry| entry.event).collect()
 }
 
-/// Remove duplicate or already-consumed events before timeline ordering.
-/// This keeps paired start events, drops consumed completion rows when they
-/// still leak through, and removes exact duplicate entries from the same file.
+fn rotation_family(event: &IntuneEvent) -> std::path::PathBuf {
+    Path::new(&event.source_file).with_file_name(normalized_source_identity(&event.source_file))
+}
+
+/// An overlapping rotation can carry just the terminal row of a complete pair.
+/// Prefer that pair regardless of the order in which the files were read.
 fn deduplicate_events(events: Vec<IntuneEvent>) -> Vec<TimelineEvent> {
-    let prepared_events: Vec<TimelineEvent> = events
-        .into_iter()
-        .map(|event| TimelineEvent {
-            parsed_time: parsed_event_time(&event),
-            source_identity: normalized_source_identity(&event.source_file),
-            event,
+    let consumed: HashSet<_> = events
+        .iter()
+        .filter_map(|event| {
+            let terminal = event.origin.completion?.record?;
+            Some((
+                rotation_family(event),
+                terminal,
+                event.event_type,
+                event.guid.clone(),
+            ))
         })
         .collect();
-
-    let mut paired_keys: HashSet<PairedEventKey> = HashSet::with_capacity(prepared_events.len());
-    for prepared_event in &prepared_events {
-        if prepared_event.event.end_time.is_some() {
-            paired_keys.insert(PairedEventKey {
-                guid: prepared_event.event.guid.clone(),
-                event_type: prepared_event.event.event_type,
-                source_identity: prepared_event.source_identity.clone(),
-            });
-        }
-    }
-
-    let mut seen_exact: HashSet<ExactEventKey> = HashSet::with_capacity(prepared_events.len());
-    let mut result = Vec::with_capacity(prepared_events.len());
-    for prepared_event in prepared_events {
-        let exact_key = ExactEventKey {
-            source_identity: prepared_event.source_identity.clone(),
-            event_type: prepared_event.event.event_type,
-            status: prepared_event.event.status,
-            start_time: prepared_event.event.start_time.clone(),
-            end_time: prepared_event.event.end_time.clone(),
-            guid: prepared_event.event.guid.clone(),
-            name: prepared_event.event.name.clone(),
-            detail: prepared_event.event.detail.clone(),
-        };
-
-        if !seen_exact.insert(exact_key) {
-            continue;
-        }
-
-        if prepared_event.event.end_time.is_some() {
-            result.push(prepared_event);
-            continue;
-        }
-
-        if prepared_event.event.guid.is_none() {
-            result.push(prepared_event);
-            continue;
-        }
-
-        let key = PairedEventKey {
-            guid: prepared_event.event.guid.clone(),
-            event_type: prepared_event.event.event_type,
-            source_identity: prepared_event.source_identity.clone(),
-        };
-        let is_consumed_end = matches!(
-            prepared_event.event.status,
-            IntuneStatus::Success | IntuneStatus::Failed | IntuneStatus::Timeout
-        ) && paired_keys.contains(&key);
-
-        if !is_consumed_end {
-            result.push(prepared_event);
-        }
-    }
-
-    result
+    let mut seen = HashSet::with_capacity(events.len());
+    events
+        .into_iter()
+        .filter(|event| {
+            let source_identity = rotation_family(event);
+            if event.origin.completion.is_none() {
+                if let Some(record) = event.origin.record {
+                    if consumed.contains(&(
+                        source_identity.clone(),
+                        record,
+                        event.event_type,
+                        event.guid.clone(),
+                    )) {
+                        return false;
+                    }
+                }
+            }
+            // A start row alone cannot prove two clockless outcomes are copies.
+            event
+                .origin
+                .completion
+                .is_some_and(|end| end.record.is_none())
+                || (event.start_time.is_none() && event.origin.record.is_none())
+                || seen.insert(ExactEventKey {
+                    source_identity,
+                    origin: event.origin,
+                    event_type: event.event_type,
+                    status: event.status,
+                    start_time: event.start_time.clone(),
+                    end_time: event.end_time.clone(),
+                    guid: event.guid.clone(),
+                    // Rendered context can include segment-specific line numbers.
+                    display: event
+                        .origin
+                        .record
+                        .is_none()
+                        .then(|| (event.name.clone(), event.detail.clone())),
+                })
+        })
+        .map(|event| TimelineEvent {
+            parsed_time: parsed_event_time(&event),
+            event,
+        })
+        .collect()
 }
 
 pub fn normalized_source_identity(source_file: &str) -> String {
@@ -353,6 +335,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -371,6 +354,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ])
         .expect("timestamp bounds");
@@ -405,6 +389,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -423,6 +408,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ];
 
@@ -452,6 +438,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -470,6 +457,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ]);
 
@@ -496,6 +484,7 @@ mod tests {
             end_time_epoch: None,
             script_body: None,
             parent_app_guid: None,
+            origin: Default::default(),
         };
 
         let timeline = build_timeline(vec![event.clone(), event]);
@@ -521,6 +510,7 @@ mod tests {
             end_time_epoch: None,
             script_body: None,
             parent_app_guid: None,
+            origin: Default::default(),
         };
 
         let mut rotated = event.clone();
@@ -552,6 +542,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -570,6 +561,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ]);
 
@@ -627,6 +619,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -645,6 +638,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ]);
 
@@ -677,6 +671,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 99,
@@ -695,6 +690,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ]);
 
