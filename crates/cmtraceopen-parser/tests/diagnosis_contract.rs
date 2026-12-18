@@ -474,6 +474,68 @@ fn diagnosis_boundary_structured_source_port_is_not_an_error_code() {
 }
 
 #[test]
+fn diagnosis_boundary_success_ignores_ports_and_record_ids() {
+    let cases = [
+        ("Url=https://mdm.example:1355/", ""),
+        (
+            "",
+            r#"<Event><EventData><Data Name="Source Port">1355</Data></EventData></Event>"#,
+        ),
+        (
+            "",
+            "<Event><System><EventRecordID>4242</EventRecordID></System></Event>",
+        ),
+    ];
+    let results = cases.map(|(field, xml)| {
+        let mut fields = Vec::new();
+        if !field.is_empty() {
+            fields.push(field.into());
+        }
+        fields.push("Status=Success".into());
+        let mut entry = event_entry("MDM enrollment event received");
+        entry.severity = EventLogSeverity::Information;
+        let event = adapt_event_entry_with_data_and_raw_xml(entry, &fields, xml);
+        let codes: Vec<_> = event
+            .error_tokens
+            .into_iter()
+            .map(|token| token.raw)
+            .collect();
+        let contradiction = event
+            .findings
+            .iter()
+            .any(|finding| finding.class == FindingClass::ContradictoryEvidence);
+        (codes, contradiction)
+    });
+    assert_eq!(
+        results,
+        std::array::from_fn(|_| (Vec::<String>::new(), false))
+    );
+}
+
+#[test]
+fn diagnosis_boundary_hidden_status_cannot_confirm_failure() {
+    for (message, fields, xml) in [
+        ("CredentialData:", vec!["Status=Failed".into()], ""),
+        (
+            "MDM enrollment event received",
+            vec![],
+            r#"<Event><CredentialData><Data Name="Status">Failed</Data></CredentialData></Event>"#,
+        ),
+    ] {
+        let mut entry = event_entry(message);
+        entry.severity = EventLogSeverity::Information;
+        let diagnosis = adapt_event_entry_with_data_and_raw_xml(entry, &fields, xml);
+        assert!(
+            !diagnosis
+                .findings
+                .iter()
+                .any(|finding| { finding.class == FindingClass::ConfirmedFailure }),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn diagnosis_boundary_xml_session_id_preserves_physical_line_breaks() {
     for end in ["\r", "\n", "\r\n"] {
         let xml = format!(
@@ -499,6 +561,23 @@ fn repeated_url_ports_do_not_mask_a_final_exit_code() {
     assert!(!contains_code_token(&text, "1355"));
     text.push_str(" exit code:1355");
     assert!(contains_code_token(&text, "1355"));
+}
+
+#[test]
+fn repeated_literal_host_parentheses_preserve_an_outer_error_wrapper() {
+    use cmtraceopen_parser::error_db::lookup::contains_code_token;
+
+    let ports = "https://mdm)edge.example:1355/ ".repeat(2048);
+    for (opening, closing) in [(r#"(see "docs)" "#, ""), (r#"details="(see "#, "\"")] {
+        let mut text = format!("{ports}{opening}(https://mdm)edge.example:1355/) ");
+        assert!(!contains_code_token(&text, "1355"));
+        text.push_str("https://mdm.example)error:1355");
+        text.push_str(closing);
+        assert!(contains_code_token(&text, "1355"), "{opening}");
+        let tokens = enrich_error_tokens(&text);
+        assert_eq!(tokens.len(), 1, "{opening}");
+        assert_eq!(tokens[0].raw, "1355");
+    }
 }
 
 #[test]
@@ -1017,6 +1096,15 @@ fn empty_credential_label_masks_the_following_language_and_code() {
             .findings
             .iter()
             .all(|finding| finding.class != FindingClass::ContradictoryEvidence));
+        let summary = redacted_display_projection(summarize_cross_source(
+            vec![diagnosis],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let wire = serde_json::to_string(&summary).unwrap();
+        assert!(wire.contains("Status=Failed"), "{message}");
+        assert!(!wire.contains("Enrollment completed"), "{message}");
+        assert!(!wire.contains("0xDEADBEEF"), "{message}");
     }
 }
 

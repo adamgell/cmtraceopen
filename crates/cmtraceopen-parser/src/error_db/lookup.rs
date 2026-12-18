@@ -18,23 +18,40 @@ pub fn contains_code_token(text_lower: &str, code_lower: &str) -> bool {
     }
     let digits = code_lower.strip_prefix(['+', '-']).unwrap_or(code_lower);
     let decimal = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+    let mut matches = code_token_matcher(text_lower);
     text_lower
         .match_indices(code_lower)
-        .any(|(start, code)| is_code_token_at(text_lower, start, start + code.len(), decimal))
+        .any(|(start, code)| matches(start, start + code.len(), decimal))
 }
 
-pub(crate) fn is_code_token_at(text: &str, start: usize, end: usize, numeric: bool) -> bool {
-    let prefix = &text[..start];
-    let suffix = &text[end..];
-    let before_ok = prefix
-        .chars()
-        .next_back()
-        .is_none_or(|c| !is_code_token_char(c) && (!numeric || !matches!(c, '+' | '-')));
-    let after_ok = suffix.chars().next().is_none_or(|c| !is_code_token_char(c));
-    before_ok
-        && after_ok
-        && (!numeric
-            || (!is_dotted_component(prefix, suffix) && !follows_url_authority(prefix, suffix)))
+/// Check candidates in ascending byte order so a message needs only one URL scan.
+pub(crate) fn code_token_matcher(text: &str) -> impl FnMut(usize, usize, bool) -> bool + '_ {
+    let mut ports = url_port_starts(text).peekable();
+    move |start, end, numeric| {
+        let prefix = &text[..start];
+        let suffix = &text[end..];
+        if prefix
+            .chars()
+            .next_back()
+            .is_some_and(|c| is_code_token_char(c) || (numeric && matches!(c, '+' | '-')))
+            || suffix.chars().next().is_some_and(is_code_token_char)
+        {
+            return false;
+        }
+        if !numeric {
+            return true;
+        }
+        if is_dotted_component(prefix, suffix) {
+            return false;
+        }
+        if !prefix.ends_with(':') {
+            return true;
+        }
+        while ports.peek().is_some_and(|port| *port < start) {
+            ports.next();
+        }
+        ports.peek() != Some(&start)
+    }
 }
 
 fn is_dotted_component(prefix: &str, suffix: &str) -> bool {
@@ -48,72 +65,87 @@ fn is_dotted_component(prefix: &str, suffix: &str) -> bool {
             .is_some_and(is_code_token_char)
 }
 
-fn follows_url_authority(prefix: &str, suffix: &str) -> bool {
-    let Some(before_port) = prefix.strip_suffix(':') else {
-        return false;
-    };
-    // Stop at the nearest scheme delimiter or text boundary, even in long URL lists.
-    let Some((slash, '/')) = before_port
-        .char_indices()
-        .rev()
-        .find(|&(_, c)| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '/' | '?' | '#'))
-    else {
-        return false;
-    };
-    let Some(leading) = before_port[..=slash].strip_suffix("://") else {
-        return false;
-    };
-    let authority = &before_port[slash + 1..];
-    if closes_url_wrapper(leading, authority, suffix) {
-        return false;
-    }
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    !host.is_empty()
-        && ((host.starts_with('[') && host.ends_with(']'))
-            || host
-                .chars()
-                .all(|c| c.is_alphanumeric() || ".-_%~!$&'()*+,;=".contains(c)))
+fn url_port_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut scanned = 0;
+    let mut prose = 0usize;
+    let mut quoted = None;
+    let mut suffix_end = 0;
+    let mut last_close = None;
+    text.match_indices("://").filter_map(move |(scheme, _)| {
+        for byte in text[scanned..scheme].bytes() {
+            if byte == b'"' {
+                quoted = quoted.is_none().then_some(0usize);
+                continue;
+            }
+            let depth = quoted.as_mut().unwrap_or(&mut prose);
+            match byte {
+                b'(' => *depth += 1,
+                b')' => *depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        let start = scheme + 3;
+        scanned = start;
+        let authority = text[start..]
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '/' | '?' | '#'))
+            .next()?;
+        let host = authority.rsplit('@').next()?;
+        let port = if host.starts_with('[') {
+            host.split_once("]:")?.1
+        } else {
+            let (name, port) = host.split_once(':')?;
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || ".-_%~!$&'()*+,;=".contains(c))
+            {
+                return None;
+            }
+            port
+        };
+        let digits = port.strip_prefix(['+', '-']).unwrap_or(port);
+        if !digits.as_bytes().first()?.is_ascii_digit() {
+            return None;
+        }
+        let port_start = start + authority.len() - port.len();
+        if quoted.unwrap_or(prose) > 0 && unmatched_close(&text[start..port_start - 1]) {
+            let end = port_start + port.len() - digits.len()
+                + digits.bytes().take_while(u8::is_ascii_alphanumeric).count();
+            let suffix = &text[end..];
+            if !suffix.starts_with(')') {
+                if !suffix.starts_with(['/', '?', '#']) {
+                    return None;
+                }
+                // Several URLs can share a whitespace-delimited suffix. Scan it once.
+                if end >= suffix_end {
+                    let tail = suffix
+                        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+                        .next()?;
+                    suffix_end = end + tail.len();
+                    last_close = tail.rfind(')').map(|offset| end + offset);
+                }
+                if last_close.is_none_or(|close| close < end) {
+                    return None;
+                }
+            }
+        }
+        // A literal close in a recognized host cannot close an outer prose wrapper.
+        scanned = port_start;
+        Some(port_start)
+    })
 }
 
-fn closes_url_wrapper(leading: &str, authority: &str, suffix: &str) -> bool {
+fn unmatched_close(authority: &str) -> bool {
     let mut depth = 0usize;
     for byte in authority.bytes() {
         match byte {
             b'(' => depth += 1,
-            b')' if depth == 0 => {
-                // The closing wrapper may follow the port or path instead.
-                let wrapped_port = suffix.starts_with(')')
-                    || (suffix.starts_with(['/', '?', '#'])
-                        && suffix
-                            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
-                            .next()
-                            .is_some_and(|tail| tail.contains(')')));
-                return !wrapped_port && has_open_url_wrapper(leading);
-            }
+            b')' if depth == 0 => return true,
             b')' => depth -= 1,
             _ => {}
         }
     }
     false
-}
-
-fn has_open_url_wrapper(leading: &str) -> bool {
-    let mut prose = 0usize;
-    let mut quoted = None;
-    for byte in leading.bytes() {
-        if byte == b'"' {
-            // Closing a field discards its parentheses and resumes the surrounding prose.
-            quoted = quoted.is_none().then_some(0);
-            continue;
-        }
-        let depth = quoted.as_mut().unwrap_or(&mut prose);
-        match byte {
-            b'(' => *depth += 1,
-            b')' => *depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    quoted.unwrap_or(prose) > 0
 }
 
 /// Pre-built HashMap from error code values to their ErrorCode entries.

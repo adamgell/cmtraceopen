@@ -418,6 +418,13 @@ fn is_correlation_id_name(name: &str) -> bool {
     CORRELATION_ID_NAMES.contains(&normalized.as_str())
 }
 
+fn is_xml_metadata_name(name: &str) -> bool {
+    is_correlation_id_name(name)
+        || ["Source Port", "SourcePort", "EventRecordID"]
+            .iter()
+            .any(|label| name.trim().eq_ignore_ascii_case(label))
+}
+
 fn xml_element_text_len(text: &str, element: &str) -> Option<usize> {
     let mut remaining = text;
     loop {
@@ -553,15 +560,15 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
                 if name.eq_ignore_ascii_case("name") {
                     named_identity.get_or_insert_with(|| {
                         quick_xml::escape::unescape(value.as_str())
-                            .is_ok_and(|label| is_correlation_id_name(&label))
+                            .is_ok_and(|label| is_xml_metadata_name(&label))
                     });
-                } else if is_correlation_id_name(name) && !value.is_empty() {
+                } else if is_xml_metadata_name(name) && !value.is_empty() {
                     ranges
                         .push(attributes.start() + value.start()..attributes.start() + value.end());
                 }
             }
         }
-        let identity_element = named_identity.unwrap_or_else(|| is_correlation_id_name(tag));
+        let identity_element = named_identity.unwrap_or_else(|| is_xml_metadata_name(tag));
         if identity_element && !field.as_str().ends_with("/>") {
             let after_tag = &message[value_start..];
             let value_length =
@@ -728,7 +735,13 @@ fn error_exclusion_ranges(message: &str) -> [Vec<Range<usize>>; 4] {
 /// Prepare an event message for whole-token matching against known error codes.
 /// Blank only excluded spans so another occurrence of the same code remains searchable.
 pub fn error_code_search_text(message: &str) -> String {
-    let mut text = blank_identity_ranges(message, &error_exclusion_ranges(message)).into_owned();
+    let projected = if contains_xml_markup(message) {
+        redact_diagnostic_xml(message)
+    } else {
+        redact_text(message)
+    };
+    let visible = blank_redaction_tokens(&projected);
+    let mut text = blank_identity_ranges(&visible, &error_exclusion_ranges(&visible)).into_owned();
     text.make_ascii_lowercase();
     text
 }
@@ -755,12 +768,18 @@ pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
             (!overlaps_identifier(start, start + raw.len())).then(|| (start, raw.to_string()))
         })
         .collect::<Vec<_>>();
+    let mut matches_code = crate::error_db::lookup::code_token_matcher(message);
     candidates.extend(error_token_re().find_iter(message).filter_map(|matched| {
         // The token regex can include a sign just before a GUID's first group.
         if overlaps_identifier(matched.start(), matched.end()) {
             return None;
         }
         let raw = matched.as_str();
+        if raw.bytes().all(|byte| byte.is_ascii_digit())
+            && !matches_code(matched.start(), matched.end(), true)
+        {
+            return None;
+        }
         let explicit = raw.starts_with("0x")
             || raw.starts_with("0X")
             || raw.starts_with('+')
@@ -1280,7 +1299,7 @@ fn blank_rendered_identity_fields<'a>(
     Cow::Owned(masked)
 }
 
-fn event_data_pairs(event_data: &[String], raw_xml: &str) -> Vec<(String, String)> {
+fn event_data_pairs(event_data: &[&str], raw_xml: &str) -> Vec<(String, String)> {
     let mut pairs = event_data
         .iter()
         .filter_map(|field| {
@@ -1961,6 +1980,11 @@ fn mask_xml_layer(value: &str, inspect_cdata: bool) -> String {
     masked
 }
 
+fn unfinished_event_part(part: &str) -> bool {
+    let trimmed = part.trim_end();
+    trimmed.is_empty() || trimmed.ends_with([':', '='])
+}
+
 fn visit_normalized_event_text(
     message: &str,
     fields: &[&str],
@@ -1978,8 +2002,7 @@ fn visit_normalized_event_text(
     {
         group.push(part);
         // An unfinished label such as CredentialData: owns the following value.
-        let trimmed = part.trim_end();
-        if index < fields.len() && (trimmed.is_empty() || trimmed.ends_with([':', '='])) {
+        if index < fields.len() && unfinished_event_part(part) {
             continue;
         }
         let projected = redact_text_parts(group[0], &group[1..]);
@@ -2053,25 +2076,48 @@ fn adapt_event_entry_for_family(
         activity_id: entry.correlation_activity_id.clone(),
     });
     let evidence_id = evidence.stable_id();
+    static EMPTY_CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\bCredentialData\s*["']?\s*[:=]\s*\z"#)
+            .expect("unfinished credential label regex")
+    });
     let mut entry = entry;
     let mut token_fields = Vec::with_capacity(event_data.len());
+    let mut visible_fields = Vec::with_capacity(event_data.len());
     let mut identity_fields = BTreeMap::<_, Vec<_>>::new();
+    let mut pending_credential = EMPTY_CREDENTIAL.is_match(&entry.message);
     for field in event_data {
-        if let Some((name, value)) = split_event_data_field(field)
-            .filter(|(name, _)| event_identity_kind(name).is_some() || is_correlation_id_name(name))
-        {
+        let hidden = pending_credential;
+        if hidden {
+            pending_credential = unfinished_event_part(field);
+            if !pending_credential {
+                // Close the label without consuming the next independent field.
+                token_fields.push("[redacted]");
+            }
+        } else {
+            pending_credential = EMPTY_CREDENTIAL.is_match(field);
+            visible_fields.push(field.as_str());
+        }
+        if let Some((name, value)) = split_event_data_field(field).filter(|(name, _)| {
+            hidden || event_identity_kind(name).is_some() || is_correlation_id_name(name)
+        }) {
+            // A fallback message can repeat a hidden structured value.
             let values = identity_fields.entry(name.trim()).or_default();
             values.push(Cow::Borrowed(value));
             if let Cow::Owned(short) = event_data_summary_value(value) {
                 values.push(Cow::Owned(short));
             }
-            continue;
+        } else if !hidden {
+            token_fields.push(field.as_str());
         }
-        token_fields.push(field.as_str());
     }
     if let Cow::Owned(message) = blank_rendered_identity_fields(&entry.message, &identity_fields) {
         entry.message = message;
     }
+    let visible_xml = if raw_xml.is_empty() {
+        String::new()
+    } else {
+        redact_diagnostic_xml(raw_xml)
+    };
     let mut explicit_failure_signal = false;
     let mut explicit_success_signal = false;
     let mut errors = Vec::new();
@@ -2081,9 +2127,9 @@ fn adapt_event_entry_for_family(
         let visible = blank_identity_ranges(&visible, &[correlation_id_ranges(&text)]);
         explicit_failure_signal |= explicit_failure(&visible);
         explicit_success_signal |= explicit_success(&visible);
-        if last && !raw_xml.is_empty() {
+        if last && !visible_xml.is_empty() {
             text.push(' ');
-            text.push_str(&redact_diagnostic_xml(raw_xml));
+            text.push_str(&visible_xml);
         }
         for token in enrich_error_tokens(&text) {
             if seen.insert(token.raw.clone()) {
@@ -2091,7 +2137,7 @@ fn adapt_event_entry_for_family(
             }
         }
     });
-    let pairs = event_data_pairs(event_data, raw_xml);
+    let pairs = event_data_pairs(&visible_fields, &visible_xml);
     let status_success = event_status(&pairs)
         .as_ref()
         .is_some_and(|(_, value)| success_status(value));

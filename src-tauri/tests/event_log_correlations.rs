@@ -30,7 +30,10 @@ fn ime_and_diagnostic_links_exclude_identity_and_port_values() {
             "evidence": [], "nextChecks": [], "relatedErrorCodes": [label]
         }))
         .unwrap();
-        let entries = [(10, unrelated), (11, genuine)].map(|(id, message)| {
+        let wide = format!("0x80070005 {}é", "x".repeat(68));
+        let account = format!("TargetUserName: {code}");
+        let genuine = if code == "0x80070005" { &wide } else { genuine };
+        let entries = [(10, unrelated), (11, genuine), (12, &account)].map(|(id, message)| {
             from_value(json!({
                 "id": id, "channel": "DeviceManagementAdmin", "channelDisplay": "",
                 "provider": "", "eventId": 0, "severity": "Error", "timestamp": "",
@@ -39,6 +42,10 @@ fn ime_and_diagnostic_links_exclude_identity_and_port_values() {
             .unwrap()
         });
         let links = build_event_log_correlations(&[ime], &entries, &[diagnostic]);
+        let evidence =
+            app_lib::intune::evtx_parser::build_corroboration_evidence(&entries, &links, "a");
+        assert_eq!(evidence.len(), 1);
+        assert!(evidence[0].contains(code));
         let mut actual: Vec<_> = links
             .iter()
             .map(|link| {

@@ -1665,7 +1665,11 @@ pub fn build_corroboration_evidence(
     for entry_id in relevant_entry_ids.iter().take(3) {
         if let Some(entry) = entry_map.get(entry_id) {
             let truncated_msg = if entry.message.len() > 80 {
-                format!("{}...", &entry.message[..80])
+                let mut end = 80;
+                while !entry.message.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}...", &entry.message[..end])
             } else {
                 entry.message.clone()
             };

@@ -241,6 +241,7 @@ fn tenant_lookup_cites_the_field_containing_the_complete_phrase() {
 fn ad_replication_does_not_pair_parentheses_across_server_fields() {
     for (description, expected) in [
         ("error:1355", true),
+        ("SessionId=1355", false),
         ("https://mdm)edge.example:1355/", false),
     ] {
         let capture = format!(

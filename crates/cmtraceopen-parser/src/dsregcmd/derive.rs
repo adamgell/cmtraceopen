@@ -6,7 +6,7 @@ use crate::dsregcmd::models::{
     DsregcmdCaptureConfidence, DsregcmdDerived, DsregcmdDiagnosticInsight, DsregcmdDiagnosticPhase,
     DsregcmdFacts, DsregcmdJoinType,
 };
-use crate::error_db::lookup::{contains_code_token, is_code_token_at};
+use crate::error_db::lookup::{code_token_matcher, contains_code_token};
 use crate::intune::apps::windows::ime::models::IntuneDiagnosticSeverity;
 use std::sync::OnceLock;
 
@@ -518,13 +518,14 @@ pub(super) fn has_any_code(facts: &DsregcmdFacts, codes: &[&str]) -> bool {
 }
 /// Match a standalone decimal or lowercase hex Win32 code, including padded hex.
 pub(super) fn contains_win32_code(aggregated: &str, decimal: u32) -> bool {
+    let mut matches_code = code_token_matcher(aggregated);
     contains_code_token(aggregated, &decimal.to_string())
         || aggregated.match_indices("0x").any(|(start, prefix)| {
             let digits_start = start + prefix.len();
             let remaining = &aggregated[digits_start..];
             let length = remaining.bytes().take_while(u8::is_ascii_hexdigit).count();
             u32::from_str_radix(&remaining[..length], 16) == Ok(decimal)
-                && is_code_token_at(aggregated, start, digits_start + length, true)
+                && matches_code(start, digits_start + length, true)
         })
 }
 

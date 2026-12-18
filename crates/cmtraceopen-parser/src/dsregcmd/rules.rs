@@ -913,7 +913,7 @@ fn build_diagnostics(
     let mut evidence = Vec::new();
     for (label, value) in error_fields(facts) {
         if let Some(value) = value {
-            let lower = value.to_ascii_lowercase();
+            let lower = crate::diagnosis::error_code_search_text(value);
             if contains_win32_code(&lower, 1312)
                 || contains_win32_code(&lower, 1317)
                 || contains_win32_code(&lower, 1355)
