@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn initial_intake_keeps_a_refusal_when_providers_fill_the_pending_batch() {
+    let source = "Application";
+    let mut pending = PendingTailBatch::default();
+    for index in 0..MAX_TAIL_COVERAGE_GAPS - 1 {
+        let gap = provider_message_gap(
+            source,
+            &format!("Example.Provider.{index}"),
+            ProviderMessageStage::FormatMessage,
+            15027,
+        );
+        push_bounded_tail_coverage_gap(&mut pending.coverage_gaps, gap, source);
+    }
+    let refusal = EvtxCoverageGap::new(
+        source,
+        EvtxCoverageGapKind::AccessDenied,
+        "subscription callback reported an error",
+    );
+    push_bounded_tail_coverage_gap(&mut pending.coverage_gaps, refusal.clone(), source);
+    let (_, gaps) = pending.take();
+    assert_eq!(gaps.len(), 256);
+    assert!(gaps.contains(&refusal));
+    assert_eq!(
+        gaps.iter()
+            .filter(|gap| gap.kind == EvtxCoverageGapKind::Provider)
+            .count(),
+        254
+    );
+    assert_eq!(
+        gaps.last(),
+        Some(&EvtxCoverageGap::tail_diagnostics_summary(source, 1))
+    );
+}
+
+#[test]
 fn bulk_stop_keeps_the_first_channel_until_retry() {
     let mut registry = TailRegistry::default();
     let request = "bulk-stop";

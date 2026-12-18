@@ -164,11 +164,12 @@ impl ScanGap {
         channel: &str,
         entirely_unread: bool,
     ) -> EvtxCoverageGap {
+        let reported_source = self.read_failure_path.as_deref().unwrap_or(source);
         let reason = self
             .message
-            .strip_prefix(&format!("{source}: "))
+            .strip_prefix(&format!("{reported_source}: "))
             .unwrap_or(&self.message);
-        let mut coverage = EvtxCoverageGap::new(source, self.kind, reason);
+        let mut coverage = EvtxCoverageGap::new(reported_source, self.kind, reason);
         if entirely_unread
             && self
                 .read_failure_path
@@ -615,12 +616,7 @@ fn project_polling_tail_scan(
         let coverage = if gap.coalesced_count > 0 {
             EvtxCoverageGap::tail_diagnostics_summary(source, gap.coalesced_count)
         } else {
-            let gap_source = gap.read_failure_path.as_deref().unwrap_or(source);
-            gap.to_coverage(
-                gap_source,
-                channel,
-                entirely_unread && gap_source.eq_ignore_ascii_case(source),
-            )
+            gap.to_coverage(source, channel, entirely_unread)
         };
         push_bounded_tail_coverage_gap(&mut coverage_gaps, coverage, source);
     }
@@ -746,7 +742,7 @@ fn recover_unregistered_provider_message(outcome: &mut MessageRenderOutcome, fie
 }
 
 #[cfg(any(target_os = "windows", test))]
-pub(crate) fn format_provider_gap(gap: &EvtxCoverageGap) -> String {
+pub(crate) fn format_coverage_gap(gap: &EvtxCoverageGap) -> String {
     format!("{}: {}", gap.source, gap.reason)
 }
 
@@ -1453,6 +1449,10 @@ fn push_bounded_tail_coverage_gap(
         gap,
         |gap| gap.tail_diagnostics_count().unwrap_or(0),
         |count| EvtxCoverageGap::tail_diagnostics_summary(source, count),
+        |incoming, kept| {
+            incoming.kind == EvtxCoverageGapKind::AccessDenied
+                && kept.kind == EvtxCoverageGapKind::Provider
+        },
     );
 }
 
@@ -1471,6 +1471,7 @@ fn push_bounded_scan_gap(gaps: &mut Vec<ScanGap>, gap: ScanGap) {
             summary.coalesced_count = count;
             summary
         },
+        |_, _| false,
     );
 }
 
@@ -1481,6 +1482,7 @@ fn push_bounded_gap<T>(
     gap: T,
     coalesced_count: fn(&T) -> u128,
     summary: impl FnOnce(u128) -> T,
+    displaces: impl Fn(&T, &T) -> bool,
 ) {
     let mut omitted = gaps.last().map_or(0, coalesced_count);
     if omitted > 0 {
@@ -1491,6 +1493,10 @@ fn push_bounded_gap<T>(
         gaps.push(gap);
     } else {
         omitted = omitted.saturating_add(incoming_count.max(1));
+        if let Some(index) = gaps.iter().rposition(|kept| displaces(&gap, kept)) {
+            gaps.remove(index);
+            gaps.push(gap);
+        }
     }
     while gaps.len() > MAX_TAIL_COVERAGE_GAPS - 1 {
         let dropped = gaps.pop().expect("coverage exceeded its concrete limit");
@@ -1758,32 +1764,11 @@ fn append_tail_coverage(
     if pending.is_empty() {
         return;
     }
-    let mut omitted = 0u128;
-    // Preserve source order for concrete messages and always keep one trailing summary.
+    // Deduplicate concrete messages, but count every incoming summary.
     for gap in std::mem::take(gaps).into_iter().chain(pending) {
-        if let Some(count) = gap.tail_diagnostics_count() {
-            omitted = omitted.saturating_add(count);
-        } else if !gaps.contains(&gap) {
-            if gaps.len() < MAX_TAIL_COVERAGE_GAPS - 1 {
-                gaps.push(gap);
-                continue;
-            }
-            omitted = omitted.saturating_add(1);
-            if gap.kind != EvtxCoverageGapKind::AccessDenied {
-                continue;
-            }
-            // Count the displaced provider diagnostic and retain the refusal for replay.
-            if let Some(index) = gaps
-                .iter()
-                .rposition(|kept| kept.kind == EvtxCoverageGapKind::Provider)
-            {
-                gaps.remove(index);
-                gaps.push(gap);
-            }
+        if gap.tail_diagnostics_count().is_some() || !gaps.contains(&gap) {
+            push_bounded_tail_coverage_gap(gaps, gap, source);
         }
-    }
-    if omitted > 0 {
-        gaps.push(EvtxCoverageGap::tail_diagnostics_summary(source, omitted));
     }
 }
 
@@ -3283,7 +3268,7 @@ mod portable_tests {
         assert_eq!(queued_record.message, "raw fallback");
         assert_eq!(queued_gaps[0].kind, EvtxCoverageGapKind::Provider);
         assert_eq!(
-            format_provider_gap(&queued_gaps[0]),
+            format_coverage_gap(&queued_gaps[0]),
             "Application: provider message for Example.Provider could not be rendered at \
              EvtFormatMessage (Windows error 15027); raw event data is shown instead"
         );
@@ -3392,7 +3377,7 @@ mod portable_tests {
         assert_eq!(record.source_label, "Live");
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(
-            format_provider_gap(&diagnostics[0]),
+            format_coverage_gap(&diagnostics[0]),
             "Application: provider message for Example.Provider could not be rendered at \
              EvtFormatMessage (Windows error 15027); raw event data is shown instead"
         );
@@ -3894,7 +3879,7 @@ mod portable_tests {
         assert_eq!(gap.kind, EvtxCoverageGapKind::AccessDenied);
         assert_eq!(gap.unread_channel.as_deref(), Some("Security"));
         assert_eq!(
-            format_provider_gap(gap),
+            format_coverage_gap(gap),
             "Security: the Event Log service refused the channel query (Windows error 5: Access is denied)"
         );
     }

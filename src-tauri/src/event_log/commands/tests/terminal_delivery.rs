@@ -4,6 +4,39 @@ use super::super::{
 use super::scan_with;
 use crate::event_log::live::{append_query_status_gaps, QueryPathStatus, QueryStatusInspection};
 
+#[test]
+fn sibling_refusal_has_one_consistent_diagnostic_and_a_redacted_finding() {
+    let mut scan = scan_with(0, Vec::new());
+    append_query_status_gaps(
+        &mut scan,
+        &QueryStatusInspection::Available(vec![QueryPathStatus {
+            path: "HOST-A/ForwardedEvents".into(),
+            status: 1314,
+        }]),
+    );
+    let mut aggregation = QueryAggregation::default();
+    aggregation.absorb_scan("Application", "HOST-A/Application", scan);
+    assert_eq!(aggregation.coverage_gaps.len(), 1);
+    let mut gap = aggregation.coverage_gaps.pop().unwrap();
+    assert_eq!(gap.kind, EvtxCoverageGapKind::AccessDenied);
+    assert_eq!(gap.source, "HOST-A/ForwardedEvents");
+    assert_eq!(gap.unread_channel, None);
+    assert!(gap.reason.contains("1314"));
+    assert!(!gap.reason.contains("HOST-A"));
+    assert_eq!(
+        aggregation.error_messages,
+        [format!("{}: {}", gap.source, gap.reason)]
+    );
+
+    gap.remote_machine = Some("HOST-A".into());
+    let finding = super::super::diagnosis_finding_for_gap(gap);
+    assert_eq!(
+        finding.coverage_gaps[0].source,
+        "[redacted]/ForwardedEvents"
+    );
+    assert!(!serde_json::to_string(&finding).unwrap().contains("HOST-A"));
+}
+
 fn failed_terminal(
     sequence_count: usize,
     total_records: usize,

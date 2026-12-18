@@ -315,7 +315,14 @@ function tagLiveCoverageGaps(
 ): EvtxCoverageGap[] {
   if (owner.remoteMachine === undefined && tailWatchGeneration === undefined) return gaps;
   return gaps.map((gap) => {
-    if (gap.source !== owner.source) return gap;
+    if (gap.source !== owner.source) {
+      // A channel status on a sibling path identifies its host without owning this watch's receipts.
+      const machine = owner.remoteMachine;
+      const channelStatus = gap.kind === "accessDenied" || gap.kind === "record";
+      return channelStatus && machine !== undefined && gap.source.startsWith(`${machine}/`)
+        ? { ...gap, remoteMachine: machine }
+        : gap;
+    }
     if (tailWatchGeneration !== undefined && isTailDeliveryLoss(gap)) {
       return { ...gap, ...owner, tailWatchGeneration };
     }

@@ -75,6 +75,8 @@ export function EvtxCoverageBanner() {
     );
     return {
       gaps: [...new Set([
+        ...tailDetails.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
+        ...structuredGaps.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
         ...legacyGaps,
         ...tailDetails.map(formatCoverageGap),
         ...structuredGaps.map(formatCoverageGap),

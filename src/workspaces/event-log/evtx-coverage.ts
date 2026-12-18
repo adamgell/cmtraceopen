@@ -360,9 +360,11 @@ export function mergeDiagnosisCoverageGaps(
   );
   if (merged.length <= MAX_DIAGNOSIS_COVERAGE_GAPS) return merged;
 
+  const priority = (gap: EvtxCoverageGap) => isTailOmissionSummary(gap) || gap.kind === "accessDenied";
+  const ordered = [...merged.filter(priority), ...merged.filter((gap) => !priority(gap))];
   const omitted = merged.length - (MAX_DIAGNOSIS_COVERAGE_GAPS - 1);
   return [
-    ...merged.slice(0, MAX_DIAGNOSIS_COVERAGE_GAPS - 1),
+    ...ordered.slice(0, MAX_DIAGNOSIS_COVERAGE_GAPS - 1),
     {
       source: "frontend-diagnosis",
       kind: "limitReached",

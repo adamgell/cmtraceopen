@@ -1178,6 +1178,36 @@ describe("event-log live operations", () => {
     ]);
   });
 
+  it("qualifies a remote sibling refusal for diagnosis without assigning receipt ownership", async () => {
+    const { mergeDiagnosisCoverageGaps } = await import("./evtx-coverage");
+    const remoteMachine = "HOST-A";
+    const channel = "Application";
+    useEvtxStore.setState({ remoteMachine, loadedChannels: new Set([channel]) });
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = requiredTailId();
+    const watch = { requestId, channel, mode: "polling", records: [] };
+    const refusal: EvtxCoverageGap = {
+      source: "HOST-A/ForwardedEvents", kind: "accessDenied", unreadChannel: "ForwardedEvents",
+      reason: "Polling read was refused",
+    };
+    const archive = { source: "archives/ForwardedEvents", kind: "record", reason: "Other source" };
+    const failedPath: EvtxCoverageGap = {
+      source: "HOST-A/Setup", kind: "record", reason: "The channel query failed",
+    };
+    const emit = requiredListener("evtx-tail-batch");
+    emit({ payload: { ...watch, sequence: 0, coverageGaps: [refusal, failedPath, archive] } });
+    const state = useEvtxStore.getState();
+    expect(state.records).toEqual([]);
+    expect.soft(mergeDiagnosisCoverageGaps(state.coverageDetails, [], state.coverageGaps, state.tailCoverageGaps))
+      .toEqual([{ ...refusal, remoteMachine }, { ...failedPath, remoteMachine }, archive]);
+
+    const sibling = { source: refusal.source, kind: "tailDelivery", tailSequence: 1, reason: "Native emit failed" };
+    emit({ payload: { ...watch, sequence: 2, coverageGaps: [sibling] } });
+    const gaps = useEvtxStore.getState().tailCoverageGaps;
+    expect(gaps.find((gap) => gap.kind === "tailDelivery")?.tailWatchGeneration).toBeUndefined();
+    expect(gaps).toContainEqual({ ...missingReceipt(requestId, 1), source: "HOST-A/Application", remoteMachine });
+  });
+
   it("reconciles native delivery loss and late receipts only for the current source", async () => {
     useEvtxStore.setState({ remoteMachine: "LAB-A" });
     await useEvtxStore.getState().startLiveTail();
@@ -2693,6 +2723,35 @@ describe("event-log live operations", () => {
     expect(await useEvtxStore.getState().clearChannel("Application", true)).toEqual({ status: "cleared" });
     expect(useEvtxStore.getState().coverageDetails.some((gap) => gap.source === "Application")).toBe(false);
     expect(useEvtxStore.getState().tailCoverageGaps.some((gap) => gap.source === "Application")).toBe(false);
+  });
+
+  it("keeps a recovered polling refusal visible under both coverage limits", async () => {
+    const { mergeDiagnosisCoverageGaps, formatCoverageGap } = await import("./evtx-coverage");
+    const channel = "Application";
+    useEvtxStore.setState({ loadedChannels: new Set([channel]) });
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = requiredTailId();
+    const refusal: EvtxCoverageGap = {
+      source: channel, kind: "accessDenied", unreadChannel: channel, reason: "Polling read was refused",
+    };
+    const total = tailOmission(channel, 2);
+    const providers = Array.from({ length: 254 }, (_, i) => ({
+      source: channel, kind: "provider", eventRecordId: i + 1, reason: "No provider message",
+    }));
+    requiredListener("evtx-tail-batch")({ payload: {
+      requestId, channel, sequence: 1, mode: "polling", records: [], coverageGaps: [...providers, refusal, total],
+    } });
+    const state = useEvtxStore.getState();
+    expect(state.tailCoverageGaps).toHaveLength(257);
+    const diagnosis = mergeDiagnosisCoverageGaps(state.coverageDetails, [], state.coverageGaps, state.tailCoverageGaps);
+    expect(diagnosis).toHaveLength(256);
+    expect(diagnosis).toContainEqual(total);
+    expect(diagnosis).toContainEqual(missingReceipt(requestId, 0));
+    expect.soft(diagnosis).toContainEqual(refusal);
+    const banner = render(<EvtxCoverageBanner />);
+    expect.soft(banner.queryByText(formatCoverageGap(refusal))).toBeInTheDocument();
+    expect(banner.getByText(formatCoverageGap(total))).toBeInTheDocument();
+    expect(banner.getByText("<coverage gaps: 156 omitted by display limit>")).toBeInTheDocument();
   });
 
   it("keeps live-tail coverage accurate through a buffered stop", async () => {

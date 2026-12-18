@@ -192,19 +192,16 @@ impl QueryAggregation {
         // Record-conversion gaps also account for reads that produced no usable records.
         let entirely_unread = scan.is_entirely_unread();
         self.parse_errors = self.parse_errors.saturating_add(scan.gaps.len() as u32);
-        self.error_messages
-            .extend(scan.gaps.iter().map(|gap| gap.message.clone()));
-        self.coverage_gaps.extend(
-            scan.gaps
-                .iter()
-                .map(|gap| gap.to_coverage(coverage_source, channel, entirely_unread)),
-        );
-        self.error_messages.extend(
-            scan.provider_gaps
-                .iter()
-                .map(super::live::format_provider_gap),
-        );
-        self.coverage_gaps.extend(scan.provider_gaps);
+        for gap in scan
+            .gaps
+            .iter()
+            .map(|gap| gap.to_coverage(coverage_source, channel, entirely_unread))
+            .chain(scan.provider_gaps)
+        {
+            self.error_messages
+                .push(super::live::format_coverage_gap(&gap));
+            self.coverage_gaps.push(gap);
+        }
         if scan.cancelled {
             // A deliberately stopped read is a partial read and must say so with the count the
             // operator already saw. Reported under its own kind so the frontend can tell a stop
