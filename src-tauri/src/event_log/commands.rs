@@ -1340,6 +1340,14 @@ pub(crate) fn validate_diagnosis_coverage_gaps(
                 last > MAX_SAFE_EVENT_RECORD_ID
                     || gap.tail_sequence.is_none_or(|first| last <= first)
             })
+            || gap.tail_excluded_records.is_some_and(|count| {
+                gap.kind != EvtxCoverageGapKind::TailDelivery
+                    || gap.tail_sequence.is_none()
+                    || gap.tail_last_sequence.is_some()
+                    || gap.tail_watch_generation.is_none()
+                    || count == 0
+                    || count > MAX_SAFE_EVENT_RECORD_ID
+            })
             || (gap.kind == EvtxCoverageGapKind::TailReceiptMissing && gap.tail_sequence.is_none())
         {
             return Err("invalid live tail coverage sequence".to_string());
@@ -1523,9 +1531,12 @@ pub(crate) fn diagnosis_finding_for_gap(
         (Some(action), Some(first), Some(last)) => Some(format!(
             "live tail batches {first}–{last} were not {action}"
         )),
-        (Some(action), Some(sequence), None) => {
-            Some(format!("live tail batch {sequence} was not {action}"))
-        }
+        (Some(action), Some(sequence), None) => Some(match gap.tail_excluded_records {
+            Some(count) => format!(
+                "live tail batch {sequence} arrived after retirement ({count} records excluded)"
+            ),
+            None => format!("live tail batch {sequence} was not {action}"),
+        }),
         _ => gap
             .tail_diagnostics_count()
             .map(|count| format!("{count} additional live tail diagnostics were coalesced")),

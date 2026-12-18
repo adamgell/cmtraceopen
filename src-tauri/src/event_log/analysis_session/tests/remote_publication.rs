@@ -104,6 +104,7 @@ fn retained_remote_routes_mask_token_shaped_aliases() {
     for alias in [
         "[host:0123456789abcdef]",
         "LAB-ALIAS[host:0123456789abcdef]",
+        "LAB-S-1-5-21-42",
     ] {
         let mut event = mdm_success_record(1);
         event.source_label = format!("Remote: {alias}");
@@ -114,6 +115,7 @@ fn retained_remote_routes_mask_token_shaped_aliases() {
         let wire = serde_json::to_string(&summary).unwrap();
         assert!(!wire.contains("[host:0123456789abcdef]"));
         assert!(!wire.contains("LAB-ALIAS"));
+        assert!(!wire.contains("Remote: LAB-"));
         assert!(wire.contains("Remote: [redacted]"));
         assert!(!wire.contains("LAB-NODE"));
     }
@@ -150,6 +152,50 @@ fn delivery_coordinates_cannot_restore_or_collapse_an_unrelated_reason() {
                 .coverage_gaps
                 .iter()
                 .any(|nested| nested.id == gap.id && nested.detail == gap.detail))));
+    }
+}
+
+#[test]
+fn late_batch_exclusions_remain_distinct_from_failed_delivery() {
+    let session = finalized_session(Vec::new());
+    let payload = serde_json::json!({
+        "source": "18/Security", "remoteMachine": "18", "kind": "tailDelivery",
+        "tailWatchGeneration": 1, "tailSequence": 18, "tailExcludedRecords": 18,
+        "reason": "private-marker (999 records excluded)"
+    });
+    let gap: EvtxCoverageGap = serde_json::from_value(payload.clone()).unwrap();
+    validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+    let summary = session.diagnosis_snapshot().unwrap().summarize(vec![gap]);
+    let expected = "live tail batch 18 arrived after retirement (18 records excluded)";
+    assert!(summary
+        .coverage_gaps
+        .iter()
+        .any(|gap| gap.detail == expected));
+    assert!(summary
+        .findings
+        .iter()
+        .any(|finding| finding.summary == expected
+            && finding
+                .coverage_gaps
+                .iter()
+                .any(|gap| gap.detail == expected)));
+    let wire = serde_json::to_string(&summary).unwrap();
+    assert!(!wire.contains("was not delivered"));
+    assert!(!wire.contains("private-marker"));
+    for (field, value) in [
+        ("tailSequence", serde_json::Value::Null),
+        ("tailLastSequence", serde_json::json!(22)),
+        ("kind", serde_json::json!("tailReceiptMissing")),
+        ("tailExcludedRecords", serde_json::json!(0)),
+        (
+            "tailExcludedRecords",
+            serde_json::json!(9007199254740992u64),
+        ),
+    ] {
+        let mut invalid = payload.clone();
+        invalid[field] = value;
+        let gap: EvtxCoverageGap = serde_json::from_value(invalid).unwrap();
+        assert!(validate_diagnosis_coverage_gaps(&[gap]).is_err(), "{field}");
     }
 }
 

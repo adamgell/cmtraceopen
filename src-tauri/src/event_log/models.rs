@@ -94,6 +94,9 @@ pub struct EvtxCoverageGap {
     pub tail_sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail_last_sequence: Option<u64>,
+    /// Records in a batch that arrived after the frontend retired its watch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_excluded_records: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,6 +123,7 @@ impl EvtxCoverageGap {
             tail_watch_generation: None,
             tail_sequence: None,
             tail_last_sequence: None,
+            tail_excluded_records: None,
             chunk_id: None,
             event_record_id: None,
             event_record_id_text: None,

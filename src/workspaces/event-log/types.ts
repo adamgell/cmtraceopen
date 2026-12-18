@@ -126,6 +126,8 @@ export interface EvtxCoverageGap {
   tailSequence?: number;
   /** Last missing sequence, inclusive, on a multi-batch range. */
   tailLastSequence?: number;
+  /** Records excluded when a batch arrived after the frontend retired the watch. */
+  tailExcludedRecords?: number;
   chunkId?: number;
   eventRecordId?: number;
   /** Exact decimal u64 identity when the JSON number is outside JavaScript's safe range. */

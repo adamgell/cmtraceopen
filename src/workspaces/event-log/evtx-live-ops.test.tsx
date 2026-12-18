@@ -1069,7 +1069,7 @@ describe("event-log live operations", () => {
     expect(applicationReceipts()).toEqual([]);
     expect([...state.coverageDetails, ...state.tailCoverageGaps]).toContainEqual({
       source: "Application", kind: "tailDelivery", tailWatchGeneration: watchGeneration(initial),
-      tailSequence: 0, reason: "live tail batch 0 arrived after retirement (1 records excluded)",
+      tailSequence: 0, tailExcludedRecords: 1, reason: "live tail batch 0 arrived after retirement (1 records excluded)",
     });
     expect(state.tailChannels.size).toBe(0);
   });

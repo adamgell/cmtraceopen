@@ -551,6 +551,7 @@ function retiredBatchGaps(payload: EvtxTailBatch, owner: TailCoverageOwner): Evt
       kind: "tailDelivery",
       tailWatchGeneration: owner.tailWatchGeneration,
       tailSequence: payload.sequence,
+      tailExcludedRecords: payload.records.length,
       reason: `live tail batch ${payload.sequence} arrived after retirement (${payload.records.length} records excluded)`,
     });
   }

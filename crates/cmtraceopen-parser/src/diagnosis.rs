@@ -1973,7 +1973,6 @@ pub struct DiagnosisSummary {
 }
 
 fn redact_identifier(value: &str, machines: &BTreeMap<String, String>) -> String {
-    let mut redacted = redact_diagnostic_xml(value);
     let mut ordered = machines.iter().collect::<Vec<_>>();
     ordered.sort_by(|left, right| {
         right
@@ -1982,14 +1981,17 @@ fn redact_identifier(value: &str, machines: &BTreeMap<String, String>) -> String
             .cmp(&left.0.len())
             .then_with(|| left.0.cmp(right.0))
     });
-    for (machine, replacement) in ordered {
-        if !redacted.contains(machine) {
-            continue;
+    // A recorded route can contain a SID, address or protected-token lookalike.
+    // Replace the whole route before ordinary redaction can split its spelling.
+    let mut routed = std::borrow::Cow::Borrowed(value);
+    for &(machine, replacement) in &ordered {
+        if machine.starts_with("Remote: ") && routed.contains(machine) {
+            routed = std::borrow::Cow::Owned(routed.replace(machine, replacement));
         }
-        // An alias can contain text shaped like a protected token. Match
-        // the complete recorded route before preserving unrelated tokens.
-        if redacted_remote_source_label(machine).is_some() {
-            redacted = redacted.replace(machine, replacement);
+    }
+    let mut redacted = redact_diagnostic_xml(&routed);
+    for (machine, replacement) in ordered {
+        if machine.starts_with("Remote: ") || !redacted.contains(machine) {
             continue;
         }
         let mut projected = String::with_capacity(redacted.len());
