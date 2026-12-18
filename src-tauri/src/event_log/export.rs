@@ -182,7 +182,7 @@ fn export_value_end(value: &str) -> usize {
     while let Some(character) = rest.chars().next() {
         if let Some((_, tail)) = split_export_marker(rest) {
             rest = tail;
-        } else if is_export_value_boundary(character) {
+        } else if is_export_value_boundary(character) || rest.starts_with("</") {
             break;
         } else {
             rest = &rest[character.len_utf8()..];

@@ -26,6 +26,12 @@ fn ime_and_diagnostic_links_exclude_identity_and_port_values() {
             r#"Password="fixture-a"; ErrorCode=0x80070005"#,
         ),
         (
+            "0x80070005",
+            "0x80070005 (Access is denied)",
+            "Authorization: Bearer 0x80070005",
+            "Authorization: Bearer fixture-a; ErrorCode: 0x80070005",
+        ),
+        (
             "1355",
             "1355 (Domain unavailable)",
             "Failure Reason:\t-\rSource Port:\t1355",

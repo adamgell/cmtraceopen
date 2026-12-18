@@ -525,6 +525,24 @@ fn diagnosis_boundary_success_ignores_ports_and_record_ids() {
 }
 
 #[test]
+fn event_record_ids_do_not_create_error_links() {
+    use cmtraceopen_parser::diagnosis::error_code_search_text;
+    for metadata in [
+        r#"{"eventRecordId":1355,"eventRecordIdText":"1355"}"#,
+        "{\"eventRecordId\":\n  1355,\"eventRecordIdText\":\n  \"1355\"}",
+        "EventRecordID:\u{a0}1355",
+    ] {
+        assert!(
+            !error_code_search_text(metadata).contains("1355"),
+            "{metadata:?}"
+        );
+        let visible = error_code_search_text(&format!("{metadata}; error:1355"));
+        assert_eq!(visible.matches("1355").count(), 1, "{metadata:?}");
+        assert!(visible.contains("error:1355"), "{metadata:?}");
+    }
+}
+
+#[test]
 fn timestamp_digits_do_not_create_error_links() {
     use cmtraceopen_parser::diagnosis::error_code_search_text;
     for timestamp in [

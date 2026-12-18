@@ -392,6 +392,7 @@ const CORRELATION_ID_NAMES: &[&str] = &[
     "correlationid",
     "transactionid",
     "eventrecordid",
+    "eventrecordidtext",
     "relatedactivityid",
     "parentactivityid",
     "sessionid",
@@ -523,6 +524,25 @@ fn collect_identity_assignment(
                     identity_value_len(value)
                 }
             })
+    } else if name.eq_ignore_ascii_case("EventRecordID")
+        || name.eq_ignore_ascii_case("EventRecordIDText")
+    {
+        let inline = value.trim_start_matches([' ', '\t', '\u{a0}']);
+        if captures.name("quoted").is_some()
+            && field.as_str().ends_with(':')
+            && inline.starts_with(['\r', '\n'])
+        {
+            // Only a complete JSON record number can extend onto the next line.
+            static RECORD_ID: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r#"\A\s*("[0-9]+"|[0-9]+)\s*[,}]"#).expect("JSON event record ID")
+            });
+            RECORD_ID
+                .captures(value)
+                .and_then(|c| c.get(1))
+                .map(|m| m.end())
+        } else {
+            identity_value_len(inline).map(|end| value.len() - inline.len() + end)
+        }
     } else if is_correlation_id_name(name) {
         identity_value_len(value)
     } else {
@@ -2029,7 +2049,8 @@ fn sensitive_xml_label(label: &str) -> bool {
     const SENSITIVE_FIELDS: &str = concat!(
         "Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|",
         "SerialKey|Serial|ApiKey|Api_Key|ApiSecret|Api_Secret|AccessToken|",
-        "Access_Token|Token|Secret|ClientSecret|Client_Secret|Credential|",
+        "Access_Token|RefreshToken|BearerToken|Token|Secret|SecretKey|PrivateKey|",
+        "ClientSecret|Client_Secret|Credential|",
         "Credentials|CredentialData|Authorization|AADTenantId|TenantId|DeviceId|",
         "HardwareHash|UserName|UserId|UserPrincipalName|RunAsUser|RunAsAccount|",
         "ComputerName|MachineName|HostName|DeviceName|RemoteHost|SubjectDomainName|",
@@ -2087,8 +2108,8 @@ fn mask_xml_layer(
     }
     let mut reader = Reader::from_str(input.as_ref());
     reader.config_mut().check_comments = true;
-    // CDATA can contain literal ampersands alongside embedded markup.
-    reader.config_mut().allow_dangling_amp = cdata_breaks.is_some();
+    // Rendered messages and extracted CDATA can mix literal ampersands with markup.
+    reader.config_mut().allow_dangling_amp = true;
     let mut masked = String::with_capacity(value.len());
     let mut copied = 0;
     let mut body = String::new();

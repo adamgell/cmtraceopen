@@ -270,19 +270,25 @@ fn provider_xml_message_hides_split_accounts_in_exported_json() {
 
 #[test]
 fn provider_messages_hide_embedded_credentials_and_preserve_siblings() {
+    let mut failures = Vec::new();
     for message in [
         "<Message><Password>0x80070490</Password></Message><ErrorCode>0x80070005</ErrorCode>",
+        "<Message><RefreshToken>0x80070490</RefreshToken></Message><ErrorCode>0x80070005</ErrorCode>",
+        r#"<Message>Password="0x80070490"</Message><ErrorCode>0x80070005</ErrorCode>"#,
+        "<Message>PASSWORD&#x3D;0x80070490</Message><ErrorCode>0x80070005</ErrorCode>",
         r#"<Event><Message><![CDATA[<Pass]]><!--provider--><![CDATA[word>0x80070490</Password>]]></Message><Data Name="ErrorCode">0x80070005</Data></Event>"#,
         "<Event><Message>Account&#000000000032;Name: fixture-account\nPassword=\"fixture-a\\\" fixture-b 0x80070490\\\\\" /qn\nErrorCode=0x80070005</Message></Event>",
     ] {
         let event = record(message);
         let json = export_records(&[event], ExportFormat::Json).unwrap();
-        assert!(!json.contains("0x80070490"));
-        assert!(!json.contains("fixture-b"));
-        assert!(json.contains("0x80070005"));
         let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
-        assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+        if json.contains("0x80070490") || json.contains("fixture-b") || !json.contains("0x80070005")
+            || export_records(&rows, ExportFormat::Json).unwrap() != json
+        {
+            failures.push((message, rows[0].message.clone()));
+        }
     }
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]

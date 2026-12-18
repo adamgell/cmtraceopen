@@ -181,7 +181,7 @@ fn credential_data_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<field>\bCredentialData\s*["']?\s*[:=]\s*)(?P<value>\[[^\]\r\n]*\]|"(?:\\[^\r\n]|[^"\\\r\n])*["\\]?|'(?:\\[^\r\n]|[^'\\\r\n])*['\\]?|[^\s,;}\]<>(][^\r\n,;}\]<>]*)"#,
+            r#"(?i)(?P<field>\b(?:CredentialData\s*["']?\s*[:=]\s*|Authorization[ \t]*["']?[ \t]*[:=][ \t]*))(?P<value>\[[^\]\r\n]*\]|"(?:\\[^\r\n]|[^"\\\r\n])*["\\]?|'(?:\\[^\r\n]|[^'\\\r\n])*['\\]?|[^\s,;}\]<>(][^\r\n,;}\]<>]*)"#,
         )
         .expect("credential data field regex must compile")
     })
@@ -979,7 +979,11 @@ fn xml_markup_re() -> &'static Regex {
 
 // Match against the decoded text, but preserve the boundaries outside each
 // replacement. Losing one can turn two separate strings into a new error code.
-fn project_rendered_fields(text: &str, xml_boundaries: Option<&[usize]>) -> Option<String> {
+fn project_rendered_fields(
+    text: &str,
+    xml_boundaries: Option<&[usize]>,
+    decoded_entities: bool,
+) -> Option<String> {
     let boundaries = xml_boundaries.unwrap_or_default();
     let append = |out: &mut String, value: &str| {
         if xml_boundaries.is_some() {
@@ -1049,7 +1053,7 @@ fn project_rendered_fields(text: &str, xml_boundaries: Option<&[usize]>) -> Opti
             Cow::Borrowed("restricted")
         } else if kind == 0 {
             mask_rendered_labels(raw)
-        } else if boundaries.get(next_cut).is_some_and(|&at| at < span.end) {
+        } else if decoded_entities || boundaries.get(next_cut).is_some_and(|&at| at < span.end) {
             Cow::Owned(redact_shared_text(raw))
         } else {
             continue;
@@ -1084,6 +1088,7 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
     let mut copied = 0;
     let mut text = String::new();
     let mut boundaries = Vec::new();
+    let mut decoded_entities = false;
     let mut start = 0;
     let mut cursor = 0;
     let spans = xml_markup_re()
@@ -1093,21 +1098,25 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
     for span in spans {
         let tag = &value[span.clone()];
         let cdata = tag.strip_prefix("<![CDATA[");
-        if cdata.is_some() || tag.starts_with("<!--") {
-            text.push_str(&decode_entities(&value[cursor..span.start], true));
-            boundaries.push(text.len());
-            if let Some(body) = cdata {
-                text.push_str(body.strip_suffix("]]>").unwrap_or(body));
+        let joined = cdata.is_some() || tag.starts_with("<!--");
+        let source = &value[cursor..span.start];
+        if joined || cursor != start || source.contains('&') {
+            let decoded = decode_entities(source, true);
+            decoded_entities |= decoded.len() != source.len();
+            text.push_str(&decoded);
+            if joined {
                 boundaries.push(text.len());
+                if let Some(body) = cdata {
+                    text.push_str(body.strip_suffix("]]>").unwrap_or(body));
+                    boundaries.push(text.len());
+                }
+                cursor = span.end;
+                continue;
             }
-            cursor = span.end;
-            continue;
-        }
-        // Match decoded labels even when the text node uses entities without CDATA.
-        if cursor != start || value[cursor..span.start].contains('&') {
-            text.push_str(&decode_entities(&value[cursor..span.start], true));
             boundaries.dedup();
-            if let Some(masked) = project_rendered_fields(&text, Some(&boundaries)) {
+            if let Some(masked) =
+                project_rendered_fields(&text, Some(&boundaries), decoded_entities)
+            {
                 output.push_str(&value[copied..start]);
                 output.push_str(&masked);
                 if output.len() > MAX_REDACTION_TEXT_BYTES {
@@ -1117,6 +1126,7 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
             }
             text.clear();
             boundaries.clear();
+            decoded_entities = false;
         }
         start = span.end;
         cursor = span.end;
@@ -1183,7 +1193,7 @@ fn redact_security_event_fields(value: &str) -> Cow<'_, str> {
     if !security_event_field_re().is_match(value) {
         return Cow::Borrowed(value);
     }
-    project_rendered_fields(value, None).map_or(Cow::Borrowed(value), Cow::Owned)
+    project_rendered_fields(value, None, false).map_or(Cow::Borrowed(value), Cow::Owned)
 }
 
 fn mask_rendered_labels(value: &str) -> Cow<'_, str> {
