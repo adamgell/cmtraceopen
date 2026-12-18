@@ -238,6 +238,28 @@ fn tenant_lookup_cites_the_field_containing_the_complete_phrase() {
 }
 
 #[test]
+fn registration_does_not_diagnose_identity_values_as_error_codes() {
+    for (field, code, rule) in [
+        ("Server Error Description", "AADSTS50155", "aadsts50155"),
+        ("Client ErrorCode", "0x801c0021", "drs-discovery-code"),
+    ] {
+        for (suffix, expected) in [("", false), (" ErrorCode=", true)] {
+            let extra = if expected { code } else { "" };
+            let capture = format!("{SID_CAPTURE} {field} : SessionId={code}{suffix}{extra}\n");
+            let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+            assert_eq!(
+                analysis
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.id == rule),
+                expected,
+                "{rule}"
+            );
+        }
+    }
+}
+
+#[test]
 fn ad_replication_does_not_pair_parentheses_across_server_fields() {
     for (description, expected) in [
         ("error:1355", true),

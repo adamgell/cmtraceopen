@@ -938,7 +938,10 @@ pub(crate) fn redact_text_parts(message: &str, fields: &[&str]) -> String {
         .chain(fields.iter().copied())
         .enumerate()
     {
-        let Some(projected) = redact_split_xml_security_fields(part) else {
+        // Reconstruct and mask embedded tags before projecting a neighboring
+        // split property can turn the tags into escaped text.
+        let embedded = crate::diagnosis::mask_event_cdata_markup(part);
+        let Some(projected) = redact_split_xml_security_fields(&embedded) else {
             return REDACTION_OVERSIZE_MARKER.to_owned();
         };
         if index != 0 {
@@ -1297,7 +1300,13 @@ fn redact_shared_text(value: &str) -> String {
         if already_masked(value) {
             return format!("{prefix}{value}{delimiter}");
         }
-        format!("{prefix}{}{delimiter}", stable_token("secret", value))
+        // Preserve a quoted value boundary on subsequent exports. An unquoted
+        // marker can have a spaced identity tail which still needs masking.
+        let token = stable_token("secret", value);
+        if let Some(quote @ ('"' | '\'')) = value.chars().next() {
+            return format!("{prefix}{quote}{token}{quote}{delimiter}");
+        }
+        format!("{prefix}{token}{delimiter}")
     });
 
     let masked = user_path_re().replace_all(&masked, |caps: &regex::Captures<'_>| {

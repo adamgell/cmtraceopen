@@ -283,6 +283,23 @@ fn provider_messages_hide_embedded_credentials_and_preserve_siblings() {
 }
 
 #[test]
+fn repeated_exports_keep_prose_after_a_quoted_credential() {
+    for tail in [
+        " /qn Error 0x80070005",
+        " /qn Error 0x80070005; Status=Failed",
+    ] {
+        let event = record(&format!(
+            r#"Password="fixture-a\" fixture-b 0xDEADBEEF\\"{tail}"#
+        ));
+        let json = export_records(&[event], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        assert!(!rows[0].message.contains("0xDEADBEEF"));
+        assert!(rows[0].message.ends_with(tail));
+        assert!(export_records(&rows, ExportFormat::Json).unwrap() == json);
+    }
+}
+
+#[test]
 fn provider_message_masks_escaped_password_and_keeps_the_sibling_error() {
     use cmtraceopen_parser::intune::apps::windows::common::split_leading_token;
     let password = r#"Password="fixture-a\" fixture-b 0xDEADBEEF\\""#;
@@ -292,10 +309,10 @@ fn provider_message_masks_escaped_password_and_keeps_the_sibling_error() {
     let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
     let rest = rows[0]
         .message
-        .strip_prefix("Password=")
+        .strip_prefix("Password=\"")
         .and_then(split_leading_token);
     assert!(
-        rest.is_some_and(|(_, rest)| rest == tail),
+        rest.is_some_and(|(_, rest)| rest.strip_prefix('"') == Some(tail)),
         "exported credential boundary"
     );
 }

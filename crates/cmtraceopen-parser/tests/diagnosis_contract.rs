@@ -1511,6 +1511,17 @@ fn diagnosis_boundary_comment_inside_account_field_keeps_the_sibling_error() {
 }
 
 #[test]
+fn normalized_split_assignment_preserves_embedded_element_masking() {
+    let xml = r#"<Event><Message><![CDATA[Pass]]><!--provider--><![CDATA[word="fixture-a" <Password>0xDEADBEEF</Password>]]></Message><ErrorCode>0x80070005</ErrorCode></Event>"#;
+    let event = adapt_event_entry(event_entry(xml));
+    assert!(event
+        .error_tokens
+        .iter()
+        .map(|t| t.raw.as_str())
+        .eq(["0x80070005"]));
+}
+
+#[test]
 fn normalized_cdata_masks_embedded_markup_before_projecting_assignments() {
     let xml = r#"<Event><Message><![CDATA[Password="fixture-a" <Password>0xDEADBEEF</Password>]]></Message><ErrorCode>0x80070005</ErrorCode></Event>"#;
     let event = adapt_event_entry(event_entry(xml));
@@ -1586,10 +1597,10 @@ fn diagnosis_boundary_escaped_password_keeps_only_the_sibling_error() {
     let input = format!("{password}{tail}");
     let masked = redact_text(&input);
     let rest = masked
-        .strip_prefix("Password=")
+        .strip_prefix("Password=\"")
         .and_then(split_leading_token);
     assert!(
-        rest.is_some_and(|(_, rest)| rest == tail),
+        rest.is_some_and(|(_, rest)| rest.strip_prefix('"') == Some(tail)),
         "quoted password boundary"
     );
     let event = adapt_event_entry(event_entry(&input));

@@ -434,13 +434,17 @@ pub(super) fn add_error_phrase_evidence(
     }
 }
 
+fn cites_visible_code(value: &str, code_lower: &str) -> bool {
+    contains_code_token(&value.to_ascii_lowercase(), code_lower)
+        && contains_code_token(&crate::diagnosis::error_code_search_text(value), code_lower)
+}
+
 pub(super) fn error_code_evidence(facts: &DsregcmdFacts, code_lower: &str) -> Vec<String> {
     error_fields(facts)
         .into_iter()
         .filter_map(|(label, value)| {
             let value = value?;
-            contains_code_token(&value.to_ascii_lowercase(), code_lower)
-                .then(|| format!("{label}: {value}"))
+            cites_visible_code(value, code_lower).then(|| format!("{label}: {value}"))
         })
         .collect()
 }
@@ -470,9 +474,9 @@ fn has_code_fields(facts: &DsregcmdFacts) -> [&Option<String>; 11] {
 
 /// True when `field` holds `code` on token boundaries (case-insensitive).
 pub(super) fn field_cites_code(field: &Option<String>, code: &str) -> bool {
-    field.as_deref().is_some_and(|value| {
-        contains_code_token(&value.to_ascii_lowercase(), &code.to_ascii_lowercase())
-    })
+    field
+        .as_deref()
+        .is_some_and(|value| cites_visible_code(value, &code.to_ascii_lowercase()))
 }
 
 fn push_unique(list: &mut Vec<String>, code: &str) {
@@ -573,7 +577,7 @@ pub(super) fn render_phase_code_evidence(facts: &DsregcmdFacts, code: &str) -> S
     let code_lower = code.to_ascii_lowercase();
     for (label, value) in error_fields(facts).into_iter().chain(sources) {
         if let Some(value) = value {
-            if contains_code_token(&value.to_ascii_lowercase(), &code_lower) {
+            if cites_visible_code(value, &code_lower) {
                 return format!("{label}: {value}");
             }
         }
