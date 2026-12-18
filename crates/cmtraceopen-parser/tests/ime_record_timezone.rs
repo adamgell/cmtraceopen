@@ -108,9 +108,9 @@ fn record_date_offsets_for_winter_and_summer() {
 }
 
 #[test]
-fn gap_and_fold_keep_current_offset_fallback() {
+fn gap_and_fold_follow_native_wall_clock() {
     in_timezone(
-        "gap_and_fold_keep_current_offset_fallback",
+        "gap_and_fold_follow_native_wall_clock",
         "Europe/London",
         || {
             for (month, day, minute, gap) in
@@ -118,45 +118,62 @@ fn gap_and_fold_keep_current_offset_fallback() {
             {
                 let wall = DateTime::new(2026, month, day, 1, minute, 0, 0).unwrap();
                 let mapping = TimeZone::system().to_ambiguous_timestamp(wall);
-                if gap {
+                let expected = if gap {
                     assert!(matches!(mapping.offset(), AmbiguousOffset::Gap { .. }));
+                    Some("2026-03-29T01:00:00.000Z")
                 } else {
                     assert!(matches!(mapping.offset(), AmbiguousOffset::Fold { .. }));
-                }
-                let content = record(
-                    &format!("{month}-{day}-2026"),
-                    &format!("01:{minute}:00.000"),
-                );
-                let offset_before = TimeZone::system().to_offset(Timestamp::now()).seconds() / 60;
+                    None
+                };
+                let date = format!("{month:02}-{day}-2026");
+                let time = format!("01:{minute}:00.000");
+                let display = format!("{date} {time}");
+                let content = record(&date, &time);
                 let (entries, errors) =
                     parse_ime_entries(&content, "IntuneManagementExtension.log");
-                let offset_after = TimeZone::system().to_offset(Timestamp::now()).seconds() / 60;
+                let lines = parse_ime_content(&content);
                 assert_eq!(errors, 0);
                 assert_eq!(entries.len(), 1);
-                assert!(
-                    [offset_before, offset_after].into_iter().any(|offset| {
-                        entries[0].timestamp
-                            == Some(
-                                Offset::UTC.to_timestamp(wall).unwrap().as_millisecond()
-                                    - i64::from(offset) * 60_000,
-                            )
-                    }),
-                    "fallback changed for {wall}: {:?}",
-                    entries[0].timestamp
-                );
+                assert_eq!(lines.len(), 1);
                 assert_eq!(entries[0].timezone_offset, None);
-                // ImeLine's separate UTC rendering policy is pre-existing: gaps
-                // render the wall clock as UTC, folds pick the earliest occurrence.
-                let expected = if gap {
-                    Offset::UTC.to_timestamp(wall).unwrap()
-                } else {
-                    mapping.earlier().unwrap()
-                };
-                let utc = format!("{expected:.3}");
-                let lines = parse_ime_content(&content);
-                assert_eq!(lines[0].timestamp_utc.as_deref(), Some(utc.as_str()));
                 assert_eq!(lines[0].timezone_offset, None);
+                assert_eq!(
+                    entries[0].timestamp_display.as_deref(),
+                    Some(display.as_str())
+                );
+                assert_eq!(lines[0].timestamp.as_deref(), Some(display.as_str()));
+                let epoch = expected.map(|utc| utc.parse::<Timestamp>().unwrap().as_millisecond());
+                assert_eq!(
+                    (entries[0].timestamp, lines[0].timestamp_utc.as_deref()),
+                    (epoch, expected),
+                    "{wall}"
+                );
             }
+        },
+    );
+}
+
+#[test]
+fn repeated_hour_still_starts_a_record_after_interrupted_attributes() {
+    in_timezone(
+        "repeated_hour_still_starts_a_record_after_interrupted_attributes",
+        "Europe/London",
+        || {
+            let partial =
+                r#"<![LOG[Interrupted]LOG]!><time="23:42:01.2534753" date="4-7-2026" component="#;
+            let intact = record("10-25-2026", "01:30:00.000");
+            let (entries, errors) = parse_ime_entries(
+                &format!("{partial}{intact}\n"),
+                "IntuneManagementExtension.log",
+            );
+            assert_eq!(errors, 1);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].message, partial);
+            assert_eq!(
+                entries[1].timestamp_display.as_deref(),
+                Some("10-25-2026 01:30:00.000")
+            );
+            assert_eq!(entries[1].timestamp, None);
         },
     );
 }
@@ -249,17 +266,21 @@ fn windows_eastern_transition_endpoints() {
         "windows_eastern_transition_endpoints",
         "America/New_York",
         || {
-            for (date, ime_date, utc, epoch) in [
-                (
-                    "2026-03-08",
-                    "3-8-2026",
-                    "2026-03-08T07:00:00.000Z",
-                    Some(1772953200000),
-                ),
-                ("2026-11-01", "11-1-2026", "2026-11-01T06:00:00.000Z", None),
+            for (date, ime_date, epoch) in [
+                ("2026-03-08", "3-8-2026", Some(1772953200000)),
+                ("2026-11-01", "11-1-2026", None),
             ] {
-                let lines = parse_ime_content(&record(ime_date, "02:00:00.000"));
-                assert_eq!(lines[0].timestamp_utc.as_deref(), Some(utc));
+                let content = record(ime_date, "02:00:00.000");
+                let (entries, errors) =
+                    parse_ime_entries(&content, "IntuneManagementExtension.log");
+                let lines = parse_ime_content(&content);
+                let utc =
+                    epoch.map(|ms| format!("{:.3}", Timestamp::from_millisecond(ms).unwrap()));
+                assert_eq!(errors, 0);
+                assert_eq!(entries[0].timestamp, epoch);
+                assert_eq!(lines[0].timestamp_utc, utc);
+                assert_eq!(entries[0].timezone_offset, None);
+                assert_eq!(lines[0].timezone_offset, None);
                 let cbs = format!(
                     "{date} 02:00:00, Info                  CBS    Exec: Processing package"
                 );

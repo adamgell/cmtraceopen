@@ -184,24 +184,6 @@ pub(crate) fn local_wall_clock_millis(naive: DateTime) -> Option<i64> {
     }
 }
 
-/// The local offset at a zoneless wall clock, in minutes to add to UTC to
-/// obtain local time (negative west of Greenwich).
-///
-/// Native single mappings supply an offset; gaps and repeated clocks return
-/// `None`. The browser also returns `None` to preserve the caller's current-offset
-/// fallback for every local clock.
-/// The gap-clamped epoch from [`local_wall_clock_millis`] cannot supply an offset.
-pub(crate) fn local_minus_utc_minutes_at(naive: DateTime) -> Option<i32> {
-    // Preserve the browser fallback for every zoneless record.
-    if BROWSER_LOCAL_CLOCK {
-        return None;
-    }
-    match local_clock_offset(&TimeZone::system(), naive) {
-        AmbiguousOffset::Unambiguous { offset } => Some(offset.seconds() / 60),
-        _ => None,
-    }
-}
-
 pub use detect::ResolvedParser;
 
 /// Result of parsing a single batch of records with a preselected parser.
@@ -732,54 +714,6 @@ mod tests {
         assert!(!parsed.entries[0].error_code_spans.is_empty());
         assert_eq!(parsed.entries[0].error_code_spans[0].code_hex, "0x80070005");
     }
-
-    #[cfg(all(
-        target_arch = "wasm32",
-        not(any(target_os = "emscripten", target_os = "wasi", target_os = "linux"))
-    ))]
-    #[test]
-    fn test_browser_offset_defers_every_clock_to_existing_fallback() {
-        for clock in [
-            "2026-01-15 12:34:56",
-            "2026-07-15 12:34:56",
-            "2026-03-29 01:30:00",
-            "2026-03-29 01:45:00",
-            "2026-10-25 01:30:00",
-        ] {
-            let naive = DateTime::strptime("%Y-%m-%d %H:%M:%S", clock).unwrap();
-            assert_eq!(local_minus_utc_minutes_at(naive), None, "{clock}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_local_offset_rejects_gap_and_fold() {
-        const CHILD: &str = "CMTRACE_LOCAL_OFFSET_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "parser::tests::test_local_offset_rejects_gap_and_fold",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env("TZ", "Europe/London")
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            return;
-        }
-        for clock in [
-            "2026-03-29 01:30:00",
-            "2026-03-29 01:45:00",
-            "2026-10-25 01:30:00",
-        ] {
-            let naive = DateTime::strptime("%Y-%m-%d %H:%M:%S", clock).unwrap();
-            assert_eq!(local_minus_utc_minutes_at(naive), None, "{clock}");
-        }
-    }
-
     #[test]
     fn test_local_wall_clock_millis_keeps_the_clock_the_source_wrote() {
         let naive = DateTime::strptime("%Y-%m-%d %H:%M:%S", "2024-01-15 08:00:00").unwrap();
