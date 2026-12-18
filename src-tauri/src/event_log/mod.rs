@@ -30,15 +30,9 @@ pub(crate) fn sanitize_control_chars(s: &str) -> String {
         .to_string()
 }
 
-/// Parse an event timestamp to epoch milliseconds.
-///
-/// Shared by the live and file paths so that a record sorts to the same place regardless of how it
-/// was opened. Windows usually writes a full RFC 3339 stamp, but some providers omit the zone, in
-/// which case it is read as UTC: the alternative is dropping the event to the epoch, which would
-/// silently reorder the timeline rather than being off by a zone offset.
-pub(crate) fn parse_timestamp_to_epoch_ms(timestamp: &str) -> i64 {
-    crate::parser::windows_event_millis(timestamp).unwrap_or(0)
-}
+/// Parse Windows event times consistently for file and live sources.
+/// Providers may omit the UTC suffix. Invalid stamps remain unplaced.
+pub(crate) use crate::parser::windows_event_millis as parse_timestamp_to_epoch_ms;
 
 #[cfg(test)]
 mod tests {
@@ -48,7 +42,7 @@ mod tests {
     fn reads_a_full_rfc3339_stamp() {
         assert_eq!(
             parse_timestamp_to_epoch_ms("2026-08-09T12:00:00.000Z"),
-            1_786_276_800_000
+            Some(1_786_276_800_000)
         );
     }
 
@@ -63,13 +57,17 @@ mod tests {
 
     #[test]
     fn offsetless_leap_second_preserves_fraction_and_epoch_carry() {
-        assert_eq!(parse_timestamp_to_epoch_ms("1969-12-31T23:59:60.120"), 120);
+        assert_eq!(
+            parse_timestamp_to_epoch_ms("1969-12-31T23:59:60.120"),
+            Some(120)
+        );
     }
 
     #[test]
-    fn an_unreadable_stamp_yields_zero() {
-        assert_eq!(parse_timestamp_to_epoch_ms("not a time"), 0);
-        assert_eq!(parse_timestamp_to_epoch_ms(""), 0);
+    fn an_unreadable_stamp_is_distinct_from_epoch_zero() {
+        assert_eq!(parse_timestamp_to_epoch_ms("not a time"), None);
+        assert_eq!(parse_timestamp_to_epoch_ms(""), None);
+        assert_eq!(parse_timestamp_to_epoch_ms("1970-01-01T00:00:00Z"), Some(0));
     }
 
     #[test]

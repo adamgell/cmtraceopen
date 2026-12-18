@@ -22,6 +22,78 @@ fn fixture_multi(rel: &str) -> String {
     p.to_string_lossy().into_owned()
 }
 
+#[cfg(feature = "event-log")]
+#[test]
+fn archived_mixed_syslog_keeps_yearless_time_separate_from_epoch_zero() {
+    use app_lib::event_log::{
+        models::EvtxRecord, parser::parse_evtx_files, provider_db::ProviderStore, timeline,
+    };
+    use cmtraceopen_parser::eventmap::MapRegistry;
+    use std::{io::Write, sync::RwLock};
+
+    let content = include_str!("corpus/timestamped/clean/mixed.log").replacen(
+        "2026-07-29T09:15:30.125Z",
+        "1970-01-01T01:00:00.000+01:00",
+        1,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("logs.zip");
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    writer
+        .start_file("mixed.log", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(content.as_bytes()).unwrap();
+    writer.finish().unwrap();
+
+    let parsed = parse_evtx_files(
+        &[path.to_string_lossy().into_owned()],
+        &RwLock::new(MapRegistry::new()),
+        &RwLock::new(ProviderStore::default()),
+    )
+    .unwrap();
+    let wire = serde_json::to_value(parsed.records).unwrap();
+    let rows = wire.as_array().unwrap();
+    let yearless_wire = rows.iter().find(|r| r["eventRecordId"] == 3).unwrap();
+    let epoch_wire = rows.iter().find(|r| r["eventRecordId"] == 1).unwrap();
+    assert_eq!(
+        yearless_wire.get("timestampEpoch"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(epoch_wire["timestampEpoch"], 0);
+    let records: Vec<EvtxRecord> = serde_json::from_value(wire).unwrap();
+    assert_eq!(records.len(), 4);
+    let yearless = records.iter().find(|r| r.event_record_id == 3).unwrap();
+    assert_eq!(yearless.timestamp, "Jul 29 09:15:32");
+    assert!(timeline::from_event(yearless).is_err());
+    let epoch = records.iter().find(|r| r.event_record_id == 1).unwrap();
+    assert_eq!(timeline::from_event(epoch).unwrap().timestamp_ms, 0);
+}
+
+#[test]
+fn timeline_indexes_only_absolute_times_from_mixed_syslog() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/timestamped/clean/mixed.log");
+    let (timeline, _) = build_timeline(
+        &[SourceRequest {
+            path: path.to_string_lossy().into_owned(),
+            display_name: None,
+        }],
+        DEFAULT_ENTRY_LIMIT,
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(timeline.bundle.total_entries, 2);
+    assert_eq!(timeline.bundle.sources[0].timestamp_excluded, Some(2));
+    assert!(timeline.bundle.time_range_ms.0 > 0);
+    assert_eq!(
+        timeline.indexes[&0]
+            .iter()
+            .map(|entry| entry.line_number)
+            .collect::<Vec<_>>(),
+        vec![1, 2],
+    );
+}
+
 #[test]
 fn win32app_failure_yields_multi_source_incident() {
     let requests = vec![
