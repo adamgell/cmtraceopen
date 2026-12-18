@@ -316,6 +316,7 @@ describe("LogListView", () => {
       ...makeEntry(id, path, message), timestamp, timestampDisplay,
     });
     setLogViewState({ kind: "file", path }, [
+      row(0, "banner line", null),
       row(1, "epoch", 0),
       row(2, "epoch detail", null),
       row(3, "yearless", null, literal),
@@ -329,14 +330,19 @@ describe("LogListView", () => {
     const ascending = order();
     fireEvent.click(sort);
     expect([ascending, order()]).toEqual([
-      ["epoch", "epoch detail", "later", "yearless", "yearless detail"],
-      ["later", "epoch", "epoch detail", "yearless", "yearless detail"],
+      ["banner line", "epoch", "epoch detail", "later", "yearless", "yearless detail"],
+      ["later", "banner line", "epoch", "epoch detail", "yearless", "yearless detail"],
     ]);
     expect(view.getByText("epoch").getAttribute("data-time")).toBeTruthy();
     expect(view.getByText("yearless")).toHaveAttribute("data-time", literal);
-    for (const message of ["epoch detail", "yearless detail"]) {
+    for (const message of ["banner line", "epoch detail", "yearless detail"]) {
       expect(view.getByText(message)).toHaveAttribute("data-time", "");
     }
+    act(() => useFilterStore.getState().setFilteredIds(new Set([0, 1, 2, 4, 5])));
+    expect(view.queryByText("yearless")).toBeNull();
+    expect(order()).toEqual(["later", "banner line", "epoch", "epoch detail", "yearless detail"]);
+    fireEvent.click(sort);
+    expect(order()).toEqual(["banner line", "epoch", "epoch detail", "later", "yearless detail"]);
   });
 
   it("keeps merged continuations attached when sorting by Date/Time", () => {
