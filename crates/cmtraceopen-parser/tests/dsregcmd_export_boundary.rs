@@ -802,6 +802,12 @@ fn domain_gap_wrapped_identities_reach_typed_facts_and_mask_narrative() {
         ("TenantName", "[Lab North]", "/tenantDetails/tenantName"),
         ("TenantName", "[Lab: North]", "/tenantDetails/tenantName"),
         ("TenantName", "[Lab=North]", "/tenantDetails/tenantName"),
+        (
+            "TenantName",
+            "[Lab: North] Contoso",
+            "/tenantDetails/tenantName",
+        ),
+        ("TenantName", "[42] Lab North", "/tenantDetails/tenantName"),
         ("TenantId", TENANT_ID, "/tenantDetails/tenantId"),
         ("DeviceId", DEVICE_ID, "/deviceDetails/deviceId"),
         ("User Identity", UPN, "/diagnostics/userIdentity"),
@@ -829,6 +835,40 @@ fn domain_gap_wrapped_identities_reach_typed_facts_and_mask_narrative() {
 }
 
 #[test]
+fn wrapped_names_are_not_reparsed_as_status_fields() {
+    for eol in ["\n", "\r\n"] {
+        for name in ["[DomainJoined: North]", "[DomainName: North]"] {
+            let prefix = format!(" DomainJoined : YES{eol} DomainName : {TENANT_DOMAIN}{eol}");
+            let capture = format!("{prefix} TenantName :{eol}  {name}{eol}");
+            let facts = analyze_text(&capture, Timestamp::UNIX_EPOCH).unwrap().facts;
+            let original = analyze_text(&prefix, Timestamp::UNIX_EPOCH).unwrap().facts;
+            assert_eq!(facts.join_state.domain_joined, Some(true));
+            assert!(facts.tenant_details.domain_name == original.tenant_details.domain_name);
+            assert!(!redacted_status_text(&capture).contains(name));
+        }
+    }
+}
+
+#[test]
+fn blank_rows_before_a_wrapped_identity_do_not_disclose_it() {
+    for eol in ["\n", "\r\n"] {
+        let prefix = format!(" Thumbprint :{eol}{eol} \t{eol}  ");
+        let capture =
+            format!("{prefix}{THUMBPRINT}{eol} Server Message : certificate {THUMBPRINT}{eol}");
+        let status = redacted_status_text(&capture);
+        assert!(status.starts_with(&prefix));
+        assert!(!status.contains(THUMBPRINT));
+        assert!(!published_analysis_json(&capture).contains(THUMBPRINT));
+        let following = format!(" TenantName :{eol}{eol} DomainJoined : YES{eol}");
+        let facts = analyze_text(&following, Timestamp::UNIX_EPOCH)
+            .unwrap()
+            .facts;
+        assert_eq!(facts.join_state.domain_joined, Some(true));
+        assert!(facts.tenant_details.tenant_name.is_none());
+    }
+}
+
+#[test]
 fn domain_gap_wrapped_tenant_name_excludes_headings_and_switches() {
     use cmtraceopen_parser::intune::apps::windows::common::redact_text;
 
@@ -841,6 +881,9 @@ fn domain_gap_wrapped_tenant_name_excludes_headings_and_switches() {
         r#"["North","South"]"#,
         "[42]",
         "[0x801c0021]",
+        "[0x801c0021/0x80072ee2]",
+        "[0x801c0021: DRS discovery failed]",
+        "[0x801c0021] No domain controller was available.",
     ] {
         let input = format!(" TenantName :\n  {row}\n DomainJoined : YES\n");
         let facts = analyze_text(&input, at).unwrap().facts;

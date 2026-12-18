@@ -45,13 +45,22 @@ pub(super) fn blank_field_boundaries(input: &str) -> impl Iterator<Item = usize>
 }
 
 fn wrapped_identity(input: &str, start: usize, key: &str) -> Option<std::ops::Range<usize>> {
-    let line = input.get(start..)?.lines().next()?;
+    let mut start = start;
+    let mut lines = input.get(start..)?.split_inclusive('\n');
+    let line = loop {
+        let candidate = lines.next()?;
+        if !candidate.trim().is_empty() {
+            break candidate.trim_end_matches(['\r', '\n']);
+        }
+        start += candidate.len();
+    };
     let row = line.trim();
     let braced_id = matches!(key, "tenantid" | "deviceid") && row.ends_with('}');
     if row.starts_with('[') {
         static DIAGNOSTIC: OnceLock<Regex> = OnceLock::new();
         let diagnostic = DIAGNOSTIC.get_or_init(|| {
-            Regex::new(r"(?i)^\[\s*0x[0-9a-f]+\s*\]$").expect("valid bracketed diagnostic regex")
+            Regex::new(r"(?i)^\[\s*0x[0-9a-f]+(?:\s*/\s*0x[0-9a-f]+)*(?:\s*:[^\]]*)?\s*\](?:\s|$)")
+                .expect("valid bracketed diagnostic regex")
         });
         if key != "tenantname"
             || !line.starts_with([' ', '\t'])
@@ -64,9 +73,12 @@ fn wrapped_identity(input: &str, start: usize, key: &str) -> Option<std::ops::Ra
     }
     // A delimiter inside a tenant display name such as [Lab: North] is
     // part of the value. Outside the brackets it can introduce a new field.
-    let bracketed_name = row.starts_with('[') && row.find(']') == row.len().checked_sub(1);
+    let field_text = row
+        .strip_prefix('[')
+        .and_then(|name| name.split_once(']'))
+        .map_or(row, |(_, suffix)| suffix);
     if row.is_empty()
-        || (!bracketed_name && row.contains([':', '=']))
+        || field_text.contains([':', '='])
         || row.starts_with(['+', '|'])
         || (row.starts_with('{') && !braced_id)
         || starts_redacted_field(row)
@@ -87,9 +99,13 @@ fn wrapped_identity(input: &str, start: usize, key: &str) -> Option<std::ops::Ra
 
 /// Normalized labels and trimmed value ranges in the original capture.
 fn status_fields(input: &str) -> impl Iterator<Item = (String, std::ops::Range<usize>)> + '_ {
+    let mut consumed_until = 0;
     field_line_re()
         .captures_iter(input)
         .filter_map(move |fields| {
+            if fields.get(0)?.start() < consumed_until {
+                return None;
+            }
             let key = normalize_key(fields.get(1)?.as_str());
             let mut range = fields.get(2)?.range();
             if range.is_empty()
@@ -104,7 +120,11 @@ fn status_fields(input: &str) -> impl Iterator<Item = (String, std::ops::Range<u
                 )
             {
                 // The field match includes an optional CR, leaving only LF to skip.
-                range = wrapped_identity(input, fields.get(0)?.end() + 1, &key).unwrap_or(range);
+                // A wrapped display name may itself look like a field.
+                if let Some(wrapped) = wrapped_identity(input, fields.get(0)?.end() + 1, &key) {
+                    consumed_until = wrapped.end;
+                    range = wrapped;
+                }
             }
             let raw = &input[range.clone()];
             let start = range.start + (raw.len() - raw.trim_start().len());
