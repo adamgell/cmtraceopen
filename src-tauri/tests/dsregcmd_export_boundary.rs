@@ -70,6 +70,69 @@ fn the_ipc_analysis_carries_no_planted_identity() {
 }
 
 #[test]
+fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
+    let bundle = tempfile::tempdir().unwrap();
+    let evidence = bundle.path().join("evidence");
+    let registry = evidence.join("registry");
+    let tasks = evidence.join("scheduled-tasks");
+    std::fs::create_dir_all(&registry).unwrap();
+    std::fs::create_dir_all(&tasks).unwrap();
+    let root = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\r\n";
+    let export = registry.join("enrollments.reg");
+    std::fs::write(&export, root).unwrap();
+    let analyze = |artifact: &str| {
+        std::fs::write(tasks.join("enterprise-mgmt-tasks.json"), artifact).unwrap();
+        tauri::async_runtime::block_on(analyze_dsregcmd(
+            STATUS_CAPTURE.to_owned(),
+            Some(bundle.path().to_str().unwrap().to_owned()),
+        ))
+        .unwrap()
+    };
+    for (artifact, expected) in [
+        (
+            r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
+            Some(false),
+        ),
+        (r#"{"enterpriseMgmtGuids":[]}"#, None),
+        (r#"{"enterpriseMgmtGuids":[],"querySucceeded":false}"#, None),
+    ] {
+        let result = analyze(artifact);
+        assert_eq!(result.derived.mdm_enrolled, expected, "{artifact}");
+        assert_eq!(
+            result.derived.confirmed_enrollment_count,
+            expected.map(|_| 0)
+        );
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "enrollment-missing-on-joined"),
+            expected == Some(false),
+            "{artifact}"
+        );
+    }
+    let entry = r#"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\{11111111-2222-3333-4444-555555555555}]
+"EnrollmentState"=dword:00000001
+"#;
+    std::fs::write(export, format!("{root}\r\n{entry}")).unwrap();
+    let matched = analyze(r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"]}"#);
+    assert_eq!(matched.derived.mdm_enrolled, Some(true));
+    assert_eq!(matched.derived.confirmed_enrollment_count, Some(1));
+    for artifact in [
+        r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"],"querySucceeded":false}"#,
+        r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"],"querySucceeded":null}"#,
+    ] {
+        let failed = analyze(artifact);
+        assert!(failed.scheduled_task_evidence.is_none(), "{artifact}");
+        assert_eq!(failed.derived.mdm_enrolled, None, "{artifact}");
+        assert_eq!(
+            failed.derived.confirmed_enrollment_count, None,
+            "{artifact}"
+        );
+    }
+}
+
+#[test]
 fn the_ipc_analysis_still_carries_the_diagnosis() {
     let published = ipc_json();
 
