@@ -111,6 +111,77 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
             "{artifact}"
         );
     }
+    #[cfg(target_os = "windows")]
+    {
+        use app_lib::commands::dsregcmd::{load_dsregcmd_source, DsregcmdPathSourceKind};
+
+        let output = evidence.join("command-output");
+        let nested = bundle.path().join("other-device");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            bundle.path().join("manifest.json"),
+            r#"{"manifestPath":"manifest.json"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tasks.join("enterprise-mgmt-tasks.json"),
+            r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
+        )
+        .unwrap();
+        let status = output.join("dsregcmd-status.txt");
+        let unrelated = output.join("other-device.txt");
+        let nested_status = nested.join("dsregcmd-status.txt");
+        let shadowed = bundle.path().join("dsregcmd-status.txt");
+        let other = STATUS_CAPTURE.replace(DEVICE_ID, "11111111-2222-3333-4444-555555555555");
+        assert_ne!(other, STATUS_CAPTURE);
+        std::fs::write(&status, STATUS_CAPTURE).unwrap();
+        for path in [&unrelated, &nested_status, &shadowed] {
+            std::fs::write(path, &other).unwrap();
+        }
+        let forward_status = std::path::PathBuf::from(status.to_str().unwrap().replace('\\', "/"));
+        use DsregcmdPathSourceKind::{File, Folder};
+        for (kind, path, expected) in [
+            (Folder, bundle.path(), Some(false)),
+            (Folder, evidence.as_path(), Some(false)),
+            (Folder, output.as_path(), Some(false)),
+            (File, status.as_path(), Some(false)),
+            (File, forward_status.as_path(), Some(false)),
+            (File, unrelated.as_path(), None),
+            (File, nested_status.as_path(), None),
+            (File, shadowed.as_path(), None),
+        ] {
+            let source = load_dsregcmd_source(kind, path.to_str().unwrap().to_owned()).unwrap();
+            let expected_input = if expected.is_some() {
+                STATUS_CAPTURE
+            } else {
+                &other
+            };
+            assert_eq!(source.input, expected_input);
+            let result = tauri::async_runtime::block_on(analyze_dsregcmd(
+                source.input,
+                source.bundle_path.clone(),
+            ))
+            .unwrap();
+            assert_eq!(result.derived.mdm_enrolled, expected, "{path:?}");
+            assert_eq!(
+                result.derived.confirmed_enrollment_count,
+                expected.map(|_| 0)
+            );
+            assert_eq!(
+                source.bundle_path.as_deref().map(std::path::Path::new),
+                expected.map(|_| bundle.path())
+            );
+            assert_eq!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.id == "enrollment-missing-on-joined"),
+                expected == Some(false)
+            );
+        }
+        assert!(load_dsregcmd_source(Folder, nested.to_str().unwrap().to_owned()).is_err());
+    }
     let entry = r#"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\{11111111-2222-3333-4444-555555555555}]
 "EnrollmentState"=dword:00000001
 "#;

@@ -261,7 +261,7 @@ All names below are verified exports of the installed `@fluentui/react-icons` **
 | URLs partial | Exactly one of `mdmUrl` or `mdmComplianceUrl` is non-null | "URLs partial" | Neutral |
 | No URLs | Both are null | "No URLs" | Neutral. Tooltip: "Empty MDM URLs mean MDM isn't configured or this user isn't in MDM scope. They don't show whether the device is managed." |
 
-The "Present / Partial / Unknown" visibility label keeps its meaning and is still used where today's copy reads "MDM visibility …". After the #869 split it reads URL presence from `derived.mdmUrlsPresent`; `derived.mdmEnrolled === false` (enrollments registry read and empty) outranks it as "Not enrolled", and `mdmEnrolled === true` without URLs reads "Registry only". The Phase 0a fix in the companion spec stays valid.
+The "Present / Partial / Unknown" visibility label keeps its meaning and is still used where today's copy reads "MDM visibility …". After the #869 split it reads URL presence from `derived.mdmUrlsPresent`; `derived.mdmEnrolled === false` (the Enrollments registry is readable and empty and the EnterpriseMgmt task query succeeded with no tasks) outranks it as "Not enrolled", and `mdmEnrolled === true` without URLs reads "Registry only". The Phase 0a fix in the companion spec stays valid.
 
 ### 8.5 Findings
 

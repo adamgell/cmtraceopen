@@ -703,17 +703,12 @@ fn write_scheduled_task_evidence(
 
 #[cfg(target_os = "windows")]
 fn resolve_bundle_root_from_file_path(path: &Path) -> Option<PathBuf> {
-    let mut candidate = path.parent();
-
-    while let Some(directory) = candidate {
-        if directory.join(MANIFEST_FILE).is_file() {
-            return Some(directory.to_path_buf());
-        }
-
-        candidate = directory.parent();
-    }
-
-    None
+    let (root, selected) = resolve_folder_bundle_evidence(path.parent()?).ok()?;
+    (path
+        .file_name()?
+        .eq_ignore_ascii_case(selected.file_name()?)
+        && path.canonicalize().ok()? == selected.canonicalize().ok()?)
+    .then_some(root)
 }
 
 #[cfg(target_os = "windows")]
@@ -724,15 +719,21 @@ fn resolve_folder_bundle_evidence(
         crate::error::AppError::InvalidInput("Selected folder is not a supported dsregcmd evidence bundle location. Choose the bundle root, the bundle's evidence folder, or the bundle's command-output folder.".to_string())
     })?;
 
-    let evidence_file_path = DSREGCMD_EVIDENCE_RELATIVE_PATH
-        .iter()
-        .fold(bundle_root.clone(), |path, segment| path.join(segment));
-    if evidence_file_path.is_file() {
+    let mut evidence_file_path = bundle_root.clone();
+    for segment in DSREGCMD_EVIDENCE_RELATIVE_PATH {
+        evidence_file_path.push(segment);
+        if !plain_bundle_entry(&evidence_file_path)? {
+            break;
+        }
+    }
+    if evidence_file_path.ends_with(DSREGCMD_TOP_LEVEL_FALLBACK_FILE)
+        && evidence_file_path.is_file()
+    {
         return Ok((bundle_root, evidence_file_path));
     }
 
     let top_level_path = bundle_root.join(DSREGCMD_TOP_LEVEL_FALLBACK_FILE);
-    if top_level_path.is_file() {
+    if plain_bundle_entry(&top_level_path)? && top_level_path.is_file() {
         return Ok((bundle_root, top_level_path));
     }
 
@@ -745,37 +746,42 @@ fn resolve_folder_bundle_evidence(
 
 #[cfg(target_os = "windows")]
 fn resolve_canonical_bundle_root_from_folder_path(folder_path: &Path) -> Option<PathBuf> {
-    if folder_path.join(MANIFEST_FILE).is_file() {
-        return Some(folder_path.to_path_buf());
+    if !folder_path.is_dir()
+        || folder_path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return None;
     }
-
-    if path_ends_with_directory(folder_path, COMMAND_OUTPUT_FOLDER_NAME) {
-        let bundle_root = folder_path.parent().and_then(Path::parent);
-        if let Some(bundle_root) = bundle_root {
-            if bundle_root.join(MANIFEST_FILE).is_file() {
-                return Some(bundle_root.to_path_buf());
-            }
+    let root = if folder_path.join(MANIFEST_FILE).is_file() {
+        folder_path
+    } else {
+        let evidence = if path_ends_with_directory(folder_path, COMMAND_OUTPUT_FOLDER_NAME) {
+            folder_path.parent()?
+        } else {
+            folder_path
+        };
+        if !path_ends_with_directory(evidence, EVIDENCE_FOLDER_NAME) {
+            return None;
         }
+        evidence.parent()?
+    };
+    let manifest = root.join(MANIFEST_FILE);
+    (plain_bundle_entry(&manifest).ok()? && manifest.is_file()).then(|| root.to_path_buf())
+}
+
+#[cfg(target_os = "windows")]
+fn plain_bundle_entry(path: &Path) -> Result<bool, crate::error::AppError> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(crate::error::AppError::InvalidInput(format!(
+            "Cannot verify an unredirected dsregcmd bundle path '{}'.",
+            path.display()
+        ))),
     }
-
-    if path_ends_with_directory(folder_path, EVIDENCE_FOLDER_NAME) {
-        if let Some(bundle_root) = folder_path.parent() {
-            if bundle_root.join(MANIFEST_FILE).is_file() {
-                return Some(bundle_root.to_path_buf());
-            }
-        }
-    }
-
-    let mut candidate = Some(folder_path);
-    while let Some(directory) = candidate {
-        if directory.join(MANIFEST_FILE).is_file() {
-            return Some(directory.to_path_buf());
-        }
-
-        candidate = directory.parent();
-    }
-
-    None
 }
 
 #[cfg(target_os = "windows")]

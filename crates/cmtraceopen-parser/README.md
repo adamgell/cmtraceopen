@@ -147,7 +147,9 @@ The crate also carries the pure-analysis layers the app builds on top of parsing
 
 Pass `jiff::Timestamp` to APIs that take an evaluation clock. DsRegCmd evidence fields use `cmtraceopen_parser::timestamp::EvidenceTimestamp` to retain a recorded leap second. Call `.instant()` for the underlying Jiff timestamp. Jiff supports a narrower range of calendar years than Chrono.
 
-Windows Firewall support (#814), DsRegCmd event-log linking (#870) and the DsRegCmd MDM split (#869) add public Rust fields and enum variants. Downstream source changes may be required even though older JSON payloads remain readable:
+Windows Firewall support (#814), DsRegCmd event-log linking (#870) and the DsRegCmd MDM split (#869) add public Rust fields and enum variants. Downstream callers may need to update their code and serialized evidence.
+
+The parser rejects a `scheduledTaskEvidence` object with an empty `enterpriseMgmtGuids` list unless it includes `"querySucceeded": true`. Missing, null or false status cannot establish an empty task query. Native bundle imports discard invalid task evidence and leave the enrollment verdict unknown. Only the status file selected by a capture can inherit that capture’s evidence. Opening another file in the same folder analyzes it independently.
 
 - `LogEntry` struct literals need `firewall: None` for other formats, or a `..Default::default()` update. Serialized entries omit absent firewall metadata; deserialization defaults a missing field to `None`.
 - `ParseResult` and `ParsedChunk` struct literals need `firewall_coverage: None` when no firewall coverage exists. Exhaustive destructuring must include the field or use `..`.
