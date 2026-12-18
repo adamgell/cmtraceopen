@@ -611,15 +611,7 @@ export function limitGapLines(lines: readonly string[]): string[] {
   ];
 }
 
-/**
- * The share of the window the start of a channel's current period may be uncertain by before it is
- * stated. The anchor is the earliest read among the compared channels, and a read that waited its
- * turn in the pool, or behind a slow session, began later; the service also evaluates a window at
- * some point after the invoke that this side does not observe. Either way the first part of the
- * comparison's current period may not be in what the channel loaded. Under this share that band is
- * a documented tolerance. Above it the band is stated. Recorded for Adam as a policy choice
- * (1% of the window).
- */
+/** Ignore brief uncertainty in when a read ran. Always report a known missing interval. */
 const MAX_UNREPORTED_START_BAND_SHARE = 0.01;
 
 /**
@@ -638,19 +630,9 @@ export interface StartGap {
 }
 
 /**
- * What may be missing from the start of one channel's current period, or null when it is within
- * the tolerance above.
- *
- * The comparison's current period is `[anchor - length, anchor]`, anchored at the earliest issue
- * time among the compared channels. A channel's window starts `length` before the instant the
- * service evaluated it, which is somewhere in `[issued, replied]`, so the part of the comparison's
- * period it lacks is at least `issued - anchor` and at most `replied - anchor`; for the anchoring
- * channel the least is nothing and the most is the length of its own read. An unknown instant is
- * stated, never assumed to be the earliest:
- * - the least exceeds the tolerance: the band is certain and stated as missing;
- * - only the most exceeds it: the band is stated as possible;
- * - the most is within it: nothing is stated.
- * Either statement is capped at the whole window.
+ * The earliest issue time anchors the comparison. A later read necessarily misses
+ * at least its issue delay. For a read issued at the anchor, only the reply delay
+ * bounds the possible loss. Apply the one-percent tolerance to that uncertainty.
  */
 export function channelStartGap(
   channel: string,
@@ -661,8 +643,8 @@ export function channelStartGap(
   const tolerance = lengthMs * MAX_UNREPORTED_START_BAND_SHARE;
   const least = read.issuedEpoch - anchorEpoch;
   const most = Math.max(read.repliedEpoch - anchorEpoch, least);
-  if (most <= tolerance) return null;
-  if (least > tolerance) {
+  if (least <= 0 && most <= tolerance) return null;
+  if (least > 0) {
     return {
       definite: true,
       text: `${channel} was read at ${isoOrUnknown(read.issuedEpoch)}, ${formatSpan(least)} after the comparison anchor ${isoOrUnknown(anchorEpoch)}, so the first ${formatSpan(Math.min(least, lengthMs))} of its current period is not covered.`,
@@ -811,6 +793,7 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     if (!gapAffectsCounts(gap.kind, input.visibility)) continue;
     const mayOmitEvents =
       gap.kind === "file" ||
+      gap.kind === "unsupported" ||
       gap.kind === "chunk" ||
       gap.kind === "record" ||
       gap.kind === "xml" ||

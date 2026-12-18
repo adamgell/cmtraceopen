@@ -478,7 +478,8 @@ function discardQueuedRefresh(): void {
  * result, so a superseded load, which is never merged, cannot rewrite it, and comparison reads,
  * which never reach a merge, leave it alone.
  */
-const channelReadEpochs = new Map<string, ChannelRead>();
+type LoadedChannelRead = ChannelRead & { filter: ServerFilter; limited: boolean };
+const channelReadEpochs = new Map<string, LoadedChannelRead>();
 
 function beginChannelRead(): () => ChannelRead {
   const issuedEpoch = Date.now();
@@ -672,8 +673,8 @@ async function invokeEventQuery(
   remoteMachine: string | null,
   channel: string,
   maxEvents: number | null,
-  filter: EventQueryFilterSubset
-): Promise<{ result: EvtxParseResult; read: ChannelRead | null }> {
+  filter: ServerFilter
+): Promise<{ result: EvtxParseResult; read: LoadedChannelRead | null }> {
   // A worker freed after Stop must not open a fresh native query. A failed
   // Stop leaves the queue runnable. Recheck ownership after awaiting IPC.
   const stop = isCurrentRequest(requestId) ? liveQueryStop : null;
@@ -693,7 +694,8 @@ async function invokeEventQuery(
   }
   const finishRead = beginChannelRead();
   const result = await invokeChannelQuery(requestId, remoteMachine, channel, maxEvents, filter);
-  return { result, read: finishRead() };
+  const limited = maxEvents !== null && (maxEvents === 0 || result.totalRecords >= maxEvents);
+  return { result, read: { ...finishRead(), filter, limited } };
 }
 
 function invokeChannelQuery(
@@ -1374,7 +1376,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         const mergeResult = (
           ch: string,
           reconciliation: StreamReconciliation,
-          read: ChannelRead | null
+          read: LoadedChannelRead | null
         ) => {
           if (!isCurrentRequest(requestId)) return;
           const state = get();
@@ -1675,7 +1677,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const eventCounts = new Map<string, number>();
     const processedChannels = new Set<string>();
     const channelUsability = new Map<string, boolean>();
-    const channelReads = new Map<string, ChannelRead>();
+    const channelReads = new Map<string, LoadedChannelRead>();
     const reportedGaps: string[] = [];
     const reportedDetails: EvtxCoverageGap[] = [];
     for (const { channel, result, error, read } of results) {
@@ -1903,7 +1905,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const recordsToMerge: EvtxRecord[] = [];
     const eventCounts = new Map<string, number>();
     const channelUsability = new Map<string, boolean>();
-    const channelReads = new Map<string, ChannelRead>();
+    const channelReads = new Map<string, LoadedChannelRead>();
     const reportedGaps: string[] = [];
     const reportedDetails: EvtxCoverageGap[] = [];
     let loadError: string | null = null;
@@ -3259,6 +3261,39 @@ async function requestLiveQueryStop(requestId: string): Promise<boolean> {
   }
 }
 
+// Stop can retire a queued refresh while leaving successful reads under older filters.
+// Narrowing those reads is safe only when they cover the entire comparison.
+function readCoversCriteria(
+  read: LoadedChannelRead,
+  requested: ServerFilter,
+  anchorEpoch: number,
+  lengthMs: number
+): boolean {
+  const { time, levels, eventIds } = read.filter;
+  if (read.limited || time?.kind === "between") return false;
+  if (time && time.milliseconds !== lengthMs) {
+    if (time.milliseconds < lengthMs || read.repliedEpoch - time.milliseconds > anchorEpoch - lengthMs) {
+      return false;
+    }
+  }
+  if (levels && !requested.levels?.every((level) => levels.includes(level))) return false;
+  if (!eventIds) return true;
+  if (!requested.eventIds) return false;
+
+  // Check adjacent inclusive ranges without expanding them into individual IDs.
+  const sorted = [...eventIds].sort((a, b) => (a.id ?? a.low!) - (b.id ?? b.low!));
+  return requested.eventIds.every((selector) => {
+    let next = selector.id ?? selector.low!;
+    const end = selector.id ?? selector.high!;
+    for (const loaded of sorted) {
+      if ((loaded.id ?? loaded.low!) > next) return false;
+      next = Math.max(next, (loaded.id ?? loaded.high!) + 1);
+      if (next > end) return true;
+    }
+    return false;
+  });
+}
+
 /**
  * Why a comparison cannot be made, in words that name only actions that exist: Load reads a channel
  * a stopped load left partly read, in full; deselecting leaves a channel out. No control reads a
@@ -3374,7 +3409,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
   // `channelStartGap`). The workspace clock keeps moving after a load and is not used, and neither
   // is the tail: it reads only events that have not happened yet, so what lies between a read and
   // the tail's start is in neither the records nor a gap.
-  const readEpochs = new Map<string, ChannelRead>();
+  const readEpochs = new Map<string, LoadedChannelRead>();
   for (const channel of channels) {
     const read = channelReadEpochs.get(channel);
     if (read !== undefined && Number.isFinite(read.issuedEpoch) && Number.isFinite(read.repliedEpoch)) {
@@ -3424,6 +3459,18 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
     return;
   }
 
+  const requested = buildServerFilter("all", state.filterEventIds, state.filterLevels);
+  const stale = [...readEpochs]
+    .filter(([, read]) => !readCoversCriteria(read, requested, anchorEpoch, windowResult.prior.lengthMs))
+    .map(([channel]) => channel);
+  if (stale.length > 0) {
+    publishComparisonUnavailable(
+      "currentPeriodIncomplete",
+      `Refresh ${stale.join(", ")} before comparing. The loaded events do not cover the current filters and time window.`
+    );
+    return;
+  }
+
   // What is short in the current period of the channels compared. These do not stop a comparison,
   // but a ratio against a clean previous period would otherwise read as complete.
   // One list per cause, so the comparison limits each on its own.
@@ -3432,6 +3479,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
   const reportedGaps = new Set<string>();
   const currentPeriodHoleChannels = new Set<string>();
   for (const [channel, read] of readEpochs) {
+    if (read.filter.time?.kind !== "last" || read.filter.time.milliseconds !== windowResult.prior.lengthMs) continue;
     const startGap = channelStartGap(channel, read, anchorEpoch, windowResult.prior.lengthMs);
     if (startGap !== null) {
       (startGap.definite ? missingStarts : possibleStarts).add(startGap.text);
@@ -3495,7 +3543,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
 
   const remoteMachine = state.remoteMachine;
   const filter: ServerFilter = {
-    ...buildServerFilter("all", state.filterEventIds, state.filterLevels),
+    ...requested,
     time: { kind: "between", from: session.prior.from, to: session.prior.to },
   };
   const request = { requestId: session.requestId };

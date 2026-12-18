@@ -51,7 +51,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-const { comparePreviousPeriod, useEvtxStore } = await import("./evtx-store");
+const { cancelActiveLoad, comparePreviousPeriod, useEvtxStore } = await import("./evtx-store");
 
 const ALL_LEVELS: EvtxLevel[] = ["Critical", "Error", "Warning", "Information", "Verbose"];
 const ANCHOR = Date.parse("2026-08-10T12:00:00.000Z");
@@ -281,7 +281,14 @@ async function resetStore(overrides: Record<string, unknown> = {}) {
     remoteMachine: null,
     timeWindow: "24h",
   });
-  await loadLive(LIVE_CHANNELS);
+  // Tests that use the real clock still need all fixture channels issued at one instant.
+  const frozen = vi.isFakeTimers();
+  if (!frozen) vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    await loadLive(LIVE_CHANNELS);
+  } finally {
+    if (!frozen) vi.useRealTimers();
+  }
   useEvtxStore.setState({
     records: [],
     channels: [liveInfo("System"), liveInfo("Application")],
@@ -818,6 +825,44 @@ async function stoppedLoadOfSecurity(): Promise<void> {
 }
 
 describe("when the current period is not fully loaded", () => {
+  const edits: Array<[string, () => void]> = [
+    ["event IDs", () => useEvtxStore.getState().setFilterEventIds("1001")],
+    ["levels", () => useEvtxStore.getState().setFilterLevels(new Set<EvtxLevel>(["Warning"]))],
+    ["time window", () => useEvtxStore.getState().setTimeWindow("7d")],
+  ];
+
+  it.each(edits)("refuses a stale System read after Stop retires a queued change to %s", async (_name, edit) => {
+    useEvtxStore.setState({
+      channels: LIVE_CHANNELS.map(liveInfo),
+      selectedChannels: new Set(["System", "Security"]),
+      loadedChannels: new Set<string>(),
+      filterEventIds: "1000",
+      filterLevels: new Set<EvtxLevel>(["Error"]),
+    });
+    await loadLive(["System"]);
+    const load = useEvtxStore.getState().loadSelectedChannels();
+    await untilQueries(1);
+    const security = queries[0];
+    expect(security.args.channels).toEqual(["Security"]);
+    edit();
+    await cancelActiveLoad();
+    const rows = Array.from({ length: 3 }, () => record("Security", { eventId: 1000, level: "Error" }));
+    security.resolve(streamedReply(security.args, rows, [STOPPED_GAP]));
+    await load;
+    useEvtxStore.getState().toggleChannel("Security");
+    expect(useEvtxStore.getState().loadedChannels).toEqual(new Set(["System"]));
+    expect(useEvtxStore.getState().isLoading).toBe(false);
+
+    const run = startComparison();
+    await nextTick();
+    expect(comparisonQueries()).toHaveLength(0);
+    expect(getComparisonState()).toMatchObject({
+      phase: "settled",
+      outcome: { status: "unavailable", detail: expect.stringContaining("System") },
+    });
+    await run;
+  });
+
   it("is unavailable for a channel a stopped load left partly on screen, and names Load", async () => {
     await resetStore({
       channels: [liveInfo("Security")],
@@ -1163,17 +1208,15 @@ describe("what fixes the anchor of a live comparison", () => {
     ]);
   });
 
-  it("lets a later channel's start pass unremarked below one percent of the window", async () => {
+  it("marks a definite five-minute gap even within one percent of the window", async () => {
     await loadFiveThroughThePool(5 * 60 * 1000);
-
     await compareAll(5);
-
     const outcome = settled();
-    expect(outcome.status).toBe("complete");
-    if (outcome.status === "complete") {
-      expect(outcome.result.gaps).toEqual([]);
-      expect(outcome.result.prior.anchorEpoch).toBe(ANCHOR);
-    }
+    expect(outcome.status).toBe("partial");
+    if (outcome.status !== "partial") return;
+    expect(outcome.result.channelsWithGaps).toContain("Operational");
+    expect(outcome.result.gaps.join(" ")).toContain("the first 5 min");
+    expect(outcome.result.prior.anchorEpoch).toBe(ANCHOR);
   });
 
   /** One channel's load, `readMs` long on the frozen clock: issued at `at`, replied `readMs` later. */
@@ -1292,20 +1335,16 @@ describe("what fixes the anchor of a live comparison", () => {
     if (outcome.status === "complete") expect(outcome.result.gaps).toEqual([]);
   });
 
-  it("bounds a later channel from both sides: possible when only the reply is past the tolerance, certain when the issue is", async () => {
-    // One percent of 24 h is 14.4 minutes. System anchors; Application is issued 10 minutes later
-    // and replies at 30, so its missing start is between 10 and 30 minutes.
+  it("reports the known missing start for a later channel even on a slow read", async () => {
     await loadWithReadOf("System", ANCHOR, 0);
     await loadWithReadOf("Application", ANCHOR + 10 * 60 * 1000, 20 * 60 * 1000);
     vi.setSystemTime(ANCHOR);
     await compareAll(2);
 
-    const possible = settled();
-    expect(possible.status).toBe("partial");
-    if (possible.status === "partial") {
-      expect(possible.result.gaps).toEqual([
-        "Current period: Application may be missing up to 30 min at the start of its current period: the service evaluated its window at some point during a read that took 20 min.",
-      ]);
+    const later = settled();
+    expect(later.status).toBe("partial");
+    if (later.status === "partial") {
+      expect(later.result.gaps[0]).toContain("the first 10 min of its current period is not covered");
     }
 
     // Issued 20 minutes after the anchor: at least that much is missing, whatever the reply.
@@ -1380,9 +1419,9 @@ describe("what fixes the anchor of a live comparison", () => {
     if (outcome.status !== "partial") return;
     const missing = outcome.result.gaps.filter((gap) => gap.includes("after the comparison anchor"));
     const summaries = outcome.result.gaps.filter((gap) => /^and \d+ more not shown\.$/.test(gap));
-    // Thirty-two channels began late enough to be certain; five are named and the rest counted.
+    // Only the first four of forty reads started at the anchor. Name five of the 36 gaps.
     expect(missing).toHaveLength(5);
-    expect(summaries).toEqual(["and 27 more not shown."]);
+    expect(summaries).toEqual(["and 31 more not shown."]);
     expect(outcome.result.gaps.length).toBeLessThanOrEqual(12);
     // Every one of those channels is still withheld from a zero, however few lines say so.
     expect(outcome.result.channelsWithGaps.length).toBeGreaterThanOrEqual(36);

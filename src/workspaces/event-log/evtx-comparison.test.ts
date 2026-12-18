@@ -562,9 +562,9 @@ describe("channelStartGap", () => {
   /** A read that replied as soon as it was issued. */
   const instant = (issuedEpoch: number) => ({ issuedEpoch, repliedEpoch: issuedEpoch });
 
-  it("is silent for a channel read at the anchor, and up to one percent of the window after it", () => {
+  it("reports a known omission even at the one-percent boundary", () => {
     expect(channelStartGap("System", instant(ANCHOR), ANCHOR, LENGTH)).toBeNull();
-    expect(channelStartGap("System", instant(ANCHOR + ONE_PERCENT), ANCHOR, LENGTH)).toBeNull();
+    expect(channelStartGap("System", instant(ANCHOR + ONE_PERCENT), ANCHOR, LENGTH)?.definite).toBe(true);
   });
 
   it("states the missing start as soon as it certainly exceeds one percent of the window", () => {
@@ -580,13 +580,13 @@ describe("channelStartGap", () => {
     expect(gap?.text).toContain("so the first 1 h of its current period is not covered");
   });
 
-  it("scales the tolerance with the window", () => {
-    // One percent of an hour is 36 seconds; of 30 days, 7.2 hours.
-    expect(channelStartGap("System", instant(ANCHOR + 40_000), ANCHOR, HOUR)).not.toBeNull();
-    expect(channelStartGap("System", instant(ANCHOR + 30_000), ANCHOR, HOUR)).toBeNull();
+  it("applies the window tolerance only to uncertain evaluation times", () => {
+    const read = (delay: number) => ({ issuedEpoch: ANCHOR, repliedEpoch: ANCHOR + delay });
+    expect(channelStartGap("System", read(40_000), ANCHOR, HOUR)?.definite).toBe(false);
+    expect(channelStartGap("System", read(30_000), ANCHOR, HOUR)).toBeNull();
     const month = EVTX_TIME_WINDOW_MS["30d"];
-    expect(channelStartGap("System", instant(ANCHOR + 7 * HOUR), ANCHOR, month)).toBeNull();
-    expect(channelStartGap("System", instant(ANCHOR + 8 * HOUR), ANCHOR, month)).not.toBeNull();
+    expect(channelStartGap("System", read(7 * HOUR), ANCHOR, month)).toBeNull();
+    expect(channelStartGap("System", read(8 * HOUR), ANCHOR, month)?.definite).toBe(false);
   });
 
   describe("when the instant the service evaluated the window is only bounded", () => {
@@ -614,18 +614,15 @@ describe("channelStartGap", () => {
       ).toBe(false);
     });
 
-    it("bounds a later channel from both sides: certain when the least exceeds, possible when only the most does", () => {
-      // Issued 10 minutes after the anchor (within the tolerance), replied 30 minutes after: the
-      // missing start is between 10 and 30 minutes.
-      const possible = channelStartGap(
+    it("states the known lower bound even if the reply came much later", () => {
+      const later = channelStartGap(
         "Application",
         { issuedEpoch: ANCHOR + 10 * 60 * 1000, repliedEpoch: ANCHOR + 30 * 60 * 1000 },
         ANCHOR,
         LENGTH
       );
-      expect(possible?.definite).toBe(false);
-      expect(possible?.text).toContain("may be missing up to 30 min");
-      expect(possible?.text).toContain("a read that took 20 min");
+      expect(later?.definite).toBe(true);
+      expect(later?.text).toContain("the first 10 min of its current period is not covered");
 
       // Issued 20 minutes after the anchor: at least that much is missing, whatever the reply.
       const certain = channelStartGap(
@@ -1690,6 +1687,15 @@ describe("compareLoadedFiles", () => {
           })
         );
       }
+
+      it("withholds a System zero when a duplicate archive member is unread", () => {
+        const reason = "duplicate archive member path (case-insensitive)";
+        const outcome = compareWith({ source, kind: "unsupported", reason });
+        expect(outcome.status).toBe("partial");
+        if (outcome.status !== "partial") return;
+        expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+        expect(outcome.result.counts.channels.has("System")).toBe(false);
+      });
 
       it("withholds a System zero when only Security rows survive a record cap", () => {
         const reason = "archive record budget of 1 records omitted 2 parsed records";
