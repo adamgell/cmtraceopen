@@ -82,8 +82,8 @@ fn compact_timeline_identity(value: &mut String) -> bool {
     while !value.is_char_boundary(end) {
         end -= 1;
     }
-    value.truncate(end);
-    value.push_str(&suffix);
+    // Release the original allocation when the session retains this row.
+    *value = format!("{}{}", &value[..end], suffix);
     true
 }
 
@@ -786,7 +786,7 @@ impl PendingEvent {
         match &self.item {
             PendingEventItem::Placed(item) => &item.message,
             // Unplaced events do not render a message. For missing-record identities, the stable
-            // base already includes the message digest; severity remains the final compact tie.
+            // base already includes the message digest.
             PendingEventItem::Unplaced(_) => "",
         }
     }
@@ -795,6 +795,15 @@ impl PendingEvent {
         match &self.item {
             PendingEventItem::Placed(item) => &item.origin,
             PendingEventItem::Unplaced(item) => &item.origin,
+        }
+    }
+
+    fn digest(&self) -> Option<&[u8; 32]> {
+        match self.origin() {
+            TimelineOrigin::Event {
+                observation_digest, ..
+            } => observation_digest.as_ref(),
+            _ => None,
         }
     }
 
@@ -955,6 +964,8 @@ impl TimelineBuilder {
             left.message()
                 .cmp(right.message())
                 .then_with(|| left.sort_severity.cmp(&right.sort_severity))
+                // Equal previews can describe different native observations.
+                .then_with(|| left.digest().cmp(&right.digest()))
         });
         self.events.sort_by(|left, right| {
             left.sort_timestamp

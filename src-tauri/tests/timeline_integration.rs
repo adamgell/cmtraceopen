@@ -193,6 +193,44 @@ fn projected_long_session_disproves_an_exact_pair() {
 
 #[cfg(feature = "event-log")]
 #[test]
+fn bounded_identity_releases_the_oversized_allocation() {
+    use app_lib::event_log::timeline::build;
+    use cmtraceopen_parser::unified_timeline::TimelineOrigin;
+
+    let mut row = activity_event();
+    row.session_id = Some("x".repeat(256 * 1024));
+    let timeline = build(&[], &[row]);
+    let TimelineOrigin::Event {
+        session_id: Some(session),
+        ..
+    } = &timeline.items[0].origin
+    else {
+        panic!("expected event with session");
+    };
+    assert!(session.len() <= 256);
+    assert!(session.capacity() <= 512);
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn tied_native_previews_keep_the_same_navigation_endpoints() {
+    use app_lib::event_log::timeline::build;
+
+    let first = activity_event();
+    let mut other = first.clone();
+    other.thread_id = Some(4321);
+    let grouped = build(&[], &[first.clone(), first.clone(), other.clone()]);
+    let interleaved = build(&[], &[first.clone(), other.clone(), first.clone()]);
+    let reversed = build(&[], &[other, first.clone(), first]);
+    assert_eq!(grouped.edges.len(), 1);
+    for permuted in [interleaved, reversed] {
+        assert_eq!(grouped.edges, permuted.edges);
+        assert_eq!(grouped.items, permuted.items);
+    }
+}
+
+#[cfg(feature = "event-log")]
+#[test]
 fn duplicate_event_rows_do_not_corroborate_themselves() {
     use app_lib::event_log::timeline::{append, build};
     use cmtraceopen_parser::unified_timeline::{origin_id, TimelineCorrelationKeyKind};
