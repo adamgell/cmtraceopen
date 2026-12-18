@@ -1241,18 +1241,34 @@ fn credential_xml_keeps_only_the_verified_sibling_code() {
 
 #[test]
 fn diagnosis_boundary_symbolic_comparison_preserves_adjacent_evidence() {
-    let message = "RetryCount<MaxRetries; ErrorCode=0x80070005";
-    assert!(cmtraceopen_parser::diagnosis::error_code_search_text(message).contains("0x80070005"));
-    let event = adapt_event_entry_with_data(event_entry(message), &["Status=Success".into()]);
-    assert_eq!(event.error_tokens[0].raw, "0x80070005");
-    assert!(event
-        .findings
-        .iter()
-        .any(|f| f.class == FindingClass::ContradictoryEvidence));
-    assert!(!cmtraceopen_parser::diagnosis::error_code_search_text(
-        "<CredentialData>fixture 0x80070490"
-    )
-    .contains("0x80070490"));
+    use cmtraceopen_parser::diagnosis::error_code_search_text;
+
+    for gap in ["", " ", "\t", " \t ", "\r\n"] {
+        let message = format!("RetryCount<MaxRetries{gap}; ErrorCode=0x80070005");
+        assert!(
+            error_code_search_text(&message).contains("0x80070005"),
+            "{message:?}"
+        );
+        let event = adapt_event_entry_with_data(event_entry(&message), &["Status=Success".into()]);
+        let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+        assert_eq!(codes, ["0x80070005"], "{message:?}");
+        assert!(event
+            .findings
+            .iter()
+            .any(|f| f.class == FindingClass::ContradictoryEvidence));
+    }
+    for xml in [
+        "<CredentialData>fixture 0x80070490",
+        "<CredentialData fixture 0x80070490",
+        "<CredentialData ; ErrorCode=0x80070490",
+        r#"<Data Name="CredentialData">fixture 0x80070490</Data>"#,
+    ] {
+        assert!(!error_code_search_text(xml).contains("0x80070490"), "{xml}");
+        assert!(
+            adapt_event_entry(event_entry(xml)).error_tokens.is_empty(),
+            "{xml}"
+        );
+    }
 }
 
 #[test]
@@ -1623,6 +1639,21 @@ fn diagnosis_joins_numeric_xml_references_only_for_same_clause_decimal_context()
             "{separator}"
         );
     }
+}
+
+#[test]
+fn truncated_credential_in_cdata_preserves_only_the_sibling_code() {
+    let xml = concat!(
+        r#"<Event><Message><![CDATA[<Password value="0x80070490"]]></Message>"#,
+        "<ErrorCode>0x80070005</ErrorCode></Event>"
+    );
+    let event = adapt_event_entry_with_data_and_raw_xml(
+        event_entry("MDM enrollment event received"),
+        &[],
+        xml,
+    );
+    let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+    assert_eq!(codes, ["0x80070005"]);
 }
 
 #[test]

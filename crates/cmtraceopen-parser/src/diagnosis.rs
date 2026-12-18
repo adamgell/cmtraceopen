@@ -1867,14 +1867,27 @@ fn starts_xml_markup(after_lt: &str) -> bool {
     if !after_lt.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | ':')) {
         return false;
     }
-    // A symbolic comparison can begin with a name. An XML element name
-    // must end at whitespace or a tag delimiter, not punctuation like ';'.
-    after_lt
-        .chars()
-        .find(|c| {
-            c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
+    // A comparison may have whitespace before its clause separator. An XML
+    // name can instead be followed by a delimiter or a spaced attribute.
+    let Some(end) = after_lt.find(|c: char| {
+        c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
+    }) else {
+        return true;
+    };
+    let (name, tail) = after_lt.split_at(end);
+    let next = tail.trim_ascii_start();
+    if next.is_empty() || next.starts_with(['/', '>']) {
+        return true;
+    }
+    if next.len() < tail.len()
+        && next.starts_with(|c: char| {
+            !c.is_ascii() || c.is_ascii_alphabetic() || matches!(c, '_' | ':')
         })
-        .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
+    {
+        return true;
+    }
+    // A malformed credential opener must still reach the fail-closed XML reader.
+    sensitive_xml_label(name.rsplit(':').next().unwrap_or(name))
 }
 
 fn contains_xml_markup(value: &str) -> bool {
@@ -1918,7 +1931,7 @@ fn hidden_xml_value(source: &str, values: &std::collections::BTreeSet<&str>) -> 
     }
 }
 
-fn mask_xml_layer(value: &str, inspect_cdata: bool, hidden: &HiddenEventFields<'_>) -> String {
+fn sensitive_xml_label(label: &str) -> bool {
     const SENSITIVE_FIELDS: &str = concat!(
         "Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|",
         "SerialKey|Serial|ApiKey|Api_Key|ApiSecret|Api_Secret|AccessToken|",
@@ -1930,12 +1943,17 @@ fn mask_xml_layer(value: &str, inspect_cdata: bool, hidden: &HiddenEventFields<'
         r"Workstation[ \t]+Name|Source[ \t]+Network[ \t]+Address|",
         r"(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain)"
     );
-    use quick_xml::{events::Event, Reader, XmlVersion};
 
     static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(r"(?i)\A(?:{SENSITIVE_FIELDS})\z"))
             .expect("diagnosis sensitive XML field regex")
     });
+    SENSITIVE.is_match(label)
+}
+
+fn mask_xml_layer(value: &str, inspect_cdata: bool, hidden: &HiddenEventFields<'_>) -> String {
+    use quick_xml::{events::Event, Reader, XmlVersion};
+
     if !contains_xml_markup(value) {
         return value.to_owned();
     }
@@ -1958,12 +1976,9 @@ fn mask_xml_layer(value: &str, inspect_cdata: bool, hidden: &HiddenEventFields<'
             Ok(Event::Start(element)) => (element, false),
             Ok(Event::Empty(element)) => (element, true),
             Ok(Event::CData(data)) if inspect_cdata => {
-                static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
-                    Regex::new(r"<(?:[\p{L}_:][^<>]*>|\?)").expect("embedded XML markup regex")
-                });
                 let end = reader.buffer_position() as usize - "]]>".len();
                 let body = &value[end - data.into_inner().len()..end];
-                if !MARKUP.is_match(body) {
+                if !body.contains('<') {
                     continue;
                 }
                 masked.push_str(&value[copied..start]);
@@ -1991,7 +2006,7 @@ fn mask_xml_layer(value: &str, inspect_cdata: bool, hidden: &HiddenEventFields<'
         // A provider can repeat the same credential continuation in its raw
         // XML. Exclude that value without hiding a separate field of the same name.
         let sensitive_label = |label: &str| {
-            if SENSITIVE.is_match(label) {
+            if sensitive_xml_label(label) {
                 return true;
             }
             if hidden.is_empty() {
