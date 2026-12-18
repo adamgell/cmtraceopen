@@ -288,12 +288,52 @@ fn command_flag_re() -> &'static Regex {
     })
 }
 
-fn mask_commands(source: RedactedText) -> RedactedText {
+fn wrapped_command_flags(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
+    command_flag_re().find_iter(text).filter(|flag| {
+        let Some((label, _)) = flag.as_str().split_once(['\r', '\n']) else {
+            return false;
+        };
+        // A URL suffix is not a switch. Preserve explicit assignments, and
+        // consider a switch separated from a preceding URL independently.
+        label.contains([':', '='])
+            || !text[..flag.start()]
+                .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                .next()
+                .is_some_and(|prefix| prefix.contains("://"))
+    })
+}
+
+fn mask_commands(source: RedactedText, original: &str) -> RedactedText {
+    let mut starts: Vec<_> = command_flag_re()
+        .find_iter(&source.text)
+        .filter(|flag| !flag.as_str().contains(['\r', '\n']))
+        .map(|flag| flag.end())
+        .collect();
+    // Earlier field masks can consume a trailing switch. Locate wrapped
+    // values by their line breaks, which those masks must preserve.
+    if original.contains(['\r', '\n']) {
+        let mut breaks = source.text.match_indices(['\r', '\n']);
+        let mut previous = 0;
+        for flag in wrapped_command_flags(original) {
+            let count = original[previous..flag.end()].matches(['\r', '\n']).count();
+            previous = flag.end();
+            let Some((at, _)) = breaks.nth(count - 1) else {
+                return RedactedText::masked("command", original);
+            };
+            let value = source.text[at + 1..]
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '='));
+            starts.push(source.text.len() - value.len());
+        }
+        if previous != 0 {
+            if breaks.count() != original[previous..].matches(['\r', '\n']).count() {
+                return RedactedText::masked("command", original);
+            }
+            starts.sort_unstable();
+        }
+    }
     let mut output = RedactedText::default();
     let mut cursor = 0;
-    // Scan the unchanged input. Replacing a value must not hide a later label.
-    for flag in command_flag_re().find_iter(&source.text) {
-        let start = flag.end();
+    for start in starts {
         if start < cursor {
             continue;
         }
@@ -343,14 +383,8 @@ pub(crate) fn wrapped_credential_value(previous: &str, row: &str, value_offset: 
     let joined = format!("{previous}\n{row}");
     // A URL path such as /oauth2/token is not a wrapped switch. A separate
     // switch after that URL still owns its value on the following line.
-    if command_flag_re().find_iter(&joined).any(|flag| {
-        flag.start() < previous.len()
-            && flag.end() > previous.len()
-            && flag.end() < joined.len()
-            && !joined[..flag.start()]
-                .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
-                .next()
-                .is_some_and(|prefix| prefix.contains("://"))
+    if wrapped_command_flags(&joined).any(|flag| {
+        flag.start() < previous.len() && flag.end() > previous.len() && flag.end() < joined.len()
     }) {
         return true;
     }
@@ -1365,7 +1399,7 @@ pub(crate) fn redact_text_with_field_spans(
             )
         })
     });
-    let masked = mask_commands(masked);
+    let masked = mask_commands(masked, value);
     let masked = masked.replace_all(sid_re(), |_, caps| {
         RedactedText::generated(
             &stable_token("sid", &caps[0].to_ascii_uppercase()),

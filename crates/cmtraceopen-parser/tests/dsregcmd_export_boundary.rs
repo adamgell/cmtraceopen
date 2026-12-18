@@ -1085,6 +1085,20 @@ fn status_endpoint_token_suffix_keeps_the_following_service_version() {
 }
 
 #[test]
+fn status_text_keeps_service_version_after_an_endpoint() {
+    for eol in ["\n", "\r\n"] {
+        for prefix in ["installer.exe -Command", "AccessTokenUrl :"] {
+            let capture = format!(
+                " {prefix} https://login.example.test/oauth2/token{eol} JoinSrvVersion : 2.0{eol} DomainJoined : NO{eol}"
+            );
+            let status = redacted_status_text(&capture);
+            assert!(status.contains("JoinSrvVersion : 2.0"), "{prefix}");
+            assert!(status.contains("DomainJoined : NO"));
+        }
+    }
+}
+
+#[test]
 fn wrapped_status_secrets_do_not_become_typed_facts() {
     for eol in ["\n", "\r\n"] {
         for (label, continuation) in [
@@ -1109,6 +1123,22 @@ fn wrapped_status_secrets_do_not_become_typed_facts() {
             ),
             (
                 "installer.exe https://login.example.test/ /Token",
+                "user_context=fixture-private",
+            ),
+            (
+                r"installer.exe -Command RunAsUser=CONTOSO\fixture /Token",
+                "user_context=fixture-private",
+            ),
+            (
+                "installer.exe -Command CredentialData=fixture /Token",
+                "user_context=fixture-private",
+            ),
+            (
+                "installer.exe -Command Password :",
+                "user_context=fixture-private",
+            ),
+            (
+                "installer.exe https://login.example.test/auth/token=",
                 "user_context=fixture-private",
             ),
             ("installer.exe --token", "user_context=fixture-private"),
