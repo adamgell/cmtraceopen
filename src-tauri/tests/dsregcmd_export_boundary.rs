@@ -182,6 +182,16 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
         }
         assert!(load_dsregcmd_source(Folder, nested.to_str().unwrap().to_owned()).is_err());
     }
+    let child = "aAaAaAaG-1111-2222-3333-bBbBbBbBbBbB";
+    std::fs::write(&export, format!("{root}\r\n[{ENROLLMENTS}\\{child}]\r\n")).unwrap();
+    let malformed = analyze(r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#);
+    assert_eq!(malformed.derived.mdm_enrolled, None);
+    assert_eq!(malformed.derived.confirmed_enrollment_count, None);
+    assert!(!malformed
+        .diagnostics
+        .iter()
+        .any(|d| d.id == "enrollment-missing-on-joined"));
+
     let entry = r#"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\{11111111-2222-3333-4444-555555555555}]
 "EnrollmentState"=dword:00000001
 "#;
@@ -227,6 +237,7 @@ fn enrollment_export_rejects_malformed_guid_headers_without_losing_empty_root() 
         format!("{{{DEVICE_ID}"),
         format!("{DEVICE_ID}}}"),
         DEVICE_ID[..DEVICE_ID.len() - 1].to_string(),
+        "aAaAaAaG-1111-2222-3333-bBbBbBbBbBbB".to_string(),
         "{1234}".to_string(),
     ] {
         let key = format!(r"[{ENROLLMENTS}\{child}]");
