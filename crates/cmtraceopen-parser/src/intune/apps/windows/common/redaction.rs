@@ -760,12 +760,16 @@ fn decode_entity_tracked(value: &RedactedText, xml: bool) -> RedactedText {
 }
 
 fn encode_entity_tracked(value: &RedactedText) -> RedactedText {
+    encode_entities_tracked(value, true)
+}
+
+fn encode_entities_tracked(value: &RedactedText, quotes: bool) -> RedactedText {
     let mut encoded = RedactedText::default();
     for (start, character) in value.text.char_indices() {
         let replacement = match character {
             '&' => Some("&amp;"),
-            '"' => Some("&quot;"),
-            '\'' => Some("&apos;"),
+            '"' if quotes => Some("&quot;"),
+            '\'' if quotes => Some("&apos;"),
             '<' => Some("&lt;"),
             '>' => Some("&gt;"),
             _ => None,
@@ -1317,7 +1321,10 @@ pub(crate) fn redact_text_parts(message: &str, fields: &[&str]) -> String {
         return REDACTION_OVERSIZE_MARKER.to_owned();
     }
 
-    let mut masked = String::with_capacity(bytes);
+    let mut masked = RedactedText {
+        text: String::with_capacity(bytes),
+        ..Default::default()
+    };
     for (index, part) in std::iter::once(message)
         .chain(fields.iter().copied())
         .enumerate()
@@ -1325,22 +1332,22 @@ pub(crate) fn redact_text_parts(message: &str, fields: &[&str]) -> String {
         // XML quotes close even after a literal backslash. Strip credential attributes
         // before the assignment matcher can consume the following message and code.
         let embedded = crate::diagnosis::mask_event_part_markup(part);
-        let Some(projected) = redact_split_xml_security_fields(&embedded) else {
+        let Some(projected) = project_xml_fields_tracked(&embedded, None) else {
             return REDACTION_OVERSIZE_MARKER.to_owned();
         };
         if index != 0 {
-            masked.push(' ');
+            masked.text.push(' ');
         }
-        if projected.contains("</") {
+        if projected.text.contains("</") {
             append_xml_security_fields(&mut masked, &projected);
         } else {
-            masked.push_str(&redact_security_event_fields(&projected));
+            masked.append(redact_security_event_fields(projected));
         }
-        if masked.len() > MAX_REDACTION_TEXT_BYTES {
+        if masked.text.len() > MAX_REDACTION_TEXT_BYTES {
             return REDACTION_OVERSIZE_MARKER.to_owned();
         }
     }
-    redact_shared_text(&masked)
+    redact_preprocessed(masked).into_text()
 }
 
 /// Mask the sensitive spans inside a free-text value.
@@ -1352,7 +1359,7 @@ pub(crate) fn redact_rendered_text_with_spans(value: &str) -> RedactedText {
     if value.len() > MAX_REDACTION_TEXT_BYTES {
         return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
     }
-    redact_text_with_spans(&redact_security_event_fields(value))
+    redact_preprocessed(redact_security_event_fields(RedactedText::source(value)))
 }
 
 fn xml_markup_re() -> &'static Regex {
@@ -1368,23 +1375,29 @@ fn xml_markup_re() -> &'static Regex {
 // Match against the decoded text, but preserve the boundaries outside each
 // replacement. Losing one can turn two separate strings into a new error code.
 fn project_rendered_fields(
-    text: &str,
+    input: &RedactedText,
     xml_boundaries: Option<&[usize]>,
     decoded_entities: bool,
     blank_repeats: Option<&CredentialMask<'_>>,
-) -> Option<String> {
+) -> Option<RedactedText> {
     // A provider may repeat a structured credential across text, entities,
     // comments and CDATA. Match once on the joined text, keeping byte offsets.
-    let blanked = blank_repeats.and_then(|mask| mask(text));
-    let text = blanked.as_deref().unwrap_or(text);
+    let blanked = blank_repeats
+        .and_then(|mask| mask(&input.text))
+        .map(|text| RedactedText {
+            text,
+            ..Default::default()
+        });
+    let source = blanked.as_ref().unwrap_or(input);
+    let text = source.text.as_str();
     let boundaries = xml_boundaries.unwrap_or_default();
-    let append = |out: &mut String, value: &str| {
-        if xml_boundaries.is_some() {
+    let append = |out: &mut RedactedText, value: RedactedText| {
+        if xml_boundaries.is_some() && value.text.contains(['&', '<', '>']) {
             // These are text nodes. Preserve quotes so a neighboring assignment
             // still has its original boundaries when shared redaction runs.
-            out.push_str(&quick_xml::escape::partial_escape(value));
+            out.append(encode_entities_tracked(&value, false));
         } else {
-            out.push_str(value);
+            out.append(value);
         }
     };
     // Process matches in source order. CredentialData can span several words
@@ -1408,18 +1421,18 @@ fn project_rendered_fields(
             .peekable()
     });
     let mut cuts = boundaries.iter().copied().peekable();
-    let mut output = String::new();
+    let mut output = RedactedText::default();
     let mut copied = 0;
     let mut next_cut = 0;
-    let mut copy_visible = |out: &mut String, mut start: usize, end: usize| {
+    let mut copy_visible = |out: &mut RedactedText, mut start: usize, end: usize| {
         while let Some(at) = cuts.next_if(|at| *at <= end) {
             if at >= start && at > 0 && at < text.len() {
-                append(out, &text[start..at]);
-                out.push_str("<![CDATA[]]>");
+                append(out, source.slice(start..at));
+                out.text.push_str("<![CDATA[]]>");
                 start = at;
             }
         }
-        append(out, &text[start..end]);
+        append(out, source.slice(start..end));
     };
     let mut fields = std::iter::from_fn(|| {
         let (kind, _) = matches
@@ -1447,17 +1460,17 @@ fn project_rendered_fields(
         }
         let raw = &text[span.clone()];
         let replacement = if overlapping {
-            Cow::Borrowed("restricted")
+            RedactedText::generated("restricted", raw)
         } else if kind == 0 {
-            mask_rendered_labels(raw)
+            mask_rendered_labels(source.slice(span.clone()))
         } else if decoded_entities || boundaries.get(next_cut).is_some_and(|&at| at < span.end) {
-            Cow::Owned(redact_shared_text(raw))
+            redact_text_with_spans(raw)
         } else {
             continue;
         };
-        if replacement != raw {
+        if replacement.text != raw {
             copy_visible(&mut output, copied, span.start);
-            append(&mut output, &replacement);
+            append(&mut output, replacement);
             copied = span.end;
         }
     }
@@ -1481,6 +1494,18 @@ pub(crate) fn project_xml_fields<'a>(
     value: &'a str,
     blank_repeats: Option<&CredentialMask<'_>>,
 ) -> Option<Cow<'a, str>> {
+    let projected = project_xml_fields_tracked(value, blank_repeats)?;
+    Some(if projected.text == value {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(projected.text)
+    })
+}
+
+fn project_xml_fields_tracked(
+    value: &str,
+    blank_repeats: Option<&CredentialMask<'_>>,
+) -> Option<RedactedText> {
     if value.len() > MAX_REDACTION_TEXT_BYTES {
         return None;
     }
@@ -1491,12 +1516,12 @@ pub(crate) fn project_xml_fields<'a>(
                 && !value.contains("<!--")
                 && !value.contains("<?")))
     {
-        return Some(Cow::Borrowed(value));
+        return Some(RedactedText::source(value));
     }
 
-    let mut output = String::new();
+    let mut output = RedactedText::default();
     let mut copied = 0;
-    let mut text = String::new();
+    let mut joined_text = RedactedText::default();
     let mut boundaries = Vec::new();
     let mut decoded_entities = false;
     let mut start = 0;
@@ -1517,28 +1542,33 @@ pub(crate) fn project_xml_fields<'a>(
         {
             let decoded = decode_entities(source, true);
             decoded_entities |= decoded.len() != source.len();
-            text.push_str(&decoded);
+            joined_text.text.push_str(&decoded);
             if joined {
-                boundaries.push(text.len());
+                boundaries.push(joined_text.text.len());
                 if let Some(body) = cdata {
-                    text.push_str(body.strip_suffix("]]>").unwrap_or(body));
-                    boundaries.push(text.len());
+                    joined_text
+                        .text
+                        .push_str(body.strip_suffix("]]>").unwrap_or(body));
+                    boundaries.push(joined_text.text.len());
                 }
                 cursor = span.end;
                 continue;
             }
             boundaries.dedup();
-            if let Some(masked) =
-                project_rendered_fields(&text, Some(&boundaries), decoded_entities, blank_repeats)
-            {
-                output.push_str(&value[copied..start]);
-                output.push_str(&masked);
-                if output.len() > MAX_REDACTION_TEXT_BYTES {
+            if let Some(masked) = project_rendered_fields(
+                &joined_text,
+                Some(&boundaries),
+                decoded_entities,
+                blank_repeats,
+            ) {
+                output.text.push_str(&value[copied..start]);
+                output.append(masked);
+                if output.text.len() > MAX_REDACTION_TEXT_BYTES {
                     return None;
                 }
                 copied = span.start;
             }
-            text.clear();
+            joined_text.text.clear();
             boundaries.clear();
             decoded_entities = false;
         }
@@ -1546,42 +1576,48 @@ pub(crate) fn project_xml_fields<'a>(
         cursor = span.end;
     }
     if copied == 0 {
-        return Some(Cow::Borrowed(value));
+        return Some(RedactedText::source(value));
     }
-    output.push_str(&value[copied..]);
-    (output.len() <= MAX_REDACTION_TEXT_BYTES).then_some(Cow::Owned(output))
+    output.text.push_str(&value[copied..]);
+    (output.text.len() <= MAX_REDACTION_TEXT_BYTES).then_some(output)
 }
 
 pub(crate) fn redact_xml_text(
     value: &str,
     blank_repeats: Option<&CredentialMask<'_>>,
 ) -> RedactedText {
-    let Some(projected) = project_xml_fields(value, blank_repeats) else {
+    let Some(projected) = project_xml_fields_tracked(value, blank_repeats) else {
         return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
     };
-    let mut masked = String::with_capacity(projected.len());
+    let mut masked = RedactedText::default();
     append_xml_security_fields(&mut masked, &projected);
-    redact_text_with_spans(&masked)
+    redact_preprocessed(masked)
 }
 
-fn append_xml_security_fields(masked: &mut String, value: &str) {
+fn append_xml_security_fields(masked: &mut RedactedText, value: &RedactedText) {
     let markup = xml_markup_re();
     let mut start = 0;
-    for span in markup.find_iter(value) {
+    for span in markup.find_iter(&value.text) {
         if start < span.start() {
-            masked.push_str(&redact_security_event_fields(&value[start..span.start()]));
+            masked.append(redact_security_event_fields(
+                value.slice(start..span.start()),
+            ));
         }
         if let Some(cdata) = span.as_str().strip_prefix("<![CDATA[") {
             let body = cdata.strip_suffix("]]>").unwrap_or(cdata);
-            masked.push_str("<![CDATA[");
-            masked.push_str(&redact_security_event_fields(body));
-            masked.push_str(&cdata[body.len()..]);
+            let from = span.start() + "<![CDATA[".len();
+            let to = from + body.len();
+            masked.copy_from(value, span.start()..from);
+            masked.append(redact_security_event_fields(value.slice(from..to)));
+            masked.copy_from(value, to..span.end());
         } else {
-            masked.push_str(span.as_str());
+            masked.copy_from(value, span.range());
         }
         start = span.end();
     }
-    masked.push_str(&redact_security_event_fields(&value[start..]));
+    masked.append(redact_security_event_fields(
+        value.slice(start..value.text.len()),
+    ));
 }
 
 fn redact_secret_and_upn_tokens(source: RedactedText) -> RedactedText {
@@ -1649,34 +1685,36 @@ fn redact_secret_and_upn_tokens(source: RedactedText) -> RedactedText {
     })
 }
 
-fn redact_security_event_fields(value: &str) -> Cow<'_, str> {
-    if !value.contains(['"', '\'']) {
+fn redact_security_event_fields(value: RedactedText) -> RedactedText {
+    if !value.text.contains(['"', '\'']) {
         return mask_rendered_labels(value);
     }
-    if !security_event_field_re().is_match(value) {
-        return Cow::Borrowed(value);
+    if !security_event_field_re().is_match(&value.text) {
+        return value;
     }
-    project_rendered_fields(value, None, false, None).map_or(Cow::Borrowed(value), Cow::Owned)
+    project_rendered_fields(&value, None, false, None).unwrap_or(value)
 }
 
-fn mask_rendered_labels(value: &str) -> Cow<'_, str> {
-    security_event_field_re().replace_all(value, |caps: &regex::Captures<'_>| {
-        let field_value = &caps["value"];
-        let inner = field_value.trim_end();
-        let absent_address =
-            caps.name("address").is_some() && matches!(inner, "(missing)" | "(unknown)" | "(none)");
-        if inner.is_empty() || inner == "-" || absent_address || already_masked(inner) {
-            return caps[0].to_owned();
-        }
-        // The shared grammar already protects a complete UPN. Do not derive
-        // a new cross-capture identifier for unscoped Security field values.
-        let masked = redact_secret_and_upn_tokens(RedactedText::source(inner)).text;
-        let token = if already_masked(&masked) {
-            masked.as_ref()
-        } else {
-            "restricted"
-        };
-        format!("{}{token}{}", &caps["label"], &field_value[inner.len()..])
+fn mask_rendered_labels(value: RedactedText) -> RedactedText {
+    value.replace_all(security_event_field_re(), |source, caps| {
+        source.replace_value(caps, "value", |field| {
+            let inner = field.text.trim_end();
+            let absent_address = caps.name("address").is_some()
+                && matches!(inner, "(missing)" | "(unknown)" | "(none)");
+            if inner.is_empty() || inner == "-" || absent_address || already_masked(inner) {
+                return field;
+            }
+            // Keep the original generated spans of a complete UPN. An unscoped
+            // Security field must not introduce a new cross-capture identifier.
+            let masked = redact_secret_and_upn_tokens(field.slice(0..inner.len()));
+            let mut token = if already_masked(&masked.text) {
+                masked
+            } else {
+                RedactedText::generated("restricted", inner)
+            };
+            token.copy_from(&field, inner.len()..field.text.len());
+            token
+        })
     })
 }
 
@@ -1691,8 +1729,12 @@ pub fn starts_event_status_assignment(value: &str) -> bool {
         .is_match(value)
 }
 
-fn redact_shared_text(value: &str) -> String {
-    redact_text_with_spans(value).text
+fn redact_preprocessed(source: RedactedText) -> RedactedText {
+    if source.text.len() > MAX_REDACTION_TEXT_BYTES {
+        return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
+    }
+    let original = source.text.clone();
+    redact_tracked(source, &original)
 }
 
 pub(crate) fn redact_text_with_spans(value: &str) -> RedactedText {
@@ -1717,7 +1759,10 @@ pub(crate) fn redact_text_with_field_spans(
         cursor = range.end;
     }
     source.text.push_str(&value[cursor..]);
+    redact_tracked(source, value)
+}
 
+fn redact_tracked(source: RedactedText, value: &str) -> RedactedText {
     let masked = redact_secret_and_upn_tokens(source);
     let masked = masked.replace_all(credential_data_field_re(), |source, caps| {
         source.replace_value(caps, "value", |value| {

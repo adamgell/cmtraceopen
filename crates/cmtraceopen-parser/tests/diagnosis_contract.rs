@@ -1158,6 +1158,41 @@ fn configmgr_component_failure_has_operational_rule_identity() {
         .any(|finding| finding.finding_id.contains("configmgr-component")));
 }
 
+fn check_projected_machine_digest(input: &str, separator: &str) {
+    let mut entry = event_entry("ordinary");
+    entry.computer = Some("71502daf".into());
+    let event = adapt_event_entry(entry);
+    let mut summary = summarize_cross_source(vec![event], Vec::new(), Vec::new());
+    summary.overview.headline = input.into();
+    let headline = redacted_display_projection(summary).overview.headline;
+    let (copied, actual) = headline.split_once(separator).expect("distinct fields");
+    assert!(!copied.contains("71502daf"), "{headline}");
+    assert!(actual.contains("HRESULT=0x80070005"), "{headline}");
+    assert!(!actual.contains("alice@"), "{headline}");
+    assert!(!actual.contains("contoso.example"), "{headline}");
+    assert!(actual.contains("[upn:71502daf0141f764]"), "{headline}");
+}
+
+#[test]
+fn projected_machine_digest_preserves_rendered_account_token() {
+    check_projected_machine_digest(
+        "Account Name: [upn:71502daf0141f764]\nAccount Name: alice@contoso.example\nHRESULT=0x80070005",
+        "\nAccount Name: ",
+    );
+}
+
+#[test]
+fn projected_machine_digest_preserves_joined_xml_token() {
+    check_projected_machine_digest(
+        concat!(
+            "<Event><Message>[upn:71502daf0141f764]</Message>",
+            "<Message>alice@<![CDATA[contoso.example]]></Message>",
+            "<Status>HRESULT=0x80070005</Status></Event>"
+        ),
+        "</Message><Message>",
+    );
+}
+
 #[test]
 fn projected_machine_names_cannot_hide_in_raw_digest_lookalikes() {
     for (machine, raw) in [
