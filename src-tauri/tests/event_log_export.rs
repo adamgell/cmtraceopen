@@ -191,6 +191,37 @@ fn rendered_account_after_status_stays_private() {
 }
 
 #[test]
+fn decoded_literal_export_marker_cannot_alias_a_native_marker() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+
+    let native = "SerialNumber=[sensitive:SerialNumber]";
+    let encoded = "&#91;&#x65;xportmarker&#58;0000000000000000&#93;";
+    let raw = format!("{native}\n&quot;Password&quot;:&quot;{encoded}fixture-value&quot;");
+    let mut event = record(&raw);
+    event.raw_xml = format!(
+        "<Event><Message>{}</Message></Event>",
+        raw.replace('&', "&#38;")
+    );
+
+    let json = export_records(&[event], ExportFormat::Json).unwrap();
+    assert!(!json.contains("fixture-value"));
+    let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+    let masked = redact_field_value("sensitive", "fixture-value");
+    let expected = format!(
+        "{native}\n&quot;Password&quot;:&quot;[exportmarker:0000000000000000]{masked}&quot;"
+    );
+    assert_eq!(rows[0].message, expected);
+    assert_eq!(
+        rows[0].raw_xml,
+        format!(
+            "<Event><Message>{}</Message></Event>",
+            expected.replace('&', "&amp;")
+        )
+    );
+    assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+}
+
+#[test]
 fn repeated_exports_keep_identity_tokens_stable_before_prose() {
     for field in ["ComputerName", "DeviceId", "TenantId"] {
         let raw = format!("{field}=FIXTURE-C");

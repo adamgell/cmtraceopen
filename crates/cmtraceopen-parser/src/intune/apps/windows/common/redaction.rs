@@ -331,7 +331,9 @@ fn encode_json_escaped_value(value: &str) -> String {
     encoded
 }
 
-fn decode_entity_value(value: &str) -> String {
+/// Decode a single layer of entities using the same rules as quoted field redaction.
+/// Callers can reserve literal token names before substituting temporary markers.
+pub fn decode_entity_value(value: &str) -> String {
     let mut decoded = String::with_capacity(value.len());
     let mut cursor = 0;
     while cursor < value.len() {

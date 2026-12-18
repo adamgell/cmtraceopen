@@ -9,8 +9,8 @@
 //! without touching the filesystem.
 
 use cmtraceopen_parser::intune::apps::windows::common::{
-    redact_split_xml_security_fields, redact_text, split_leading_token, MAX_REDACTION_TEXT_BYTES,
-    REDACTION_OVERSIZE_MARKER,
+    decode_entity_value, redact_split_xml_security_fields, redact_text, split_leading_token,
+    MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -228,12 +228,15 @@ fn redact_shared_export_text(value: &str) -> String {
     let markers = export_marker_re();
     let mut originals = HashMap::new();
     let mut next_id = 0usize;
-    let mut used = HashSet::new();
-    for token in markers.find_iter(value) {
-        if token.as_str().starts_with("[exportmarker:") {
-            used.insert(token.as_str());
-        }
-    }
+    // Quoted field redaction can expose literal marker names encoded as numeric entities.
+    // Reserve them using the shared decoder without changing the text sent for redaction.
+    let decoded = value.contains("&#").then(|| decode_entity_value(value));
+    let used: HashSet<_> = std::iter::once(value)
+        .chain(decoded.as_deref())
+        .flat_map(|input| markers.find_iter(input))
+        .map(|token| token.as_str())
+        .filter(|token| token.starts_with("[exportmarker:"))
+        .collect();
     // The shared redactor recognizes stable tokens. Protect native label markers with that
     // spelling during the shared pass so its field rules still see the entire field and any tail.
     let protected = markers.replace_all(value, |captures: &regex::Captures<'_>| {

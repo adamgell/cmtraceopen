@@ -12,6 +12,6 @@ pub(crate) use redaction::{
     is_redaction_token, redact_text_parts, redact_xml_text, FoldedChar,
 };
 pub use redaction::{
-    redact_field_value, redact_split_xml_security_fields, redact_text, sid_occurrences,
-    split_leading_token, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
+    decode_entity_value, redact_field_value, redact_split_xml_security_fields, redact_text,
+    sid_occurrences, split_leading_token, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
 };
