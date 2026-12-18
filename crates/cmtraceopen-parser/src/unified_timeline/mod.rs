@@ -110,6 +110,9 @@ pub enum TimelineOrigin {
         /// reorder records and renumber it.
         stable_id: String,
         source: String,
+        /// Compaction removed the separator that identified a relative Windows path.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hidden_windows_case: bool,
         /// Machine that emitted the event, when the source records one.
         machine: Option<String>,
         /// Containing evidence bundle, when known.
@@ -409,6 +412,9 @@ pub struct UnifiedTimeline {
     /// Missing/unsupported identity coverage that prevents a stronger conclusion.
     #[serde(default)]
     pub coverage_gaps: Vec<TimelineCoverageGap>,
+    /// Undisplayed omissions for retained origins, including those without edges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omission_witnesses: Vec<TimelineCoverageGap>,
     /// Restored gaps without native counters remain independent of new projections.
     #[serde(skip)]
     pub projection: TimelineProjection,
@@ -456,9 +462,9 @@ pub fn source_uses_windows_case(value: &str) -> bool {
     has_windows_drive || (!value.starts_with('/') && value.contains('\\'))
 }
 
-fn source_identity(value: &str) -> Option<String> {
+fn source_identity(value: &str, hidden_windows_case: bool) -> Option<String> {
     let value = identity_value(value)?;
-    Some(if source_uses_windows_case(value) {
+    Some(if hidden_windows_case || source_uses_windows_case(value) {
         value.to_ascii_lowercase()
     } else {
         value.to_string()
@@ -598,6 +604,7 @@ impl<'a> EventRecordReuse<'a> {
             duplicate_of,
             stable_id,
             source,
+            hidden_windows_case,
             machine,
             channel,
             event_id,
@@ -630,7 +637,7 @@ impl<'a> EventRecordReuse<'a> {
             })
             .or_else(|| (*record_id != 0).then(|| record_id.to_string()));
         let (Some(source), Some(machine), Some(channel), Some(record)) = (
-            source_identity(source),
+            source_identity(source, *hidden_windows_case),
             normalize_machine_identity(machine.as_deref()),
             normalized_identity(channel),
             record,
@@ -699,6 +706,7 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
         TimelineOrigin::Event {
             stable_id,
             source,
+            hidden_windows_case,
             machine,
             provider,
             channel,
@@ -778,7 +786,7 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
                     .or_else(|| (*record_id != 0).then(|| record_id.to_string()))
             };
             if let (Some(source), Some(provider), Some(channel), Some(record)) = (
-                source_identity(source),
+                source_identity(source, *hidden_windows_case),
                 normalized_identity(provider),
                 normalized_identity(channel),
                 record,
@@ -864,6 +872,7 @@ const MAX_CORRELATION_GROUP_MEMBERS: usize = 256;
 const MAX_CORRELATION_RELATIONS: usize = 25_000;
 /// Maximum number of correlation coverage notes in a timeline snapshot.
 pub const MAX_CORRELATION_GAPS: usize = 4_096;
+pub const MAX_TIMELINE_CORRELATION_ORIGINS: usize = 25_000;
 const CORRELATION_GAP_TRUNCATION_SOURCE: &str = "correlation";
 const MAX_CORRELATION_CANDIDATE_BYTES: usize = 1_048_576;
 const CORRELATION_CANDIDATE_BUDGET_REASON: &str =
@@ -892,6 +901,7 @@ pub fn retained_omissions<'a>(
     retained: impl Iterator<Item = &'a TimelineOrigin>,
     gaps: &[TimelineCoverageGap],
     edges: &[TimelineCorrelationEdge],
+    omission_witnesses: &[TimelineCoverageGap],
 ) -> Vec<TimelineCoverageGap> {
     use std::collections::BTreeMap;
 
@@ -910,7 +920,16 @@ pub fn retained_omissions<'a>(
                 })
         });
     let mut pending = BTreeMap::new();
-    for gap in gaps.iter().take(MAX_CORRELATION_GAPS).chain(edge_gaps) {
+    for gap in gaps
+        .iter()
+        .take(MAX_CORRELATION_GAPS)
+        .chain(
+            omission_witnesses
+                .iter()
+                .take(MAX_TIMELINE_CORRELATION_ORIGINS),
+        )
+        .chain(edge_gaps)
+    {
         if let Some(reason) = omission_reason(&gap.reason) {
             pending.entry(gap.source.as_str()).or_insert((reason, None));
         }
@@ -1030,14 +1049,15 @@ fn disambiguate_observation_ids(
 pub fn correlate_observations(
     observations: &[TimelineCorrelationObservation],
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
-    correlate_observations_inner(
+    let (edges, gaps, _) = correlate_observations_inner(
         observations,
         false,
         EventRecordReuse::default(),
         &HashSet::new(),
         std::iter::empty(),
         &[],
-    )
+    );
+    (edges, gaps)
 }
 
 fn correlate_observations_inner<'a>(
@@ -1047,7 +1067,11 @@ fn correlate_observations_inner<'a>(
     conflicting_ids: &HashSet<&str>,
     omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
     prior_gaps: &[&TimelineCoverageGap],
-) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
+) -> (
+    Vec<TimelineCorrelationEdge>,
+    Vec<TimelineCoverageGap>,
+    Vec<TimelineCoverageGap>,
+) {
     use std::collections::{BTreeMap, BTreeSet};
 
     let disambiguated = disambiguate_observation_ids(observations);
@@ -1089,11 +1113,10 @@ fn correlate_observations_inner<'a>(
     let mut groups_with_omitted_peers = BTreeSet::new();
     let mut origins_with_omitted_peers = BTreeMap::new();
     // An existing omission can weaken a fresh relation but cannot create one.
-    // A bounded edge can cite a witness omitted from the bounded detail list.
-    for gap in prior_gaps
-        .iter()
-        .take(MAX_CORRELATION_GAPS + 2 * MAX_CORRELATION_RELATIONS)
-    {
+    // Details, overflow witnesses and both endpoints of each bounded edge.
+    for gap in prior_gaps.iter().take(
+        MAX_CORRELATION_GAPS + MAX_TIMELINE_CORRELATION_ORIGINS + 2 * MAX_CORRELATION_RELATIONS,
+    ) {
         let Some(reason) = omission_reason(&gap.reason) else {
             continue;
         };
@@ -1548,7 +1571,7 @@ fn correlate_observations_inner<'a>(
     };
     let omitted_count = gap_set.len().saturating_sub(retained_limit);
     // Preserve omission witnesses before reproducible detail when space runs out.
-    let mut gaps = gap_set
+    let mut details = gap_set
         .iter()
         .filter(|(_, reason)| truncated && omission_reason(reason).is_some())
         .chain(
@@ -1556,12 +1579,16 @@ fn correlate_observations_inner<'a>(
                 .iter()
                 .filter(|(_, reason)| !truncated || omission_reason(reason).is_none()),
         )
-        .take(retained_limit)
         .map(|(source, reason)| TimelineCoverageGap {
             source: source.clone(),
             reason: reason.clone(),
-        })
-        .collect::<Vec<_>>();
+        });
+    let mut gaps: Vec<_> = details.by_ref().take(retained_limit).collect();
+    // An endpoint can lose all visible edges between two appends.
+    let omission_witnesses = details
+        .take_while(|gap| omission_reason(&gap.reason).is_some())
+        .take(MAX_TIMELINE_CORRELATION_ORIGINS)
+        .collect();
     if truncated {
         let gap_label = if omitted_count == 1 { "gap" } else { "gaps" };
         gaps.push(TimelineCoverageGap {
@@ -1571,7 +1598,7 @@ fn correlate_observations_inner<'a>(
             ),
         });
     }
-    (edges, gaps)
+    (edges, gaps, omission_witnesses)
 }
 
 /// Correlates all placed and unplaced origins in a timeline.
@@ -1625,6 +1652,7 @@ pub fn event_copy_key(origin: &TimelineOrigin) -> Option<impl Eq + std::hash::Ha
     let TimelineOrigin::Event {
         stable_id,
         source,
+        hidden_windows_case,
         machine,
         bundle,
         channel,
@@ -1655,7 +1683,15 @@ pub fn event_copy_key(origin: &TimelineOrigin) -> Option<impl Eq + std::hash::Ha
         });
     Some((
         duplicate_of.as_ref().unwrap_or(stable_id),
-        (source, machine, bundle, channel, provider, event_id, number),
+        (
+            (source, hidden_windows_case),
+            machine,
+            bundle,
+            channel,
+            provider,
+            event_id,
+            number,
+        ),
         (
             process_id,
             activity_id,
@@ -1710,15 +1746,20 @@ pub fn correlate_origins_with_omissions<'a>(
     origins: impl IntoIterator<Item = &'a TimelineOrigin>,
     omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
-    correlate_origins_with_prior_gaps(origins, omitted_origins, &[])
+    let (edges, gaps, _) = correlate_origins_with_prior_gaps(origins, omitted_origins, &[]);
+    (edges, gaps)
 }
 
-/// Recomputes a partial timeline after append with saved omissions for retained endpoints.
+/// Returns edges, display gaps and undisplayed omission witnesses for the next append.
 pub fn correlate_origins_with_prior_gaps<'a>(
     origins: impl IntoIterator<Item = &'a TimelineOrigin>,
     omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
     prior_gaps: &[&TimelineCoverageGap],
-) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
+) -> (
+    Vec<TimelineCorrelationEdge>,
+    Vec<TimelineCoverageGap>,
+    Vec<TimelineCoverageGap>,
+) {
     let event = |origin: &'a TimelineOrigin| {
         let TimelineOrigin::Event {
             observation_digest,
@@ -2290,6 +2331,7 @@ pub fn merge(
         unplaced,
         edges: Vec::new(),
         coverage_gaps: Vec::new(),
+        omission_witnesses: Vec::new(),
         projection: TimelineProjection::default(),
     }
 }
@@ -2328,6 +2370,7 @@ mod tests {
                 stable_id: "Live/Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin#1"
                     .to_string(),
                 source: "Live".to_string(),
+                hidden_windows_case: false,
                 machine: Some("TESTHOST".to_string()),
                 bundle: None,
                 channel: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
@@ -2516,6 +2559,7 @@ mod tests {
         let origin = TimelineOrigin::Event {
             stable_id: "capture.evtx/Application#42".into(),
             source: "capture.evtx".into(),
+            hidden_windows_case: false,
             machine: Some("HOST-A".into()),
             bundle: Some("bundle-123".into()),
             channel: "Application".into(),

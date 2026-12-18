@@ -12,7 +12,8 @@ use cmtraceopen_parser::unified_timeline::{
     event_origin_base_id, event_record_reuse_gap, from_log_entry, has_reused_event_record_numbers,
     is_transport_projected, merge, origin_sort_cmp, retained_omissions, TimelineCorrelationEdge,
     TimelineCoverageGap, TimelineItem, TimelineOrigin, TimelineSeverity, UnifiedTimeline,
-    UnplacedItem, UnplacedReason, REUSED_EVENT_RECORD_ID, TRANSPORT_PROJECTED_EVENT,
+    UnplacedItem, UnplacedReason, MAX_TIMELINE_CORRELATION_ORIGINS, REUSED_EVENT_RECORD_ID,
+    TRANSPORT_PROJECTED_EVENT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -20,7 +21,6 @@ use std::collections::HashMap;
 use super::event_node::extract_event_identity;
 use super::models::{EvtxLevel, EvtxOriginKind, EvtxRecord};
 
-const MAX_TIMELINE_CORRELATION_ORIGINS: usize = 25_000;
 const TIMELINE_CORRELATION_PROJECTION_SOURCE: &str = "timeline-correlation-projection";
 pub(crate) const MAX_TIMELINE_MESSAGE_BYTES: usize = 8 * 1024;
 const MAX_TIMELINE_MESSAGE_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
@@ -132,6 +132,7 @@ fn compact_timeline_origin(origin: &mut TimelineOrigin) -> bool {
         TimelineOrigin::Event {
             stable_id,
             source,
+            hidden_windows_case,
             machine,
             bundle,
             channel,
@@ -149,7 +150,11 @@ fn compact_timeline_origin(origin: &mut TimelineOrigin) -> bool {
             changed |= compact_event_stable_id(stable_id);
             let fold_source =
                 cmtraceopen_parser::unified_timeline::source_uses_windows_case(source);
-            changed |= compact_identity_field(source, fold_source);
+            if compact_identity_field(source, fold_source) {
+                *hidden_windows_case = fold_source
+                    && !cmtraceopen_parser::unified_timeline::source_uses_windows_case(source);
+                changed = true;
+            }
             for value in [channel, provider] {
                 changed |= compact_correlation_identity(value);
             }
@@ -450,6 +455,7 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
     TimelineOrigin::Event {
         stable_id: stable_event_id_with_occurrence(record, occurrence),
         source: record.source_label.clone(),
+        hidden_windows_case: false,
         machine: machine_of(&record.computer),
         bundle: bundle_from_source(&record.source_label),
         channel: record.channel.clone(),
@@ -765,7 +771,7 @@ fn refresh_correlations_with_limit(
         .skip(retained_origin_count)
         .take(omitted_origin_count)
         .chain(origins().filter(|origin| is_transport_projected(origin)));
-    let (edges, mut gaps) =
+    let (edges, mut gaps, omission_witnesses) =
         correlate_origins_with_prior_gaps(projection.origins, omitted_origins, prior_gaps);
     let reuse_gap = event_record_reuse_gap();
     if !gaps.contains(&reuse_gap) && has_reused_event_record_numbers(origins()) {
@@ -781,6 +787,7 @@ fn refresh_correlations_with_limit(
     }
     timeline.edges = edges;
     timeline.coverage_gaps = gaps;
+    timeline.omission_witnesses = omission_witnesses;
 }
 
 enum PendingEventItem {
@@ -974,13 +981,14 @@ impl TimelineBuilder {
     }
 
     pub(crate) fn finish(self) -> UnifiedTimeline {
-        self.finish_with_prior_gaps(&[], &[])
+        self.finish_with_prior_gaps(&[], &[], &[])
     }
 
     fn finish_with_prior_gaps(
         mut self,
         prior: &[TimelineCoverageGap],
         prior_edges: &[TimelineCorrelationEdge],
+        omission_witnesses: &[TimelineCoverageGap],
     ) -> UnifiedTimeline {
         self.events.sort_by(|left, right| {
             left.message()
@@ -1001,7 +1009,8 @@ impl TimelineBuilder {
             .map(|item| &item.origin)
             .chain(unplaced.iter().map(|item| &item.origin))
             .filter(|origin| matches!(origin, TimelineOrigin::Event { .. }));
-        let omissions = retained_omissions(retained.clone(), prior, prior_edges);
+        let omissions =
+            retained_omissions(retained.clone(), prior, prior_edges, omission_witnesses);
         let prior_gaps: Vec<_> = omissions.iter().collect();
         let retained_len = retained.clone().count();
         let mut occurrences = event_occurrences(
@@ -1181,7 +1190,8 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[E
             }
         }
     }
-    *timeline = builder.finish_with_prior_gaps(&prior, &timeline.edges);
+    *timeline =
+        builder.finish_with_prior_gaps(&prior, &timeline.edges, &timeline.omission_witnesses);
     timeline
         .coverage_gaps
         .extend(prior.into_iter().filter(|gap| {

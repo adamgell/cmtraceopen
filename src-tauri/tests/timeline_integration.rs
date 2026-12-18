@@ -932,7 +932,7 @@ mod native_observation_identity {
             };
             let mut fresh = activity_event();
             fresh.event_record_id += 10_000;
-            for original in [&partial, &restored] {
+            for (original, restore_between_appends) in [(&partial, false), (&restored, true)] {
                 let mut selected = original.clone();
                 selected
                     .items
@@ -945,6 +945,31 @@ mod native_observation_identity {
                 assert_eq!(edge.confidence, TimelineCorrelationConfidence::Unknown);
                 assert_eq!(&edge.coverage.gap.as_ref().unwrap().source, survivor);
                 assert!(selected.coverage_gaps.len() <= MAX_CORRELATION_GAPS);
+
+                let mut staged = original.clone();
+                staged
+                    .items
+                    .retain(|item| origin_id(&item.origin) != *cited);
+                assert_eq!(staged.items.len(), MAX_CORRELATION_GAPS);
+                append(&mut staged, &[], &rows[3..]);
+                assert_eq!(staged.edges, control.edges);
+                assert_eq!(staged.coverage_gaps.len(), MAX_CORRELATION_GAPS);
+                if restore_between_appends {
+                    staged =
+                        serde_json::from_str(&serde_json::to_string(&staged).unwrap()).unwrap();
+                }
+                append(&mut staged, &[], std::slice::from_ref(&fresh));
+                assert_eq!(staged.edges.len(), 2);
+                assert!(staged.edges.contains(&control.edges[0]));
+                let edge = staged
+                    .edges
+                    .iter()
+                    .find(|edge| edge.id != control.edges[0].id)
+                    .unwrap();
+                assert_eq!(edge.strength, TimelineCorrelationStrength::Ambiguous);
+                assert_eq!(edge.confidence, TimelineCorrelationConfidence::Unknown);
+                assert_eq!(&edge.coverage.gap.as_ref().unwrap().source, survivor);
+                assert!(staged.coverage_gaps.len() <= MAX_CORRELATION_GAPS);
             }
         }
         for mut selected in [partial, restored] {
@@ -1155,6 +1180,40 @@ mod native_observation_identity {
             );
             assert!(timeline.edges.is_empty());
             assert!(!timeline.coverage_gaps.contains(&event_record_reuse_gap()));
+        }
+    }
+
+    #[test]
+    fn relative_source_case_survives_a_separator_beyond_the_preview() {
+        use cmtraceopen_parser::unified_timeline::TimelineOrigin;
+
+        for (separator, reused) in [('/', false), ('\\', true)] {
+            let mut first = activity_event();
+            first.source_label = format!("{}{separator}long-recording.evtx", "A".repeat(240));
+            let mut later = first.clone();
+            later.source_label = first.source_label.to_ascii_lowercase();
+            later.timestamp_epoch = 2_000;
+            let rows = [first, later];
+            let ids = rows
+                .each_ref()
+                .map(|row| origin_id(&build(&[], std::slice::from_ref(row)).items[0].origin));
+            assert_ne!(ids[0], ids[1]);
+            for timeline in both(&rows) {
+                assert_eq!(timeline.items.len(), 2);
+                for (index, item) in timeline.items.iter().enumerate() {
+                    assert_eq!(origin_id(&item.origin), ids[index]);
+                    let TimelineOrigin::Event { source, .. } = &item.origin else {
+                        panic!("expected event origin");
+                    };
+                    assert!(source.starts_with(&rows[index].source_label[..220]));
+                    assert!(source.len() <= 256);
+                }
+                assert_eq!(
+                    timeline.coverage_gaps.contains(&event_record_reuse_gap()),
+                    reused,
+                    "separator {separator:?}"
+                );
+            }
         }
     }
 
