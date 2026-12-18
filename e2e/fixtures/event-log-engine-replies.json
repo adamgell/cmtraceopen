@@ -1,11 +1,11 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "3c0470b5dae946099c6ba2df7ef33035588d4de6",
+    "engineCommit": "b1923863ad692e604c089c1a24332c77995f3e78",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
     "inputSha256": "da1e4812542fcd92895e8151f3cf130f8d5d7b396234afcdf9d1da5921182544",
-    "engineSourceSha256": "03ed868360bd1d3822cbaf563426486e31e3e0d66fdd0411a7f2170fb4b5a813"
+    "engineSourceSha256": "99c5120d570b823825f22b3cc91f2d934e6ab77652b7f76d74a40db24d7711d8"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
@@ -31664,7 +31664,26 @@
             ]
           }
         ],
-        "errorTokens": []
+        "errorTokens": [
+          {
+            "raw": "89641",
+            "decimal": 89641,
+            "hex": "0x00015E29",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          },
+          {
+            "raw": "2026",
+            "decimal": 2026,
+            "hex": "0x000007EA",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          }
+        ]
       },
       {
         "evidence": [
@@ -32160,7 +32179,26 @@
             ]
           }
         ],
-        "errorTokens": []
+        "errorTokens": [
+          {
+            "raw": "90259",
+            "decimal": 90259,
+            "hex": "0x00016093",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          },
+          {
+            "raw": "2026",
+            "decimal": 2026,
+            "hex": "0x000007EA",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          }
+        ]
       },
       {
         "evidence": [
@@ -32723,7 +32761,26 @@
             ]
           }
         ],
-        "errorTokens": []
+        "errorTokens": [
+          {
+            "raw": "90766",
+            "decimal": 90766,
+            "hex": "0x0001628E",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          },
+          {
+            "raw": "2026",
+            "decimal": 2026,
+            "hex": "0x000007EA",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          }
+        ]
       },
       {
         "evidence": [
@@ -33172,7 +33229,26 @@
             ]
           }
         ],
-        "errorTokens": []
+        "errorTokens": [
+          {
+            "raw": "91273",
+            "decimal": 91273,
+            "hex": "0x00016489",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          },
+          {
+            "raw": "2026",
+            "decimal": 2026,
+            "hex": "0x000007EA",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          }
+        ]
       },
       {
         "evidence": [
@@ -33487,7 +33563,26 @@
             ]
           }
         ],
-        "errorTokens": []
+        "errorTokens": [
+          {
+            "raw": "91468",
+            "decimal": 91468,
+            "hex": "0x0001654C",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          },
+          {
+            "raw": "2026",
+            "decimal": 2026,
+            "hex": "0x000007EA",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          }
+        ]
       },
       {
         "evidence": [
@@ -33601,7 +33696,26 @@
             ]
           }
         ],
-        "errorTokens": []
+        "errorTokens": [
+          {
+            "raw": "91642",
+            "decimal": 91642,
+            "hex": "0x000165FA",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          },
+          {
+            "raw": "2026",
+            "decimal": 2026,
+            "hex": "0x000007EA",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          }
+        ]
       },
       {
         "evidence": [
@@ -33849,7 +33963,26 @@
             ]
           }
         ],
-        "errorTokens": []
+        "errorTokens": [
+          {
+            "raw": "91774",
+            "decimal": 91774,
+            "hex": "0x0001667E",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          },
+          {
+            "raw": "2026",
+            "decimal": 2026,
+            "hex": "0x000007EA",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          }
+        ]
       },
       {
         "evidence": [
@@ -34097,7 +34230,26 @@
             ]
           }
         ],
-        "errorTokens": []
+        "errorTokens": [
+          {
+            "raw": "91915",
+            "decimal": 91915,
+            "hex": "0x0001670B",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          },
+          {
+            "raw": "2026",
+            "decimal": 2026,
+            "hex": "0x000007EA",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          }
+        ]
       },
       {
         "evidence": [
@@ -34211,7 +34363,26 @@
             ]
           }
         ],
-        "errorTokens": []
+        "errorTokens": [
+          {
+            "raw": "91924",
+            "decimal": 91924,
+            "hex": "0x00016714",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          },
+          {
+            "raw": "2026",
+            "decimal": 2026,
+            "hex": "0x000007EA",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          }
+        ]
       },
       {
         "evidence": [
@@ -34392,7 +34563,26 @@
             ]
           }
         ],
-        "errorTokens": []
+        "errorTokens": [
+          {
+            "raw": "91948",
+            "decimal": 91948,
+            "hex": "0x0001672C",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          },
+          {
+            "raw": "2026",
+            "decimal": 2026,
+            "hex": "0x000007EA",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          }
+        ]
       },
       {
         "evidence": [
@@ -34506,7 +34696,26 @@
             ]
           }
         ],
-        "errorTokens": []
+        "errorTokens": [
+          {
+            "raw": "92011",
+            "decimal": 92011,
+            "hex": "0x0001676B",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          },
+          {
+            "raw": "2026",
+            "decimal": 2026,
+            "hex": "0x000007EA",
+            "malformed": false,
+            "found": false,
+            "description": null,
+            "category": null
+          }
+        ]
       }
     ],
     "overview": {
@@ -34517,7 +34726,7 @@
       "coverageGapCount": 64,
       "evidenceCount": 77,
       "correlationCount": 0,
-      "errorTokenEventCount": 0
+      "errorTokenEventCount": 11
     }
   }
 }
