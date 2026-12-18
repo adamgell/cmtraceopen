@@ -9,7 +9,7 @@ mod redaction;
 
 pub(crate) use redaction::{
     blank_redaction_tokens, caseless_equal, caseless_key, find_ignore_case, fold_with_offsets,
-    is_redaction_token, redact_text_parts, redact_xml_text, FoldedChar,
+    is_redaction_token, project_xml_fields, redact_text_parts, redact_xml_text, FoldedChar,
 };
 pub use redaction::{
     decode_entity_value, redact_field_value, redact_split_xml_security_fields, redact_text,

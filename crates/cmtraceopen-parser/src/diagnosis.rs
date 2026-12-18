@@ -2599,20 +2599,42 @@ fn adapt_event_entry_for_family(
     {
         entry.message = message;
     }
+    let blank_repeats = |text: &str| match blank_rendered_identity_fields(
+        text,
+        &RenderedFields::new(),
+        &hidden_xml.credentials,
+    ) {
+        Cow::Owned(masked) => Some(masked),
+        Cow::Borrowed(_) => None,
+    };
+    // Keep oversized markup intact for the existing continuation guard. For
+    // eligible messages mask embedded tags before projecting joined XML text.
+    if !hidden_xml.credentials.is_empty()
+        && entry.message.len() <= MAX_REDACTION_TEXT_BYTES
+        && contains_xml_markup(&entry.message)
+    {
+        let embedded = mask_event_part_markup(&entry.message);
+        match crate::intune::apps::windows::common::project_xml_fields(
+            &embedded,
+            Some(&blank_repeats),
+        ) {
+            Some(Cow::Owned(masked)) => entry.message = masked,
+            Some(Cow::Borrowed(_)) => {}
+            None => {
+                // Re-encoding expanded the XML past its cap, so later fields
+                // might be continuations of a credential in the omitted text.
+                entry.message = REDACTION_OVERSIZE_MARKER.to_owned();
+                token_fields.clear();
+                visible_fields.clear();
+            }
+        }
+    }
     let visible_xml = if raw_xml.len() > MAX_REDACTION_TEXT_BYTES {
         REDACTION_OVERSIZE_MARKER.to_owned()
     } else if raw_xml.is_empty() {
         String::new()
     } else {
         let xml = mask_xml_layer(raw_xml, None, &hidden_xml, XmlMask::Complete);
-        let blank_repeats = |text: &str| match blank_rendered_identity_fields(
-            text,
-            &RenderedFields::new(),
-            &hidden_xml.credentials,
-        ) {
-            Cow::Owned(masked) => Some(masked),
-            Cow::Borrowed(_) => None,
-        };
         crate::intune::apps::windows::common::redact_xml_text(
             &xml,
             if hidden_xml.credentials.is_empty() {

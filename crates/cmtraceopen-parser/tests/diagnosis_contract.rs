@@ -1533,6 +1533,29 @@ fn diagnosis_boundary_comment_inside_account_field_keeps_the_sibling_error() {
 }
 
 #[test]
+fn repeated_credential_handling_keeps_oversized_xml_continuations_hidden() {
+    use cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES;
+    let message = format!("<CredentialData>{}", "x".repeat(MAX_REDACTION_TEXT_BYTES));
+    let event = adapt_event_entry_with_data(
+        event_entry(&message),
+        &[
+            "FooPwd=fixture".into(),
+            "Payload=0xDEADBEEF".into(),
+            "Status=Failed".into(),
+        ],
+    );
+    assert!(event.error_tokens.is_empty(), "{:?}", event.error_tokens);
+}
+
+#[test]
+fn repeated_credential_handling_masks_embedded_markup_before_reencoding() {
+    let xml = r#"<Event><Message><![CDATA[Pass]]><!--provider--><![CDATA[word="fixture-a" <Password>0xDEADBEEF</Password>]]></Message><ErrorCode>0x80070005</ErrorCode></Event>"#;
+    let event = adapt_event_entry_with_data(event_entry(xml), &["FooPwd=fixture".into()]);
+    let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+    assert_eq!(codes, ["0x80070005"]);
+}
+
+#[test]
 fn normalized_split_assignment_preserves_embedded_element_masking() {
     let xml = r#"<Event><Message><![CDATA[Pass]]><!--provider--><![CDATA[word="fixture-a" <Password>0xDEADBEEF</Password>]]></Message><ErrorCode>0x80070005</ErrorCode></Event>"#;
     let event = adapt_event_entry(event_entry(xml));
@@ -2362,7 +2385,9 @@ fn diagnosis_masks_rendered_compound_credential_repeats() {
             "Enrollment failed",
             "<Event><Message>FooPassword:0xDEAD<![CDATA[BEEF]]></Message></Event>",
         ),
-    ] {
+    ].into_iter().flat_map(|(message, xml)| {
+        std::iter::once((message, xml)).chain((!xml.is_empty()).then_some((xml, "")))
+    }) {
         let event = adapt_event_entry_with_data_and_raw_xml(
             event_entry(message),
             &[

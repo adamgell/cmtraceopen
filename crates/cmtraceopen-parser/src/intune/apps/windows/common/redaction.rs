@@ -1085,7 +1085,7 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
 
 type CredentialMask<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
-fn project_xml_fields<'a>(
+pub(crate) fn project_xml_fields<'a>(
     value: &'a str,
     blank_repeats: Option<&CredentialMask<'_>>,
 ) -> Option<Cow<'a, str>> {
