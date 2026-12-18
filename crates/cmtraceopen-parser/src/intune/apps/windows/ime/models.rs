@@ -175,6 +175,16 @@ impl IntuneEvent {
         matches!(self.status, IntuneStatus::Failed)
     }
 
+    /// A paired outcome is observed on the terminal row. Its clock can be
+    /// ambiguous even when the original start has an explicit UTC offset.
+    pub fn outcome_time(&self) -> Option<&str> {
+        if self.origin.completion.is_some() {
+            self.end_time.as_deref()
+        } else {
+            self.start_time.as_deref().or(self.end_time.as_deref())
+        }
+    }
+
     /// Start time as epoch milliseconds, if known.
     pub fn start_time_epoch_ms(&self) -> Option<i64> {
         self.start_time_epoch

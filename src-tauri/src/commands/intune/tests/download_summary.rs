@@ -68,6 +68,51 @@ fn fold_download_failure_reaches_summary() {
                 .is_none(),
             unresolved
         );
+        let start = record(
+            "Starting content download for app id: a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+            "00:10:00.000-240",
+        );
+        let timeout = record(
+            "AppWorkload download hung for app id: a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+            failure,
+        );
+        let earlier = logical::parse_ime_content(&format!("{start}\n{timeout}"));
+        let current = logical::parse_ime_content(&ok);
+        let mut pair = event_tracker::extract_events(&earlier, "AppWorkload-1.log", &registry);
+        assert_eq!(pair.len(), 1);
+        assert!(pair[0].start_time.is_some() && pair[0].status == super::IntuneStatus::Timeout);
+        assert_eq!(pair[0].end_time.is_none(), unresolved);
+        pair.extend(event_tracker::extract_events(
+            &current,
+            "AppWorkload.log",
+            &registry,
+        ));
+        let mut pair = timeline::build_timeline(pair);
+        let mut combined =
+            download_stats::extract_downloads(&current, "AppWorkload.log", &registry);
+        combined.extend(download_stats::extract_downloads(
+            &earlier,
+            "AppWorkload-1.log",
+            &registry,
+        ));
+        super::merge_synthesized_downloads(&mut combined, &pair);
+        for _ in 0..2 {
+            for signals in [combined.as_slice(), &[]] {
+                let summary = build_summary(&pair, signals);
+                assert_eq!(
+                    (
+                        summary.total_downloads,
+                        summary.successful_downloads,
+                        summary.failed_downloads
+                    ),
+                    (1, u32::from(!unresolved), u32::from(unresolved)),
+                    "paired timeout, unresolved={unresolved}, stats={signals:?}"
+                );
+            }
+            pair.reverse();
+            combined.reverse();
+        }
+
         if !unresolved {
             let folded = err.replace("01:30:00.000-240", "01:30:00.000");
             let lines = logical::parse_ime_content(&format!("{ok}\n{err}\n{folded}"));

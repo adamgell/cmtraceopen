@@ -1311,7 +1311,7 @@ fn synthesize_downloads_from_events(events: &[IntuneEvent]) -> Vec<DownloadStat>
         let last = group.iter().max_by_key(|e| e.id).unwrap();
         let success = last.status == IntuneStatus::Success;
         let name = last.name.clone();
-        let timestamp = last.start_time.clone().or_else(|| last.end_time.clone());
+        let timestamp = last.outcome_time().map(str::to_owned);
 
         let timestamp_epoch = timestamp
             .as_deref()
@@ -1349,12 +1349,7 @@ fn summarize_download_signals(
             continue;
         };
 
-        upsert_download_signal(
-            &mut signals,
-            key,
-            state,
-            event.start_time.as_deref().or(event.end_time.as_deref()),
-        );
+        upsert_download_signal(&mut signals, key, state, event.outcome_time());
     }
 
     for download in downloads {
