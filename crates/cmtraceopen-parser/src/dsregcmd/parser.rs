@@ -11,6 +11,29 @@ fn field_line_re() -> &'static Regex {
     })
 }
 
+/// A named status field following an empty one starts a separate redaction
+/// section. Keep wrapped text and JSON values together for the shared rules.
+pub(super) fn blank_field_boundaries(input: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut blank_end = None;
+    field_line_re()
+        .captures_iter(input)
+        .filter_map(move |fields| {
+            let row = fields.get(0)?;
+            let key = fields.get(1)?.as_str().trim();
+            let boundary = blank_end.take().filter(|&end| {
+                input[end..row.start()].trim().is_empty()
+                    && key
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == ' ')
+                    && apply_field(&mut DsregcmdFacts::default(), &normalize_key(key), "")
+            });
+            if fields.get(2)?.as_str().trim().is_empty() {
+                blank_end = Some(row.end());
+            }
+            boundary.map(|_| row.start())
+        })
+}
+
 /// Byte range of the present DomainName value on one physical status line.
 pub(super) fn status_domain_name_range(line: &str) -> Option<std::ops::Range<usize>> {
     let fields = field_line_re().captures(line)?;

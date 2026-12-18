@@ -87,7 +87,8 @@ use aho_corasick::{AhoCorasick, BuildError};
 
 use crate::intune::apps::windows::common::{
     append_caseless_char, caseless_key, redact_field_value, redact_text,
-    redact_text_with_field_spans, redact_text_with_spans, REMOVED_OVERSIZE,
+    redact_text_with_field_spans, redact_text_with_spans, MAX_REDACTION_INPUT_BYTES,
+    REMOVED_OVERSIZE,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
@@ -455,7 +456,20 @@ fn project_analysis(
 /// read it back from a bundle, so masking where it is *stored* would change what
 /// they conclude rather than what they publish.
 pub fn redacted_status_text(input: &str) -> String {
+    if input.len() > MAX_REDACTION_INPUT_BYTES {
+        return REMOVED_OVERSIZE.to_owned();
+    }
     let literals = capture_literals(input);
+    let mut output = String::with_capacity(input.len());
+    let mut start = 0;
+    for end in super::parser::blank_field_boundaries(input).chain([input.len()]) {
+        output.push_str(&redact_status_section(&input[start..end], &literals));
+        start = end;
+    }
+    output
+}
+
+fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
     let mut offset = 0;
     let short_domains = input.split_inclusive('\n').filter_map(|line| {
         let line_start = offset;

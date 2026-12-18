@@ -767,6 +767,35 @@ fn domain_gap_keeps_the_original_neighbor_across_a_masked_sid() {
 }
 
 #[test]
+fn domain_gap_multiline_json_and_wrapped_guids_remain_private() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    for eol in ["\n", "\r\n"] {
+        for input in [
+            format!("{{\"TenantId\":{eol} \"{TENANT_ID}\"}}"),
+            format!("TenantId :{eol} {TENANT_ID}"),
+        ] {
+            for masked in [redact_text(&input), redacted_status_text(&input)] {
+                assert!(!masked.contains(TENANT_ID));
+                assert!(masked.contains("[tenant:"));
+            }
+        }
+    }
+}
+
+#[test]
+fn domain_gap_empty_device_field_preserves_next_label() {
+    let domain = redact_field_value("tenant", "zx");
+    for eol in ["\n", "\r\n"] {
+        let input = format!(" DeviceId :{eol} DomainName : ZX{eol}");
+        assert_eq!(
+            redacted_status_text(&input),
+            format!(" DeviceId :{eol} DomainName : {domain}{eol}")
+        );
+    }
+}
+
+#[test]
 fn domain_gap_blank_tenant_keeps_the_next_label_and_masks_a_same_line_value() {
     let domain = redact_field_value("tenant", "zx");
     let tenant = redact_field_value("tenant", TENANT_ID);

@@ -9,6 +9,7 @@ mod redaction;
 
 pub(crate) use redaction::{
     append_caseless_char, caseless_key, find_ignore_case, fold_with_offsets,
-    redact_text_with_field_spans, redact_text_with_spans, FoldedChar, REMOVED_OVERSIZE,
+    redact_text_with_field_spans, redact_text_with_spans, FoldedChar, MAX_REDACTION_INPUT_BYTES,
+    REMOVED_OVERSIZE,
 };
 pub use redaction::{redact_field_value, redact_text, sid_occurrences};
