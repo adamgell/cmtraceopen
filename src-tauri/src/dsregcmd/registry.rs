@@ -54,11 +54,7 @@ pub struct RegistrySnapshotSummary {
 type RegistryKeyMap = HashMap<String, HashMap<String, RegistryValue>>;
 
 pub fn inspect_registry_snapshot_file(path: &Path) -> Option<RegistrySnapshotSummary> {
-    let content = fs::read_to_string(path).ok().or_else(|| {
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| decode_reg_content(&bytes))
-    })?;
+    let content = decode_reg_content(&fs::read(path).ok()?, false)?;
     let registry = parse_reg_snapshot(&content);
 
     Some(build_registry_snapshot_summary(&registry))
@@ -246,7 +242,7 @@ pub fn load_proxy_evidence(bundle_path: &Path) -> Option<DsregcmdProxyEvidence> 
 /// would read as "no enrollment" by mistake (#883).
 pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollmentEvidence> {
     let path = registry_file_path(bundle_path, ENROLLMENTS_FILE)?;
-    let content = read_registry_export(&path)?;
+    let content = read_registry_export(&path, true)?;
     if !reg_key_headers(&content)
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
         || content.lines().any(|line| {
@@ -463,22 +459,17 @@ fn registry_file_path(bundle_path: &Path, file_name: &str) -> Option<PathBuf> {
 /// keys carry no named values, which keeps "exported, nothing relevant inside"
 /// distinct from "not collected".
 fn load_registry_map(path: &Path) -> Option<RegistryKeyMap> {
-    read_registry_export(path).map(|content| parse_reg_snapshot(&content))
+    read_registry_export(path, false).map(|content| parse_reg_snapshot(&content))
 }
 
 /// The decoded text of one `.reg` export, under the same "collected" rule as
 /// [`load_registry_map`]: `None` unless the content holds a key header.
-fn read_registry_export(path: &Path) -> Option<String> {
+fn read_registry_export(path: &Path, strict_utf16: bool) -> Option<String> {
     if !path.is_file() {
         return None;
     }
 
-    let content = fs::read_to_string(path).ok().or_else(|| {
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| decode_reg_content(&bytes))
-    })?;
-
+    let content = decode_reg_content(&fs::read(path).ok()?, strict_utf16)?;
     let collected = reg_key_headers(&content).next().is_some();
     collected.then_some(content)
 }
@@ -496,16 +487,16 @@ fn load_registry_map_or_empty(path: &Path, artifact_paths: &mut Vec<String>) -> 
     }
 }
 
-fn decode_reg_content(bytes: &[u8]) -> Option<String> {
+fn decode_reg_content(bytes: &[u8], strict_utf16: bool) -> Option<String> {
     for (bom, encoding) in [
         ([0xFF, 0xFE], encoding_rs::UTF_16LE),
         ([0xFE, 0xFF], encoding_rs::UTF_16BE),
     ] {
         if let Some(payload) = bytes.strip_prefix(&bom) {
-            // A lossy decode can hide a corrupted enrollment key and yield a false zero count.
-            return encoding
-                .decode_without_bom_handling_and_without_replacement(payload)
-                .map(|content| content.into_owned());
+            // Only enrollment treats a missing key as negative evidence. Preserve
+            // unrelated preview and policy values in a partially damaged export.
+            let (content, damaged) = encoding.decode_without_bom_handling(payload);
+            return (!strict_utf16 || !damaged).then(|| content.into_owned());
         }
     }
 
@@ -1273,13 +1264,14 @@ mod tests {
             0xFF, 0xFE, 0x57, 0x00, 0x69, 0x00, 0x6E, 0x00, 0x64, 0x00, 0x6F, 0x00, 0x77, 0x00,
             0x73, 0x00,
         ];
-        let decoded = decode_reg_content(&utf16).expect("decode utf16 reg export");
+        let decoded = decode_reg_content(&utf16, false).expect("decode utf16 reg export");
         assert_eq!(decoded, "Windows");
     }
 
     #[test]
     fn decodes_windows_1252_reg_exports() {
-        let decoded = decode_reg_content(b"Windows\x80").expect("decode Windows-1252 reg export");
+        let decoded =
+            decode_reg_content(b"Windows\x80", false).expect("decode Windows-1252 reg export");
         assert_eq!(decoded, "Windows€");
     }
 

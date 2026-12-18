@@ -435,6 +435,54 @@ fn redirected_evidence_cannot_establish_a_negative_enrollment() {
     }
 }
 
+fn registry_with_invalid_utf16(file: &str, body: &str) -> tempfile::TempDir {
+    let bundle = tempfile::tempdir().unwrap();
+    let registry = bundle.path().join("evidence/registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let prefix = format!(
+        "\u{feff}Windows Registry Editor Version 5.00\r\n\r\n{body}\r\n\"TenantName\"=\"Contoso"
+    );
+    let bytes = prefix
+        .encode_utf16()
+        .chain([0xd800])
+        .chain("\"\r\n".encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    std::fs::write(registry.join(file), bytes).unwrap();
+    bundle
+}
+
+const POLICY_FILE: &str = "hklm-microsoft-policies.reg";
+const POLICY: &str = "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Policies\\PassportForWork]\r\n\"UsePassportForWork\"=dword:00000001";
+
+#[test]
+fn invalid_utf16_preserves_preview_of_unrelated_dword() {
+    let bundle = registry_with_invalid_utf16(POLICY_FILE, POLICY);
+    let path = bundle.path().join("evidence/registry").join(POLICY_FILE);
+    let preview = app_lib::dsregcmd::registry::inspect_registry_snapshot_file(&path).unwrap();
+    assert!(preview
+        .keys
+        .iter()
+        .flat_map(|key| &key.values)
+        .any(|value| value.name == "usepassportforwork" && value.value == "0x00000001 (1)"));
+}
+
+#[test]
+fn invalid_utf16_preserves_unrelated_whfb_policy() {
+    let bundle = registry_with_invalid_utf16(POLICY_FILE, POLICY);
+    let policy = app_lib::dsregcmd::registry::load_whfb_policy_evidence(bundle.path());
+    assert_eq!(policy.policy_enabled.display_value, Some(true));
+}
+
+#[test]
+fn invalid_utf16_does_not_establish_empty_enrollment() {
+    let bundle = registry_with_invalid_utf16("enrollments.reg", &format!("[{ENROLLMENTS}]"));
+    assert_eq!(
+        app_lib::dsregcmd::registry::load_enrollment_evidence(bundle.path()),
+        None
+    );
+}
+
 #[test]
 fn the_ipc_analysis_still_carries_the_diagnosis() {
     let published = ipc_json();

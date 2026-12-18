@@ -102,17 +102,16 @@ describe("buildProxyConfigGroup", () => {
 describe("enrollment and task GUID cross-reference", () => {
   const unbracedRegistryGuid = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
   const bracedTaskGuid = "{AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB}";
+  const matchedEnrollment = buildEnrollmentEntry({
+    guid: unbracedRegistryGuid,
+    upn: "user@contoso.test",
+    enrollmentState: 1,
+  });
   const result = buildAnalysisResult({
     facts: buildFacts(),
     enrollmentEvidence: {
       enrollmentCount: 1,
-      enrollments: [
-        buildEnrollmentEntry({
-          guid: unbracedRegistryGuid,
-          upn: "user@contoso.test",
-          enrollmentState: 1,
-        }),
-      ],
+      enrollments: [matchedEnrollment],
     },
     scheduledTaskEvidence: { enterpriseMgmtGuids: [bracedTaskGuid] },
   });
@@ -170,7 +169,7 @@ describe("enrollment and task GUID cross-reference", () => {
       enrollmentEvidence: {
         enrollmentCount: 2,
         enrollments: [
-          ...result.enrollmentEvidence!.enrollments,
+          matchedEnrollment,
           buildEnrollmentEntry({ guid: "[redacted]" }),
         ],
       },
