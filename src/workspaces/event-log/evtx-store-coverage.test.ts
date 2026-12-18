@@ -508,6 +508,56 @@ it("preserves source manifest provenance and coverage through manifest loading",
   expect(state.records[0].sourceLabel).toBe("/logs/first/Application.evtx");
 });
 
+it.each([
+  ["unmatchedWildcard", "/logs/System-*.evtx", "wildcard did not match any filesystem path"],
+  ["wildcardAccessDenied", "/logs/Archive-*.evtx", "archived event-log sources require an elevated process"],
+  ["wildcardUnsupported", "/logs/Archive-*.evtx", "archived event-log sources are only available on Windows"],
+])("preserves %s through expansion and parsing and displays it once", async (kind, path, reason) => {
+  const { expandEventLogSources } = await import("../../lib/commands");
+  const { mergeDiagnosisCoverageGaps } = await import("./evtx-coverage");
+  const coverage = [{ kind, path, reason }];
+  const coverageGaps = [{ kind, source: path, reason }];
+  invoke.mockResolvedValueOnce({
+    entries: [{ sourceId: "application", path: "/logs/Application.evtx", kind: "file" }],
+    coverage,
+  });
+  const manifest = await expandEventLogSources([
+    { path: "/logs/Application.evtx", kind: "file" },
+    { path, kind: "wildcard" },
+  ]);
+  expect(manifest.coverage).toEqual(coverage);
+
+  invoke.mockResolvedValueOnce({
+    records: [], channels: [], totalRecords: 0, parseErrors: 1, errorMessages: [`${path}: ${reason}`],
+    coverage, coverageGaps,
+  });
+  await useEvtxStore.getState().parseManifest(manifest);
+  const state = useEvtxStore.getState();
+  expect(state.coverageDetails).toEqual(coverageGaps);
+  expect(state.coverageGaps).toEqual([`${path}: ${reason}`]);
+  expect(
+    mergeDiagnosisCoverageGaps(
+      state.coverageDetails,
+      state.sourceManifest?.coverage ?? [],
+      state.coverageGaps,
+      state.tailCoverageGaps,
+    ),
+  ).toEqual(coverageGaps);
+});
+
+it("classifies streamed record budget exhaustion separately from unreadable records", async () => {
+  const { mergeDiagnosisCoverageGaps } = await import("./evtx-coverage");
+  const budget = "source manifest record budget of 1000000 records was exhausted; remaining records in this source were omitted";
+  const aggregate = "source manifest aggregate byte budget of 536870912 bytes was exhausted; later records/files were omitted";
+  const unreadable = "one record was unreadable";
+  const messages = [`first.evtx: ${budget}`, `first.evtx: ${unreadable}`, `second.evtx: ${aggregate}`];
+  expect(mergeDiagnosisCoverageGaps([], [], messages, [])).toEqual([
+    { source: "first.evtx", kind: "limitReached", reason: budget },
+    { source: "first.evtx", kind: "record", reason: unreadable },
+    { source: "second.evtx", kind: "limitReached", reason: aggregate },
+  ]);
+});
+
 it("keeps manifest coverage visible when manifest parsing rejects", async () => {
   const manifest: EventLogSourceManifest = {
     entries: [{ sourceId: "missing", path: "/logs/missing.evtx", kind: "file" }],

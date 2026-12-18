@@ -18,7 +18,7 @@
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
-import type { LogEntry, ParseResult } from "../../src/types/log";
+import type { ErrorCodeOutcome, LogEntry, ParseResult } from "../../src/types/log";
 import type {
   EspDiagnosticsSnapshot,
   EspGraphOverlay,
@@ -66,6 +66,7 @@ interface LogSeed {
     decimal: string;
     description: string;
     category: string;
+    outcome: ErrorCodeOutcome;
   };
 }
 
@@ -119,6 +120,7 @@ const LOG_SEEDS: LogSeed[] = [
       decimal: "-2147023293",
       description: "Fatal error during installation.",
       category: "Windows",
+      outcome: "failure",
     },
   },
   {
@@ -131,6 +133,7 @@ const LOG_SEEDS: LogSeed[] = [
       decimal: "-2016410007",
       description: "Application requirement evaluation or detection failed.",
       category: "ConfigMgr",
+      outcome: "failure",
     },
   },
   {
@@ -214,6 +217,7 @@ function buildLogEntries(): LogEntry[] {
             codeDecimal: seed.errorCode.decimal,
             description: seed.errorCode.description,
             category: seed.errorCode.category,
+            outcome: seed.errorCode.outcome,
           },
         ];
       }
