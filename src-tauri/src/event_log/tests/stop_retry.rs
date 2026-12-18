@@ -2,15 +2,28 @@ use super::*;
 
 #[test]
 fn initial_intake_keeps_a_refusal_when_providers_fill_the_pending_batch() {
+    check_refusal_priority(EvtxCoverageGapKind::Provider);
+}
+
+#[test]
+fn initial_intake_keeps_a_refusal_when_xml_fills_the_pending_batch() {
+    check_refusal_priority(EvtxCoverageGapKind::Xml);
+}
+
+fn check_refusal_priority(kind: EvtxCoverageGapKind) {
     let source = "Application";
     let mut pending = PendingTailBatch::default();
     for index in 0..MAX_TAIL_COVERAGE_GAPS - 1 {
-        let gap = provider_message_gap(
-            source,
-            &format!("Example.Provider.{index}"),
-            ProviderMessageStage::FormatMessage,
-            15027,
-        );
+        let gap = if kind == EvtxCoverageGapKind::Xml {
+            EvtxCoverageGap::new(source, EvtxCoverageGapKind::Xml, format!("gap-{index}"))
+        } else {
+            provider_message_gap(
+                source,
+                &format!("Example.Provider.{index}"),
+                ProviderMessageStage::FormatMessage,
+                15027,
+            )
+        };
         push_bounded_tail_coverage_gap(&mut pending.coverage_gaps, gap, source);
     }
     let refusal = EvtxCoverageGap::new(
@@ -22,12 +35,7 @@ fn initial_intake_keeps_a_refusal_when_providers_fill_the_pending_batch() {
     let (_, gaps) = pending.take();
     assert_eq!(gaps.len(), 256);
     assert!(gaps.contains(&refusal));
-    assert_eq!(
-        gaps.iter()
-            .filter(|gap| gap.kind == EvtxCoverageGapKind::Provider)
-            .count(),
-        254
-    );
+    assert_eq!(gaps.iter().filter(|gap| gap.kind == kind).count(), 254);
     assert_eq!(
         gaps.last(),
         Some(&EvtxCoverageGap::tail_diagnostics_summary(source, 1))

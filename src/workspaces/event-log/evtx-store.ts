@@ -423,11 +423,21 @@ function carryLoadedTailCoverage(
     [...channels].map((channel) => liveCoverageSource(remoteMachine, channel).source),
   );
   const retained = state.tailCoverageGaps.filter(
-    (gap) => gap.remoteMachine === (remoteMachine ?? undefined) && loadedSources.has(gap.source),
+    (gap) => gap.remoteMachine === (remoteMachine ?? undefined) && (
+      loadedSources.has(gap.source) ||
+      (channels.size > 0 && gap.kind === "accessDenied" && !!gap.unreadChannel &&
+        gap.source === liveCoverageSource(remoteMachine, gap.unreadChannel).source)
+    ),
+  );
+  // A failed Stop still owns its warning until that specific watch recovers.
+  const pendingStops = new Set(tailStopGapOwners.values());
+  const warnings = state.tailCoverageGaps.filter((gap) =>
+    gap.kind === "tailStop" && pendingStops.has(tailStopGapKey(gap)) &&
+    clearMachineKey(gap.remoteMachine ?? null) === clearMachineKey(remoteMachine),
   );
   return {
     coverageDetails: mergeStructuredCoverageGaps(state.coverageDetails, retained.filter(isTailDeliveryLoss)),
-    tailCoverageGaps: retained.filter(isRetainedTailCoverage),
+    tailCoverageGaps: [...retained.filter(isRetainedTailCoverage), ...warnings],
   };
 }
 
@@ -862,7 +872,7 @@ function beginRequest(
   liveQueryStop = null;
   // Drop the visible tail identity before any asynchronous stale-stop completion can observe it.
   // Some load paths (notably channel enumeration) do not otherwise rewrite these fields.
-  tailStopGapOwners.clear();
+  if (!retained) tailStopGapOwners.clear();
   cancelAllPendingStreams();
   tailSequences.clear();
   // Register pending Stops before subscribers see the detached watch.
@@ -2108,7 +2118,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadElapsedMs: null,
       coverageGaps: [],
       coverageDetails: [],
-      tailCoverageGaps: [],
+      tailCoverageGaps: current.tailCoverageGaps.filter((gap) => gap.kind === "tailStop"),
       archiveMembers: [],
     });
     const filterSnapshot = snapshotFilterInputs(

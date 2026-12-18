@@ -1465,7 +1465,10 @@ fn push_bounded_tail_coverage_gap(
         |count| EvtxCoverageGap::tail_diagnostics_summary(source, count),
         |incoming, kept| {
             incoming.kind == EvtxCoverageGapKind::AccessDenied
-                && kept.kind == EvtxCoverageGapKind::Provider
+                && matches!(
+                    kept.kind,
+                    EvtxCoverageGapKind::Provider | EvtxCoverageGapKind::Xml
+                )
         },
     );
 }

@@ -69,7 +69,7 @@ export function EvtxCoverageBanner() {
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const [collapsed, setCollapsed] = useState(false);
 
-  const { gaps, tailTotals } = useMemo(() => {
+  const { gaps, tailTotals, polling } = useMemo(() => {
     const tailDetails = tailGaps.filter(
       (gap) => !isTailOmissionSummary(gap) && gap.kind !== "tailPollingFallback",
     );
@@ -82,6 +82,7 @@ export function EvtxCoverageBanner() {
         ...structuredGaps.map(formatCoverageGap),
       ])],
       tailTotals: tailGaps.filter(isTailOmissionSummary).map(formatCoverageGap).sort(),
+      polling: [...new Set(tailGaps.filter((gap) => gap.kind === "tailPollingFallback").map(formatCoverageGap))],
     };
   }, [legacyGaps, tailGaps, structuredGaps]);
   const displayedGaps = useMemo(
@@ -117,11 +118,13 @@ export function EvtxCoverageBanner() {
   const hasGaps = gaps.length + tailTotals.length > 0;
   const summary = hasGaps
     ? summarizeCoverageGaps([...gaps, ...tailTotals])
-    : `${memberCount} archive member${memberCount === 1 ? "" : "s"} in this view`;
+    : memberCount > 0
+      ? `${memberCount} archive member${memberCount === 1 ? "" : "s"} in this view`
+      : "Live Tail polling";
 
   // The live region remains mounted so screen readers announce newly loaded gaps and member
   // provenance. An empty region stays unstyled and carries no children.
-  const empty = !hasGaps && memberCount === 0;
+  const empty = !hasGaps && memberCount === 0 && polling.length === 0;
 
   return (
     <div
@@ -176,6 +179,16 @@ export function EvtxCoverageBanner() {
                 )}
                 {omittedGaps > 0 && (
                   <div>{`<coverage gaps: ${omittedGaps} omitted by display limit>`}</div>
+                )}
+                {polling.length > 0 && (
+                  <ul aria-label="Live Tail polling details" style={{ margin: 0, paddingInlineStart: "20px" }}>
+                    {polling.slice(0, MAX_DISPLAYED_COVERAGE_GAPS).map((detail) => (
+                      <li key={detail} style={{ wordBreak: "break-word" }}>{detail}</li>
+                    ))}
+                    {polling.length > MAX_DISPLAYED_COVERAGE_GAPS && (
+                      <li>{polling.length - MAX_DISPLAYED_COVERAGE_GAPS} polling details omitted by display limit</li>
+                    )}
+                  </ul>
                 )}
                 {archiveMemberMessages.length > 0 && (
                   <details>

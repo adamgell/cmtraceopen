@@ -1401,6 +1401,27 @@ describe("event-log live operations", () => {
     )).toEqual([[0, undefined], [3, Number.MAX_SAFE_INTEGER - 1]]);
   });
 
+  it("shows the polling channel and reason during mixed live tail", async () => {
+    const fallback: EvtxCoverageGap = {
+      kind: "tailPollingFallback",
+      source: "System",
+      reason: "using polling after subscription was unsupported",
+    };
+    const bridge = requireBridge();
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      const reply = await bridge(name, args);
+      return name === "evtx_start_tail" && args.channel === "System"
+        ? { ...reply, coverageGaps: [fallback] }
+        : reply;
+    });
+    await useEvtxStore.getState().startLiveTail();
+    expect(useEvtxStore.getState().tailMode).toBe("mixed");
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(fallback);
+    const banner = render(<EvtxCoverageBanner />);
+    expect(banner.queryByText(`System: ${fallback.reason}`)).not.toBeNull();
+    expect(banner.queryByText("1 gap in this view")).toBeNull();
+  });
+
   it("exposes subscription and polling transitions and stops both channels", async () => {
     const statuses = await useEvtxStore.getState().startLiveTail();
     expect(statuses.map((status) => status.mode)).toEqual(["subscription", "polling"]);
@@ -1920,6 +1941,72 @@ describe("event-log live operations", () => {
     await useEvtxStore.getState().enumerateRemoteChannels("// \\\\LAB-A");
     expect(useEvtxStore.getState().loadError).toBe("Enter a valid remote computer name.");
     expect(invoke.mock.calls.some(([name]) => name === "evtx_enumerate_remote_channels")).toBe(false);
+  });
+
+  it("keeps the failed Stop warning through Refresh until its own retry succeeds", async () => {
+    const channel = "Application";
+    useEvtxStore.setState({ loadedChannels: new Set([channel]) });
+    const { startLiveTail, stopLiveTail, refreshLoadedChannels } = useEvtxStore.getState();
+    await startLiveTail();
+    const requestId = requiredTailId();
+    const retry = deferred<unknown>();
+    const bridge = requireBridge();
+    let attempts = 0;
+    invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_stop_tail" && args.requestId === requestId) {
+        if (++attempts === 1) return Promise.reject("unavailable");
+        return retry.promise;
+      }
+      if (name === "evtx_query_channels") {
+        requiredListener("evtx-record-stream-complete")({
+          payload: { channel, requestId: args.requestId, sequenceCount: 0, totalRecords: 0 },
+        });
+        return { records: [], channels: [{ name: channel, eventCount: 0, sourceType: "live" }] };
+      }
+      return bridge(name, args);
+    });
+    await stopLiveTail();
+    const warning = stopGap("unavailable");
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(warning);
+    await refreshLoadedChannels();
+    expect(attempts).toBe(2);
+    expect.soft(useEvtxStore.getState().tailCoverageGaps).toContainEqual(warning);
+    retry.resolve({ requestId, channel, mode: "subscription", active: false, nextSequence: 0, coverageGaps: [] });
+    await waitFor(() => expect(useEvtxStore.getState().tailCoverageGaps).not.toContainEqual(warning));
+  });
+
+  it.each(["Start", "Load"])("keeps only the same-machine unloaded sibling refusal on %s", async (action) => {
+    const remoteMachine = "HOST-A";
+    const channel = "Application";
+    useEvtxStore.setState({ remoteMachine, loadedChannels: new Set([channel]) });
+    const { startLiveTail, stopLiveTail, queryChannels } = useEvtxStore.getState();
+    await startLiveTail();
+    const refusal: EvtxCoverageGap = {
+      source: "HOST-A/ForwardedEvents", kind: "accessDenied", unreadChannel: "ForwardedEvents",
+      reason: "Polling read was refused",
+    };
+    const foreign = { ...refusal, source: "HOST-B/ForwardedEvents", remoteMachine: "HOST-B" };
+    requiredListener("evtx-tail-batch")({ payload: {
+      requestId: requiredTailId(), channel, sequence: 0, mode: "polling", records: [], coverageGaps: [refusal],
+    } });
+    await stopLiveTail();
+    const qualified = { ...refusal, remoteMachine };
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(qualified);
+    // An unrelated source already in the buffer must not be carried forward.
+    useEvtxStore.setState({ tailCoverageGaps: [qualified, foreign] });
+    if (action === "Start") await startLiveTail();
+    else {
+      const bridge = requireBridge();
+      invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
+        if (name !== "evtx_query_remote_channels") return bridge(name, args);
+        requiredListener("evtx-record-stream-complete")({
+          payload: { channel: "System", requestId: args.requestId, sequenceCount: 0, totalRecords: 0 },
+        });
+        return { records: [], channels: [{ name: "System", eventCount: 0, sourceType: { remote: { machine: remoteMachine } } }] };
+      });
+      await queryChannels(["System"]);
+    }
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual([qualified]);
   });
 
   it("restores a same-machine Stop warning after re-enumeration", async () => {
