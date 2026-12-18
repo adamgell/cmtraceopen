@@ -23,6 +23,7 @@ import {
   type EvtxRow,
 } from "./evtx-filter";
 import type { EvtxRecord, EvtxLevel } from "./types";
+import { compareEventTimes } from "./evtx-time";
 import { visibleColumns } from "./evtx-columns";
 import { EvtxTimelineRow } from "./EvtxTimelineRow";
 
@@ -45,7 +46,7 @@ function compareRecords(
   let cmp = 0;
   switch (field) {
     case "time":
-      cmp = a.timestampEpoch - b.timestampEpoch;
+      cmp = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
       break;
     case "eventId":
       cmp = a.eventId - b.eventId;
