@@ -2151,8 +2151,7 @@ fn redact_coverage_gap(gap: &mut CoverageGap, machines: &BTreeMap<String, String
         .source
         .strip_prefix(REDACTED_REMOTE_HOST)
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'));
-    let code = remote_refusal_code_range(&gap.detail)
-        .filter(|slot| remote && machines.contains_key(&gap.detail[slot.clone()]));
+    let code = remote_refusal_code_range(&gap.detail).filter(|_| remote);
     gap.detail = if let Some(slot) = code {
         let mut text = redact_identifier(&gap.detail[..slot.start], machines);
         text.push_str(&gap.detail[slot.clone()]);

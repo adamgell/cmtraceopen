@@ -151,6 +151,9 @@ fn wrapped_remote_codes_survive_event_projection_without_exposing_numeric_aliase
         ("1314", "", AccessDenied,
             "remote source access denied (EvtOpenChannelEnum: access denied (error 1314))",
             "remote source access denied (EvtOpenChannelEnum: access denied (error 1314))"),
+        ("13", "", AccessDenied,
+            "remote source access denied (EvtOpenChannelEnum: access denied (error 1314))",
+            "remote source access denied (EvtOpenChannelEnum: access denied (error 1314))"),
         ("5", "/Security", Record,
             "query status could not be inspected after EvtQuery; channel completeness is unknown (EvtGetQueryInfo(EvtQueryStatuses): access denied (Access is denied., error 5))",
             "query status could not be inspected after EvtQuery; channel completeness is unknown (EvtGetQueryInfo(EvtQueryStatuses): access denied (Access is denied., error 5))"),
@@ -161,10 +164,13 @@ fn wrapped_remote_codes_survive_event_projection_without_exposing_numeric_aliase
             "remote source access denied (EvtOpenChannelEnum: access denied (error 15007))",
             "remote source access denied (EvtOpenChannelEnum: access denied (error [redacted]))"),
     ] {
-        for with_event in [false, true] {
-            let mut event = mdm_success_record(1);
-            event.computer = machine.into();
-            let session = finalized_session(if with_event { vec![event] } else { Vec::new() });
+        for computer in [None, Some(machine), Some("1")] {
+            let events = computer.into_iter().map(|host| {
+                let mut event = mdm_success_record(1);
+                event.computer = host.into();
+                event
+            });
+            let session = finalized_session(events.collect());
             let mut gap = EvtxCoverageGap::new(format!("{machine}{channel}"), kind, reason);
             gap.remote_machine = Some(machine.into());
             validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
@@ -183,7 +189,7 @@ fn wrapped_remote_codes_survive_event_projection_without_exposing_numeric_aliase
                     })
                 })
             }) {
-                failures.push((reason, with_event, published.map(|gap| gap.detail.clone())));
+                failures.push((machine, computer, reason, published.map(|gap| gap.detail.clone())));
             }
         }
     }
