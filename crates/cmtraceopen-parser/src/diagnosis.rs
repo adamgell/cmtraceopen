@@ -419,9 +419,14 @@ fn is_correlation_id_name(name: &str) -> bool {
     CORRELATION_ID_NAMES.contains(&normalized.as_str())
 }
 
+fn is_timestamp_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("TimeCreated") || name.eq_ignore_ascii_case("SystemTime")
+}
+
 fn is_xml_metadata_name(name: &str) -> bool {
     is_correlation_id_name(name)
-        || ["Source Port", "SourcePort", "EventRecordID", "SystemTime"]
+        || is_timestamp_name(name.trim())
+        || ["Source Port", "SourcePort", "EventRecordID"]
             .iter()
             .any(|label| name.trim().eq_ignore_ascii_case(label))
 }
@@ -495,11 +500,34 @@ fn collect_identity_assignment(
         .last()
         .is_some_and(|range| offset + field.start() < range.end)
         || (captures.name("assignment").is_some() && text[..field.start()].ends_with(['.', '-']))
-        || !is_correlation_id_name(assignment.as_str())
     {
         return;
     }
-    if let Some(length) = identity_value_len(&text[field.end()..]) {
+    let name = assignment.as_str();
+    let value = &text[field.end()..];
+    let length = if is_timestamp_name(name) {
+        // Consume the entire unquoted ISO value, including fractional seconds and offsets.
+        static TIMESTAMP: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)\A[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?")
+                .expect("event timestamp assignment")
+        });
+        let trimmed = value.trim_start();
+        TIMESTAMP
+            .find(trimmed)
+            .map(|m| value.len() - trimmed.len() + m.end())
+            .or_else(|| {
+                if trimmed.starts_with(['"', '\'']) {
+                    identity_value_len(trimmed).map(|end| value.len() - trimmed.len() + end)
+                } else {
+                    identity_value_len(value)
+                }
+            })
+    } else if is_correlation_id_name(name) {
+        identity_value_len(value)
+    } else {
+        None
+    };
+    if let Some(length) = length {
         let start = offset + field.end();
         ranges.push(start..start + length);
     }
@@ -1323,20 +1351,21 @@ fn event_data_pairs(event_data: &[&str], raw_xml: &str) -> Vec<(String, String)>
     if pairs.iter().any(|(name, _)| status_field(name)) || raw_xml.is_empty() {
         return pairs;
     }
-    pairs.extend(xml_status_pair(raw_xml));
+    pairs.extend(xml_status_pairs(raw_xml).unwrap_or_default());
     pairs
 }
 
-fn xml_status_pair(xml: &str) -> Option<(String, String)> {
+fn xml_status_pairs(xml: &str) -> Option<Vec<(String, String)>> {
     use quick_xml::{events::Event, Reader, XmlVersion};
 
+    let mut pairs = Vec::new();
     let mut reader = Reader::from_str(xml);
     reader.config_mut().check_comments = true;
     loop {
         let start = reader.buffer_position() as usize;
         let element = match reader.read_event().ok()? {
             Event::Start(element) => element,
-            Event::Eof => return None,
+            Event::Eof => return Some(pairs),
             _ => continue,
         };
         let tag = element.local_name();
@@ -1362,7 +1391,7 @@ fn xml_status_pair(xml: &str) -> Option<(String, String)> {
         }
         if let Some(name) = name.filter(|name| status_field(name)) {
             let value = xml_field_text(&xml[start..])?;
-            return Some((name, value.trim().to_owned()));
+            pairs.push((name, value.trim().to_owned()));
         }
     }
 }
@@ -1374,8 +1403,11 @@ fn status_field(name: &str) -> bool {
     )
 }
 
-fn event_status(pairs: &[(String, String)]) -> Option<(String, String)> {
-    pairs.iter().find(|(name, _)| status_field(name)).cloned()
+fn event_status_values(pairs: &[(String, String)]) -> impl Iterator<Item = &str> {
+    pairs
+        .iter()
+        .filter(|(name, _)| status_field(name))
+        .map(|(_, value)| value.as_str())
 }
 
 fn status_matches(value: &str, markers: &[&str]) -> bool {
@@ -1537,14 +1569,18 @@ fn operational_event_finding(
         return None;
     }
 
-    let status = event_status(pairs);
-    let status_value = status.as_ref().map(|(_, value)| value.as_str());
-    let status_failure = status_value.is_some_and(failure_status);
-    let status_success = status_value.is_some_and(success_status);
-    let status_pending = status_value.is_some_and(pending_status);
-    let status_unknown = status_value.is_some_and(|value| {
-        !failure_status(value) && !success_status(value) && !pending_status(value)
-    });
+    let mut status: Option<&str> = None;
+    let mut status_failure = false;
+    let mut status_success = false;
+    let mut status_pending = false;
+    for value in event_status_values(pairs) {
+        status_failure |= failure_status(value);
+        status_success |= success_status(value);
+        status_pending |= pending_status(value);
+        // Keep a deterministic example for diagnostics if every status is unrecognized.
+        status = Some(status.map_or(value, |current| current.min(value)));
+    }
+    let status_unknown = status.is_some() && !status_failure && !status_success && !status_pending;
     let nonzero_error = nonzero_error_token(errors);
     let detail = event_data_detail(pairs);
     let message = if detail.is_empty() {
@@ -1553,7 +1589,9 @@ fn operational_event_finding(
         format!("{} ({detail})", entry.message)
     };
     let label = family_label(family);
-    if status_failure && explicit_success_signal {
+    if (status_failure && (status_success || explicit_success_signal))
+        || (status_pending && (status_failure || status_success))
+    {
         return Some(rule_finding(
             evidence,
             "status-contradiction",
@@ -1645,7 +1683,7 @@ fn operational_event_finding(
                     if status_unknown {
                         format!(
                             "Autopilot status `{}` is not a recognized terminal or pending value.",
-                            status_value.unwrap_or_default()
+                            status.unwrap_or_default()
                         )
                     } else {
                         "Autopilot event did not include a profile status.".to_string()
@@ -1717,7 +1755,7 @@ fn operational_event_finding(
                     if status_unknown {
                         format!(
                             "ESP status `{}` is not a recognized terminal or pending value.",
-                            status_value.unwrap_or_default()
+                            status.unwrap_or_default()
                         )
                     } else {
                         "ESP event did not include a phase status.".to_string()
@@ -1796,7 +1834,7 @@ fn operational_event_finding(
                     CoverageState::Malformed,
                     format!(
                         "MDM enrollment status `{}` is not recognized.",
-                        status_value.unwrap_or_default()
+                        status.unwrap_or_default()
                     ),
                     "Inspect the provider template and preserve the raw status value.".to_string(),
                 ));
@@ -1871,7 +1909,7 @@ fn operational_event_finding(
                     CoverageState::Malformed,
                     format!(
                         "ConfigMgr component status `{}` is not recognized.",
-                        status_value.unwrap_or_default()
+                        status.unwrap_or_default()
                     ),
                     "Inspect the provider template and preserve the raw result value.".to_string(),
                 ));
@@ -2047,11 +2085,13 @@ fn mask_xml_layer(
     let mut body = String::new();
     let mut boundaries = Vec::new();
     let mut body_start = None;
+    let mut body_end = 0;
     loop {
         let start = reader.buffer_position() as usize;
         let event = match reader.read_event() {
             Ok(Event::CData(data)) if cdata_breaks.is_none() => {
-                let end = reader.buffer_position() as usize - "]]>".len();
+                body_end = reader.buffer_position() as usize;
+                let end = body_end - "]]>".len();
                 let from = end - data.into_inner().len();
                 if body_start.is_some() {
                     boundaries.push(body.len());
@@ -2060,13 +2100,19 @@ fn mask_xml_layer(
                 body.push_str(&value[from..end]);
                 continue;
             }
+            Ok(Event::Comment(_)) if body_start.is_some() => {
+                // A comment is outside the text. The next CDATA still records a break.
+                continue;
+            }
             event => event,
         };
         if let Some(from) = body_start.take() {
-            if contains_xml_markup(&body) {
+            if (!cdata_only && start > body_end) || contains_xml_markup(&body) {
                 masked.push_str(&value[copied..from]);
                 masked.push_str(&mask_xml_layer(&body, Some(&boundaries), hidden, false));
-                copied = start - "]]>".len();
+                masked.push_str("]]>");
+                // Leave trailing comments for the raw exporter to mask with their parent label.
+                copied = if cdata_only { body_end } else { start };
             }
             body.clear();
             boundaries.clear();
@@ -2355,9 +2401,7 @@ fn adapt_event_entry_for_family(
         }
     }
     let pairs = event_data_pairs(&visible_fields, &visible_xml);
-    let status_success = event_status(&pairs)
-        .as_ref()
-        .is_some_and(|(_, value)| success_status(value));
+    let status_success = event_status_values(&pairs).any(success_status);
     let failure = explicit_failure_signal
         || (matches!(
             entry.severity,

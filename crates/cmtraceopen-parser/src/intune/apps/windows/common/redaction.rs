@@ -117,7 +117,7 @@ fn msi_property_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?P<pre>^|[^\[])(?P<property>(?:\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|ACCESS_TOKEN|ACCESSTOKEN|TOKEN|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*=\s*|\b(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|ACCESS_TOKEN|ACCESSTOKEN|TOKEN|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*))(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>\]]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>\]]*$|\[[a-z]+:[0-9a-f]{16}\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s\r\n(][^\s\r\n]*)"#,
+            r#"(?P<pre>^|[^\[])(?P<property>(?:\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|ACCESS_TOKEN|ACCESSTOKEN|TOKEN|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*=\s*|\b(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|ACCESS_TOKEN|ACCESSTOKEN|TOKEN|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*))(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>\]]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>\]]*$|\[[a-z]+:[0-9a-f]{16}\]|"(?:\\[^\r\n]|[^"\\\r\n])*["\\]?|'(?:\\[^\r\n]|[^'\\\r\n])*['\\]?|[^\s\r\n(][^\s\r\n]*)"#,
 
         )
         .expect("msi property regex must compile")
@@ -171,7 +171,7 @@ fn sensitive_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<field>\b(?:serial(?:number)?|device(?:id|serial(?:number)?)|hardware(?:hash|identifier|id|data)|devicehardwaredata|credentialdata)[^\S\r\n]*["']?[^\S\r\n]*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
+            r#"(?i)(?P<field>\b(?:serial(?:number)?|device(?:id|serial(?:number)?)|hardware(?:hash|identifier|id|data)|devicehardwaredata|credentialdata)[^\S\r\n]*["']?[^\S\r\n]*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|"(?:\\[^\r\n]|[^"\\\r\n])*["\\]?|'(?:\\[^\r\n]|[^'\\\r\n])*['\\]?|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
 
         )
         .expect("sensitive field redaction pattern must compile")
@@ -181,7 +181,7 @@ fn credential_data_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<field>\bCredentialData\s*["']?\s*[:=]\s*)(?P<value>\[[^\]\r\n]*\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]<>(][^\r\n,;}\]<>]*)"#,
+            r#"(?i)(?P<field>\bCredentialData\s*["']?\s*[:=]\s*)(?P<value>\[[^\]\r\n]*\]|"(?:\\[^\r\n]|[^"\\\r\n])*["\\]?|'(?:\\[^\r\n]|[^'\\\r\n])*['\\]?|[^\s,;}\]<>(][^\r\n,;}\]<>]*)"#,
         )
         .expect("credential data field regex must compile")
     })
@@ -980,7 +980,9 @@ fn project_rendered_fields(text: &str, xml_boundaries: Option<&[usize]>) -> Opti
     let boundaries = xml_boundaries.unwrap_or_default();
     let append = |out: &mut String, value: &str| {
         if xml_boundaries.is_some() {
-            out.push_str(&encode_entity_value(value));
+            // These are text nodes. Preserve quotes so a neighboring assignment
+            // still has its original boundaries when shared redaction runs.
+            out.push_str(&quick_xml::escape::partial_escape(value));
         } else {
             out.push_str(value);
         }
@@ -1215,6 +1217,89 @@ pub fn starts_event_status_assignment(value: &str) -> bool {
 
 fn redact_shared_text(value: &str) -> String {
     let masked = redact_secret_and_upn_tokens(value);
+    // Mask a whole credential before a nested account field can change its
+    // closing quote. CredentialData may include spaces beyond the first word.
+    let masked = credential_data_field_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
+        format!(
+            "{}{}",
+            &caps["field"],
+            redact_sensitive_field(&caps["value"])
+        )
+    });
+    let masked = nested_msi_property_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
+        let value = caps["value"].trim_end();
+        let trailing = &caps["value"][value.len()..];
+        let projected = preserve_token_mask_tail(value, "secret")
+            .unwrap_or_else(|| stable_token("secret", value));
+        format!(
+            "{}{}{}{}",
+            &caps["pre"], &caps["property"], projected, trailing
+        )
+    });
+    let masked = bracketed_msi_property_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
+        let matched = caps
+            .get(0)
+            .expect("bracketed MSI property capture must include the full match")
+            .as_str();
+        if is_redaction_token(matched) {
+            return matched.to_owned();
+        }
+        if caps["property"].eq_ignore_ascii_case("[secret:")
+            && is_token_body(&format!("secret:{}", caps["value"].trim()))
+        {
+            return matched.to_owned();
+        }
+        let captured_value = &caps["value"];
+        let value = captured_value.trim_end();
+        let trailing = &captured_value[value.len()..];
+        let quote = value
+            .chars()
+            .next()
+            .filter(|character| *character == '"' || *character == '\'');
+        let inner = quote
+            .and_then(|quote| {
+                value
+                    .strip_prefix(quote)
+                    .and_then(|value| value.strip_suffix(quote))
+            })
+            .unwrap_or(value);
+        let projected = preserve_token_mask_tail(inner, "secret")
+            .unwrap_or_else(|| stable_token("secret", inner));
+        let projected = match quote {
+            Some(quote) => format!("{quote}{projected}{quote}"),
+            None => projected,
+        };
+        format!(
+            "{}{}{}{}]",
+            &caps["pre"], &caps["property"], projected, trailing
+        )
+    });
+    let source: &str = &masked;
+    let masked = msi_property_re().replace_all(source, |caps: &regex::Captures<'_>| {
+        let matched = caps
+            .get(0)
+            .expect("MSI property capture must include the full match")
+            .as_str();
+        if is_redaction_token(matched) {
+            return matched.to_owned();
+        }
+        let delimiter = caps
+            .name("delimiter")
+            .map_or("", |matched| matched.as_str());
+        let captured_value = &caps["value"];
+        let value = captured_value
+            .strip_suffix(delimiter)
+            .unwrap_or(captured_value);
+        let prefix = format!("{}{}", &caps["pre"], &caps["property"]);
+        if let Some(projected) = preserve_token_mask_tail(value, "secret") {
+            return format!("{prefix}{projected}{delimiter}");
+        }
+        if already_masked(value) {
+            return format!("{prefix}{value}{delimiter}");
+        }
+        format!("{prefix}{}{delimiter}", stable_token("secret", value))
+    });
+
     let masked = user_path_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
         // Trailing whitespace is not part of the profile name; keeping it out
         // of the hashed value means `C:\Users\John Doe ` and `C:\Users\John Doe`
@@ -1265,14 +1350,6 @@ fn redact_shared_text(value: &str) -> String {
             None => projected,
         };
         format!("{}{}{}", &caps["field"], projected, delimiter)
-    });
-
-    let masked = credential_data_field_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        format!(
-            "{}{}",
-            &caps["field"],
-            redact_sensitive_field(&caps["value"])
-        )
     });
 
     let source: &str = &masked;
@@ -1370,79 +1447,6 @@ fn redact_shared_text(value: &str) -> String {
             stable_token("account", value),
             trailing
         )
-    });
-    let masked = nested_msi_property_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        let value = caps["value"].trim_end();
-        let trailing = &caps["value"][value.len()..];
-        let projected = preserve_token_mask_tail(value, "secret")
-            .unwrap_or_else(|| stable_token("secret", value));
-        format!(
-            "{}{}{}{}",
-            &caps["pre"], &caps["property"], projected, trailing
-        )
-    });
-    let masked = bracketed_msi_property_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        let matched = caps
-            .get(0)
-            .expect("bracketed MSI property capture must include the full match")
-            .as_str();
-        if is_redaction_token(matched) {
-            return matched.to_owned();
-        }
-        if caps["property"].eq_ignore_ascii_case("[secret:")
-            && is_token_body(&format!("secret:{}", caps["value"].trim()))
-        {
-            return matched.to_owned();
-        }
-        let captured_value = &caps["value"];
-        let value = captured_value.trim_end();
-        let trailing = &captured_value[value.len()..];
-        let quote = value
-            .chars()
-            .next()
-            .filter(|character| *character == '"' || *character == '\'');
-        let inner = quote
-            .and_then(|quote| {
-                value
-                    .strip_prefix(quote)
-                    .and_then(|value| value.strip_suffix(quote))
-            })
-            .unwrap_or(value);
-        let projected = preserve_token_mask_tail(inner, "secret")
-            .unwrap_or_else(|| stable_token("secret", inner));
-        let projected = match quote {
-            Some(quote) => format!("{quote}{projected}{quote}"),
-            None => projected,
-        };
-        format!(
-            "{}{}{}{}]",
-            &caps["pre"], &caps["property"], projected, trailing
-        )
-    });
-    let source: &str = &masked;
-    let masked = msi_property_re().replace_all(source, |caps: &regex::Captures<'_>| {
-        let matched = caps
-            .get(0)
-            .expect("MSI property capture must include the full match")
-            .as_str();
-        if is_redaction_token(matched) {
-            return matched.to_owned();
-        }
-        let delimiter = caps
-            .name("delimiter")
-            .map_or("", |matched| matched.as_str());
-        let captured_value = &caps["value"];
-        let value = captured_value
-            .strip_suffix(delimiter)
-            .unwrap_or(captured_value);
-        let prefix = format!("{}{}", &caps["pre"], &caps["property"]);
-        if let Some(projected) = preserve_token_mask_tail(value, "secret") {
-            return format!("{prefix}{projected}{delimiter}");
-        }
-        if already_masked(value) {
-            return format!("{prefix}{value}{delimiter}");
-        }
-        format!("{prefix}{}{delimiter}", stable_token("secret", value))
     });
 
     let masked = command_line_re().replace_all(&masked, |caps: &regex::Captures<'_>| {

@@ -280,7 +280,8 @@ fn redact_export_text(value: &str) -> String {
     if value.len() > MAX_REDACTION_TEXT_BYTES {
         return REDACTION_OVERSIZE_MARKER.to_owned();
     }
-    let Some(projected) = redact_split_xml_security_fields(value) else {
+    let embedded = cmtraceopen_parser::diagnosis::mask_event_cdata_markup(value);
+    let Some(projected) = redact_split_xml_security_fields(&embedded) else {
         return REDACTION_OVERSIZE_MARKER.to_owned();
     };
     let mut redacted = redact_shared_export_text(&projected);
@@ -663,9 +664,18 @@ pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
 }
 
 fn redact_labeled_value(label: &str, value: &str) -> String {
-    if let Some(sensitive) = sensitive_xml_label(label) {
-        return format!("[sensitive:{sensitive}]");
-    }
+    let (label, value) = match named_xml_redaction_label(label) {
+        Some("SecurityIdentity") => {
+            // A second line inside a structured identity belongs to the same field.
+            let value = value.trim();
+            if value.contains(['\r', '\n']) {
+                return "restricted".to_owned();
+            }
+            (label.trim(), value)
+        }
+        Some(sensitive) => return format!("[sensitive:{sensitive}]"),
+        None => (label, value),
+    };
     let prefix = format!("{label}:");
     let redacted = redact_export_text(&format!("{prefix}{value}"));
     // A synthetic outer label hides the first line of an embedded Security message.

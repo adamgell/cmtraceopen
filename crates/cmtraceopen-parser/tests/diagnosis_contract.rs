@@ -525,6 +525,22 @@ fn diagnosis_boundary_success_ignores_ports_and_record_ids() {
 }
 
 #[test]
+fn timestamp_digits_do_not_create_error_links() {
+    use cmtraceopen_parser::diagnosis::error_code_search_text;
+    for timestamp in [
+        "TimeCreated=2026-03-12T16:00:54Z",
+        "SystemTime: 2026-03-12T16:00:54.1234567+02:00",
+        r#""TimeCreated":"2026-03-12T16:00:54Z""#,
+    ] {
+        let original = format!("{timestamp} ErrorCode=2026");
+        assert!(!error_code_search_text(timestamp).contains("2026"));
+        assert_eq!(error_code_search_text(&original).matches("2026").count(), 1);
+        assert!(error_code_search_text(&original).contains("errorcode=2026"));
+    }
+    assert!(error_code_search_text("TimeCreated= ErrorCode=2026").contains("errorcode=2026"));
+}
+
+#[test]
 fn diagnosis_boundary_time_created_year_is_not_an_error_code() {
     // Reduced from event-log-engine-input.json, record 89641.
     let xml =
@@ -998,6 +1014,52 @@ fn mdm_success_with_nonzero_error_code_is_contradictory() {
 }
 
 #[test]
+fn mdm_multiple_status_observations_are_order_independent() {
+    use FindingClass::{ConfirmedFailure, ContradictoryEvidence};
+    let mut entry = event_entry("MDM enrollment event received");
+    entry.severity = EventLogSeverity::Information;
+    let classes = |fields: &[String], xml: &str| {
+        adapt_event_entry_with_data_and_raw_xml(entry.clone(), fields, xml)
+            .findings
+            .into_iter()
+            .map(|finding| finding.class)
+            .collect::<Vec<_>>()
+    };
+    let xml = |first: &str, second: &str| {
+        format!(
+            r#"<Event><EventData><Data Name="Status">{first}</Data><Data Name="Status">{second}</Data></EventData></Event>"#
+        )
+    };
+    let failed = "Status=Failed".to_string();
+    let success = "Status=Success".to_string();
+    let pending = "EnrollmentStatus=Pending".to_string();
+    assert_eq!(
+        [
+            classes(&[failed.clone(), success.clone()], ""),
+            classes(&[success.clone(), failed.clone()], ""),
+            classes(&[pending, failed.clone(), "Result=Success".into()], ""),
+            classes(&[], &xml("Failed", "Success")),
+            classes(&[], &xml("Success", "Failed")),
+            classes(&[failed.clone(), failed.clone()], ""),
+            classes(&[], &xml("Failed", "Failed")),
+            classes(&[failed], &xml("Success", "Success")),
+            classes(&[success], &xml("Failed", "Failed")),
+        ],
+        [
+            vec![ContradictoryEvidence],
+            vec![ContradictoryEvidence],
+            vec![ContradictoryEvidence],
+            vec![ContradictoryEvidence],
+            vec![ContradictoryEvidence],
+            vec![ConfirmedFailure],
+            vec![ConfirmedFailure],
+            vec![ConfirmedFailure],
+            vec![],
+        ]
+    );
+}
+
+#[test]
 fn mdm_missing_status_is_visible_as_a_coverage_gap() {
     let mut entry = event_entry("MDM enrollment event received");
     entry.severity = EventLogSeverity::Information;
@@ -1449,6 +1511,96 @@ fn diagnosis_boundary_comment_inside_account_field_keeps_the_sibling_error() {
 }
 
 #[test]
+fn normalized_cdata_masks_embedded_markup_before_projecting_assignments() {
+    let xml = r#"<Event><Message><![CDATA[Password="fixture-a" <Password>0xDEADBEEF</Password>]]></Message><ErrorCode>0x80070005</ErrorCode></Event>"#;
+    let event = adapt_event_entry(event_entry(xml));
+    assert!(event
+        .error_tokens
+        .iter()
+        .map(|t| t.raw.as_str())
+        .eq(["0x80070005"]));
+}
+
+#[test]
+fn quoted_password_does_not_hide_following_prose_codes() {
+    use cmtraceopen_parser::diagnosis::error_code_search_text;
+    for prefix in ["UserName=", ""] {
+        for tail in ["", "; Status=Failed"] {
+            let text = format!(
+                r#"Password="{prefix}fixture-a\" fixture-b 0xDEADBEEF\\" /qn Error 0x80070005{tail}"#
+            );
+            let visible = error_code_search_text(&text);
+            assert!(!visible.contains("fixture-b"));
+            assert!(!visible.contains("0xdeadbeef"));
+            assert!(visible.contains("0x80070005"));
+            assert!(visible.contains("/qn"));
+        }
+    }
+}
+
+#[test]
+fn quoted_credentials_survive_nested_labels_and_xml_reencoding_privately() {
+    use cmtraceopen_parser::diagnosis::error_code_search_text;
+    for prefix in ["UserName=", ""] {
+        let credential = format!(r#"Password="{prefix}fixture-a\" fixture-b 0xDEADBEEF\\" /qn"#);
+        let message = format!("{credential}\nErrorCode=0x80070005");
+        let xml = format!("<Event><Message>Account&#000000000032;Name: fixture-account\n{message}</Message></Event>");
+        for input in [&message, &xml] {
+            let projected = error_code_search_text(input);
+            assert!(!projected.contains("fixture-b"), "credential suffix leaked");
+            assert!(!projected.contains("0xdeadbeef"));
+            assert!(projected.contains("0x80070005"));
+            assert!(projected.contains("/qn"));
+        }
+    }
+}
+
+#[test]
+fn timestamp_matching_accepts_pretty_printed_json_and_preserves_real_codes() {
+    use cmtraceopen_parser::diagnosis::error_code_search_text;
+    let year_only = "{\"TimeCreated\":\n \"2026-03-12T16:00:54Z\"}";
+    assert!(!error_code_search_text(year_only).contains("2026"));
+    assert!(error_code_search_text("TimeCreated:\nErrorCode=2026").contains("errorcode=2026"));
+}
+
+#[test]
+fn commented_cdata_never_consumes_sibling_code() {
+    let xml = "<Event><Message><![CDATA[Prefix ]]><!--provider--><![CDATA[Password=0x80070490]]></Message><ErrorCode>0x80070005</ErrorCode></Event>";
+    let event = adapt_event_entry_with_data_and_raw_xml(
+        event_entry("MDM enrollment event received"),
+        &[],
+        xml,
+    );
+    assert!(event
+        .error_tokens
+        .iter()
+        .map(|t| t.raw.as_str())
+        .eq(["0x80070005"]));
+}
+
+#[test]
+fn diagnosis_boundary_escaped_password_keeps_only_the_sibling_error() {
+    use cmtraceopen_parser::intune::apps::windows::common::{redact_text, split_leading_token};
+    let password = r#"Password="fixture-a\" fixture-b 0xDEADBEEF\\""#;
+    let tail = " /qn\r\nErrorCode=0x80070005";
+    let input = format!("{password}{tail}");
+    let masked = redact_text(&input);
+    let rest = masked
+        .strip_prefix("Password=")
+        .and_then(split_leading_token);
+    assert!(
+        rest.is_some_and(|(_, rest)| rest == tail),
+        "quoted password boundary"
+    );
+    let event = adapt_event_entry(event_entry(&input));
+    assert!(event
+        .error_tokens
+        .iter()
+        .map(|t| t.raw.as_str())
+        .eq(["0x80070005"]));
+}
+
+#[test]
 fn diagnosis_boundary_rendered_credential_overlap_and_empty_device_id() {
     use cmtraceopen_parser::intune::apps::windows::common::redact_text;
     for end in ["\n", "\r\n", "\r"] {
@@ -1485,11 +1637,14 @@ fn diagnosis_boundary_padded_xml_space_masks_only_the_account() {
             let xml =
                 format!("<Event><Message>Account{space}Name: {account}</Message>{sibling}</Event>");
             let masked = redact_split_xml_security_fields(&xml).expect("small XML");
-            assert!(!masked.contains("0x80070490"), "{masked}");
-            assert!(masked.contains(sibling), "{masked}");
+            assert!(!masked.contains("0x80070490"), "XML space {space}");
+            assert!(masked.contains(sibling), "XML space {space}");
             let event = adapt_event_entry(event_entry(&xml));
             let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
-            assert_eq!(codes, ["0x80070005"], "{xml}");
+            assert!(
+                codes == ["0x80070005"],
+                "unexpected codes for XML space {space}"
+            );
         }
     }
 }
@@ -1927,6 +2082,8 @@ fn truncated_credential_in_cdata_preserves_only_the_sibling_code() {
     for body in [
         r#"<Password value="0x80070490"/>"#,
         r#"<Pass]]><![CDATA[word value="0x80070490"/>"#,
+        "<Pass]]><!--provider--><![CDATA[word>0x80070490</Password>",
+        "<Pass]]><!--one--><!--two--><![CDATA[word>0x80070490</Password>",
         "CredentialData=0x80070490",
         "Creden]]><![CDATA[tialData=0x80070490",
         "Pass]]><![CDATA[word=0x80070490; Account Name: 0xDEADBEEF",
@@ -1945,8 +2102,11 @@ fn truncated_credential_in_cdata_preserves_only_the_sibling_code() {
             &[],
             &xml,
         );
-        let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
-        assert_eq!(codes, ["0x80070005"], "{body}");
+        assert!(event
+            .error_tokens
+            .iter()
+            .map(|t| t.raw.as_str())
+            .eq(["0x80070005"]));
     }
 }
 

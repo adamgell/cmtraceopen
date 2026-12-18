@@ -2106,6 +2106,21 @@ mod tests {
     }
 
     #[test]
+    fn error_code_links_do_not_infer_an_error_from_a_timestamp_year() {
+        let year = ["2026".to_string()];
+        let timestamp = "TimeCreated=2026-03-12T16:00:54Z";
+        assert!(!super::matches_error_code(timestamp, &year));
+        assert!(super::matches_error_code(
+            &format!("{timestamp} ErrorCode=2026"),
+            &year
+        ));
+        assert!(!super::matches_error_code(
+            "SystemTime: 2026-03-12T16:00:54.1234567+02:00",
+            &["1234567".to_string()]
+        ));
+    }
+
+    #[test]
     fn event_log_correlations_match_error_codes_only_as_whole_tokens() {
         for (code, label, messages) in [
             (

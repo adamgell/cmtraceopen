@@ -169,6 +169,59 @@ fn native_fallback_keeps_the_complete_upn_token_before_status() {
 }
 
 #[test]
+fn structured_security_identity_protects_the_whole_value_in_native_exports() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+    let upn = "fixture-user@example.invalid";
+    let shared = redact_text(&format!("UserName: {upn}"));
+    let token = shared.strip_prefix("UserName: ").unwrap();
+    assert!(token.starts_with("[upn:") && token.ends_with(']'));
+    for (name, value, expected) in [
+        (
+            "Account Name",
+            "fixture-account\r\n0x80070490",
+            "restricted",
+        ),
+        (
+            "Workstation Name",
+            "fixture-workstation\nFIXTUREDOMAIN",
+            "restricted",
+        ),
+        ("Source Network Address", "(none)", "(none)"),
+        ("Network Account Name", upn, token),
+    ] {
+        let mut event = record("");
+        event.event_data = serde_json::from_value(json!([
+            {"name": name, "value": value},
+            {"name": "ErrorCode", "value": "0x80070005"}
+        ]))
+        .unwrap();
+        event.mapped = serde_json::from_value(json!([
+            {"property": name, "text": value, "complete": true}
+        ]))
+        .unwrap();
+        event.message = build_event_data_summary(&event.event_data);
+        let json = export_records(&[event], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        let row = &rows[0];
+        assert!(row.event_data[0].value == expected, "{name} EventData mask");
+        assert!(row.mapped[0].text == expected, "{name} mapped mask");
+        assert!(
+            row.event_data[1].value == "0x80070005",
+            "lost sibling error"
+        );
+        assert!(
+            row.message == build_event_data_summary(&row.event_data)
+                && row.message.ends_with("; ErrorCode: 0x80070005"),
+            "{name} fallback projection"
+        );
+        assert!(
+            export_records(&rows, ExportFormat::Json).unwrap() == json,
+            "{name} changed on re-export"
+        );
+    }
+}
+
+#[test]
 fn nested_security_labels_are_masked_in_fields_and_fallback_descriptions() {
     let text = "Account Name: fixture-account\r\nWorkstation Name: fixture-workstation";
     let mut provider = record(text);
@@ -216,6 +269,38 @@ fn provider_xml_message_hides_split_accounts_in_exported_json() {
 }
 
 #[test]
+fn provider_messages_hide_embedded_credentials_and_preserve_siblings() {
+    for message in [
+        r#"<Event><Message><![CDATA[<Pass]]><!--provider--><![CDATA[word>0x80070490</Password>]]></Message><Data Name="ErrorCode">0x80070005</Data></Event>"#,
+        "<Event><Message>Account&#000000000032;Name: fixture-account\nPassword=\"fixture-a\\\" fixture-b 0x80070490\\\\\" /qn\nErrorCode=0x80070005</Message></Event>",
+    ] {
+        let event = record(message);
+        let json = export_records(&[event], ExportFormat::Json).unwrap();
+        assert!(!json.contains("0x80070490"));
+        assert!(!json.contains("fixture-b"));
+        assert!(json.contains("0x80070005"));
+    }
+}
+
+#[test]
+fn provider_message_masks_escaped_password_and_keeps_the_sibling_error() {
+    use cmtraceopen_parser::intune::apps::windows::common::split_leading_token;
+    let password = r#"Password="fixture-a\" fixture-b 0xDEADBEEF\\""#;
+    let tail = " /qn\r\nErrorCode=0x80070005";
+    let event = record(&format!("{password}{tail}"));
+    let json = export_records(&[event], ExportFormat::Json).unwrap();
+    let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+    let rest = rows[0]
+        .message
+        .strip_prefix("Password=")
+        .and_then(split_leading_token);
+    assert!(
+        rest.is_some_and(|(_, rest)| rest == tail),
+        "exported credential boundary"
+    );
+}
+
+#[test]
 fn provider_message_preserves_error_after_blank_device_id() {
     for line in ["\r\n", "\n"] {
         let event = record(&format!("DeviceId:{line}ErrorCode=0x80070005"));
@@ -255,15 +340,20 @@ fn xml_account_boundaries_hide_the_account_and_keep_the_adjacent_error_code() {
 fn cdata_credentials_stay_private_in_all_xml_exports() {
     let error = r#"<Data Name="ErrorCode">0x80070005</Data>"#;
     let mut leaks = Vec::new();
-    for body in [
+    for (case, body) in [
         r#"<Password value="0x80070490"/>"#,
         r#"<Pass]]><![CDATA[word value="0x80070490"/>"#,
+        "<Pass]]><!--provider--><![CDATA[word>0x80070490</Password>",
+        "<Pass]]><!--one--><!--two--><![CDATA[word>0x80070490</Password>",
         r#"<Pass]]><![CDATA[word value="0x80070490""#,
         "CredentialData=0x80070490",
         "Creden]]><![CDATA[tialData=0x80070490",
         "Pass]]><![CDATA[word=0x80070490; Account Name: 0xDEADBEEF",
         r#"Pass]]><![CDATA[word="A error: 0x80070490; Account Name: 0xDEADBEEF" tail"#,
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut event = record("MDM enrollment event received");
         event.raw_xml = format!(
             "<Event><Message><![CDATA[{body}]]></Message><EventData>{error}</EventData></Event>"
@@ -276,9 +366,12 @@ fn cdata_credentials_stay_private_in_all_xml_exports() {
             } else {
                 output
             };
-            assert!(xml.contains(error), "{format:?} lost sibling for {body}");
+            assert!(
+                xml.contains(error),
+                "{format:?} lost sibling for case {case}"
+            );
             if xml.contains("0x80070490") || xml.contains("0xDEADBEEF") {
-                leaks.push((body, format));
+                leaks.push((case, format));
             }
         }
     }
