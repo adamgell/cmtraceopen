@@ -123,7 +123,13 @@ pub enum IntuneStatus {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct EventOrigin {
     pub(super) record: Option<[u8; 32]>,
-    pub(super) completion: Option<[u8; 32]>,
+    pub(super) completion: Option<CompletionOrigin>,
+}
+
+/// A matched terminal row may lack the clock needed to recognize a rotated copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct CompletionOrigin {
+    pub(super) record: Option<[u8; 32]>,
 }
 
 /// A single Intune event extracted from log analysis.

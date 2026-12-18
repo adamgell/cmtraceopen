@@ -1620,7 +1620,9 @@ fn pair_events(events: &mut Vec<IntuneEvent>) {
             continue;
         }
 
-        events[start_index].origin.completion = events[index].origin.record;
+        events[start_index].origin.completion = Some(super::models::CompletionOrigin {
+            record: events[index].origin.record,
+        });
         events[start_index].end_time = events[index].start_time.clone();
         events[start_index].status = events[index].status;
         events[start_index].error_code = events[index]

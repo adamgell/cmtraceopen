@@ -69,7 +69,7 @@ fn deduplicate_events(events: Vec<IntuneEvent>) -> Vec<TimelineEvent> {
     let consumed: HashSet<_> = events
         .iter()
         .filter_map(|event| {
-            let terminal = event.origin.completion?;
+            let terminal = event.origin.completion?.record?;
             Some((
                 rotation_family(event),
                 terminal,
@@ -95,7 +95,12 @@ fn deduplicate_events(events: Vec<IntuneEvent>) -> Vec<TimelineEvent> {
                     }
                 }
             }
-            (event.start_time.is_none() && event.origin.record.is_none())
+            // A start row alone cannot prove two clockless outcomes are copies.
+            event
+                .origin
+                .completion
+                .is_some_and(|end| end.record.is_none())
+                || (event.start_time.is_none() && event.origin.record.is_none())
                 || seen.insert(ExactEventKey {
                     source_identity,
                     origin: event.origin,

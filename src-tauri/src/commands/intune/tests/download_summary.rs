@@ -35,6 +35,7 @@ fn fold_download_failure_reaches_summary() {
     let registry = GuidRegistry::new();
     for (success, failure, unresolved) in [
         ("00:30:00.000-240", "01:30:00.000", true),
+        ("00:30:00.000-240", "", true),
         ("02:30:00.000-300", "01:30:00.000-240", false),
     ] {
         let ok = record(
