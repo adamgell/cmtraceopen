@@ -129,6 +129,7 @@ const MIN_UNBOUNDED_LITERAL_BYTES: usize = 6;
 /// identities require token boundaries. Shorter values can be masked in explicit fields.
 const MIN_SCRUBBED_IDENTIFIER_BYTES: usize = 4;
 
+#[derive(Clone)]
 struct ClassifiedLiteral {
     kind: &'static str,
     canonical: String,
@@ -221,7 +222,8 @@ impl IdentityLiterals {
     fn insert(&mut self, literal: &str, kind: &'static str, requires_boundary: bool) {
         self.matcher.take();
         let canonical = canonical_identity(literal);
-        self.values
+        let entry = self
+            .values
             .entry(caseless_key(&canonical))
             .and_modify(|entry| entry.requires_boundary |= requires_boundary)
             .or_insert_with(|| ClassifiedLiteral {
@@ -230,6 +232,12 @@ impl IdentityLiterals {
                 token: identity_token(literal, kind),
                 requires_boundary,
             });
+        // Match the full braced spelling before a shorter literal can claim the opening brace.
+        if let Some(guid) = super::extended::unbraced_guid(&entry.canonical) {
+            let alias = caseless_key(&format!("{{{guid}}}"));
+            let classified = entry.clone();
+            self.values.insert(alias, classified);
+        }
     }
 
     /// The token this identity already reached, when it is one of the classified
@@ -344,7 +352,8 @@ impl IdentityLiterals {
 /// The fold is Unicode-aware (`to_lowercase`, not `to_ascii_lowercase`), because
 /// a non-ASCII letter has to fold the same way here as it does in the scrub.
 fn canonical_identity(value: &str) -> String {
-    value.trim().to_lowercase()
+    let value = value.trim();
+    super::extended::enrollment_guid_key(value).unwrap_or_else(|| value.to_lowercase())
 }
 
 /// The token an identity value reaches, wherever it is projected.
@@ -367,6 +376,83 @@ struct Projection {
 }
 
 impl Projection {
+    fn classify_enrollment_keys(&mut self, result: &DsregcmdAnalysisResult) {
+        let registry = result
+            .enrollment_evidence
+            .iter()
+            .flat_map(|evidence| &evidence.enrollments)
+            .filter_map(|entry| entry.guid.as_deref());
+        let tasks = result
+            .scheduled_task_evidence
+            .iter()
+            .flat_map(|evidence| &evidence.enterprise_mgmt_guids)
+            .map(String::as_str);
+        let keys: std::collections::HashSet<_> = registry
+            .chain(tasks)
+            .filter_map(super::extended::enrollment_guid_key)
+            .collect();
+        // Inspect all keys before inserting aliases so the matcher is built only once here.
+        let mut masked = Vec::new();
+        for key in keys {
+            let braced = format!("{{{key}}}");
+            if self.text(&key) != key || self.text(&braced) != braced {
+                masked.push(key);
+            }
+        }
+        for key in masked {
+            self.literals.push_identifier(&key, "sensitive");
+        }
+    }
+
+    fn scheduled_tasks(
+        &self,
+        result: &DsregcmdAnalysisResult,
+    ) -> (Option<DsregcmdScheduledTaskEvidence>, Vec<Vec<usize>>) {
+        use super::extended::enrollment_guid_key;
+        use std::collections::HashMap;
+
+        let mut masked = result.masked_task_matches.clone();
+        let Some(tasks) = result
+            .scheduled_task_evidence
+            .clone()
+            .and_then(DsregcmdScheduledTaskEvidence::validated)
+        else {
+            return (None, masked);
+        };
+        if tasks.enterprise_mgmt_guids.is_empty() {
+            return (Some(tasks), masked);
+        }
+
+        // Keep the original key for matching whenever projection masks any part of it.
+        let mut slots = HashMap::new();
+        let mut visible = Vec::new();
+        for guid in tasks.enterprise_mgmt_guids {
+            let Some(key) = enrollment_guid_key(&guid) else {
+                continue;
+            };
+            if self.literals.token_for(&key).is_none() {
+                visible.push(guid);
+            } else {
+                slots.insert(key, masked.len());
+                masked.push(Vec::new());
+            }
+        }
+        if let Some(registry) = &result.enrollment_evidence {
+            for (index, entry) in registry.enrollments.iter().enumerate() {
+                let Some(key) = entry.guid.as_deref().and_then(enrollment_guid_key) else {
+                    continue;
+                };
+                if let Some(&slot) = slots.get(&key) {
+                    masked[slot].push(index);
+                }
+            }
+        }
+        let evidence = (!visible.is_empty()).then_some(DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: visible,
+        });
+        (evidence, masked)
+    }
+
     /// A free-text field: the shared grammar first, then this lane's literal
     /// scrub.
     fn text(&self, value: &str) -> String {
@@ -423,7 +509,9 @@ fn project_analysis(
     result: &DsregcmdAnalysisResult,
     literals: IdentityLiterals,
 ) -> DsregcmdAnalysisResult {
-    let projection = Projection { literals };
+    let mut projection = Projection { literals };
+    projection.classify_enrollment_keys(result);
+    let (scheduled_task_evidence, masked_task_matches) = projection.scheduled_tasks(result);
 
     DsregcmdAnalysisResult {
         facts: projection.facts(&result.facts),
@@ -446,10 +534,8 @@ fn project_analysis(
             .active_evidence
             .as_ref()
             .map(|active| projection.active_evidence(active)),
-        scheduled_task_evidence: result
-            .scheduled_task_evidence
-            .as_ref()
-            .map(|scheduled| projection.scheduled_task_evidence(scheduled)),
+        scheduled_task_evidence,
+        masked_task_matches,
         event_log_analysis: result
             .event_log_analysis
             .as_ref()
@@ -657,6 +743,8 @@ impl Projection {
             capture_confidence: derived.capture_confidence,
             capture_confidence_reason: self.text(&derived.capture_confidence_reason),
             mdm_enrolled: derived.mdm_enrolled,
+            confirmed_enrollment_count: derived.confirmed_enrollment_count,
+            mdm_urls_present: derived.mdm_urls_present,
             missing_mdm: derived.missing_mdm,
             compliance_url_present: derived.compliance_url_present,
             missing_compliance_url: derived.missing_compliance_url,
@@ -803,19 +891,6 @@ impl Projection {
             keywords: self.texts(&scp.keywords),
             domain_controller: self.identity(&scp.domain_controller, KIND_HOST),
             error: self.text_opt(&scp.error),
-        }
-    }
-
-    fn scheduled_task_evidence(
-        &self,
-        scheduled: &DsregcmdScheduledTaskEvidence,
-    ) -> DsregcmdScheduledTaskEvidence {
-        DsregcmdScheduledTaskEvidence {
-            // EnterpriseMgmt task GUIDs are schedule identifiers; the shared
-            // grammar documents GUIDs as correlation keys rather than
-            // organization identifiers, and the event-log diagnostics match
-            // enrollment records to them by value.
-            enterprise_mgmt_guids: scheduled.enterprise_mgmt_guids.clone(),
         }
     }
 
