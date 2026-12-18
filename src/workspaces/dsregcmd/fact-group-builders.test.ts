@@ -142,6 +142,50 @@ describe("enrollment and task GUID cross-reference", () => {
     expect(row?.tone ?? "neutral").toBe("neutral");
   });
 
+  it("links hidden tasks only to the registry entries identified by the analyzer", () => {
+    const masked = {
+      ...result,
+      scheduledTaskEvidence: null,
+      maskedTaskMatches: [[1], []],
+      enrollmentEvidence: {
+        enrollmentCount: 2,
+        enrollments: [1, 2].map(() => buildEnrollmentEntry({ guid: "[redacted]" })),
+      },
+    };
+    const [tasks] = buildEnterpriseMgmtTasksGroup(masked);
+    expect(tasks?.rows).toMatchObject([
+      { label: "Task GUID Count", value: "2" },
+      { label: "Task 1 (GUID hidden)", value: "Registry match — entry 2" },
+      { label: "Task 2 (GUID hidden)", value: "No matching enrollment registry entry" },
+    ]);
+    const [registry] = buildEnrollmentStatusGroup(masked);
+    expect(registry.rows[2].value).not.toContain("task-matched");
+    expect(registry.rows[3].value).toContain("task-matched");
+  });
+
+  it("counts visible and hidden tasks and keeps both registry links", () => {
+    const mixed = {
+      ...result,
+      maskedTaskMatches: [[1]],
+      enrollmentEvidence: {
+        enrollmentCount: 2,
+        enrollments: [
+          ...result.enrollmentEvidence!.enrollments,
+          buildEnrollmentEntry({ guid: "[redacted]" }),
+        ],
+      },
+    };
+    const [tasks] = buildEnterpriseMgmtTasksGroup(mixed);
+    expect(tasks.rows).toMatchObject([
+      { label: "Task GUID Count", value: "2" },
+      { label: bracedTaskGuid, value: expect.stringContaining("user@contoso.test") },
+      { label: "Task 2 (GUID hidden)", value: "Registry match — entry 2" },
+    ]);
+    const [registry] = buildEnrollmentStatusGroup(mixed);
+    expect(registry.rows[2].value).toContain("task-matched");
+    expect(registry.rows[3].value).toContain("task-matched");
+  });
+
   it("does not match a different GUID", () => {
     const other = buildAnalysisResult({
       ...result,

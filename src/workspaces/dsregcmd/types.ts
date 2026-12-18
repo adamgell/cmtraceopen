@@ -298,6 +298,8 @@ export interface DsregcmdAnalysisResult {
   enrollmentEvidence: DsregcmdEnrollmentEvidence | null;
   activeEvidence: DsregcmdActiveEvidence | null;
   scheduledTaskEvidence: DsregcmdScheduledTaskEvidence | null;
+  /** One list of zero-based registry row indices per hidden task. */
+  maskedTaskMatches?: number[][];
   eventLogAnalysis: import("../../types/event-log").EventLogAnalysis | null;
 }
 

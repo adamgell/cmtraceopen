@@ -274,6 +274,10 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                     .split('-')
                     .map(|group| group.chars().count())
                     .eq([8, 4, 4, 4, 12])
+                || segment
+                    .split(|ch: char| !ch.is_ascii_hexdigit())
+                    .map(str::len)
+                    .eq([8, 4, 4, 4, 12])
                 || (segment.contains('-')
                     && segment.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()))
             {
@@ -291,7 +295,7 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
 
     // Preserve repeated values before the generic snapshot parser overwrites them.
     let mut values_by_guid = HashMap::<String, EnrollmentValues>::new();
-    for (key_path, name, value) in reg_named_values(&content) {
+    for (key_path, raw_name, value) in reg_named_values(&content) {
         let Some((first_level_key, _, guid)) = enrollment_key_of(key_path) else {
             continue;
         };
@@ -299,8 +303,11 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             continue;
         }
         let fields = values_by_guid.entry(guid.to_ascii_lowercase()).or_default();
+        let name = raw_name.trim_matches('"');
         if name.eq_ignore_ascii_case("EnrollmentState") {
+            // A malformed name casts an unknown vote even alongside a valid duplicate.
             let state = value
+                .filter(|_| raw_name.eq_ignore_ascii_case("\"EnrollmentState\""))
                 .and_then(parse_registry_value)
                 .as_ref()
                 .and_then(registry_dword);
@@ -704,7 +711,7 @@ fn parse_reg_snapshot(content: &str) -> RegistryKeyMap {
             registry
                 .entry(key_path.to_string())
                 .or_insert_with(HashMap::new)
-                .insert(name.to_ascii_lowercase(), value);
+                .insert(name.trim_matches('"').to_ascii_lowercase(), value);
         }
     }
 
@@ -726,14 +733,19 @@ fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, Option<&
         let (name, value) = line
             .split_once('=')
             .map_or((line, None), |(name, value)| (name, Some(value.trim())));
-        let name = name.trim().trim_matches('"');
-        (!name.is_empty() && name != "@").then_some((key, name, value))
+        let raw_name = name.trim();
+        let name = raw_name.trim_matches('"');
+        (!name.is_empty() && name != "@").then_some((key, raw_name, value))
     })
 }
 
 fn parse_registry_value(value: &str) -> Option<RegistryValue> {
     if let Some(raw_value) = value.strip_prefix("dword:") {
-        let parsed = u32::from_str_radix(raw_value.trim(), 16).ok()?;
+        let digits = raw_value.trim();
+        if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let parsed = u32::from_str_radix(digits, 16).ok()?;
         return Some(RegistryValue::Dword(parsed));
     }
 

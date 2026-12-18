@@ -43,6 +43,7 @@ pub(crate) fn analyze_facts(
         enrollment_evidence: None,
         active_evidence: None,
         scheduled_task_evidence: None,
+        masked_task_matches: Vec::new(),
         event_log_analysis: None,
     }
 }

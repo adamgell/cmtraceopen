@@ -256,7 +256,8 @@ impl IdentityLiterals {
 /// The fold is Unicode-aware (`to_lowercase`, not `to_ascii_lowercase`), because
 /// a non-ASCII letter has to fold the same way here as it does in the scrub.
 fn canonical_identity(value: &str) -> String {
-    value.trim().to_lowercase()
+    let value = value.trim();
+    super::extended::enrollment_guid_key(value).unwrap_or_else(|| value.to_lowercase())
 }
 
 /// The token an identity value reaches, wherever it is projected.
@@ -282,6 +283,57 @@ struct Projection {
 }
 
 impl Projection {
+    fn scheduled_tasks(
+        &self,
+        result: &DsregcmdAnalysisResult,
+    ) -> (Option<DsregcmdScheduledTaskEvidence>, Vec<Vec<usize>>) {
+        use super::extended::enrollment_guid_key;
+        use std::collections::HashMap;
+
+        let mut masked = result.masked_task_matches.clone();
+        let Some(tasks) = result
+            .scheduled_task_evidence
+            .clone()
+            .and_then(DsregcmdScheduledTaskEvidence::validated)
+        else {
+            return (None, masked);
+        };
+        if tasks.enterprise_mgmt_guids.is_empty() {
+            return (Some(tasks), masked);
+        }
+
+        // Keep the original key for matching whenever projection masks any part of it.
+        let mut slots = HashMap::new();
+        let mut visible = Vec::new();
+        for guid in tasks.enterprise_mgmt_guids {
+            let Some(key) = enrollment_guid_key(&guid) else {
+                continue;
+            };
+            // The registry and task may use different spellings of the same key.
+            let braced = format!("{{{key}}}");
+            if self.text(&key) == key && self.text(&braced) == braced {
+                visible.push(guid);
+            } else {
+                slots.insert(key, masked.len());
+                masked.push(Vec::new());
+            }
+        }
+        if let Some(registry) = &result.enrollment_evidence {
+            for (index, entry) in registry.enrollments.iter().enumerate() {
+                let Some(key) = entry.guid.as_deref().and_then(enrollment_guid_key) else {
+                    continue;
+                };
+                if let Some(&slot) = slots.get(&key) {
+                    masked[slot].push(index);
+                }
+            }
+        }
+        let evidence = (!visible.is_empty()).then_some(DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: visible,
+        });
+        (evidence, masked)
+    }
+
     /// A free-text field: the shared grammar first, then this lane's literal
     /// scrub.
     fn text(&self, value: &str) -> String {
@@ -319,6 +371,7 @@ pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisRes
     let projection = Projection {
         literals: collect_identity_literals(result),
     };
+    let (scheduled_task_evidence, masked_task_matches) = projection.scheduled_tasks(result);
 
     DsregcmdAnalysisResult {
         facts: projection.facts(&result.facts),
@@ -341,15 +394,8 @@ pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisRes
             .active_evidence
             .as_ref()
             .map(|active| projection.active_evidence(active)),
-        scheduled_task_evidence: result
-            .scheduled_task_evidence
-            .as_ref()
-            .and_then(|scheduled| {
-                DsregcmdScheduledTaskEvidence {
-                    enterprise_mgmt_guids: scheduled.enterprise_mgmt_guids.clone(),
-                }
-                .validated()
-            }),
+        scheduled_task_evidence,
+        masked_task_matches,
         event_log_analysis: result
             .event_log_analysis
             .as_ref()

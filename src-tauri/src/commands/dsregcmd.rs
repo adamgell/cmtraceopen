@@ -2308,10 +2308,9 @@ mod tests {
              was held: {observed:?}"
         );
         assert!(result.active_evidence.is_some(), "expected active evidence");
-        assert!(
-            result.scheduled_task_evidence.is_some(),
-            "expected scheduled task evidence"
-        );
+        assert!(result.scheduled_task_evidence.is_none());
+        assert_eq!(result.masked_task_matches(), &[vec![0]]);
+        assert_eq!(result.derived.confirmed_enrollment_count, Some(1));
         assert!(
             result.event_log_analysis.is_some(),
             "expected event log analysis"

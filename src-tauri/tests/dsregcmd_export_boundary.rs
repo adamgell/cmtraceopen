@@ -182,12 +182,33 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
         }
         assert!(load_dsregcmd_source(Folder, nested.to_str().unwrap().to_owned()).is_err());
     }
+    let entry = r#"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\{11111111-2222-3333-4444-555555555555}]
+"EnrollmentState"=dword:00000001
+"#;
+    let matching_tasks = r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"]}"#;
+    let signed = entry.replace("00000001", "+0000001");
+    for body in [
+        signed.clone(),
+        format!("{entry}{signed}"),
+        format!("{signed}{entry}"),
+    ] {
+        std::fs::write(&export, format!("{root}\r\n{body}")).unwrap();
+        let result = analyze(matching_tasks);
+        let evidence = result.enrollment_evidence.unwrap();
+        assert_eq!(evidence.enrollment_count, 1, "{body}");
+        assert_eq!(evidence.enrollments[0].enrollment_state, None, "{body}");
+        assert_eq!(result.derived.mdm_enrolled, None, "{body}");
+        assert_eq!(result.derived.confirmed_enrollment_count, Some(0), "{body}");
+    }
+
     for child in [
         "aAaAaAaG-1111-2222-3333-bBbBbBbBbBbB",
         "aAaAaAa\u{FF27}-1111-2222-3333-bBbBbBbBbBbB",
+        "aAaAaAaA\u{FF0D}1111-2222-3333-bBbBbBbBbBbB",
     ] {
         std::fs::write(&export, format!("{root}\r\n[{ENROLLMENTS}\\{child}]\r\n")).unwrap();
         let malformed = analyze(r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#);
+        assert!(malformed.enrollment_evidence.is_none(), "{child}");
         assert_eq!(malformed.derived.mdm_enrolled, None);
         assert_eq!(malformed.derived.confirmed_enrollment_count, None);
         assert!(!malformed
@@ -196,11 +217,8 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
             .any(|d| d.id == "enrollment-missing-on-joined"));
     }
 
-    let entry = r#"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Enrollments\{11111111-2222-3333-4444-555555555555}]
-"EnrollmentState"=dword:00000001
-"#;
     std::fs::write(export, format!("{root}\r\n{entry}")).unwrap();
-    let matched = analyze(r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"]}"#);
+    let matched = analyze(matching_tasks);
     assert_eq!(matched.derived.mdm_enrolled, Some(true));
     assert_eq!(matched.derived.confirmed_enrollment_count, Some(1));
     for artifact in [
@@ -243,12 +261,53 @@ fn enrollment_export_rejects_malformed_guid_headers_without_losing_empty_root() 
         DEVICE_ID[..DEVICE_ID.len() - 1].to_string(),
         "aAaAaAaG-1111-2222-3333-bBbBbBbBbBbB".to_string(),
         "aAaAaAa\u{FF27}-1111-2222-3333-bBbBbBbBbBbB".to_string(),
+        DEVICE_ID.replacen('-', "\u{FF0D}", 1),
         "{1234}".to_string(),
     ] {
         let key = format!(r"[{ENROLLMENTS}\{child}]");
         assert_eq!(enrollment_export(&key), None, "{key}");
         let mixed = format!("[{ENROLLMENTS}\\{DEVICE_ID}]\r\n{key}");
         assert_eq!(enrollment_export(&mixed), None, "{mixed}");
+    }
+}
+
+#[test]
+fn registry_snapshot_keeps_a_value_whose_name_ends_in_an_escaped_quote() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.reg");
+    let body = r#"[HKEY_LOCAL_MACHINE\SOFTWARE\Test]
+"TenantName\""="Contoso"
+"#;
+    std::fs::write(&path, body).unwrap();
+    let summary = app_lib::dsregcmd::registry::inspect_registry_snapshot_file(&path).unwrap();
+    assert_eq!(summary.value_count, 1);
+    assert_eq!(summary.keys[0].values[0].value, "Contoso");
+}
+
+#[test]
+fn enrollment_export_malformed_state_names_leave_the_state_unknown() {
+    let bare = format!("[{ENROLLMENTS}\\{DEVICE_ID}]\r\n\"EnrollmentState\"=dword:00000001\r\n");
+    let braced = bare.replace(DEVICE_ID, &format!("{{{DEVICE_ID}}}"));
+    for (valid, other) in [(&bare, &braced), (&braced, &bare)] {
+        let control = enrollment_export(valid).unwrap();
+        assert_eq!(control.enrollments[0].enrollment_state, Some(1));
+        for name in [
+            "\"EnrollmentState",
+            "EnrollmentState\"",
+            "\"\"EnrollmentState\"\"",
+            "EnrollmentState",
+        ] {
+            let malformed = other.replace("\"EnrollmentState\"", name);
+            for body in [
+                format!("{valid}{malformed}"),
+                format!("{malformed}{valid}"),
+                malformed,
+            ] {
+                let evidence = enrollment_export(&body).unwrap();
+                assert_eq!(evidence.enrollment_count, 1, "{body}");
+                assert_eq!(evidence.enrollments[0].enrollment_state, None, "{body}");
+            }
+        }
     }
 }
 

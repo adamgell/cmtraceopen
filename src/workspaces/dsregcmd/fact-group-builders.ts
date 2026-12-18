@@ -776,9 +776,12 @@ export function buildEnrollmentStatusGroup(
               enrollmentGuidKey,
             ),
           );
+          const maskedEntryIndices = new Set(result.maskedTaskMatches?.flat());
           return result.enrollmentEvidence!.enrollments.map((e, i) => {
             const guidKey = enrollmentGuidKey(e.guid);
-            const hasTaskMatch = guidKey !== null && taskGuidSet.has(guidKey);
+            const hasTaskMatch =
+              maskedEntryIndices.has(i) ||
+              (guidKey !== null && taskGuidSet.has(guidKey));
             return {
               label: `Registry entry ${i + 1}`,
               value: [
@@ -807,9 +810,15 @@ export function buildEnrollmentStatusGroup(
 export function buildEnterpriseMgmtTasksGroup(
   result: DsregcmdAnalysisResult,
 ): FactGroup[] {
-  if (!result.scheduledTaskEvidence?.enterpriseMgmtGuids?.length) {
+  const visibleGuids = result.scheduledTaskEvidence?.enterpriseMgmtGuids ?? [];
+  const maskedMatches = result.maskedTaskMatches ?? [];
+  const taskCount = visibleGuids.length + maskedMatches.length;
+  if (taskCount === 0) {
     return [];
   }
+  const unmatchedValue = result.enrollmentEvidence
+    ? "No matching enrollment registry entry"
+    : "Registry evidence unavailable";
   const enrollments = result.enrollmentEvidence?.enrollments ?? [];
   const enrollmentByGuid = new Map<
     string,
@@ -830,26 +839,32 @@ export function buildEnterpriseMgmtTasksGroup(
       rows: withNotReportedMetadata([
         {
           label: "Task GUID Count",
-          value: String(
-            result.scheduledTaskEvidence.enterpriseMgmtGuids.length,
-          ),
+          value: String(taskCount),
         },
-        ...result.scheduledTaskEvidence.enterpriseMgmtGuids.map(
-          (guid) => {
-            const guidKey = enrollmentGuidKey(guid);
-            const matchingEnrollment =
-              guidKey === null ? undefined : enrollmentByGuid.get(guidKey);
-            return {
-              label: guid,
-              value: matchingEnrollment
-                ? `Registry match — ${matchingEnrollment.upn ?? "(no UPN)"} — state=${matchingEnrollment.enrollmentState}`
-                : result.enrollmentEvidence
-                  ? "No matching enrollment registry entry"
-                  : "Registry evidence unavailable",
-              tone: "neutral" as const,
-            };
-          },
-        ),
+        ...visibleGuids.map((guid) => {
+          const guidKey = enrollmentGuidKey(guid);
+          const matchingEnrollment =
+            guidKey === null ? undefined : enrollmentByGuid.get(guidKey);
+          return {
+            label: guid,
+            value: matchingEnrollment
+              ? `Registry match — ${matchingEnrollment.upn ?? "(no UPN)"} — state=${matchingEnrollment.enrollmentState}`
+              : unmatchedValue,
+            tone: "neutral" as const,
+          };
+        }),
+        ...maskedMatches.map((matches, i) => {
+          const entries = matches
+            .filter((index) => Number.isInteger(index) && enrollments[index] != null)
+            .map((index) => `entry ${index + 1}`);
+          return {
+            label: `Task ${visibleGuids.length + i + 1} (GUID hidden)`,
+            value: entries.length
+              ? `Registry match — ${entries.join(", ")}`
+              : matches.length ? "Registry evidence unavailable" : unmatchedValue,
+            tone: "neutral" as const,
+          };
+        }),
       ]),
     },
   ];

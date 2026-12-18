@@ -473,8 +473,19 @@ pub struct DsregcmdAnalysisResult {
     pub active_evidence: Option<DsregcmdActiveEvidence>,
     #[serde(default)]
     pub scheduled_task_evidence: Option<DsregcmdScheduledTaskEvidence>,
+    /// Zero-based registry row indices for each task whose GUID must be hidden.
+    /// An empty inner list means the task did not match any registry entry.
+    #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    pub(super) masked_task_matches: Vec<Vec<usize>>,
     #[serde(default)]
     pub event_log_analysis: Option<EventLogAnalysis>,
+}
+
+impl DsregcmdAnalysisResult {
+    /// Zero-based registry row indices for each masked task in capture order.
+    pub fn masked_task_matches(&self) -> &[Vec<usize>] {
+        &self.masked_task_matches
+    }
 }
 
 /// Evidence a native collector read from a `dsregcmd` capture bundle.

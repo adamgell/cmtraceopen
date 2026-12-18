@@ -71,6 +71,11 @@ fn confirmed_enrollment_guids(result: &DsregcmdAnalysisResult) -> Option<HashSet
 
 /// Derive the positive count and the MDM verdict from the captured evidence.
 pub fn apply_enrollment_cross_reference(result: &mut DsregcmdAnalysisResult) {
+    // A projected list no longer contains all task keys. Keep the verdict
+    // derived from the complete set before masking.
+    if !result.masked_task_matches.is_empty() {
+        return;
+    }
     let confirmed_count = confirmed_enrollment_guids(result)
         .map(|guids| u32::try_from(guids.len()).unwrap_or(u32::MAX));
     let registry_empty = result
