@@ -20,11 +20,9 @@ use std::time::Duration;
 use super::comparison_projection::{ComparisonProjection, QueryBatch};
 #[cfg(any(target_os = "windows", test))]
 use super::event_node::{extract_event_data, extract_system_fields, parse_event_xml};
+use super::models::{ChannelEnabledState, EvtxChannelInfo, EvtxCoverageGap, EvtxRecord};
 #[cfg(target_os = "windows")]
-use super::models::{
-    ChannelEnabledState, ChannelSourceType, EvtxClearResult, EvtxClearStatus, EvtxTailStatus,
-};
-use super::models::{EvtxChannelInfo, EvtxCoverageGap, EvtxRecord};
+use super::models::{ChannelSourceType, EvtxClearResult, EvtxClearStatus, EvtxTailStatus};
 // Only the Windows-only provider-message recovery path and its tests name this type, so it is
 // imported under the same gate: importing it unconditionally warns on macOS and Linux builds.
 #[cfg(any(target_os = "windows", test))]
@@ -111,6 +109,20 @@ pub struct ChannelScan {
 }
 
 impl ChannelScan {
+    #[cfg(any(target_os = "windows", test))]
+    fn with_configuration(
+        self,
+        stop_requested: bool,
+        probe: impl FnOnce() -> ChannelEnabledState,
+    ) -> (ChannelEnabledState, Self) {
+        let state = if self.cancelled || stop_requested {
+            ChannelEnabledState::Unknown
+        } else {
+            probe()
+        };
+        (state, self)
+    }
+
     /// Mark the start of a comparison as unverified unless the retained log reaches it.
     /// A younger log alone cannot distinguish inactivity from discarded history.
     pub fn note_comparison_retention(&mut self, channel: &str, from: &str, oldest: Option<&str>) {
@@ -1005,8 +1017,8 @@ pub(super) fn query_channel_streamed(
     comparison_projection: Option<&ComparisonProjection>,
     on_progress: impl Fn(usize, Option<usize>),
     on_batch: impl FnMut(&mut QueryBatch) -> Result<(), String>,
-) -> Result<ChannelScan, String> {
-    query_channel_inner(
+) -> Result<(ChannelEnabledState, ChannelScan), String> {
+    let scan = query_channel_inner(
         channel,
         filter,
         maps,
@@ -1018,6 +1030,11 @@ pub(super) fn query_channel_streamed(
         comparison_projection,
         on_progress,
         on_batch,
+    )?;
+    Ok(
+        scan.with_configuration(is_cancelled.load(Ordering::Relaxed), || {
+            channel_enabled_state(None, channel)
+        }),
     )
 }
 
@@ -1035,10 +1052,10 @@ pub(super) fn query_remote_channel_streamed(
     comparison_projection: Option<&ComparisonProjection>,
     on_progress: impl Fn(usize, Option<usize>),
     on_batch: impl FnMut(&mut QueryBatch) -> Result<(), String>,
-) -> Result<ChannelScan, String> {
+) -> Result<(ChannelEnabledState, ChannelScan), String> {
     let (session, machine) = open_remote_session(machine)?;
     let source_label = format!("Remote: {machine}");
-    query_channel_inner(
+    let scan = query_channel_inner(
         channel,
         filter,
         maps,
@@ -1050,6 +1067,11 @@ pub(super) fn query_remote_channel_streamed(
         comparison_projection,
         on_progress,
         on_batch,
+    )?;
+    Ok(
+        scan.with_configuration(is_cancelled.load(Ordering::Relaxed), || {
+            channel_enabled_state(Some(session.raw()), channel)
+        }),
     )
 }
 
@@ -2384,7 +2406,7 @@ pub fn query_channel_streamed(
     _max_events: Option<u64>,
     _on_progress: impl Fn(usize, Option<usize>),
     _on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
-) -> Result<ChannelScan, String> {
+) -> Result<(ChannelEnabledState, ChannelScan), String> {
     Err("Live event log queries are only available on Windows.".to_string())
 }
 
@@ -2399,7 +2421,7 @@ pub fn query_remote_channel_streamed(
     _max_events: Option<u64>,
     _on_progress: impl Fn(usize, Option<usize>),
     _on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
-) -> Result<ChannelScan, String> {
+) -> Result<(ChannelEnabledState, ChannelScan), String> {
     Err("Remote event log queries are only available on Windows.".to_string())
 }
 // ── Win32 helpers (Windows only) ────────────────────────────────────────────
@@ -3339,6 +3361,16 @@ mod portable_tests {
                 .any(|gap| gap.contains("Security") && gap.contains("Windows error 5")),
             "tolerated access-denied query status must stay visible as coverage"
         );
+        let (state, scan) = scan.with_configuration(false, || ChannelEnabledState::Unknown);
+        assert_eq!(state, ChannelEnabledState::Unknown);
+        let (state, scan) = scan.with_configuration(false, || ChannelEnabledState::Disabled);
+        assert_eq!(state, ChannelEnabledState::Disabled);
+        let (state, mut scan) = scan.with_configuration(true, || panic!("probe after Stop"));
+        assert_eq!(state, ChannelEnabledState::Unknown);
+        scan.cancelled = true;
+        let (state, scan) = scan.with_configuration(false, || panic!("probe after cancellation"));
+        assert_eq!(state, ChannelEnabledState::Unknown);
+        assert!(scan.gaps.iter().any(|gap| gap.contains("Windows error 5")));
     }
 
     #[test]
@@ -4067,7 +4099,7 @@ mod live_service_tests {
             "remote channels must retain normalized machine provenance"
         );
         let mut received = Vec::new();
-        let scan = query_remote_channel_streamed(
+        let (_, scan) = query_remote_channel_streamed(
             &machine,
             CHANNEL,
             &EventQueryFilter::default(),
@@ -4118,7 +4150,7 @@ mod live_service_tests {
         let normalized = normalize_remote_machine_name(&machine).expect("valid remote machine");
         for _attempt in 0..3 {
             let mut received = Vec::new();
-            let scan = query_remote_channel_streamed(
+            let (_, scan) = query_remote_channel_streamed(
                 &machine,
                 CHANNEL,
                 &EventQueryFilter::default(),

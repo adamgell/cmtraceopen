@@ -2049,6 +2049,19 @@ describe("the anchor of a live comparison", () => {
       expect(current.outsideWindowRecords).toBe(0);
     });
 
+    it("keeps an untimed tail row out of current-period coverage", async () => {
+      installTailBridge();
+      await useEvtxStore.getState().startLiveTail();
+      const untimed = record("System", { timestampEpoch: 0 });
+      tailBatch("System", [untimed]);
+      await runAndSettle(ANCHOR);
+      expect(useEvtxStore.getState().records).toContain(untimed);
+      expect(settled()).toMatchObject({
+        status: "complete",
+        result: { channelsWithGaps: [], gaps: [], notes: [tailNote()] },
+      });
+    });
+
     it("does not count a tail event stamped before the anchor, as a late-delivered event is", async () => {
       // A subscription can deliver an event after the load has read the channel while its own
       // timestamp lies inside the period. The tail appends it; it must not be counted.
@@ -2466,6 +2479,31 @@ describe("the current period's own gaps", () => {
     kind: "record" as const,
     reason: "40 events could not be rendered and are missing from this view",
   };
+
+  it("marks only the current channel with a visible untimed row as partial", async () => {
+    await resetStore({ records: [record("System", { timestampEpoch: 0 })] });
+    const outcome = await compareAndSettle();
+    expect(outcome.status).toBe("partial");
+    if (outcome.status !== "partial") return;
+    expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+    expect(outcome.result.gaps).toEqual([expect.stringMatching(/^Current period:/)]);
+    expect(outcome.result.counts.channels.get("System")).toBe(0);
+    const { records, selectedChannels, filterLevels, filterEventIds, filterSearch, quickFilter } = useEvtxStore.getState();
+    const current = countCurrentPeriod(records, outcome.result, {
+      selectedChannels, filterLevels, filterEventIds, filterSearch, quickFilter,
+    });
+    expect(current.unplacedRecords).toBe(1);
+    expect(current.counts.channels.has("System")).toBe(false);
+    expect(current.counts.channels.get("Application")).toBe(0);
+  });
+
+  it("ignores an untimed current row hidden by the event ID filter", async () => {
+    await resetStore({ records: [record("System", { timestampEpoch: 0, eventId: 1 })], filterEventIds: "2" });
+    expect(await compareAndSettle()).toMatchObject({
+      status: "complete",
+      result: { channelsWithGaps: [], gaps: [] },
+    });
+  });
 
   it("makes the comparison partial, with the gap stated, for a loaded channel that is missing events", async () => {
     await resetStore({ coverageDetails: [renderGap] });

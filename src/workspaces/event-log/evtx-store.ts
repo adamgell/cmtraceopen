@@ -38,6 +38,7 @@ export { selectVisibleRecords } from "./evtx-filter";
 import {
   DEFAULT_QUICK_FILTER,
   parseEventIdSelectors,
+  selectVisibleRecords,
   type EvtxBeforeLoadCriteria,
   type EvtxEventIdSelector,
   type EvtxGroupField,
@@ -61,6 +62,7 @@ import {
   computePriorWindow,
   isComparisonRequestId,
   isTailAppended,
+  isUnplaced,
   markTailAppended,
   messageTextCriterionActive,
   observeComparisonBatch,
@@ -3507,9 +3509,20 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
   // compared channel already holds the tail's rows, which a later load keeps for the channels it
   // does not read, or is being tailed now, so the rows that are about to arrive are announced too.
   const comparedChannels = new Set(channels);
-  const tailTouchesCompared =
-    state.records.some((record) => comparedChannels.has(record.channel) && isTailAppended(record)) ||
-    (state.tailRequestId !== null && channels.some((channel) => state.tailChannels.has(channel)));
+  let tailTouchesCompared = state.tailRequestId !== null &&
+    channels.some((channel) => state.tailChannels.has(channel));
+  const unplaced: EvtxRecord[] = [];
+  for (const record of state.records) {
+    if (!comparedChannels.has(record.channel)) continue;
+    if (isTailAppended(record)) tailTouchesCompared = true;
+    else if (isUnplaced(record)) unplaced.push(record);
+  }
+  if (unplaced.length > 0) {
+    for (const { channel } of selectVisibleRecords({ ...visibility, records: unplaced })) {
+      currentPeriodHoleChannels.add(channel);
+      reportedGaps.add(`${channel}: a visible event has no usable timestamp or level and could not be counted.`);
+    }
+  }
   const notes = tailTouchesCompared
     ? ["Events the live tail appends to the compared channels are not counted in the current period."]
     : [];

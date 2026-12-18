@@ -281,7 +281,6 @@ fn query_source_channel(
             on_batch,
         ),
     }
-    .map(|scan| (ChannelEnabledState::Enabled, scan))
 }
 #[allow(clippy::too_many_arguments)]
 async fn query_channels_impl(

@@ -186,8 +186,13 @@ export interface ComparisonAggregator {
   finish(): ComparisonTally;
 }
 
-function emptyLevels(): Record<EvtxLevel, number> {
-  return { Critical: 0, Error: 0, Warning: 0, Information: 0, Verbose: 0 };
+const ZERO_LEVELS: Readonly<Record<EvtxLevel, number>> = {
+  Critical: 0, Error: 0, Warning: 0, Information: 0, Verbose: 0,
+};
+
+export function isUnplaced(candidate: EvtxFilterRecord): boolean {
+  return !hasUsableTimestamp(candidate.timestampEpoch) ||
+    !Object.prototype.hasOwnProperty.call(ZERO_LEVELS, candidate.level);
 }
 
 /**
@@ -207,17 +212,14 @@ export function createAggregator(
   const unplacedChannels = new Set<string>();
   let outsideWindowRecords = 0;
   const outsideWindowChannels = new Set<string>();
-  const levels = emptyLevels();
+  const levels = { ...ZERO_LEVELS };
   const channels = new Map<string, number>();
   const distinctEvents = new Set<string>();
 
   return {
     add(records) {
       for (const candidate of selectVisibleRecords({ ...visibility, records })) {
-        if (
-          !hasUsableTimestamp(candidate.timestampEpoch) ||
-          !Object.prototype.hasOwnProperty.call(levels, candidate.level)
-        ) {
+        if (isUnplaced(candidate)) {
           unplacedRecords++;
           unplacedChannels.add(candidate.channel);
         } else if (candidate.timestampEpoch < period.fromMs || candidate.timestampEpoch > period.toMs) {
