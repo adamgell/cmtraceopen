@@ -231,21 +231,8 @@ export function EventLogWorkspace() {
   const quickFilter = useEvtxStore((s) => s.quickFilter);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
-  const nowEpoch = useMemo(
-    () => Date.now(),
-    [
-      records,
-      selectedChannels,
-      filterLevels,
-      filterEventIds,
-      filterSearch,
-      quickFilter,
-      columnOrder,
-      timeZoneMode,
-      timeWindow,
-      isLoading,
-    ],
-  );
+  // Inspecting the current records does not move their time-window boundary.
+  const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
   const visibleRecords = useMemo(
     () =>
       isLoading
@@ -280,6 +267,7 @@ export function EventLogWorkspace() {
   const channels = useEvtxStore((s) => s.channels);
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const coverageDetails = useEvtxStore((s) => s.coverageDetails);
+  const archiveMemberCount = useEvtxStore((s) => s.archiveMembers.length);
   const sourceManifest = useEvtxStore((s) => s.sourceManifest);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
@@ -525,6 +513,7 @@ export function EventLogWorkspace() {
     (sourceMode !== null &&
       (records.length > 0 ||
         channels.length > 0 ||
+        archiveMemberCount > 0 ||
         coverageGaps.length > 0 ||
         diagnosisCoverageGaps.length > 0));
 

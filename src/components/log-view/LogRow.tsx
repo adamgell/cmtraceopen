@@ -2,6 +2,8 @@ import { tokens } from "@fluentui/react-components";
 import type { LogEntry, ErrorCodeSpan, Severity } from "../../types/log";
 import type { Marker, MarkerCategory } from "../../types/markers";
 import type { LogSeverityPalette } from "../../lib/constants";
+import type { CMTraceTheme } from "../../lib/themes";
+import { parseHex, readableOn } from "../../lib/color-contrast";
 import { ROW_MARKER_WIDTH, type ColumnDefinition } from "../../lib/column-config";
 import { formatLogEntryTimestamp } from "../../lib/date-time-format";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
@@ -17,7 +19,7 @@ interface LogRowProps {
   listFontSize: number;
   rowLineHeight: number;
   logTextLineLimit: number;
-  severityPalette: LogSeverityPalette;
+  theme: CMTraceTheme;
   highlightText: string;
   highlightCaseSensitive: boolean;
   onClick: (id: number, event: React.MouseEvent) => void;
@@ -35,55 +37,21 @@ interface LogRowProps {
   markerCategories?: MarkerCategory[];
 }
 
-/** Subtle tint for find-match rows (not the active selection). */
-const FIND_MATCH_OVERLAY = "rgba(255, 210, 50, 0.18)";
-
-function getRowStyle(
-  entry: LogEntry,
-  isSelected: boolean,
-  isFindMatch: boolean,
-  palette: LogSeverityPalette
-) {
-
-  if (isSelected) {
-    return {
-      backgroundColor: tokens.colorBrandBackground,
-      color: tokens.colorNeutralForegroundOnBrand,
-    };
-  }
-
-  let bg: string;
-  let color: string;
-
-  switch (entry.severity) {
-    case "Error":
-      bg = palette.error.background;
-      color = palette.error.text;
-      break;
-    case "Warning":
-      bg = palette.warning.background;
-      color = palette.warning.text;
-      break;
-    case "Success":
-      bg = palette.success.background;
-      color = palette.success.text;
-      break;
-    default:
-      bg = palette.info.background;
-      color = palette.info.text;
-      break;
-  }
-
-  if (isFindMatch) {
-    return {
-      backgroundColor: bg,
-      backgroundImage: `linear-gradient(${FIND_MATCH_OVERLAY}, ${FIND_MATCH_OVERLAY})`,
-      color,
-    };
-  }
-
-  return { backgroundColor: bg, color };
+// Resolve the same flat tint for paint and contrast, including overlapping selections.
+function tintRow(background: string, tint: string, alpha: number): string {
+  if (!/^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(tint)) return background;
+  const rgb = parseHex(tint);
+  return "#" + parseHex(background).map((channel, i) =>
+    Math.round(channel + (rgb[i] - channel) * alpha).toString(16).padStart(2, "0")
+  ).join("");
 }
+
+const severityKey = {
+  Error: "error",
+  Warning: "warning",
+  Success: "success",
+  Info: "info",
+} as const satisfies Record<Severity, keyof LogSeverityPalette>;
 
 function highlightMessage(
   text: string,
@@ -182,7 +150,7 @@ function renderMessageWithSpans(
         style={{
           textDecoration: "underline dotted",
           textDecorationColor: isSelected
-            ? tokens.colorNeutralForegroundOnBrand
+            ? "currentColor"
             : tokens.colorPaletteRedBorder2,
           textUnderlineOffset: "2px",
           cursor: onSpanClick ? "pointer" : "inherit",
@@ -213,21 +181,6 @@ function renderMessageWithSpans(
   return <>{segments}</>;
 }
 
-function getSeverityDotColor(
-  severity: Severity,
-  palette: LogSeverityPalette
-): string {
-  switch (severity) {
-    case "Error":
-      return palette.error.text;
-    case "Warning":
-      return palette.warning.text;
-    case "Success":
-      return palette.success.text;
-    default:
-      return tokens.colorNeutralForeground4;
-  }
-}
 
 const detailCellStyle: React.CSSProperties = {
   overflow: "hidden",
@@ -249,7 +202,7 @@ export const LogRow = memo(function LogRow({
   listFontSize,
   rowLineHeight,
   logTextLineLimit,
-  severityPalette,
+  theme,
   highlightText,
   highlightCaseSensitive,
   onClick,
@@ -264,7 +217,26 @@ export const LogRow = memo(function LogRow({
   onSetMarkerCategory,
   markerCategories,
 }: LogRowProps) {
-  const style = getRowStyle(entry, isSelected, isFindMatch, severityPalette);
+  const { severityPalette, fluentTheme } = theme;
+  const pair = severityPalette[severityKey[entry.severity]];
+  const base = isSelected ? fluentTheme.colorBrandBackground : pair.background;
+  const preferred = isSelected ? fluentTheme.colorNeutralForegroundOnBrand : pair.text;
+  const showMultiSelectHighlight = isMultiSelected && !marker;
+  let fill = showMultiSelectHighlight ? tintRow(base, "#3b82f6", 0.08) : base;
+  if (!isSelected && isCorrelated && correlationColor) {
+    fill = tintRow(fill, correlationColor, 0x30 / 255);
+  }
+  if (!isSelected && marker) fill = tintRow(fill, marker.color, 0x17 / 255);
+  const color = isSelected || fill !== base ? readableOn(fill, preferred, 4.5) : preferred;
+  const dotStyle = entry.severity === "Info"
+    ? { backgroundColor: isSelected ? "currentColor" : tokens.colorNeutralForeground4 }
+    : {
+        // Keep the severity visible when the row uses a different surface.
+        backgroundColor: pair.text,
+        boxShadow: isSelected || color !== preferred
+          ? `0 0 0 1px ${pair.background}, 0 0 0 2px currentColor`
+          : undefined,
+      };
   const isUnparsedImeRecord =
     entry.format === "Plain" &&
     entry.tags?.includes("cmtrace:unparsed-ime-record");
@@ -291,23 +263,13 @@ export const LogRow = memo(function LogRow({
       : sectionBandColor
         ? sectionBandColor
         : isSelected
-          ? tokens.colorNeutralForegroundOnBrand
+          ? color
           : "transparent";
 
-  // Marker tint: subtle background in marker color (~9% opacity)
-  const markerTint = marker && !isSelected
-    ? `linear-gradient(${marker.color}17, ${marker.color}17)`
-    : undefined;
-
-  // Combine background overlays
-  const backgroundOverlays: string[] = [];
-  if (markerTint) backgroundOverlays.push(markerTint);
-  if (isCorrelated && correlationColor && !isSelected) {
-    backgroundOverlays.push(`linear-gradient(${correlationColor}30, ${correlationColor}30)`);
-  }
-
-  // Multi-select visual: subtle blue background when no marker tint is present
-  const showMultiSelectHighlight = isMultiSelected && !marker;
+  const leftEdge = `inset ${marker ? 3 : 4}px 0 0 ${leftBorderColor}`;
+  const rowShadow = isFindMatch && !isSelected
+    ? `${leftEdge}, inset 0 0 0 1px currentColor`
+    : leftEdge;
 
   return (
     <div
@@ -317,7 +279,8 @@ export const LogRow = memo(function LogRow({
       data-selected={isSelected}
       className="log-row"
       style={{
-        ...style,
+        backgroundColor: fill,
+        color,
         display: "grid",
         gridTemplateColumns: `${ROW_MARKER_WIDTH}px ${gridTemplateColumns}`,
         cursor: "pointer",
@@ -327,24 +290,9 @@ export const LogRow = memo(function LogRow({
         lineHeight: `${rowLineHeight}px`,
         whiteSpace: "nowrap",
         transition: "filter 80ms linear",
-        boxShadow: marker
-          ? `inset 3px 0 0 ${leftBorderColor}`
-          : `inset 4px 0 0 ${leftBorderColor}`,
-        ...(backgroundOverlays.length > 0
-          ? { backgroundImage: backgroundOverlays.join(", ") }
-          : {}),
+        boxShadow: rowShadow,
         ...(entry.whatif ? { opacity: 0.6 } : {}),
-        ...(showMultiSelectHighlight
-          ? {
-              outline: "1px solid rgba(59, 130, 246, 0.5)",
-              outlineOffset: -1,
-              backgroundImage: [
-                ...backgroundOverlays,
-                "linear-gradient(rgba(59, 130, 246, 0.08), rgba(59, 130, 246, 0.08))",
-              ].join(", "),
-            }
-          : {}),
-        ...(isMultiSelected && !isSelected && marker
+        ...(isMultiSelected && (!marker || !isSelected)
           ? {
               outline: "1px solid rgba(59, 130, 246, 0.5)",
               outlineOffset: -1,
@@ -393,6 +341,7 @@ export const LogRow = memo(function LogRow({
             left: gutterMenu.x,
             zIndex: 9999,
             backgroundColor: tokens.colorNeutralBackground1,
+            color: tokens.colorNeutralForeground1,
             border: `1px solid ${tokens.colorNeutralStroke1}`,
             borderRadius: 4,
             boxShadow: tokens.shadow8,
@@ -501,10 +450,7 @@ export const LogRow = memo(function LogRow({
                   width: 8,
                   height: 8,
                   borderRadius: "50%",
-                  backgroundColor: getSeverityDotColor(
-                    entry.severity,
-                    severityPalette
-                  ),
+                  ...dotStyle,
                   flexShrink: 0,
                 }}
               />

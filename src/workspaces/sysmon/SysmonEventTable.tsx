@@ -9,6 +9,10 @@ import type { SysmonEvent } from "./types";
 
 const DETAIL_HEIGHT = 200;
 
+function eventColumns(fontSize: number): string {
+  return `160px 140px ${Math.max(70, fontSize * 5)}px 1fr`;
+}
+
 function formatTimestamp(ts: string): string {
   if (!ts) return "";
   try {
@@ -162,7 +166,7 @@ export function SysmonEventTable() {
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "160px 140px 70px 1fr",
+          gridTemplateColumns: eventColumns(metrics.fontSize),
           padding: "4px 12px",
           fontSize: `${metrics.headerFontSize}px`,
           fontWeight: 600,
@@ -240,12 +244,12 @@ function EventRow({
   rowHeight: number;
   fontSize: number;
 }) {
-  const severityColor =
+  const severity =
     event.severity === "Error"
-      ? severityPalette.error.text
+      ? severityPalette.error
       : event.severity === "Warning"
-        ? severityPalette.warning.text
-        : severityPalette.info.text;
+        ? severityPalette.warning
+        : severityPalette.info;
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" || e.key === " ") {
@@ -263,7 +267,7 @@ function EventRow({
       onKeyDown={handleKeyDown}
       style={{
         display: "grid",
-        gridTemplateColumns: "160px 140px 70px 1fr",
+        gridTemplateColumns: eventColumns(fontSize),
         padding: "4px 12px",
         height: `${rowHeight}px`,
         alignItems: "center",
@@ -283,7 +287,13 @@ function EventRow({
       <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
         {event.eventTypeDisplay}
       </span>
-      <span style={{ color: severityColor }}>
+      <span style={{
+        justifySelf: "start",
+        color: severity.text,
+        backgroundColor: severity.background,
+        paddingInline: 3,
+        borderRadius: 2,
+      }}>
         {event.severity}
       </span>
       <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>

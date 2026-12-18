@@ -1,4 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import { tokens } from "@fluentui/react-components";
+import { lightTheme } from "../../lib/themes";
 import { describe, expect, it, vi } from "vitest";
 import { LogRow } from "./LogRow";
 import { getColumnDef } from "../../lib/column-config";
@@ -60,7 +62,7 @@ function renderRow(overrides: Partial<Parameters<typeof LogRow>[0]> = {}) {
       listFontSize={13}
       rowLineHeight={18}
       logTextLineLimit={1}
-      severityPalette={themeSeverityPalettes.light}
+      theme={lightTheme}
       highlightText=""
       highlightCaseSensitive={false}
       onClick={onClick}
@@ -76,6 +78,16 @@ function renderRow(overrides: Partial<Parameters<typeof LogRow>[0]> = {}) {
 }
 
 describe("LogRow error codes and markers", () => {
+  it("frames selected severity dots with the matching surface and the selection foreground", () => {
+    const { error } = themeSeverityPalettes.light;
+    renderRow({ isSelected: true });
+    const dot = screen.getByLabelText("Error").firstElementChild as HTMLElement;
+    expect(dot).toHaveStyle({ backgroundColor: error.text });
+    expect(dot).toHaveStyle({
+      boxShadow: `0 0 0 1px ${error.background}, 0 0 0 2px currentColor`,
+    });
+  });
+
   it("underlines an HRESULT and stops row selection when the span is activated", () => {
     const { onClick, onErrorCodeClick } = renderRow();
     const code = screen.getByRole("button", { name: "0x80070005" });
@@ -100,6 +112,9 @@ describe("LogRow error codes and markers", () => {
 
     fireEvent.contextMenu(gutter);
     expect(screen.getByText("Bug")).toBeInTheDocument();
+    const menu = screen.getByText("Bug").parentElement?.parentElement;
+    if (!menu) throw new Error("Expected the marker menu around Bug");
+    expect(menu.style.color).toBe(tokens.colorNeutralForeground1);
     expect(screen.getByText("Investigate")).toBeInTheDocument();
     expect(screen.getByText("Confirmed")).toBeInTheDocument();
     fireEvent.click(screen.getByText("Investigate"));
