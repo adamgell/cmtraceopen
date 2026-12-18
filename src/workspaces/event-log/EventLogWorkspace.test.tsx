@@ -875,6 +875,49 @@ describe("EventLogWorkspace fixtures", () => {
     expect(recordGridRows(document.body)).toHaveLength(1);
   });
 
+  it.each(["denied", "rejected"])("shows a %s Clear alongside a failed remote refetch until the source changes", async (kind) => {
+    const refresh = deferred<never>();
+    const channel = "Application";
+    const machine = "lab-host";
+    const clearMessage = kind === "denied" ? "Application clear denied" : "Command 'evtx_clear_channel' failed.";
+    useEvtxStore.setState({
+      sourceMode: "live",
+      remoteMachine: machine,
+      channels: [{ name: channel, eventCount: 1, sourceType: { remote: { machine } } }],
+      selectedChannels: new Set([channel]),
+      loadedChannels: new Set([channel]),
+    });
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "evtx_clear_channel") {
+        if (kind === "rejected") throw new Error("RPC unavailable");
+        return { channel, result: { status: "denied", detail: clearMessage } };
+      }
+      if (command === "evtx_query_remote_channels") return refresh.promise;
+      if (command === "evtx_enumerate_remote_channels") return [];
+      return undefined;
+    });
+    const clear = useEvtxStore.getState().clearChannel(channel, true);
+    useEvtxStore.getState().setFilterEventIds("1000");
+    if (kind === "rejected") await expect(clear).rejects.toThrow(clearMessage);
+    else await expect(clear).resolves.toMatchObject({ status: "denied" });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "evtx_query_remote_channels", expect.objectContaining({ machine, channels: [channel] }),
+    ));
+    render(<EventLogWorkspace />);
+    expect(screen.getByRole("alert")).toHaveTextContent(clearMessage);
+
+    await act(async () => { refresh.reject(new Error("access denied")); });
+    expect(await screen.findByRole("button", { name: "Open .evtx files..." })).toBeVisible();
+    expect(useEvtxStore.getState().deferredClearError).toEqual({ channel, message: clearMessage });
+    const alerts = screen.getAllByRole("alert").map((node) => node.textContent).join("\n");
+    expect(alerts).toContain("lab-host/Application: access denied");
+    expect(alerts).toContain(`${channel}: ${clearMessage}`);
+
+    await act(async () => { await useEvtxStore.getState().enumerateRemoteChannels("new-host"); });
+    expect(useEvtxStore.getState().deferredClearError).toBeNull();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("keeps the empty live refetch stoppable after a source fails to open", async () => {
     const channel = { name: "Application", eventCount: 0, sourceType: "live" } as const;
     const query = deferred<EvtxParseResult>();

@@ -129,7 +129,7 @@ describe("cancelling an in-flight channel load", () => {
 
   it("stops a Load waiting for Clear before any query starts", async () => {
     const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
-    useEvtxStore.setState({ sourceMode: "live", loadedChannels: new Set(["Application"]) });
+    useEvtxStore.setState({ sourceMode: "live", loadedChannels: new Set(["Application", "Security"]) });
     invoke.mockImplementation(async (name: string) => {
       if (name === "evtx_clear_channel") return pendingClear.promise;
       if (name === "evtx_query_channels") throw new Error("query started after Stop");
@@ -139,6 +139,7 @@ describe("cancelling an in-flight channel load", () => {
     const clear = useEvtxStore.getState().clearChannel("Application", true);
     const load = useEvtxStore.getState().queryChannels(["System"]);
     const loadingBeforeStop = useEvtxStore.getState().isLoading;
+    useEvtxStore.getState().setFilterEventIds("1000");
     await cancelActiveLoad();
     const loadingAfterStop = useEvtxStore.getState().isLoading;
     pendingClear.resolve({ channel: "Application", result: { status: "cleared" } });
@@ -281,6 +282,60 @@ describe("cancelling an in-flight channel load", () => {
     } finally {
       warning.mockRestore();
     }
+  });
+
+  it.each([
+    { operation: "load", beforeReply: false },
+    { operation: "refresh", beforeReply: false },
+    { operation: "load", beforeReply: true },
+    { operation: "refresh", beforeReply: true },
+  ])("does not replay queued filters after stopping a completed $operation (later edit before reply $beforeReply)", async ({ operation, beforeReply }) => {
+    const channel = "Application";
+    const finalReply = deferred<void>();
+    const queries: string[] = [];
+    useEvtxStore.setState({
+      sourceMode: "live",
+      channels: [{ name: channel, eventCount: 1, sourceType: "live" }],
+      selectedChannels: new Set([channel]),
+      loadedChannels: new Set(operation === "refresh" ? [channel] : []),
+    });
+    invoke.mockImplementation(async (name: string, args: QueryArgs) => {
+      if (name === "evtx_cancel_channel_query") return;
+      expect(name).toBe("evtx_query_channels");
+      queries.push(args.requestId!);
+      await finalReply.promise;
+      deliver(channel, 0, [recordFor(channel, 10 + queries.length)], args.requestId);
+      complete(channel, 1, 1, args.requestId);
+      return {
+        records: [], channels: [{ name: channel, eventCount: 1, sourceType: "live" }],
+        totalRecords: 1, parseErrors: 0, errorMessages: [],
+      };
+    });
+    const state = useEvtxStore.getState();
+    const load = operation === "refresh" ? state.refreshLoadedChannels() : state.loadSelectedChannels();
+    await vi.waitFor(() => expect(queries).toHaveLength(1));
+    state.setFilterEventIds("1000");
+    await cancelActiveLoad();
+    if (beforeReply) state.setFilterEventIds("1001");
+    expect(queries).toHaveLength(1);
+    finalReply.resolve(undefined);
+    await load;
+    if (!beforeReply) {
+      await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
+      expect(queries).toHaveLength(1);
+      expect(useEvtxStore.getState().records.map((row) => row.eventRecordId)).toEqual([11]);
+      expect(useEvtxStore.getState().coverageDetails).toEqual([]);
+      expect(useEvtxStore.getState().loadedChannels).toEqual(new Set([channel]));
+      state.setFilterEventIds("1001");
+    }
+    await vi.waitFor(() => expect(queries).toHaveLength(2));
+    await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
+    expect(queries).toHaveLength(2);
+    expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({
+      requestId: queries[1],
+      filter: expect.objectContaining({ eventIds: [{ kind: "single", id: 1001 }] }),
+    }));
+    expect(useEvtxStore.getState().records.map((row) => row.eventRecordId)).toEqual([12]);
   });
 
   it("keeps the partial records, says the load was stopped, and leaves Load available", async () => {

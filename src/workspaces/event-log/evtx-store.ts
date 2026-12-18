@@ -439,6 +439,14 @@ let activeRequestId = "initial";
 let waitingForClearRequestId: string | null = null;
 let activeLiveQueryRequestId: string | null = null;
 let liveQueryStop: Promise<boolean> | null = null;
+let refreshRequested = false;
+let sourceOpenErrorGeneration: number | null = null;
+
+function discardQueuedRefresh(): void {
+  refreshRequested = false;
+  sourceOpenErrorGeneration = null;
+}
+
 let tailGeneration = 0;
 let activeTailRequestId: string | null = null;
 let activeTailSourceRequestId: string | null = null;
@@ -961,15 +969,8 @@ export function isEventLogSourceClearing(state: EvtxState): boolean {
 
 export const useEvtxStore = create<EvtxState>()((set, get) => {
   let refreshScheduled = false;
-  let refreshRequested = false;
   let pendingSourceOpenGeneration: number | null = null;
-  let sourceOpenErrorGeneration: number | null = null;
   const preserveSourceOpenError = Symbol();
-
-  const discardQueuedRefresh = () => {
-    refreshRequested = false;
-    sourceOpenErrorGeneration = null;
-  };
 
   const supersedePendingLoad = (generation: number) => {
     const state = get();
@@ -1388,15 +1389,18 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             }
           }
         );
+        const stopped = liveQueryStop && await liveQueryStop;
         if (!isCurrentRequest(requestId)) return;
         const finalState = get();
+        const cancelled = finalState.coverageDetails.some((gap) => gap.kind === "cancelled");
+        if (!stopped && cancelled) discardQueuedRefresh();
         const remoteQueryFailed =
           remoteMachine !== null &&
           (availableCore.length === 0
             ? channels.length === 0
             : finalState.loadedChannels.size === 0 &&
               finalState.coverageGaps.length > 0 &&
-              !finalState.coverageDetails.some((gap) => gap.kind === "cancelled"));
+              !cancelled);
         activeLiveQueryRequestId = null;
         set({
           sourceMode: remoteQueryFailed ? null : "live",
@@ -1406,7 +1410,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           loadElapsedMs: performance.now() - startTime,
           loadError: finalState.loadError ?? loadError,
         });
-        if (finalState.coverageDetails.some((gap) => gap.kind === "cancelled")) discardQueuedRefresh();
         if (refreshRequested) refreshBeforeLoad();
       } catch (error) {
         if (!isCurrentRequest(requestId)) return;
@@ -1638,6 +1641,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     // Commit all channel outcomes together. Hundreds of synchronous store publications made React
     // repeatedly restart its external-store subscribers and eventually trip its maximum-update
     // guard when "All channels" was used.
+    // A successful Stop already retired the edits queued at acknowledgement.
+    const stopped = liveQueryStop && await liveQueryStop;
+    if (!isCurrentRequest(requestId)) return;
+    if (!stopped && reportedDetails.some((gap) => gap.kind === "cancelled")) discardQueuedRefresh();
     const processedChannelNames = [...processedChannels];
     clearVisibleRequestPublication(requestId);
     activeLiveQueryRequestId = null;
@@ -1682,7 +1689,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       };
     });
     if (!isCurrentRequest(requestId)) return;
-    if (reportedDetails.some((gap) => gap.kind === "cancelled")) discardQueuedRefresh();
     if (refreshRequested && get().loadGeneration !== generation) {
       refreshBeforeLoad();
       return;
@@ -1859,6 +1865,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       }
     }
 
+    const stopped = liveQueryStop && await liveQueryStop;
+    if (!isCurrentRequest(requestId)) return;
+    const cancelled = reportedDetails.some((gap) => gap.kind === "cancelled");
+    if (!stopped && cancelled) discardQueuedRefresh();
     const finalState = get();
     const merged = mergeRecordsPreservingSelection(
       finalState.records,
@@ -1873,7 +1883,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       remoteMachine !== null &&
       loadedChannels.size === 0 &&
       nextCoverageGaps.length > 0 &&
-      !reportedDetails.some((gap) => gap.kind === "cancelled");
+      !cancelled;
     clearVisibleRequestPublication(requestId);
     activeLiveQueryRequestId = null;
     set({
@@ -1896,10 +1906,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadingProgress: null,
       loadElapsedMs: performance.now() - startTime,
     });
-    if (isCurrentRequest(requestId) && reportedDetails.some((gap) => gap.kind === "cancelled")) {
-      discardQueuedRefresh();
-    }
-    if (refreshRequested) refreshBeforeLoad();
+    if (isCurrentRequest(requestId) && refreshRequested) refreshBeforeLoad();
   },
   startLiveTail: async () => {
     const state = get();
@@ -3009,6 +3016,7 @@ export function resetStreamedRecords(channels: string[], requestId: string): voi
 export async function cancelActiveLoad(): Promise<void> {
   if (!useEvtxStore.getState().isLoading) return;
   if (waitingForClearRequestId === activeRequestId) {
+    discardQueuedRefresh();
     automaticLoad = null;
     if (beginRequest() === null) return;
     useEvtxStore.setState({ isLoading: false, loadingChannel: null, loadingProgress: null });
@@ -3021,6 +3029,8 @@ export async function cancelActiveLoad(): Promise<void> {
 async function requestLiveQueryStop(requestId: string): Promise<boolean> {
   try {
     await invoke("evtx_cancel_channel_query", { requestId });
+    // A filter edit after acknowledgement belongs to the next read.
+    if (isCurrentRequest(requestId)) discardQueuedRefresh();
     return true;
   } catch (error) {
     console.warn("[evtx] Failed to cancel active load:", error);
