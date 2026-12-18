@@ -122,7 +122,7 @@ pub fn update_android_manifest(
       return Ok(());
     }
     let manifest = read_to_string(&manifest_path)?;
-    let rewritten = insert_into_xml(&manifest, block_identifier, parent, &insert);
+    let rewritten = insert_into_xml(&manifest, block_identifier, parent, &insert)?;
     if rewritten != manifest {
       write(&manifest_path, rewritten)?;
     }
@@ -134,34 +134,73 @@ fn xml_block_comment(id: &str) -> String {
   format!("<!-- {id}. AUTO-GENERATED. DO NOT REMOVE. -->")
 }
 
-fn insert_into_xml(xml: &str, block_identifier: &str, parent_tag: &str, contents: &str) -> String {
+fn insert_into_xml(
+  xml: &str,
+  block_identifier: &str,
+  parent_tag: &str,
+  contents: &str,
+) -> anyhow::Result<String> {
+  use quick_xml::{events::Event, Reader};
+  use std::iter::once;
+
   let block_comment = xml_block_comment(block_identifier);
+  let newline = if xml.contains("\r\n") { "\r\n" } else { "\n" };
+  let mut reader = Reader::from_str(xml);
+  let mut rewritten = String::with_capacity(xml.len());
+  let mut copied = 0;
+  let mut in_block = false;
 
-  let mut rewritten = Vec::new();
-  let mut found_block = false;
-  let parent_closing_tag = format!("</{parent_tag}>");
-  for line in xml.split('\n') {
-    if line.contains(&block_comment) {
-      found_block = !found_block;
-      continue;
-    }
-
-    // found previous block which should be removed
-    if found_block {
-      continue;
-    }
-
-    if let Some(index) = line.find(&parent_closing_tag) {
-      let indentation = " ".repeat(index + 4);
-      rewritten.push(format!("{indentation}{block_comment}"));
-      for l in contents.split('\n') {
-        rewritten.push(format!("{indentation}{l}"));
+  loop {
+    let start = reader.buffer_position() as usize;
+    let event = reader.read_event()?;
+    let end = reader.buffer_position() as usize;
+    match event {
+      Event::Comment(_) if xml[start..end] == block_comment => {
+        if in_block {
+          copied = end;
+          // Remove generated lines without consuming adjacent inline XML.
+          let line_start = rewritten.rfind('\n').map_or(0, |i| i + 1);
+          if rewritten[line_start..].trim().is_empty() && xml[end..].starts_with(newline) {
+            rewritten.truncate(line_start);
+            copied += newline.len();
+          }
+        } else {
+          rewritten.push_str(&xml[copied..start]);
+        }
+        in_block = !in_block;
       }
-      rewritten.push(format!("{indentation}{block_comment}"));
+      Event::End(tag) if tag.name().as_ref() == parent_tag => {
+        anyhow::ensure!(!in_block, "Unmatched generated Android manifest marker: {block_identifier}");
+        rewritten.push_str(&xml[copied..start]);
+        copied = start;
+        let line = rewritten.rsplit('\n').next().unwrap();
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let next_line = format!("{newline}{indent}");
+        if !line.trim().is_empty() {
+          rewritten.push_str(&next_line);
+        }
+        for part in once(block_comment.as_str())
+          .chain(contents.split('\n'))
+          .chain(once(block_comment.as_str()))
+        {
+          rewritten.push_str("    ");
+          rewritten.push_str(part.trim_end_matches('\r'));
+          rewritten.push_str(&next_line);
+        }
+      }
+      Event::Eof => break,
+      _ => {}
     }
-
-    rewritten.push(line.to_string());
   }
 
-  rewritten.join("\n")
+  anyhow::ensure!(
+    !in_block,
+    "Unmatched generated Android manifest marker: {block_identifier}"
+  );
+  rewritten.push_str(&xml[copied..]);
+  Ok(rewritten)
 }
+
+#[cfg(test)]
+#[path = "tests/manifest.rs"]
+mod manifest_tests;
