@@ -15,6 +15,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **DsRegCmd short-identity exports (#646)**: Scrub classified identifiers from four bytes in exported narrative, including raw text that resembles a replacement token, while preserving tokens generated during that export. Tenant display names retain the six-byte floor.
+- **DsRegCmd blank fields (#646).** An empty field stays blank, and the next line keeps its own label and value.
 - **Windows nightly builds** (#1024). Nightly builds now use the signing process shipped in 1.6.4 so the timestamp server check no longer blocks MSI packaging.
 - **Opening logs from Finder** (#1067, #1080). On macOS, CMTrace Open now receives local `.log` files from Finder at launch and forwards later requests to the running window.
 - **DNS logging restoration (#731)**: Disable restores the five diagnostic settings saved before CMTrace Open enabled logging, including settings that were already enabled. Recovery survives restart, remains available after opening logs, and refuses automatic changes when the saved state is invalid or the server configuration conflicts. Logging configured outside the app has no Disable action.

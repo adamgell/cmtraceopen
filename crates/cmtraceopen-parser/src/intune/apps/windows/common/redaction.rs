@@ -156,9 +156,13 @@ impl RedactedText {
         regex: &Regex,
         mut replacement: impl FnMut(&Self, &regex::Captures<'_>) -> Self,
     ) -> Self {
+        let mut captures = regex.captures_iter(&self.text).peekable();
+        if captures.peek().is_none() {
+            return self;
+        }
         let mut output = Self::default();
         let mut cursor = 0;
-        for caps in regex.captures_iter(&self.text) {
+        for caps in captures {
             let matched = caps
                 .get(0)
                 .expect("a regex capture includes its full match");
@@ -1408,6 +1412,16 @@ mod tests {
                 TOKEN
             );
         }
+    }
+
+    #[test]
+    fn replace_all_miss_reuses_text_and_generated_spans() {
+        let input = super::RedactedText::masked("upn", "alice@contoso.example");
+        assert_eq!(input.generated.len(), 1);
+        let buffers = (input.text.as_ptr(), input.generated.as_ptr());
+        let output = input.replace_all(super::upn_re(), |_, _| panic!("unexpected UPN match"));
+        assert_eq!((output.text.as_ptr(), output.generated.as_ptr()), buffers);
+        assert_eq!(output.text, "[upn:71502daf0141f764]");
     }
 
     #[test]
