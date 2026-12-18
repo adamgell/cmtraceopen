@@ -1289,20 +1289,19 @@ fn correlate_observations_inner<'a>(
                 .iter()
                 .find(|(peer, _)| *peer != partner)
                 .map(|(_, reason)| (source, reason.as_str()))
-        })
-        .or_else(|| {
-            [left.as_str(), right.as_str()]
-                .into_iter()
-                .filter_map(|source| {
-                    origins_with_omitted_peers
-                        .get(source)
-                        .map(|&reason| (source, reason))
-                })
-                .min_by_key(|&(_, reason)| reason == TRANSPORT_PROJECTED_PEER_REASON)
         });
+        let omitted_partner = [left.as_str(), right.as_str()]
+            .into_iter()
+            .filter_map(|source| {
+                origins_with_omitted_peers
+                    .get(source)
+                    .map(|&reason| (source, reason))
+            })
+            .min_by_key(|&(_, reason)| reason == TRANSPORT_PROJECTED_PEER_REASON);
         let ambiguous = exact
             && (!conflicting_candidates.is_empty()
                 || skipped_partner.is_some()
+                || omitted_partner.is_some()
                 || conflicting_ids.contains(left.as_str())
                 || conflicting_ids.contains(right.as_str()));
         let strength = if ambiguous {
@@ -1369,7 +1368,14 @@ fn correlate_observations_inner<'a>(
             key_label(&key.kind),
             key_part(&key.value)
         );
-        let coverage_gap = if candidate_output_truncated {
+        // An omitted peer cannot be rediscovered from the retained rows on append.
+        // Keep its scoped witness even if other notes consume the detail budget.
+        let coverage_gap = if let Some((source, reason)) = omitted_partner {
+            Some(TimelineCoverageGap {
+                source: source.to_owned(),
+                reason: reason.to_owned(),
+            })
+        } else if candidate_output_truncated {
             Some(TimelineCoverageGap {
                 source: left.clone(),
                 reason: CORRELATION_CANDIDATE_BUDGET_REASON.to_string(),

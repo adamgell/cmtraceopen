@@ -847,6 +847,15 @@ mod native_observation_identity {
 
     #[test]
     fn appending_at_the_gap_limit_preserves_an_omitted_peer_gap() {
+        check_gap_limit_on_append(false);
+    }
+
+    #[test]
+    fn appending_at_the_omission_limit_preserves_an_omitted_peer_gap() {
+        check_gap_limit_on_append(true);
+    }
+
+    fn check_gap_limit_on_append(fill_with_omissions: bool) {
         use cmtraceopen_parser::unified_timeline::{
             correlate_origins_with_omissions, TimelineCorrelationConfidence, MAX_CORRELATION_GAPS,
         };
@@ -858,15 +867,23 @@ mod native_observation_identity {
                 row.activity_id = Some("{second-activity}".into());
             }
         }
+        if fill_with_omissions {
+            rows[0].process_start_time = Some("invalid".into());
+            rows[2].user_id = Some("shared".into());
+        }
         let mut partial = build(&[], &rows[..3]);
         let omitted = partial.items.pop().unwrap();
-        // These process notes sort before the Live endpoints and fill the detail budget.
+        // AAAA sorts before Live. The oversized user group emits no edges.
         let mut noise = vec![activity_event(); MAX_CORRELATION_GAPS - 1];
         for (index, row) in noise.iter_mut().enumerate() {
             row.event_record_id += (rows.len() + index) as u64;
             row.source_label = "AAAA".into();
             row.activity_id = None;
-            row.process_start_time = Some("invalid".into());
+            if fill_with_omissions {
+                row.user_id = Some("shared".into());
+            } else {
+                row.process_start_time = Some("invalid".into());
+            }
         }
         partial.items.extend(build(&[], &noise).items);
         (partial.edges, partial.coverage_gaps) = correlate_origins_with_omissions(
