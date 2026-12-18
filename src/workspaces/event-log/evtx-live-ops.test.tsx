@@ -474,13 +474,16 @@ describe("event-log live operations", () => {
         totalRecords: 1, parseErrors: 0, errorMessages: [],
       };
     });
-    const { clearChannel, setFilterEventIds } = useEvtxStore.getState();
+    const { beginSourceOpen, clearChannel, setFilterEventIds, setLoadError } = useEvtxStore.getState();
     let clearing: ReturnType<typeof clearChannel> | undefined;
+    const open = beginSourceOpen();
     setFilterEventIds("1000");
+    setLoadError("expansion unavailable");
     const unsubscribe = useEvtxStore.subscribe(() => {
       unsubscribe();
       clearing = clearChannel("Application", true);
     });
+    open.finish();
     try {
       await waitFor(() => expect(invoke).toHaveBeenCalledWith(
         "evtx_clear_channel", expect.objectContaining({ channel: "Application" }),
@@ -502,6 +505,7 @@ describe("event-log live operations", () => {
       })],
     ]);
     expect(useEvtxStore.getState().records.map(row => [row.channel, row.eventRecordId])).toEqual([["System", 12]]);
+    expect(useEvtxStore.getState().loadError).toBe("expansion unavailable");
   });
 
   it("does not register a watch when a Start subscriber clears the only channel", async () => {

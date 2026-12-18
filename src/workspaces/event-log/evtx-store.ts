@@ -1748,6 +1748,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (state.sourceMode === "live" && isEventLogSourceClearing(get())) {
       activeLiveQueryRequestId = null;
       refreshRequested = true;
+      if (mode === preserveSourceOpenError) sourceOpenErrorGeneration = state.loadGeneration;
       return;
     }
     const generation = state.loadGeneration + 1;
