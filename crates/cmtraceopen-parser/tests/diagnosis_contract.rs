@@ -633,6 +633,24 @@ fn diagnosis_boundary_semicolon_account_is_not_searchable() {
 }
 
 #[test]
+fn diagnosis_boundary_session_id_comments_keep_only_the_sibling_error() {
+    use cmtraceopen_parser::diagnosis::error_code_search_text;
+
+    for identity in [
+        "<SessionId><!--provider-->0x80070490</SessionId>",
+        r#"<Data Name="SessionId">fixture<!--provider-->0x80070490</Data>"#,
+    ] {
+        let xml = format!("<Event>{identity}<ErrorCode>0x80070005</ErrorCode></Event>");
+        let visible = error_code_search_text(&xml);
+        assert!(!visible.contains("0x80070490"), "{visible}");
+        assert!(visible.contains("0x80070005"), "{visible}");
+        let tokens = enrich_error_tokens(&xml);
+        let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+        assert_eq!(codes, ["0x80070005"], "{xml}");
+    }
+}
+
+#[test]
 fn diagnosis_boundary_xml_session_id_preserves_physical_line_breaks() {
     for end in ["\r", "\n", "\r\n"] {
         let xml = format!(
@@ -1206,6 +1224,62 @@ fn empty_credential_label_masks_the_following_language_and_code() {
 }
 
 #[test]
+fn diagnosis_boundary_oversized_group_reports_coverage_and_keeps_the_sibling_error() {
+    use cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES;
+
+    let prefix = "Payload=fixture-private 0x80070490 ";
+    let payload = format!(
+        "{prefix}{}",
+        "x".repeat(MAX_REDACTION_TEXT_BYTES - prefix.len())
+    );
+    let event = adapt_event_entry_with_data(
+        event_entry("Message:"),
+        &[
+            payload,
+            "Status=Failed".into(),
+            "ErrorCode=0x80070005".into(),
+        ],
+    );
+    let codes: Vec<_> = event
+        .error_tokens
+        .iter()
+        .map(|token| token.raw.as_str())
+        .collect();
+    assert_eq!(codes, ["0x80070005"]);
+    let gaps: Vec<_> = event
+        .findings
+        .iter()
+        .filter(|finding| finding.class == FindingClass::CoverageGap)
+        .flat_map(|finding| &finding.coverage_gaps)
+        .collect();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].state, CoverageState::Capped);
+    assert_eq!(gaps[0].evidence, event.evidence);
+    assert!(!serde_json::to_string(&event)
+        .unwrap()
+        .contains("fixture-private"));
+    let summary =
+        redacted_display_projection(summarize_cross_source(vec![event], Vec::new(), Vec::new()));
+    assert_eq!(summary.overview.coverage_gap_count, 1);
+    let wire = serde_json::to_string(&summary).unwrap();
+    assert!(wire.contains("0x80070005"));
+    assert!(!wire.contains("0x80070490"));
+    assert!(!wire.contains("fixture-private"));
+}
+
+#[test]
+fn diagnosis_boundary_oversized_xml_is_capped_before_masking_can_shrink_it() {
+    use cmtraceopen_parser::diagnosis::error_code_search_text;
+    use cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES;
+
+    let xml = format!(
+        "<Event><Password>{}</Password><ErrorCode>0x80070490</ErrorCode></Event>",
+        "x".repeat(MAX_REDACTION_TEXT_BYTES)
+    );
+    assert!(!error_code_search_text(&xml).contains("0x80070490"));
+}
+
+#[test]
 fn oversized_neighbor_does_not_expose_completed_credential_xml() {
     use cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES;
 
@@ -1236,6 +1310,52 @@ fn credential_xml_keeps_only_the_verified_sibling_code() {
         );
         let codes: Vec<_> = event.error_tokens.iter().map(|code| code.raw.as_str()).collect();
         assert_eq!(codes, ["0x80070005"], "{xml}");
+    }
+}
+
+#[test]
+fn diagnosis_boundary_rendered_credential_overlap_and_empty_device_id() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+    for end in ["\n", "\r\n", "\r"] {
+        for prefix in [
+            r#"Password="A error: 0x80070490; Account Name: 0xDEADBEEF""#.to_owned(),
+            format!("CredentialData:{end}  hunter2"),
+            format!("Password:{end}  hunter2"),
+            "DeviceId:".to_owned(),
+            "DeviceId=".to_owned(),
+        ] {
+            let input = format!("{prefix}{end}ErrorCode=0x80070005");
+            let masked = redact_text(&input);
+            assert!(!masked.contains("0x80070490"), "{masked:?}");
+            assert!(!masked.contains("0xDEADBEEF"), "{masked:?}");
+            assert!(!masked.contains("hunter2"), "{masked:?}");
+            assert!(
+                masked.ends_with(&format!("{end}ErrorCode=0x80070005")),
+                "{masked:?}"
+            );
+            assert_eq!(redact_text(&masked), masked);
+            let event = adapt_event_entry(event_entry(&input));
+            let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+            assert_eq!(codes, ["0x80070005"], "{input:?}");
+        }
+    }
+}
+
+#[test]
+fn diagnosis_boundary_padded_xml_space_masks_only_the_account() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_split_xml_security_fields;
+    let sibling = "<ErrorCode>0x80070005</ErrorCode>";
+    for space in ["&#000000000032;", "&#x000000000020;"] {
+        for account in ["0x80070490", "<![CDATA[0x80070490]]>"] {
+            let xml =
+                format!("<Event><Message>Account{space}Name: {account}</Message>{sibling}</Event>");
+            let masked = redact_split_xml_security_fields(&xml).expect("small XML");
+            assert!(!masked.contains("0x80070490"), "{masked}");
+            assert!(masked.contains(sibling), "{masked}");
+            let event = adapt_event_entry(event_entry(&xml));
+            let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+            assert_eq!(codes, ["0x80070005"], "{xml}");
+        }
     }
 }
 
@@ -1392,6 +1512,32 @@ fn diagnosis_session_id_words_are_not_outcome_language() {
             "{status} {message}"
         );
     }
+}
+
+#[test]
+fn diagnosis_boundary_machine_collision_preserves_only_verified_raw_hex() {
+    use cmtraceopen_parser::diagnosis::ErrorToken;
+
+    let machine = "0x80070005";
+    let mut entry = event_entry("Enrollment failed with 0x80070005");
+    entry.computer = Some(machine.into());
+    let mut event = adapt_event_entry(entry);
+    let verified = ErrorToken::from_raw(machine);
+    assert_eq!(verified.hex.as_deref(), Some(machine));
+    let mut inconsistent = ErrorToken::from_raw("2");
+    inconsistent.raw = machine.into();
+    inconsistent.hex = Some(machine.into());
+    let mut prose = verified.clone();
+    prose.raw = format!("from {machine}");
+    event.error_tokens = vec![verified, inconsistent, prose];
+    let summary =
+        redacted_display_projection(summarize_cross_source(vec![event], Vec::new(), Vec::new()));
+    let tokens = &summary.events[0].error_tokens;
+    assert_eq!(tokens[0].raw, machine);
+    assert_eq!(tokens[0].hex.as_deref(), Some(machine));
+    assert!(tokens[1].raw.starts_with("[host:"));
+    assert_eq!(tokens[1].hex.as_deref(), Some(tokens[1].raw.as_str()));
+    assert_eq!(tokens[2].raw, format!("from {}", tokens[1].raw));
 }
 
 #[test]

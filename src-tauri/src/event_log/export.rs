@@ -106,7 +106,18 @@ fn validate_mapped_property(property: &str) -> Result<(), String> {
 
 fn redact_mapped_property(property: &str) -> String {
     let redacted = redact_text(property);
+    let mut marker_end = 0;
     for (index, delimiter) in redacted.char_indices() {
+        if index < marker_end {
+            continue;
+        }
+        // A generated token's colon does not introduce a property value.
+        if delimiter == '[' {
+            if let Some((marker, _)) = split_export_marker(&redacted[index..]) {
+                marker_end = index + marker.len();
+            }
+            continue;
+        }
         if delimiter != '=' && delimiter != ':' {
             continue;
         }
@@ -521,6 +532,37 @@ pub(crate) fn row_of(record: &EvtxRecord, mapped: &[String]) -> Vec<String> {
     row
 }
 
+fn fallback_field_count(record: &EvtxRecord) -> Option<usize> {
+    let fields = &record.event_data;
+    if fields.is_empty() || record.message.len() > MAX_REDACTION_TEXT_BYTES {
+        return None;
+    }
+    let matches_summary = |count: usize| {
+        fields[..count]
+            .iter()
+            .all(|field| field.name.len() <= record.message.len())
+            && record.message == super::rendered::build_event_data_summary(&fields[..count])
+    };
+    let limit = fields.len().min(5);
+    if matches_summary(limit) {
+        return Some(limit);
+    }
+    // The renderer appends identity conflicts after building its fallback.
+    // Verify the derived suffix because a provider can use the same name.
+    (1..limit).rev().find(|&count| {
+        let (original, suffix) = fields.split_at(count);
+        suffix[0].name == "IdentityConflict"
+            && matches_summary(count)
+            && super::event_node::extract_event_identity(original)
+                .conflicts
+                .iter()
+                .map(|value| ("IdentityConflict", value))
+                .eq(suffix
+                    .iter()
+                    .map(|field| (field.name.as_str(), &field.value)))
+    })
+}
+
 /// Produces the default-safe projection used by every export format.
 ///
 /// Redaction is performed immediately before serialization so the interactive
@@ -535,16 +577,8 @@ pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
             value: redact_labeled_value(mapped_property_label(&field.name), &field.value),
         })
         .collect();
-    let message = if !record.event_data.is_empty()
-        && record.message.len() <= MAX_REDACTION_TEXT_BYTES
-        && record
-            .event_data
-            .iter()
-            .take(5)
-            .all(|field| field.name.len() <= record.message.len())
-        && record.message == super::rendered::build_event_data_summary(&record.event_data)
-    {
-        let summary = super::rendered::build_event_data_summary(&event_data);
+    let message = if let Some(count) = fallback_field_count(record) {
+        let summary = super::rendered::build_event_data_summary(&event_data[..count]);
         if export_text_fits_next_pass(&summary) {
             summary
         } else {

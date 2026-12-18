@@ -171,7 +171,7 @@ fn sensitive_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<field>\b(?:serial(?:number)?|device(?:id|serial(?:number)?)|hardware(?:hash|identifier|id|data)|devicehardwaredata|credentialdata)\s*["']?\s*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
+            r#"(?i)(?P<field>\b(?:serial(?:number)?|device(?:id|serial(?:number)?)|hardware(?:hash|identifier|id|data)|devicehardwaredata|credentialdata)[^\S\r\n]*["']?[^\S\r\n]*[:=][^\S\r\n]*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
 
         )
         .expect("sensitive field redaction pattern must compile")
@@ -334,6 +334,10 @@ fn encode_json_escaped_value(value: &str) -> String {
 /// Decode a single layer of entities using the same rules as quoted field redaction.
 /// Callers can reserve literal token names before substituting temporary markers.
 pub fn decode_entity_value(value: &str) -> String {
+    decode_entities(value, false)
+}
+
+fn decode_entities(value: &str, xml: bool) -> String {
     let mut decoded = String::with_capacity(value.len());
     let mut cursor = 0;
     while cursor < value.len() {
@@ -355,9 +359,16 @@ pub fn decode_entity_value(value: &str) -> String {
             continue;
         }
         if let Some((number, consumed)) = remainder.strip_prefix("&#").and_then(|rest| {
+            // XML permits zero padding. Scan only the contiguous zeros and a
+            // bounded numeric body, never the remaining document for each &.
+            let mut limit = MAX_NUMERIC_ENTITY_BODY_BYTES;
+            if xml {
+                let digits = rest.strip_prefix(['x', 'X']).unwrap_or(rest);
+                limit += digits.len() - digits.trim_start_matches('0').len();
+            }
             rest.as_bytes()
                 .iter()
-                .take(MAX_NUMERIC_ENTITY_BODY_BYTES + 1)
+                .take(limit + 1)
                 .position(|byte| *byte == b';')
                 .map(|end| (&rest[..end], end + 3))
         }) {
@@ -965,7 +976,15 @@ fn xml_markup_re() -> &'static Regex {
 
 // Match against the decoded text, but preserve the boundaries outside each
 // replacement. Losing one can turn two separate strings into a new error code.
-fn project_split_xml_fields(text: &str, boundaries: &[usize]) -> Option<String> {
+fn project_rendered_fields(text: &str, xml_boundaries: Option<&[usize]>) -> Option<String> {
+    let boundaries = xml_boundaries.unwrap_or_default();
+    let append = |out: &mut String, value: &str| {
+        if xml_boundaries.is_some() {
+            out.push_str(&encode_entity_value(value));
+        } else {
+            out.push_str(value);
+        }
+    };
     // Process matches in source order. CredentialData can span several words
     // and takes priority over the shorter MSI assignment at the same offset.
     let mut matches = [
@@ -990,12 +1009,12 @@ fn project_split_xml_fields(text: &str, boundaries: &[usize]) -> Option<String> 
     let mut copy_visible = |out: &mut String, mut start: usize, end: usize| {
         while let Some(at) = cuts.next_if(|at| *at <= end) {
             if at >= start && at > 0 && at < text.len() {
-                out.push_str(&encode_entity_value(&text[start..at]));
+                append(out, &text[start..at]);
                 out.push_str("<![CDATA[]]>");
                 start = at;
             }
         }
-        out.push_str(&encode_entity_value(&text[start..end]));
+        append(out, &text[start..end]);
     };
     let mut fields = std::iter::from_fn(|| {
         let (kind, _) = matches
@@ -1026,7 +1045,7 @@ fn project_split_xml_fields(text: &str, boundaries: &[usize]) -> Option<String> 
         let replacement = if crossing {
             Cow::Owned(stable_token("sensitive", raw))
         } else if kind == 0 {
-            redact_security_event_fields(raw)
+            mask_rendered_labels(raw)
         } else if boundaries.get(next_cut).is_some_and(|&at| at < span.end) {
             Cow::Owned(redact_shared_text(raw))
         } else {
@@ -1034,7 +1053,7 @@ fn project_split_xml_fields(text: &str, boundaries: &[usize]) -> Option<String> 
         };
         if replacement != raw {
             copy_visible(&mut output, copied, span.start);
-            output.push_str(&encode_entity_value(&replacement));
+            append(&mut output, &replacement);
             copied = span.end;
         }
     }
@@ -1069,7 +1088,7 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
     for span in spans {
         let tag = &value[span.clone()];
         if let Some(body) = tag.strip_prefix("<![CDATA[") {
-            text.push_str(&decode_entity_value(&value[cursor..span.start]));
+            text.push_str(&decode_entities(&value[cursor..span.start], true));
             boundaries.push(text.len());
             text.push_str(body.strip_suffix("]]>").unwrap_or(body));
             boundaries.push(text.len());
@@ -1078,9 +1097,9 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
         }
         // Match decoded labels even when the text node uses entities without CDATA.
         if cursor != start || value[cursor..span.start].contains('&') {
-            text.push_str(&decode_entity_value(&value[cursor..span.start]));
+            text.push_str(&decode_entities(&value[cursor..span.start], true));
             boundaries.dedup();
-            if let Some(masked) = project_split_xml_fields(&text, &boundaries) {
+            if let Some(masked) = project_rendered_fields(&text, Some(&boundaries)) {
                 output.push_str(&value[copied..start]);
                 output.push_str(&masked);
                 if output.len() > MAX_REDACTION_TEXT_BYTES {
@@ -1150,6 +1169,16 @@ fn redact_secret_and_upn_tokens(value: &str) -> String {
 }
 
 fn redact_security_event_fields(value: &str) -> Cow<'_, str> {
+    if !value.contains(['"', '\'']) {
+        return mask_rendered_labels(value);
+    }
+    if !security_event_field_re().is_match(value) {
+        return Cow::Borrowed(value);
+    }
+    project_rendered_fields(value, None).map_or(Cow::Borrowed(value), Cow::Owned)
+}
+
+fn mask_rendered_labels(value: &str) -> Cow<'_, str> {
     security_event_field_re().replace_all(value, |caps: &regex::Captures<'_>| {
         let field_value = &caps["value"];
         let inner = field_value.trim_end();

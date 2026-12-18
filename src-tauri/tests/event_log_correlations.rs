@@ -39,7 +39,17 @@ fn ime_and_diagnostic_links_exclude_identity_and_port_values() {
         let wide = format!("0x80070005 {}é", "x".repeat(68));
         let account = format!("TargetUserName: {code}");
         let genuine = if code == "0x80070005" { &wide } else { genuine };
-        let entries = [(10, unrelated), (11, genuine), (12, &account)].map(|(id, message)| {
+        let oversized = format!(
+            "<Event><Password>{}</Password><ErrorCode>{code}</ErrorCode></Event>",
+            "x".repeat(256 * 1024)
+        );
+        let entries = [
+            (10, unrelated),
+            (11, genuine),
+            (12, &account),
+            (13, &oversized),
+        ]
+        .map(|(id, message)| {
             from_value(json!({
                 "id": id, "channel": "DeviceManagementAdmin", "channelDisplay": "",
                 "provider": "", "eventId": 0, "severity": "Error", "timestamp": "",

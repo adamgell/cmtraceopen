@@ -234,16 +234,33 @@ pub(crate) fn build_diagnostics_confidence(
     events: &[IntuneEvent],
     event_log_analysis: &Option<EventLogAnalysis>,
 ) -> IntuneDiagnosticsConfidence {
+    use cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES;
+
+    let mut reasons = Vec::new();
+    if let Some(analysis) = event_log_analysis {
+        let skipped = analysis
+            .entries
+            .iter()
+            .filter(|entry| entry.message.len() > MAX_REDACTION_TEXT_BYTES)
+            .count();
+        if skipped > 0 {
+            let limit = MAX_REDACTION_TEXT_BYTES / 1024;
+            let noun = if skipped == 1 { "message" } else { "messages" };
+            reasons.push(format!(
+                "Error-code matching skipped {skipped} Windows Event Log {noun} larger than {limit} KiB."
+            ));
+        }
+    }
     if summary.total_events == 0 && summary.total_downloads == 0 {
+        reasons.push("No Intune events or download evidence were available.".to_string());
         return IntuneDiagnosticsConfidence {
             level: IntuneDiagnosticsConfidenceLevel::Unknown,
             score: None,
-            reasons: vec!["No Intune events or download evidence were available.".to_string()],
+            reasons,
         };
     }
 
     let mut score: f64 = 0.15;
-    let mut reasons = Vec::new();
     let failed_events = events
         .iter()
         .filter(|event| matches!(event.status, IntuneStatus::Failed | IntuneStatus::Timeout))

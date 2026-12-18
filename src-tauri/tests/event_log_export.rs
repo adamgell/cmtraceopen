@@ -112,6 +112,41 @@ fn check_native_fallback_identity(status: &str, name: &str, value: &str) {
 }
 
 #[test]
+fn native_fallback_keeps_status_when_identity_conflicts_are_appended() {
+    use app_lib::event_log::rendered::parse_xml_to_record;
+    use cmtraceopen_parser::eventmap::MapRegistry;
+
+    let xml = r#"<Event>
+  <System><Provider Name='Provider'/><EventID>7</EventID></System>
+  <EventData>
+    <Data Name='Account Name'>fixture-account</Data>
+    <Data Name='Status'>0x80070005</Data>
+    <Data Name='ActivityId'>activity-a</Data>
+    <Data Name='CorrelationID'>activity-b</Data>
+  </EventData>
+</Event>"#;
+    let event = parse_xml_to_record(xml, "Application", &MapRegistry::new(), None).unwrap();
+    assert_eq!(event.event_data[4].name, "IdentityConflict");
+    assert_eq!(
+        event.message,
+        build_event_data_summary(&event.event_data[..4])
+    );
+
+    let json = export_records(&[event], ExportFormat::Json).unwrap();
+    let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+    let row = &rows[0];
+    assert!(!json.contains("fixture-account"));
+    assert!(
+        row.message.contains("; Status: 0x80070005;"),
+        "{}",
+        row.message
+    );
+    assert!(!row.message.contains("IdentityConflict"));
+    assert_eq!(row.event_data[4].name, "IdentityConflict");
+    assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+}
+
+#[test]
 fn native_fallback_keeps_the_complete_upn_token_before_status() {
     let prefix = "x".repeat(70);
     let upn = "fixture-user@example.invalid";

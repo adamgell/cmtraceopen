@@ -7,7 +7,8 @@
 
 use crate::error_db::lookup::{detect_error_code_spans, lookup_error_code, ErrorLookupResult};
 use crate::intune::apps::windows::common::{
-    blank_redaction_tokens, is_redaction_token, redact_text, redact_text_parts, split_leading_token,
+    blank_redaction_tokens, is_redaction_token, redact_text, redact_text_parts,
+    split_leading_token, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
 };
 use crate::intune::apps::windows::ime::models::{EventLogChannel, EventLogEntry, EventLogSeverity};
 use crate::intune::common::identity::guid_re;
@@ -433,6 +434,10 @@ fn xml_element_text_len(text: &str, element: &str) -> Option<usize> {
             remaining = &cdata[cdata.find("]]>")? + 3..];
             continue;
         }
+        if let Some(comment) = markup.strip_prefix("<!--") {
+            remaining = &comment[comment.find("-->")? + 3..];
+            continue;
+        }
         let closing = markup.strip_prefix("</")?.strip_prefix(element)?;
         let length = text.len() - markup.len();
         return (length > 0 && closing.trim_start().starts_with('>')).then_some(length);
@@ -735,6 +740,9 @@ fn error_exclusion_ranges(message: &str) -> [Vec<Range<usize>>; 4] {
 /// Prepare an event message for whole-token matching against known error codes.
 /// Blank only excluded spans so another occurrence of the same code remains searchable.
 pub fn error_code_search_text(message: &str) -> String {
+    if message.len() > MAX_REDACTION_TEXT_BYTES {
+        return String::new();
+    }
     let projected = if contains_xml_markup(message) {
         redact_diagnostic_xml(message)
     } else {
@@ -2001,6 +2009,8 @@ fn mask_xml_layer(
     }
     let mut reader = Reader::from_str(input.as_ref());
     reader.config_mut().check_comments = true;
+    // CDATA can contain literal ampersands alongside embedded markup.
+    reader.config_mut().allow_dangling_amp = cdata_breaks.is_some();
     let mut masked = String::with_capacity(value.len());
     let mut copied = 0;
     let mut body = String::new();
@@ -2108,19 +2118,19 @@ fn unfinished_event_part(part: &str) -> bool {
     trimmed.is_empty() || trimmed.ends_with([':', '='])
 }
 
+// Omitted ranges count the message as position zero, followed by the token
+// fields. A field can have no visible slot when it closes a hidden credential.
 fn visit_normalized_event_text(
     message: &str,
-    fields: &[&str],
+    fields: &[(Option<usize>, &str)],
     mut visit: impl FnMut(String, bool),
-) {
-    use crate::intune::apps::windows::common::{
-        MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
-    };
-
+) -> Vec<Range<usize>> {
+    let mut omitted = Vec::new();
+    let mut chunk_start = 0;
     let mut text = String::new();
     let mut group = Vec::new();
     for (index, part) in std::iter::once(message)
-        .chain(fields.iter().copied())
+        .chain(fields.iter().map(|&(_, part)| part))
         .enumerate()
     {
         group.push(part);
@@ -2128,12 +2138,15 @@ fn visit_normalized_event_text(
         if index < fields.len() && unfinished_event_part(part) {
             continue;
         }
+        let group_start = index + 1 - group.len();
         let projected = redact_text_parts(group[0], &group[1..]);
         if projected == REDACTION_OVERSIZE_MARKER {
             // An omitted opening tag could conceal the meaning of later fragments.
-            if group.iter().any(|part| contains_xml_markup(part)) {
+            if group.iter().any(|part| part.contains('<')) {
+                omitted.push(group_start..fields.len() + 1);
                 break;
             }
+            omitted.push(group_start..index + 1);
             group.clear();
             continue;
         }
@@ -2144,14 +2157,20 @@ fn visit_normalized_event_text(
             if let Some(start) = text.rfind('<') {
                 if starts_xml_markup(&text[start + 1..]) && !text[start..].contains('>') {
                     text.truncate(start);
+                    omitted.push(chunk_start..fields.len() + 1);
                     break;
                 }
                 text = mask_sensitive_xml(&text);
                 if text.ends_with("[redacted]") || text.len() > MAX_REDACTION_TEXT_BYTES {
+                    omitted.push(chunk_start..fields.len() + 1);
+                    if text.len() > MAX_REDACTION_TEXT_BYTES {
+                        text.clear();
+                    }
                     break;
                 }
             }
             visit(std::mem::take(&mut text), false);
+            chunk_start = group_start;
         }
         // Commas delimit outcome clauses while keeping nearby bare numbers in error context.
         if !text.is_empty() {
@@ -2162,10 +2181,12 @@ fn visit_normalized_event_text(
     if contains_xml_markup(&text) {
         text = mask_sensitive_xml(&text);
         if text.len() > MAX_REDACTION_TEXT_BYTES {
+            omitted.push(chunk_start..fields.len() + 1);
             text.clear();
         }
     }
     visit(text, true);
+    omitted
 }
 
 /// Adapts an event while scanning both normalized fields and the provider's raw XML for error
@@ -2215,7 +2236,7 @@ fn adapt_event_entry_for_family(
             pending_credential = unfinished_event_part(field);
             if !pending_credential {
                 // Close the label without consuming the next independent field.
-                token_fields.push("[redacted]");
+                token_fields.push((None, "[redacted]"));
             }
         } else {
             pending_credential = EMPTY_CREDENTIAL.is_match(field);
@@ -2247,13 +2268,15 @@ fn adapt_event_entry_for_family(
                 values.push(Cow::Owned(short));
             }
         } else if !hidden {
-            token_fields.push(field.as_str());
+            token_fields.push((Some(visible_fields.len() - 1), field.as_str()));
         }
     }
     if let Cow::Owned(message) = blank_rendered_identity_fields(&entry.message, &identity_fields) {
         entry.message = message;
     }
-    let visible_xml = if raw_xml.is_empty() {
+    let visible_xml = if raw_xml.len() > MAX_REDACTION_TEXT_BYTES {
+        REDACTION_OVERSIZE_MARKER.to_owned()
+    } else if raw_xml.is_empty() {
         String::new()
     } else {
         crate::intune::apps::windows::common::redact_xml_text(&mask_xml_layer(
@@ -2267,7 +2290,7 @@ fn adapt_event_entry_for_family(
     let mut explicit_success_signal = false;
     let mut errors = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    visit_normalized_event_text(&entry.message, &token_fields, |mut text, last| {
+    let omitted = visit_normalized_event_text(&entry.message, &token_fields, |mut text, last| {
         let visible = blank_redaction_tokens(&text);
         let visible = blank_identity_ranges(&visible, &[correlation_id_ranges(&text)]);
         explicit_failure_signal |= explicit_failure(&visible);
@@ -2282,6 +2305,17 @@ fn adapt_event_entry_for_family(
             }
         }
     });
+    let capped = !omitted.is_empty() || visible_xml == REDACTION_OVERSIZE_MARKER;
+    for range in omitted {
+        if range.start == 0 {
+            entry.message = REDACTION_OVERSIZE_MARKER.to_owned();
+        }
+        for &(slot, _) in &token_fields[range.start.saturating_sub(1)..range.end - 1] {
+            if let Some(slot) = slot {
+                visible_fields[slot] = "";
+            }
+        }
+    }
     let pairs = event_data_pairs(&visible_fields, &visible_xml);
     let status_success = event_status(&pairs)
         .as_ref()
@@ -2353,6 +2387,16 @@ fn adapt_event_entry_for_family(
                     .to_string(),
             ],
         });
+    }
+    if capped {
+        findings.push(rule_coverage_finding(
+            &evidence,
+            family_label(family),
+            "event-text-capped",
+            CoverageState::Capped,
+            "Some event text was omitted at the redaction size limit.".into(),
+            "Inspect the original event for additional details.".into(),
+        ));
     }
     EventDiagnosis {
         evidence: vec![evidence],
@@ -2928,14 +2972,19 @@ fn redact_finding(finding: &mut DiagnosisFinding, machines: &MachineReplacements
 }
 
 fn redact_error_token(token: &mut ErrorToken, machines: &MachineReplacements<'_>) {
-    token.raw = redact_identifier(&token.raw, machines);
-    if let Some(hex) = &mut token.hex {
-        // Preserve the lookup's canonical code only when it matches the parsed number.
-        let canonical = token
+    // A machine can have the same spelling as a real code. Trust only a
+    // canonical hex value independently confirmed by the parsed number.
+    let canonical = !token.malformed
+        && token
             .decimal
             .and_then(|decimal| i32::try_from(decimal).ok())
-            .is_some_and(|decimal| *hex == format!("0x{:08X}", decimal as u32));
-        if token.malformed || !canonical {
+            .zip(token.hex.as_deref())
+            .is_some_and(|(decimal, hex)| hex == format!("0x{:08X}", decimal as u32));
+    if !canonical || token.hex.as_deref() != Some(&token.raw) {
+        token.raw = redact_identifier(&token.raw, machines);
+    }
+    if !canonical {
+        if let Some(hex) = &mut token.hex {
             *hex = redact_identifier(hex, machines);
         }
     }

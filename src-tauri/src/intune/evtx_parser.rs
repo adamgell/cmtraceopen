@@ -1409,6 +1409,9 @@ fn correlate_by_time_window_channel(
 }
 
 fn matches_error_code(message: &str, lower_codes: &[String]) -> bool {
+    if message.len() > cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES {
+        return false;
+    }
     let matches = |text: &str| {
         lower_codes
             .iter()
