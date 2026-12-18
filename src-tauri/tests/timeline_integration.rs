@@ -864,6 +864,45 @@ mod native_observation_identity {
     }
 
     #[test]
+    fn omitted_peer_survives_when_admitted_and_displaced_warnings_exceed_the_projection() {
+        use cmtraceopen_parser::unified_timeline::{
+            TimelineCorrelationConfidence, MAX_CORRELATION_GAPS, MAX_TIMELINE_CORRELATION_ORIGINS,
+        };
+
+        let batch = |count, start, time| {
+            let mut rows = vec![activity_event(); count];
+            for (index, row) in rows.iter_mut().enumerate() {
+                row.event_record_id = start + index as u64;
+                row.timestamp_epoch = time;
+            }
+            rows
+        };
+        let limit = MAX_TIMELINE_CORRELATION_ORIGINS;
+        let mut timeline = build(&[], &batch(limit + 1, 200_000, 1_000));
+        let survivor = origin_id(&timeline.items[limit - 1].origin);
+        assert!(timeline.edges.is_empty());
+        append(
+            &mut timeline,
+            &[],
+            &batch(MAX_CORRELATION_GAPS, 100_000, 500),
+        );
+        assert!(timeline.edges.is_empty());
+        assert!(timeline.coverage_gaps.len() <= MAX_CORRELATION_GAPS + 1);
+        timeline
+            .items
+            .retain(|item| origin_id(&item.origin) == survivor);
+        assert_eq!(timeline.items.len(), 1);
+        let mut restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&timeline).unwrap()).unwrap();
+        append(&mut restored, &[], &batch(1, 300_000, 2_000));
+        assert_eq!(restored.edges.len(), 1);
+        let edge = &restored.edges[0];
+        assert_eq!(edge.strength, TimelineCorrelationStrength::Ambiguous);
+        assert_eq!(edge.confidence, TimelineCorrelationConfidence::Unknown);
+        assert_eq!(edge.coverage.gap.as_ref().unwrap().source, survivor);
+    }
+
+    #[test]
     fn surviving_omission_outlives_temporary_projection_displacement() {
         use cmtraceopen_parser::unified_timeline::{
             correlate_origins_with_omissions, TimelineCorrelationConfidence,

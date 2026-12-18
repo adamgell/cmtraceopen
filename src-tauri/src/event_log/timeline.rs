@@ -11,9 +11,9 @@ use cmtraceopen_parser::unified_timeline::{
     bundle_from_source, correlate_origins_with_prior_gaps, event_copy_key, event_copy_priority,
     event_origin_base_id, event_record_reuse_gap, from_log_entry, has_reused_event_record_numbers,
     is_transport_projected, merge, origin_sort_cmp, retained_omissions, TimelineCorrelationEdge,
-    TimelineCoverageGap, TimelineItem, TimelineOrigin, TimelineSeverity, UnifiedTimeline,
-    UnplacedItem, UnplacedReason, MAX_TIMELINE_CORRELATION_ORIGINS, REUSED_EVENT_RECORD_ID,
-    TRANSPORT_PROJECTED_EVENT,
+    TimelineCoverageGap, TimelineItem, TimelineOmission, TimelineOrigin, TimelineSeverity,
+    UnifiedTimeline, UnplacedItem, UnplacedReason, MAX_TIMELINE_CORRELATION_ORIGINS,
+    REUSED_EVENT_RECORD_ID, TRANSPORT_PROJECTED_EVENT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -508,6 +508,7 @@ fn from_event_with_timestamp(
         return Err(Box::new(UnplacedItem {
             origin,
             reason: UnplacedReason::MissingTimestamp,
+            omission: None,
         }));
     };
 
@@ -516,6 +517,7 @@ fn from_event_with_timestamp(
         severity: severity_of(record.level),
         message: compact_timeline_text(&record.message, MAX_TIMELINE_MESSAGE_BYTES).0,
         message_projected: false,
+        omission: None,
         origin,
     })
 }
@@ -785,9 +787,48 @@ fn refresh_correlations_with_limit(
             ),
         });
     }
+    drop(restored_copies);
+    // Keep only a small reason on each surviving row. The display budget and
+    // active projection can both fill independently on successive appends.
+    let warnings: HashMap<_, _> = prior_gaps
+        .iter()
+        .copied()
+        .chain(gaps.iter())
+        .chain(&omission_witnesses)
+        .filter_map(|gap| {
+            Some((
+                gap.source.as_str(),
+                TimelineOmission::from_reason(&gap.reason)?,
+            ))
+        })
+        .collect();
+    if !warnings.is_empty() {
+        let rows = timeline
+            .items
+            .iter_mut()
+            .map(|row| (&row.origin, &mut row.omission))
+            .chain(
+                timeline
+                    .unplaced
+                    .iter_mut()
+                    .map(|row| (&row.origin, &mut row.omission)),
+            );
+        for (origin, reason) in rows {
+            if let TimelineOrigin::Event {
+                stable_id,
+                duplicate_of,
+                ..
+            } = origin
+            {
+                *reason = warnings
+                    .get(stable_id.as_str())
+                    .or_else(|| warnings.get(duplicate_of.as_deref()?))
+                    .copied();
+            }
+        }
+    }
     timeline.edges = edges;
     timeline.coverage_gaps = gaps;
-    timeline.omission_witnesses = omission_witnesses;
 }
 
 enum PendingEventItem {
@@ -981,14 +1022,13 @@ impl TimelineBuilder {
     }
 
     pub(crate) fn finish(self) -> UnifiedTimeline {
-        self.finish_with_prior_gaps(&[], &[], &[])
+        self.finish_with_prior_gaps(&[], &[])
     }
 
     fn finish_with_prior_gaps(
         mut self,
         prior: &[TimelineCoverageGap],
         prior_edges: &[TimelineCorrelationEdge],
-        omission_witnesses: &[TimelineCoverageGap],
     ) -> UnifiedTimeline {
         self.events.sort_by(|left, right| {
             left.message()
@@ -1004,13 +1044,13 @@ impl TimelineBuilder {
         });
         let mut placed = self.log_placed;
         let mut unplaced = self.log_unplaced;
-        let retained = placed
+        let rows = placed
             .iter()
-            .map(|item| &item.origin)
-            .chain(unplaced.iter().map(|item| &item.origin))
-            .filter(|origin| matches!(origin, TimelineOrigin::Event { .. }));
-        let omissions =
-            retained_omissions(retained.clone(), prior, prior_edges, omission_witnesses);
+            .map(|item| (&item.origin, item.omission))
+            .chain(unplaced.iter().map(|item| (&item.origin, item.omission)))
+            .filter(|(origin, _)| matches!(origin, TimelineOrigin::Event { .. }));
+        let omissions = retained_omissions(rows.clone(), prior, prior_edges);
+        let retained = rows.map(|(origin, _)| origin);
         let prior_gaps: Vec<_> = omissions.iter().collect();
         let retained_len = retained.clone().count();
         let mut occurrences = event_occurrences(
@@ -1190,8 +1230,7 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[E
             }
         }
     }
-    *timeline =
-        builder.finish_with_prior_gaps(&prior, &timeline.edges, &timeline.omission_witnesses);
+    *timeline = builder.finish_with_prior_gaps(&prior, &timeline.edges);
     timeline
         .coverage_gaps
         .extend(prior.into_iter().filter(|gap| {
