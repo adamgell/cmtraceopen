@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- The webview now restricts production scripts to local assets and allows Tauri IPC for native commands (#681). The splash screen uses a linked stylesheet so the app can apply its layout and Fluent theme at runtime. Development builds use a separate policy for Vite.
 - Secure Boot elevation passes file paths as literal arguments and preserves PowerShell output and exit codes, including when a path contains spaces, apostrophes or brackets (#682).
 
 ### Changed
@@ -159,8 +160,6 @@ This release carries forward all product changes from the unpublished 1.6.1 draf
 - **Event, timeline, marker and registry interactions (#583)**: Reject stale source transitions, preserve lossless event-record IDs and source identity, serialize marker persistence, retain dirty markers after I/O errors, and keep source failures visible. Improve registry keyboard/focus behavior, dialog ownership and focus restoration, and native Always on Top state/listener handling.
 - **Windows file-association ownership (#583)**: Verify the selected handler, scope prompts to the installed edition, and clean up stable/nightly and Full/Lite runtime registrations during uninstall without treating an ordinary NSIS uninstall as a different channel.
 - **Evidence collection and shared text matching (#583, #632, #644)**: Make collection bundle timestamps and identifiers culture-independent. Consolidate caseless matching and group Autopilot distinct values using that shared normalization; retain the existing workload-specific masking rules.
-
-- **The webview carries a content security policy (#681)**: `tauri.conf.json` had `"csp": null`, so Tauri injected nothing and the render path - the one place crafted log text reaches the DOM - had no policy between it and the webview's other authority. The app now ships `default-src 'self'` with the three allowances its own code needs, each checked against the built artifact rather than assumed: `script-src 'self'` because the production build emits **no** inline scripts (the one inline `<style>` block is the splash, and 2039 React inline styles are why `style-src 'unsafe-inline'` is required), and `connect-src 'self' ipc: http://ipc.localhost` because that is the origin `tauri` itself builds IPC requests against, in the `tauri` crate rather than this repository (`tauri/src/ipc/protocol.rs`). A `devCsp` is set too: the schema says the production value is injected on dev when it is absent, and Vite's HMR needs inline scripts and a websocket the production policy correctly refuses.
 
 ### Build & CI
 
