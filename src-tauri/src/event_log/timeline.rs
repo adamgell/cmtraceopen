@@ -787,7 +787,6 @@ fn refresh_correlations_with_limit(
             ),
         });
     }
-    drop(restored_copies);
     // Keep only a small reason on each surviving row. The display budget and
     // active projection can both fill independently on successive appends.
     let warnings: HashMap<_, _> = prior_gaps
@@ -802,6 +801,20 @@ fn refresh_correlations_with_limit(
             ))
         })
         .collect();
+    // A restored copy can stand in for its absent original. All its siblings
+    // still point to that original, including those outside the projection.
+    let mut restored_warnings = HashMap::new();
+    for (origin, representative) in restored_copies.into_values() {
+        if let TimelineOrigin::Event {
+            duplicate_of: Some(original),
+            ..
+        } = origin
+        {
+            if let Some(&warning) = warnings.get(representative.as_str()) {
+                restored_warnings.insert(original.clone(), warning);
+            }
+        }
+    }
     if !warnings.is_empty() {
         let rows = timeline
             .items
@@ -823,7 +836,9 @@ fn refresh_correlations_with_limit(
                 *reason = warnings
                     .get(stable_id.as_str())
                     .or_else(|| warnings.get(duplicate_of.as_deref()?))
-                    .copied();
+                    .or_else(|| restored_warnings.get(duplicate_of.as_deref()?))
+                    .copied()
+                    .or(*reason);
             }
         }
     }

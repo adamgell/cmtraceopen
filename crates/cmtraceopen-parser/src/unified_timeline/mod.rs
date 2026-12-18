@@ -1632,12 +1632,18 @@ pub fn correlate_timeline(
     items: &[TimelineItem],
     unplaced: &[UnplacedItem],
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
-    correlate_origins(
-        items
-            .iter()
-            .map(|item| &item.origin)
-            .chain(unplaced.iter().map(|item| &item.origin)),
-    )
+    let rows = items
+        .iter()
+        .map(|item| (&item.origin, item.omission))
+        .chain(unplaced.iter().map(|item| (&item.origin, item.omission)));
+    let omissions = retained_omissions(rows.clone(), &[], &[]);
+    let prior: Vec<_> = omissions.iter().collect();
+    let (edges, gaps, _) = correlate_origins_with_prior_gaps(
+        rows.map(|(origin, _)| origin),
+        std::iter::empty(),
+        &prior,
+    );
+    (edges, gaps)
 }
 
 /// Correlates a caller-selected set of timeline origins.

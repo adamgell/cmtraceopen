@@ -1076,6 +1076,87 @@ mod native_observation_identity {
     }
 
     #[test]
+    fn restored_omission_survives_successive_copy_selections() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_origins_with_omissions, TimelineCorrelationConfidence, TimelineOrigin,
+        };
+
+        let mut timeline = build(&[], &vec![activity_event(); 3]);
+        let mut peer = activity_event();
+        peer.event_record_id += 1;
+        let omitted = build(&[], std::slice::from_ref(&peer));
+        (timeline.edges, timeline.coverage_gaps) = correlate_origins_with_omissions(
+            timeline.items.iter().map(|item| &item.origin),
+            [&omitted.items[0].origin],
+        );
+        assert_eq!(timeline.coverage_gaps.len(), 1);
+        let mut unrelated = activity_event();
+        unrelated.event_record_id += 2;
+        unrelated.activity_id = Some("{other}".into());
+        append(&mut timeline, &[], std::slice::from_ref(&unrelated));
+        let mut restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&timeline).unwrap()).unwrap();
+        restored.items.retain(|item| {
+            matches!(
+                &item.origin,
+                TimelineOrigin::Event {
+                    duplicate_of: Some(_),
+                    ..
+                }
+            )
+        });
+        assert_eq!(restored.items.len(), 2);
+        assert!(restored.items.iter().all(|item| item.omission.is_some()));
+        unrelated.event_record_id += 1;
+        append(&mut restored, &[], &[unrelated]);
+        for copy in restored.items.iter().filter(|item| {
+            matches!(
+                &item.origin,
+                TimelineOrigin::Event {
+                    duplicate_of: Some(_),
+                    ..
+                }
+            )
+        }) {
+            let mut selected = restored.clone();
+            selected.items = vec![copy.clone()];
+            peer.event_record_id += 10;
+            append(&mut selected, &[], std::slice::from_ref(&peer));
+            assert_eq!(selected.edges.len(), 1);
+            assert_eq!(
+                selected.edges[0].strength,
+                TimelineCorrelationStrength::Ambiguous
+            );
+            assert_eq!(
+                selected.edges[0].confidence,
+                TimelineCorrelationConfidence::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn restored_omission_survives_direct_row_correlation() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_timeline, TimelineCorrelationConfidence, TimelineOmission,
+        };
+
+        let mut peer = activity_event();
+        peer.event_record_id += 1;
+        let mut timeline = build(&[], &[activity_event(), peer]);
+        assert_eq!(
+            timeline.edges[0].strength,
+            TimelineCorrelationStrength::Exact
+        );
+        timeline.items[0].omission = Some(TimelineOmission::MissingPeer);
+        let restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&timeline).unwrap()).unwrap();
+        let (edges, _) = correlate_timeline(&restored.items, &restored.unplaced);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].strength, TimelineCorrelationStrength::Ambiguous);
+        assert_eq!(edges[0].confidence, TimelineCorrelationConfidence::Unknown);
+    }
+
+    #[test]
     fn copy_only_append_preserves_omitted_peer_gaps_from_originals() {
         use cmtraceopen_parser::unified_timeline::{
             correlate_origins_with_omissions, TimelineCorrelationConfidence, TimelineOrigin,
