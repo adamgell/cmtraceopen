@@ -270,7 +270,10 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             // could hide an enrollment, so it cannot support an empty result.
             let segment = child.split('\\').next().unwrap_or_default();
             if segment.contains(['{', '}'])
-                || segment.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+                || segment
+                    .split('-')
+                    .map(|group| group.chars().count())
+                    .eq([8, 4, 4, 4, 12])
                 || (segment.contains('-')
                     && segment.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()))
             {
