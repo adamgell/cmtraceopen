@@ -19,6 +19,23 @@ const { ChannelPicker } = await import("./ChannelPicker");
 const { AboutDialog } = await import("../../components/dialogs/AboutDialog");
 const { useUiStore } = await import("../../stores/ui-store");
 
+function requireBridge() {
+  const bridge = invoke.getMockImplementation();
+  if (!bridge) throw new Error("Missing test bridge");
+  return bridge;
+}
+
+function requireListener(name: string) {
+  const listener = listeners.get(name);
+  if (!listener) throw new Error(`Missing ${name} listener`);
+  return listener;
+}
+
+function requireRequestId(id: unknown): string {
+  if (typeof id !== "string" || !id.trim()) throw new Error("Missing request ID");
+  return id;
+}
+
 function AboutAndChannelPicker() {
   const showAboutDialog = useUiStore((state) => state.showAboutDialog);
   const setShowAboutDialog = useUiStore((state) => state.setShowAboutDialog);
@@ -162,6 +179,7 @@ describe("event-log live operations", () => {
         : { status: "denied" as const, detail: "Access denied" };
       const held = deferred<{ channel: string; result: typeof result }>();
       const reads: Array<[string, string]> = [];
+      const readsBeforeClear: string[] = [];
       const enumerate = "evtx_enumerate_remote_channels";
       const query = "evtx_query_remote_channels";
       const terminal = listeners.get("evtx-record-stream-complete");
@@ -190,6 +208,7 @@ describe("event-log live operations", () => {
         const machine = String(args.machine);
         const endpoint = endpoints.get(machine);
         if (!endpoint) throw new Error(`Unexpected mock route ${machine}`);
+        if (useEvtxStore.getState().clearingMachines.has(clearName)) readsBeforeClear.push(name);
         reads.push([name, machine]);
         const { records } = endpoint;
         const channels = [channelInfo(machine, records.length)];
@@ -220,8 +239,6 @@ describe("event-log live operations", () => {
         ? useEvtxStore.getState().enumerateRemoteChannels(readName)
         : useEvtxStore.getState().queryChannels([channel]);
 
-      await Promise.resolve();
-      const readsBeforeClear = reads.slice();
       if (status === "cleared") first.records = [];
       held.resolve({ channel, result });
       const [settled] = await Promise.all([clearing, reading]);
@@ -237,7 +254,7 @@ describe("event-log live operations", () => {
 
   it.each(["button", "stale callback"])("keeps a confirmed Clear in control during Load 1 via %s", async (trigger) => {
     const stopped = deferred<void>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     const terminal = listeners.get("evtx-record-stream-complete");
     if (!terminal) throw new Error("Event Logs stream listener is missing");
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
@@ -295,7 +312,7 @@ describe("event-log live operations", () => {
 
   it("blocks Stop during Clear and retains the unaffected watch after success", async () => {
     const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
       name === "evtx_clear_channel" ? pendingClear.promise : defaultInvoke(name, args)
     );
@@ -327,7 +344,7 @@ describe("event-log live operations", () => {
 
   it("does not Clear a channel that already stopped during a pending all-channel Stop", async () => {
     const systemStop = deferred<unknown>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     let applicationStops = 0;
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
       if (name === "evtx_stop_tail" && args.channel === "System") return systemStop.promise;
@@ -355,7 +372,7 @@ describe("event-log live operations", () => {
   it("does not register a watch when a Start subscriber clears the only channel", async () => {
     const channel = "Application";
     const pending = deferred<{ channel: string; result: { status: "cleared" } }>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
       name === "evtx_clear_channel" ? pending.promise : defaultInvoke(name, args)
     );
@@ -385,7 +402,7 @@ describe("event-log live operations", () => {
 
   it("does not start an invisible watch while the only loaded channel is being cleared", async () => {
     const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
       name === "evtx_clear_channel" ? pendingClear.promise : defaultInvoke(name, args)
     );
@@ -409,7 +426,7 @@ describe("event-log live operations", () => {
 
   it("allows a full tail start after a denied clear finishes", async () => {
     const pendingClear = deferred<{ channel: string; result: { status: "denied"; detail: string } }>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
       name === "evtx_clear_channel" ? pendingClear.promise : defaultInvoke(name, args)
     );
@@ -433,7 +450,7 @@ describe("event-log live operations", () => {
   });
 
   it("restores a stopped watch when the clear command rejects", async () => {
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
       if (name === "evtx_clear_channel") throw new Error("Remote RPC unavailable");
       return defaultInvoke(name, args);
@@ -467,7 +484,7 @@ describe("event-log live operations", () => {
     ["active unsupported mode", { mode: "unsupported", nextSequence: 0, coverageGaps: [] }],
     ["missing coverage gaps", { mode: "polling", nextSequence: 0 }],
   ])("rejects a tail restart with %s after denied Clear", async (_case, status) => {
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     let recovering = false;
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
       if (name === "evtx_clear_channel") {
@@ -508,7 +525,7 @@ describe("event-log live operations", () => {
 
   it("keeps the channel controls disabled when the picker remounts during a clear", async () => {
     const pending = deferred<{ channel: string; result: { status: "denied"; detail: string } }>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
       name === "evtx_clear_channel" ? pending.promise : defaultInvoke(name, args)
     );
@@ -540,7 +557,7 @@ describe("event-log live operations", () => {
 
   it("rejects batches from an invalid tail while another channel is starting", async () => {
     const systemStart = deferred<EvtxTailStatus>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
       if (name === "evtx_start_tail") {
         if (args.channel === "System") return systemStart.promise;
@@ -550,11 +567,14 @@ describe("event-log live operations", () => {
     });
 
     const startup = useEvtxStore.getState().startLiveTail();
-    const requestId = String(invoke.mock.calls.find(([name]) => name === "evtx_start_tail")?.[1].requestId);
+    const requestId: unknown = invoke.mock.calls.find(([name]) => name === "evtx_start_tail")?.[1]?.requestId;
+    if (typeof requestId !== "string" || !requestId) throw new Error("Missing tail request ID");
+    const batch = listeners.get("evtx-tail-batch");
+    if (!batch) throw new Error("Missing tail batch listener");
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(
       "evtx_stop_tail", expect.objectContaining({ channel: "Application", requestId }),
     ));
-    listeners.get("evtx-tail-batch")?.({
+    batch({
       payload: {
         requestId,
         channel: "Application",
@@ -578,12 +598,13 @@ describe("event-log live operations", () => {
     await after.stopLiveTail();
 
     expect(recordsDuringStartup).toEqual([]);
+    expect(after.records).toEqual([]);
     expect(after.tailChannels).toEqual(new Set(["System"]));
   });
 
   it("stops each watch once when reset interrupts Stop during startup", async () => {
     const systemStart = deferred<void>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     const stopped: string[] = [];
     let requestId: unknown;
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
@@ -604,7 +625,7 @@ describe("event-log live operations", () => {
     let startup!: Promise<EvtxTailStatus[]>;
     await act(async () => { startup = useEvtxStore.getState().startLiveTail(); });
     expect(requestId).toBeDefined();
-    listeners.get("evtx-tail-batch")!({
+    requireListener("evtx-tail-batch")({
       payload: {
         requestId, channel: "Application", sequence: 0, mode: "subscription",
         records: [tailRecord(11)], coverageGaps: [],
@@ -627,7 +648,7 @@ describe("event-log live operations", () => {
   it("stops both watches when Stop is requested mid-startup after an Application batch", async () => {
     const systemStart = deferred<void>();
     const applicationStop = deferred<void>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
       if (name === "evtx_start_tail" && args.channel === "System") await systemStart.promise;
       if (name === "evtx_stop_tail" && args.channel === "Application") await applicationStop.promise;
@@ -638,8 +659,8 @@ describe("event-log live operations", () => {
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(
       "evtx_start_tail", expect.objectContaining({ channel: "System" }),
     ));
-    const requestId = invoke.mock.calls.find(([name]) => name === "evtx_start_tail")![1].requestId;
-    listeners.get("evtx-tail-batch")!({
+    const requestId = requireRequestId(invoke.mock.calls.find(([name]) => name === "evtx_start_tail")?.[1]?.requestId);
+    requireListener("evtx-tail-batch")({
       payload: {
         requestId, channel: "Application", sequence: 0, mode: "subscription",
         records: [tailRecord(11)], coverageGaps: [],
@@ -663,7 +684,7 @@ describe("event-log live operations", () => {
 
   it("waits for all live-tail starts before clearing a channel with an early batch", async () => {
     const pending = deferred<EvtxTailStatus>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
       name === "evtx_start_tail" && args.channel === "System" ? pending.promise : defaultInvoke(name, args)
     );
@@ -706,7 +727,7 @@ describe("event-log live operations", () => {
 
   it("keeps a second clear from stopping a different watch on the same source", async () => {
     const pending = deferred<{ channel: string; result: { status: "denied"; detail: string } }>();
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
       name === "evtx_clear_channel" && args.channel === "Application" ? pending.promise : defaultInvoke(name, args)
     );
@@ -744,12 +765,12 @@ describe("event-log live operations", () => {
   });
 
   it("keeps the final tail batch during Stop before a denied Clear", async () => {
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     await useEvtxStore.getState().startLiveTail();
     invoke.mockImplementationOnce(async (name, args) => {
       expect(name).toBe("evtx_stop_tail");
       expect(args.channel).toBe("Application");
-      const handler = listeners.get("evtx-tail-batch")!;
+      const handler = requireListener("evtx-tail-batch");
       for (const channel of ["System", "Application"]) {
         handler({ payload: {
           requestId: args.requestId, channel, sequence: 0,
@@ -776,8 +797,8 @@ describe("event-log live operations", () => {
   it("keeps a delayed pre-Clear batch from claiming a restored watch's sequence zero", async () => {
     const { startLiveTail, clearChannel, stopLiveTail } = useEvtxStore.getState();
     await startLiveTail();
-    const initial = useEvtxStore.getState().tailRequestId!;
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const initial = requireRequestId(useEvtxStore.getState().tailRequestId);
+    const defaultInvoke = requireBridge();
     invoke.mockImplementation((name: string, args: Record<string, unknown>) =>
       name === "evtx_clear_channel"
         ? { channel: args.channel, result: { status: "denied", detail: "Clear denied" } }
@@ -790,7 +811,7 @@ describe("event-log live operations", () => {
     expect(starts).toHaveLength(2);
     const restored = starts[1][1].requestId;
     const deliver = (requestId: string, channel: string, id: number) => {
-      listeners.get("evtx-tail-batch")!({ payload: {
+      requireListener("evtx-tail-batch")({ payload: {
         requestId, channel, sequence: 0, mode: "subscription",
         records: [{ ...tailRecord(id), channel }], coverageGaps: [],
       } });
@@ -813,19 +834,19 @@ describe("event-log live operations", () => {
     useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
     const { startLiveTail, clearChannel, stopLiveTail } = useEvtxStore.getState();
     await startLiveTail();
-    const requestId = useEvtxStore.getState().tailRequestId!;
+    const requestId = requireRequestId(useEvtxStore.getState().tailRequestId);
     const watch = { requestId, channel: "Application", mode: "subscription", coverageGaps: [] };
     invoke.mockResolvedValueOnce({ ...watch, active: false, nextSequence: 1 })
       .mockResolvedValueOnce({
         channel: "Application", result: { status: "denied", detail: "Clear denied" },
       });
     expect((await clearChannel("Application", true)).status).toBe("denied");
-    const restored = invoke.mock.calls.filter(([name]) => name === "evtx_start_tail").at(-1)![1];
-    watch.requestId = restored.requestId;
+    const restored = invoke.mock.calls.filter(([name]) => name === "evtx_start_tail").at(-1)?.[1];
+    watch.requestId = requireRequestId(restored?.requestId);
     const original = ["Application: live tail batch 0 was not received"];
     expect(useEvtxStore.getState().tailCoverageGaps).toEqual(original);
     for (const sequence of [1, 0]) {
-      listeners.get("evtx-tail-batch")!({
+      requireListener("evtx-tail-batch")({
         payload: { ...watch, sequence, records: [tailRecord(22 + sequence)] },
       });
     }
@@ -836,7 +857,7 @@ describe("event-log live operations", () => {
 
   it("uses the restored watch's mode after a denied clear", async () => {
     useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
-    const defaultInvoke = invoke.getMockImplementation()!;
+    const defaultInvoke = requireBridge();
     let restore = false;
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
       if (name === "evtx_clear_channel") {
@@ -982,7 +1003,7 @@ describe("event-log live operations", () => {
       }
       if (name === "evtx_stop_tail") {
         return new Promise<never>((_, reject) => {
-          rejectStops.set(String(args.requestId), reject);
+          rejectStops.set(requireRequestId(args.requestId), reject);
         });
       }
       if (name === "evtx_enumerate_channels") {
@@ -992,7 +1013,7 @@ describe("event-log live operations", () => {
     });
 
     await useEvtxStore.getState().startLiveTail();
-    const staleRequestId = useEvtxStore.getState().tailRequestId!;
+    const staleRequestId = requireRequestId(useEvtxStore.getState().tailRequestId);
     const staleStop = useEvtxStore.getState().stopLiveTail();
     await Promise.resolve();
     await Promise.resolve();
@@ -1019,7 +1040,7 @@ describe("event-log live operations", () => {
     let staleStopAttempts = 0;
     invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
       if (name === "evtx_start_tail") {
-        const requestId = String(args.requestId);
+        const requestId = requireRequestId(args.requestId);
         if (!staleTailRequestId) staleTailRequestId = requestId;
         else currentTailRequestId = requestId;
         return {
@@ -1032,7 +1053,7 @@ describe("event-log live operations", () => {
         };
       }
       if (name === "evtx_stop_tail") {
-        const requestId = String(args.requestId);
+        const requestId = requireRequestId(args.requestId);
         if (requestId === staleTailRequestId) {
           staleStopAttempts += 1;
           if (staleStopAttempts === 1) {
@@ -1059,7 +1080,7 @@ describe("event-log live operations", () => {
         };
       }
       if (name === "evtx_query_channels") {
-        queryRequestId = String(args.requestId);
+        queryRequestId = requireRequestId(args.requestId);
         return new Promise((resolve) => {
           queryResolve = resolve;
         });
@@ -1174,7 +1195,7 @@ describe("event-log live operations", () => {
     const { startLiveTail, stopLiveTail, clearChannel } = useEvtxStore.getState();
     await startLiveTail();
     const requestId = useEvtxStore.getState().tailRequestId;
-    const bridge = invoke.getMockImplementation()!;
+    const bridge = requireBridge();
     let fail = true;
     invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
       if (name === "evtx_stop_tail" && args.requestId === requestId) {
@@ -1193,13 +1214,57 @@ describe("event-log live operations", () => {
     expect(failed.tailCoverageGaps).toEqual(["Application: live tail stop failed (Command 'evtx_stop_tail' failed.)"]);
     expect(useEvtxStore.getState().tailCoverageGaps).toEqual([]);
   });
+  it("blocks Clear while a stale restored watch on the same machine is stopping", async () => {
+    const channel = "Application";
+    const { reset, startLiveTail, clearChannel } = useEvtxStore.getState();
+    const select = (remoteMachine: string) => {
+      reset();
+      useEvtxStore.setState({ sourceMode: "live", remoteMachine, loadedChannels: new Set([channel]) });
+    };
+    select("LAB-A");
+    await startLiveTail();
+    const restored = deferred<void>();
+    const cleanup = deferred<void>();
+    const bridge = invoke.getMockImplementation();
+    if (!bridge) throw new Error("Missing test bridge");
+    let restoredId: string | undefined;
+    let clears = 0;
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_clear_channel" && ++clears === 1) {
+        return { channel, result: { status: "denied", detail: "Clear denied" } };
+      }
+      if (name === "evtx_start_tail" && restoredId === undefined) {
+        restoredId = requireRequestId(args.requestId);
+        await restored.promise;
+      }
+      if (name === "evtx_stop_tail" && args.requestId === restoredId) await cleanup.promise;
+      return bridge(name, args);
+    });
+
+    const first = clearChannel(channel, true);
+    await waitFor(() => expect(restoredId).toBeDefined());
+    select("LAB-B");
+    expect((await startLiveTail())[0]?.active).toBe(true);
+    select("lab-a");
+    restored.resolve(undefined);
+    expect((await first).status).toBe("denied");
+    expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { channel, requestId: restoredId });
+
+    const blocked = await clearChannel(channel, true);
+    const clearsBeforeStop = clears;
+    await act(async () => { cleanup.resolve(undefined); });
+    expect(blocked.status).toBe("unavailable");
+    expect(clearsBeforeStop).toBe(1);
+    expect((await clearChannel(channel, true)).status).toBe("cleared");
+  });
+
   it("keeps Clear blocked until a retired watch on the same machine stops", async () => {
     useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
     const { startLiveTail, enumerateChannels, clearChannel } = useEvtxStore.getState();
     await startLiveTail();
     const requestId = useEvtxStore.getState().tailRequestId;
     const stop = deferred<unknown>();
-    const bridge = invoke.getMockImplementation()!;
+    const bridge = requireBridge();
     invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
       if (name === "evtx_stop_tail" && args.requestId === requestId) return stop.promise;
       if (name === "evtx_enumerate_channels") return [{ name: "Application", eventCount: 0, sourceType: "live" }];
@@ -1214,10 +1279,13 @@ describe("event-log live operations", () => {
     await enumerateChannels();
     expect(useEvtxStore.getState().sourceMode).toBe("live");
     const clear = await clearChannel("Application", true);
-    stop.resolve({ requestId, channel: "Application", active: false, mode: "subscription", nextSequence: 0, coverageGaps: [] });
     expect(clear.status).toBe("unavailable");
     expect(invoke).not.toHaveBeenCalledWith("evtx_clear_channel", expect.anything());
-    await waitFor(async () => expect((await clearChannel("Application", true)).status).toBe("cleared"));
+    await act(async () => {
+      stop.resolve({ requestId, channel: "Application", active: false, mode: "subscription", nextSequence: 0, coverageGaps: [] });
+    });
+    expect((await clearChannel("Application", true)).status).toBe("cleared");
+    expect(invoke.mock.calls.filter(([name]) => name === "evtx_clear_channel")).toHaveLength(1);
   });
   it("rejects a remote prefix exposed after trimming another prefix", async () => {
     await useEvtxStore.getState().enumerateRemoteChannels("// \\\\LAB-A");
@@ -1232,7 +1300,7 @@ describe("event-log live operations", () => {
     const requestId = useEvtxStore.getState().tailRequestId;
     const stop = deferred<unknown>();
     const enumeration = deferred<unknown>();
-    const bridge = invoke.getMockImplementation()!;
+    const bridge = requireBridge();
     let attempts = 0;
     invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
       if (name === "evtx_stop_tail" && args.requestId === requestId) {
@@ -1271,9 +1339,9 @@ describe("event-log live operations", () => {
       useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
       const { startLiveTail, clearChannel, stopLiveTail } = useEvtxStore.getState();
       await startLiveTail();
-      const requestId = useEvtxStore.getState().tailRequestId!;
+      const requestId = requireRequestId(useEvtxStore.getState().tailRequestId);
       const stop = deferred<unknown>();
-      const bridge = invoke.getMockImplementation()!;
+      const bridge = requireBridge();
       let attempts = 0;
       invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
         if (name === "evtx_stop_tail" && ++attempts === 1) return stop.promise;
@@ -1386,7 +1454,7 @@ describe("event-log live operations", () => {
     await startLiveTail();
     const requestId = useEvtxStore.getState().tailRequestId;
     const stop = deferred<never>();
-    const bridge = invoke.getMockImplementation()!;
+    const bridge = requireBridge();
     let attempts = 0;
     invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
       if (name === "evtx_stop_tail" && args.requestId === requestId) {
@@ -1421,7 +1489,7 @@ describe("event-log live operations", () => {
     await startLiveTail();
     const requestId = useEvtxStore.getState().tailRequestId;
     const stop = deferred<never>();
-    const bridge = invoke.getMockImplementation()!;
+    const bridge = requireBridge();
     const path = "/fixtures/System.evtx";
     const system = { ...tailRecord(22), channel: "System", sourceLabel: path };
 
@@ -1461,7 +1529,7 @@ describe("event-log live operations", () => {
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
       if (name === "evtx_start_tail") {
         return new Promise((resolve) => {
-          startResolvers.set(String(args.requestId), resolve);
+          startResolvers.set(requireRequestId(args.requestId), resolve);
         });
       }
       if (name === "evtx_stop_tail") {
@@ -1552,13 +1620,50 @@ describe("event-log live operations", () => {
     expect(useEvtxStore.getState().records.map((record) => record.eventRecordId)).toContain(12);
   });
 
+  it("avoids rescanning ordered tail batches and still splits and fills late gaps", async () => {
+    useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
+    const { startLiveTail, stopLiveTail } = useEvtxStore.getState();
+    await startLiveTail();
+    const requestId = useEvtxStore.getState().tailRequestId;
+    const batch = listeners.get("evtx-tail-batch");
+    if (!requestId || !batch) throw new Error("Missing active tail or batch listener");
+    const watch = { requestId, channel: "Application", mode: "subscription", coverageGaps: [] };
+    const deliver = (sequence: number) => batch({
+      payload: { ...watch, sequence, records: [] },
+    });
+    deliver(0);
+    deliver(1);
+    // Only the received sequence set contains both numeric sentinels.
+    const iteration = vi.spyOn(Set.prototype, Symbol.iterator);
+    let scans: number;
+    try {
+      for (let sequence = 2; sequence < 32; sequence++) deliver(sequence);
+      scans = iteration.mock.contexts.filter((set) => set instanceof Set && set.has(0) && set.has(1)).length;
+    } finally {
+      iteration.mockRestore();
+    }
+    deliver(35);
+    deliver(33);
+    const split = useEvtxStore.getState().tailCoverageGaps;
+    deliver(34);
+    deliver(32);
+    invoke.mockResolvedValueOnce({ ...watch, active: false, nextSequence: 36 });
+    await stopLiveTail();
+    expect(split).toEqual([
+      "Application: live tail batch 32 was not received",
+      "Application: live tail batch 34 was not received",
+    ]);
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual([]);
+    expect(scans).toBe(0);
+  });
+
   it.each([false, true])("reconciles an initial batch gap once during Stop (late delivery %s)", async (late) => {
     useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
     const { startLiveTail, stopLiveTail } = useEvtxStore.getState();
     await startLiveTail();
-    const requestId = useEvtxStore.getState().tailRequestId!;
+    const requestId = requireRequestId(useEvtxStore.getState().tailRequestId);
     const watch = { requestId, channel: "Application", mode: "subscription", coverageGaps: [] };
-    const deliver = (sequence: number) => listeners.get("evtx-tail-batch")!({
+    const deliver = (sequence: number) => requireListener("evtx-tail-batch")({
       payload: { ...watch, sequence, records: [tailRecord(21 + sequence)] },
     });
     deliver(2);
@@ -1647,7 +1752,7 @@ describe("event-log live operations", () => {
     await useEvtxStore.getState().startLiveTail();
     const handler = listeners.get("evtx-tail-batch");
     expect(handler).toBeDefined();
-    const requestId = useEvtxStore.getState().tailRequestId!;
+    const requestId = requireRequestId(useEvtxStore.getState().tailRequestId);
     const record = {
       id: 0,
       eventRecordId: 42,
@@ -1919,7 +2024,7 @@ describe("event-log live operations", () => {
       }
       if (name !== "evtx_query_channels") throw new Error("Unexpected command");
       await refresh.promise;
-      listeners.get("evtx-record-stream-complete")!({ payload: {
+      requireListener("evtx-record-stream-complete")({ payload: {
         requestId: args.requestId, channel: "Application", sequenceCount: 0, totalRecords: 1,
       } });
       return {

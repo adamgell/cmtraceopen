@@ -34,6 +34,14 @@ const { useEvtxStore } = await import("./evtx-store");
 const { openEventLogSource, openEventLogSources } =
   await import("./open-event-log-source");
 
+function liveQueryRequestId(call: readonly unknown[] | undefined): string {
+  if (call?.[0] !== "evtx_query_channels") throw new Error("Missing live query call");
+  const args = call[1];
+  const id = args && typeof args === "object" && "requestId" in args ? args.requestId : undefined;
+  if (typeof id !== "string" || !id.trim()) throw new Error("Missing live query request ID");
+  return id;
+}
+
 function manifest(path: string): EventLogSourceManifest {
   return {
     entries: [{ sourceId: path.toLowerCase(), path, kind: "file" }],
@@ -430,6 +438,8 @@ describe("source-open integration", () => {
 
   it("does not republish a folder error over the query its subscriber started", async () => {
     const { eventLogWorkspace } = await import("./index");
+    const open = eventLogWorkspace.onOpenSource;
+    if (!open) throw new Error("Missing event log source opener");
     const complete = listeners.get("evtx-record-stream-complete");
     if (!complete) throw new Error("Missing live query completion listener");
     const channel = "Application";
@@ -439,7 +449,7 @@ describe("source-open integration", () => {
     useEvtxStore.setState({ sourceMode: "live", channels: [info] });
     invoke.mockReturnValueOnce(reply.promise);
     expandEventLogSources.mockRejectedValueOnce(error);
-    let query!: Promise<void>;
+    let query: Promise<void> | undefined;
     const unsubscribe = useEvtxStore.subscribe((state) => {
       if (state.loadError !== error.message) return;
       unsubscribe();
@@ -447,7 +457,7 @@ describe("source-open integration", () => {
     });
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      await expect(eventLogWorkspace.onOpenSource!(
+      await expect(open(
         { kind: "folder", path: "/logs/unavailable" }, "drag-drop.path-open",
       )).rejects.toBe(error);
     } finally {
@@ -456,7 +466,8 @@ describe("source-open integration", () => {
     }
     const pending = useEvtxStore.getState();
     expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({ channels: [channel] }));
-    const { requestId } = invoke.mock.calls.find(([name]) => name === "evtx_query_channels")![1];
+    if (!query) throw new Error("Subscriber did not start a live query");
+    const requestId = liveQueryRequestId(invoke.mock.calls.find(([name]) => name === "evtx_query_channels"));
     complete({ payload: { channel, requestId, sequenceCount: 0, totalRecords: 0 } });
     reply.resolve({ records: [], channels: [info], totalRecords: 0, parseErrors: 0, errorMessages: [] });
     await query;
@@ -495,7 +506,7 @@ describe("source-open integration", () => {
       "evtx_query_channels",
       expect.objectContaining({ channels: [channel], requestId: expect.any(String) }),
     ));
-    const { requestId } = invoke.mock.lastCall![1];
+    const requestId = liveQueryRequestId(invoke.mock.lastCall);
     const first = record(channel);
     batch({ payload: { channel, requestId, sequence: 0, records: [first] } });
     await Promise.resolve();

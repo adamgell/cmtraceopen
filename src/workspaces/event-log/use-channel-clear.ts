@@ -16,6 +16,8 @@ import { useUiStore } from "../../stores/ui-store";
 export interface ChannelClearOptions {
   /** The store's action: clears `channel` on the machine, stopping its live tail first. */
   clearChannel: (channel: string, confirmed: boolean) => Promise<EvtxClearStatusResult>;
+  /** Read at settlement because a filter edit can queue a refresh during Clear. */
+  isDeferredError?: (channel: string, message: string) => boolean;
   /** Only a loaded channel can be chosen; a chosen channel that stops being loaded is dropped. */
   loadedChannels: ReadonlySet<string>;
   /** The pane's channel filter: where focus goes when the clear controls cannot take it. */
@@ -51,6 +53,7 @@ export interface ChannelClearWorkflow {
 
 export function useChannelClear({
   clearChannel,
+  isDeferredError,
   loadedChannels,
   channelFilterRef,
 }: ChannelClearOptions): ChannelClearWorkflow {
@@ -181,6 +184,9 @@ export function useChannelClear({
         setClearingChannel(null);
         return clearTargetRef.current === channel;
       };
+      const reportFailure = (message: string) => {
+        if (!isDeferredError?.(channel, message)) setClearError(message);
+      };
       void clearChannel(channel, true)
         .then((result) => {
           if (!releasePendingClear()) return;
@@ -189,7 +195,7 @@ export function useChannelClear({
             setClearTarget(null);
             setClearError(null);
           } else if ("detail" in result) {
-            setClearError(result.detail);
+            reportFailure(result.detail);
           } else {
             setClearError(
               result.status === "cancelled"
@@ -200,7 +206,7 @@ export function useChannelClear({
         })
         .catch((error: unknown) => {
           if (!releasePendingClear()) return;
-          setClearError(error instanceof Error ? error.message : String(error));
+          reportFailure(error instanceof Error ? error.message : String(error));
         });
     },
     onStatusFocus: () => {

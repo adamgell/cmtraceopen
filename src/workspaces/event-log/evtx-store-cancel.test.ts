@@ -60,6 +60,14 @@ interface QueryArgs {
   requestId?: string;
 }
 
+function requireQuery(args: QueryArgs | undefined) {
+  const channel = args?.channels?.[0];
+  const requestId = args?.requestId;
+  if (typeof channel !== "string" || !channel.trim()) throw new Error("Missing query channel");
+  if (typeof requestId !== "string" || !requestId.trim()) throw new Error("Missing query request ID");
+  return { channel, requestId };
+}
+
 /** Delivers a record batch the way the backend emits one. */
 function deliver(
   channelName: string,
@@ -167,7 +175,7 @@ describe("cancelling an in-flight channel load", () => {
     });
     invoke.mockImplementation(async (name: string, args: QueryArgs) => {
       if (name !== "evtx_query_remote_channels") return undefined;
-      const channel = args.channels![0];
+      const { channel } = requireQuery(args);
       started.push(channel);
       deliver(channel, 0, [{ ...recordFor(channel, 1), sourceLabel: `Remote: ${machine}` }], args.requestId);
       await release.promise;
@@ -216,7 +224,7 @@ describe("cancelling an in-flight channel load", () => {
     const started: string[] = [];
     invoke.mockImplementation(async (name: string, args: QueryArgs) => {
       if (name !== "evtx_query_channels") return;
-      const channel = args.channels![0];
+      const { channel } = requireQuery(args);
       started.push(channel);
       deliver(channel, 0, [recordFor(channel, 1)], args.requestId);
       await release.promise;
@@ -256,7 +264,7 @@ describe("cancelling an in-flight channel load", () => {
         last.resolve(undefined);
         return;
       }
-      const channel = args.channels![0];
+      const { channel } = requireQuery(args);
       started.push(channel);
       await (channel === "ForwardedEvents" ? last : firstFour).promise;
       complete(channel, 0, 0, args.requestId);
@@ -305,7 +313,7 @@ describe("cancelling an in-flight channel load", () => {
     invoke.mockImplementation(async (name: string, args: QueryArgs) => {
       if (name === "evtx_cancel_channel_query") return;
       expect(name).toBe("evtx_query_channels");
-      queries.push(args.requestId!);
+      queries.push(requireQuery(args).requestId);
       await finalReply.promise;
       deliver(channel, 0, [recordFor(channel, 10 + queries.length)], args.requestId);
       complete(channel, 1, 1, args.requestId);

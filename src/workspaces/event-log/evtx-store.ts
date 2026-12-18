@@ -262,6 +262,7 @@ let preservedSelectedRecordKey: string | null = null;
 
 const tailSequences = new Map<string, {
   received: Set<number>;
+  highest: number;
   inheritedGaps: ReadonlySet<string>;
 }>();
 const tailSequenceSnapshots = new Map<string, Set<number>>();
@@ -2284,20 +2285,22 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           const message = error instanceof Error ? error.message : String(error);
           gaps = [`${channel}: live tail unavailable (${message})`];
         } finally {
-          if (!status?.active && !pendingTailStops.get(requestId)?.has(channel)) {
+          if (status?.active) {
+            // Register stale cleanup before finishing can release the watch's machine.
+            cleanupStaleTailStart(requestId, sourceRequestId, [channel]);
+          } else if (!pendingTailStops.get(requestId)?.has(channel)) {
             restoredWatchIds.delete(key);
           }
           finishTailStart(requestId);
         }
-        if (!ownsClearTail()) {
-          if (status?.active) cleanupStaleTailStart(requestId, sourceRequestId, [channel]);
-        } else if (status?.active) {
+        const stillOwnsTail = ownsClearTail();
+        if (stillOwnsTail && status?.active) {
           activeTailModes.set(channel, status.mode);
           set((current) => ({
             tailMode: aggregateTailMode([...activeTailModes.values()]),
             tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, gaps),
           }));
-        } else {
+        } else if (stillOwnsTail) {
           activeTailChannels.delete(channel);
           activeTailModes.delete(channel);
           tailSequences.delete(tailSequenceKey(requestId, channel));
@@ -2891,6 +2894,7 @@ listen<EvtxTailBatch>("evtx-tail-batch", (event) => {
     // A restored watch can reconcile only its own provisional gaps.
     watch = {
       received: new Set<number>(),
+      highest: -1,
       inheritedGaps: new Set(useEvtxStore.getState().tailCoverageGaps.filter(
         (gap) => gap.startsWith(`${payload.channel}: live tail batch`)
       )),
@@ -2900,13 +2904,17 @@ listen<EvtxTailBatch>("evtx-tail-batch", (event) => {
   const { received: sequences, inheritedGaps } = watch;
   if (sequences.has(payload.sequence)) return;
 
-  // One out-of-order delivery can open, split or fill a missing range.
-  // Only the neighboring sequence numbers can change that range.
+  // Only late deliveries need a search for both neighbors of a missing range.
   let previous = -1;
   let next = Infinity;
-  for (const sequence of sequences) {
-    if (sequence < payload.sequence) previous = Math.max(previous, sequence);
-    else next = Math.min(next, sequence);
+  if (payload.sequence > watch.highest) {
+    previous = watch.highest;
+    watch.highest = payload.sequence;
+  } else {
+    for (const sequence of sequences) {
+      if (sequence < payload.sequence) previous = Math.max(previous, sequence);
+      else next = Math.min(next, sequence);
+    }
   }
   const replaced = Number.isFinite(next)
     ? missingTailRange(payload.channel, previous + 1, next - 1)

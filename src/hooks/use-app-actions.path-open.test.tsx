@@ -123,11 +123,15 @@ describe("openPathForActiveWorkspace event-log", () => {
       });
       try {
         const [drop] = await Promise.allSettled([result.current.openPathForActiveWorkspace(path)]);
-        expect(replacement).toBeDefined();
+        if (!replacement) throw new Error("Subscriber did not start a replacement query");
         const query = vi.mocked(invoke).mock.calls.find(([name]) => name === "evtx_query_channels");
-        expect(query).toBeDefined();
-        const { requestId } = query![1] as { requestId: string };
-        listeners.get("evtx-record-stream-complete")!({
+        if (!query) throw new Error("Missing live query call");
+        const args = query[1];
+        const requestId = args && typeof args === "object" && "requestId" in args ? args.requestId : undefined;
+        if (typeof requestId !== "string" || !requestId.trim()) throw new Error("Missing live query request ID");
+        const complete = listeners.get("evtx-record-stream-complete");
+        if (!complete) throw new Error("Missing live query completion listener");
+        complete({
           payload: { channel: "System", requestId, sequenceCount: 0, totalRecords: 0 },
         });
         await replacement;

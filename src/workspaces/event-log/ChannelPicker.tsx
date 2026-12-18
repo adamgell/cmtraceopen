@@ -145,7 +145,15 @@ export function ChannelPicker() {
     paneMeasure,
   );
 
-  const clearWorkflow = useChannelClear({ clearChannel, loadedChannels, channelFilterRef });
+  const clearWorkflow = useChannelClear({
+    clearChannel,
+    loadedChannels,
+    channelFilterRef,
+    isDeferredError: (channel, message) => {
+      const deferred = useEvtxStore.getState().deferredClearError;
+      return deferred?.channel === channel && deferred.message === message;
+    },
+  });
 
   const { windowsLogs, serviceTree } = useMemo(() => buildTree(channels), [channels]);
 
