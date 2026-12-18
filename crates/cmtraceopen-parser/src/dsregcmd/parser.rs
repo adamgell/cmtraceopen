@@ -1,7 +1,7 @@
 use regex::Regex;
 
 use crate::dsregcmd::models::DsregcmdFacts;
-use crate::intune::apps::windows::common::is_credential_property;
+use crate::intune::apps::windows::common::starts_redacted_field;
 use std::sync::OnceLock;
 
 fn field_line_re() -> &'static Regex {
@@ -12,50 +12,36 @@ fn field_line_re() -> &'static Regex {
     })
 }
 
-/// A named status field after a blank tenant or device ID starts a redaction
-/// section. Keep wrapped text and JSON values together for the shared rules.
+/// A named field or command after a blank ID starts a new redaction section.
+/// Keep wrapped values and JSON together for the shared rules.
 pub(super) fn blank_field_boundaries(input: &str) -> impl Iterator<Item = usize> + '_ {
-    let mut blank_end = None;
-    field_line_re()
-        .captures_iter(input)
-        .filter_map(move |fields| {
-            let row = fields.get(0)?;
-            let blank = fields.get(2)?.as_str().trim().is_empty();
-            let follows_blank = blank_end
-                .take()
-                .is_some_and(|end| input[end..row.start()].trim().is_empty());
-            if !blank && !follows_blank {
-                return None;
-            }
-            // Blank tenant and device IDs can consume the next printed label.
-            // Keep wrapped credentials and quoted JSON with their values.
-            let key = fields.get(1)?.as_str().trim();
-            if follows_blank {
-                let property = key
-                    .strip_prefix("--")
-                    .or_else(|| key.strip_prefix(['-', '/']))
-                    .unwrap_or(key);
-                if property
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    && is_credential_property(property)
-                {
-                    return Some(row.start());
+    let mut offset = 0;
+    let mut blank_id = false;
+    input.split_inclusive('\n').filter_map(move |line| {
+        let start = offset;
+        offset += line.len();
+        let row = line.trim();
+        if row.is_empty() {
+            return None;
+        }
+        let follows_blank = std::mem::take(&mut blank_id);
+        if let Some(fields) = field_line_re().captures(row) {
+            let blank = fields[2].trim().is_empty();
+            let key = fields[1].trim();
+            if (blank || follows_blank)
+                && key.chars().all(|ch| {
+                    ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '\t' | '-' | '_' | '.')
+                })
+            {
+                let key = normalize_key(key);
+                blank_id = blank && matches!(key.as_str(), "tenantid" | "deviceid");
+                if follows_blank && apply_field(&mut DsregcmdFacts::default(), &key, "") {
+                    return Some(start);
                 }
             }
-            if !key
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '\t' | '-' | '_' | '.'))
-            {
-                return None;
-            }
-            let key = normalize_key(key);
-            if blank && matches!(key.as_str(), "tenantid" | "deviceid") {
-                blank_end = Some(row.end());
-            }
-            (follows_blank && apply_field(&mut DsregcmdFacts::default(), &key, ""))
-                .then_some(row.start())
-        })
+        }
+        (follows_blank && starts_redacted_field(row)).then_some(start)
+    })
 }
 
 /// Byte range of the present DomainName value on one physical status line.

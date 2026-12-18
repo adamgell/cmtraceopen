@@ -829,6 +829,33 @@ fn blank_ids_cannot_swallow_plain_credential_labels() {
 }
 
 #[test]
+fn blank_ids_cannot_swallow_shared_fields() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    for eol in ["\n", "\r\n"] {
+        let prefix = format!("TenantId :{eol} DeviceId :{eol}");
+        for (field, value) in [
+            ("-Password fixture-private", "fixture-private"),
+            ("/Password fixture-private", "fixture-private"),
+            ("-Authorization: fixture-private", "fixture-private"),
+            ("-Api-Key= fixture-private", "fixture-private"),
+            ("ComputerName : DC01", "DC01"),
+            ("RunAsUser = fixture-user", "fixture-user"),
+            (
+                &format!("-Authorization:{eol} user_context=fixture-private"),
+                "fixture-private",
+            ),
+        ] {
+            let masked = redact_text(field);
+            assert!(!masked.contains(value), "standalone {field:?}");
+            let output = redacted_status_text(&format!("{prefix} {field}"));
+            assert!(!output.contains(value), "{field:?}");
+            assert_eq!(output, format!("{prefix} {masked}"));
+        }
+    }
+}
+
+#[test]
 fn wrapped_credentials_keep_shared_masking() {
     use cmtraceopen_parser::intune::apps::windows::common::redact_text;
 

@@ -304,14 +304,48 @@ fn msi_property_re() -> &'static Regex {
     })
 }
 
-/// Match a printed credential key even when its value wraps to another line.
-pub(crate) fn is_credential_property(key: &str) -> bool {
-    // Supply the required value without looking past the end of this label.
+/// Recognize a leading label even when its value wraps onto another line.
+pub(crate) fn starts_redacted_field(line: &str) -> bool {
+    let switch = line
+        .strip_prefix("--")
+        .or_else(|| line.strip_prefix(['-', '/']));
+    if let Some(body) = switch {
+        let end = body
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '='))
+            .unwrap_or(body.len());
+        let probe = format!("-{} x", &body[..end]);
+        if command_line_re()
+            .find(&probe)
+            .is_some_and(|m| m.start() == 0)
+        {
+            return true;
+        }
+    }
+
+    let Some((key, _)) = switch.unwrap_or(line).split_once([':', '=']) else {
+        return false;
+    };
+    if !key
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch.is_whitespace())
+    {
+        return false;
+    }
+    // Probe the label alone, even if the actual value starts on another line.
     let probe = format!("{key}=x");
-    msi_property_re()
-        .captures(&probe)
-        .and_then(|caps| caps.name("property"))
-        .is_some_and(|property| property.start() == 0)
+    [
+        (msi_property_re(), "property"),
+        (account_field_re(), "field"),
+        (host_field_re(), "field"),
+        (tenant_field_re(), "field"),
+        (sensitive_field_re(), "field"),
+    ]
+    .into_iter()
+    .any(|(rule, group)| {
+        rule.captures(&probe)
+            .and_then(|caps| caps.name(group))
+            .is_some_and(|label| label.start() == 0)
+    })
 }
 
 /// A nested bracket prefix such as `[[PASSWORD=value]`. The outer bracket is
