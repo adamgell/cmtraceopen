@@ -1514,12 +1514,17 @@ pub(crate) fn diagnosis_finding_for_gap(
         .event_record_id_text
         .clone()
         .or_else(|| gap.event_record_id.map(|value| value.to_string()));
-    let generated_detail = match (gap.kind, gap.tail_sequence, gap.tail_last_sequence) {
-        (EvtxCoverageGapKind::TailReceiptMissing, Some(first), Some(last)) => Some(format!(
-            "live tail batches {first}–{last} were not received"
+    let loss = match gap.kind {
+        EvtxCoverageGapKind::TailReceiptMissing => Some("received"),
+        EvtxCoverageGapKind::TailDelivery => Some("delivered"),
+        _ => None,
+    };
+    let generated_detail = match (loss, gap.tail_sequence, gap.tail_last_sequence) {
+        (Some(action), Some(first), Some(last)) => Some(format!(
+            "live tail batches {first}–{last} were not {action}"
         )),
-        (EvtxCoverageGapKind::TailReceiptMissing, Some(sequence), None) => {
-            Some(format!("live tail batch {sequence} was not received"))
+        (Some(action), Some(sequence), None) => {
+            Some(format!("live tail batch {sequence} was not {action}"))
         }
         _ => gap
             .tail_diagnostics_count()
@@ -1552,10 +1557,15 @@ pub(crate) fn diagnosis_finding_for_gap(
         diagnosis_coverage_state(gap.kind),
         detail,
     );
-    if gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced {
+    // Ordinary coverage IDs join the source and reason with colons. Neither
+    // may collide with a generated diagnostic, even without a watch ID.
+    if gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced
+        || (loss.is_some() && gap.tail_sequence.is_some())
+    {
         finding.finding_id.insert_str(0, "live-tail-");
         finding.coverage_gaps[0].id.insert_str(0, "live-tail-");
-    } else if let Some(generation) = gap.tail_watch_generation {
+    }
+    if let Some(generation) = gap.tail_watch_generation {
         // Keep this opaque ID component intact through the display redaction pass.
         let scope = format!("[tailwatch:{generation:016x}]/");
         finding.finding_id.insert_str(0, &scope);

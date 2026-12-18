@@ -845,11 +845,13 @@ impl DiagnosisSnapshot {
     fn summarize(self, coverage_gaps: Vec<EvtxCoverageGap>) -> DiagnosisSummary {
         let mut findings = self.text_findings;
         let mut tail_summary_ids = HashSet::new();
-        let mut exact_detail_ids = HashSet::new();
+        let mut exact_details = HashMap::new();
         for (position, gap) in coverage_gaps.into_iter().enumerate() {
             let is_tail_summary = gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced;
-            let is_receipt = gap.kind == EvtxCoverageGapKind::TailReceiptMissing
-                && gap.tail_sequence.is_some()
+            let numbered_loss = matches!(
+                gap.kind,
+                EvtxCoverageGapKind::TailReceiptMissing | EvtxCoverageGapKind::TailDelivery
+            ) && gap.tail_sequence.is_some()
                 && gap.chunk_id.is_none()
                 && gap.event_record_id.is_none()
                 && gap.event_record_id_text.is_none();
@@ -863,8 +865,10 @@ impl DiagnosisSnapshot {
             }
             if is_tail_summary {
                 tail_summary_ids.insert(finding.coverage_gaps[0].id.clone());
-            } else if is_receipt {
-                exact_detail_ids.insert(finding.coverage_gaps[0].id.clone());
+            }
+            if is_tail_summary || numbered_loss {
+                let generated = &finding.coverage_gaps[0];
+                exact_details.insert(generated.id.clone(), generated.detail.clone());
             }
             findings.push(finding);
         }
@@ -923,8 +927,7 @@ impl DiagnosisSnapshot {
                 .coverage_gaps
                 .sort_by_key(|gap| !tail_summary_ids.contains(&gap.id));
         }
-        exact_detail_ids.extend(tail_summary_ids);
-        bound_diagnosis_response(summary, &exact_detail_ids)
+        bound_diagnosis_response(summary, &exact_details)
     }
 }
 
@@ -1301,7 +1304,7 @@ fn pop_largest_detail_row(summary: &mut DiagnosisSummary) -> Option<usize> {
 
 fn bound_diagnosis_response(
     mut summary: DiagnosisSummary,
-    exact_detail_ids: &HashSet<String>,
+    exact_details: &HashMap<String, String>,
 ) -> DiagnosisSummary {
     let actionable_finding_count = summary
         .findings
@@ -1328,11 +1331,12 @@ fn bound_diagnosis_response(
 
     // Only restore fixed messages generated from validated numbers. A host can
     // have the same spelling as an omission count or missing batch sequence.
+    let generated = |gap: &CoverageGap| exact_details.get(&gap.id) == Some(&gap.detail);
     let tail_details = summary
         .coverage_gaps
         .iter()
         .enumerate()
-        .filter(|(_, gap)| exact_detail_ids.contains(&gap.id))
+        .filter(|(_, gap)| generated(gap))
         .map(|(index, gap)| (index, gap.detail.clone()))
         .collect::<Vec<_>>();
     let tail_finding_details = summary
@@ -1344,7 +1348,7 @@ fn bound_diagnosis_response(
                 return None;
             };
             (finding.class == FindingClass::CoverageGap
-                && exact_detail_ids.contains(&gap.id)
+                && generated(gap)
                 && finding.summary == gap.detail)
                 .then(|| (index, gap.detail.clone()))
         })
@@ -2778,7 +2782,7 @@ mod tests {
         summary.events[0].findings[0].recommended_checks =
             (0..10).map(|index| format!("check {index}")).collect();
 
-        let bounded = bound_diagnosis_response(summary, &HashSet::new());
+        let bounded = bound_diagnosis_response(summary, &HashMap::new());
 
         assert_eq!(
             bounded.events[0].findings[0].recommended_checks.len(),

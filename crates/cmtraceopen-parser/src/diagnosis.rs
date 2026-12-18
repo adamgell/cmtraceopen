@@ -1986,6 +1986,12 @@ fn redact_identifier(value: &str, machines: &BTreeMap<String, String>) -> String
         if !redacted.contains(machine) {
             continue;
         }
+        // An alias can contain text shaped like a protected token. Match
+        // the complete recorded route before preserving unrelated tokens.
+        if redacted_remote_source_label(machine).is_some() {
+            redacted = redacted.replace(machine, replacement);
+            continue;
+        }
         let mut projected = String::with_capacity(redacted.len());
         let mut copied_until = 0;
         for (start, _) in redacted.match_indices('[') {

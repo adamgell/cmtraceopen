@@ -98,3 +98,98 @@ fn numeric_host_cannot_hide_missing_receipt_coordinates() {
         }));
     }
 }
+
+#[test]
+fn retained_remote_routes_mask_token_shaped_aliases() {
+    for alias in [
+        "[host:0123456789abcdef]",
+        "LAB-ALIAS[host:0123456789abcdef]",
+    ] {
+        let mut event = mdm_success_record(1);
+        event.source_label = format!("Remote: {alias}");
+        event.computer = "LAB-NODE".into();
+        let session = finalized_session(vec![event]);
+        let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+        assert_eq!(summary.events.len(), 1);
+        let wire = serde_json::to_string(&summary).unwrap();
+        assert!(!wire.contains("[host:0123456789abcdef]"));
+        assert!(!wire.contains("LAB-ALIAS"));
+        assert!(wire.contains("Remote: [redacted]"));
+        assert!(!wire.contains("LAB-NODE"));
+    }
+}
+
+#[test]
+fn delivery_coordinates_cannot_restore_or_collapse_an_unrelated_reason() {
+    for (kind, action) in [
+        (EvtxCoverageGapKind::TailReceiptMissing, "received"),
+        (EvtxCoverageGapKind::TailDelivery, "delivered"),
+    ] {
+        let mut loss =
+            EvtxCoverageGap::new("Application:Capped:person@example.com", kind, "ignored");
+        loss.tail_sequence = Some(18);
+        let detail = format!("live tail batch 18 was not {action}");
+        let ordinary = EvtxCoverageGap::new(
+            "Application",
+            EvtxCoverageGapKind::LimitReached,
+            format!("person@example.com:Capped:{detail}"),
+        );
+        let gaps = vec![loss, ordinary];
+        validate_diagnosis_coverage_gaps(&gaps).unwrap();
+        let session = finalized_session(Vec::new());
+        let summary = session.diagnosis_snapshot().unwrap().summarize(gaps);
+        let wire = serde_json::to_string(&summary).unwrap();
+        assert!(!wire.contains("person@example.com"));
+        assert_eq!(summary.coverage_gaps.len(), 2);
+        assert_ne!(summary.coverage_gaps[0].id, summary.coverage_gaps[1].id);
+        assert!(summary.coverage_gaps.iter().any(|gap| gap.detail == detail));
+        assert!(summary
+            .coverage_gaps
+            .iter()
+            .all(|gap| summary.findings.iter().any(|finding| finding
+                .coverage_gaps
+                .iter()
+                .any(|nested| nested.id == gap.id && nested.detail == gap.detail))));
+    }
+}
+
+#[test]
+fn numeric_host_cannot_hide_failed_delivery_coordinates() {
+    let mut event = mdm_success_record(1);
+    event.computer = "18".into();
+    let session = finalized_session(vec![event]);
+    let mut gap = EvtxCoverageGap::new(
+        "18/Security",
+        EvtxCoverageGapKind::TailDelivery,
+        "live tail batch 999 was not delivered (private-marker on 18)",
+    );
+    gap.remote_machine = Some("18".into());
+    gap.tail_sequence = Some(18);
+    gap.tail_watch_generation = Some(1);
+    let mut range = gap.clone();
+    range.tail_last_sequence = Some(20);
+    let gaps = vec![gap, range];
+    validate_diagnosis_coverage_gaps(&gaps).unwrap();
+    let summary = session.diagnosis_snapshot().unwrap().summarize(gaps);
+    let wire = serde_json::to_string(&summary).unwrap();
+    assert!(!wire.contains("18/Security"));
+    assert!(!wire.contains("private-marker"));
+    assert!(!wire.contains("batch 999"));
+    for detail in [
+        "live tail batch 18 was not delivered",
+        "live tail batches 18–20 were not delivered",
+    ] {
+        assert!(summary
+            .coverage_gaps
+            .iter()
+            .any(|gap| gap.source == "[redacted]/Security" && gap.detail == detail));
+        assert!(summary
+            .findings
+            .iter()
+            .any(|finding| finding.summary == detail
+                && finding
+                    .coverage_gaps
+                    .iter()
+                    .any(|gap| gap.source == "[redacted]/Security" && gap.detail == detail)));
+    }
+}
