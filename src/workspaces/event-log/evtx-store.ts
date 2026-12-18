@@ -621,7 +621,7 @@ function archiveRetiredTailStop(outcome: TailStopOutcome, key: string): void {
         terminal.filter(isTailDeliveryLoss),
       ),
       tailCoverageGaps: mergeTailCoverageDelivery(
-        state.tailCoverageGaps,
+        state.tailCoverageGaps.filter((gap) => !isInferredTailGap(gap, outcome)),
         terminal.filter(isRetainedTailCoverage),
       ),
     };
@@ -907,6 +907,15 @@ function automaticLoadScope(): string {
   ].join("\u0000");
 }
 
+type StreamTerminal = {
+  channel: string;
+  requestId: string;
+  sequenceCount: number;
+  totalRecords: number;
+};
+
+type EventQueryResult = EvtxParseResult & { undeliveredTerminals?: StreamTerminal[] };
+
 async function invokeEventQuery(
   requestId: string,
   remoteMachine: string | null,
@@ -929,9 +938,17 @@ async function invokeEventQuery(
     };
   }
   const args = { channels: [channel], maxEvents, filter, requestId };
-  return remoteMachine
-    ? invoke<EvtxParseResult>("evtx_query_remote_channels", { ...args, machine: remoteMachine })
-    : invoke<EvtxParseResult>("evtx_query_channels", args);
+  const result = await (remoteMachine
+    ? invoke<EventQueryResult>("evtx_query_remote_channels", { ...args, machine: remoteMachine })
+    : invoke<EventQueryResult>("evtx_query_channels", args));
+  // A failed terminal notification travels with its reply. Ordinary replies still
+  // wait for the event, since batches can arrive after the invoke resolves.
+  for (const terminal of result.undeliveredTerminals ?? []) {
+    if (terminal.channel === channel && terminal.requestId === requestId) {
+      observeStreamTerminal(terminal);
+    }
+  }
+  return result;
 }
 function mergeRecordsPreservingSelection(
   existing: EvtxRecord[],
@@ -2059,6 +2076,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const startTime = performance.now();
     captureSelectedRecord(get().records, get().selectedRecordId);
     invalidateAllStreamedRecords(requestId);
+    // Only a committed full refresh replaces the rows and retires their coverage.
+    retiringTailCoverage.clear();
     set({
       records: [],
       loadedChannels: new Set<string>(),
@@ -2071,6 +2090,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadElapsedMs: null,
       coverageGaps: [],
       coverageDetails: [],
+      tailCoverageGaps: [],
       archiveMembers: [],
     });
     const filterSnapshot = snapshotFilterInputs(
@@ -3167,18 +3187,18 @@ listen<{ channel: string; requestId: string; sequence: number; records: EvtxReco
   }
 );
 
-listen<{ channel: string; requestId: string; sequenceCount: number; totalRecords: number }>(
-  "evtx-record-stream-complete",
-  (event) => {
-    const { channel, requestId, sequenceCount, totalRecords } = event.payload;
-    if (!isCurrentRequest(requestId) || activeRequestIds.get(channel) !== requestId) return;
-    const pending = pendingFor(channel, requestId) ?? createPendingStream(channel, requestId);
-    if (pending.consumerAcknowledged) return;
-    pending.terminal = { sequenceCount, totalRecords };
-    pending.terminalSynthetic = false;
-    settlePendingStream(pending);
-  }
-);
+function observeStreamTerminal({ channel, requestId, sequenceCount, totalRecords }: StreamTerminal): void {
+  if (!isCurrentRequest(requestId) || activeRequestIds.get(channel) !== requestId) return;
+  if (!Number.isSafeInteger(sequenceCount) || sequenceCount < 0 ||
+      !Number.isSafeInteger(totalRecords) || totalRecords < 0) return;
+  const pending = pendingFor(channel, requestId) ?? createPendingStream(channel, requestId);
+  if (pending.consumerAcknowledged) return;
+  pending.terminal = { sequenceCount, totalRecords };
+  pending.terminalSynthetic = false;
+  settlePendingStream(pending);
+}
+
+listen<StreamTerminal>("evtx-record-stream-complete", (event) => observeStreamTerminal(event.payload));
 
 listen<unknown>("evtx-tail-batch", (event) => {
   const payload = event.payload;

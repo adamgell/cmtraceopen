@@ -438,12 +438,19 @@ fn qualify_query_status_path(
     let path = path.trim();
     if let Some(machine) = remote_machine {
         let prefix = format!("{machine}/");
-        let is_requested_path = coverage_channel
+        if coverage_channel
             .strip_prefix(&prefix)
-            .is_some_and(|channel| path.eq_ignore_ascii_case(channel));
-        if is_requested_path || !path.contains('/') {
+            .is_some_and(|channel| {
+                path.eq_ignore_ascii_case(channel) || path.eq_ignore_ascii_case(coverage_channel)
+            })
+        {
+            return coverage_channel.to_string();
+        }
+        if !path.contains('/') {
             return format!("{prefix}{path}");
         }
+    } else if path.eq_ignore_ascii_case(coverage_channel) {
+        return coverage_channel.to_string();
     }
     path.to_string()
 }
@@ -3782,6 +3789,37 @@ mod portable_tests {
             !scan.gaps[0].message.contains("refused the channel query"),
             "inspection failures must not fabricate a second access-denied gap"
         );
+    }
+
+    #[test]
+    fn query_status_paths_preserve_the_requested_source_spelling() {
+        let source = "HOST-A/Microsoft-Windows-Example/Operational";
+        for path in [
+            "microsoft-windows-example/OPERATIONAL",
+            "host-a/microsoft-windows-example/OPERATIONAL",
+        ] {
+            assert_eq!(
+                qualify_query_status_path(path, source, Some("HOST-A")),
+                source
+            );
+        }
+        assert_eq!(
+            qualify_query_status_path("security", "HOST-A/Security", Some("HOST-A")),
+            "HOST-A/Security"
+        );
+        assert_eq!(
+            qualify_query_status_path("security", "Security", None),
+            "Security"
+        );
+        for other in [
+            "HOST-B/Microsoft-Windows-Example/Operational",
+            "HOST-A/System",
+        ] {
+            assert_eq!(
+                qualify_query_status_path(other, source, Some("HOST-A")),
+                other
+            );
+        }
     }
 
     #[test]

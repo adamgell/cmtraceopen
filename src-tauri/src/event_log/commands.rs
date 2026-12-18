@@ -12,7 +12,6 @@ use super::parser::{self, EventLogSourceManifest};
 use crate::state::app_state::AppState;
 #[cfg(any(target_os = "windows", test))]
 use crate::state::app_state::EventLogQueryCancel;
-#[cfg(target_os = "windows")]
 use serde::Serialize;
 #[cfg(any(target_os = "windows", test))]
 use std::collections::HashMap;
@@ -53,7 +52,6 @@ struct EvtxRecordBatch {
     sequence: usize,
     records: Vec<super::models::EvtxRecord>,
 }
-#[cfg(target_os = "windows")]
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EvtxRecordStreamComplete {
@@ -61,6 +59,16 @@ struct EvtxRecordStreamComplete {
     request_id: String,
     sequence_count: usize,
     total_records: usize,
+}
+
+/// A query can still report every stream boundary when an event emission failed.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvtxQueryResult {
+    #[serde(flatten)]
+    result: EvtxParseResult,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    undelivered_terminals: Vec<EvtxRecordStreamComplete>,
 }
 
 const MAX_QUERY_CHANNELS: usize = 256;
@@ -120,6 +128,7 @@ struct QueryAggregation {
     parse_errors: u32,
     error_messages: Vec<String>,
     coverage_gaps: Vec<EvtxCoverageGap>,
+    undelivered_terminals: Vec<EvtxRecordStreamComplete>,
 }
 
 /// What a scan proves about its channel's configuration.
@@ -146,7 +155,7 @@ impl QueryAggregation {
         channel: &str,
         coverage_source: &str,
         outcome: Result<super::live::ChannelScan, super::query_failure::ChannelQueryError>,
-        terminal_emit: Result<(), String>,
+        terminal_emit: Result<(), (EvtxRecordStreamComplete, String)>,
     ) -> (usize, ChannelEnabledState) {
         let summary = match outcome {
             Ok(scan) => {
@@ -165,11 +174,29 @@ impl QueryAggregation {
             }
         };
         // A failed notification cannot change what the service read or refused.
-        if let Err(error) = terminal_emit {
+        if let Err((terminal, error)) = terminal_emit {
+            self.undelivered_terminals.push(terminal);
             log::warn!("{error}");
             self.absorb_failure(channel, coverage_source, error.into());
         }
         summary
+    }
+
+    fn finish(mut self, channels: Vec<EvtxChannelInfo>, total_records: u64) -> EvtxQueryResult {
+        self.records.sort_by_key(|record| record.timestamp_epoch);
+        EvtxQueryResult {
+            result: EvtxParseResult {
+                records: self.records,
+                channels,
+                total_records,
+                parse_errors: self.parse_errors,
+                error_messages: self.error_messages,
+                coverage_gaps: self.coverage_gaps,
+                coverage: Vec::new(),
+                archive_members: Vec::new(),
+            },
+            undelivered_terminals: self.undelivered_terminals,
+        }
     }
 
     fn absorb_scan(
@@ -345,7 +372,7 @@ async fn query_channels_impl(
     state: tauri::State<'_, AppState>,
     remote_machine: Option<String>,
     request_id: String,
-) -> Result<EvtxParseResult, String> {
+) -> Result<EvtxQueryResult, String> {
     validate_query_channels(&channels)?;
     validate_request_id(&request_id)?;
 
@@ -434,21 +461,20 @@ async fn query_channels_impl(
                     );
                     let sequence_count = sequence;
                     let total_records = outcome.as_ref().map(|scan| scan.delivered).unwrap_or(0);
+                    let terminal = EvtxRecordStreamComplete {
+                        channel: batch_channel.clone(),
+                        request_id: batch_request_id,
+                        sequence_count,
+                        total_records,
+                    };
                     let terminal_emit = app_ref
-                        .emit(
-                            "evtx-record-stream-complete",
-                            EvtxRecordStreamComplete {
-                                channel: batch_channel.clone(),
-                                request_id: batch_request_id.clone(),
-                                sequence_count,
-                                total_records,
-                            },
-                        )
+                        .emit("evtx-record-stream-complete", &terminal)
                         .map_err(|error| {
-                            format!(
+                            let message = format!(
                                 "event=evtx_stream_complete_emit_failed channel=\"{batch_channel}\" \
                                  error=\"{error}\""
-                            )
+                            );
+                            (terminal, message)
                         });
                     (channel.clone(), outcome, terminal_emit)
                 })
@@ -474,20 +500,7 @@ async fn query_channels_impl(
                 });
             }
 
-            aggregation
-                .records
-                .sort_by_key(|record| record.timestamp_epoch);
-            let total_records = streamed as u64;
-            Ok(EvtxParseResult {
-                records: aggregation.records,
-                channels: channel_infos,
-                total_records,
-                parse_errors: aggregation.parse_errors,
-                error_messages: aggregation.error_messages,
-                coverage_gaps: aggregation.coverage_gaps,
-                coverage: Vec::new(),
-                archive_members: Vec::new(),
-            })
+            Ok(aggregation.finish(channel_infos, streamed as u64))
         })
         .await
         .map_err(|error| format!("Task join error: {error}"));
@@ -519,7 +532,7 @@ pub async fn evtx_query_channels(
     request_id: String,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
-) -> Result<EvtxParseResult, String> {
+) -> Result<EvtxQueryResult, String> {
     query_channels_impl(channels, max_events, filter, app, state, None, request_id).await
 }
 
@@ -532,7 +545,7 @@ pub async fn evtx_query_remote_channels(
     request_id: String,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
-) -> Result<EvtxParseResult, String> {
+) -> Result<EvtxQueryResult, String> {
     #[cfg(target_os = "windows")]
     let machine = super::live::normalize_remote_machine_name(&machine)?;
     query_channels_impl(

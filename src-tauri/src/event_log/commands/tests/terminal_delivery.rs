@@ -1,6 +1,23 @@
-use super::super::{ChannelEnabledState, EvtxCoverageGapKind, QueryAggregation};
+use super::super::{
+    ChannelEnabledState, EvtxCoverageGapKind, EvtxRecordStreamComplete, QueryAggregation,
+};
 use super::scan_with;
 use crate::event_log::live::{append_query_status_gaps, QueryPathStatus, QueryStatusInspection};
+
+fn failed_terminal(
+    sequence_count: usize,
+    total_records: usize,
+) -> (EvtxRecordStreamComplete, String) {
+    (
+        EvtxRecordStreamComplete {
+            request_id: "query-1".into(),
+            channel: "Security".into(),
+            sequence_count,
+            total_records,
+        },
+        "evtx_stream_complete_emit_failed".into(),
+    )
+}
 
 #[test]
 fn terminal_emit_failure_preserves_the_unread_security_channel() {
@@ -17,7 +34,7 @@ fn terminal_emit_failure_preserves_the_unread_security_channel() {
         "Security",
         "HOST-A/Security",
         Ok(scan),
-        Err("evtx_stream_complete_emit_failed".to_string()),
+        Err(failed_terminal(0, 0)),
     );
     assert_eq!(delivered, 0);
     assert_eq!(enabled, ChannelEnabledState::Unknown);
@@ -31,6 +48,14 @@ fn terminal_emit_failure_preserves_the_unread_security_channel() {
             && gap.reason.contains("evtx_stream_complete_emit_failed")
             && gap.unread_channel.is_none()
     }));
+    let wire = serde_json::to_value(aggregation.finish(vec![], 0)).unwrap();
+    assert_eq!(
+        wire["undeliveredTerminals"],
+        serde_json::json!([{
+            "requestId": "query-1", "channel": "Security", "sequenceCount": 0, "totalRecords": 0
+        }])
+    );
+    assert_eq!(wire["coverageGaps"][0]["unreadChannel"], "Security");
 }
 
 #[test]
@@ -42,7 +67,7 @@ fn terminal_emit_failure_preserves_the_delivered_count_and_cancellation() {
         "Security",
         "Security",
         Ok(scan),
-        Err("evtx_stream_complete_emit_failed".to_string()),
+        Err(failed_terminal(3, 42)),
     );
     assert_eq!(delivered, 42);
     assert_eq!(enabled, ChannelEnabledState::Enabled);
@@ -52,4 +77,27 @@ fn terminal_emit_failure_preserves_the_delivered_count_and_cancellation() {
     assert!(aggregation.coverage_gaps.iter().any(|gap| {
         gap.reason.contains("evtx_stream_complete_emit_failed") && gap.unread_channel.is_none()
     }));
+    let wire = serde_json::to_value(aggregation.finish(vec![], delivered as u64)).unwrap();
+    assert_eq!(wire["totalRecords"], 42);
+    assert_eq!(wire["coverageGaps"][0]["kind"], "cancelled");
+    assert_eq!(
+        wire["undeliveredTerminals"],
+        serde_json::json!([{
+            "requestId": "query-1", "channel": "Security", "sequenceCount": 3, "totalRecords": 42
+        }])
+    );
+}
+
+#[test]
+fn delivered_terminal_keeps_the_flat_query_reply() {
+    let mut aggregation = QueryAggregation::default();
+    aggregation.absorb_channel("Security", "Security", Ok(scan_with(0, vec![])), Ok(()));
+    let wire = serde_json::to_value(aggregation.finish(vec![], 0)).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({
+            "records": [], "channels": [], "totalRecords": 0, "parseErrors": 0,
+            "errorMessages": [], "coverageGaps": [], "coverage": [], "archiveMembers": []
+        })
+    );
 }

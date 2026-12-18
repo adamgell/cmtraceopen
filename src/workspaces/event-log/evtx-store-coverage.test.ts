@@ -328,10 +328,17 @@ describe("coverage gaps through the store", () => {
     await useEvtxStore.getState().queryChannels(["Application"]);
     expect(useEvtxStore.getState().coverageGaps).toHaveLength(1);
 
+    useEvtxStore.setState({ tailCoverageGaps: [{
+      source: "Application", kind: "tailDiagnosticsCoalesced", coalescedCount: "9",
+      reason: "9 additional live tail diagnostics were coalesced",
+    }] });
     invoke.mockResolvedValueOnce(result("Application", ["Application: fresh gap"], 1));
     await useEvtxStore.getState().refreshLoadedChannels();
 
     expect(useEvtxStore.getState().coverageGaps).toEqual(["Application: fresh gap"]);
+    const { tailCoverageGaps, coverageDetails } = useEvtxStore.getState();
+    expect(tailCoverageGaps).toEqual([]);
+    expect(coverageDetails.filter((gap) => gap.kind === "tailDiagnosticsCoalesced")).toEqual([]);
   });
 
   it("records a channel whose refresh failed instead of showing the cleared view as complete", async () => {
@@ -1725,6 +1732,44 @@ describe("records that arrive in batches while the query runs", () => {
 
     expect(useEvtxStore.getState().records.map((item) => item.eventRecordId)).toEqual([1]);
     expect(useEvtxStore.getState().coverageGaps).toEqual([]);
+  });
+
+  it.each(["failed", "delivered", "unrelated"])("handles a %s terminal notification", async (delivery) => {
+    vi.useFakeTimers();
+    try {
+      const channel = "System";
+      const gap = { source: channel, kind: "limitReached", reason: "Query diagnostic" };
+      invoke.mockImplementationOnce((_name, { requestId }: { requestId: string }) => ({
+        ...streamedReply(channel, 3),
+        coverageGaps: [gap],
+        undeliveredTerminals: delivery === "delivered" ? [] : [{
+          requestId: delivery === "failed" ? requestId : "other",
+          channel, sequenceCount: 2, totalRecords: 3,
+        }],
+      }));
+      const query = useEvtxStore.getState().queryChannels([channel]);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(useEvtxStore.getState().isLoading).toBe(true);
+      emitBatch(channel, 0, [record(channel, 1)]);
+      await vi.advanceTimersByTimeAsync(25);
+      expect(useEvtxStore.getState().isLoading).toBe(delivery !== "failed");
+      if (delivery !== "failed") {
+        emitTerminal(channel, 2, 3);
+        await vi.advanceTimersByTimeAsync(30);
+      }
+      await query;
+      const state = useEvtxStore.getState();
+      expect(state.records.map((row) => row.eventRecordId)).toEqual([1]);
+      expect(state.coverageDetails).toEqual(expect.arrayContaining([
+        gap,
+        { source: channel, kind: "limitReached", reason: "1 batches of events were not received" },
+        { source: channel, kind: "limitReached", reason: "2 of 3 events did not reach the view" },
+      ]));
+      expect(state.loadedChannels.has(channel)).toBe(false);
+    } finally {
+      useEvtxStore.getState().reset();
+      vi.useRealTimers();
+    }
   });
 
   it("reconciles a reply-before-terminal stream without using the reply as proof of coverage", async () => {

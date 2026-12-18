@@ -2350,7 +2350,7 @@ describe("event-log live operations", () => {
     expect(useEvtxStore.getState().tailRequestId).toBeNull();
   });
 
-  it.each(["quiet", "delivered", "started"])("releases registered siblings when Stop interrupts collective Start (%s)", async (sibling) => {
+  it.each(["quiet", "delivered", "started", "late"])("releases registered siblings when Stop interrupts collective Start (%s)", async (sibling) => {
     const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
     const channels = ["Application", "Setup", "System"];
     useEvtxStore.setState((state) => ({
@@ -2394,7 +2394,7 @@ describe("event-log live operations", () => {
         if (channel === "Application") await applicationStop.promise;
         return {
           requestId, channel, mode, active: false,
-          nextSequence: channel === "Application" || sibling === "delivered" ? 1 : 0,
+          nextSequence: channel === "Application" ? 1 : sibling === "late" ? 2 : sibling === "delivered" ? 1 : 0,
           coverageGaps: channel === "System" ? [tailOmission("System", 9)] : [],
         };
       }
@@ -2424,9 +2424,9 @@ describe("event-log live operations", () => {
 
     systemStart.resolve(undefined);
     await nextTask();
-    if (sibling === "delivered") {
+    if (sibling === "delivered" || sibling === "late") {
       emit({ payload: {
-        requestId, channel: "System", sequence: 0, mode: "subscription",
+        requestId, channel: "System", sequence: sibling === "late" ? 1 : 0, mode: "subscription",
         records: [{ ...tailRecord(12), channel: "System" }], coverageGaps: [],
       } });
       expect(useEvtxStore.getState().tailChannels.has("System")).toBe(true);
@@ -2451,12 +2451,31 @@ describe("event-log live operations", () => {
     expect.soft([...registered]).toEqual([]);
 
     const state = useEvtxStore.getState();
-    const expectedRows = sibling === "delivered" ? [["Application", 11], ["System", 12]] : [["Application", 11]];
+    const expectedRows = sibling === "delivered" || sibling === "late"
+      ? [["Application", 11], ["System", 12]] : [["Application", 11]];
     expect(state.records.map(({ channel, eventRecordId }) => [channel, eventRecordId]).sort()).toEqual(expectedRows);
     expect.soft(state.tailRequestId).toBeNull();
     expect.soft(state.tailChannels.size).toBe(0);
     expect(state.tailCoverageGaps.filter((gap) => gap.source === "System" && gap.kind === "tailDiagnosticsCoalesced"))
       .toEqual([tailOmission("System", 9)]);
+    if (sibling === "late") {
+      const gaps = () => {
+        const current = useEvtxStore.getState();
+        return [...current.coverageDetails, ...current.tailCoverageGaps].filter((gap) => gap.source === "System");
+      };
+      expect.soft(gaps().filter((gap) => gap.kind === "tailReceiptMissing")).toEqual([
+        expect.objectContaining({ tailSequence: 0, tailWatchGeneration: watchGeneration(requestId) }),
+      ]);
+      const late = { payload: {
+        requestId, channel: "System", sequence: 0, mode: "subscription",
+        records: [], coverageGaps: [tailOmission("System", 4)],
+      } };
+      for (const batch of [late, late]) {
+        emit(batch);
+        expect.soft(gaps().filter((gap) => gap.kind === "tailDiagnosticsCoalesced")).toEqual([tailOmission("System", 13)]);
+        expect.soft(gaps().filter((gap) => gap.kind === "tailReceiptMissing")).toEqual([]);
+      }
+    }
   });
 
   it("accepts sequence zero after restarting the live tail with a fresh request", async () => {
