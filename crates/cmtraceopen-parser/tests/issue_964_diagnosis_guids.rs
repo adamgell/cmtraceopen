@@ -15,6 +15,16 @@ fn assert_access_denied_only(tokens: &[ErrorToken]) {
 }
 
 #[test]
+fn inline_comment_inside_activity_id_keeps_the_neighboring_error_only() {
+    for message in [
+        "<Message>ActivityID={80070490<!--x-->-abcd-efab-abcd-abcdefabcdef} ErrorCode=0x80070005</Message>",
+        "<Message>⚠ ActivityID={8007<![CDATA[0490]]><!--x-->-abcd-efab-abcd-abcdefabcdef} ErrorCode=0x80070005</Message>",
+    ] {
+        assert_access_denied_only(&enrich_error_tokens(message));
+    }
+}
+
+#[test]
 fn guid_in_log_message_does_not_supply_error_tokens() {
     let fixture = include_str!(
         "fixtures/intune/apps/windows/win32/enforcement-command-failed/evidence/app-workload-current/current/AppWorkload.log"

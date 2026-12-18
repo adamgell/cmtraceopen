@@ -584,6 +584,20 @@ fn diagnosis_boundary_time_created_year_is_not_an_error_code() {
 }
 
 #[test]
+fn diagnosis_boundary_ignores_activity_id_fragments_around_an_xml_comment() {
+    let mut entry = event_entry("MDM enrollment event received");
+    entry.severity = EventLogSeverity::Information;
+    let xml = "<Event><Message>ActivityID={80070490<!--0x80004005-->-abcd-4fab-8fed-abcdefabcdef} ErrorCode=0x80070005</Message></Event>";
+    let event = adapt_event_entry_with_data_and_raw_xml(entry, &[], xml);
+    let actual: Vec<_> = event
+        .error_tokens
+        .iter()
+        .map(|token| token.raw.as_str())
+        .collect();
+    assert_eq!(actual, ["0x80070005"]);
+}
+
+#[test]
 fn diagnosis_boundary_ignores_error_literals_in_xml_comments() {
     let mut entry = event_entry("MDM enrollment event received");
     entry.severity = EventLogSeverity::Information;

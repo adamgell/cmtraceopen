@@ -695,7 +695,7 @@ fn xml_error_exclusions(message: &str) -> Vec<Range<usize>> {
     use quick_xml::{events::Event, Reader};
 
     let mut ranges = Vec::new();
-    if !message.contains("<![CDATA[") && !message.contains("&#") {
+    if !message.contains("<![CDATA[") && !message.contains("&#") && !message.contains("<!--") {
         return ranges;
     }
     let xml = message.trim_start_matches('\u{feff}');
@@ -709,6 +709,9 @@ fn xml_error_exclusions(message: &str) -> Vec<Range<usize>> {
         let end = message.len() - xml.len() + reader.buffer_position() as usize;
         let mut space = None;
         let span = match event {
+            // A comment contributes no characters to an inline identifier.
+            // Keep its source gap in the offsets, just as for CDATA delimiters.
+            Event::Comment(_) if depth > 0 => continue,
             Event::Text(body) if depth > 0 => Some(end - body.into_inner().len()..end),
             Event::CData(body) if depth > 0 => {
                 let end = end - "]]>".len();
