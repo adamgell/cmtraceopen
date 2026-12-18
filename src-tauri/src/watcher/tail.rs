@@ -294,6 +294,9 @@ pub struct TailReader {
     /// The opening digest is replaced with a resumable hash after the first successful poll.
     seed_prefix: Option<[u8; 32]>,
     consumed: Option<Sha256>,
+    /// ID gaps must not turn a later replacement into an append.
+    last_identified: Option<FileIdentity>,
+    last_modified: Option<std::time::SystemTime>,
     /// Identity of the file generation currently being tailed, so a replacement is
     /// detected by what the file *is* rather than how large it is.
     file_identity: Option<FileIdentity>,
@@ -392,6 +395,8 @@ impl TailReader {
             file_identity: None,
             seed_prefix: None,
             consumed: None,
+            last_identified: None,
+            last_modified: None,
             #[cfg(windows)]
             opened_generation: None,
             #[cfg(windows)]
@@ -427,6 +432,7 @@ impl TailReader {
     /// the first read, not after, because the window between construction and that
     /// read is where a rotation lands in production.
     pub fn seed_file_identity(&mut self, identity: Option<FileIdentity>) {
+        self.last_identified = identity;
         self.file_identity = identity;
         #[cfg(windows)]
         {
@@ -446,6 +452,8 @@ impl TailReader {
                 return Ok(Some(consumed.clone()));
             }
         }
+        // A retained archive handle can be positioned at the previous end.
+        file.seek(SeekFrom::Start(0))?;
         let mut hash = Sha256::new();
         let mut remaining = self.byte_offset;
         let mut block = [0u8; 16 * 1024];
@@ -475,6 +483,9 @@ impl TailReader {
     ) {
         self.seed_prefix = None;
         self.consumed = Some(consumed);
+        if reset || identity.is_some() {
+            self.last_identified = identity;
+        }
         self.file_identity = identity;
         #[cfg(windows)]
         {
@@ -490,9 +501,58 @@ impl TailReader {
         self.read_new_entries_at(Instant::now())
     }
 
+    #[cfg(windows)]
+    fn delete_pending(file: &std::fs::File) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+        };
+
+        let mut info = FILE_STANDARD_INFO::default();
+        // SAFETY: file owns the borrowed handle and info matches the requested class.
+        let result = unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileStandardInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        };
+        result.is_ok() && (info.DeletePending || info.NumberOfLinks == 0)
+    }
+
     /// Read new content and evaluate the continuation debounce at the supplied instant.
     fn read_new_entries_at(&mut self, now: Instant) -> Result<TailBatch, crate::error::AppError> {
-        let mut file = std::fs::File::open(&self.path).map_err(crate::error::AppError::Io)?;
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            #[cfg(windows)]
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) && self
+                    .opened_generation
+                    .as_ref()
+                    .is_some_and(Self::delete_pending) =>
+            {
+                // A delete-pending handle can prevent the writer recreating this name.
+                // Take it before any fallible read. A renamed archive stays attached.
+                let mut old = self
+                    .opened_generation
+                    .take()
+                    .expect("checked held generation");
+                self.pending_reset = Some(PendingReset::Truncated);
+                let end = old.metadata()?.len();
+                if end < self.byte_offset || self.verified_prefix(&mut old, true)?.is_none() {
+                    return Err(error.into());
+                }
+                let (mut batch, _) = self.read_retired_input(&mut old, end, now)?;
+                batch.source_identity = self.file_identity;
+                return Ok(batch);
+            }
+            Err(error) => return Err(error.into()),
+        };
         let metadata = file.metadata().map_err(crate::error::AppError::Io)?;
         let file_size = metadata.len();
 
@@ -502,11 +562,19 @@ impl TailReader {
         if identities_differ(self.file_identity, current_identity) {
             self.pending_reset = Some(PendingReset::Replaced);
         }
-        let recheck = (self.file_identity.is_none() || current_identity.is_none())
-            && (file_size != self.byte_offset
-                || current_identity != self.file_identity
-                || self.company_portal_debounce_elapsed(now)
-                || self.pending_parser_selection_changed());
+        // Identity alone does not distinguish an append from truncate-and-regrow.
+        // Avoid rereading an idle file between notifications.
+        let modified = metadata.modified().ok();
+        let recheck = file_size != self.byte_offset
+            || modified != self.last_modified
+            || current_identity != self.file_identity
+            || self.company_portal_debounce_elapsed(now)
+            || self.pending_parser_selection_changed();
+        if self.pending_reset.is_none() && identities_differ(self.last_identified, current_identity)
+        {
+            // An unobserved interval cannot prove which archive held the missing bytes.
+            self.pending_reset = Some(PendingReset::Truncated);
+        }
         let prefix = if self.pending_reset.is_none() && file_size >= self.byte_offset {
             self.verified_prefix(&mut file, recheck)?
         } else {
@@ -520,6 +588,7 @@ impl TailReader {
                 self.opened_generation = None;
             }
         }
+        self.last_modified = modified;
         let reset = self.pending_reset.is_some();
         let mut consumed = prefix.unwrap_or_default();
         let read_offset = if reset { 0 } else { self.byte_offset };
@@ -589,9 +658,12 @@ impl TailReader {
             {
                 batch.replaced_identity = self.file_identity;
                 #[cfg(windows)]
-                if let Some((mut retired, end)) = self.opened_generation.take().and_then(|old| {
-                    VerifiedRetiredSource::from_replacement(old, &file, self.byte_offset)
-                }) {
+                if let Some((mut retired, end)) =
+                    self.opened_generation.take().and_then(|mut old| {
+                        self.verified_prefix(&mut old, true).ok()??;
+                        VerifiedRetiredSource::from_replacement(old, &file, self.byte_offset)
+                    })
+                {
                     let first_id = self.first_generation_id;
                     let (final_batch, read_incomplete) =
                         match self.read_retired_input(&mut retired.held_file, end, now) {
@@ -2071,6 +2143,8 @@ where
         tail_reader.seed_file_identity(file_identity);
         tail_reader.seed_prefix = Some(prefix_sha256);
         if replay_from_start {
+            // The cached source can reopen this same replay from its zero-offset seed.
+            tail_reader.next_id = 0;
             tail_reader.pending_reset = Some(PendingReset::Replay);
         }
         log::info!("Tail watcher started for {}", watch_path.display());
@@ -2108,6 +2182,8 @@ where
                             if event.paths.iter().any(|p| p == &watch_path)
                                 && !paused_clone.load(Ordering::Relaxed) =>
                         {
+                            // A writer can preserve both file length and modification time.
+                            tail_reader.last_modified = None;
                             emit_read_tail_batches(&mut tail_reader, &mut publish);
                         }
                         _ => {}

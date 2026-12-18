@@ -349,6 +349,7 @@ pub fn start_tail(
     firewall_control: Option<FirewallControlToken>,
     ordinary_watch_epoch: Option<u64>,
     ordinary_tail_seed: Option<String>,
+    replay_from_start: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), crate::error::AppError> {
@@ -363,7 +364,8 @@ pub fn start_tail(
             TailLaunch::Firewall(control) => {
                 firewall::start_session(path_buf.clone(), control, app)
             }
-            TailLaunch::Ordinary(start, epoch) => {
+            TailLaunch::Ordinary(mut start, epoch) => {
+                start.replay_from_start |= replay_from_start.unwrap_or(false);
                 tail::start_tail_session(path_buf.clone(), start, move |batch, first_id| {
                     let payload = TailPayload::ordinary(path.clone(), epoch, batch, first_id);
                     if let Err(error) = app.emit("tail-new-entries", &payload) {

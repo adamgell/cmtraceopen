@@ -2472,7 +2472,7 @@ export async function openLogSourceFolderAggregate(
 export type TailWatchControl = FirewallControlToken | number;
 export type TailWatchStart =
   | { firewallControl: FirewallControlToken }
-  | { ordinaryWatchEpoch: number; ordinaryTailSeed: string };
+  | { ordinaryWatchEpoch: number; ordinaryTailSeed: string; replayFromStart?: true };
 
 export async function allocateTailWatchEpoch(): Promise<number> {
   return invokeCommand("allocate_tail_watch_epoch");

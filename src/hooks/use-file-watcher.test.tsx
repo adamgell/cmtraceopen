@@ -2275,6 +2275,45 @@ describe("merged tab live tailing", () => {
     },
   );
 
+  it.each([1, 2, 3])("requests full merged replay after an append on remount (%i rows)", async count => {
+    seedMergedTab();
+    const snapshot = requireFixture(getCachedTabSnapshot(AGENT), "agent snapshot");
+    const rows = [
+      ...snapshot.entries,
+      { ...tailed(AGENT, 2, 3_000, "agent finished"), id: 1 },
+      { ...tailed(AGENT, 3, 3_500, "agent next"), id: 2 },
+    ];
+    const source = { filePath: AGENT, sourceIdentity: fileIdentity(0) };
+    const first = renderHook(() => useFileWatcher());
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));
+    const epoch = ordinaryTailEpoch(AGENT);
+    expect(startTailMock).toHaveBeenCalledWith(AGENT, { ordinaryTailSeed: AGENT, ordinaryWatchEpoch: epoch });
+    emit({ ...source, entries: rows.slice(1) });
+    const selected = entryWithMessage("agent next");
+    act(() => useLogStore.getState().selectEntry(selected.id));
+
+    first.unmount();
+    renderHook(() => useFileWatcher());
+    await waitFor(() => expect(ordinaryTailEpoch(AGENT)).toBeGreaterThan(epoch));
+    const restart = startTailMock.mock.calls.filter(([path]) => path === AGENT)[1]?.[1];
+    expect.soft(restart).toEqual({
+      ordinaryTailSeed: AGENT, ordinaryWatchEpoch: ordinaryTailEpoch(AGENT), replayFromStart: true,
+    });
+    const current = rows.slice(0, count);
+    if (restart && "replayFromStart" in restart && restart.replayFromStart === true) {
+      emit({ ...source, reset: true, replayFromStart: true, ordinaryTailSeed: "agent-origin", entries: current });
+    } else if (count > 1) {
+      emit({ ...source, entries: current.slice(1) });
+    }
+
+    const state = useLogStore.getState();
+    expect(state.entries.filter(row => row.filePath === AGENT).map(row => row.message))
+      .toEqual(current.map(row => row.message));
+    expect(state.mergedTabState?.tailCursors?.[AGENT]).toBe(count);
+    expect(state.mergedTabState?.representedThrough?.[AGENT]).toBe(count);
+    expect(state.selectedId).toBe(count === rows.length ? selected.id : null);
+  });
+
   it("drops lines a restarted watcher replays from the snapshot offset", async () => {
     await mountMerged();
     const batch = { filePath: AGENT, entries: [tailed(AGENT, 2, 3_000, "agent finished")] };

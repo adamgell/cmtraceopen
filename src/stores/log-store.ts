@@ -1691,7 +1691,9 @@ export const useLogStore = create<LogState>((set, get) => ({
         sourceTails[fp] = snapshot.ordinaryTailSeed;
         tailCursors[fp] = snapshot.totalLines;
         representedThrough[fp] = snapshot.resetReceipt ? maxEntryEndLine(snapshot.entries, 0) : snapshot.totalLines;
-        if (snapshot.resetReceipt) tailEvents[fp] = { ...snapshot.resetReceipt, seedLine: 0 };
+        if (snapshot.resetReceipt) {
+          tailEvents[fp] = { ...snapshot.resetReceipt, seedLine: 0, ordinaryTailSeed: snapshot.ordinaryTailSeed };
+        }
       }
     }
 

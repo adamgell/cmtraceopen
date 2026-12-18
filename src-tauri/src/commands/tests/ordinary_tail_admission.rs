@@ -81,6 +81,40 @@ fn ordinary_ime_tail_keeps_the_opening_physical_line_until_its_lf() {
 }
 
 #[test]
+fn merged_replay_reports_a_file_back_at_its_original_nonzero_offset() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("basic.log");
+    let original = "first row\n";
+    std::fs::write(&path, original).unwrap();
+    let parsed = open_log_file_impl(path.to_str().unwrap(), &AppState::new(vec![])).unwrap();
+    let mut start =
+        OrdinaryTailSeed::decode_for_path(parsed.ordinary_tail_seed.as_deref().unwrap(), &path)
+            .unwrap();
+    assert_eq!(start.byte_offset as usize, original.len());
+    std::fs::write(&path, "first row\nsecond row\n").unwrap();
+    std::fs::write(&path, original).unwrap();
+    start.replay_from_start = true;
+    let (send, receive) = mpsc::channel();
+    let session = tail::start_tail_session(path, start, move |batch, first_id| {
+        let _ = send.send(TailPayload::ordinary(String::new(), 2, batch, first_id));
+    })
+    .unwrap();
+    let result = receive.recv_timeout(Duration::from_secs(5));
+    session.stop();
+    let batch = result.unwrap();
+    assert!(batch.reset);
+    assert_eq!(batch.replay_from_start, Some(true));
+    assert_eq!(batch.entries.len(), 1);
+    assert_eq!(batch.entries[0].entry.message, "first row");
+    assert_eq!(batch.entries[0].source_record_id, Some(0));
+    assert_eq!(batch.entries[0].entry.id, 0);
+    assert_eq!(batch.observed_through_line, Some(1));
+}
+
+#[test]
 fn ordinary_restart_checks_the_parsed_prefix_on_the_same_file() {
     use std::io::Write;
     use std::sync::mpsc;

@@ -5,6 +5,157 @@ use std::fs;
 const INVENTORY: &str =
     include_str!("../../../tests/corpus/intune_device_inventory/clean/InventoryAdaptor.log_");
 
+fn read_wide_log(path: &Path) -> TailReader {
+    let flank = "x".repeat(70_000);
+    fs::write(path, format!("{flank}\nfirst\n{flank}\n")).unwrap();
+    let mut reader = TailReader::new(path.to_owned(), 0, ResolvedParser::plain_text(), 0, 1);
+    let first = reader.read_new_entries().unwrap();
+    assert_eq!(first.entries.len(), 3);
+    assert_eq!(first.entries[1].message, "first");
+    assert!(reader.file_identity.is_some());
+    reader
+}
+
+fn change_consumed_line(path: &Path, append: bool) {
+    use std::io::Write;
+
+    let modified = path.metadata().unwrap().modified().unwrap();
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start(70_001)).unwrap();
+    file.write_all(b"other").unwrap();
+    if append {
+        file.seek(SeekFrom::End(0)).unwrap();
+        writeln!(file, "next").unwrap();
+        file.set_modified(modified).unwrap();
+    }
+}
+
+#[test]
+fn known_identity_growth_rechecks_the_consumed_middle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("basic.log");
+    let mut reader = read_wide_log(&path);
+    let identity = reader.file_identity;
+    change_consumed_line(&path, true);
+    let batch = reader.read_new_entries().unwrap();
+    assert_eq!(batch.source_identity, identity);
+    assert!(batch.replaced_identity.is_none());
+    assert!(
+        batch.reset,
+        "the displayed prefix was overwritten before growth"
+    );
+    assert_eq!(batch.entries.len(), 4);
+    assert_eq!(batch.entries[1].message, "other");
+    assert_eq!(batch.entries[3].message, "next");
+}
+
+#[cfg(windows)]
+#[test]
+fn missing_path_releases_pending_delete_but_keeps_renamed_archive() {
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::DeleteFileW;
+
+    for renamed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A.log");
+        fs::write(&path, "first\n").unwrap();
+        let mut reader = TailReader::new(path.clone(), 0, ResolvedParser::plain_text(), 0, 1);
+        let first = reader.read_new_entries().unwrap();
+        let old = first.source_identity.unwrap();
+        let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(writer, "last old row").unwrap();
+        drop(writer);
+        if renamed {
+            fs::rename(&path, path.with_extension("lo_")).unwrap();
+        } else {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: wide is NUL-terminated and lives through this call.
+            unsafe { DeleteFileW(PCWSTR(wide.as_ptr())) }.unwrap();
+        }
+        let mut gap = Vec::new();
+        emit_read_tail_batches(&mut reader, |batch, _| gap.push(batch));
+        let mut replacement = fs::File::create_new(&path)
+            .expect("the watcher must release a delete-pending handle on the failed poll");
+        writeln!(replacement, "fresh\nnext").unwrap();
+        drop(replacement);
+        let reset = reader.read_new_entries().unwrap();
+        assert!(reset.reset);
+        assert_eq!(reset.entries.len(), 2);
+        assert_eq!(reset.entries[0].line_number, 1);
+        assert_eq!(reset.entries[0].message, "fresh");
+        assert_eq!(reset.retired_source.is_some(), renamed);
+        if renamed {
+            assert!(gap.is_empty());
+            let archive = reset.retired_source.unwrap().open().unwrap();
+            assert_eq!(
+                file_identity(&archive, &archive.metadata().unwrap()),
+                Some(old)
+            );
+            assert_eq!(
+                reset.retired_final_batch.unwrap().batch.entries[0].message,
+                "last old row"
+            );
+        } else {
+            assert_eq!(gap.len(), 1);
+            assert_eq!(gap[0].source_identity, Some(old));
+            assert_eq!(gap[0].entries[0].message, "last old row");
+            assert!(reset.retired_final_batch.is_none());
+        }
+        assert!(!reader.read_new_entries().unwrap().is_reportable());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn retired_same_length_rewrite_withholds_verified_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("basic.log");
+    let archive = path.with_extension("lo_");
+    let mut reader = read_wide_log(&path);
+    let old = reader.file_identity;
+    fs::rename(&path, &archive).unwrap();
+    change_consumed_line(&archive, false);
+    assert_eq!(archive.metadata().unwrap().len(), reader.byte_offset);
+    fs::write(&path, "fresh\n").unwrap();
+    let batch = reader.read_new_entries().unwrap();
+    assert!(batch.reset);
+    assert_eq!(batch.replaced_identity, old);
+    assert_eq!(batch.entries[0].message, "fresh");
+    assert!(
+        batch.retired_source.is_none(),
+        "archive bytes changed after rename"
+    );
+    assert!(batch.retired_final_batch.is_none());
+}
+
+#[test]
+fn identity_recovery_after_silent_polls_distinguishes_replacement_from_append() {
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A.log");
+        fs::write(&path, "first\n").unwrap();
+        let mut reader = TailReader::new(path.clone(), 0, ResolvedParser::plain_text(), 0, 1);
+        let original = reader.read_new_entries().unwrap().source_identity.unwrap();
+        // No batch was published during either poll without an ID.
+        for _ in 0..2 {
+            let file = fs::File::open(&path).unwrap();
+            reader.commit_opened_generation(file, None, false, reader.consumed.clone().unwrap());
+        }
+        if replace {
+            fs::rename(&path, path.with_extension("lo_")).unwrap();
+        }
+        fs::write(&path, "first\nsecond\n").unwrap();
+        let batch = reader.read_new_entries().unwrap();
+        assert_eq!(batch.source_identity.unwrap() != original, replace);
+        assert_eq!(batch.reset, replace);
+        assert_eq!(batch.entries.len(), if replace { 2 } else { 1 });
+        assert_eq!(batch.entries.last().unwrap().line_number, 2);
+        assert!(!reader.read_new_entries().unwrap().is_reportable());
+    }
+}
+
 #[test]
 fn unidentifiable_growth_must_match_every_consumed_byte() {
     let dir = tempfile::tempdir().unwrap();

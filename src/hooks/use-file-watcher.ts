@@ -36,8 +36,14 @@ function launchSourceWatch(
   if ("ordinaryWatchEpoch" in start) {
     const state = useLogStore.getState();
     if (getTailSourceOpenMode(state) === "merged") {
-      const seed = state.mergedTabState?.tailEvents?.[path]?.ordinaryTailSeed;
-      if (seed) start = { ...start, ordinaryTailSeed: seed };
+      const receipt = state.mergedTabState?.tailEvents?.[path];
+      if (receipt?.ordinaryTailSeed) {
+        start = { ...start, ordinaryTailSeed: receipt.ordinaryTailSeed };
+      } else if (receipt) {
+        // A file can shrink back to its opening checkpoint while the view is away.
+        // A full replay reports that shorter generation even with no suffix to emit.
+        start = { ...start, replayFromStart: true };
+      }
     }
   }
   startTail(path, start).then(() => {
