@@ -396,7 +396,7 @@ export function useAppActions(): AppActionHandlers {
       const workspaceDefinition = getWorkspace(workspace);
 
       if (workspaceDefinition.onOpenSource) {
-        await workspaceDefinition.onOpenSource(source, trigger);
+        if (await workspaceDefinition.onOpenSource(source, trigger) === false) return;
       } else if (!(await loadLogWorkspaceSource(source, trigger))) {
         return;
       }
@@ -420,7 +420,8 @@ export function useAppActions(): AppActionHandlers {
     async (path: string, trigger = "drag-drop.path-open") => {
       if (activeWorkspace === "dsregcmd") {
         useUiStore.getState().ensureWorkspaceVisible("dsregcmd", trigger);
-        await analyzeDsregcmdPath(path, { fallbackToFolder: true });
+        const opened = await analyzeDsregcmdPath(path, { fallbackToFolder: true });
+        if (opened === null) return;
         void recordRecentPath(path, "dsregcmd");
         return;
       }

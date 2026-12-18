@@ -12,6 +12,7 @@ import {
   type DisplayPhaseAssessment,
   type FactGroup,
   type FactRow,
+  enrollmentGuidKey,
   formatBool,
   formatCertificateValidityRange,
   formatConfidenceLabel,
@@ -24,6 +25,7 @@ import {
   getPolicyDisplayValue,
   getPolicyEvidenceSummary,
   getPolicyValueTone,
+  hasEnrollmentMissingOnJoined,
   toneForBool,
   toneForCaptureConfidence,
   toneForDomainJoined,
@@ -351,7 +353,7 @@ export function buildManagementGroup(
       {
         label: "MDM Visibility",
         value: getMdmVisibilityLabel(derived),
-        tone: toneForMdmVisibility(derived),
+        tone: toneForMdmVisibility(result),
       },
       {
         label: "MDM URL",
@@ -746,36 +748,42 @@ export function buildEnrollmentStatusGroup(
   if (!result.enrollmentEvidence) {
     return [];
   }
-  const { facts } = result;
+  const confirmedCount = result.derived.confirmedEnrollmentCount;
   return [
     {
       id: "enrollment-status",
       title: "Enrollment Status",
-      caption: "MDM enrollment entries found in the registry.",
+      caption:
+        "Distinct registry GUIDs and enrollments corroborated by matching EnterpriseMgmt tasks.",
       rows: withNotReportedMetadata([
         {
-          label: "Enrollment Count",
+          // Use the same missing-enrollment warning as the MDM chip.
+          label: "Distinct enrollment registry GUIDs",
           value: String(result.enrollmentEvidence.enrollmentCount),
-          tone:
-            result.enrollmentEvidence.enrollmentCount === 0 &&
-            facts.joinState.azureAdJoined === true
-              ? ("warn" as const)
-              : result.enrollmentEvidence.enrollmentCount > 1
-                ? ("warn" as const)
-                : ("good" as const),
+          tone: hasEnrollmentMissingOnJoined(result)
+            ? ("warn" as const)
+            : ("neutral" as const),
+        },
+        {
+          label: "Confirmed enrollments in this capture",
+          value: formatValue(confirmedCount),
+          tone: (confirmedCount ?? 0) > 1 ? ("warn" as const) : ("neutral" as const),
         },
         ...(() => {
+          // GUID identity ignores braces and case, as the parser compares it.
           const taskGuidSet = new Set(
             (result.scheduledTaskEvidence?.enterpriseMgmtGuids ?? []).map(
-              (g) => g.toLowerCase(),
+              enrollmentGuidKey,
             ),
           );
+          const maskedEntryIndices = new Set(result.maskedTaskMatches?.flat());
           return result.enrollmentEvidence!.enrollments.map((e, i) => {
-            const guidLower = e.guid?.toLowerCase();
+            const guidKey = enrollmentGuidKey(e.guid);
             const hasTaskMatch =
-              guidLower != null && taskGuidSet.has(guidLower);
+              maskedEntryIndices.has(i) ||
+              (guidKey !== null && taskGuidSet.has(guidKey));
             return {
-              label: `Enrollment ${i + 1}`,
+              label: `Registry entry ${i + 1}`,
               value: [
                 e.guid ?? "(no GUID)",
                 e.upn ?? "(no UPN)",
@@ -787,10 +795,6 @@ export function buildEnrollmentStatusGroup(
               ]
                 .filter(Boolean)
                 .join(" — "),
-              tone:
-                e.enrollmentState === 1 && hasTaskMatch
-                  ? ("good" as const)
-                  : undefined,
             };
           });
         })(),
@@ -806,17 +810,23 @@ export function buildEnrollmentStatusGroup(
 export function buildEnterpriseMgmtTasksGroup(
   result: DsregcmdAnalysisResult,
 ): FactGroup[] {
-  if (!result.scheduledTaskEvidence?.enterpriseMgmtGuids?.length) {
+  const visibleGuids = result.scheduledTaskEvidence?.enterpriseMgmtGuids ?? [];
+  const maskedMatches = result.maskedTaskMatches ?? [];
+  const taskCount = visibleGuids.length + maskedMatches.length;
+  if (taskCount === 0) {
     return [];
   }
+  const unmatchedValue = result.enrollmentEvidence
+    ? "No matching enrollment registry entry"
+    : "Registry evidence unavailable";
   const enrollments = result.enrollmentEvidence?.enrollments ?? [];
   const enrollmentByGuid = new Map<
     string,
     (typeof enrollments)[number]
   >();
   for (const enrollment of enrollments) {
-    const key = enrollment.guid?.toLowerCase();
-    if (key && !enrollmentByGuid.has(key)) {
+    const key = enrollmentGuidKey(enrollment.guid);
+    if (key !== null && !enrollmentByGuid.has(key)) {
       enrollmentByGuid.set(key, enrollment);
     }
   }
@@ -825,32 +835,36 @@ export function buildEnterpriseMgmtTasksGroup(
       id: "enterprise-mgmt-tasks",
       title: "Enterprise Management Tasks",
       caption:
-        "Scheduled task GUIDs under \\Microsoft\\Windows\\EnterpriseMgmt, cross-referenced with enrollment registry entries.",
+        "Scheduled task GUIDs under \\Microsoft\\Windows\\EnterpriseMgmt and their registry matches when enrollment evidence is available.",
       rows: withNotReportedMetadata([
         {
           label: "Task GUID Count",
-          value: String(
-            result.scheduledTaskEvidence.enterpriseMgmtGuids.length,
-          ),
+          value: String(taskCount),
         },
-        ...result.scheduledTaskEvidence.enterpriseMgmtGuids.map(
-          (guid) => {
-            const matchingEnrollment = enrollmentByGuid.get(
-              guid.toLowerCase(),
-            );
-            const enrolled =
-              matchingEnrollment?.enrollmentState === 1;
-            return {
-              label: guid,
-              value: matchingEnrollment
-                ? `Registry match — ${matchingEnrollment.upn ?? "(no UPN)"} — state=${matchingEnrollment.enrollmentState}`
-                : "No matching enrollment registry entry",
-              tone: enrolled
-                ? ("good" as const)
-                : ("neutral" as const),
-            };
-          },
-        ),
+        ...visibleGuids.map((guid) => {
+          const guidKey = enrollmentGuidKey(guid);
+          const matchingEnrollment =
+            guidKey === null ? undefined : enrollmentByGuid.get(guidKey);
+          return {
+            label: guid,
+            value: matchingEnrollment
+              ? `Registry match — ${matchingEnrollment.upn ?? "(no UPN)"} — state=${matchingEnrollment.enrollmentState}`
+              : unmatchedValue,
+            tone: "neutral" as const,
+          };
+        }),
+        ...maskedMatches.map((matches, i) => {
+          const entries = matches
+            .filter((index) => Number.isInteger(index) && enrollments[index] != null)
+            .map((index) => `entry ${index + 1}`);
+          return {
+            label: `Task ${visibleGuids.length + i + 1} (GUID hidden)`,
+            value: entries.length
+              ? `Registry match — ${entries.join(", ")}`
+              : matches.length ? "Registry evidence unavailable" : unmatchedValue,
+            tone: "neutral" as const,
+          };
+        }),
       ]),
     },
   ];

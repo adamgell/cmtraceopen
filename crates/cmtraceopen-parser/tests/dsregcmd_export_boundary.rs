@@ -501,6 +501,492 @@ fn projecting_an_already_projected_analysis_changes_nothing() {
     );
 }
 
+#[test]
+fn published_tasks_cannot_turn_a_failed_query_into_a_verdict() {
+    use cmtraceopen_parser::dsregcmd::{
+        DsregcmdEnrollmentEntry, DsregcmdEnrollmentEvidence, DsregcmdScheduledTaskEvidence,
+    };
+    use serde_json::json;
+
+    const GUID: &str = "44444444-2222-3333-4444-555555555555";
+    let observed_empty = serde_json::to_value(DsregcmdScheduledTaskEvidence::default()).unwrap();
+    for (input, matched, expected) in [
+        (Value::Null, false, None),
+        (json!([[], true]), false, None),
+        (json!([[GUID]]), true, None),
+        (observed_empty, false, Some(false)),
+        (json!({"enterpriseMgmtGuids": []}), false, None),
+        (
+            json!({"querySucceeded": null, "enterpriseMgmtGuids": [GUID]}),
+            true,
+            None,
+        ),
+        (
+            json!({"querySucceeded": true, "enterpriseMgmtGuids": []}),
+            false,
+            Some(false),
+        ),
+        (
+            json!({"querySucceeded": false, "enterpriseMgmtGuids": []}),
+            false,
+            None,
+        ),
+        (
+            json!({"querySucceeded": false, "enterpriseMgmtGuids": [GUID]}),
+            true,
+            None,
+        ),
+        (
+            json!({"querySucceeded": null, "enterpriseMgmtGuids": []}),
+            false,
+            None,
+        ),
+    ] {
+        let mut registry = DsregcmdEnrollmentEvidence::default();
+        if matched {
+            registry.enrollment_count = 1;
+            registry.enrollments.push(DsregcmdEnrollmentEntry {
+                guid: Some(GUID.into()),
+                enrollment_state: Some(1),
+                ..Default::default()
+            });
+        }
+        let evidence = DsregcmdBundleEvidence {
+            enrollment_evidence: Some(registry),
+            scheduled_task_evidence: serde_json::from_value(input.clone()).ok(),
+            ..Default::default()
+        };
+        let result = analyze_text_with_evidence(STATUS_CAPTURE, evidence, Timestamp::UNIX_EPOCH)
+            .expect("capture parses");
+        assert_eq!(result.derived.mdm_enrolled, expected, "{input}");
+        assert_eq!(
+            result.derived.confirmed_enrollment_count,
+            expected.map(|_| 0),
+            "{input}"
+        );
+        assert_eq!(
+            result.scheduled_task_evidence.is_some(),
+            expected.is_some(),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn published_tasks_reject_a_string_query_status_without_echoing_it() {
+    use cmtraceopen_parser::dsregcmd::DsregcmdScheduledTaskEvidence;
+
+    let artifact = serde_json::json!({"enterpriseMgmtGuids": [], "querySucceeded": UPN});
+    let error = serde_json::from_str::<DsregcmdScheduledTaskEvidence>(&artifact.to_string())
+        .expect_err("querySucceeded must be boolean");
+    assert!(
+        !error.to_string().contains(UPN),
+        "query status leaked into the error"
+    );
+}
+
+#[test]
+fn direct_enrollment_reduction_distinguishes_unassessable_tasks_from_observed_empty() {
+    use cmtraceopen_parser::dsregcmd::{
+        extended::apply_enrollment_cross_reference, DsregcmdAnalysisResult,
+        DsregcmdScheduledTaskEvidence,
+    };
+
+    let invalid = DsregcmdScheduledTaskEvidence {
+        enterprise_mgmt_guids: vec!["Schedule #1".into()],
+    };
+    for (tasks, enrolled, count) in [
+        (None, None, None),
+        (Some(Default::default()), Some(false), Some(0)),
+        (Some(invalid), None, None),
+    ] {
+        let mut result = DsregcmdAnalysisResult::default();
+        result.enrollment_evidence = Some(Default::default());
+        result.scheduled_task_evidence = tasks;
+        apply_enrollment_cross_reference(&mut result);
+        assert_eq!(result.derived.mdm_enrolled, enrolled);
+        assert_eq!(result.derived.confirmed_enrollment_count, count);
+    }
+}
+
+#[test]
+fn published_tasks_distinguish_invalid_input_from_an_empty_query() {
+    use cmtraceopen_parser::dsregcmd::{DsregcmdEnrollmentEvidence, DsregcmdScheduledTaskEvidence};
+
+    for (guids, expected) in [(vec![], Some(false)), (vec!["Schedule #1".into()], None)] {
+        let evidence = DsregcmdBundleEvidence {
+            enrollment_evidence: Some(DsregcmdEnrollmentEvidence::default()),
+            scheduled_task_evidence: Some(DsregcmdScheduledTaskEvidence {
+                enterprise_mgmt_guids: guids,
+            }),
+            ..Default::default()
+        };
+        let mut result =
+            analyze_text_with_evidence(STATUS_CAPTURE, evidence, Timestamp::UNIX_EPOCH)
+                .expect("capture parses");
+        assert_eq!(result.derived.mdm_enrolled, expected);
+        assert!(!serde_json::to_string(&result)
+            .unwrap()
+            .contains("Schedule #1"));
+        cmtraceopen_parser::dsregcmd::extended::apply_enrollment_cross_reference(&mut result);
+        assert_eq!(result.derived.mdm_enrolled, expected);
+    }
+}
+
+#[test]
+fn published_tasks_keep_a_valid_match_without_leaking_invalid_entries() {
+    use cmtraceopen_parser::dsregcmd::{
+        DsregcmdEnrollmentEntry, DsregcmdEnrollmentEvidence, DsregcmdScheduledTaskEvidence,
+    };
+
+    const GUID: &str = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+    const FIRST: &str = "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+    let evidence = DsregcmdBundleEvidence {
+        enrollment_evidence: Some(DsregcmdEnrollmentEvidence {
+            enrollment_count: 1,
+            enrollments: vec![DsregcmdEnrollmentEntry {
+                guid: Some(GUID.into()),
+                enrollment_state: Some(1),
+                ..Default::default()
+            }],
+        }),
+        scheduled_task_evidence: Some(DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: vec!["Schedule #1".into(), FIRST.into(), GUID.into()],
+        }),
+        ..Default::default()
+    };
+    let result = analyze_text_with_evidence(SID_CAPTURE, evidence, Timestamp::UNIX_EPOCH)
+        .expect("capture parses");
+    assert_eq!(result.derived.mdm_enrolled, Some(true));
+    assert!(result
+        .diagnostics
+        .iter()
+        .any(|item| item.id == "mdm-confirmed-via-registry"));
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .contains("Schedule #1"));
+    assert_eq!(result.derived.confirmed_enrollment_count, Some(1));
+    assert_eq!(
+        result
+            .scheduled_task_evidence
+            .unwrap()
+            .enterprise_mgmt_guids,
+        [FIRST]
+    );
+}
+
+#[test]
+fn published_tasks_mask_capture_identities_without_changing_enrollment_matches() {
+    use cmtraceopen_parser::dsregcmd::{
+        DsregcmdEnrollmentEntry, DsregcmdEnrollmentEvidence, DsregcmdScheduledTaskEvidence,
+    };
+
+    const PLAIN: &str = "44444444-2222-3333-4444-555555555555";
+    let tenant_task = format!("{{{}}}", TENANT_ID.to_ascii_uppercase());
+    for (registry, task, enrolled, count) in [
+        (DEVICE_ID, PLAIN, None, 0),
+        (PLAIN, PLAIN, Some(true), 1),
+        (DEVICE_ID, DEVICE_ID, Some(true), 1),
+        (TENANT_ID, tenant_task.as_str(), Some(true), 1),
+    ] {
+        let evidence = DsregcmdBundleEvidence {
+            enrollment_evidence: Some(DsregcmdEnrollmentEvidence {
+                enrollment_count: 1,
+                enrollments: vec![DsregcmdEnrollmentEntry {
+                    guid: Some(registry.into()),
+                    enrollment_state: Some(1),
+                    ..Default::default()
+                }],
+            }),
+            scheduled_task_evidence: Some(DsregcmdScheduledTaskEvidence {
+                enterprise_mgmt_guids: vec![task.into()],
+            }),
+            ..Default::default()
+        };
+        let result = analyze_text_with_evidence(STATUS_CAPTURE, evidence, Timestamp::UNIX_EPOCH)
+            .expect("capture parses");
+        assert_eq!(result.derived.mdm_enrolled, enrolled);
+        assert_eq!(result.derived.confirmed_enrollment_count, Some(count));
+        let published = serde_json::to_string(&result).unwrap().to_ascii_lowercase();
+        for id in [DEVICE_ID, TENANT_ID] {
+            assert!(STATUS_CAPTURE.contains(id));
+            assert!(!published.contains(id), "published analysis leaks {id}");
+        }
+        if task == PLAIN {
+            assert_eq!(
+                result
+                    .scheduled_task_evidence
+                    .unwrap()
+                    .enterprise_mgmt_guids,
+                [PLAIN]
+            );
+        }
+    }
+}
+
+#[test]
+fn published_tasks_keep_masked_matches_distinct_from_empty_queries() {
+    use cmtraceopen_parser::dsregcmd::{
+        extended::apply_enrollment_cross_reference, redacted_analysis, DsregcmdAnalysisResult,
+        DsregcmdEnrollmentEntry, DsregcmdEnrollmentEvidence, DsregcmdScheduledTaskEvidence,
+    };
+    use serde_json::json;
+
+    const PLAIN: &str = "44444444-2222-3333-4444-555555555555";
+    let duplicate = format!("{{{}}}", TENANT_ID.to_ascii_uppercase());
+    for (registry, tasks, masked, visible, enrolled, count) in [
+        (vec![], vec![], None, Some(json!([])), Some(false), 0),
+        (vec![], vec![DEVICE_ID], Some(json!([[]])), None, None, 0),
+        (
+            vec![DEVICE_ID],
+            vec![DEVICE_ID],
+            Some(json!([[0]])),
+            None,
+            Some(true),
+            1,
+        ),
+        (
+            vec![PLAIN, TENANT_ID],
+            vec![TENANT_ID, duplicate.as_str(), PLAIN, DEVICE_ID],
+            Some(json!([[1], []])),
+            Some(json!([PLAIN])),
+            Some(true),
+            2,
+        ),
+    ] {
+        let evidence = DsregcmdBundleEvidence {
+            enrollment_evidence: Some(DsregcmdEnrollmentEvidence {
+                enrollment_count: u32::try_from(registry.len()).unwrap(),
+                enrollments: registry
+                    .into_iter()
+                    .map(|guid| DsregcmdEnrollmentEntry {
+                        guid: Some(guid.into()),
+                        enrollment_state: Some(1),
+                        ..Default::default()
+                    })
+                    .collect(),
+            }),
+            scheduled_task_evidence: Some(DsregcmdScheduledTaskEvidence {
+                enterprise_mgmt_guids: tasks.into_iter().map(String::from).collect(),
+            }),
+            ..Default::default()
+        };
+        let mut result =
+            analyze_text_with_evidence(STATUS_CAPTURE, evidence, Timestamp::UNIX_EPOCH)
+                .expect("capture parses");
+        let published = serde_json::to_value(&result).unwrap();
+        assert_eq!(published.get("maskedTaskMatches"), masked.as_ref());
+        assert_eq!(
+            published.pointer("/scheduledTaskEvidence/enterpriseMgmtGuids"),
+            visible.as_ref()
+        );
+        assert_eq!(result.scheduled_task_evidence.is_some(), visible.is_some());
+        assert_eq!(result.derived.mdm_enrolled, enrolled);
+        assert_eq!(result.derived.confirmed_enrollment_count, Some(count));
+        let text = published.to_string().to_ascii_lowercase();
+        assert!(!text.contains(DEVICE_ID) && !text.contains(TENANT_ID));
+        assert_eq!(
+            serde_json::to_value(redacted_analysis(&result)).unwrap(),
+            published
+        );
+
+        apply_enrollment_cross_reference(&mut result);
+        assert_eq!(result.derived.mdm_enrolled, enrolled);
+        assert_eq!(result.derived.confirmed_enrollment_count, Some(count));
+
+        let imported: DsregcmdAnalysisResult = serde_json::from_value(published).unwrap();
+        assert!(serde_json::to_value(imported)
+            .unwrap()
+            .get("maskedTaskMatches")
+            .is_none());
+    }
+}
+
+#[test]
+fn published_tasks_mask_embedded_identity_literals() {
+    use cmtraceopen_parser::dsregcmd::{
+        extended::apply_enrollment_cross_reference, DsregcmdEnrollmentEntry,
+        DsregcmdEnrollmentEvidence, DsregcmdScheduledTaskEvidence,
+    };
+
+    const HIDDEN: &str = "deadbeef-2222-3333-4444-555555555555";
+    const PLAIN: &str = "44444444-2222-3333-4444-555555555555";
+    let braced = format!("{{{HIDDEN}}}");
+    for (tenant, registry) in [("deadbeef", HIDDEN), ("{deadbeef", braced.as_str())] {
+        let label = format!("TenantName : {tenant}");
+        let capture = STATUS_CAPTURE.replace("TenantName : contoso.onmicrosoft.com", &label);
+        assert!(capture.contains(&label));
+        let evidence = DsregcmdBundleEvidence {
+            enrollment_evidence: Some(DsregcmdEnrollmentEvidence {
+                enrollment_count: 1,
+                enrollments: vec![DsregcmdEnrollmentEntry {
+                    guid: Some(registry.into()),
+                    enrollment_state: Some(1),
+                    ..Default::default()
+                }],
+            }),
+            scheduled_task_evidence: Some(DsregcmdScheduledTaskEvidence {
+                enterprise_mgmt_guids: vec![HIDDEN.into(), PLAIN.into()],
+            }),
+            ..Default::default()
+        };
+        let mut result = analyze_text_with_evidence(&capture, evidence, Timestamp::UNIX_EPOCH)
+            .expect("capture parses");
+        assert_eq!(result.derived.mdm_enrolled, Some(true));
+        assert_eq!(result.derived.confirmed_enrollment_count, Some(1));
+        let published = serde_json::to_string(&result).unwrap().to_ascii_lowercase();
+        assert!(
+            !published.contains("deadbeef"),
+            "export leaks the tenant name"
+        );
+        assert_eq!(result.masked_task_matches(), &[vec![0]]);
+        assert_eq!(
+            result
+                .scheduled_task_evidence
+                .as_ref()
+                .unwrap()
+                .enterprise_mgmt_guids,
+            [PLAIN]
+        );
+        apply_enrollment_cross_reference(&mut result);
+        assert_eq!(result.derived.mdm_enrolled, Some(true));
+        assert_eq!(result.derived.confirmed_enrollment_count, Some(1));
+    }
+}
+
+const EMBEDDED_GUID: &str = "deadbeef-2222-3333-4444-555555555555";
+
+#[test]
+fn braced_device_guid_outranks_a_tenant_prefix_without_enrollment_evidence() {
+    let braced = format!("{{{EMBEDDED_GUID}}}");
+    let capture = format!(
+        " AzureAdJoined : YES\n TenantName : {{deadbeef\n DeviceId : {braced}\n Server Message : discovery failed for {braced} then {EMBEDDED_GUID} and {{deadbeef\n"
+    );
+    let result = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+    let device = redact_field_value("device", EMBEDDED_GUID);
+    let tenant = redact_field_value("tenant", "{deadbeef");
+    assert_eq!(
+        result.facts.device_details.device_id.as_deref(),
+        Some(device.as_str())
+    );
+    let expected = format!("discovery failed for {device} then {device} and {tenant}");
+    assert_eq!(
+        result.facts.registration.server_message.as_deref(),
+        Some(expected.as_str())
+    );
+    assert!(redacted_status_text(&capture).ends_with(&format!(" Server Message : {expected}\n")));
+}
+
+#[test]
+fn published_tasks_mask_overwritten_capture_identities() {
+    use cmtraceopen_parser::dsregcmd::DsregcmdScheduledTaskEvidence;
+
+    let capture = STATUS_CAPTURE
+        .replace(
+            "DomainName : corp.contoso.com",
+            "DomainName : CORP\n DomainName : {deadbeef\n DomainName : corp.contoso.com",
+        )
+        .replace("AADSTS50126 Invalid", "AADSTS50126 CORP Invalid");
+    assert!(capture.contains("DomainName : CORP\n DomainName : {deadbeef"));
+    assert!(capture.contains("AADSTS50126 CORP Invalid"));
+    let evidence = DsregcmdBundleEvidence {
+        scheduled_task_evidence: Some(DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: vec![EMBEDDED_GUID.into()],
+        }),
+        ..Default::default()
+    };
+    let result = analyze_text_with_evidence(&capture, evidence, Timestamp::UNIX_EPOCH)
+        .expect("capture parses");
+    let message = result.facts.registration.server_message.as_deref().unwrap();
+    assert!(message.contains("AADSTS50126"));
+    assert!(!message.to_ascii_lowercase().contains("corp"));
+    assert!(result.scheduled_task_evidence.is_none());
+    assert_eq!(result.masked_task_matches(), &[Vec::<usize>::new()]);
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("deadbeef"));
+}
+
+fn embedded_guid_without_mdm_urls(
+    registry: &str,
+    task: &str,
+) -> cmtraceopen_parser::dsregcmd::DsregcmdAnalysisResult {
+    use cmtraceopen_parser::dsregcmd::{
+        DsregcmdEnrollmentEntry, DsregcmdEnrollmentEvidence, DsregcmdScheduledTaskEvidence,
+    };
+
+    let capture = STATUS_CAPTURE
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("Mdm"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace(
+            "TenantName : contoso.onmicrosoft.com",
+            "TenantName : {deadbeef",
+        );
+    assert!(capture.contains("TenantName : {deadbeef"));
+    let evidence = DsregcmdBundleEvidence {
+        enrollment_evidence: Some(DsregcmdEnrollmentEvidence {
+            enrollment_count: 1,
+            enrollments: vec![DsregcmdEnrollmentEntry {
+                guid: Some(registry.into()),
+                enrollment_state: Some(1),
+                ..Default::default()
+            }],
+        }),
+        scheduled_task_evidence: Some(DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: vec![task.into()],
+        }),
+        ..Default::default()
+    };
+    let result = analyze_text_with_evidence(&capture, evidence, Timestamp::UNIX_EPOCH)
+        .expect("capture parses");
+    assert_eq!(result.derived.mdm_enrolled, Some(true));
+    assert_eq!(result.derived.confirmed_enrollment_count, Some(1));
+    assert_eq!(result.masked_task_matches(), &[vec![0]]);
+    result
+}
+
+#[test]
+fn published_tasks_mask_bare_guid_in_confirmation_evidence() {
+    let result = embedded_guid_without_mdm_urls(&format!("{{{EMBEDDED_GUID}}}"), EMBEDDED_GUID);
+    let diagnostic = result
+        .diagnostics
+        .iter()
+        .find(|item| item.id == "mdm-confirmed-via-registry")
+        .expect("the URL-free capture must produce the confirmation diagnostic");
+    let evidence = diagnostic.evidence.join("\n");
+    assert!(evidence.contains("EnterpriseMgmt scheduled task GUIDs"));
+    assert!(
+        !evidence.to_ascii_lowercase().contains("deadbeef"),
+        "diagnostic leaks the task GUID"
+    );
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("deadbeef"));
+}
+
+#[test]
+fn published_tasks_mask_bare_guid_in_registry_evidence() {
+    let result = embedded_guid_without_mdm_urls(EMBEDDED_GUID, &format!("{{{EMBEDDED_GUID}}}"));
+    let entry = &result.enrollment_evidence.as_ref().unwrap().enrollments[0];
+    assert!(
+        !entry
+            .guid
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("deadbeef"),
+        "registry entry leaks the enrollment GUID"
+    );
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("deadbeef"));
+}
+
 fn collect_strings(value: &Value, path: String, out: &mut Vec<(String, String)>) {
     match value {
         Value::String(text) => out.push((path, text.clone())),
