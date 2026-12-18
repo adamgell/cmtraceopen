@@ -1454,16 +1454,26 @@ describe("event-log live operations", () => {
         channel: "Application",
       });
     });
+    const concurrentStop = useEvtxStore.getState().stopLiveTail();
     emit("Application", 5);
+    const buffered = useEvtxStore.getState().tailCoverageGaps;
+    const terminalLoss: EvtxCoverageGap = {
+      source: "Application", kind: "tailDelivery", reason: "Final native emit failed", tailSequence: 6,
+    };
     stopReply.resolve({
       requestId,
       channel: "Application",
       mode: "subscription",
       active: false,
-      nextSequence: 6,
-      coverageGaps: [],
+      nextSequence: 7,
+      coverageGaps: [terminalLoss, tailOmission("Application", 9)],
     });
-    await stopping;
+    await Promise.all([stopping, concurrentStop]);
+    expect(buffered.filter((gap) => gap.source === "Application" && gap.kind === "tailDiagnosticsCoalesced"))
+      .toEqual([tailOmission("Application", 18)]);
+    expect(invoke.mock.calls.filter(([name, args]) =>
+      name === "evtx_stop_tail" && args.requestId === requestId && args.channel === "Application",
+    )).toHaveLength(1);
 
     const { coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps } =
       useEvtxStore.getState();
@@ -1482,19 +1492,18 @@ describe("event-log live operations", () => {
     }
     expect(diagnosisGaps.filter((gap) => gap.kind === "tailDiagnosticsCoalesced")).toEqual([
       tailOmission("System", 9),
-      tailOmission("Application", 18),
+      tailOmission("Application", 27),
     ]);
-    expect.soft(omissionsByChannel).toEqual(new Map([["Application", 18], ["System", 9]]));
+    expect.soft(omissionsByChannel).toEqual(new Map([["Application", 27], ["System", 9]]));
     const banner = render(<EvtxCoverageBanner />);
-    expect.soft(banner.queryByText("Application: 18 additional live tail diagnostics were coalesced")).not.toBeNull();
+    expect.soft(banner.queryByText("Application: 27 additional live tail diagnostics were coalesced")).not.toBeNull();
     expect.soft(banner.queryByText("System: 9 additional live tail diagnostics were coalesced")).not.toBeNull();
 
-    expect(tailCoverageGaps).not.toContainEqual(
-      expect.objectContaining({ source: "Application", kind: "tailReceiptMissing", tailSequence: 5 }),
-    );
-    expect(tailCoverageGaps).toContainEqual(
-      expect.objectContaining({ source: "Application", kind: "tailReceiptMissing", tailSequence: 3, tailLastSequence: 4 }),
-    );
+    const application = tailCoverageGaps.filter((gap) => gap.source === "Application");
+    expect(application.filter((gap) => gap.kind === "tailDelivery" && gap.tailSequence === 6))
+      .toEqual([{ ...terminalLoss, tailWatchGeneration: watchGeneration(requestId) }]);
+    expect(application.filter((gap) => gap.kind === "tailReceiptMissing")
+      .map((gap) => [gap.tailSequence, gap.tailLastSequence])).toEqual([[0, 1], [3, 4]]);
   });
 
   it.each([
