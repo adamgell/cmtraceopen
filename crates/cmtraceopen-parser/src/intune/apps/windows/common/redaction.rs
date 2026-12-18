@@ -171,7 +171,7 @@ fn sensitive_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<field>\b(?:serial(?:number)?|device(?:id|serial(?:number)?)|hardware(?:hash|identifier|id|data)|devicehardwaredata|credentialdata)[^\S\r\n]*["']?[^\S\r\n]*[:=][^\S\r\n]*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
+            r#"(?i)(?P<field>\b(?:serial(?:number)?|device(?:id|serial(?:number)?)|hardware(?:hash|identifier|id|data)|devicehardwaredata|credentialdata)[^\S\r\n]*["']?[^\S\r\n]*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
 
         )
         .expect("sensitive field redaction pattern must compile")
@@ -551,7 +551,7 @@ fn security_event_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r"(?imR)(?P<label>(?:^|[:=;])[ \t]*(?:(?P<account>(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain))|Workstation[ \t]+Name|(?P<address>Source[ \t]+Network[ \t]+Address))[ \t]*:[ \t]*)(?P<value>[^\r\n]*)",
+            r"(?imR)(?P<label>(?:^|[:=;])[ \t]*(?:(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain)|Workstation[ \t]+Name|(?P<address>Source[ \t]+Network[ \t]+Address))[ \t]*:[ \t]*)(?P<value>[^\r\n]*)",
         )
         .expect("rendered Security event field regex must compile")
     })
@@ -1026,24 +1026,22 @@ fn project_rendered_fields(text: &str, xml_boundaries: Option<&[usize]>) -> Opti
     })
     .peekable();
     while let Some((kind, mut span)) = fields.next() {
-        // A rendered label can start inside a quoted credential. Never cut
-        // either value short when the two rules disagree about its end.
-        let mut crossing = false;
+        // A rendered label inside a credential must not derive an identity,
+        // even when both values end at the same offset.
+        let mut overlapping = false;
         while let Some((other, next)) = fields.next_if(|(_, next)| next.start < span.end) {
             if kind == 1 && other == 2 && next.start == span.start {
                 continue;
             }
-            if next.end > span.end {
-                crossing = true;
-                span.end = next.end;
-            }
+            overlapping |= other == 0 || next.end > span.end;
+            span.end = span.end.max(next.end);
         }
         while boundaries.get(next_cut).is_some_and(|&at| at <= span.start) {
             next_cut += 1;
         }
         let raw = &text[span.clone()];
-        let replacement = if crossing {
-            Cow::Owned(stable_token("sensitive", raw))
+        let replacement = if overlapping {
+            Cow::Borrowed("restricted")
         } else if kind == 0 {
             mask_rendered_labels(raw)
         } else if boundaries.get(next_cut).is_some_and(|&at| at < span.end) {
@@ -1071,7 +1069,9 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
     if value.len() > MAX_REDACTION_TEXT_BYTES {
         return None;
     }
-    if !value.contains('<') || (!value.contains('&') && !value.contains("<![CDATA[")) {
+    if !value.contains('<')
+        || (!value.contains('&') && !value.contains("<![CDATA[") && !value.contains("<!--"))
+    {
         return Some(Cow::Borrowed(value));
     }
 
@@ -1087,11 +1087,14 @@ pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
         .chain(std::iter::once(value.len()..value.len()));
     for span in spans {
         let tag = &value[span.clone()];
-        if let Some(body) = tag.strip_prefix("<![CDATA[") {
+        let cdata = tag.strip_prefix("<![CDATA[");
+        if cdata.is_some() || tag.starts_with("<!--") {
             text.push_str(&decode_entities(&value[cursor..span.start], true));
             boundaries.push(text.len());
-            text.push_str(body.strip_suffix("]]>").unwrap_or(body));
-            boundaries.push(text.len());
+            if let Some(body) = cdata {
+                text.push_str(body.strip_suffix("]]>").unwrap_or(body));
+                boundaries.push(text.len());
+            }
             cursor = span.end;
             continue;
         }
@@ -1187,20 +1190,27 @@ fn mask_rendered_labels(value: &str) -> Cow<'_, str> {
         if inner.is_empty() || inner == "-" || absent_address || already_masked(inner) {
             return caps[0].to_owned();
         }
-        let kind = if caps.name("account").is_some() {
-            "account"
-        } else {
-            "host"
-        };
-        // Use the same token as other fields when the Security value contains a UPN.
+        // The shared grammar already protects a complete UPN. Do not derive
+        // a new cross-capture identifier for unscoped Security field values.
         let masked = redact_secret_and_upn_tokens(inner);
         let token = if already_masked(&masked) {
-            masked
+            masked.as_ref()
         } else {
-            preserve_token_mask_tail(&masked, kind).unwrap_or_else(|| stable_token(kind, &masked))
+            "restricted"
         };
         format!("{}{token}{}", &caps["label"], &field_value[inner.len()..])
     })
+}
+
+/// A new status assignment after a line break is not a wrapped identifier.
+pub fn starts_event_status_assignment(value: &str) -> bool {
+    static NEXT_FIELD: OnceLock<Regex> = OnceLock::new();
+    NEXT_FIELD
+        .get_or_init(|| {
+            Regex::new(r"(?i)\A(?:ErrorCode|Status|HRESULT|ExitCode)[ \t]*[:=]")
+                .expect("event status field regex")
+        })
+        .is_match(value)
 }
 
 fn redact_shared_text(value: &str) -> String {
@@ -1265,7 +1275,14 @@ fn redact_shared_text(value: &str) -> String {
         )
     });
 
-    let masked = sensitive_field_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
+    let source: &str = &masked;
+    let masked = sensitive_field_re().replace_all(source, |caps: &regex::Captures<'_>| {
+        if caps["field"].contains(['\r', '\n']) {
+            let start = caps.name("value").expect("sensitive value").start();
+            if starts_event_status_assignment(&source[start..]) {
+                return caps[0].to_owned();
+            }
+        }
         let delimiter = caps
             .name("delimiter")
             .map_or("", |matched| matched.as_str());
@@ -1473,14 +1490,14 @@ mod tests {
             "\tAuthentication Package:\tNegotiate\r\n",
         );
         let masked = super::redact_text(message);
-        for (label, kind) in [
-            ("Account Name", "account"),
-            ("Account Domain", "account"),
-            ("Workstation Name", "host"),
-            ("Source Network Address", "host"),
+        for label in [
+            "Account Name",
+            "Account Domain",
+            "Workstation Name",
+            "Source Network Address",
         ] {
             assert!(
-                masked.contains(&format!("\t{label}:\t[{kind}:")),
+                masked.contains(&format!("\t{label}:\trestricted\r\n")),
                 "{masked}"
             );
         }
@@ -1503,11 +1520,7 @@ mod tests {
             let masked = super::redact_text(&message);
             assert_eq!(
                 masked,
-                format!(
-                    "\tAccount Name:\t{}{end}\tAccount Domain:\t{}\r\n",
-                    super::redact_field_value("account", "Administrator"),
-                    super::redact_field_value("account", "WORKGROUP"),
-                )
+                format!("\tAccount Name:\trestricted{end}\tAccount Domain:\trestricted\r\n")
             );
             assert_eq!(super::redact_text(&masked), masked);
         }
@@ -1524,10 +1537,7 @@ mod tests {
             "Account Name:\t{upn} (aka CONTOSO\\jsmith.adm)\r\nLogon Type:\t9\r\nNetwork Account Name:\t{upn}\r\nAuthentication Package:\tNegotiate"
         );
         let masked = super::redact_text(&message);
-        assert!(
-            masked.contains(&format!("Account Name:\t{token} [account:")),
-            "{masked}"
-        );
+        assert!(masked.contains("Account Name:\trestricted\r\n"), "{masked}");
         assert!(
             masked.contains(&format!("Network Account Name:\t{token}\r\n")),
             "{masked}"
@@ -1550,14 +1560,14 @@ mod tests {
         );
         let masked = super::redact_text(message);
         let lines = masked.lines().collect::<Vec<_>>();
-        assert!(lines[0].starts_with("Account Name:\t[account:"), "{masked}");
+        assert!(lines[0].ends_with("Account Name:\trestricted"), "{masked}");
         assert!(
-            lines[1].starts_with("Workstation Name:\t[host:"),
+            lines[1].ends_with("Workstation Name:\trestricted"),
             "{masked}"
         );
         assert_eq!(lines[2], "Source Network Address:\t(missing)");
         assert_eq!(lines[3], "Source Network Address:\t(unknown)");
-        assert!(lines[4].starts_with("Account Name:\t[account:"), "{masked}");
+        assert!(lines[4].ends_with("Account Name:\trestricted"), "{masked}");
         assert!(!masked.contains("Administrator"));
         assert_eq!(super::redact_text(&masked), masked);
     }

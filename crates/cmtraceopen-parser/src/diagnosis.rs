@@ -1220,18 +1220,19 @@ fn split_event_data_field(field: &str) -> Option<(&str, &str)> {
     field.split_once(['=', ':'])
 }
 
-fn event_identity_kind(name: &str) -> Option<&'static str> {
-    match name.trim().to_ascii_lowercase().as_str() {
+fn is_event_identity(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
         "account name"
-        | "account domain"
-        | "network account name"
-        | "network account domain"
-        | "targetusername"
-        | "subjectusername"
-        | "subjectdomainname" => Some("account"),
-        "workstation name" | "source network address" => Some("host"),
-        _ => None,
-    }
+            | "account domain"
+            | "network account name"
+            | "network account domain"
+            | "targetusername"
+            | "subjectusername"
+            | "subjectdomainname"
+            | "workstation name"
+            | "source network address"
+    )
 }
 
 /// Display one value in the native EventData fallback summary.
@@ -1322,18 +1323,48 @@ fn event_data_pairs(event_data: &[&str], raw_xml: &str) -> Vec<(String, String)>
     if pairs.iter().any(|(name, _)| status_field(name)) || raw_xml.is_empty() {
         return pairs;
     }
-    static XML_STATUS_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?is)<(?:data|field)\s+[^>]*name\s*=\s*["'](status|result|state|profilestatus|enrollmentstatus)["'][^>]*>\s*([^<]*)"#,
-        )
-        .expect("event status XML regex")
-    });
-    if let Some(captures) = XML_STATUS_RE.captures(raw_xml) {
-        if let (Some(name), Some(value)) = (captures.get(1), captures.get(2)) {
-            pairs.push((name.as_str().to_string(), value.as_str().trim().to_string()));
+    pairs.extend(xml_status_pair(raw_xml));
+    pairs
+}
+
+fn xml_status_pair(xml: &str) -> Option<(String, String)> {
+    use quick_xml::{events::Event, Reader, XmlVersion};
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().check_comments = true;
+    loop {
+        let start = reader.buffer_position() as usize;
+        let element = match reader.read_event().ok()? {
+            Event::Start(element) => element,
+            Event::Eof => return None,
+            _ => continue,
+        };
+        let tag = element.local_name();
+        if !tag.as_ref().eq_ignore_ascii_case("Data") && !tag.as_ref().eq_ignore_ascii_case("Field")
+        {
+            continue;
+        }
+        let mut name = None;
+        for attribute in element.attributes() {
+            let attribute = attribute.ok()?;
+            if attribute
+                .key
+                .local_name()
+                .as_ref()
+                .eq_ignore_ascii_case("Name")
+            {
+                if name.is_some() {
+                    return None;
+                }
+                let value = attribute.normalized_value(XmlVersion::Implicit1_0).ok()?;
+                name = Some(value.trim().to_owned());
+            }
+        }
+        if let Some(name) = name.filter(|name| status_field(name)) {
+            let value = xml_field_text(&xml[start..])?;
+            return Some((name, value.trim().to_owned()));
         }
     }
-    pairs
 }
 
 fn status_field(name: &str) -> bool {
@@ -1431,11 +1462,8 @@ fn event_data_detail(pairs: &[(String, String)]) -> String {
         .map(|(name, value)| {
             let absent_address = name.eq_ignore_ascii_case("Source Network Address")
                 && matches!(value.as_str(), "(missing)" | "(unknown)" | "(none)");
-            if let Some(kind) = event_identity_kind(name)
-                .filter(|_| !matches!(value.as_str(), "" | "-") && !absent_address)
-            {
-                let masked = crate::intune::apps::windows::common::redact_field_value(kind, value);
-                format!("{name}={masked}")
+            if is_event_identity(name) && !matches!(value.as_str(), "" | "-") && !absent_address {
+                format!("{name}=restricted")
             } else {
                 format!("{name}={value}")
             }
@@ -1919,30 +1947,33 @@ type HiddenEventFields<'a> = BTreeMap<String, std::collections::BTreeSet<&'a str
 // Match the native reader's complete field, not just its first text node.
 // An interrupted or nested value cannot prove that a hidden field is different.
 fn hidden_xml_value(source: &str, values: &std::collections::BTreeSet<&str>) -> bool {
+    let Some(mut text) = xml_field_text(source) else {
+        return true;
+    };
+    text.retain(|c| matches!(c, '\t' | '\n') || !c.is_control());
+    values.contains(text.trim())
+}
+
+fn xml_field_text(source: &str) -> Option<String> {
     use quick_xml::{events::Event, Reader};
 
     let mut reader = Reader::from_str(source);
+    reader.config_mut().check_comments = true;
     if !matches!(reader.read_event(), Ok(Event::Start(_))) {
-        return true;
+        return None;
     }
     let mut text = String::new();
     loop {
-        match reader.read_event() {
-            Ok(Event::Text(part)) => text.push_str(&part.xml10_content()),
-            Ok(Event::CData(part)) => text.push_str(&part.into_inner()),
-            Ok(Event::GeneralRef(reference)) => {
+        match reader.read_event().ok()? {
+            Event::Text(part) => text.push_str(&part.xml10_content()),
+            Event::CData(part) => text.push_str(&part.into_inner()),
+            Event::GeneralRef(reference) => {
                 let raw = format!("&{};", reference.into_inner());
-                let Ok(decoded) = quick_xml::escape::unescape(&raw) else {
-                    return true;
-                };
-                text.push_str(&decoded);
+                text.push_str(&quick_xml::escape::unescape(&raw).ok()?);
             }
-            Ok(Event::Comment(_)) => {}
-            Ok(Event::End(_)) => {
-                text.retain(|c| matches!(c, '\t' | '\n') || !c.is_control());
-                return values.contains(text.trim());
-            }
-            _ => return true,
+            Event::Comment(_) => {}
+            Event::End(_) => return Some(text),
+            _ => return None,
         }
     }
 }
@@ -2041,6 +2072,13 @@ fn mask_xml_layer(
             boundaries.clear();
         }
         let (element, empty) = match event {
+            Ok(Event::Comment(_)) if !cdata_only => {
+                // Keep the text boundary for credential masking, but a comment is not evidence.
+                copy_visible(&mut masked, copied, start);
+                masked.push_str("<!---->");
+                copied = reader.buffer_position() as usize;
+                continue;
+            }
             Ok(Event::Start(_) | Event::Empty(_) | Event::PI(_)) if cdata_only => continue,
             Ok(Event::Start(element)) => (element, false),
             Ok(Event::Empty(element)) => (element, true),
@@ -2242,9 +2280,9 @@ fn adapt_event_entry_for_family(
             pending_credential = EMPTY_CREDENTIAL.is_match(field);
             visible_fields.push(field.as_str());
         }
-        if let Some((name, value)) = split_event_data_field(field).filter(|(name, _)| {
-            hidden || event_identity_kind(name).is_some() || is_xml_metadata_name(name)
-        }) {
+        if let Some((name, value)) = split_event_data_field(field)
+            .filter(|(name, _)| hidden || is_event_identity(name) || is_xml_metadata_name(name))
+        {
             if hidden {
                 let key = name.trim().to_ascii_lowercase();
                 // Native EventData assigns Data1, Data2, ... to anonymous Data

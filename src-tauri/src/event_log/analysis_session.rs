@@ -2144,7 +2144,8 @@ mod tests {
         let account_token = cmtraceopen_parser::intune::apps::windows::common::redact_field_value(
             "account", &account,
         );
-        assert!(serialized.contains(&format!("Account Name: {account_token}")));
+        assert!(serialized.contains("Account Name: restricted"));
+        assert!(!serialized.contains(&account_token));
         assert!(!serialized.contains("fixture-account-"));
         assert!(serialized.len() <= MAX_DIAGNOSIS_RESPONSE_BYTES);
     }

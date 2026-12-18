@@ -10,7 +10,7 @@
 
 use cmtraceopen_parser::intune::apps::windows::common::{
     decode_entity_value, redact_split_xml_security_fields, redact_text, split_leading_token,
-    MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
+    starts_event_status_assignment, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -280,7 +280,10 @@ fn redact_export_text(value: &str) -> String {
     if value.len() > MAX_REDACTION_TEXT_BYTES {
         return REDACTION_OVERSIZE_MARKER.to_owned();
     }
-    let mut redacted = redact_shared_export_text(value);
+    let Some(projected) = redact_split_xml_security_fields(value) else {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
+    };
+    let mut redacted = redact_shared_export_text(&projected);
     let mut cursor = 0;
     while cursor < redacted.len() {
         let Some((relative_index, delimiter)) = redacted[cursor..]
@@ -315,7 +318,14 @@ fn redact_export_text(value: &str) -> String {
         else {
             break;
         };
-        let value_start = value_start + value_offset;
+        let next = value_start + value_offset;
+        if redacted[value_start..next].contains(['\r', '\n'])
+            && starts_event_status_assignment(&redacted[next..])
+        {
+            cursor = next;
+            continue;
+        }
+        let value_start = next;
         let quote = redacted[value_start..]
             .chars()
             .next()
@@ -902,6 +912,21 @@ fn safe_xml_element(name: &str) -> bool {
     )
 }
 
+fn named_xml_redaction_label(name: &str) -> Option<&'static str> {
+    static SECURITY: OnceLock<Regex> = OnceLock::new();
+    let security = SECURITY.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\A(?:(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain)|",
+            r"Workstation[ \t]+Name|Source[ \t]+Network[ \t]+Address)\z",
+        ))
+        .expect("rendered Security XML label pattern")
+    });
+    if security.is_match(name.trim()) {
+        return Some("SecurityIdentity");
+    }
+    sensitive_xml_label(name)
+}
+
 fn xml_element_redaction_label(name: &str, inherited_label: Option<&str>) -> Option<String> {
     if safe_xml_element(name) {
         return None;
@@ -1022,7 +1047,11 @@ fn redact_sensitive_xml_text(text: &str, label: &str) -> String {
     // Every text node below a sensitive ancestor is sensitive as a whole. The shared free-text
     // redactor intentionally preserves safe suffixes after a credential token, which would leak
     // part of a nested XML value here. Use the explicit subtree marker instead.
-    let redacted = format!("[sensitive:{label}]");
+    let redacted = if label == "SecurityIdentity" {
+        "restricted".to_owned()
+    } else {
+        format!("[sensitive:{label}]")
+    };
     format!("{}{}{}", &text[..start], redacted, &text[end..])
 }
 
@@ -1182,7 +1211,7 @@ fn redact_raw_xml(xml: &str) -> String {
             let name = xml_tag_name(tag).unwrap_or_default();
             let own_label = xml_element_redaction_label(&name, inherited).or_else(|| {
                 xml_name_attribute(tag)
-                    .and_then(|label| sensitive_xml_label(&label).map(str::to_owned))
+                    .and_then(|label| named_xml_redaction_label(&label).map(str::to_owned))
             });
             stack.push((name, own_label));
         }
@@ -1245,15 +1274,15 @@ mod tests {
             "Network Account Name: fixture-user@example.invalid\n",
             "UserName: fixture-user@example.invalid",
         );
-        let shared = redact_text(message);
-        let mut token_lines = shared.lines();
-        let expected_tokens = ["[account:", "[account:", "[host:", "[host:"].map(|kind| {
-            let (_, value) = token_lines.next().unwrap().split_once(':').unwrap();
-            let (token, rest) = split_leading_token(value.trim()).expect("a stable token");
-            assert!(token.starts_with(kind));
-            assert!(rest.is_empty());
-            token
-        });
+        let labels = [
+            "Account Name",
+            "Account Domain",
+            "Workstation Name",
+            "Source Network Address",
+        ];
+        for label in labels {
+            assert!(redact_text(message).contains(&format!("{label}: restricted")));
+        }
         let upn_line = redact_text("UserName: fixture-user@example.invalid");
         let upn = upn_line.strip_prefix("UserName: ").unwrap();
         assert!(upn.starts_with("[upn:"));
@@ -1271,8 +1300,11 @@ mod tests {
         ] {
             let output = export_records(std::slice::from_ref(&event), format).unwrap();
             let repeated = export_records(std::slice::from_ref(&projected), format).unwrap();
-            for token in expected_tokens {
-                assert!(output.contains(token), "{format:?} lost a stable token");
+            for label in labels {
+                assert!(
+                    output.contains(&format!("{label}: restricted")),
+                    "{format:?} lost a protected field"
+                );
             }
             for identity in [
                 "fixture-account",

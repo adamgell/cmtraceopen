@@ -187,16 +187,47 @@ fn nested_security_labels_are_masked_in_fields_and_fallback_descriptions() {
     let json = export_records(&[provider, fallback], ExportFormat::Json).unwrap();
     let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
     let expected = &rows[0].message;
-    assert!(expected.contains("[account:") && expected.contains("[host:"));
+    assert_eq!(
+        expected,
+        "Account Name: restricted\r\nWorkstation Name: restricted"
+    );
     for row in &rows {
         assert_eq!(&row.event_data[0].value, expected);
         assert_eq!(&row.mapped[0].text, expected);
     }
-    assert!(rows[1].message.contains("[account:"));
+    assert!(rows[1].message.contains("Account Name: restricted"));
     assert!(rows[1].message.ends_with("; Status: 0x80070005"));
     assert!(!json.contains("fixture-account"));
     assert!(!json.contains("fixture-workstation"));
     assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+}
+
+#[test]
+fn provider_xml_message_hides_split_accounts_in_exported_json() {
+    for split in ["<!--provider-->", "<![CDATA[]]>"] {
+        let message = format!("<Message>Account{split} Name: fixture-account</Message><ErrorCode>0x80070005</ErrorCode>");
+        let event = record(&message);
+        let json = export_records(&[event], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        assert!(!json.contains("fixture-account"));
+        assert!(rows[0].message.contains("0x80070005"));
+        assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+    }
+}
+
+#[test]
+fn provider_message_preserves_error_after_blank_device_id() {
+    for line in ["\r\n", "\n"] {
+        let event = record(&format!("DeviceId:{line}ErrorCode=0x80070005"));
+        let json = export_records(&[event], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        assert!(
+            rows[0].message.ends_with("ErrorCode=0x80070005"),
+            "{}",
+            rows[0].message
+        );
+        assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+    }
 }
 
 #[test]
@@ -207,11 +238,15 @@ fn xml_account_boundaries_hide_the_account_and_keep_the_adjacent_error_code() {
         r#"<Data Name="Message"><![CDATA[Account Name: ]]>0x80070490</Data>"#,
         r#"<Data Name="Account Name">0x80070490</Data>"#,
         r#"<Data Name="Account Name"><![CDATA[0x80070490]]></Data>"#,
+        r#"<Data Name="Account Name"><!--provider-->0x80070490</Data>"#,
+        r#"<Data Name="Account Name">fixture-<![CDATA[private]]></Data>"#,
     ] {
         let mut event = record("MDM enrollment event received");
         event.raw_xml = format!("<Event><EventData>{field}{error}</EventData></Event>");
         let xml = export_records(&[event], ExportFormat::RawXml).unwrap();
         assert!(!xml.contains("0x80070490"), "{field} {xml}");
+        assert!(!xml.contains("fixture-"), "{field} {xml}");
+        assert!(!xml.contains("private"), "{field} {xml}");
         assert!(xml.contains(error), "{field} {xml}");
     }
 }

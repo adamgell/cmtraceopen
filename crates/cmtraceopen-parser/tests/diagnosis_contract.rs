@@ -546,6 +546,102 @@ fn diagnosis_boundary_time_created_year_is_not_an_error_code() {
 }
 
 #[test]
+fn diagnosis_boundary_ignores_error_literals_in_xml_comments() {
+    let mut entry = event_entry("MDM enrollment event received");
+    entry.severity = EventLogSeverity::Information;
+    let xml = r#"<Event><!--<Data Name="Status">0x80070005</Data>--><Data Name="Status">Success</Data></Event>"#;
+    let event = adapt_event_entry_with_data_and_raw_xml(entry, &[], xml);
+    assert!(event.error_tokens.is_empty(), "{:?}", event.error_tokens);
+    assert!(event.findings.is_empty());
+}
+
+#[test]
+fn diagnosis_boundary_structured_security_values_carry_no_equality() {
+    for label in [
+        "Account Name",
+        "Account Domain",
+        "Workstation Name",
+        "Source Network Address",
+    ] {
+        for name in ["fixture-a", "fixture-b"] {
+            let mut entry = event_entry("MDM enrollment event received");
+            entry.severity = EventLogSeverity::Information;
+            let fields = ["Status=Failed".into(), format!("{label}={name}")];
+            let event = adapt_event_entry_with_data(entry, &fields);
+            let summary = redacted_display_projection(summarize_cross_source(
+                vec![event],
+                Vec::new(),
+                Vec::new(),
+            ));
+            assert!(
+                summary
+                    .findings
+                    .iter()
+                    .any(|f| f.summary.contains(&format!("{label}=restricted"))),
+                "{label}"
+            );
+            assert!(!serde_json::to_string(&summary).unwrap().contains(name));
+        }
+    }
+}
+
+#[test]
+fn diagnosis_boundary_equal_end_overlaps_do_not_identify_the_credential() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+    let scrub = |secret| {
+        redact_text(&format!(
+            "Password=\"{secret}; Account Name: fixture-a\"\nErrorCode=0x80070005"
+        ))
+    };
+    assert_eq!(scrub("first"), scrub("second"));
+    assert!(scrub("first").ends_with("ErrorCode=0x80070005"));
+}
+
+#[test]
+fn diagnosis_boundary_xml_status_requires_a_complete_visible_field() {
+    let classes = [
+        r#"<Event><EventData><Data Name="Status">Failed</Data></EventData></Event>"#,
+        r#"<Event><EventData><!--<Data Name="Status">Failed</Data>--><Data Name="Status">Success</Data></EventData></Event>"#,
+        r#"<Event><EventData><Data Name="Status">Failed"#,
+    ]
+    .map(|xml| {
+        let mut entry = event_entry("MDM enrollment event received");
+        entry.severity = EventLogSeverity::Information;
+        adapt_event_entry_with_data_and_raw_xml(entry, &[], xml)
+            .findings
+            .into_iter()
+            .map(|finding| finding.class)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        classes,
+        [
+            vec![FindingClass::ConfirmedFailure],
+            vec![],
+            vec![FindingClass::CoverageGap],
+        ]
+    );
+}
+
+#[test]
+fn diagnosis_boundary_context_free_rendered_values_carry_no_equality() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    for label in ["Account Name", "Workstation Name", "Source Network Address"] {
+        let scrub = |name| redact_text(&format!("{label}: {name}\nErrorCode=0x80070005"));
+        assert_eq!(scrub("fixture-a"), scrub("fixture-b"));
+        assert!(scrub("fixture-a").ends_with("ErrorCode=0x80070005"));
+    }
+    let crossing = |secret| {
+        redact_text(&format!(
+            "Password=\"{secret}; Account Name: fixture-a\" tail\nErrorCode=0x80070005"
+        ))
+    };
+    assert_eq!(crossing("first"), crossing("second"));
+    assert!(crossing("first").ends_with("ErrorCode=0x80070005"));
+}
+
+#[test]
 fn diagnosis_boundary_hidden_status_cannot_confirm_failure() {
     for (message, fields, xml) in [
         ("CredentialData:", vec!["Status=Failed".into()], ""),
@@ -1310,6 +1406,45 @@ fn credential_xml_keeps_only_the_verified_sibling_code() {
         );
         let codes: Vec<_> = event.error_tokens.iter().map(|code| code.raw.as_str()).collect();
         assert_eq!(codes, ["0x80070005"], "{xml}");
+    }
+}
+
+#[test]
+fn diagnosis_boundary_wrapped_device_identifiers_remain_private() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    for end in ["\r\n", "\n", "\r"] {
+        for (key, value) in [
+            ("DeviceId", "11111111-2222-3333-4444-555555555555"),
+            ("HardwareHash", "fixture-private"),
+            ("SerialNumber", "0x80070490"),
+        ] {
+            let message = format!("{key}:{end}  {value}{end}ErrorCode=0x80070005");
+            let masked = redact_text(&message);
+            assert!(!masked.contains(value), "{masked:?}");
+            assert!(masked.ends_with("ErrorCode=0x80070005"));
+            let event = adapt_event_entry(event_entry(&message));
+            let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+            assert_eq!(codes, ["0x80070005"]);
+        }
+    }
+}
+
+#[test]
+fn diagnosis_boundary_comment_inside_account_field_keeps_the_sibling_error() {
+    use cmtraceopen_parser::diagnosis::error_code_search_text;
+    for field in [
+        "Account Name: <!--provider-->0x80070490",
+        "Account<!--provider--> Name: 0x80070490",
+        "Account Name: 0x80<!--provider-->070490",
+    ] {
+        let xml =
+            format!("<Event><Message>{field}</Message><ErrorCode>0x80070005</ErrorCode></Event>");
+        let visible = error_code_search_text(&xml);
+        assert!(!visible.contains("0x80070490"), "{visible}");
+        let event = adapt_event_entry(event_entry(&xml));
+        let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+        assert_eq!(codes, ["0x80070005"], "{field}");
     }
 }
 
