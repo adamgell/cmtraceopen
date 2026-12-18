@@ -1070,6 +1070,12 @@ fn wrapped_status_secrets_do_not_become_typed_facts() {
             ("-Authorization:", "user_context=fixture-private"),
             ("-Authorization", "user_context=fixture-private"),
             ("ADFS Refresh Token :", "server-message=fixture-private"),
+            ("[PASSWORD:", "user_context=fixture-private]"),
+            ("[[PASSWORD=", "user_context=fixture-private]]"),
+            (
+                "installer.exe -Authorization",
+                "user_context=fixture-private",
+            ),
         ] {
             let capture = format!(" AzureAdJoined : YES{eol} TenantId :{eol} DeviceId :{eol} {label}{eol} {continuation}{eol} DomainJoined : NO{eol}");
             assert!(
@@ -1121,6 +1127,101 @@ fn wrapped_status_booleans_cannot_imply_enrollment_or_user_context() {
         assert_eq!(result.facts.management_details.mdm_url, None);
         assert_eq!(result.facts.diagnostics.user_context, None);
         assert_eq!(result.facts.sso_state.adfs_refresh_token, Some(true));
+    }
+}
+
+#[test]
+fn wrapped_status_credentials_do_not_hide_sibling_domains() {
+    for label in ["ADFS Refresh Token :", "Password :"] {
+        for domain in ["corp.contoso.com", "PORT"] {
+            for eol in ["\n", "\r\n"] {
+                let capture = format!(" TenantId :{eol} {label}{eol} DomainName : {domain}{eol} Server Message : discovery failed for {domain}{eol}");
+                let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).unwrap();
+                assert!(
+                    analysis.facts.tenant_details.domain_name.is_some(),
+                    "{label}"
+                );
+                assert!(!redacted_status_text(&capture).contains(domain), "{label}");
+                assert!(
+                    !published_analysis_json(&capture).contains(domain),
+                    "{label}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapped_status_credentials_cannot_disable_identity_masking() {
+    for label in ["Password :", "-Authorization"] {
+        let capture = format!(" AzureAdJoined : YES\n {label}\n DomainName=corp.contoso.com\n Server Message : failed for corp.contoso.com\n");
+        let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).unwrap();
+        assert!(analysis.facts.tenant_details.domain_name.is_none());
+        assert!(!redacted_status_text(&capture).contains("corp.contoso.com"));
+        assert!(!published_analysis_json(&capture).contains("corp.contoso.com"));
+    }
+}
+
+#[test]
+fn wrapped_status_management_endpoints_keep_url_evidence() {
+    for eol in ["\n", "\r\n"] {
+        let capture = format!(" AzureAdJoined : YES{eol} MdmUrl :{eol} https://enrollment.example.test/discovery.svc{eol} dmComplianceUrl :{eol} https://portal.example.test/{eol}");
+        let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).unwrap();
+        assert!(analysis.facts.management_details.mdm_url.is_some());
+        assert!(analysis
+            .facts
+            .management_details
+            .mdm_compliance_url
+            .is_some());
+        assert_eq!(analysis.derived.missing_mdm, Some(false));
+        assert_eq!(analysis.derived.compliance_url_present, Some(true));
+    }
+}
+
+#[test]
+fn wrapped_status_error_code_keeps_its_diagnostic() {
+    for eol in ["\n", "\r\n"] {
+        let capture = format!(" AzureAdJoined : YES{eol} Client ErrorCode :{eol} 0x801c03f2{eol} DomainJoined : NO{eol}");
+        let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).unwrap();
+        assert!(analysis
+            .diagnostics
+            .iter()
+            .any(|d| d.id == "entra-sync-pending"));
+        assert_eq!(analysis.facts.join_state.domain_joined, Some(false));
+    }
+}
+
+#[test]
+fn wrapped_status_sample_values_preserve_the_same_evidence() {
+    let sample = " AzureAdJoined : YES
+ DomainJoined : NO
+ TenantId : 11111111-2222-3333-4444-555555555555
+ DeviceId : abcdefab-1111-2222-3333-abcdefabcdef
+ MdmUrl : https://enrollment.example.test/discovery.svc
+ dmComplianceUrl : https://portal.example.test/Compliance
+ AzureAdPrt : YES
+ AzureAdPrtUpdateTime : 2025-03-10 10:00:00.000 UTC
+ Previous Prt Attempt : 2025-03-10 09:55:00.000 UTC
+ Attempt Status : 0xc000006d
+ HTTP status : 401
+ User Context : SYSTEM
+ SessionIsNotRemote : NO
+ AD Connectivity Test : PASS
+ DRS Discovery Test : FAIL [0x801c0021]
+ Client ErrorCode : 0x801c03f2
+ KeySignTest : PASSED
+ AadRecoveryEnabled : NO
+ DeviceCertificateValidity : [ 2025-03-01 00:00:00.000 UTC -- 2025-03-20 00:00:00.000 UTC ]
+";
+    let facts = |capture: &str| {
+        let analysis = analyze_text(capture, Timestamp::UNIX_EPOCH).unwrap();
+        serde_json::to_value(analysis.facts).unwrap()
+    };
+    let expected = facts(sample);
+    for line in sample.lines() {
+        let (key, value) = line.split_once(" : ").unwrap();
+        let wrapped = sample.replacen(line, &format!("{key} :\n   {value}"), 1);
+        assert_eq!(facts(&wrapped), expected, "wrapped {key}");
     }
 }
 

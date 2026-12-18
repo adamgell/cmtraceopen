@@ -305,23 +305,28 @@ fn msi_property_re() -> &'static Regex {
 }
 
 /// Whether this status row supplies a value to the preceding credential label.
-pub(crate) fn wrapped_credential_value(previous: &str, row: &str) -> bool {
-    if !previous.ends_with([':', '=']) && !previous.starts_with(['-', '/']) {
+pub(crate) fn wrapped_credential_value(previous: &str, row: &str, value_offset: usize) -> bool {
+    if !previous.ends_with([':', '=']) && !previous.contains(['-', '/']) {
         return false;
     }
     let joined = format!("{previous}\n{row}");
     [
         command_line_re(),
         msi_property_re(),
+        bracketed_msi_property_re(),
+        nested_msi_property_re(),
         credential_data_field_re(),
     ]
     .into_iter()
     .any(|pattern| {
         pattern.captures_iter(&joined).any(|captures| {
             captures.get(0).is_some_and(|m| m.start() < previous.len())
-                && captures
-                    .name("value")
-                    .is_some_and(|value| value.start() > previous.len())
+                && captures.name("value").is_some_and(|value| {
+                    // An MSI match covering only the next field name must
+                    // not suppress the independent value after its colon.
+                    value.start() > previous.len()
+                        && value.end() > previous.len() + 1 + value_offset
+                })
         })
     })
 }

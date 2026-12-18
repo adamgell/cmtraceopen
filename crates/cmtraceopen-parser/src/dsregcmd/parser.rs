@@ -74,6 +74,56 @@ fn single_id_token(row: &str) -> bool {
     !token.is_empty() && !token.contains(char::is_whitespace)
 }
 
+fn wrapped_diagnostic(key: &str, row: &str) -> bool {
+    match key {
+        "usercontext" => row.eq_ignore_ascii_case("SYSTEM"),
+        "httpstatus" => parse_u16(row).is_some_and(|status| (100..=599).contains(&status)),
+        "clienterrorcode" | "servererrorcode" | "attemptstatus" | "httperror" => {
+            let digits = row
+                .strip_prefix("0x")
+                .or_else(|| row.strip_prefix("0X"))
+                .unwrap_or(row);
+            !digits.is_empty()
+                && digits.len() <= 8
+                && digits.bytes().all(|b| b.is_ascii_hexdigit())
+                && (digits.len() != row.len() || digits.bytes().all(|b| b.is_ascii_digit()))
+        }
+        "devicecertificatevalidity" => row
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.split_once("--"))
+            .is_some_and(|(from, to)| {
+                super::derive::parse_dsregcmd_timestamp(from).is_some()
+                    && super::derive::parse_dsregcmd_timestamp(to).is_some()
+            }),
+        "clienttime"
+        | "azureadprtupdatetime"
+        | "enterpriseprtupdatetime"
+        | "enterpriseprtexpirytime"
+        | "previousprtattempt"
+        | "previousregistration" => super::derive::parse_dsregcmd_timestamp(row).is_some(),
+        _ if key.ends_with("url") || key == "endpointuri" => {
+            static ENDPOINT: OnceLock<Regex> = OnceLock::new();
+            ENDPOINT
+                .get_or_init(|| {
+                    Regex::new(r"(?i)^https?://[\w-]+(?:\.[\w-]+)*(?::[0-9]+)?(?:[/?#]\S*)?$")
+                        .expect("valid service endpoint")
+                })
+                .is_match(row)
+        }
+        _ if key.ends_with("test") => {
+            let (outcome, detail) = row.split_once(char::is_whitespace).unwrap_or((row, ""));
+            ["PASS", "PASSED", "FAIL", "FAILED", "SKIPPED"]
+                .iter()
+                .any(|v| outcome.eq_ignore_ascii_case(v))
+                && (detail.is_empty() || bracketed_diagnostic(detail.trim()))
+        }
+        _ => {
+            parse_bool(row).is_some() && boolean_field(&mut DsregcmdFacts::default(), key).is_some()
+        }
+    }
+}
+
 fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range<usize>> {
     let mut start = start;
     let mut lines = input.get(start..)?.split_inclusive('\n');
@@ -88,11 +138,7 @@ fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range
         key,
         "domainname" | "tenantname" | "tenantid" | "deviceid" | "thumbprint" | "useridentity"
     ) {
-        let row = line.trim();
-        return ((parse_bool(row).is_some()
-            && boolean_field(&mut DsregcmdFacts::default(), key).is_some())
-            || (key == "usercontext" && row.eq_ignore_ascii_case("SYSTEM")))
-        .then_some(start..start + line.len());
+        return wrapped_diagnostic(key, line.trim()).then_some(start..start + line.len());
     }
     let row = line.trim();
     let id = matches!(key, "tenantid" | "deviceid");
@@ -139,8 +185,17 @@ fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range
     Some(start..start + line.len())
 }
 
-/// Normalized labels and trimmed value ranges in the original capture.
-fn status_fields(input: &str) -> impl Iterator<Item = (String, std::ops::Range<usize>)> + '_ {
+/// A credential payload is never promoted to a diagnostic. Identity-shaped
+/// values still participate in masking repeated literals in free text.
+enum FieldUse {
+    Facts,
+    Masking,
+}
+
+fn status_fields(
+    input: &str,
+    usage: FieldUse,
+) -> impl Iterator<Item = (String, std::ops::Range<usize>)> + '_ {
     let mut consumed_until = 0;
     field_line_re()
         .captures_iter(input)
@@ -149,19 +204,19 @@ fn status_fields(input: &str) -> impl Iterator<Item = (String, std::ops::Range<u
             if line.start() < consumed_until {
                 return None;
             }
-            // A wrapped credential can look like a second status field. Never
-            // publish its value on its own, detached from the credential label.
-            let previous = input[..line.start()]
-                .trim_end()
-                .rsplit('\n')
-                .next()
-                .unwrap_or_default()
-                .trim();
-            if wrapped_credential_value(previous, line.as_str()) {
-                return None;
-            }
             let key = normalize_key(fields.get(1)?.as_str());
             let mut range = fields.get(2)?.range();
+            if matches!(usage, FieldUse::Facts) {
+                let previous = input[..line.start()]
+                    .trim_end()
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                if wrapped_credential_value(previous, line.as_str(), range.start - line.start()) {
+                    return None;
+                }
+            }
             if range.is_empty() {
                 if let Some(wrapped) = wrapped_value(input, line.end() + 1, &key) {
                     consumed_until = wrapped.end;
@@ -178,7 +233,7 @@ fn status_fields(input: &str) -> impl Iterator<Item = (String, std::ops::Range<u
 pub(super) fn status_identity_ranges(
     input: &str,
 ) -> impl Iterator<Item = (String, std::ops::Range<usize>)> + '_ {
-    status_fields(input).filter(move |(key, range)| {
+    status_fields(input, FieldUse::Masking).filter(move |(key, range)| {
         let value = &input[range.clone()];
         match key.as_str() {
             "domainname" => normalize_absent(value).is_some(),
@@ -205,7 +260,7 @@ pub(crate) fn parse_dsregcmd(input: &str) -> Result<DsregcmdFacts, String> {
     let mut facts = DsregcmdFacts::default();
     let mut recognized_fields = 0usize;
 
-    for (key, range) in status_fields(input) {
+    for (key, range) in status_fields(input, FieldUse::Facts) {
         if apply_field(&mut facts, &key, &input[range]) {
             recognized_fields += 1;
         }
