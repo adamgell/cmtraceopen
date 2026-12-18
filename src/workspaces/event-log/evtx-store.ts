@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { eventContent, sameEventContent } from "./evtx-record-identity";
 import {
   assertParseResultShape,
   formatCoverageGap,
@@ -134,46 +135,60 @@ function compareStoredRecords(a: EvtxRecord, b: EvtxRecord): number {
 function recordKey(record: EvtxRecord): string | null {
   const identity = decimalIdParts(record);
   if (!identity.valid) return null;
-  return `${record.sourceLabel}\u0000${record.channel}\u0000decimal:${identity.digits}`;
+  return JSON.stringify([record.sourceLabel, record.computer, record.channel, identity.digits]);
 }
 
-/**
- * Producer-less records cannot be deduplicated safely: two events can have the same visible
- * fields. Selection still needs a refresh-local address, so use a full row fingerprint plus its
- * occurrence among equivalent rows. The occurrence makes identical rows distinct without turning
- * this fallback into a canonical deduplication key.
- */
-const producerlessFingerprintCache = new WeakMap<EvtxRecord, string>();
+const recordFingerprintCache = new WeakMap<EvtxRecord, string>();
 
-function producerlessFingerprint(record: EvtxRecord): string {
-  const cached = producerlessFingerprintCache.get(record);
+function recordFingerprint(record: EvtxRecord): string {
+  const cached = recordFingerprintCache.get(record);
   if (cached !== undefined) return cached;
 
-  const fingerprint = JSON.stringify([
-    record.sourceLabel,
-    record.channel,
-    record.timestampEpoch,
-    record.provider,
-    record.eventId,
-    record.level,
-    record.computer,
-    record.message,
-    record.eventData.map((field) => [field.name, field.value]),
-    record.rawXml,
-  ]);
-  producerlessFingerprintCache.set(record, fingerprint);
+  const fingerprint = eventContent(record);
+  recordFingerprintCache.set(record, fingerprint);
   return fingerprint;
+}
+
+type NumberedRecordIndex = Map<string, EvtxRecord | Map<string, EvtxRecord>>;
+
+/** Keep a direct reference for the common case and compare content only for a reused key. */
+function indexNumberedRecord(
+  index: NumberedRecordIndex,
+  key: string,
+  record: EvtxRecord,
+): EvtxRecord | undefined {
+  const bucket = index.get(key);
+  if (bucket === undefined) {
+    index.set(key, record);
+    return undefined;
+  }
+  if (bucket === record || (!(bucket instanceof Map) && sameEventContent(bucket, record))) {
+    return bucket;
+  }
+  const fingerprint = recordFingerprint(record);
+  if (bucket instanceof Map) {
+    const existing = bucket.get(fingerprint);
+    if (existing) return existing;
+    bucket.set(fingerprint, record);
+  } else {
+    const existingFingerprint = recordFingerprint(bucket);
+    if (existingFingerprint === fingerprint) return bucket;
+    index.set(key, new Map([[existingFingerprint, bucket], [fingerprint, record]]));
+  }
+  return undefined;
 }
 
 function selectionKeyForIndex(records: EvtxRecord[], index: number): string | null {
   const record = records[index];
   if (!record) return null;
   const stableKey = recordKey(record);
-  if (stableKey !== null) return `stable:${stableKey}`;
-  const fingerprint = producerlessFingerprint(record);
+  const fingerprint = recordFingerprint(record);
+  if (stableKey !== null) return `stable:${stableKey}\u0000${fingerprint}`;
+  // Producer-less records can have identical content. Give selection a local occurrence.
   let occurrence = 0;
   for (let current = 0; current < index; current++) {
-    if (producerlessFingerprint(records[current]) === fingerprint) occurrence++;
+    const previous = records[current];
+    if (recordKey(previous) === null && recordFingerprint(previous) === fingerprint) occurrence++;
   }
   return `transient:${fingerprint}\u0000${occurrence}`;
 }
@@ -184,10 +199,11 @@ function findSelectionIndex(records: EvtxRecord[], key: string): number {
     const record = records[index];
     const stableKey = recordKey(record);
     if (stableKey !== null) {
-      if (`stable:${stableKey}` === key) return index;
+      const prefix = `stable:${stableKey}\u0000`;
+      if (key.startsWith(prefix) && key.slice(prefix.length) === recordFingerprint(record)) return index;
       continue;
     }
-    const fingerprint = producerlessFingerprint(record);
+    const fingerprint = recordFingerprint(record);
     const occurrence = occurrences.get(fingerprint) ?? 0;
     occurrences.set(fingerprint, occurrence + 1);
     if (`transient:${fingerprint}\u0000${occurrence}` === key) return index;
@@ -200,17 +216,18 @@ function appendUniqueRecords(
   incoming: EvtxRecord[],
   options: { deduplicateProducerless?: boolean } = {}
 ): { records: EvtxRecord[]; droppedAgainstExisting: number } {
-  const existingKeys = new Set(
-    existing.map(recordKey).filter((key): key is string => key !== null)
-  );
-  const keys = new Set(existingKeys);
+  const numberedRecords: NumberedRecordIndex = new Map();
+  for (const record of existing) {
+    const key = recordKey(record);
+    if (key !== null) indexNumberedRecord(numberedRecords, key, record);
+  }
   const existingRecordSet = new Set(existing);
   const seenRecords = new Set(existing);
   const existingProducerlessFingerprints = options.deduplicateProducerless
     ? new Set(
         existing
           .filter((record) => recordKey(record) === null)
-          .map(producerlessFingerprint)
+          .map(recordFingerprint)
       )
     : null;
   const producerlessFingerprints = existingProducerlessFingerprints
@@ -229,7 +246,7 @@ function appendUniqueRecords(
         continue;
       }
       if (producerlessFingerprints !== null) {
-        const fingerprint = producerlessFingerprint(record);
+        const fingerprint = recordFingerprint(record);
         if (producerlessFingerprints.has(fingerprint)) {
           if (existingProducerlessFingerprints?.has(fingerprint)) {
             droppedAgainstExisting++;
@@ -242,11 +259,11 @@ function appendUniqueRecords(
       unique.push(record);
       continue;
     }
-    if (keys.has(key)) {
-      if (existingKeys.has(key)) droppedAgainstExisting++;
+    const existingCopy = indexNumberedRecord(numberedRecords, key, record);
+    if (existingCopy) {
+      if (existingRecordSet.has(existingCopy)) droppedAgainstExisting++;
       continue;
     }
-    keys.add(key);
     unique.push(record);
   }
   return {
@@ -1314,7 +1331,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           const merged = mergeRecordsPreservingSelection(
             state.records,
             state.selectedRecordId,
-            records
+            records,
+            { preserveMissingSelection: true }
           );
 
           const countMap = new Map(result.channels.map((c) => [c.name, c.eventCount]));
@@ -1404,6 +1422,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         );
         const stopped = liveQueryStop && await liveQueryStop;
         if (!isCurrentRequest(requestId)) return;
+        preservedSelectedRecordKey = null;
         const finalState = get();
         const cancelled = finalState.coverageDetails.some((gap) => gap.kind === "cancelled");
         if (!stopped && cancelled) discardQueuedRefresh();
@@ -1427,6 +1446,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       } catch (error) {
         if (!isCurrentRequest(requestId)) return;
         if (activeLiveQueryRequestId !== requestId && get().loadGeneration !== generation) return;
+        preservedSelectedRecordKey = null;
         activeLiveQueryRequestId = null;
         const message = error instanceof Error ? error.message : String(error);
         const remoteMachine = get().remoteMachine;
@@ -2452,7 +2472,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
   setSortField: (field) => set({ sortField: field }),
   setSortDirection: (direction) => set({ sortDirection: direction }),
-  setSelectedRecordId: (id) => set({ selectedRecordId: id }),
+  setSelectedRecordId: (id) => {
+    preservedSelectedRecordKey = null;
+    set({ selectedRecordId: id });
+  },
 
   reset: () => {
     discardQueuedRefresh();
@@ -2528,7 +2551,7 @@ interface PendingStream {
   channel: string;
   requestId: string;
   records: EvtxRecord[];
-  stableRecordKeys: Set<string>;
+  numberedRecords: NumberedRecordIndex;
   producerlessRecords: Set<EvtxRecord>;
   receivedRecordCount: number;
   sequences: Set<number>;
@@ -2659,7 +2682,7 @@ function createPendingStream(channel: string, requestId: string): PendingStream 
     channel,
     requestId,
     records: [],
-    stableRecordKeys: new Set<string>(),
+    numberedRecords: new Map(),
     producerlessRecords: new Set<EvtxRecord>(),
     receivedRecordCount: 0,
     sequences: new Set<number>(),
@@ -2684,8 +2707,7 @@ function appendPendingStreamRecords(
       if (pending.producerlessRecords.has(record)) continue;
       pending.producerlessRecords.add(record);
     } else {
-      if (pending.stableRecordKeys.has(key)) continue;
-      pending.stableRecordKeys.add(key);
+      if (indexNumberedRecord(pending.numberedRecords, key, record)) continue;
     }
     pending.records.push(record);
     appended.push(record);
