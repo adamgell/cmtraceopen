@@ -375,6 +375,32 @@ fn rotated_fold_failure_is_counted_once_per_source_clock() {
 }
 
 #[test]
+fn appworkload_overlap_ignores_rendered_line_numbers() {
+    use cmtraceopen_parser::intune::apps::windows::ime::timeline::build_timeline;
+    in_timezone(
+        "appworkload_overlap_ignores_rendered_line_numbers",
+        "America/New_York",
+        || {
+            let failure = failure_records().1;
+            let (_, attrs) = failure.split_once("]LOG]!>").unwrap();
+            let err = format!("<![LOG[Download failed for app id: a1b2c3d4-e5f6-7890-abcd-ef1234567890 with error code = 0x87D30067]LOG]!>{attrs}")
+            .replace("7-31-2026","11-01-2026").replace("10:01:00.000+000","01:30:00.000");
+            let mut events = ime_observations(&err, "AppWorkload.log");
+            events.extend(ime_observations(&format!("\n{err}"), "AppWorkload-1.log"));
+            assert_eq!(events.len(), 2);
+            assert_ne!(events[0].detail, events[1].detail);
+            assert_eq!(events[0].origin, events[1].origin);
+            for _ in 0..2 {
+                let timeline = build_timeline(events.clone());
+                assert_eq!(timeline.len(), 1);
+                assert!(timeline[0].status_is_failed());
+                events.reverse();
+            }
+        },
+    );
+}
+
+#[test]
 fn rotated_terminal_copy_preserves_the_complete_failure() {
     use cmtraceopen_parser::intune::apps::windows::ime::timeline::build_timeline;
     let (start, terminal) = failure_records();

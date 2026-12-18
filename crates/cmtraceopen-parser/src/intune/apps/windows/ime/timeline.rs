@@ -23,8 +23,7 @@ struct ExactEventKey {
     start_time: Option<String>,
     end_time: Option<String>,
     guid: Option<String>,
-    name: String,
-    detail: String,
+    display: Option<(String, String)>,
 }
 
 /// Sort extracted events, deduplicate timestamped copies and assign sequential IDs.
@@ -105,8 +104,12 @@ fn deduplicate_events(events: Vec<IntuneEvent>) -> Vec<TimelineEvent> {
                     start_time: event.start_time.clone(),
                     end_time: event.end_time.clone(),
                     guid: event.guid.clone(),
-                    name: event.name.clone(),
-                    detail: event.detail.clone(),
+                    // Rendered context can include segment-specific line numbers.
+                    display: event
+                        .origin
+                        .record
+                        .is_none()
+                        .then(|| (event.name.clone(), event.detail.clone())),
                 })
         })
         .map(|event| TimelineEvent {
