@@ -178,6 +178,81 @@ fn repeated_hour_still_starts_a_record_after_interrupted_attributes() {
     );
 }
 
+fn fold_record() -> String {
+    include_str!("fixtures/intune/apps/windows/win32/complete-success/evidence/ime-current/current/IntuneManagementExtension.log")
+        .lines().nth(1).unwrap()
+        .replace("7-31-2026", "11-01-2026")
+        .replace("10:00:00.000+000", "01:30:00.000")
+}
+
+#[test]
+fn fold_events_cannot_regain_an_epoch_from_display_text() {
+    use cmtraceopen_parser::intune::apps::windows::ime::{
+        event_tracker::extract_events,
+        guid_registry::GuidRegistry,
+        timeline::{build_timeline, calculate_timestamp_bounds},
+    };
+    in_timezone(
+        "fold_events_cannot_regain_an_epoch_from_display_text",
+        "America/New_York",
+        || {
+            let lines = parse_ime_content(&fold_record());
+            assert_eq!(
+                lines[0].timestamp.as_deref(),
+                Some("11-01-2026 01:30:00.000")
+            );
+            assert_eq!(lines[0].timestamp_utc, None);
+            let events = build_timeline(extract_events(
+                &lines,
+                "IntuneManagementExtension.log",
+                &GuidRegistry::new(),
+            ));
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].start_time_epoch, None);
+            assert_eq!(events[0].end_time_epoch, None);
+            assert_eq!(events[0].duration_secs, None);
+            assert!(calculate_timestamp_bounds(&events).is_none());
+        },
+    );
+}
+
+#[test]
+fn fold_downloads_cannot_regain_an_epoch_from_display_text() {
+    use cmtraceopen_parser::intune::apps::windows::ime::{
+        download_stats::extract_downloads, guid_registry::GuidRegistry,
+    };
+    in_timezone(
+        "fold_downloads_cannot_regain_an_epoch_from_display_text",
+        "America/New_York",
+        || {
+            let record = fold_record();
+            let (_, attrs) = record.split_once("]LOG]!>").unwrap();
+            let complete = format!("<![LOG[Download completed successfully. Content size: 5242880 bytes, speed: 1048576 Bps, Delivery Optimization: 75.5%]LOG]!>{attrs}");
+            let start = format!("<![LOG[Starting content download]LOG]!>{attrs}")
+                .replace("01:30:00.000", "00:30:00.000-240");
+            for content in [complete.clone(), format!("{start}\n{complete}")] {
+                let lines = parse_ime_content(&content);
+                assert_eq!(lines.last().unwrap().timestamp_utc, None);
+                let downloads = extract_downloads(&lines, "AppWorkload.log", &GuidRegistry::new());
+                assert_eq!(downloads.len(), 1);
+                assert!(downloads[0].success);
+                assert_eq!(downloads[0].timestamp_epoch, None);
+            }
+        },
+    );
+}
+
+#[test]
+fn malformed_clock_offset_cannot_overflow_with_or_without_a_date() {
+    for date in ["", "not-a-date", "11-01-2026"] {
+        let content = record(date, "01:30:00.000+35791395:00");
+        let content = content.replace(" date=\"\"", "");
+        let (entries, _) = parse_ime_entries(&content, "IntuneManagementExtension.log");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].timestamp, None);
+    }
+}
+
 #[test]
 fn explicit_source_offsets_remain_authoritative() {
     for zone in ["Europe/London", "America/New_York", "UTC"] {

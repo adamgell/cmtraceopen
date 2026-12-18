@@ -523,10 +523,7 @@ pub fn extract_events(
             name,
             guid,
             status,
-            start_time: line
-                .timestamp_utc
-                .clone()
-                .or_else(|| line.timestamp.clone()),
+            start_time: line.evidence_timestamp().map(str::to_owned),
             end_time: None,
             duration_secs: None,
             error_code: extract_error_code(&line.message),
@@ -650,10 +647,7 @@ fn extract_appworkload_event(
             name,
             guid: guid.clone(),
             status,
-            start_time: line
-                .timestamp_utc
-                .clone()
-                .or_else(|| line.timestamp.clone()),
+            start_time: line.evidence_timestamp().map(str::to_owned),
             end_time: None,
             duration_secs: None,
             error_code,
@@ -681,10 +675,7 @@ fn extract_appworkload_event(
         name,
         guid,
         status,
-        start_time: line
-            .timestamp_utc
-            .clone()
-            .or_else(|| line.timestamp.clone()),
+        start_time: line.evidence_timestamp().map(str::to_owned),
         end_time: None,
         duration_secs: None,
         error_code: extract_error_code(msg),

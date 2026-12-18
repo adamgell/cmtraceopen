@@ -163,6 +163,25 @@ pub struct ImeLine {
     pub timezone_offset: Option<i32>,
 }
 
+impl ImeLine {
+    /// A repeated civil time has display text but no instant. Never let a
+    /// downstream timeline silently interpret that display as a UTC clock.
+    pub(crate) fn evidence_timestamp(&self) -> Option<&str> {
+        if let Some(utc) = self.timestamp_utc.as_deref() {
+            return Some(utc);
+        }
+        let display = self.timestamp.as_deref()?;
+        let text = crate::timestamp::truncate_fraction_to_nanoseconds(display);
+        for format in ["%m-%d-%Y %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+            if let Ok(wall) = jiff::civil::DateTime::strptime(format, text.as_ref()) {
+                crate::parser::local_wall_clock_millis(wall)?;
+                break;
+            }
+        }
+        Some(display)
+    }
+}
+
 fn ime_record_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
@@ -544,9 +563,10 @@ struct ImeClock {
 }
 
 fn parse_timestamp_fields(date: Option<&str>, time: Option<&str>) -> ImeClock {
-    let (Some((month, day, year)), Some((hour, minute, second, millis, offset))) =
-        (date.and_then(parse_date), time.and_then(parse_time))
-    else {
+    let Some((month, day, year)) = date.and_then(parse_date) else {
+        return ImeClock::default();
+    };
+    let Some((hour, minute, second, millis, offset)) = time.and_then(parse_time) else {
         return ImeClock::default();
     };
     let wall = crate::parser::civil_date(year, month, day)
@@ -621,7 +641,10 @@ fn parse_time(time: &str) -> Option<(u32, u32, u32, u32, Option<i32>)> {
         parse_ascii_u32(minute)?,
         parse_ascii_u32(second)?,
         millis,
-        timezone_value.and_then(parse_timezone_offset),
+        match timezone_value {
+            Some(value) => Some(parse_timezone_offset(value)?),
+            None => None,
+        },
     ))
 }
 
@@ -636,7 +659,10 @@ fn parse_timezone_offset(value: &str) -> Option<i32> {
         let (hours, minutes) = trimmed.split_once(':')?;
         let hours = parse_ascii_i32(hours)?;
         let minutes = parse_ascii_i32(minutes)?;
-        return Some(sign * ((hours * 60) + minutes));
+        if !(0..24).contains(&hours) || !(0..60).contains(&minutes) {
+            return None;
+        }
+        return Some(sign * (hours * 60 + minutes));
     }
 
     parse_ascii_i32(value)
