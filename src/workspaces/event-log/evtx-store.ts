@@ -309,9 +309,13 @@ function tailCoverageOwner(requestId: string, channel: string): TailCoverageOwne
   };
 }
 
-function isRemoteChannelStatus(gap: EvtxCoverageGap, owner: LiveCoverageSource): boolean {
+function isSiblingChannelStatus(gap: EvtxCoverageGap, remoteMachine: string | undefined): boolean {
+  if (gap.remoteMachine !== undefined && gap.remoteMachine !== remoteMachine) return false;
+  // A local polling refusal names the failed channel directly, even if that
+  // channel never supplied records. It does not own the reporting watch.
+  if (remoteMachine === undefined) return gap.kind === "accessDenied";
   return (gap.kind === "accessDenied" || gap.kind === "record") &&
-    owner.remoteMachine !== undefined && gap.source.startsWith(`${owner.remoteMachine}/`);
+    gap.source.startsWith(`${remoteMachine}/`);
 }
 
 function tagLiveCoverageGaps(
@@ -323,7 +327,9 @@ function tagLiveCoverageGaps(
   return gaps.map((gap) => {
     if (gap.source !== owner.source) {
       // A channel status on a sibling path identifies its host without owning this watch's receipts.
-      return isRemoteChannelStatus(gap, owner) ? { ...gap, remoteMachine: owner.remoteMachine } : gap;
+      return owner.remoteMachine !== undefined && isSiblingChannelStatus(gap, owner.remoteMachine)
+        ? { ...gap, remoteMachine: owner.remoteMachine }
+        : gap;
     }
     if (tailWatchGeneration !== undefined && isTailDeliveryLoss(gap)) {
       return { ...gap, ...owner, tailWatchGeneration };
@@ -429,7 +435,7 @@ function carryLoadedTailCoverage(
     // Polling can report a sibling path without declaring that channel entirely unread.
     return gap.unreadChannel
       ? gap.source === liveCoverageSource(remoteMachine, gap.unreadChannel).source
-      : remoteMachine !== null && gap.source.startsWith(`${remoteMachine}/`);
+      : isSiblingChannelStatus(gap, remoteMachine ?? undefined);
   });
   // A failed Stop still owns its warning until that specific watch recovers.
   const pendingStops = new Set(tailStopGapOwners.values());
@@ -564,7 +570,7 @@ function canUpdateStaleTailGap(outcome: TailStopOutcome): boolean {
 
 function retiredBatchGaps(payload: EvtxTailBatch, owner: TailCoverageOwner): EvtxCoverageGap[] | null {
   const gaps = payload.coverageGaps.filter(
-    (gap) => gap.source === owner.source.source || isRemoteChannelStatus(gap, owner.source),
+    (gap) => gap.source === owner.source.source || isSiblingChannelStatus(gap, owner.source.remoteMachine),
   );
   if (payload.coverageGaps.length > 0 && gaps.length === 0) return null;
   const delivery = tagLiveCoverageGaps(gaps, owner.source, owner.tailWatchGeneration);
@@ -636,7 +642,7 @@ function archiveRetiredTailStop(outcome: TailStopOutcome, key: string): void {
       return state;
     }
     const terminal = mergeTailStopCoverage(watch.delivery, outcome)
-      .filter((gap) => matchesLiveCoverageSource(gap, source) || isRemoteChannelStatus(gap, source));
+      .filter((gap) => matchesLiveCoverageSource(gap, source) || isSiblingChannelStatus(gap, source.remoteMachine));
     return {
       // Only replace inferred holes carried from this watch. A previous watch
       // can have an independent loss with the same channel and sequence.

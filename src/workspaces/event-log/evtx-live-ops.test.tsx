@@ -1977,16 +1977,16 @@ describe("event-log live operations", () => {
   });
 
   it.each([
-    ["Start", undefined], ["Load", undefined],
-    ["Start", "ForwardedEvents"], ["Load", "ForwardedEvents"],
-  ] as const)("keeps only the same-machine unloaded sibling refusal on %s with unreadChannel %s", async (action, unreadChannel) => {
-    const remoteMachine = "HOST-A";
+    ["Start", "HOST-A", undefined], ["Load", "HOST-A", undefined],
+    ["Start", "HOST-A", "ForwardedEvents"], ["Load", "HOST-A", "ForwardedEvents"],
+    ["Start", null, undefined], ["Load", null, undefined],
+  ] as const)("keeps only the same-machine unloaded sibling refusal on %s at %s with unreadChannel %s", async (action, remoteMachine, unreadChannel) => {
     const channel = "Application";
     useEvtxStore.setState({ remoteMachine, loadedChannels: new Set([channel]) });
     const { startLiveTail, stopLiveTail, queryChannels } = useEvtxStore.getState();
     await startLiveTail();
     const refusal: EvtxCoverageGap = {
-      source: "HOST-A/ForwardedEvents", kind: "accessDenied",
+      source: remoteMachine ? "HOST-A/ForwardedEvents" : "Security", kind: "accessDenied",
       ...(unreadChannel ? { unreadChannel } : {}),
       reason: "Polling read was refused",
     };
@@ -1995,7 +1995,7 @@ describe("event-log live operations", () => {
       requestId: requiredTailId(), channel, sequence: 0, mode: "polling", records: [], coverageGaps: [refusal],
     } });
     await stopLiveTail();
-    const qualified = { ...refusal, remoteMachine };
+    const qualified = remoteMachine ? { ...refusal, remoteMachine } : refusal;
     expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(qualified);
     // An unrelated source already in the buffer must not be carried forward.
     useEvtxStore.setState({ tailCoverageGaps: [qualified, foreign] });
@@ -2003,11 +2003,11 @@ describe("event-log live operations", () => {
     else {
       const bridge = requireBridge();
       invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
-        if (name !== "evtx_query_remote_channels") return bridge(name, args);
+        if (name !== (remoteMachine ? "evtx_query_remote_channels" : "evtx_query_channels")) return bridge(name, args);
         requiredListener("evtx-record-stream-complete")({
           payload: { channel: "System", requestId: args.requestId, sequenceCount: 0, totalRecords: 0 },
         });
-        return { records: [], channels: [{ name: "System", eventCount: 0, sourceType: { remote: { machine: remoteMachine } } }] };
+        return { records: [], channels: [{ name: "System", eventCount: 0, sourceType: remoteMachine ? { remote: { machine: remoteMachine } } : "live" }] };
       });
       await queryChannels(["System"]);
     }
@@ -3439,6 +3439,32 @@ describe("event-log live operations", () => {
     fireEvent.click(previous);
     expect(banner.getByText(totals[150])).toBeInTheDocument();
     expect(banner.queryByText(totals[255])).not.toBeInTheDocument();
+  });
+
+  it.each(["late", "superseded"])("preserves a local polling sibling refusal on %s delivery", async (order) => {
+    const channel = "Application";
+    useEvtxStore.setState({ remoteMachine: null, loadedChannels: new Set([channel]) });
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = requiredTailId();
+    const watch = { requestId, channel, mode: "polling" };
+    const refusal: EvtxCoverageGap = { source: "Security", kind: "accessDenied", reason: "Read refused" };
+    const emit = requiredListener("evtx-tail-batch");
+    const flush = () => emit({ payload: { ...watch, sequence: 0, records: [], coverageGaps: [refusal] } });
+    const bridge = requiredInvoke();
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name !== "evtx_stop_tail" || args.requestId !== requestId) return bridge(name, args);
+      if (order === "superseded") flush();
+      return { ...watch, active: false, nextSequence: 1, coverageGaps: [] };
+    });
+    if (order === "superseded") {
+      await useEvtxStore.getState().startLiveTail();
+    } else {
+      await useEvtxStore.getState().stopLiveTail();
+      expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(missingReceipt(requestId, 0));
+      flush();
+    }
+    await waitFor(() => expect(useEvtxStore.getState().tailCoverageGaps).toEqual([refusal]));
+    expect(useEvtxStore.getState().coverageDetails).toEqual([]);
   });
 
   it.each(["late", "mixed", "superseded"])(
