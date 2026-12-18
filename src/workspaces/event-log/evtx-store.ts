@@ -523,7 +523,11 @@ function retryPendingTailStops(): void {
   }
 }
 
-function beginRequest(kind?: "liveQuery"): string | null {
+function beginRequest(
+  kind?: "liveQuery",
+  onSourceOpen?: (generation: number) => void,
+): string | null {
+  const generation = useEvtxStore.getState().loadGeneration;
   const staleTailRequestId = activeTailRequestId;
   const staleTailChannels = new Set(activeTailChannels);
   const cleanupRequests = new Map<string, Set<string>>();
@@ -551,7 +555,7 @@ function beginRequest(kind?: "liveQuery"): string | null {
   const requestId = `event-log-${++requestGeneration}`;
   activeRequestId = requestId;
   waitingForClearRequestId = null;
-  activeLiveQueryRequestId = kind === "liveQuery" ? requestId : null;
+  activeLiveQueryRequestId = null;
   liveQueryStop = null;
   // A new request supersedes every stale tail cleanup represented above. Remove its old failure
   // records before clearing the gap-owner index, otherwise a later stop completion can retain
@@ -578,8 +582,15 @@ function beginRequest(kind?: "liveQuery"): string | null {
     tailChannels: new Set<string>(),
     tailCoverageGaps: [],
   });
-  // Publishing the reset can synchronously start a newer request.
-  return isCurrentRequest(requestId) ? requestId : null;
+  // A reset subscriber can start another request or advance only the source generation.
+  if (!isCurrentRequest(requestId)) return null;
+  const currentGeneration = useEvtxStore.getState().loadGeneration;
+  if (currentGeneration !== generation) {
+    onSourceOpen?.(currentGeneration);
+    return null;
+  }
+  if (kind === "liveQuery") activeLiveQueryRequestId = requestId;
+  return requestId;
 }
 
 function isCurrentRequest(requestId: string): boolean {
@@ -1740,21 +1751,15 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (state.sourceMode === "live" && isEventLogSourceClearing(state)) return;
     const loaded = [...state.loadedChannels];
     if (loaded.length === 0) return;
-    // Source expansion advances the generation before it starts a replacement request.
-    // The active live refetch can still settle while its native request is current.
-    const requestId = beginRequest("liveQuery");
-    if (requestId === null) return;
-    // A reset subscriber can open a source without replacing the request ID.
-    const current = get();
-    if (current.loadGeneration !== state.loadGeneration) {
-      activeLiveQueryRequestId = null;
-      if (pendingSourceOpenGeneration !== current.loadGeneration) {
+    const requestId = beginRequest("liveQuery", (generation) => {
+      if (pendingSourceOpenGeneration !== generation) {
         // Expansion failed and finished before the subscriber returned.
-        sourceOpenErrorGeneration = current.loadGeneration;
+        sourceOpenErrorGeneration = generation;
       }
       refreshBeforeLoad();
-      return;
-    }
+    });
+    if (requestId === null) return;
+    const current = get();
     // A subscriber can start Clear while beginRequest publishes the tail reset.
     if (state.sourceMode === "live" && isEventLogSourceClearing(current)) {
       activeLiveQueryRequestId = null;

@@ -818,6 +818,82 @@ describe("source-open integration", () => {
     },
   );
 
+  it.each([
+    { action: "queryChannels", outcome: "success" },
+    { action: "parseFiles", outcome: "failure" },
+    { action: "parseManifest", outcome: "failure" },
+    { action: "enumerateChannels", outcome: "success" },
+    { action: "enumerateChannels", outcome: "failure" },
+  ] as const)("gives a reset subscriber's folder priority over $action ($outcome)", async ({ action, outcome }) => {
+    const channel = "Application";
+    const existing = record(channel);
+    const info = { name: channel, eventCount: 1, sourceType: "live" as const };
+    const olderPath = "/logs/older/Security.evtx";
+    const next = manifest("/logs/new/System.evtx");
+    const expansion = deferred<EventLogSourceManifest>();
+    const olderReply = deferred<void>();
+    const failure = new Error("expansion unavailable");
+    const complete = listeners.get("evtx-record-stream-complete");
+    if (!complete) throw new Error("Missing live query completion listener");
+    useEvtxStore.setState({
+      sourceMode: "live", records: [existing], channels: [info], loadedChannels: new Set([channel]),
+    });
+    expandEventLogSources.mockReturnValueOnce(expansion.promise);
+    invoke.mockImplementation(async (command: string, args?: { manifest?: EventLogSourceManifest }) => {
+      if (command === "evtx_parse_manifest" && args?.manifest === next) return parseResult(record("System"));
+      await olderReply.promise;
+      if (command === "evtx_enumerate_channels") return [];
+      if (command === "evtx_query_channels") {
+        const requestId = liveQueryRequestId([command, args]);
+        complete({ payload: { channel, requestId, sequenceCount: 0, totalRecords: 1 } });
+        return { ...parseResult({ ...existing, eventRecordId: 2 }), channels: [info] };
+      }
+      return parseResult(record("Security"));
+    });
+
+    const state = useEvtxStore.getState();
+    let opening: Promise<unknown> | undefined;
+    const unsubscribe = useEvtxStore.subscribe(() => {
+      unsubscribe();
+      opening = openEventLogSources([{ kind: "folder", path: "/logs/new" }])
+        .catch((error: unknown) => error);
+      if (action === "queryChannels") void state.refreshLoadedChannels();
+    });
+    const older = {
+      queryChannels: () => state.queryChannels([channel]),
+      parseFiles: () => state.parseFiles([olderPath]),
+      parseManifest: () => state.parseManifest(manifest(olderPath)),
+      enumerateChannels: () => state.enumerateChannels(),
+    }[action]();
+    unsubscribe();
+    if (!opening) throw new Error("Reset subscriber did not open the folder");
+    const pending = useEvtxStore.getState();
+    if (outcome === "failure") {
+      expansion.reject(failure);
+      await opening;
+    }
+    olderReply.resolve(undefined);
+    await older;
+    const beforeExpansion = invoke.mock.calls.map(([command]) => command);
+    if (outcome === "success") expansion.resolve(next);
+    const result = await opening;
+    await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
+
+    const settled = useEvtxStore.getState();
+    if (outcome === "success") {
+      expect(result).toBeUndefined();
+      expect(settled.sourceManifest).toEqual(next);
+      expect(settled.records.map(row => row.channel)).toEqual(["System"]);
+    } else {
+      expect(result).toBe(failure);
+      expect(settled.loadError).toBe(failure.message);
+      expect(settled.records).toEqual([existing]);
+    }
+    expect(pending.records).toEqual([existing]);
+    expect(pending.loadedChannels).toEqual(new Set([channel]));
+    expect(beforeExpansion).toEqual([]);
+  });
+
   it("defers manual Refresh while a folder source expands", async () => {
     const folder = { kind: "folder", path: "/logs/new" } as const;
     const nextManifest = manifest("/logs/new/Application.evtx");
