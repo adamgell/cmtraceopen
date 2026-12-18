@@ -4,7 +4,6 @@ on:
     branches: [codex/mac1067-launch-check]
 permissions:
   contents: read
-  actions: read
 jobs:
   launch:
     runs-on: macos-latest
@@ -12,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build: [v1.6.4, finder]
+        build: [v1.6.4, nightly]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -24,27 +23,32 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          if [[ $BUILD == finder ]]; then
-            gh api repos/adamgell/cmtraceopen/actions/artifacts/17064944176/zip > build.zip
-            echo 'a2299a91a182210fe89592aa4bd559ad760e4f3276a805bda8f91c50c613b24b  build.zip' | shasum -a 256 -c -
-            unzip -q build.zip -d build
-            cp "$(find build -name '*.dmg' -type f -print -quit)" app.dmg
+          [[ "$(uname -m)" == arm64 ]]
+          if [[ $BUILD == nightly ]]; then
+            name='CMTrace Open Nightly.app'
+            identifier=com.cmtrace.open.nightly
+            gh release download nightly -R adamgell/cmtraceopen -p 'CMTrace-Open_Nightly_20261218_261_97c32633e44d_macOS-arm64.dmg' -O app.dmg
+            echo 'e5f5213ee9246b13f3d11c0a4c81617e9ad8dc9bacd3edf1f040e386a4e8d2ce  app.dmg' | shasum -a 256 -c -
           else
+            name='CMTrace Open.app'
+            identifier=com.cmtrace.open
             gh release download v1.6.4 -R adamgell/cmtraceopen -p '*.dmg' -O app.dmg
             echo '5f7b5c07b3959bc93ae64add792ef5a654862c955853f14aa83f5bdef9d8ff4b  app.dmg' | shasum -a 256 -c -
           fi
           hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/mounted" app.dmg
-          ditto "$RUNNER_TEMP/mounted/CMTrace Open.app" "$RUNNER_TEMP/CMTrace Open.app"
+          ditto "$RUNNER_TEMP/mounted/$name" "$RUNNER_TEMP/$name"
           hdiutil detach "$RUNNER_TEMP/mounted"
-          codesign --verify --deep --strict "CMTrace Open.app"
+          codesign --verify --deep --strict "$name"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$name/Contents/Info.plist")" == "$identifier" ]]
+          printf 'APP_NAME=%s\nBUNDLE_ID=%s\n' "$name" "$identifier" >> "$GITHUB_ENV"
       - name: Check cold and warm Launch Services requests
         env:
           BUILD: ${{ matrix.build }}
         run: |
           set -euo pipefail
-          app="$RUNNER_TEMP/CMTrace Open.app"
+          app="$RUNNER_TEMP/$APP_NAME"
           cold="$RUNNER_TEMP/IntuneMDMDaemon.log"
-          warm="$RUNNER_TEMP/Company Portal #é.log"
+          warm="$RUNNER_TEMP/Company Portal #日.log"
           cp src-tauri/tests/corpus/intune_macos/clean/IntuneMDMDaemon.log "$cold"
           cp crates/cmtraceopen-parser/tests/fixtures/intune/portal/macos/logs/5.2504.0/basic-records/CompanyPortal.log "$warm"
           cat > "$RUNNER_TEMP/read.swift" <<'SWIFT'
@@ -60,7 +64,7 @@ jobs:
           exit(matched.count >= expected ? 0 : 1)
           SWIFT
           swiftc "$RUNNER_TEMP/read.swift" -o "$RUNNER_TEMP/read"
-          logdir="$HOME/Library/Logs/com.cmtrace.open"
+          logdir="$HOME/Library/Logs/$BUNDLE_ID"
           exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
           first_pid=''
           check() {
@@ -69,7 +73,7 @@ jobs:
             open -a "$app" "$doc"
             for i in {1..20}; do
               sleep 1
-              if grep -RqsF "Tail watcher started for " "$logdir" && grep -RhF 'Tail watcher started for ' "$logdir" | grep -qF "$(basename "$doc" | cut -d'#' -f1)"; then
+              if grep -RhF 'Tail watcher started for ' "$logdir" 2>/dev/null | grep -F -- "$(basename "$doc")" >/dev/null; then
                 observed=yes
                 break
               fi
@@ -84,7 +88,7 @@ jobs:
             echo "$BUILD $phase watcher=$observed visible=$visible pid=$pid"
             [[ "$pid" =~ ^[0-9]+$ ]] || return 1
             if [[ "$phase" == cold ]]; then first_pid=$pid; else [[ "$first_pid" == "$pid" ]] || return 1; fi
-            if [[ $BUILD == finder ]]; then
+            if [[ $BUILD == nightly ]]; then
               [[ $observed == yes && $visible == yes ]]
             else
               [[ $observed == no && $visible == no ]]
@@ -93,7 +97,7 @@ jobs:
           failed=0
           check "$cold" cold 3 'Reporting res' 'Installation fai' '09:10:11' '09:10:12' || failed=1
           check "$warm" warm 1 'Sync deferred' 'Sign-in requested' 'Company Portal version' || failed=1
-          if [[ $BUILD == finder ]]; then
+          if [[ $BUILD == nightly ]]; then
             # Keep native log content on the ephemeral runner. Check visible times only.
             native="$RUNNER_TEMP/install.log"
             head -n 6 /var/log/install.log > "$native"
