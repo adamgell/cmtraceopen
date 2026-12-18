@@ -31,11 +31,13 @@ function launchSourceWatch(
   onStarted?: () => void,
 ) {
   const control = "ordinaryWatchEpoch" in start ? start.ordinaryWatchEpoch : start.firewallControl;
-  // A replacement checkpoint belongs to the file, even across a watch retry.
-  if ("ordinaryWatchEpoch" in start && getTailSourceOpenMode(useLogStore.getState()) !== "single-file") {
-    const cached = getCachedTabSnapshot(path);
-    if (cached?.resetReceipt && cached.ordinaryTailSeed) {
-      start = { ...start, ordinaryTailSeed: cached.ordinaryTailSeed };
+  // A combined source can outlive its tab snapshot. Keep the current lease stable
+  // and use the most recent replacement checkpoint only when starting a watch.
+  if ("ordinaryWatchEpoch" in start) {
+    const state = useLogStore.getState();
+    if (getTailSourceOpenMode(state) === "merged") {
+      const seed = state.mergedTabState?.tailEvents?.[path]?.ordinaryTailSeed;
+      if (seed) start = { ...start, ordinaryTailSeed: seed };
     }
   }
   startTail(path, start).then(() => {
@@ -386,7 +388,7 @@ export function useFileWatcher() {
         // A truncation reset must clear stale entries even when the fresh read
         // is empty, so it cannot be gated behind the empty-batch guard below.
         if (reset) {
-          applyWhileCurrent(() => resetAggregateEntries(filePath, newEntries));
+          applyWhileCurrent(() => resetAggregateEntries(filePath, newEntries, payload.ordinaryTailSeed));
           if (observedThroughLine !== null) {
             applyWhileCurrent(() => observeAggregateTailLine(filePath, observedThroughLine));
           }

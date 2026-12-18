@@ -901,7 +901,7 @@ interface LogState {
   /** Accumulate incremental parser/framing coverage gaps for one aggregate file. */
   recordAggregateTailParseErrors: (filePath: string, parseErrors: number) => void;
   /** Replace one file's entries in an aggregate stream after it was truncated/rotated. */
-  resetAggregateEntries: (filePath: string, entries: LogEntry[]) => void;
+  resetAggregateEntries: (filePath: string, entries: LogEntry[], ordinaryTailSeed?: string) => void;
   findNext: (trigger: string) => void;
   findPrevious: (trigger: string) => void;
   clearFind: () => void;
@@ -1448,7 +1448,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       };
     });
   },
-  resetAggregateEntries: (filePath, newEntries) => {
+  resetAggregateEntries: (filePath, newEntries, ordinaryTailSeed) => {
     // One file in the aggregate stream was truncated/rotated: drop its stale
     // entries and re-insert the fresh read, keeping the merged sort order.
     set((state) => {
@@ -1472,7 +1472,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       );
       const aggregateFiles = state.aggregateFiles.map((file) =>
         file.filePath === filePath
-          ? { ...file, totalLines: highestLine }
+          ? { ...file, totalLines: highestLine, ordinaryTailSeed: ordinaryTailSeed ?? file.ordinaryTailSeed }
           : file,
       );
 
@@ -1863,9 +1863,10 @@ export const useLogStore = create<LogState>((set, get) => ({
     const failedReplay = amendmentConflict || (needsProof &&
       (batch.parseErrors > 0 || (batch.entries.length > 0 && !replay) || (retiring && unfinished)));
     if (!payload.reset && failedReplay) return awaitReplacement();
-    const replayThroughLine = unfinished ? (replay ? replayEnd : replayAfter) : undefined;
-    const replayThroughRecordId = unfinished ? endRecordId : undefined;
     const reset = payload.reset && !(resetReplay && replay);
+    // Incomplete proof belongs to the retired file, never its replacement.
+    const replayThroughLine = !reset && unfinished ? (replay ? replayEnd : replayAfter) : undefined;
+    const replayThroughRecordId = !reset && unfinished ? endRecordId : undefined;
     const archiveGap = missedPublication || failedReplay ||
       (previous !== undefined && previous.epoch !== epoch && !previous.sourceIdentity);
     const proofMatches = replacedIdentity !== undefined && !archiveGap &&
@@ -1918,6 +1919,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         ...merged.tailEvents,
         [filePath]: {
           epoch, sequence, sourceIdentity, generation, replayThroughLine, replayThroughRecordId,
+          ordinaryTailSeed: payload.ordinaryTailSeed ?? previous?.ordinaryTailSeed,
           seedLine: payload.ordinaryTailSeed ? 0 : seedLine,
           seedRecordId: payload.ordinaryTailSeed ? -1 : seedRecordId,
         },

@@ -40,6 +40,7 @@ export interface MergedTabState {
     /** Physical line covered by the original snapshot when this source first reported. */
     seedLine: number;
     seedRecordId?: number;
+    ordinaryTailSeed?: string;
     /** Last verified line while this watch is replaying the snapshot's tail. */
     replayThroughLine?: number;
     replayThroughRecordId?: number;

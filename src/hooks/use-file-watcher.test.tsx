@@ -1111,7 +1111,9 @@ describe("merged tab live tailing", () => {
     };
   };
 
-  it.each(["merged", "aggregate-folder"])("restores the accepted %s reset after equal-size regrowth", async mode => {
+  it.each([
+    ["merged", false], ["aggregate-folder", false], ["merged", true], ["aggregate-folder", true],
+  ] as const)("restores the accepted %s reset after equal-size regrowth (evicted=%s)", async (mode, evicted) => {
     const ui = useUiStore.getState();
     const initial = parsed(IME, "ime start\nime later\n");
     const rewritten = parsed(IME, "replacement header\r\n");
@@ -1122,9 +1124,10 @@ describe("merged tab live tailing", () => {
       vi.mocked(parseFilesBatch).mockResolvedValueOnce([parsed(AGENT, "agent start\n"), initial]);
       expect(await loadFilesAsLogSource([AGENT, IME])).toBe(true);
       if (mode === "merged") useLogStore.getState().createMergedTab([IME, AGENT]);
-      renderHook(() => useFileWatcher());
+      const hook = renderHook(() => useFileWatcher());
       await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));
       const epoch = requireFixture(useLogStore.getState().ordinaryWatchEpochs.get(IME), "IME watch");
+      if (evicted) clearCachedTabSnapshot(IME);
       const source = { filePath: IME, ordinaryWatchEpoch: epoch, sourceIdentity: fileIdentity(1) };
       emit({ ...source, reset: true, ordinaryTailSeed: origin, entries: [] });
       expect(messages()).toEqual(["agent start"]);
@@ -1132,6 +1135,16 @@ describe("merged tab live tailing", () => {
       expect(entryWithMessage(replacement.message).sourceRecordId).toBe(0);
       expect(allocateTailWatchEpoch).toHaveBeenCalledOnce();
       expect(stopTailMock).not.toHaveBeenCalled();
+      if (evicted) {
+        hook.unmount();
+        renderHook(() => useFileWatcher());
+        await waitFor(() => expect(ordinaryTailEpoch(IME)).toBeGreaterThan(epoch));
+        expect(startTailMock).toHaveBeenCalledWith(IME, {
+          ordinaryTailSeed: origin, ordinaryWatchEpoch: ordinaryTailEpoch(IME),
+        });
+        expect(getCachedTabSnapshot(IME)).toBeUndefined();
+        return;
+      }
 
       await act(async () => switchToTab(IME, null));
       await waitFor(() => expect(ordinaryTailEpoch(IME)).toBeGreaterThan(epoch));
@@ -2118,13 +2131,22 @@ describe("merged tab live tailing", () => {
     emit({
       filePath: AGENT, reset: true, replacedIdentity: batch.sourceIdentity, sourceIdentity: fileIdentity(1),
       retiredSource: { path: "/logs/AgentExecutor.lo_" },
-      entries: [tailed(AGENT, 1, 5_000, "replacement")],
+      ordinaryTailSeed: "replacement-seed",
+      entries: [
+        { ...tailed(AGENT, 1, 5_000, "replacement"), id: 0 },
+        { ...tailed(AGENT, 2, 5_100, "replacement second"), id: 1 },
+      ],
     });
     const live = useLogStore.getState();
     expect(live.entries.filter(row => row.retiredSource).map(row => row.message))
       .toEqual(count === 2 ? ["agent start", "previous first", "previous last"] : []);
     expect(live.mergedTabState?.partialArchiveSources?.has(AGENT) ?? false).toBe(count !== 2);
     expect(messages()).toContain("replacement");
+    emit({
+      filePath: AGENT, sourceIdentity: fileIdentity(1),
+      entries: [{ ...tailed(AGENT, 3, 5_200, "replacement third"), id: 2 }],
+    });
+    expect(messages()).toContain("replacement third");
   });
 
   it.each(["same", "changed", "split", "missing"])("checks post-snapshot IME ordinals on the seed line (%s)", async mode => {
