@@ -309,6 +309,36 @@ describe("LogListView", () => {
     expect(view.getByText("local:4")).toHaveAttribute("data-time", local[0].timestampDisplay);
   });
 
+  it("keeps single-file continuations with epoch zero and yearless Syslog during Date/Time sorts", () => {
+    const path = "/logs/app.log";
+    const literal = "Jan 15 14:30:00";
+    const row = (id: number, message: string, timestamp: number | null, timestampDisplay: string | null = null) => ({
+      ...makeEntry(id, path, message), timestamp, timestampDisplay,
+    });
+    setLogViewState({ kind: "file", path }, [
+      row(1, "epoch", 0),
+      row(2, "epoch detail", null),
+      row(3, "yearless", null, literal),
+      row(4, "yearless detail", null),
+      row(5, "later", 1_000),
+    ], "single-file");
+    const view = render(<LogListView />);
+    const sort = view.getByTitle("Sort by Date/Time");
+    const order = () => Array.from(view.container.querySelectorAll(".log-row"), (row) => row.textContent);
+    fireEvent.click(sort);
+    const ascending = order();
+    fireEvent.click(sort);
+    expect([ascending, order()]).toEqual([
+      ["epoch", "epoch detail", "later", "yearless", "yearless detail"],
+      ["later", "epoch", "epoch detail", "yearless", "yearless detail"],
+    ]);
+    expect(view.getByText("epoch").getAttribute("data-time")).toBeTruthy();
+    expect(view.getByText("yearless")).toHaveAttribute("data-time", literal);
+    for (const message of ["epoch detail", "yearless detail"]) {
+      expect(view.getByText(message)).toHaveAttribute("data-time", "");
+    }
+  });
+
   it("keeps merged continuations attached when sorting by Date/Time", () => {
     const rows = (file: string, times: (number | null)[]) =>
       times.map((timestamp, index) => ({
