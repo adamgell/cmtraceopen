@@ -544,7 +544,12 @@ impl TailReader {
         if end < self.byte_offset || self.verified_prefix(&mut old, true)?.is_none() {
             return Ok(None);
         }
-        let (mut batch, _) = self.read_retired_input(&mut old, end, now)?;
+        let (mut batch, incomplete) = self.read_retired_input(&mut old, end, now)?;
+        // Deleted sources have no retired-source envelope. Keep the gap
+        // with the last verified rows, even if the replacement never arrives.
+        if incomplete {
+            batch.parse_errors = batch.parse_errors.saturating_add(1);
+        }
         batch.source_identity = self.file_identity;
         Ok(Some(batch))
     }
@@ -2180,6 +2185,7 @@ where
         // The directory can stay busy indefinitely. Sibling events must never
         // postpone the first read, the next poll or a continuation deadline.
         let mut poll_at = Instant::now();
+        let mut dirty = false;
         #[cfg(windows)]
         let mut paused_end: Option<TailBatch> = None;
         loop {
@@ -2201,6 +2207,14 @@ where
                         }
                         // Keep the invalidation even if the notification arrives during Pause.
                         tail_reader.last_modified = None;
+                        // Coalesce bursts of ordinary writes before verifying the whole
+                        // prefix. Rename, create and delete still get an immediate read.
+                        if matches!(event.kind, EventKind::Modify(kind)
+                            if !matches!(kind, notify::event::ModifyKind::Name(_)))
+                        {
+                            dirty = true;
+                            continue;
+                        }
                     }
                     Ok(Err(error)) => {
                         log::warn!("Watcher error: {error}");
@@ -2228,6 +2242,7 @@ where
                 }
                 emit_read_tail_batches(&mut tail_reader, &mut publish);
             }
+            dirty = false;
             poll_at = Instant::now() + poll_interval;
         }
 
@@ -2236,6 +2251,9 @@ where
         #[cfg(windows)]
         if let Some(end) = paused_end.filter(TailBatch::is_reportable) {
             publish(end, tail_reader.first_generation_id);
+        }
+        if dirty && !paused_clone.load(Ordering::Relaxed) {
+            emit_read_tail_batches(&mut tail_reader, &mut publish);
         }
         emit_final_tail_batch(&mut tail_reader, publish);
     })?;

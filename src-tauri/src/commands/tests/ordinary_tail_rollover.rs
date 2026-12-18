@@ -115,17 +115,22 @@ fn ordinary_watcher_resumes_after_a_same_length_rewrite_during_pause() {
 
 #[test]
 fn ordinary_watcher_releases_deleted_source_without_publishing_during_pause() {
-    check_paused_deletion(false);
+    check_paused_deletion(false, &[]);
+}
+
+#[test]
+fn ordinary_watcher_reports_invalid_utf8_after_deleted_suffix() {
+    check_paused_deletion(false, &[0xff]);
 }
 
 #[cfg(windows)]
 #[test]
 fn ordinary_watcher_flushes_deleted_source_on_shutdown_before_resume() {
-    check_paused_deletion(true);
+    check_paused_deletion(true, &[]);
 }
 
 #[cfg(windows)]
-fn check_paused_deletion(stop: bool) {
+fn check_paused_deletion(stop: bool, trailing: &[u8]) {
     use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -139,6 +144,7 @@ fn check_paused_deletion(stop: bool) {
     watch.session.set_paused(true);
     let mut writer = fs::OpenOptions::new().append(true).open(&active).unwrap();
     writeln!(writer, "old suffix").unwrap();
+    writer.write_all(trailing).unwrap();
     drop(writer);
     let wide: Vec<u16> = active.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: wide is NUL-terminated for the duration of the call.
@@ -162,6 +168,10 @@ fn check_paused_deletion(stop: bool) {
         .payload;
     assert_eq!(end["entries"][0]["message"], "old suffix");
     assert_eq!(end["reset"], false);
+    assert_eq!(end["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(end["observedThroughLine"], 2);
+    assert!(end["retiredSource"].is_null());
+    assert_eq!(end["parseErrors"], u32::from(!trailing.is_empty()));
     if stop {
         assert!(matches!(
             watch.events.recv_timeout(Duration::from_secs(5)),
@@ -171,6 +181,7 @@ fn check_paused_deletion(stop: bool) {
     }
     let reset = watch.event(|event| event["reset"] == true);
     assert_eq!(reset.payload["entries"][0]["message"], "fresh");
+    assert_eq!(reset.payload["parseErrors"], 0);
 }
 
 #[test]
@@ -180,18 +191,36 @@ fn ordinary_watcher_reads_despite_continuous_sibling_notifications() {
     let sibling = dir.path().join("B.log");
     write_line(&active, "first");
     let watch = WatchedSource::start(&active, 1);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        write_line(&sibling, "busy");
-        if let Ok(batch) = watch.events.recv_timeout(Duration::from_millis(40)) {
-            assert_eq!(batch.payload["entries"][0]["message"], "first");
-            break;
+    let receive_while_busy = || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            write_line(&sibling, "busy");
+            if let Ok(batch) = watch.events.recv_timeout(Duration::from_millis(40)) {
+                return batch.payload;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "sibling activity starved the watcher"
+            );
         }
-        assert!(
-            Instant::now() < deadline,
-            "sibling activity starved the watcher"
-        );
-    }
+    };
+    assert_eq!(receive_while_busy()["entries"][0]["message"], "first");
+    // The next read must make progress even with no quiet period after startup.
+    use std::io::Write;
+    let mut writer = fs::OpenOptions::new().append(true).open(&active).unwrap();
+    writeln!(writer, "second").unwrap();
+    drop(writer);
+    // Keep a short same-file burst inside the ordinary 500 ms poll interval.
+    // A worker which reads once per notification publishes a partial burst.
+    write_line(&sibling, "busy");
+    std::thread::sleep(Duration::from_millis(40));
+    let mut writer = fs::OpenOptions::new().append(true).open(&active).unwrap();
+    writeln!(writer, "third").unwrap();
+    drop(writer);
+    let next = receive_while_busy();
+    assert_eq!(next["entries"][0]["message"], "second");
+    assert_eq!(next["entries"][1]["message"], "third");
+    assert_eq!(next["reset"], false);
 }
 
 #[test]
