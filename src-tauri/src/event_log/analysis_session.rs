@@ -1619,7 +1619,7 @@ mod tests {
             event_record_id: id,
             event_record_id_text: Some(id.to_string()),
             timestamp: format!("2026-08-30T12:00:{:02}.000Z", id % 60),
-            timestamp_epoch: timestamp,
+            timestamp_epoch: Some(timestamp),
             provider: "Ordinary.Application.Provider".to_string(),
             channel: "Application".to_string(),
             event_id: 100,

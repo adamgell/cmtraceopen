@@ -21,7 +21,7 @@ export interface TimelineSourceMeta {
   displayName: string;
   color: string;
   entryCount: number;
-  firewallExcluded?: number | null;
+  timestampExcluded?: number | null;
 }
 
 export interface Incident {
