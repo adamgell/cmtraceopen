@@ -1,14 +1,74 @@
 use regex::Regex;
 
 use crate::dsregcmd::models::DsregcmdFacts;
+use crate::intune::apps::windows::common::is_credential_property;
 use std::sync::OnceLock;
 
 fn field_line_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"(?m)^\s*([^\r\n:=][^\r\n:=]*?)\s*[:=]\s*([^\r\n]*)\s*$")
+        Regex::new(r"(?m)^[^\S\r\n]*([^\r\n:=][^\r\n:=]*?)[^\S\r\n]*[:=][^\S\r\n]*([^\r\n]*)\r?$")
             .expect("valid dsregcmd field regex")
     })
+}
+
+/// A named status field after a blank tenant or device ID starts a redaction
+/// section. Keep wrapped text and JSON values together for the shared rules.
+pub(super) fn blank_field_boundaries(input: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut blank_end = None;
+    field_line_re()
+        .captures_iter(input)
+        .filter_map(move |fields| {
+            let row = fields.get(0)?;
+            let blank = fields.get(2)?.as_str().trim().is_empty();
+            let follows_blank = blank_end
+                .take()
+                .is_some_and(|end| input[end..row.start()].trim().is_empty());
+            if !blank && !follows_blank {
+                return None;
+            }
+            // Blank tenant and device IDs can consume the next printed label.
+            // Keep wrapped credentials and quoted JSON with their values.
+            let key = fields.get(1)?.as_str().trim();
+            if follows_blank {
+                let property = key
+                    .strip_prefix("--")
+                    .or_else(|| key.strip_prefix(['-', '/']))
+                    .unwrap_or(key);
+                if property
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && is_credential_property(property)
+                {
+                    return Some(row.start());
+                }
+            }
+            if !key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '\t' | '-' | '_' | '.'))
+            {
+                return None;
+            }
+            let key = normalize_key(key);
+            if blank && matches!(key.as_str(), "tenantid" | "deviceid") {
+                blank_end = Some(row.end());
+            }
+            (follows_blank && apply_field(&mut DsregcmdFacts::default(), &key, ""))
+                .then_some(row.start())
+        })
+}
+
+/// Byte range of the present DomainName value on one physical status line.
+pub(super) fn status_domain_name_range(line: &str) -> Option<std::ops::Range<usize>> {
+    let fields = field_line_re().captures(line)?;
+    if normalize_key(fields.get(1)?.as_str()) != "domainname" {
+        return None;
+    }
+    let raw = fields.get(2)?;
+    let value = normalize_absent(raw.as_str())?;
+    let leading_whitespace = raw.as_str().len() - raw.as_str().trim_start().len();
+    let start = raw.start() + leading_whitespace;
+    Some(start..start + value.len())
 }
 
 /// Parse `dsregcmd /status` text into its typed facts.
@@ -243,7 +303,7 @@ fn normalize_key(key: &str) -> String {
         .collect()
 }
 
-fn normalize_absent(value: &str) -> Option<String> {
+fn normalize_absent(value: &str) -> Option<&str> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
@@ -253,11 +313,11 @@ fn normalize_absent(value: &str) -> Option<String> {
         return None;
     }
 
-    Some(trimmed.to_string())
+    Some(trimmed)
 }
 
 fn set_string(slot: &mut Option<String>, value: &str) -> bool {
-    *slot = normalize_absent(value);
+    *slot = normalize_absent(value).map(str::to_owned);
     true
 }
 

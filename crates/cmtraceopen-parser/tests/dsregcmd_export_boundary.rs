@@ -30,6 +30,7 @@ use cmtraceopen_parser::dsregcmd::{
     analyze_text, analyze_text_with_evidence, redacted_status_text, DsregcmdActiveEvidence,
     DsregcmdBundleEvidence, DsregcmdConnectivityResult, DsregcmdScpQueryResult,
 };
+use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
 use cmtraceopen_parser::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogAnalysisSource, EventLogChannel, EventLogEntry, EventLogSeverity,
 };
@@ -254,6 +255,150 @@ fn a_short_value_does_not_scrub_unrelated_narrative() {
     );
 }
 
+#[test]
+fn short_typed_domains_scrub_only_bounded_status_mentions() {
+    for (domain, ordinary_word) in [("PORT", "support"), ("CACHE", "cacheable")] {
+        let variant = domain.to_ascii_lowercase();
+        let token = redact_field_value("tenant", &variant);
+        let continuations = format!(
+            "{ordinary_word}, {domain}2, {domain}-02, {domain}_02, {domain}.local and peer.{domain}"
+        );
+        let capture = format!(
+            " DomainName : {domain}\r\n Server Message : {continuations} ({variant}), {variant}\\fixture-account for {variant}. Next: {variant}.\r\n"
+        );
+        let expected = format!(
+            " DomainName : {token}\r\n Server Message : {continuations} ({token}), {token}\\fixture-account for {token}. Next: {token}.\r\n"
+        );
+        assert_eq!(redacted_status_text(&capture), expected);
+    }
+}
+
+#[test]
+fn below_floor_domains_are_redacted_only_in_the_explicit_status_field() {
+    for domain in ["ZX", "QZX"] {
+        let token = redact_field_value("tenant", &domain.to_ascii_lowercase());
+        let capture =
+            format!(" DomainName : {domain}\n Server Message : discovery failed for {domain}\n");
+        let expected =
+            format!(" DomainName : {token}\n Server Message : discovery failed for {domain}\n");
+        assert_eq!(redacted_status_text(&capture), expected);
+    }
+}
+
+#[test]
+fn short_domain_boundaries_survive_case_folding_and_deduplication() {
+    let token = redact_field_value("tenant", "i\u{307}abc");
+    let input = " TenantName : i\u{307}abc\n DomainName : İABC\n \
+                 Server Message : éİABCx then (İABC)\n";
+    let expected = format!(
+        " TenantName : {token}\n DomainName : {token}\n Server Message : éİABCx then ({token})\n"
+    );
+    assert_eq!(redacted_status_text(input), expected);
+}
+
+#[test]
+fn domain_history_keeps_first_token_and_strictest_boundary() {
+    // Equal under the scrub's case folding, but only the shorter spelling needs boundaries.
+    let short = "İaς";
+    let long = "i\u{307}aσ";
+    assert_eq!((short.len(), long.len()), (5, 6));
+    for (first, second) in [(short, long), (long, short)] {
+        let token = redact_field_value("tenant", &first.to_lowercase());
+        let input = format!(
+            " DomainName : {first}\n DomainName : {second}\n DomainName : n/a\n Server Message : x{short} {long}x ({short}) ({long})\n"
+        );
+        let expected = format!("x{short} {long}x ({token}) ({token})");
+        let at = "2025-01-01T00:00:00Z".parse().unwrap();
+        let facts = analyze_text(&input, at).unwrap().facts;
+        assert!(facts.tenant_details.domain_name.is_none());
+        assert_eq!(
+            facts.registration.server_message.as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            redacted_status_text(&input),
+            format!(" DomainName : {token}\n DomainName : {token}\n DomainName : n/a\n Server Message : {expected}\n")
+        );
+    }
+}
+
+#[test]
+fn short_domain_fields_preserve_physical_lines_and_missing_values() {
+    let display_name = redact_field_value("tenant", "domainname");
+    let domain = redact_field_value("tenant", "zx");
+    let input = " TenantName : DomainName\r\n DomainName = ZX  \r\n";
+    assert_eq!(
+        redacted_status_text(input),
+        format!(" TenantName : {display_name}\r\n {display_name} = {domain}  \r\n")
+    );
+
+    let missing = " DomainName :\r\n Server Message : proof row\r\n DomainName : n/a\r\n";
+    assert_eq!(redacted_status_text(missing), missing);
+
+    let after_blank_tenant = redacted_status_text(" TenantId :\r\n DomainName : ZX\r\n");
+    assert!(after_blank_tenant.contains(&domain));
+    assert!(!after_blank_tenant.contains("ZX"));
+
+    let earlier = redact_field_value("tenant", "port");
+    let later = redact_field_value("tenant", "cache");
+    for ending in ["", " DomainName : n/a\n"] {
+        let repeated = format!(
+            " DomainName : PORT\n DomainName : CACHE\n{ending} Server Message : discovery failed for (port), CACHE. Next: support, cacheable, PORT.local and peer.CACHE\n"
+        );
+        let expected = format!(
+            "discovery failed for ({earlier}), {later}. Next: support, cacheable, PORT.local and peer.CACHE"
+        );
+        let evaluated_at = "2025-01-01T00:00:00Z".parse().expect("valid fixture time");
+        let analysis = analyze_text(&repeated, evaluated_at).expect("capture parses");
+        assert_eq!(
+            analysis.facts.registration.server_message.as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            analysis.facts.tenant_details.domain_name.as_deref(),
+            ending.is_empty().then_some(later.as_str())
+        );
+        assert_eq!(
+            redacted_status_text(&repeated),
+            format!(" DomainName : {earlier}\n DomainName : {later}\n{ending} Server Message : {expected}\n")
+        );
+    }
+}
+
+fn published_scp(controller: &str, error: &str) -> Value {
+    let evidence = DsregcmdBundleEvidence {
+        active_evidence: Some(DsregcmdActiveEvidence {
+            scp_query: Some(DsregcmdScpQueryResult {
+                domain_controller: Some(controller.into()),
+                error: Some(error.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let result = analyze_text_with_evidence(STATUS_CAPTURE, evidence, Timestamp::now()).unwrap();
+    serde_json::to_value(result).unwrap()["activeEvidence"]["scpQuery"].take()
+}
+
+#[test]
+fn scp_controller_uses_one_host_token_for_field_and_bounded_mentions() {
+    let scp = published_scp("DC01", "RPC failed at (dC01), Dc01. Next DC010");
+    let token = redact_field_value("host", "dc01");
+    assert_eq!(scp["domainController"], token);
+    assert_eq!(
+        scp["error"],
+        format!("RPC failed at ({token}), {token}. Next DC010")
+    );
+}
+
+#[test]
+fn scp_controller_below_the_floor_is_still_masked_in_its_typed_field() {
+    let scp = published_scp("DC1", "RPC unavailable");
+    assert_eq!(scp["domainController"], redact_field_value("host", "dc1"));
+    assert_eq!(scp["error"], "RPC unavailable");
+}
+
 /// Evidence a native collector attaches to the analysis carries the same
 /// identifiers, and it is attached inside the crate so the published value is
 /// projected either way. This is the path the desktop command takes.
@@ -370,5 +515,369 @@ fn collect_strings(value: &Value, path: String, out: &mut Vec<(String, String)>)
             }
         }
         _ => {}
+    }
+}
+
+/// Raw token syntax cannot exempt an occurrence of a classified identity.
+#[test]
+fn raw_token_lookalikes_are_scrubbed_through_every_public_export() {
+    let raw_message = "seen at [host:deadbeefdeadbeef] here";
+    let capture = STATUS_CAPTURE.replace(ON_PREM_DOMAIN, "deadbeef").replace(
+        "AADSTS50126 Invalid username or password for adele.vance@contoso.onmicrosoft.com",
+        raw_message,
+    );
+    assert!(capture.contains("DomainName : deadbeef"));
+    assert!(capture.contains(&format!("Server Message : {raw_message}")));
+    let evaluated_at = "2025-01-01T00:00:00Z".parse().expect("valid fixture time");
+    let analyses = [
+        analyze_text(&capture, evaluated_at).expect("capture parses"),
+        analyze_text_with_evidence(&capture, DsregcmdBundleEvidence::default(), evaluated_at)
+            .expect("capture with evidence parses"),
+    ];
+    for analysis in analyses {
+        let domain = analysis
+            .facts
+            .tenant_details
+            .domain_name
+            .as_deref()
+            .unwrap();
+        assert!(
+            domain.starts_with("[tenant:"),
+            "classified domain: {domain}"
+        );
+        let expected = format!("seen at [host:{domain}{domain}] here");
+        assert_eq!(
+            analysis.facts.registration.server_message.as_deref(),
+            Some(expected.as_str())
+        );
+        let published = serde_json::to_string(&analysis).expect("export serializes");
+        assert!(
+            !published.contains("deadbeef"),
+            "raw lookalike survived: {published}"
+        );
+        let status = redacted_status_text(&capture);
+        assert!(
+            status.contains(&format!("Server Message : {expected}")),
+            "{status}"
+        );
+        assert!(
+            !status.contains("deadbeef"),
+            "raw lookalike survived: {status}"
+        );
+    }
+}
+
+#[test]
+fn a_token_shaped_tenant_name_cannot_shield_raw_narrative_text() {
+    let shaped = cmtraceopen_parser::intune::apps::windows::common::redact_text(
+        "ComputerName=fixture-device",
+    );
+    let token = shaped.strip_prefix("ComputerName=").unwrap();
+    assert!(token.starts_with("[host:"));
+    let capture = STATUS_CAPTURE
+        .replace(
+            "TenantName : contoso.onmicrosoft.com",
+            &format!("TenantName : {token}"),
+        )
+        .replace(ON_PREM_DOMAIN, "host")
+        .replace(
+            "AADSTS50126 Invalid username or password for adele.vance@contoso.onmicrosoft.com",
+            &format!("é {token}; ComputerName=fixture-device; host τέλος"),
+        );
+    let domain = redact_field_value("tenant", "host");
+    let raw = token.replacen("host", &domain, 1);
+    let expected = format!("é {raw}; ComputerName={token}; {domain} τέλος");
+    let evaluated_at = "2025-01-01T00:00:00Z".parse().expect("valid fixture time");
+    let analysis = analyze_text(&capture, evaluated_at).expect("capture parses");
+    assert_eq!(
+        analysis.facts.registration.server_message.as_deref(),
+        Some(expected.as_str())
+    );
+    assert!(redacted_status_text(&capture).contains(&format!("Server Message : {expected}")));
+}
+
+/// Equal token bytes can have different origins in one exported message.
+#[test]
+fn generated_tokens_survive_beside_identical_raw_lookalikes() {
+    let shaped = cmtraceopen_parser::intune::apps::windows::common::redact_text(
+        "ComputerName=fixture-device",
+    );
+    let token = shaped.strip_prefix("ComputerName=").unwrap();
+    assert!(token.starts_with("[host:"));
+    let message = format!("é {token}; ComputerName=fixture-device; host τέλος");
+    let capture = STATUS_CAPTURE.replace(ON_PREM_DOMAIN, "host").replace(
+        "AADSTS50126 Invalid username or password for adele.vance@contoso.onmicrosoft.com",
+        &message,
+    );
+    let evaluated_at = "2025-01-01T00:00:00Z".parse().expect("valid fixture time");
+    for analysis in [
+        analyze_text(&capture, evaluated_at).expect("capture parses"),
+        analyze_text_with_evidence(&capture, DsregcmdBundleEvidence::default(), evaluated_at)
+            .expect("capture with evidence parses"),
+    ] {
+        let domain = analysis
+            .facts
+            .tenant_details
+            .domain_name
+            .as_deref()
+            .unwrap();
+        let raw = token.replacen("host", domain, 1);
+        let expected = format!("é {raw}; ComputerName={token}; {domain} τέλος");
+        assert_eq!(
+            analysis.facts.registration.server_message.as_deref(),
+            Some(expected.as_str())
+        );
+        let published = serde_json::to_string(&analysis).expect("export serializes");
+        assert!(!published.contains("fixture-device"));
+        assert!(redacted_status_text(&capture).contains(&format!("Server Message : {expected}")));
+    }
+}
+
+#[test]
+fn raw_tenant_token_cannot_publish_a_classified_domain_in_its_payload() {
+    let raw = "[host:deadbeefdeadbeef]";
+    let capture = STATUS_CAPTURE
+        .replace(
+            "TenantName : contoso.onmicrosoft.com",
+            &format!("TenantName : {raw}"),
+        )
+        .replace(DEVICE_ID, raw)
+        .replace(ON_PREM_DOMAIN, "deadbeef")
+        .replace(
+            "AADSTS50126 Invalid username or password for adele.vance@contoso.onmicrosoft.com",
+            raw,
+        );
+    let evaluated_at = "2025-01-01T00:00:00Z".parse().unwrap();
+    for analysis in [
+        analyze_text(&capture, evaluated_at).unwrap(),
+        analyze_text_with_evidence(&capture, DsregcmdBundleEvidence::default(), evaluated_at)
+            .unwrap(),
+    ] {
+        let name = analysis
+            .facts
+            .tenant_details
+            .tenant_name
+            .as_deref()
+            .unwrap();
+        assert!(!name.contains("deadbeef"), "identity leaked in {name}");
+        assert!(name.starts_with("[tenant:"));
+        assert_eq!(
+            analysis.facts.device_details.device_id.as_deref(),
+            Some(name)
+        );
+        let published = serde_json::to_string(&analysis).unwrap();
+        assert!(!published.contains("deadbeef"));
+        let again = cmtraceopen_parser::dsregcmd::redacted_analysis(&analysis);
+        assert_eq!(serde_json::to_string(&again).unwrap(), published);
+    }
+    assert!(!redacted_status_text(&capture).contains("deadbeef"));
+}
+
+#[test]
+fn a_partially_shaped_tenant_name_is_masked_as_one_identity() {
+    let capture = STATUS_CAPTURE
+        .replace(
+            "TenantName : contoso.onmicrosoft.com",
+            "TenantName : PORT alice@contoso.example",
+        )
+        .replace(ON_PREM_DOMAIN, "PORT");
+    let at = "2025-01-01T00:00:00Z".parse().unwrap();
+    for analysis in [
+        analyze_text(&capture, at).unwrap(),
+        analyze_text_with_evidence(&capture, DsregcmdBundleEvidence::default(), at).unwrap(),
+    ] {
+        let name = analysis
+            .facts
+            .tenant_details
+            .tenant_name
+            .as_deref()
+            .unwrap();
+        assert!(
+            name.starts_with("[tenant:"),
+            "partial identity leaked in {name}"
+        );
+        assert!(!name.to_lowercase().contains("port"));
+        let again = cmtraceopen_parser::dsregcmd::redacted_analysis(&analysis);
+        assert_eq!(
+            serde_json::to_string(&again).unwrap(),
+            serde_json::to_string(&analysis).unwrap()
+        );
+    }
+}
+
+#[test]
+fn displaced_domain_matches_resume_at_the_winners_end() {
+    let input = concat!(
+        " DomainName : abcdef\n",
+        " DomainName : abcdefgh\n",
+        " DomainName : ghghgh\n",
+        " Server Message : abcdefghghghgh abcdef\n",
+    );
+    let short = redact_field_value("tenant", "abcdef");
+    let long = redact_field_value("tenant", "abcdefgh");
+    let displaced = redact_field_value("tenant", "ghghgh");
+    assert_eq!(
+        redacted_status_text(input),
+        format!(
+            " DomainName : {short}\n DomainName : {long}\n DomainName : {displaced}\n Server Message : {long}{displaced} {short}\n"
+        )
+    );
+}
+
+#[test]
+fn domain_gap_omits_only_the_exhausted_source_gap() {
+    let mut input = String::new();
+    for len in 6..=69 {
+        input.push_str(&format!(" DomainName : {}\n", "a".repeat(len)));
+    }
+    // The SID tokens delimit the exhausted gap. Even its readable ends must disappear.
+    let repeated = "a".repeat(32 * 1024);
+    input.push_str(&format!(
+        " DomainName : n/a\n TenantId : {TENANT_ID}\n Server Message : AADSTS50126 {USER_SID} proof row {repeated} discovery failed {USER_SID} Next: aaaaaa.\n"
+    ));
+    assert!(input.len() < 256 * 1024);
+    let sid = redact_field_value("sid", USER_SID);
+    let domain = redact_field_value("tenant", "aaaaaa");
+    let expected =
+        format!("AADSTS50126 {sid}[redacted: oversized text omitted]{sid} Next: {domain}.");
+    let at = "2025-01-01T00:00:00Z".parse().unwrap();
+    let facts = analyze_text(&input, at).unwrap().facts;
+    assert!(facts.tenant_details.domain_name.is_none());
+    assert!(facts.registration.server_message.as_deref() == Some(expected.as_str()));
+    assert!(redacted_status_text(&input).ends_with(&format!(" Server Message : {expected}\n")));
+}
+
+#[test]
+fn domain_gap_keeps_the_original_neighbor_across_a_masked_sid() {
+    let sid = "S-1-5-21-1-2-3";
+    let input = format!(" DomainName : PORT\n Server Message : PORT.{sid} Next: PORT.\n");
+    let domain = redact_field_value("tenant", "port");
+    let masked_sid = redact_field_value("sid", sid);
+    let expected = format!("PORT.{masked_sid} Next: {domain}.");
+    let at = "2025-01-01T00:00:00Z".parse().unwrap();
+    let facts = analyze_text(&input, at).unwrap().facts;
+    assert_eq!(
+        facts.registration.server_message.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        redacted_status_text(&input),
+        format!(" DomainName : {domain}\n Server Message : {expected}\n")
+    );
+}
+
+#[test]
+fn domain_gap_multiline_json_and_wrapped_guids_remain_private() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    for eol in ["\n", "\r\n"] {
+        for input in [
+            format!("{{\"TenantId\":{eol} \"{TENANT_ID}\"}}"),
+            format!("TenantId :{eol} {TENANT_ID}"),
+        ] {
+            for masked in [redact_text(&input), redacted_status_text(&input)] {
+                assert!(!masked.contains(TENANT_ID));
+                assert!(masked.contains("[tenant:"));
+            }
+        }
+    }
+}
+
+#[test]
+fn domain_gap_empty_device_field_preserves_next_label() {
+    let domain = redact_field_value("tenant", "zx");
+    for eol in ["\n", "\r\n"] {
+        let input = format!(" DeviceId :{eol} DomainName : ZX{eol}");
+        assert_eq!(
+            redacted_status_text(&input),
+            format!(" DeviceId :{eol} DomainName : {domain}{eol}")
+        );
+    }
+}
+
+#[test]
+fn blank_ids_cannot_swallow_plain_credential_labels() {
+    let secret = redact_field_value("secret", "fixture-private");
+    let wrapped = redact_field_value("secret", "user_context=fixture-private");
+    for eol in ["\n", "\r\n"] {
+        for prefix in [
+            format!("TenantId :{eol} DeviceId :{eol}"),
+            format!("TenantId :{eol}"),
+            format!("DeviceId :{eol}"),
+        ] {
+            for label in [
+                "Password :",
+                "PWD =",
+                "ClientSecret :",
+                "AccessToken =",
+                "-Password:",
+                "--Password:",
+                "-Token=",
+                "/Password:",
+            ] {
+                let input = format!("{prefix} {label} fixture-private");
+                let output = redacted_status_text(&input);
+                assert!(!output.contains("fixture-private"), "{prefix:?} {label}");
+                assert_eq!(output, format!("{prefix} {label} {secret}"));
+            }
+            let input = format!("{prefix} Password :{eol} user_context=fixture-private");
+            let output = redacted_status_text(&input);
+            assert!(!output.contains("fixture-private"));
+            assert_eq!(output, format!("{prefix} Password :{eol} {wrapped}"));
+        }
+    }
+}
+
+#[test]
+fn wrapped_credentials_keep_shared_masking() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    for eol in ["\n", "\r\n"] {
+        for input in [
+            format!("CredentialData :{eol} server-message=fixture-private"),
+            format!("ADFS Refresh Token :{eol} server-message=fixture-private"),
+            format!("Password :{eol} user_context=fixture-private"),
+        ] {
+            let masked = redact_text(&input);
+            assert!(!masked.contains("fixture-private"));
+            assert_eq!(redacted_status_text(&input), masked);
+        }
+    }
+}
+
+#[test]
+fn blank_tenant_preserves_sync_join_status() {
+    for eol in ["\n", "\r\n"] {
+        for separator in [":", "="] {
+            let input = format!(" TenantId :{eol} Fallback to Sync-Join {separator} ENABLED{eol}");
+            assert_eq!(redacted_status_text(&input), input);
+        }
+    }
+}
+
+#[test]
+fn blank_tenant_preserves_punctuated_domain_label() {
+    let token = redact_field_value("tenant", "port");
+    for label in ["dOmAiN-NaMe", "Domain_Name", "Domain\tName"] {
+        for eol in ["\n", "\r\n"] {
+            let input = format!(" TenantId :{eol} {label} : PORT{eol} Server Message : PORT\\fixture-account PORT.local{eol}");
+            assert_eq!(
+                redacted_status_text(&input),
+                format!(" TenantId :{eol} {label} : {token}{eol} Server Message : {token}\\fixture-account PORT.local{eol}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn domain_gap_blank_tenant_keeps_the_next_label_and_masks_a_same_line_value() {
+    let domain = redact_field_value("tenant", "zx");
+    let tenant = redact_field_value("tenant", TENANT_ID);
+    for eol in ["\n", "\r\n"] {
+        let input = format!(" TenantId :{eol} DomainName : ZX{eol} TenantId : {TENANT_ID}{eol}");
+        assert_eq!(
+            redacted_status_text(&input),
+            format!(" TenantId :{eol} DomainName : {domain}{eol} TenantId : {tenant}{eol}")
+        );
     }
 }
