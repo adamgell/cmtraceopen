@@ -247,7 +247,15 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
         || content.lines().any(|line| {
             let line = line.trim();
-            (line.starts_with('[') && !line.ends_with(']')) || enrollment_child_key(line).is_some()
+            // A damaged opener can attach this key's values to the previous GUID.
+            line.contains('\0')
+                || (!line.starts_with([';', '#'])
+                    && (line.starts_with('[') || line.ends_with(']'))
+                    && !reg_key_header(line).is_some_and(|path| {
+                        path.get(..5)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("HKEY_"))
+                    }))
+                || enrollment_child_key(line).is_some()
         })
     {
         return None;

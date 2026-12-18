@@ -321,6 +321,23 @@ fn enrollment_export_rejects_malformed_guid_headers_without_losing_empty_root() 
 }
 
 #[test]
+fn damaged_enrollment_opener_cannot_bind_a_child_state_to_a_prior_key() {
+    let previous = format!(r"[{ENROLLMENTS}\{DEVICE_ID}]");
+    let child = r"00000000-aaaa-4444-bbbb-111111111111";
+    for opener in ["\0", "!", "\u{fffd}", "[[", "[ ", "[!"] {
+        let damaged =
+            format!("{opener}{ENROLLMENTS}\\{child}]\r\n\"EnrollmentState\"=dword:00000001");
+        for prefix in ["", previous.as_str()] {
+            assert_eq!(
+                enrollment_export(&format!("{prefix}\r\n{damaged}")),
+                None,
+                "{opener:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn registry_snapshot_keeps_a_value_whose_name_ends_in_an_escaped_quote() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot.reg");

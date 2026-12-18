@@ -102,13 +102,15 @@ describe("buildProxyConfigGroup", () => {
 describe("enrollment and task GUID cross-reference", () => {
   const unbracedRegistryGuid = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
   const bracedTaskGuid = "{AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB}";
+  const projectedUpn = "[upn:ecb5521e7522bf06]";
   const matchedEnrollment = buildEnrollmentEntry({
     guid: unbracedRegistryGuid,
-    upn: "user@contoso.test",
+    upn: projectedUpn,
     enrollmentState: 1,
   });
   const result = buildAnalysisResult({
     facts: buildFacts(),
+    derived: buildDerived({ mdmEnrolled: true, confirmedEnrollmentCount: 1 }),
     enrollmentEvidence: {
       enrollmentCount: 1,
       enrollments: [matchedEnrollment],
@@ -127,7 +129,7 @@ describe("enrollment and task GUID cross-reference", () => {
     const [group] = buildEnterpriseMgmtTasksGroup(result);
     const row = group.rows.find((candidate) => candidate.label === bracedTaskGuid);
     expect(row?.value).toContain("Registry match");
-    expect(row?.value).toContain("user@contoso.test");
+    expect(row?.value).toContain(projectedUpn);
     expect(row?.tone ?? "neutral").toBe("neutral");
   });
 
@@ -135,6 +137,7 @@ describe("enrollment and task GUID cross-reference", () => {
     const [group] = buildEnterpriseMgmtTasksGroup({
       ...result,
       enrollmentEvidence: null,
+      derived: buildDerived(),
     });
     const row = group.rows.find((candidate) => candidate.label === bracedTaskGuid);
     expect(row?.value).toBe("Registry evidence unavailable");
@@ -145,6 +148,7 @@ describe("enrollment and task GUID cross-reference", () => {
     const masked = {
       ...result,
       scheduledTaskEvidence: null,
+      derived: buildDerived({ mdmEnrolled: null, confirmedEnrollmentCount: 0 }),
       maskedTaskMatches: [[1], []],
       enrollmentEvidence: {
         enrollmentCount: 2,
@@ -177,7 +181,7 @@ describe("enrollment and task GUID cross-reference", () => {
     const [tasks] = buildEnterpriseMgmtTasksGroup(mixed);
     expect(tasks.rows).toMatchObject([
       { label: "Task GUID Count", value: "2" },
-      { label: bracedTaskGuid, value: expect.stringContaining("user@contoso.test") },
+      { label: bracedTaskGuid, value: expect.stringContaining(projectedUpn) },
       { label: "Task 2 (GUID hidden)", value: "Registry match — entry 2" },
     ]);
     const [registry] = buildEnrollmentStatusGroup(mixed);
@@ -188,6 +192,7 @@ describe("enrollment and task GUID cross-reference", () => {
   it("does not match a different GUID", () => {
     const other = buildAnalysisResult({
       ...result,
+      derived: buildDerived({ mdmEnrolled: null, confirmedEnrollmentCount: 0 }),
       scheduledTaskEvidence: {
         enterpriseMgmtGuids: ["{99999999-8888-7777-6666-555555555555}"],
       },
