@@ -796,6 +796,47 @@ fn domain_gap_empty_device_field_preserves_next_label() {
 }
 
 #[test]
+fn wrapped_credentials_keep_shared_masking() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    for eol in ["\n", "\r\n"] {
+        for input in [
+            format!("CredentialData :{eol} server-message=fixture-private"),
+            format!("ADFS Refresh Token :{eol} server-message=fixture-private"),
+            format!("Password :{eol} user_context=fixture-private"),
+        ] {
+            let masked = redact_text(&input);
+            assert!(!masked.contains("fixture-private"));
+            assert_eq!(redacted_status_text(&input), masked);
+        }
+    }
+}
+
+#[test]
+fn blank_tenant_preserves_sync_join_status() {
+    for eol in ["\n", "\r\n"] {
+        for separator in [":", "="] {
+            let input = format!(" TenantId :{eol} Fallback to Sync-Join {separator} ENABLED{eol}");
+            assert_eq!(redacted_status_text(&input), input);
+        }
+    }
+}
+
+#[test]
+fn blank_tenant_preserves_punctuated_domain_label() {
+    let token = redact_field_value("tenant", "port");
+    for label in ["dOmAiN-NaMe", "Domain_Name", "Domain\tName"] {
+        for eol in ["\n", "\r\n"] {
+            let input = format!(" TenantId :{eol} {label} : PORT{eol} Server Message : PORT\\fixture-account PORT.local{eol}");
+            assert_eq!(
+                redacted_status_text(&input),
+                format!(" TenantId :{eol} {label} : {token}{eol} Server Message : {token}\\fixture-account PORT.local{eol}"),
+            );
+        }
+    }
+}
+
+#[test]
 fn domain_gap_blank_tenant_keeps_the_next_label_and_masks_a_same_line_value() {
     let domain = redact_field_value("tenant", "zx");
     let tenant = redact_field_value("tenant", TENANT_ID);

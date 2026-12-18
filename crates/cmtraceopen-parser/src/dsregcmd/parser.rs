@@ -11,7 +11,7 @@ fn field_line_re() -> &'static Regex {
     })
 }
 
-/// A named status field following an empty one starts a separate redaction
+/// A named status field after a blank tenant or device ID starts a redaction
 /// section. Keep wrapped text and JSON values together for the shared rules.
 pub(super) fn blank_field_boundaries(input: &str) -> impl Iterator<Item = usize> + '_ {
     let mut blank_end = None;
@@ -19,18 +19,28 @@ pub(super) fn blank_field_boundaries(input: &str) -> impl Iterator<Item = usize>
         .captures_iter(input)
         .filter_map(move |fields| {
             let row = fields.get(0)?;
+            let blank = fields.get(2)?.as_str().trim().is_empty();
+            let follows_blank = blank_end
+                .take()
+                .is_some_and(|end| input[end..row.start()].trim().is_empty());
+            if !blank && !follows_blank {
+                return None;
+            }
+            // Blank tenant and device IDs can consume the next printed label.
+            // Keep wrapped credentials and quoted JSON with their values.
             let key = fields.get(1)?.as_str().trim();
-            let boundary = blank_end.take().filter(|&end| {
-                input[end..row.start()].trim().is_empty()
-                    && key
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || ch == ' ')
-                    && apply_field(&mut DsregcmdFacts::default(), &normalize_key(key), "")
-            });
-            if fields.get(2)?.as_str().trim().is_empty() {
+            if !key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '\t' | '-' | '_' | '.'))
+            {
+                return None;
+            }
+            let key = normalize_key(key);
+            if blank && matches!(key.as_str(), "tenantid" | "deviceid") {
                 blank_end = Some(row.end());
             }
-            boundary.map(|_| row.start())
+            (follows_blank && apply_field(&mut DsregcmdFacts::default(), &key, ""))
+                .then_some(row.start())
         })
 }
 
