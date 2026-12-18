@@ -94,6 +94,63 @@ fn timeline_indexes_only_absolute_times_from_mixed_syslog() {
     );
 }
 
+#[cfg(all(feature = "intune-diagnostics", any(unix, windows)))]
+#[test]
+fn ime_folder_excludes_fold_events_before_counting_and_limiting() {
+    if std::env::var_os("CMTRACE_FOLDER_FOLD_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ime_folder_excludes_fold_events_before_counting_and_limiting",
+                "--nocapture",
+                "--format=pretty",
+                "--color=never",
+            ])
+            .env("TZ", "America/New_York")
+            .env("CMTRACE_FOLDER_FOLD_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let fold = include_str!("../../crates/cmtraceopen-parser/tests/fixtures/intune/apps/windows/win32/complete-success/evidence/ime-current/current/IntuneManagementExtension.log")
+        .lines().nth(1).unwrap()
+        .replace("7-31-2026", "11-01-2026")
+        .replace("10:00:00.000+000", "01:30:00.000");
+    let valid = fold.replace("01:30:00.000", "00:30:00.000-240");
+    let dir = tempfile::tempdir().unwrap();
+    let requests = [SourceRequest {
+        path: dir.path().to_string_lossy().into_owned(),
+        display_name: None,
+    }];
+    for (content, expected) in [(fold.clone(), 0_u64), (format!("{fold}\n{valid}"), 1)] {
+        std::fs::write(dir.path().join("IntuneManagementExtension.log"), content).unwrap();
+        for limit in [DEFAULT_ENTRY_LIMIT, expected] {
+            let (timeline, runtimes) = build_timeline(&requests, limit, Vec::new()).unwrap();
+            let ctx = QueryContext {
+                timeline: &timeline,
+                runtimes: &runtimes,
+            };
+            let rows = query_timeline_entries(&ctx, None, None, 0, 100).unwrap();
+            assert_eq!(rows.len() as u64, expected);
+            let source = &timeline.bundle.sources[0];
+            assert_eq!(source.timestamp_excluded, Some(1));
+            assert_eq!(u64::from(source.entry_count), expected);
+            assert_eq!(timeline.bundle.total_entries, expected);
+            assert_eq!(timeline.total_entries(), expected);
+            assert_eq!(timeline.ime_events[&0].len() as u64, expected);
+            let range = timeline.bundle.time_range_ms;
+            assert_eq!(range.0, range.1);
+            assert_eq!(range.0 > 0, expected == 1);
+        }
+    }
+}
+
 #[test]
 fn win32app_failure_yields_multi_source_incident() {
     let requests = vec![

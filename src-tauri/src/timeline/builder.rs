@@ -140,13 +140,17 @@ pub fn build_timeline(
 
         if path.is_dir() {
             match extract_ime_events(&path) {
-                Ok(events) => {
-                    for ev in &events {
-                        if let Some(ts) = ev.start_time_epoch_ms() {
-                            time_min = time_min.min(ts);
-                            time_max = time_max.max(ts);
-                        }
-                    }
+                Ok(mut events) => {
+                    let mut excluded = 0_u32;
+                    events.retain(|ev| {
+                        let Some(ts) = ev.start_time_epoch_ms() else {
+                            excluded = excluded.saturating_add(1);
+                            return false;
+                        };
+                        time_min = time_min.min(ts);
+                        time_max = time_max.max(ts);
+                        true
+                    });
                     total_entries += events.len() as u64;
                     if total_entries > limit {
                         return Err(TimelineError::TooLarge {
@@ -161,7 +165,7 @@ pub fn build_timeline(
                         kind: TimelineSourceKind::IntuneEvents,
                         path: req.path.clone(),
                         entry_count: events.len() as u32,
-                        timestamp_excluded: None,
+                        timestamp_excluded: (excluded > 0).then_some(excluded),
                     });
                     ime_events.insert(idx, events);
                 }

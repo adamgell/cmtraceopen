@@ -12,14 +12,6 @@ use crate::timestamp::{
 struct TimelineEvent {
     event: IntuneEvent,
     parsed_time: Option<EvidenceTimestamp>,
-    source_identity: String,
-}
-
-#[derive(Hash, PartialEq, Eq)]
-struct PairedEventKey {
-    guid: Option<String>,
-    event_type: IntuneEventType,
-    source_identity: String,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -34,12 +26,7 @@ struct ExactEventKey {
     detail: String,
 }
 
-/// Sort events chronologically and deduplicate paired events.
-/// After `event_tracker::extract_events` has already paired start/end events,
-/// this function cleans up the timeline by:
-/// 1. Removing "end" events that were consumed by pairing
-/// 2. Sorting by start_time
-/// 3. Re-assigning sequential IDs
+/// Sort extracted events, deduplicate timestamped copies and assign sequential IDs.
 pub fn build_timeline(events: Vec<IntuneEvent>) -> Vec<IntuneEvent> {
     let mut timeline = deduplicate_events(events);
 
@@ -72,74 +59,30 @@ pub fn build_timeline(events: Vec<IntuneEvent>) -> Vec<IntuneEvent> {
     timeline.into_iter().map(|entry| entry.event).collect()
 }
 
-/// Remove duplicate or already-consumed events before timeline ordering.
-/// This keeps paired start events, drops consumed completion rows when they
-/// still leak through, and removes exact duplicate entries from the same file.
+/// The tracker already removes consumed completion rows. A missing start cannot
+/// establish that two observations came from the same point in time.
 fn deduplicate_events(events: Vec<IntuneEvent>) -> Vec<TimelineEvent> {
-    let prepared_events: Vec<TimelineEvent> = events
+    let mut seen = HashSet::with_capacity(events.len());
+    events
         .into_iter()
+        .filter(|event| {
+            event.start_time.is_none()
+                || seen.insert(ExactEventKey {
+                    source_identity: normalized_source_identity(&event.source_file),
+                    event_type: event.event_type,
+                    status: event.status,
+                    start_time: event.start_time.clone(),
+                    end_time: event.end_time.clone(),
+                    guid: event.guid.clone(),
+                    name: event.name.clone(),
+                    detail: event.detail.clone(),
+                })
+        })
         .map(|event| TimelineEvent {
             parsed_time: parsed_event_time(&event),
-            source_identity: normalized_source_identity(&event.source_file),
             event,
         })
-        .collect();
-
-    let mut paired_keys: HashSet<PairedEventKey> = HashSet::with_capacity(prepared_events.len());
-    for prepared_event in &prepared_events {
-        if prepared_event.event.end_time.is_some() {
-            paired_keys.insert(PairedEventKey {
-                guid: prepared_event.event.guid.clone(),
-                event_type: prepared_event.event.event_type,
-                source_identity: prepared_event.source_identity.clone(),
-            });
-        }
-    }
-
-    let mut seen_exact: HashSet<ExactEventKey> = HashSet::with_capacity(prepared_events.len());
-    let mut result = Vec::with_capacity(prepared_events.len());
-    for prepared_event in prepared_events {
-        let exact_key = ExactEventKey {
-            source_identity: prepared_event.source_identity.clone(),
-            event_type: prepared_event.event.event_type,
-            status: prepared_event.event.status,
-            start_time: prepared_event.event.start_time.clone(),
-            end_time: prepared_event.event.end_time.clone(),
-            guid: prepared_event.event.guid.clone(),
-            name: prepared_event.event.name.clone(),
-            detail: prepared_event.event.detail.clone(),
-        };
-
-        if !seen_exact.insert(exact_key) {
-            continue;
-        }
-
-        if prepared_event.event.end_time.is_some() {
-            result.push(prepared_event);
-            continue;
-        }
-
-        if prepared_event.event.guid.is_none() {
-            result.push(prepared_event);
-            continue;
-        }
-
-        let key = PairedEventKey {
-            guid: prepared_event.event.guid.clone(),
-            event_type: prepared_event.event.event_type,
-            source_identity: prepared_event.source_identity.clone(),
-        };
-        let is_consumed_end = matches!(
-            prepared_event.event.status,
-            IntuneStatus::Success | IntuneStatus::Failed | IntuneStatus::Timeout
-        ) && paired_keys.contains(&key);
-
-        if !is_consumed_end {
-            result.push(prepared_event);
-        }
-    }
-
-    result
+        .collect()
 }
 
 pub fn normalized_source_identity(source_file: &str) -> String {

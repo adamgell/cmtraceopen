@@ -254,6 +254,83 @@ fn malformed_clock_offset_cannot_overflow_with_or_without_a_date() {
 }
 
 #[test]
+fn fold_completion_preserves_the_second_paired_failure() {
+    use cmtraceopen_parser::intune::apps::windows::ime::{
+        event_tracker::extract_events, guid_registry::GuidRegistry, timeline::build_timeline,
+    };
+    in_timezone(
+        "fold_completion_preserves_the_second_paired_failure",
+        "America/New_York",
+        || {
+            let success = include_str!("fixtures/intune/apps/windows/win32/complete-success/evidence/ime-current/current/IntuneManagementExtension.log");
+            let failure = include_str!("fixtures/intune/apps/windows/win32/reporting-failure-after-local-outcome/evidence/ime-current/current/IntuneManagementExtension.log");
+            let pair = |log: &str, start: &str, end: &str| {
+                log.lines()
+                    .skip(1)
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .replace("7-31-2026", "11-01-2026")
+                    .replace("10:00:00.000+000", start)
+                    .replace("10:01:00.000+000", end)
+            };
+            let content = [
+                pair(success, "00:10:00.000-240", "00:11:00.000-240"),
+                pair(failure, "00:30:00.000-240", "01:30:00.000"),
+            ]
+            .join("\n");
+            let lines = parse_ime_content(&content);
+            let events = extract_events(
+                &lines,
+                "IntuneManagementExtension.log",
+                &GuidRegistry::new(),
+            );
+            assert_eq!(events.len(), 2);
+            assert!(events[0].end_time.is_some());
+            assert!(events[1].status_is_failed());
+            assert_eq!(events[1].end_time, None);
+            let timeline = build_timeline(events);
+            assert_eq!(timeline.len(), 2);
+            assert!(timeline[1].status_is_failed());
+            assert_eq!(timeline[1].error_code.as_deref(), Some("0x80072EE2"));
+            assert!(timeline[1].start_time_epoch.is_some());
+            assert_eq!(timeline[1].end_time_epoch, None);
+            assert_eq!(timeline[1].duration_secs, None);
+        },
+    );
+}
+
+#[test]
+fn different_fold_clocks_preserve_distinct_observations() {
+    use cmtraceopen_parser::intune::apps::windows::ime::{
+        event_tracker::extract_events, guid_registry::GuidRegistry, timeline::build_timeline,
+    };
+    in_timezone(
+        "different_fold_clocks_preserve_distinct_observations",
+        "America/New_York",
+        || {
+            let content = ["01:10", "01:45"]
+                .map(|time| fold_record().replace("01:30", time))
+                .join("\n");
+            let lines = parse_ime_content(&content);
+            let events = extract_events(
+                &lines,
+                "IntuneManagementExtension.log",
+                &GuidRegistry::new(),
+            );
+            assert_eq!(events.len(), 2);
+            assert_ne!(events[0].line_number, events[1].line_number);
+            let timeline = build_timeline(events);
+            assert_eq!(timeline.len(), 2);
+            assert_ne!(timeline[0].line_number, timeline[1].line_number);
+            assert!(timeline
+                .iter()
+                .all(|e| e.start_time_epoch.is_none() && e.end_time_epoch.is_none()));
+        },
+    );
+}
+
+#[test]
 fn explicit_source_offsets_remain_authoritative() {
     for zone in ["Europe/London", "America/New_York", "UTC"] {
         in_timezone("explicit_source_offsets_remain_authoritative", zone, || {
