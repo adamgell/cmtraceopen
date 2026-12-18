@@ -713,7 +713,7 @@ fn xml_error_exclusions(message: &str) -> Vec<Range<usize>> {
 
 fn error_exclusion_ranges(message: &str) -> [Vec<Range<usize>>; 4] {
     static SOURCE_PORT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?imR)(?:^|[,;])[ \t]*Source[ \t]+Port[ \t]*[:=][ \t]*([0-9]+)\b")
+        Regex::new(r"(?imR)(?:^|[,;])[ \t]*Source[ \t]*Port[ \t]*[:=][ \t]*([0-9]+)\b")
             .expect("source port field regex")
     });
     let guids = guid_re()
@@ -1887,6 +1887,37 @@ fn mask_sensitive_xml(value: &str) -> String {
 
 type HiddenEventFields<'a> = BTreeMap<String, std::collections::BTreeSet<&'a str>>;
 
+// Match the native reader's complete field, not just its first text node.
+// An interrupted or nested value cannot prove that a hidden field is different.
+fn hidden_xml_value(source: &str, values: &std::collections::BTreeSet<&str>) -> bool {
+    use quick_xml::{events::Event, Reader};
+
+    let mut reader = Reader::from_str(source);
+    if !matches!(reader.read_event(), Ok(Event::Start(_))) {
+        return true;
+    }
+    let mut text = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Text(part)) => text.push_str(&part.xml10_content()),
+            Ok(Event::CData(part)) => text.push_str(&part.into_inner()),
+            Ok(Event::GeneralRef(reference)) => {
+                let raw = format!("&{};", reference.into_inner());
+                let Ok(decoded) = quick_xml::escape::unescape(&raw) else {
+                    return true;
+                };
+                text.push_str(&decoded);
+            }
+            Ok(Event::Comment(_)) => {}
+            Ok(Event::End(_)) => {
+                text.retain(|c| matches!(c, '\t' | '\n') || !c.is_control());
+                return values.contains(text.trim());
+            }
+            _ => return true,
+        }
+    }
+}
+
 fn mask_xml_layer(value: &str, inspect_cdata: bool, hidden: &HiddenEventFields<'_>) -> String {
     const SENSITIVE_FIELDS: &str = concat!(
         "Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|",
@@ -1970,11 +2001,7 @@ fn mask_xml_layer(value: &str, inspect_cdata: bool, hidden: &HiddenEventFields<'
             let Some(values) = hidden.get(&key) else {
                 return false;
             };
-            let rest = &value[reader.buffer_position() as usize..];
-            let text = rest.split('<').next().unwrap_or_default().trim();
-            text.is_empty()
-                || quick_xml::escape::unescape(text)
-                    .map_or(true, |decoded| values.contains(decoded.trim()))
+            !empty && hidden_xml_value(&value[start..], values)
         };
         let sensitive = sensitive_label(element.local_name().as_ref())
             || element.attributes().with_checks(false).any(|attribute| {
@@ -2137,10 +2164,20 @@ fn adapt_event_entry_for_family(
             hidden || event_identity_kind(name).is_some() || is_xml_metadata_name(name)
         }) {
             if hidden {
-                hidden_xml
-                    .entry(name.trim().to_ascii_lowercase())
-                    .or_default()
-                    .insert(value.trim());
+                let key = name.trim().to_ascii_lowercase();
+                // Native EventData assigns Data1, Data2, ... to anonymous Data
+                // elements. Empty slots are omitted from the normalized fields.
+                // Match the hidden value itself so a missing slot cannot shift it.
+                if key
+                    .strip_prefix("data")
+                    .is_some_and(|n| n.parse::<usize>().is_ok())
+                {
+                    hidden_xml
+                        .entry("data".into())
+                        .or_default()
+                        .insert(value.trim());
+                }
+                hidden_xml.entry(key).or_default().insert(value.trim());
             }
             // A fallback message can repeat a hidden structured value.
             let values = identity_fields.entry(name.trim()).or_default();

@@ -586,6 +586,33 @@ fn diagnosis_boundary_credential_xml_does_not_restore_a_hidden_value() {
 }
 
 #[test]
+fn diagnosis_boundary_credential_split_across_cdata_does_not_leak() {
+    let event = adapt_event_entry_with_data_and_raw_xml(
+        event_entry("CredentialData:"),
+        &["Payload=fixture & 0xDEADBEEF".into()],
+        r#"<Event><EventData><Data Name="Payload">fixture &amp; <![CDATA[0xDEADBEEF]]></Data><Data Name="Payload"><![CDATA[0x80070005]]></Data></EventData></Event>"#,
+    );
+    let tokens: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+    assert_eq!(tokens, ["0x80070005"]);
+}
+
+#[test]
+fn diagnosis_boundary_unnamed_credential_counts_empty_positions() {
+    for (field, prefix) in [
+        ("Data1", ""),
+        ("Data2", "<Data/><Data Name=\"Label\">x</Data>"),
+    ] {
+        let event = adapt_event_entry_with_data_and_raw_xml(
+            event_entry("CredentialData:"),
+            &[format!("{field}=0xDEADBEEF")],
+            &format!("<Event><EventData>{prefix}<Data>0xDEADBEEF</Data><Data>0x80070005</Data></EventData></Event>"),
+        );
+        let tokens: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+        assert_eq!(tokens, ["0x80070005"], "{field}");
+    }
+}
+
+#[test]
 fn diagnosis_boundary_signed_and_hex_codes_need_whole_tokens() {
     for input in ["code_0x80070005", "code_-2147024891"] {
         assert!(enrich_error_tokens(input).is_empty(), "{input}");

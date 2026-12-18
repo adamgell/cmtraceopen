@@ -18,6 +18,12 @@ fn ime_and_diagnostic_links_exclude_identity_and_port_values() {
             "Failure Reason:\t-\rSource Port:\t1355",
             "Source Port:\t12345\rExit code:1355",
         ),
+        (
+            "1355",
+            "1355 (Domain unavailable)",
+            "SourcePort: 1355",
+            "SourcePort: 12345\rExit code:1355",
+        ),
     ] {
         let ime = from_value(json!({
             "id": 1, "eventType": "Other", "name": "", "status": "Failed",
