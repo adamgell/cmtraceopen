@@ -12,13 +12,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: '5f355e290e50582d9acb6feeb4666a5bf6e26b0d'
+          ref: 'e106ab8d5c6412cb63bea00cabb25af093cc4b60'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: '22'
           package-manager-cache: false
       - run: |
-          test "$(git rev-parse 'HEAD^{tree}')" = '54e252d37cb5fe10e885792b0e3024a1e5874c52'
+          test "$(git rev-parse 'HEAD^{tree}')" = '95695dd66fc67f342fd9918655cfcd0de3be95b2'
           node --test scripts/event-log-export-workflow.test.mjs scripts/prepare-appimage.test.mjs
   launch:
     runs-on: macos-latest
@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: '5f355e290e50582d9acb6feeb4666a5bf6e26b0d'
+          ref: 'e106ab8d5c6412cb63bea00cabb25af093cc4b60'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: '22'
@@ -39,7 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$(uname -m)" == arm64 ]]
-          [[ "$(git rev-parse 'HEAD^{tree}')" == '54e252d37cb5fe10e885792b0e3024a1e5874c52' ]]
+          [[ "$(git rev-parse 'HEAD^{tree}')" == '95695dd66fc67f342fd9918655cfcd0de3be95b2' ]]
           npm ci --no-audit --no-fund
           export SOURCE_COMMIT="$(git rev-parse HEAD)"
           npm run tauri -- build --target aarch64-apple-darwin --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
