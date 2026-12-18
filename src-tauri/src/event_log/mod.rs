@@ -37,13 +37,7 @@ pub(crate) fn sanitize_control_chars(s: &str) -> String {
 /// which case it is read as UTC: the alternative is dropping the event to the epoch, which would
 /// silently reorder the timeline rather than being off by a zone offset.
 pub(crate) fn parse_timestamp_to_epoch_ms(timestamp: &str) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
-        .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%dT%H:%M:%S%.f")
-                .map(|naive| naive.and_utc().fixed_offset())
-        })
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or(0)
+    crate::parser::windows_event_millis(timestamp).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -65,6 +59,11 @@ mod tests {
             parse_timestamp_to_epoch_ms("2026-08-09T12:00:00.000"),
             parse_timestamp_to_epoch_ms("2026-08-09T12:00:00.000Z")
         );
+    }
+
+    #[test]
+    fn offsetless_leap_second_preserves_fraction_and_epoch_carry() {
+        assert_eq!(parse_timestamp_to_epoch_ms("1969-12-31T23:59:60.120"), 120);
     }
 
     #[test]

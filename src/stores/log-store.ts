@@ -1,5 +1,10 @@
+import { firewallSearchText } from "../lib/firewall-fields";
+import { reconcileFirewallRows, sameFirewallControl, sourceFromSnapshot, type FirewallSourceState } from "./firewall-state";
 import { create } from "zustand";
 import type {
+  FirewallControlToken,
+  ParseResult,
+  TailPayload,
   AggregateSourceFile,
   EvidenceBundleMetadata,
   FolderEntry,
@@ -172,6 +177,7 @@ function buildFindMatcher(
  */
 function getSearchableText(entry: LogEntry, columns: ColumnId[]): string {
   const parts: string[] = [entry.message];
+  if (entry.firewall) parts.push(firewallSearchText(entry));
 
   for (const colId of columns) {
     if (colId === "message" || colId === "severity" || colId === "lineNumber") continue;
@@ -298,6 +304,8 @@ function getParserLabel(parser: ParserSelectionInfo["parser"]): string {
       return "Timestamped";
     case "plain":
       return "Plain text";
+    case "windowsFirewall":
+      return "Windows Firewall";
     case "iisW3c":
       return "IIS W3C";
     case "panther":
@@ -347,6 +355,8 @@ function getImplementationLabel(
       return "Simple parser";
     case "genericTimestamped":
       return "Generic timestamped parser";
+    case "windowsFirewall":
+      return "Windows Firewall";
     case "iisW3c":
       return "IIS W3C Extended Log parser";
     case "reportingEvents":
@@ -658,8 +668,14 @@ interface LogState {
   autoCorrelate: boolean;
   correlatedEntries: CorrelatedEntry[];
   diffState: DiffState | null;
-  /** Pending scroll target set by deployment workspace — consumed by LogListView after load. */
-  pendingScrollTarget: { filePath: string; lineNumber: number } | null;
+  /** One navigation request against the loaded entries at the time it was submitted. */
+  pendingScrollTarget: { filePath: string; lineNumber: number; entries: LogEntry[] } | null;
+
+  firewallSources: Record<string, FirewallSourceState>;
+  registerFirewallSource: (snapshot: ParseResult) => void;
+  beginFirewallWatch: (filePath: string) => FirewallControlToken | undefined;
+  endFirewallWatch: (filePath: string, token: FirewallControlToken) => void;
+  applyFirewallTail: (payload: TailPayload) => void;
 
   hasActiveSource: () => boolean;
   canRefreshSource: () => boolean;
@@ -809,7 +825,94 @@ function recomputeAndSetMatches(): void {
   });
 }
 
+function carryPendingScrollTarget(
+  state: LogState,
+  entries: LogEntry[],
+  resetFilePath?: string,
+): LogState["pendingScrollTarget"] {
+  const target = state.pendingScrollTarget;
+  if (!target || target.entries !== state.entries || target.filePath === resetFilePath) return null;
+  return { ...target, entries };
+}
+
 export const useLogStore = create<LogState>((set, get) => ({
+  firewallSources: {},
+  registerFirewallSource: (snapshot) => set(state => {
+    const sources = { ...state.firewallSources };
+    const source = sourceFromSnapshot(snapshot, sources[snapshot.filePath]);
+    if (source) sources[snapshot.filePath] = source;
+    else delete sources[snapshot.filePath];
+    return { firewallSources: sources };
+  }),
+  beginFirewallWatch: (filePath) => {
+    let token: FirewallControlToken | undefined;
+    set(state => {
+      const source = state.firewallSources[filePath];
+      if (!source || source.watchEpoch >= Number.MAX_SAFE_INTEGER) return state;
+      token = { sourceSessionId: source.sessionId, watchEpoch: source.watchEpoch + 1 };
+      return { firewallSources: { ...state.firewallSources, [filePath]: { ...source, watchEpoch: token.watchEpoch, active: true } } };
+    });
+    return token;
+  },
+  endFirewallWatch: (filePath, token) => set(state => {
+    const source = state.firewallSources[filePath];
+    if (!sameFirewallControl(source, token)) return state;
+    return { firewallSources: { ...state.firewallSources, [filePath]: { ...source, active: false } } };
+  }),
+  applyFirewallTail: (payload) => {
+    let applied = false;
+    let acceptedSource: FirewallSourceState | undefined;
+    set(state => {
+      const aggregate = state.sourceOpenMode === "aggregate-folder";
+      if (aggregate ? !state.aggregateFiles.some(file => file.filePath === payload.filePath) : state.openFilePath !== payload.filePath) return state;
+      const source = state.firewallSources[payload.filePath];
+      if (!source) return state;
+      const reconciled = reconcileFirewallRows(state.entries, source, payload, aggregate);
+      if (!reconciled) return state;
+      const observed = payload.observedThroughLine ?? 0;
+      const aggregateFiles = aggregate ? state.aggregateFiles.map(file => file.filePath === payload.filePath ? {
+        ...file, totalLines: payload.reset ? observed : Math.max(file.totalLines, observed),
+        parseErrors: reconciled.source.parseErrors, firewallCoverage: reconciled.source.coverage, firewallDecoding: reconciled.source.decoding,
+      } : file) : state.aggregateFiles;
+      const entries = reconciled.entries;
+      if (aggregate) {
+        const fileOrder = buildAggregateFileOrder(aggregateFiles);
+        entries.sort((left, right) => compareMergedLogEntries(left, right, fileOrder));
+      }
+      applied = true;
+      acceptedSource = reconciled.source;
+      return { entries, aggregateFiles,
+        pendingScrollTarget: payload.reset && !aggregate
+          ? null
+          : carryPendingScrollTarget(state, entries, payload.reset ? payload.filePath : undefined),
+        firewallSources: { ...state.firewallSources, [payload.filePath]: reconciled.source },
+        totalLines: aggregate ? aggregateFiles.reduce((sum, file) => sum + file.totalLines, 0) : payload.reset ? observed : Math.max(state.totalLines, observed),
+        guidNameMap: buildGuidNameMap(entries),
+        selectedId: state.selectedId !== null && !entries.some(row => row.id === state.selectedId) ? null : state.selectedId };
+    });
+    if (applied) {
+      const state = get();
+      const cached = getCachedTabSnapshot(payload.filePath);
+      const source = state.firewallSources[payload.filePath];
+      const aggregate = state.sourceOpenMode === "aggregate-folder";
+      const ownsView = aggregate
+        ? state.aggregateFiles.some(file => file.filePath === payload.filePath)
+        : state.openFilePath === payload.filePath;
+      // Subscribers can replace the source or active view during publication.
+      if (cached && source && source === acceptedSource && ownsView) {
+        const entries = state.entries
+          .filter(row => row.filePath === payload.filePath)
+          .map(row => ({ ...row, id: source.sourceIds[row.lineNumber] }));
+        // The cached tab reopens as a single file, where rows follow their source lines.
+        if (aggregate) entries.sort((left, right) => left.lineNumber - right.lineNumber);
+        const totalLines = aggregate
+          ? state.aggregateFiles.find(file => file.filePath === payload.filePath)?.totalLines ?? cached.totalLines
+          : state.totalLines;
+        setCachedTabSnapshot(payload.filePath, { ...cached, entries, totalLines });
+      }
+      recomputeAndSetMatches();
+    }
+  },
   entries: [],
   selectedId: null,
   isPaused: false,
@@ -875,11 +978,15 @@ export const useLogStore = create<LogState>((set, get) => ({
     recomputeAndSetMatches();
   },
   appendEntries: (newEntries) => {
-    set((state) => ({
-      entries: [...state.entries, ...newEntries],
-      totalLines: state.totalLines + newEntries.length,
-      guidNameMap: mergeGuidNameMap(state.guidNameMap, newEntries),
-    }));
+    set((state) => {
+      const entries = [...state.entries, ...newEntries];
+      return {
+        entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries),
+        totalLines: state.totalLines + newEntries.length,
+        guidNameMap: mergeGuidNameMap(state.guidNameMap, newEntries),
+      };
+    });
     recomputeAndSetMatches();
   },
   amendEntry: (amendment) => {
@@ -899,6 +1006,7 @@ export const useLogStore = create<LogState>((set, get) => ({
       entries[entryIndex] = applyTailAmendment(entries[entryIndex], amendment);
       return {
         entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries),
         totalLines: Math.max(
           state.totalLines,
           amendment.continuationEndLine,
@@ -960,6 +1068,7 @@ export const useLogStore = create<LogState>((set, get) => ({
 
       return {
         entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries),
         aggregateFiles,
         totalLines:
           aggregateFiles.length > 0
@@ -1007,6 +1116,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         : state.aggregateFiles;
       return {
         entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries),
         aggregateFiles,
         totalLines: isTrackedFile
           ? aggregateFiles.reduce((sum, file) => sum + file.totalLines, 0)
@@ -1090,6 +1200,7 @@ export const useLogStore = create<LogState>((set, get) => ({
 
       return {
         entries,
+        pendingScrollTarget: carryPendingScrollTarget(state, entries, filePath),
         aggregateFiles,
         totalLines:
           aggregateFiles.length > 0
@@ -1098,7 +1209,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         guidNameMap: buildGuidNameMap(entries),
         selectedId:
           state.selectedId !== null &&
-          !entries.some((entry) => entry.id === state.selectedId)
+          !remaining.some((entry) => entry.id === state.selectedId)
             ? null
             : state.selectedId,
       };
@@ -1207,6 +1318,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     }),
   clear: () =>
     set({
+      firewallSources: {},
       entries: [],
       selectedId: null,
       isPaused: false,
@@ -1261,7 +1373,9 @@ export const useLogStore = create<LogState>((set, get) => ({
             folderLoadRequestId: null,
           }
     ),
-  setPendingScrollTarget: (target) => set({ pendingScrollTarget: target }),
+  setPendingScrollTarget: (target) => set((state) => ({
+    pendingScrollTarget: target ? { ...target, entries: state.entries } : null,
+  })),
 
   createMergedTab: (sourceFilePaths) => {
     const entriesByFile: Record<string, LogEntry[]> = {};
@@ -1441,3 +1555,16 @@ export const useLogStore = create<LogState>((set, get) => ({
     });
   },
 }));
+
+// Navigation belongs to one view of the source, even while the list is unmounted.
+useLogStore.subscribe((state, previous) => {
+  if (!state.pendingScrollTarget || state.pendingScrollTarget !== previous.pendingScrollTarget) return;
+  if (
+    state.entries !== previous.entries ||
+    state.activeSource !== previous.activeSource ||
+    state.openFilePath !== previous.openFilePath ||
+    state.sourceOpenMode !== previous.sourceOpenMode
+  ) {
+    state.setPendingScrollTarget(null);
+  }
+});

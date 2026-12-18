@@ -32,8 +32,6 @@
 //! as a component, and even then it is left in the message because the exact
 //! spacing after `]` cannot be reconstructed.
 
-use chrono::{DateTime, SecondsFormat, Utc};
-
 use super::models::{
     CompanyPortalAppVersion, CompanyPortalGrammarSupport, CompanyPortalSeverity,
     CompanyPortalSeverityLevel, CompanyPortalTimestamp, CompanyPortalTimestampKind,
@@ -199,12 +197,12 @@ fn parse_utc_instant(raw: &str) -> Option<CompanyPortalTimestamp> {
     }
     // Shape alone does not make an instant real; 2024-13-45T99:99:99.0000000Z
     // has to be rejected here rather than resolved to something plausible.
-    let parsed = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
+    let normalized = crate::timestamp::rfc3339_utc_string(raw).ok()?;
     Some(CompanyPortalTimestamp {
         raw_text: raw.to_string(),
         // Same canonical serialization the ESP pipeline uses, so equal instants
         // render byte-identically across modules.
-        normalized_utc: Some(parsed.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+        normalized_utc: Some(normalized),
         kind: CompanyPortalTimestampKind::Utc,
     })
 }

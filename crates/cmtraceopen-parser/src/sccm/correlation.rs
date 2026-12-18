@@ -980,9 +980,7 @@ fn terminal_or_latest_sup_observation(
 }
 
 fn parse_rfc3339_millis(value: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|timestamp| timestamp.timestamp_millis())
+    crate::timestamp::rfc3339_millis(value).ok()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

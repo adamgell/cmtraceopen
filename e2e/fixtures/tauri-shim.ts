@@ -97,6 +97,7 @@ const REJECTED_COMMANDS = [
 
 /** Native-only operations that a browser run must never report as successful. */
 const BROWSER_UNAVAILABLE_COMMANDS = [
+  "graph_authenticate_app_registration",
   "register_log_file_handler",
   "open_windows_default_apps",
 ];

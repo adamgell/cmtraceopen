@@ -308,7 +308,12 @@ def package_record(cache, name):
     installed = cache[name].installed
     if installed is None:
         raise ValueError(f"required package is not installed: {name}")
-    return dict(version=installed.version, origins=jammy_origins(installed))
+    try:
+        origins = jammy_origins(installed)
+    except ValueError as error:
+        observed = [dict(origin=item.origin, archive=item.archive, site=item.site, trusted=item.trusted) for item in installed.origins]
+        raise ValueError(f"package {name!r} version {installed.version!r}: {error}; observed origins={observed!r}") from error
+    return dict(version=installed.version, origins=origins)
 
 
 def build_context():
@@ -350,7 +355,14 @@ def tool_hashes():
         raise ValueError("workflow tool provenance requires the configured global Tauri cache")
     xdg = Path(os.environ.get("XDG_CACHE_HOME", ""))
     cache = (xdg if xdg.is_absolute() else Path.home() / ".cache") / "tauri"
-    names = ["AppRun-x86_64", "linuxdeploy-x86_64.AppImage", "linuxdeploy-plugin-gtk.sh", "linuxdeploy-plugin-gstreamer.sh", "linuxdeploy-plugin-appimage.AppImage"]
+    # Tauri CLI 2.12.6 includes the linuxdeploy commit in this cache filename.
+    names = [
+        "AppRun-x86_64",
+        "linuxdeploy-07333c6-x86_64.AppImage",
+        "linuxdeploy-plugin-gtk.sh",
+        "linuxdeploy-plugin-gstreamer.sh",
+        "linuxdeploy-plugin-appimage.AppImage",
+    ]
     result = {}
     for name in names:
         path = cache / name

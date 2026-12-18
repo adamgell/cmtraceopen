@@ -10,7 +10,7 @@
 //! - MainEngineThread return: `MainEngineThread is returning NNNN`
 //! - Plain text fallback for unrecognized lines
 
-use chrono::{Datelike, NaiveDate, Timelike};
+use jiff::civil::Date;
 use regex::Regex;
 
 use super::severity::detect_severity_from_text;
@@ -151,7 +151,7 @@ pub fn matches_msi_content(line: &str) -> u32 {
 /// Mutable state carried across lines during parsing.
 struct MsiParserState {
     /// Date extracted from the header line, applied to subsequent time-only entries.
-    current_date: Option<NaiveDate>,
+    current_date: Option<Date>,
     /// Previous time-of-day in seconds, used for midnight rollover detection.
     prev_time_secs: Option<u32>,
 }
@@ -166,14 +166,14 @@ impl MsiParserState {
 
     /// Update date state, detecting midnight rollover.
     /// Returns the date to use for this entry's timestamp.
-    fn advance_time(&mut self, h: u32, m: u32, s: u32) -> Option<NaiveDate> {
+    fn advance_time(&mut self, h: u32, m: u32, s: u32) -> Option<Date> {
         let current_secs = h * 3600 + m * 60 + s;
 
         if let Some(prev_secs) = self.prev_time_secs {
             // If time jumped back by more than 23 hours, assume midnight rollover
             if current_secs < prev_secs && (prev_secs - current_secs) > 82800 {
                 if let Some(date) = self.current_date {
-                    self.current_date = date.succ_opt();
+                    self.current_date = date.tomorrow().ok();
                 }
             }
         }
@@ -701,7 +701,7 @@ fn msi_text_severity(text: &str) -> Severity {
 // ---------------------------------------------------------------------------
 
 /// Parse a US-format date string: M/D/YYYY
-fn parse_us_date(s: &str) -> Option<NaiveDate> {
+fn parse_us_date(s: &str) -> Option<Date> {
     let parts: Vec<&str> = s.split('/').collect();
     if parts.len() != 3 {
         return None;
@@ -709,19 +709,13 @@ fn parse_us_date(s: &str) -> Option<NaiveDate> {
     let month: u32 = parts[0].parse().ok()?;
     let day: u32 = parts[1].parse().ok()?;
     let year: i32 = parts[2].parse().ok()?;
-    NaiveDate::from_ymd_opt(year, month, day)
+    crate::parser::civil_date(year, month, day)
 }
 
 /// Build unix-millis timestamp and display string from date + time components.
-fn build_timestamp(
-    date: NaiveDate,
-    h: u32,
-    m: u32,
-    s: u32,
-    ms: u32,
-) -> (Option<i64>, Option<String>) {
-    let dt = date.and_hms_milli_opt(h, m, s, ms);
-    let timestamp = dt.map(|ndt| ndt.and_utc().timestamp_millis());
+fn build_timestamp(date: Date, h: u32, m: u32, s: u32, ms: u32) -> (Option<i64>, Option<String>) {
+    let dt = crate::parser::civil_time(date, h, m, s, ms);
+    let timestamp = dt.map(crate::parser::utc_millis);
     let display = dt.map(|ndt| {
         format!(
             "{:02}-{:02}-{:04} {:02}:{:02}:{:02}.{:03}",
@@ -797,6 +791,7 @@ fn make_entry(
         dns_flags: None,
         dns_event_id: None,
         zone_name: None,
+        firewall: None,
         entry_kind: None,
         whatif: None,
         section_name: None,

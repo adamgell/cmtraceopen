@@ -9,7 +9,6 @@
 
 pub mod logical;
 
-use chrono::{FixedOffset, TimeZone};
 use regex::Regex;
 
 use super::severity::detect_severity_from_text;
@@ -151,6 +150,7 @@ impl CcmParsed {
                 dns_flags: None,
                 dns_event_id: None,
                 zone_name: None,
+                firewall: None,
                 entry_kind: None,
                 whatif: None,
                 section_name: None,
@@ -197,20 +197,22 @@ fn split_ccm_time_tail(value: &str) -> (&str, Option<&str>) {
 /// Convert a naive local datetime + optional timezone offset (in minutes) to UTC epoch millis.
 /// Falls back to treating naive as UTC if the offset is invalid or overflows.
 pub(crate) fn naive_to_utc_millis(
-    naive: chrono::NaiveDateTime,
+    naive: jiff::civil::DateTime,
     offset_minutes: Option<i32>,
 ) -> i64 {
     offset_minutes
         .and_then(|offset| normalized_utc_millis(naive, offset))
-        .unwrap_or_else(|| naive.and_utc().timestamp_millis())
+        .unwrap_or_else(|| crate::parser::utc_millis(naive))
 }
 
-fn normalized_utc_millis(naive: chrono::NaiveDateTime, offset_minutes: i32) -> Option<i64> {
-    offset_minutes
-        .checked_mul(60)
-        .and_then(FixedOffset::east_opt)
-        .and_then(|offset| offset.from_local_datetime(&naive).single())
-        .map(|datetime| datetime.timestamp_millis())
+pub(super) fn normalized_utc_millis(
+    naive: jiff::civil::DateTime,
+    offset_minutes: i32,
+) -> Option<i64> {
+    if !(-1439..=1439).contains(&offset_minutes) {
+        return None;
+    }
+    Some(crate::parser::utc_millis(naive) - i64::from(offset_minutes) * 60_000)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -224,8 +226,8 @@ pub(crate) fn build_timestamp(
     millis: u32,
     timezone_offset: Option<i32>,
 ) -> (Option<i64>, Option<String>) {
-    let timestamp = chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .and_then(|date| date.and_hms_milli_opt(hour, minute, second, millis))
+    let timestamp = crate::parser::civil_date(year, month, day)
+        .and_then(|date| crate::parser::civil_time(date, hour, minute, second, millis))
         .map(|naive| naive_to_utc_millis(naive, timezone_offset));
 
     let timestamp_display = Some(format!(
@@ -627,8 +629,8 @@ fn parse_captures(caps: &regex::Captures<'_>) -> Option<CcmParsed> {
     let (timestamp, timestamp_display) =
         build_timestamp(mon, day, yr, h, m, s, ms, parsed_timezone);
     let timezone_offset = parsed_timezone.unwrap_or_default();
-    let naive = chrono::NaiveDate::from_ymd_opt(yr, mon, day)
-        .and_then(|date| date.and_hms_milli_opt(h, m, s, ms));
+    let naive = crate::parser::civil_date(yr, mon, day)
+        .and_then(|date| crate::parser::civil_time(date, h, m, s, ms));
     let normalized_timestamp = if timezone_is_explicit {
         naive.and_then(|value| {
             parsed_timezone.and_then(|offset| normalized_utc_millis(value, offset))
@@ -747,6 +749,7 @@ fn push_unmatched_plain(
                 dns_flags: None,
                 dns_event_id: None,
                 zone_name: None,
+                firewall: None,
                 entry_kind: None,
                 whatif: None,
                 section_name: None,
@@ -845,6 +848,7 @@ pub fn parse_lines(lines: &[&str], file_path: &str) -> (Vec<LogEntry>, u32) {
                     dns_flags: None,
                     dns_event_id: None,
                     zone_name: None,
+                    firewall: None,
                     entry_kind: None,
                     whatif: None,
                     section_name: None,
@@ -891,17 +895,10 @@ mod tests {
             Some("09-02-2016 08:06:34.590")
         );
         // 08:06:34.590 in UTC-1 == 09:06:34.590 UTC
-        let expected_ts = FixedOffset::east_opt(-60 * 60)
+        let expected_ts = "2016-09-02T09:06:34.590Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .from_local_datetime(
-                &chrono::NaiveDate::from_ymd_opt(2016, 9, 2)
-                    .unwrap()
-                    .and_hms_milli_opt(8, 6, 34, 590)
-                    .unwrap(),
-            )
-            .single()
-            .unwrap()
-            .timestamp_millis();
+            .as_millisecond();
         assert_eq!(parsed.timestamp, Some(expected_ts));
     }
 
@@ -909,32 +906,26 @@ mod tests {
     fn test_build_timestamp_utc_offset() {
         // +000 offset: naive time equals UTC
         let (ts_utc, _) = build_timestamp(1, 1, 2024, 10, 0, 0, 0, Some(0));
-        let expected_utc = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+        let expected_utc = "2024-01-01T10:00:00.000Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .and_hms_milli_opt(10, 0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+            .as_millisecond();
         assert_eq!(ts_utc, Some(expected_utc));
 
         // -240 offset (UTC-4 / EST): 10:00 local == 14:00 UTC
         let (ts_est, _) = build_timestamp(1, 1, 2024, 10, 0, 0, 0, Some(-240));
-        let expected_est = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+        let expected_est = "2024-01-01T14:00:00.000Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .and_hms_milli_opt(14, 0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+            .as_millisecond();
         assert_eq!(ts_est, Some(expected_est));
 
         // +240 offset (UTC+4): 10:00 local == 06:00 UTC
         let (ts_plus4, _) = build_timestamp(1, 1, 2024, 10, 0, 0, 0, Some(240));
-        let expected_plus4 = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+        let expected_plus4 = "2024-01-01T06:00:00.000Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .and_hms_milli_opt(6, 0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+            .as_millisecond();
         assert_eq!(ts_plus4, Some(expected_plus4));
     }
 
@@ -1066,12 +1057,10 @@ mod tests {
     #[test]
     fn test_build_timestamp_none_offset_treats_as_utc() {
         let (ts, _) = build_timestamp(1, 1, 2024, 10, 0, 0, 0, None);
-        let expected = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+        let expected = "2024-01-01T10:00:00.000Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .and_hms_milli_opt(10, 0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+            .as_millisecond();
         assert_eq!(ts, Some(expected));
     }
 
@@ -1079,26 +1068,22 @@ mod tests {
     fn test_build_timestamp_midnight_crossing_offset() {
         // 01:00 local at UTC+3 = 22:00 UTC on the previous day
         let (ts, _) = build_timestamp(1, 2, 2024, 1, 0, 0, 0, Some(180));
-        let expected = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+        let expected = "2024-01-01T22:00:00.000Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .and_hms_milli_opt(22, 0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+            .as_millisecond();
         assert_eq!(ts, Some(expected));
     }
 
     #[test]
     fn test_build_timestamp_extreme_offset_falls_back_to_utc() {
-        // Offset of 99999 minutes would overflow FixedOffset range.
+        // A numeric UTC offset must be less than 24 hours in magnitude.
         // Should fall back to treating naive as UTC, not return None.
         let (ts, display) = build_timestamp(1, 1, 2024, 10, 0, 0, 0, Some(99999));
-        let expected_utc = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+        let expected_utc = "2024-01-01T10:00:00.000Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .and_hms_milli_opt(10, 0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+            .as_millisecond();
         assert_eq!(
             ts,
             Some(expected_utc),
@@ -1333,10 +1318,14 @@ mod tests {
                 "tail {tail}: ordering state"
             );
 
-            let naive = chrono::NaiveDate::from_ymd_opt(2026, 7, 30)
-                .unwrap()
-                .and_hms_milli_opt(10, 0, 0, millis)
-                .unwrap();
+            let naive = crate::parser::civil_time(
+                crate::parser::civil_date(2026, 7, 30).unwrap(),
+                10,
+                0,
+                0,
+                millis,
+            )
+            .unwrap();
             let expected_utc =
                 offset_minutes.and_then(|minutes| normalized_utc_millis(naive, minutes));
             assert_eq!(

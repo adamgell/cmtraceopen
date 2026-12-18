@@ -7,11 +7,11 @@ use quick_xml::events::{BytesDecl, BytesRef, BytesStart, Event};
 use quick_xml::name::QName;
 use quick_xml::Reader;
 use quick_xml::XmlVersion;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 use std::sync::OnceLock;
 
 #[cfg(target_os = "windows")]
@@ -107,7 +107,7 @@ const LIVE_EVENT_CHANNELS: &[&str] = &[
     "Microsoft-Windows-User Device Registration/Admin",
 ];
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn provider_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
@@ -115,26 +115,26 @@ fn provider_re() -> &'static Regex {
             .expect("provider regex must compile")
     })
 }
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn channel_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(r"<Channel>(.*?)</Channel>").expect("channel regex must compile")
     })
 }
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn event_id_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(r"<EventID(?:\s[^>]*)?>(\d+)</EventID>").expect("event id regex must compile")
     })
 }
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn level_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| Regex::new(r"<Level>(\d+)</Level>").expect("level regex must compile"))
 }
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn time_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
@@ -142,14 +142,14 @@ fn time_re() -> &'static Regex {
             .expect("time regex must compile")
     })
 }
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn computer_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(r"<Computer>(.*?)</Computer>").expect("computer regex must compile")
     })
 }
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn activity_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
@@ -157,7 +157,7 @@ fn activity_re() -> &'static Regex {
             .expect("activity regex must compile")
     })
 }
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn message_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
@@ -1044,7 +1044,7 @@ pub fn parse_live_event_logs() -> Option<EventLogAnalysis> {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn live_channel_outcome(
+pub(crate) fn live_channel_outcome(
     entry_count: u32,
     partial_detail: Option<&str>,
     parse_failure_count: usize,
@@ -1128,7 +1128,7 @@ pub(crate) fn build_event_log_analysis(
     })
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn parse_live_event_record(
     xml: &str,
     source_file: &str,
@@ -1173,7 +1173,7 @@ pub(crate) fn parse_live_event_record(
     })
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn extract_regex_value(text: &str, regex: &Regex) -> Option<String> {
     regex
         .captures(text)
@@ -1191,7 +1191,7 @@ fn sanitize_channel_name(channel: &str) -> String {
         .collect()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn decode_xml_text(value: &str) -> String {
     value
         .replace("&#13;", "\r")
@@ -1384,7 +1384,7 @@ fn correlate_by_time_window_channel(
                 None => continue,
             };
 
-            let delta = (ime_ndt - entry_ndt).num_seconds().unsigned_abs() as f64;
+            let delta = ime_ndt.duration_since(entry_ndt).as_secs().unsigned_abs() as f64;
             if delta > TIME_WINDOW_CHANNEL_SECS {
                 continue;
             }
@@ -1436,7 +1436,7 @@ fn correlate_by_error_code(
 
             let delta = ime_ndt.and_then(|i| {
                 parse_timestamp_loose(&entry.timestamp)
-                    .map(|e| (i - e).num_seconds().unsigned_abs() as f64)
+                    .map(|e| i.duration_since(e).as_secs().unsigned_abs() as f64)
             });
 
             links.push(EventLogCorrelationLink {
@@ -1490,7 +1490,7 @@ fn correlate_by_enrollment_context(
                 None => continue,
             };
 
-            let delta = (ime_ndt - entry_ndt).num_seconds().unsigned_abs() as f64;
+            let delta = ime_ndt.duration_since(entry_ndt).as_secs().unsigned_abs() as f64;
             if delta > TIME_WINDOW_ENROLLMENT_SECS {
                 continue;
             }
@@ -1611,40 +1611,26 @@ fn best_timestamp_for_ime(ime: &IntuneEvent) -> String {
 
 /// Parse a timestamp string loosely, supporting both ISO 8601 (EVTX) and
 /// common IME log timestamp formats.
-fn parse_timestamp_loose(ts: &str) -> Option<chrono::NaiveDateTime> {
-    if ts.is_empty() {
-        return None;
-    }
+fn parse_timestamp_loose(ts: &str) -> Option<cmtraceopen_parser::timestamp::EvidenceTimestamp> {
+    use cmtraceopen_parser::timestamp::{
+        clock_has_leap_second, parse_rfc3339_with_leap, EvidenceTimestamp,
+    };
 
-    // ISO 8601 with Z suffix (EVTX format)
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
-        return Some(dt.naive_utc());
+    if let Ok((timestamp, leap)) = parse_rfc3339_with_leap(ts) {
+        return EvidenceTimestamp::new(timestamp, leap);
     }
-
-    // ISO 8601 without timezone
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(dt);
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S") {
-        return Some(dt);
-    }
-
-    // IME format: MM/DD/YYYY HH:MM:SS (12h with AM/PM)
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%m/%d/%Y %I:%M:%S %p") {
-        return Some(dt);
-    }
-
-    // IME format: MM-DD-YYYY HH:MM:SS.fff
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%m-%d-%Y %H:%M:%S%.f") {
-        return Some(dt);
-    }
-
-    // IME format: MM/DD/YYYY HH:MM:SS.fff
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%m/%d/%Y %H:%M:%S%.f") {
-        return Some(dt);
-    }
-
-    None
+    [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%m/%d/%Y %I:%M:%S %p",
+        "%m-%d-%Y %H:%M:%S%.f",
+        "%m/%d/%Y %H:%M:%S%.f",
+    ]
+    .iter()
+    .find_map(|format| {
+        let civil = jiff::civil::DateTime::strptime(format, ts).ok()?;
+        let instant = jiff::tz::Offset::UTC.to_timestamp(civil).ok()?;
+        EvidenceTimestamp::new(instant, clock_has_leap_second(ts))
+    })
 }
 
 /// Build corroboration evidence strings from correlation links for appending
@@ -2037,6 +2023,10 @@ mod tests {
         assert!(parse_timestamp_loose("03/12/2026 04:01:23 PM").is_some());
         // IME dash format
         assert!(parse_timestamp_loose("03-12-2026 16:01:23.456").is_some());
+        let ime_leap = parse_timestamp_loose("12/31/2016 11:59:60 PM").unwrap();
+        let iso_leap = parse_timestamp_loose("2016-12-31T23:59:60Z").unwrap();
+        assert_eq!(ime_leap, iso_leap);
+        assert!(ime_leap.is_leap_second());
         // Empty
         assert!(parse_timestamp_loose("").is_none());
         // Garbage
@@ -2092,7 +2082,6 @@ mod tests {
         assert!(detail.contains("could not be parsed"));
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn parse_live_event_record_extracts_rendered_xml_fields() {
         let xml = r#"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider'/><EventID>813</EventID><Level>2</Level><TimeCreated SystemTime='2026-03-12T16:01:23.456Z'/><Channel>Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin</Channel><Computer>CONTOSO-01</Computer><Correlation ActivityID='{123}'/></System><RenderingInfo Culture='en-US'><Message>Enrollment failed &amp; needs attention</Message></RenderingInfo></Event>"#;

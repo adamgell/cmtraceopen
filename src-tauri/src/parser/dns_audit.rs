@@ -108,6 +108,7 @@ fn parse_opened_evtx(file: std::fs::File, path: &str) -> Result<ParseResult, Str
     Ok(ParseResult {
         entries,
         format_detected: LogFormat::DnsAudit,
+        firewall_coverage: None,
         parser_selection: selection_info,
         total_lines,
         parse_errors,
@@ -158,6 +159,7 @@ fn parse_serialized_record(
         extract_event_fields(event_id, event_data);
 
     Ok(Some(LogEntry {
+        firewall: None,
         id,
         line_number: id as u32 + 1,
         message,
@@ -236,11 +238,16 @@ fn parse_evtx_timestamp(raw: &str) -> (Option<i64>, Option<String>) {
     if raw.is_empty() {
         return (None, None);
     }
-    match chrono::DateTime::parse_from_rfc3339(raw) {
-        Ok(dt) => {
-            let millis = dt.timestamp_millis();
-            let display = dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-            (Some(millis), Some(display))
+    match cmtraceopen_parser::timestamp::parse_rfc3339_zoned_with_leap(raw) {
+        Ok((dt, leap_second)) => {
+            let mut millis = cmtraceopen_parser::timestamp::epoch_millis(dt.timestamp());
+            let format = if leap_second {
+                millis += 1_000;
+                "%Y-%m-%d %H:%M:60%.3f"
+            } else {
+                "%Y-%m-%d %H:%M:%S%.3f"
+            };
+            (Some(millis), Some(dt.strftime(format).to_string()))
         }
         Err(_) => (None, None),
     }
@@ -647,6 +654,14 @@ mod tests {
         assert!(millis.is_some());
         let d = display.unwrap();
         assert!(d.starts_with("2026-04-11 15:29:17"), "display = {}", d);
+    }
+
+    #[test]
+    fn leap_second_keeps_local_display_and_epoch_carry() {
+        assert_eq!(
+            parse_evtx_timestamp("1970-01-01T01:29:60.120+01:30"),
+            (Some(120), Some("1970-01-01 01:29:60.120".to_string()))
+        );
     }
 
     #[test]

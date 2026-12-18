@@ -56,7 +56,6 @@ use app_lib::esp::tailing::{
 use app_lib::intune::evtx_parser::{
     parse_esp_event_xml, EventLogProperty, ParsedEspEventRecord, MAX_ESP_EVTX_RECORD_BYTES,
 };
-use chrono::DateTime;
 use cmtraceopen_parser::intune::enrollment::windows::esp::{
     EspArtifactCoverage, EspArtifactStatus, EspDiagnosticsReducer, EspDiagnosticsSnapshot,
     EspElevationState, EspEvidenceProvenance, EspEvidenceRecord, EspEvidenceRef,
@@ -66,6 +65,7 @@ use cmtraceopen_parser::intune::enrollment::windows::esp::{
     EspSourceKind, EspSystemFact, EspSystemObservation, EspTimestamp, EspTimestampKind,
     GraphApiVersion, MAX_EVIDENCE_IDENTITY_SOURCES, MAX_RETAINED_EVIDENCE_RECORDS,
 };
+use cmtraceopen_parser::timestamp::parse_rfc3339;
 use tempfile::tempdir;
 
 #[derive(Default)]
@@ -4815,10 +4815,9 @@ fn snapshot_observed_at_values(snapshot: &EspDiagnosticsSnapshot) -> Vec<String>
 }
 
 fn assert_snapshot_time_covers_all_evidence(snapshot: &EspDiagnosticsSnapshot) {
-    let generated =
-        DateTime::parse_from_rfc3339(&snapshot.generated_at_utc).expect("snapshot generatedAtUtc");
+    let generated = parse_rfc3339(&snapshot.generated_at_utc).expect("snapshot generatedAtUtc");
     for observed_at_utc in snapshot_observed_at_values(snapshot) {
-        let observed = DateTime::parse_from_rfc3339(&observed_at_utc)
+        let observed = parse_rfc3339(&observed_at_utc)
             .unwrap_or_else(|_| panic!("evidence observedAtUtc {observed_at_utc}"));
         assert!(
             generated >= observed,
@@ -4874,9 +4873,8 @@ fn run_delayed_process_rollback_session(request_id: &'static str) -> RollbackSes
     assert_eq!(refresh.reason, EspUpdateReason::DiscoveryRefresh);
     assert_snapshot_time_covers_all_evidence(&refresh.snapshot);
     assert!(
-        DateTime::parse_from_rfc3339(&refresh.emitted_at_utc).expect("refresh emittedAtUtc")
-            >= DateTime::parse_from_rfc3339(&refresh.snapshot.generated_at_utc)
-                .expect("refresh generatedAtUtc")
+        parse_rfc3339(&refresh.emitted_at_utc).expect("refresh emittedAtUtc")
+            >= parse_rfc3339(&refresh.snapshot.generated_at_utc).expect("refresh generatedAtUtc")
     );
 
     let result = RollbackSessionTimestamps {
@@ -7376,6 +7374,131 @@ fn archive_rejects_trailing_separator_zip_special_entries() {
             ..
         }
     ));
+}
+
+/// Version-made-by host byte for MS-DOS. Windows tools that record a Unix file type
+/// store it in the high 16 external-attribute bits of a DOS-host entry.
+const ZIP_HOST_DOS: u8 = 0;
+
+/// Writes a one-entry ZIP, then stamps its central-directory header with `host` and
+/// `external_attributes`. One entry only, because the patch targets the last header.
+fn write_single_entry_zip_with_host_attributes(
+    path: &Path,
+    name: &str,
+    content: &[u8],
+    host: u8,
+    external_attributes: u32,
+) {
+    write_test_zip(path, &[(name, content)]);
+    let mut bytes = std::fs::read(path).expect("read ZIP fixture");
+    let central = find_last_signature(&bytes, [0x50, 0x4b, 0x01, 0x02]);
+    bytes[central + 5] = host;
+    patch_u32(&mut bytes, central + 38, external_attributes);
+    std::fs::write(path, bytes).expect("patch ZIP fixture");
+}
+
+#[test]
+fn archive_rejects_dos_host_zip_symlink_entries_by_their_stored_mode() {
+    let source = tempfile::tempdir().expect("source tempdir");
+    let extraction_parent = tempfile::tempdir().expect("extraction parent");
+    let archive_path = source.path().join("dos-host-symlink.zip");
+    write_single_entry_zip_with_host_attributes(
+        &archive_path,
+        "evidence/link.log",
+        b"../../outside.log",
+        ZIP_HOST_DOS,
+        0o120777_u32 << 16,
+    );
+
+    let error =
+        extract_captured_archive_with_cancel_in(&archive_path, extraction_parent.path(), &|| false)
+            .expect_err("reject a DOS-host entry whose stored mode is a symlink");
+    assert!(
+        matches!(
+            error,
+            ArchiveError::UnsupportedEntryType {
+                kind: ArchiveEntryKind::Symlink,
+                ..
+            }
+        ),
+        "unexpected result: {error:?}"
+    );
+    assert_eq!(
+        extraction_parent
+            .path()
+            .read_dir()
+            .expect("list extraction parent")
+            .count(),
+        0,
+        "a rejected symlink entry must not be written"
+    );
+}
+
+#[test]
+fn archive_rejects_dos_host_zip_special_entries_by_their_stored_mode() {
+    let source = tempfile::tempdir().expect("source tempdir");
+    let extraction_parent = tempfile::tempdir().expect("extraction parent");
+    let archive_path = source.path().join("dos-host-fifo.zip");
+    write_single_entry_zip_with_host_attributes(
+        &archive_path,
+        "evidence/fifo.log",
+        b"not a regular file",
+        ZIP_HOST_DOS,
+        0o010644_u32 << 16,
+    );
+
+    let error =
+        extract_captured_archive_with_cancel_in(&archive_path, extraction_parent.path(), &|| false)
+            .expect_err("reject a DOS-host entry whose stored mode is a FIFO");
+    assert!(
+        matches!(
+            error,
+            ArchiveError::UnsupportedEntryType {
+                kind: ArchiveEntryKind::Other,
+                ..
+            }
+        ),
+        "unexpected result: {error:?}"
+    );
+    assert_eq!(
+        extraction_parent
+            .path()
+            .read_dir()
+            .expect("list extraction parent")
+            .count(),
+        0,
+        "a rejected special entry must not be written"
+    );
+}
+
+#[test]
+fn archive_keeps_dos_host_zip_stored_regular_mode_over_the_dos_directory_bit() {
+    let source = tempfile::tempdir().expect("source tempdir");
+    let archive_path = source
+        .path()
+        .join("dos-host-regular-with-directory-bit.zip");
+    write_single_entry_zip_with_host_attributes(
+        &archive_path,
+        "evidence/app.log",
+        b"regular evidence",
+        ZIP_HOST_DOS,
+        (0o100644_u32 << 16) | 0x10,
+    );
+
+    let extracted = extract_captured_archive(&archive_path)
+        .expect("a stored regular-file mode decides the type over the DOS directory bit");
+    assert_eq!(
+        extracted
+            .files()
+            .iter()
+            .map(|file| file.relative_path.to_string_lossy().replace('\\', "/"))
+            .collect::<Vec<_>>(),
+        vec!["evidence/app.log"]
+    );
+    assert_eq!(
+        std::fs::read(&extracted.files()[0].path).expect("read extracted evidence"),
+        b"regular evidence"
+    );
 }
 
 #[test]

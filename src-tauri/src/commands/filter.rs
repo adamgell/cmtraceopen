@@ -1,5 +1,9 @@
 use crate::models::log_entry::LogEntry;
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone};
+use cmtraceopen_parser::timestamp::{
+    clock_has_leap_second, earlier_local_offset, epoch_millis, rfc3339_millis,
+};
+use jiff::civil::{Date, DateTime};
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
 /// The types of filter clause operations.
@@ -117,6 +121,13 @@ fn matches_clause(entry: &LogEntry, compiled: &CompiledClause) -> bool {
             match_string(&thread_str, &clause.op, needle_lower)
         }
         FilterField::Timestamp => {
+            // Unplaced firewall rows match no absolute-time comparison, including NotEquals.
+            if entry.firewall.is_some()
+                && entry.timestamp.is_none()
+                && !matches!(clause.op, FilterOp::Contains | FilterOp::NotContains)
+            {
+                return false;
+            }
             let ts = entry.timestamp.unwrap_or(0);
             match_timestamp(ts, &clause.op, *timestamp_target)
         }
@@ -171,33 +182,39 @@ fn parse_filter_timestamp_millis(value: &str) -> Result<i64, crate::error::AppEr
         return Ok(epoch_millis);
     }
 
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
-        return Ok(parsed.timestamp_millis());
+    if let Ok(millis) = rfc3339_millis(trimmed) {
+        return Ok(millis);
     }
 
-    // chrono's `%.f` requires a leading dot, so list whole-second variants
-    // separately. Order: most-specific first so a millisecond input doesn't
-    // get truncated by an earlier whole-second match.
+    // Filter inputs accept arbitrary fractional precision. The local-time
+    // parser consumes up to nine digits, which retain all representable data.
+    let local_input = match trimmed.rsplit_once('.') {
+        Some((whole, fraction))
+            if fraction.len() > 9 && fraction.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            &trimmed[..whole.len() + 10]
+        }
+        _ => trimmed,
+    };
     for format in [
         "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S",
         "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
         "%m/%d/%Y %H:%M:%S%.f",
-        "%m/%d/%Y %H:%M:%S",
         "%m/%d/%Y %I:%M:%S %p",
     ] {
-        if let Ok(parsed) = NaiveDateTime::parse_from_str(trimmed, format) {
+        if let Ok(parsed) = DateTime::strptime(format, local_input) {
+            // Jiff clamps :60 to :59 when parsing a local clock time.
+            let clock = local_input.trim_end_matches(['A', 'P', 'M', 'a', 'p', 'm']);
+            let leap = clock_has_leap_second(clock);
             return naive_to_local_millis(parsed)
+                .map(|millis| millis + if leap { 1000 } else { 0 })
                 .ok_or_else(|| invalid_timestamp_filter_value(value));
         }
     }
 
     for format in ["%Y-%m-%d", "%m/%d/%Y"] {
-        if let Ok(parsed) = NaiveDate::parse_from_str(trimmed, format) {
-            let start_of_day = parsed
-                .and_hms_opt(0, 0, 0)
-                .ok_or_else(|| invalid_timestamp_filter_value(value))?;
+        if let Ok(parsed) = Date::strptime(format, trimmed) {
+            let start_of_day = parsed.at(0, 0, 0, 0);
             return naive_to_local_millis(start_of_day)
                 .ok_or_else(|| invalid_timestamp_filter_value(value));
         }
@@ -211,12 +228,11 @@ fn parse_filter_timestamp_millis(value: &str) -> Result<i64, crate::error::AppEr
 /// log-list display, which the frontend formats in the local timezone.
 /// Falls back to the earlier candidate when the wall-clock instant is
 /// ambiguous (DST fall-back) and returns `None` for nonexistent times.
-fn naive_to_local_millis(naive: NaiveDateTime) -> Option<i64> {
-    match Local.from_local_datetime(&naive) {
-        chrono::LocalResult::Single(dt) => Some(dt.timestamp_millis()),
-        chrono::LocalResult::Ambiguous(earlier, _) => Some(earlier.timestamp_millis()),
-        chrono::LocalResult::None => None,
-    }
+fn naive_to_local_millis(naive: DateTime) -> Option<i64> {
+    earlier_local_offset(&TimeZone::system(), naive)?
+        .to_timestamp(naive)
+        .ok()
+        .map(epoch_millis)
 }
 
 fn invalid_timestamp_filter_value(value: &str) -> crate::error::AppError {
@@ -230,12 +246,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn firewall_without_absolute_time_never_matches_epoch_filters() {
+        let content = "#Software: Microsoft Windows Firewall\n#Time Format: Local\n#Fields: date time action protocol src-ip dst-ip src-port dst-port\n2042-04-05 06:07:09 ALLOW TCP 192.0.2.11 203.0.113.21 41000 443\n";
+        let (result, _) = cmtraceopen_parser::parser::parse_content(
+            content,
+            "synthetic.log",
+            content.len() as u64,
+        );
+        assert_eq!(result.entries.len(), 1);
+        for op in [
+            FilterOp::Before,
+            FilterOp::After,
+            FilterOp::Equals,
+            FilterOp::NotEquals,
+        ] {
+            let clause = FilterClause {
+                field: FilterField::Timestamp,
+                op,
+                value: "0".into(),
+            };
+            assert!(apply_filter(result.entries.clone(), vec![clause])
+                .unwrap()
+                .is_empty());
+        }
+        let mut utc = result.entries[0].clone();
+        utc.timestamp = Some(0);
+        let clause = FilterClause {
+            field: FilterField::Timestamp,
+            op: FilterOp::Equals,
+            value: "0".into(),
+        };
+        assert_eq!(apply_filter(vec![utc], vec![clause]).unwrap(), vec![0]);
+    }
+
+    #[test]
     fn timestamp_filter_accepts_plain_iso_date() {
         let parsed = parse_filter_timestamp_millis("2026-04-01").expect("date should parse");
-        let naive = NaiveDate::from_ymd_opt(2026, 4, 1)
-            .expect("valid date")
-            .and_hms_opt(0, 0, 0)
-            .expect("valid time");
+        let naive = jiff::civil::date(2026, 4, 1).at(0, 0, 0, 0);
         let expected = naive_to_local_millis(naive).expect("local datetime should resolve");
 
         assert_eq!(parsed, expected);
@@ -245,19 +292,37 @@ mod tests {
     fn timestamp_filter_accepts_rfc3339_datetime() {
         let parsed =
             parse_filter_timestamp_millis("2026-04-01T12:30:00Z").expect("datetime should parse");
-        let expected = DateTime::parse_from_rfc3339("2026-04-01T12:30:00Z")
-            .expect("valid datetime")
-            .timestamp_millis();
+        let expected = 1_775_046_600_000;
 
         assert_eq!(parsed, expected);
     }
 
     #[test]
+    fn audit_review_local_timestamp_filter_carries_a_padded_leap_second() {
+        let regular = parse_filter_timestamp_millis("12/31/2016 23:59:59.100").unwrap();
+        let leap = parse_filter_timestamp_millis("12/31/2016 23:59: 60.100").unwrap();
+        assert_eq!(leap, regular + 1000);
+    }
+
+    #[test]
+    fn timestamp_filter_carries_leap_seconds_with_adjacent_meridiem() {
+        let regular = parse_filter_timestamp_millis("12/31/2016 11:59:59 PM").unwrap();
+        for value in [
+            "12/31/2016 11:59:60 PM",
+            "12/31/2016 11:59:60PM",
+            "12/31/2016 11:59:60pm",
+        ] {
+            assert_eq!(
+                parse_filter_timestamp_millis(value).unwrap(),
+                regular + 1000,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn timestamp_filter_accepts_whole_second_datetimes() {
-        let naive = NaiveDate::from_ymd_opt(2026, 4, 1)
-            .expect("valid date")
-            .and_hms_opt(12, 30, 0)
-            .expect("valid time");
+        let naive = jiff::civil::date(2026, 4, 1).at(12, 30, 0, 0);
         let expected = naive_to_local_millis(naive).expect("local datetime should resolve");
 
         for input in [
@@ -272,18 +337,24 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_filter_accepts_subnanosecond_local_input() {
+        let millis = parse_filter_timestamp_millis("04/01/2026 12:30:00.123").unwrap();
+        assert_eq!(
+            parse_filter_timestamp_millis("04/01/2026 12:30:00.12345678901").unwrap(),
+            millis
+        );
+    }
+
+    #[test]
     fn timestamp_filter_naive_input_is_local_time() {
         // A naive input should match an entry whose UTC millis correspond to
         // that wall-clock instant in the local timezone.
-        let naive = NaiveDate::from_ymd_opt(2026, 4, 1)
-            .expect("valid date")
-            .and_hms_opt(12, 30, 0)
-            .expect("valid time");
-        let local_millis = Local
-            .from_local_datetime(&naive)
-            .single()
+        let naive = jiff::civil::date(2026, 4, 1).at(12, 30, 0, 0);
+        let local_millis = TimeZone::system()
+            .to_ambiguous_timestamp(naive)
+            .unambiguous()
             .expect("local datetime should resolve unambiguously")
-            .timestamp_millis();
+            .as_millisecond();
 
         assert_eq!(
             parse_filter_timestamp_millis("2026-04-01 12:30:00").unwrap(),

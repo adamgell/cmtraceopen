@@ -467,9 +467,13 @@ fn display_timestamp(raw: &str) -> String {
 
 fn timestamp_millis(raw_timestamp: &str) -> Option<i64> {
     let canonical = canonical_timestamp(raw_timestamp);
-    chrono::NaiveDateTime::parse_from_str(&canonical, "%Y-%m-%d %H:%M:%S:%3f")
-        .ok()
-        .map(|dt| dt.and_utc().timestamp_millis())
+    let civil = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S:%3f", &canonical).ok()?;
+    let timestamp = jiff::tz::Offset::UTC.to_timestamp(civil).ok()?;
+    let leap_second = canonical
+        .split_once(' ')
+        .and_then(|(_, time)| time.rsplit_once(':'))
+        .is_some_and(|(clock, _)| crate::timestamp::clock_has_leap_second(clock));
+    Some(crate::timestamp::epoch_millis(timestamp) + i64::from(leap_second) * 1_000)
 }
 
 fn empty_log_entry(id: u64, line_number: u32, file_path: &str) -> LogEntry {
@@ -516,6 +520,7 @@ fn empty_log_entry(id: u64, line_number: u32, file_path: &str) -> LogEntry {
         dns_flags: None,
         dns_event_id: None,
         zone_name: None,
+        firewall: None,
         entry_kind: None,
         whatif: None,
         section_name: None,

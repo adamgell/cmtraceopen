@@ -29,9 +29,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           cache: npm
@@ -103,17 +104,18 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ steps.resolve_version.outputs.tag_name }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch --tags --force
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --tags --force
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $tagExists = git rev-parse --verify --quiet "refs/tags/$env:TAG_NAME"
           if (-not $tagExists) {
             git tag $env:TAG_NAME
-            git push origin $env:TAG_NAME
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin $env:TAG_NAME
           }
 
       - name: Ensure GitHub release exists
@@ -187,9 +189,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           cache: npm
@@ -203,14 +206,48 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      # ── Build full edition + NSIS installer ──
-      # Tauri patches the binary with bundle-type metadata during bundling,
-      # so the NSIS installer must be built in the same step as the binary.
-      - name: Build full edition (NSIS + standalone EXE)
+      # Compile without Azure credentials. Tauri bundle then patches the NSIS
+      # payload and invokes signCommand before packing it, also signing the
+      # uninstaller, plugins and outer installer through the existing provider.
+      - name: Compile full edition without bundling
+        run: npm run app:build:release -- --target ${{ matrix.rust_target }} --no-bundle
+
+      - name: Download pinned Artifact Signing package for bundler hook
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = Join-Path $env:RUNNER_TEMP 'cmtrace-artifact-signing-0.1.8.nupkg'
+          Invoke-WebRequest -Uri 'https://www.powershellgallery.com/api/v2/package/ArtifactSigning/0.1.8' -OutFile $package
+          if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne '3221344b8c627915d3870f23e80816f31a5d8c2bae1d7c0cdd6c9652f6c4e089') {
+            throw 'ArtifactSigning package SHA256 verification failed.'
+          }
+
+      - name: Bundle NSIS with signed application payload
+        timeout-minutes: 20
+        shell: pwsh
         env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          SIGNING_ENDPOINT: ${{ secrets.SIGNING_ENDPOINT }}
+          SIGNING_ACCOUNT_NAME: ${{ secrets.SIGNING_ACCOUNT_NAME }}
+          SIGNING_PROFILE_NAME: ${{ secrets.SIGNING_PROFILE_NAME }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run app:build:release -- --target ${{ matrix.rust_target }} --bundles nsis
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hook = Join-Path $PWD 'scripts/sign-tauri-windows.ps1'
+          $powerShell = (Get-Process -Id $PID).Path
+          if (-not [IO.Path]::IsPathFullyQualified($powerShell) -or -not (Test-Path -LiteralPath $powerShell -PathType Leaf)) {
+            throw 'Cannot resolve the current PowerShell executable.'
+          }
+          $configPath = Join-Path $env:RUNNER_TEMP 'tauri-nsis-signing.json'
+          @{ bundle = @{ windows = @{ signCommand = @{
+            cmd = $powerShell
+            args = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $hook, '%1')
+          } } } } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $configPath -Encoding utf8
+          node scripts/tauri.mjs bundle --target ${{ matrix.rust_target }} --bundles nsis --config $configPath
+          if ($LASTEXITCODE -ne 0) { throw 'Signed NSIS bundling failed.' }
 
       # Save the full binary before lite build overwrites it
       # (both builds produce cmtrace-open.exe in the same release dir)
@@ -288,6 +325,17 @@ jobs:
             -ReceiptPath "release-verification/exes.json" `
             -Target "${{ matrix.rust_target }}"
 
+      - name: Verify NSIS bundled application signature
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          NSIS_PATH: ${{ steps.stage_artifacts.outputs.nsis_path }}
+        run: |
+          . ./scripts/verify-nsis-payload.ps1
+          Write-NsisPayloadReceipt -InstallerPath $env:NSIS_PATH `
+            -ExtractionRoot "$env:RUNNER_TEMP/nsis-payload-${{ matrix.artifact_suffix }}" `
+            -ReceiptRoot "release-verification" -Target "${{ matrix.rust_target }}"
+
       - name: Attest signed EXEs
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -319,12 +367,6 @@ jobs:
         env:
           FULL_EXE_PATH: ${{ steps.stage_artifacts.outputs.full_exe_path }}
           LITE_EXE_PATH: ${{ steps.stage_artifacts.outputs.lite_exe_path }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          SIGNING_ENDPOINT: ${{ secrets.SIGNING_ENDPOINT }}
-          SIGNING_ACCOUNT_NAME: ${{ secrets.SIGNING_ACCOUNT_NAME }}
-          SIGNING_PROFILE_NAME: ${{ secrets.SIGNING_PROFILE_NAME }}
         run: |
           mpdev build src-tauri\installer\package.signed.json `
             --working-dir "${{ github.workspace }}" `
@@ -332,6 +374,20 @@ jobs:
               "$.version=$env:VERSION" `
               "$.outputFileName=CMTrace-Open_$($env:VERSION)_${{ matrix.artifact_suffix }}" `
               "$.platform=${{ matrix.artifact_suffix }}"
+
+      - name: Sign release MSI
+        uses: azure/trusted-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ secrets.SIGNING_PROFILE_NAME }}
+          files: ${{ github.workspace }}\release-artifacts\CMTrace-Open_${{ env.VERSION }}_${{ matrix.artifact_suffix }}.msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
 
       - name: Verify signed MSI
         id: verify_msi
@@ -387,15 +443,23 @@ jobs:
 
       - name: Upload Windows signature verification evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cmtrace-open-windows-signature-verification-${{ matrix.artifact_suffix }}-${{ env.VERSION }}
           path: release-verification/
           if-no-files-found: ignore
 
+      - name: Upload sanitized bundler hook diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cmtrace-open-windows-signing-hook-diagnostics-${{ matrix.artifact_suffix }}-${{ env.VERSION }}
+          path: ${{ runner.temp }}/cmtrace-signing-hooks/*.json
+          if-no-files-found: ignore
+
       # ── Upload artifacts ──
       - name: Upload signed workflow artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cmtrace-open-windows-signed-${{ matrix.artifact_suffix }}-${{ env.VERSION }}
           path: |
@@ -432,6 +496,7 @@ jobs:
       - prepare-windows-release
       - windows-signed-release
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     permissions:
       contents: write
     # Shared with cmtrace-release.yml so the two publishers for a tag run one

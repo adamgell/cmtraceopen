@@ -23,7 +23,7 @@ The crate is deliberately narrow, which is what makes it reusable:
 - **No platform lock-in.** No `windows`/`winreg` crates, no Tauri, no `rayon`. Windows *log formats* are parsed anywhere — you can analyze ConfigMgr logs on Linux or macOS.
 - **Compiles to `wasm32-unknown-unknown`** as well as native targets.
 
-Dependencies are limited to `serde`, `serde_json`, `regex`, `chrono`, `encoding_rs`, `log`, `thiserror`, and `base64`.
+Dependencies are limited to `serde`, `serde_json`, `regex`, `jiff`, `encoding_rs`, `log`, `thiserror`, `base64`, and `sha2`.
 
 ## Install
 
@@ -142,6 +142,20 @@ The crate also carries the pure-analysis layers the app builds on top of parsing
 ## Versioning
 
 `0.x` — the public API may change in minor releases while it settles. Pin an exact version if you need stability.
+
+### 0.4.0 API migration (unreleased)
+
+Pass `jiff::Timestamp` to APIs that take an evaluation clock. DsRegCmd evidence fields use `cmtraceopen_parser::timestamp::EvidenceTimestamp` to retain a recorded leap second. Call `.instant()` for the underlying Jiff timestamp. Jiff supports a narrower range of calendar years than Chrono.
+
+Windows Firewall support (#814) and DsRegCmd event-log linking (#870) add public Rust fields and enum variants. Downstream source changes may be required even though older JSON payloads remain readable:
+
+- `LogEntry` struct literals need `firewall: None` for other formats, or a `..Default::default()` update. Serialized entries omit absent firewall metadata; deserialization defaults a missing field to `None`.
+- `ParseResult` and `ParsedChunk` struct literals need `firewall_coverage: None` when no firewall coverage exists. Exhaustive destructuring must include the field or use `..`.
+- Exhaustive matches on `ParserKind` and `ParserImplementation` must handle `WindowsFirewall`. `LogFormat` has no new variant; use parser selection to distinguish Windows Firewall records.
+- A firewall wall-clock value without a confirmed UTC basis has no absolute `timestamp`. Preserve its display value and time-basis metadata instead of assigning the viewer's timezone.
+- `DsregcmdDiagnosticInsight` struct literals need `related_error_codes: Vec::new()`. The field lists the `0x` error codes a DsRegCmd rule matched on token boundaries in the fields it reads, and the analyzer uses it to link event-log entries to diagnostics. JSON without the field still deserializes to an empty list, and `DsregcmdAnalysisResult` now fills `correlation_links` on its event-log analysis, replacing any links the bundle carried. Exhaustive destructuring of the struct must include the field or use `..`.
+
+These source API changes require the parser version to advance to `0.4.0`. Crate publication remains a separate step.
 
 ## License
 

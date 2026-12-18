@@ -4,12 +4,82 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- Secure Boot elevation passes file paths as literal arguments and preserves PowerShell output and exit codes, including when a path contains spaces, apostrophes or brackets (#682).
+
+### Changed
+
+- **Find match contrast (#890)** now uses an outline so the severity text keeps its original background and contrast.
+
 ### Fixed
+
+- **Windows nightly builds** (#1024). Nightly builds now use the signing process shipped in 1.6.4 so the timestamp server check no longer blocks MSI packaging.
+- **Opening logs from Finder** (#1067, #1080). On macOS, CMTrace Open now receives local `.log` files from Finder at launch and forwards later requests to the running window.
+- **DNS logging restoration (#731)**: Disable restores the five diagnostic settings saved before CMTrace Open enabled logging, including settings that were already enabled. Recovery survives restart, remains available after opening logs, and refuses automatic changes when the saved state is invalid or the server configuration conflicts. Logging configured outside the app has no Disable action.
+
+## [1.6.4] - 2026-12-16
+
+### Fixed
+
+- **Windows installer signing** (#1024). Release builds now sign each MSI after packaging to avoid failures when the packaging tool checks the timestamp server.
+- **Jump to log line** (#1053). Opening a deployment error or following a link into a merged log now selects the line in the correct file, even when several files share that line number. A rollover in another file no longer cancels the jump.
+- **Log selection and filters** (#1053). Reopening a live Windows Firewall log restores file order. Rolling over a file clears selections that pointed to replaced rows. Returning to a cached filter restores its results without showing errors or late results from another file.
+- **Timestamps and event recovery** (#1044). Preserve leap seconds and long fractional timestamps in Intune logs, keep ESP elapsed-time checks accurate across leap seconds, and report gaps when recovering Windows event records.
+
+### Changed
+
+- **DsRegCmd** (#917). A source card and section links replace the Analysis and Event Logs tabs. The sidebar shows capture time for live sources, marks capped channel counts as lower bounds, and restores your place when you return from Event Logs.
+- **Rust timestamps** (#1044). Migrated from Chrono to Jiff. Parser consumers using typed timestamps should update their imports and constructors. See the [parser notes](crates/cmtraceopen-parser/README.md#versioning).
+- **Builds and packaging** (#1044, #1049). Updated UUID, frontend tools, download metrics dependencies and pinned GitHub Actions. Linux builds now refresh Expat and check the versioned `linuxdeploy` file used to build AppImages.
+
+### Security
+
+- Removed Chrono from the Rust lockfile by limiting Tauri’s `serde_with` dependency to its macros. Updated Tokio to 1.54.1 to fix a timer race (#1044).
+- Updated the EVTX reader, ZIP archive reader, bundled SQLite library, and dependencies for cookies, JSON, and URLs to address security advisories.
+- GitHub Actions checkouts no longer save credentials. Only steps that need authenticated Git access receive them (#1048).
+
+## [1.6.3] - 2026-10-20
+
+### Removed
+
+- **Hot Dog Stand theme**: Remove the theme. Anyone who had it selected opens in the Light theme.
+
+### Changed
+
+- **Desktop build compiler**: Raise the desktop Rust minimum from 1.88 to 1.89 for the maintained Linux D-Bus dependency. The parser crate remains at version 0.4.0 with its existing Rust 1.88 minimum. Supported desktop OS baselines are unchanged.
+
+- **Reference screenshots**: Remove outdated reference screenshots that showed identifying environment details, and replace the 0.3.0 workspace screenshot with a text caption.
+- **Parser source compatibility (#814)**: Advance `cmtraceopen-parser` to `0.4.0` for breaking source API changes from new Windows Firewall enum variants and public struct fields. Update affected exhaustive matches and struct literals; see the [migration notes](crates/cmtraceopen-parser/README.md#versioning).
+
+- **DsRegCmd diagnostics link to event-log entries (#870)**: Diagnostics from rules that fire on a specific `0x` code now carry `related_error_codes` (public field on `DsregcmdDiagnosticInsight`; struct literals need `related_error_codes: Vec::new()`), and the analyzer links event-log entries that cite those codes on token boundaries. Only codes that appear in the rule's fields on token boundaries are recorded; a rule firing on a substring hit records none. See the [migration notes](crates/cmtraceopen-parser/README.md#versioning).
+
+### Fixed
+
+- **Linux single-instance handoff**: Port an owned copy of the single-instance plugin to maintained zbus 6, preserving exclusive election, file handoff and name cleanup. An unavailable session bus retains startup without instance enforcement and reports a warning; a failed delivery to an existing primary reports an error instead of successful delivery. Windows and macOS implementations are unchanged.
+
+- **Archive and TLS dependencies**: Update ZIP to 9.0.4 and Rustls to 0.23.46, retain archive symlink/special-file rejection, and remove the updater's unused legacy ZIP extraction path without suppressing the new advisories.
+
+- **IME record framing**: Recover interrupted logical records during live tailing and identify retained unparsed fragments without adding public parser fields or variants.
+
+- **Diagnostics collection bounds**: Retain bounded captures and report source changes instead of implying a complete, unchanged capture.
+
+- **Release package verification**: Require Windows embedded application signing during installer bundling, retained macOS trust evidence and complete updater platform coverage before publication.
+
+- **Find accessibility**: Give the Find bar and its live result count named accessible regions so assistive technology can identify the controls and announce search results.
+
+- **Public Autopilot parser projection**: Mask short typed identities consistently in narrative while preserving generated redaction tokens. This addresses the parser-library projection contract; the desktop has no caller of this Autopilot leaf projection.
+
+- **Development tooling dependencies (#816, #817)**: Update `source-map-js` to `1.2.2` in the application and download-metrics lockfiles, addressing indexed source-map offset validation ([GHSA-68fv-2mgg-jv7q](https://github.com/advisories/GHSA-68fv-2mgg-jv7q)).
+
+- **DsRegCmd live event coverage (#918)**: Report incomplete channel reads and unparseable records as failed coverage with their details, while retaining parsed events and counts.
+
+- **Windows Firewall logs (#814)**: Recognize firewall records separately from IIS, preserve all fields and Local wall-clock timestamps, report skipped NUL padding and warn about lost events, and retain encoding and source identity through live tailing and timeline queries.
 
 - **DsRegCmd live capture reports evidence-write failures (#760)**: Connectivity, event-log, and scheduled-task evidence now report directory creation, serialization, and file-write errors instead of returning a successful capture with missing evidence.
 - **DsRegCmd short-identity exports (#646)**: Scrub classified identifiers from four bytes in exported narrative, including raw text that resembles a replacement token, while preserving tokens generated during that export. Tenant display names retain the six-byte floor.
 
-## [1.6.2]
+## [1.6.2] - 2026-10-05
 
 This release carries forward all product changes from the unpublished 1.6.1 draft: every commit from `v1.6.0` through `beeace2168fd9f6b00d654f5a892045a694d5e67` and the #786 product changes at `d0045359705a25ae1b7c1c903e857610f447b09e`. It also includes the exporter and Windows release-verification fixes below.
 
@@ -694,9 +764,11 @@ First stable release. Since v0.5.0, CMTrace Open has received a complete UX over
 - `font-kit` added for cross-platform system font enumeration.
 - picomatch bumped 4.0.3 → 4.0.4.
 
-## [0.6.0] - 2026-03-24
+## [0.6.0] - 2026-03-25
 
 ### Highlights
+
+This prerelease added an inline Find bar (Ctrl+F) with a match count, previous and next buttons, and case-sensitive search (#31). The desktop version was aligned to `0.6.0` for MSI packaging.
 
 Major UX overhaul and parser expansion. The log viewer now has dynamic columns derived from the detected parser, a severity icon column, resizable and reorderable columns, a collapsible sidebar, workspace dropdown, multi-file tabs, and a font family picker. Five new log parsers added. The Software Deployment workspace now analyzes folders for MSI/PSADT/Burn deployment outcomes.
 
@@ -743,13 +815,36 @@ Major UX overhaul and parser expansion. The log viewer now has dynamic columns d
 - Tab strip overflow dropdown now works (was clipped by `overflow: hidden`).
 - Sidebar routing for deployment and macOS workspaces (was falling through to DSRegCmd).
 
+## [0.6.0-pre1] - 2026-03-24
+
+- Previewed the workspace picker, dynamic columns, five new parsers, the Deployment workspace and system fonts. The 0.6.0 entry above covers these changes in detail. [Preview commits](https://github.com/adamgell/cmtraceopen/compare/v0.5.1...v0.6.0-pre1)
+
+## [0.5.1] - 2026-03-22
+
+- Added signing and notarization for macOS releases. Corrected the HTML entry filename so Vite could build the app. [Release commits](https://github.com/adamgell/cmtraceopen/compare/v0.5.0...v0.5.1)
+
+## [0.5.0] - 2026-03-21
+
+- Added macOS Diagnostics with five tabs, including installed packages, simplified Intune unified logs and configuration profiles that can be read without root access.
+- Added eight themes, a toolbar theme picker, a splash screen and the campfire icon. [Release commits](https://github.com/adamgell/cmtraceopen/compare/v0.4.0...v0.5.0)
+
+## [0.4.0] - 2026-03-16
+
+- Expanded DSRegCmd with join diagnostics, registry evidence, endpoint connectivity tests and events from five Windows channels (#15, #16).
+- Extended text sizing across workspaces and fixed the accessible color palette resetting after a restart (#11). [Release notes](https://github.com/adamgell/cmtraceopen/releases/tag/v0.4.0)
+
+## [0.3.1] - 2026-03-14
+
+- Added separate text sizes for the log list and details pane, menu and keyboard controls for adjusting text, and a choice of severity colors.
+- Fixed a Linux build check by limiting a Windows import to Windows builds (#10). [Prerelease notes](https://github.com/adamgell/cmtraceopen/releases/tag/0.3.1)
+
 ## [0.3.0] - 2026-03-13
 
 ### Highlights
 
 CMTrace Open 0.3.0 expands the app from a log viewer with Intune diagnostics into a broader troubleshooting tool for Windows management and identity issues. This release adds a dedicated DSRegCmd troubleshooting workspace, supports startup file handling through Windows file association flows, and prepares signed Windows release artifacts for easier distribution in managed environments.
 
-![main workspace of the dsregcmd space](references/dsregcmd1.png)
+The DSRegCmd workspace main view.
 
 ### Added
 
@@ -781,3 +876,9 @@ CMTrace Open 0.3.0 expands the app from a log viewer with Intune diagnostics int
 - Existing log-viewing and Intune analysis workflows remain intact.
 - Windows users opening `.log` or `.lo_` files through Explorer can now route those files directly into CMTrace Open after association is enabled.
 - DSRegCmd troubleshooting is most effective when using live capture or a complete evidence bundle that includes registry artifacts.
+
+## [0.2.0] - 2026-03-12
+
+- The [initial beta](https://github.com/adamgell/cmtraceopen/tree/v0.2.0) detected CCM, simple and plain-text logs and supported live tailing, search, filtering, highlighting and error lookup.
+- Intune Management Extension analysis showed an event timeline, a summary dashboard and download statistics.
+- Signed Windows executables and MSI installers were available for x64 and ARM64.

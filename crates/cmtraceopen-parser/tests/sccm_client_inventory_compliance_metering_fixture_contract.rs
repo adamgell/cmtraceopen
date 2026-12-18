@@ -1073,9 +1073,8 @@ fn evidence_record_texts(
             .map_err(|error| format!("{artifact_id} evidence is readable: {error}"))?;
         let additive_artifact = additive_artifact(artifact)?;
         let captured_utc = required_string(artifact, "capturedUtc", artifact_id)?;
-        let captured_utc_millis = chrono::DateTime::parse_from_rfc3339(captured_utc)
-            .map_err(|error| format!("{artifact_id} capturedUtc is invalid: {error}"))?
-            .timestamp_millis();
+        let captured_utc_millis = cmtraceopen_parser::timestamp::rfc3339_millis(captured_utc)
+            .map_err(|error| format!("{artifact_id} capturedUtc is invalid: {error}"))?;
         let lines = contents.lines().collect::<Vec<_>>();
         let start = evidence_ref["startLine"]
             .as_u64()
@@ -1274,13 +1273,10 @@ fn validate_contract(
             &format!("{artifact_id} rotation"),
         )?;
         let captured_utc = required_string(artifact, "capturedUtc", artifact_id)?;
-        let parsed_captured_utc = chrono::DateTime::parse_from_rfc3339(captured_utc)
-            .map_err(|error| format!("{artifact_id} capturedUtc is invalid: {error}"))?;
         let canonical_captured_utc =
-            parsed_captured_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        if parsed_captured_utc.offset().local_minus_utc() != 0
-            || canonical_captured_utc != captured_utc
-        {
+            cmtraceopen_parser::timestamp::rfc3339_utc_string(captured_utc)
+                .map_err(|error| format!("{artifact_id} capturedUtc is invalid: {error}"))?;
+        if canonical_captured_utc != captured_utc || captured_utc.contains('.') {
             return Err(format!(
                 "{artifact_id} capturedUtc is not canonical UTC provenance"
             ));

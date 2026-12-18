@@ -13,8 +13,6 @@
 //! the viewer entry carries the four things it does have columns for:
 //! timestamp, severity, component, and message.
 
-use chrono::DateTime;
-
 use super::framing::{frame_records, join_lines, FramedRecord, FramedRecordKind};
 use super::grammar::CompanyPortalRecordFields;
 use super::models::CompanyPortalSeverityLevel;
@@ -97,12 +95,11 @@ fn parsed_entry(
             .unwrap_or_else(|| fields.category.clone()),
     );
 
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(&fields.timestamp.raw_text) {
-        entry.timestamp = Some(parsed.timestamp_millis());
-        let utc = parsed.naive_utc();
-        // Millisecond display precision matches every other parser's column;
-        // the full 100 ns tick is kept in the evidence document.
-        entry.timestamp_display = Some(utc.format("%Y-%m-%d %H:%M:%S%.3f").to_string());
+    if let Ok(epoch) = crate::timestamp::rfc3339_millis(&fields.timestamp.raw_text) {
+        entry.timestamp = Some(epoch);
+        // The grammar requires a UTC .NET round-trip timestamp with seven fractional digits.
+        // Keep the source seconds (including :60) and display the first three fractional digits.
+        entry.timestamp_display = Some(fields.timestamp.raw_text[..23].replace('T', " "));
         // Field 1 always carries a trailing `Z`.
         entry.timezone_offset = Some(0);
     }
@@ -161,6 +158,7 @@ fn empty_entry(
         dns_flags: None,
         dns_event_id: None,
         zone_name: None,
+        firewall: None,
         entry_kind: None,
         whatif: None,
         section_name: None,
@@ -247,9 +245,9 @@ mod tests {
         assert_eq!(
             entries[0].timestamp,
             Some(
-                DateTime::parse_from_rfc3339("2024-11-15T16:50:07.2850341Z")
+                crate::timestamp::parse_rfc3339("2024-11-15T16:50:07.2850341Z")
                     .unwrap()
-                    .timestamp_millis()
+                    .as_millisecond()
             )
         );
     }

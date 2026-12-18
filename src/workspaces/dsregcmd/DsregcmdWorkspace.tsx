@@ -1,16 +1,23 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { Button, Textarea, tokens } from "@fluentui/react-components";
+import { ArrowLeft16Regular } from "@fluentui/react-icons";
 import { LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { useDsregcmdStore } from "./dsregcmd-store";
+import {
+  dsregcmdSectionDomId,
+  useDsregcmdStore,
+  type DsregcmdSectionId,
+} from "./dsregcmd-store";
+import { useDsregcmdDerived } from "./use-dsregcmd-derived";
 import { DsregcmdEventLogSurface } from "./DsregcmdEventLogSurface";
-import { useAppActions } from "../../hooks/use-app-actions";
 import { redactDsregcmdStatusText, writeTextOutputFile } from "../../lib/commands";
 import {
   formatBool,
@@ -18,16 +25,12 @@ import {
   formatHourDuration,
   formatPhaseLabel,
   formatValue,
-  getDisplayConfidenceAssessment,
-  getDisplayPhaseAssessment,
-  getFactGroups,
   getMdmVisibilityLabel,
   getNgcCaption,
   getNgcReadinessValue,
   getSummaryText,
   getPolicyDisplayValue,
   buildTimelineItems,
-  computeDisplayedPrtAgeHours,
   qualifyByCaptureConfidence,
   toneForCaptureConfidence,
   toneForJoinType,
@@ -43,7 +46,6 @@ import {
   SectionFrame,
   EmptyWorkspace,
   FlowBox,
-  TabButton,
 } from "./PolicyEvidencePane";
 
 export function DsregcmdWorkspace() {
@@ -52,68 +54,30 @@ export function DsregcmdWorkspace() {
   const sourceContext = useDsregcmdStore((s) => s.sourceContext);
   const analysisState = useDsregcmdStore((s) => s.analysisState);
   const isAnalyzing = useDsregcmdStore((s) => s.isAnalyzing);
-  const {
-    openSourceFileDialog,
-    openSourceFolderDialog,
-    pasteDsregcmdSource,
-    captureDsregcmdSource,
-  } = useAppActions();
   const [exportStatus, setExportStatus] = useState<{
     tone: "success" | "error";
     message: string;
   } | null>(null);
   const [showRawInput, setShowRawInput] = useState(false);
-  const [showNotReported, setShowNotReported] = useState(false);
+  const showNotReported = useDsregcmdStore((s) => s.showNotReported);
+  const setShowNotReported = useDsregcmdStore((s) => s.setShowNotReported);
   const activeTab = useDsregcmdStore((s) => s.activeTab);
   const setActiveTab = useDsregcmdStore((s) => s.setActiveTab);
-
-  const eventLogEntryCount = result?.eventLogAnalysis?.totalEntryCount ?? 0;
+  const setActiveSection = useDsregcmdStore((s) => s.setActiveSection);
+  const pendingScrollSection = useDsregcmdStore((s) => s.pendingScrollSection);
+  const clearPendingScroll = useDsregcmdStore((s) => s.clearPendingScroll);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  // Where the analysis view was scrolled, kept across the unmount that happens
+  // while the event-log view shows so "Back to analysis" can return there.
+  const analysisScrollTopRef = useRef(0);
 
   const diagnostics = result?.diagnostics ?? [];
-  const errorCount = diagnostics.filter(
-    (item) => item.severity === "Error",
-  ).length;
-  const warningCount = diagnostics.filter(
-    (item) => item.severity === "Warning",
-  ).length;
+  const {
+    displayPhase,
+    displayConfidence,
+    factGroups,
+  } = useDsregcmdDerived();
 
-  const displayedPrtAgeHours = useMemo(
-    () => computeDisplayedPrtAgeHours(result, sourceContext),
-    [result, sourceContext],
-  );
-
-  const displayPhase = useMemo(
-    () =>
-      result
-        ? getDisplayPhaseAssessment(result, errorCount, warningCount)
-        : null,
-    [errorCount, result, warningCount],
-  );
-  const displayConfidence = useMemo(
-    () =>
-      result ? getDisplayConfidenceAssessment(result, sourceContext) : null,
-    [result, sourceContext],
-  );
-
-  const factGroups = useMemo(
-    () =>
-      result && displayPhase && displayConfidence
-        ? getFactGroups(
-            result,
-            displayedPrtAgeHours,
-            displayPhase,
-            displayConfidence,
-            sourceContext,
-          )
-        : [],
-    [
-      displayConfidence,
-      displayPhase,
-      displayedPrtAgeHours,
-      result,
-      sourceContext,
-    ],
-  );
   const summaryText = useMemo(
     () =>
       result && displayPhase && displayConfidence
@@ -144,6 +108,105 @@ export function DsregcmdWorkspace() {
       window.clearTimeout(timer);
     };
   }, [exportStatus]);
+
+  const hasResult = result !== null;
+  const showEventLogs = activeTab === "event-logs" && !!result?.eventLogAnalysis;
+
+  // Scroll-spy: the current nav item follows the first section whose top sits
+  // in the upper band of the scroll container.
+  useEffect(() => {
+    if (!hasResult || showEventLogs) {
+      return undefined;
+    }
+    const container = scrollContainerRef.current;
+    if (!container) {
+      return undefined;
+    }
+
+    const elements = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-dsregcmd-section]"),
+    );
+    const sectionOf = (element: Element) =>
+      element.getAttribute("data-dsregcmd-section") as DsregcmdSectionId;
+    const visible = new Set<Element>();
+
+    // The last section can be too short to reach the upper band, so the end of
+    // the scroll range selects it. Both the observer and the scroll handler
+    // apply this rule so neither can overwrite the other's choice.
+    const last = elements[elements.length - 1];
+    const isAtEndOfRange = () =>
+      container.scrollTop > 0 &&
+      container.scrollTop + container.clientHeight >= container.scrollHeight - 2;
+
+    // The observer only drives the active section; the scroll listener below
+    // saves the offset and works without it.
+    const observer =
+      typeof IntersectionObserver === "undefined"
+        ? null
+        : new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            visible.add(entry.target);
+          } else {
+            visible.delete(entry.target);
+          }
+        }
+        if (last && isAtEndOfRange()) {
+          setActiveSection(sectionOf(last));
+          return;
+        }
+        const first = elements.find((element) => visible.has(element));
+        if (first) {
+          setActiveSection(sectionOf(first));
+        }
+      },
+      { root: container, rootMargin: "0px 0px -70% 0px", threshold: 0 },
+    );
+    elements.forEach((element) => observer?.observe(element));
+
+    const handleScroll = () => {
+      analysisScrollTopRef.current = container.scrollTop;
+      if (last && isAtEndOfRange()) {
+        setActiveSection(sectionOf(last));
+      }
+    };
+    container.addEventListener("scroll", handleScroll, { passive: true });
+
+    return () => {
+      observer?.disconnect();
+      container.removeEventListener("scroll", handleScroll);
+    };
+  }, [hasResult, setActiveSection, showEventLogs]);
+
+  // A new result starts at the top.
+  useEffect(() => {
+    analysisScrollTopRef.current = 0;
+  }, [result]);
+
+  // Returning from the event-log view remounts the scroll container at the top;
+  // put it back where the user left it.
+  useLayoutEffect(() => {
+    if (!hasResult || showEventLogs) {
+      return;
+    }
+    const container = scrollContainerRef.current;
+    if (container && analysisScrollTopRef.current > 0) {
+      container.scrollTop = analysisScrollTopRef.current;
+    }
+  }, [hasResult, showEventLogs]);
+
+  // A nav click may arrive while the event-log view is showing, when the target
+  // section is not mounted yet; scroll once the analysis view has rendered.
+  useEffect(() => {
+    if (!pendingScrollSection || !hasResult || showEventLogs) {
+      return;
+    }
+    document
+      .getElementById(dsregcmdSectionDomId(pendingScrollSection))
+      ?.scrollIntoView?.({ block: "start" });
+    clearPendingScroll();
+  }, [clearPendingScroll, hasResult, pendingScrollSection, showEventLogs]);
 
   const setExportSuccess = useCallback((message: string) => {
     setExportStatus({ tone: "success", message });
@@ -275,71 +338,10 @@ export function DsregcmdWorkspace() {
 
   if (!result) {
     return (
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          height: "100%",
-          backgroundColor: tokens.colorNeutralBackground2,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "10px",
-            padding: "8px 12px",
-            backgroundColor: tokens.colorNeutralBackground3,
-            borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
-          }}
-        >
-          <div>
-            <div
-              style={{ fontSize: "14px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}
-            >
-              dsregcmd Workspace
-            </div>
-            <div
-              style={{ marginTop: "4px", fontSize: "12px", color: tokens.colorNeutralForeground3 }}
-            >
-              Capture a live snapshot, paste clipboard text, open a text file,
-              or select an evidence bundle folder.
-            </div>
-          </div>
-          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-            <Button
-              appearance="primary"
-              onClick={() => void captureDsregcmdSource()}
-            >
-              Capture
-            </Button>
-            <Button
-              appearance="secondary"
-              onClick={() => void pasteDsregcmdSource()}
-            >
-              Paste
-            </Button>
-            <Button
-              appearance="secondary"
-              onClick={() => void openSourceFileDialog()}
-            >
-              Open text file...
-            </Button>
-            <Button
-              appearance="secondary"
-              onClick={() => void openSourceFolderDialog()}
-            >
-              Open evidence folder...
-            </Button>
-          </div>
-        </div>
-
-        <EmptyWorkspace
-          title="No dsregcmd source loaded"
-          body="Use the workspace actions above to analyze dsregcmd /status output. Open a bundle root, its evidence folder, or its command-output folder, or run a live capture that stages dsregcmd and registry evidence together."
-        />
-      </div>
+      <EmptyWorkspace
+        title="No dsregcmd source loaded"
+        body="Use the toolbar actions to analyze dsregcmd /status output. Open a bundle root, its evidence folder, or its command-output folder, or run a live capture that stages dsregcmd and registry evidence together."
+      />
     );
   }
 
@@ -366,100 +368,34 @@ export function DsregcmdWorkspace() {
         backgroundColor: tokens.colorNeutralBackground2,
       }}
     >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: "10px",
-          padding: "8px 12px",
-          backgroundColor: tokens.colorNeutralBackground3,
-          borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
-          flexWrap: "wrap",
-        }}
-      >
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: "14px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}>
-            dsregcmd Workspace
-          </div>
+      {showEventLogs && result.eventLogAnalysis ? (
+        <div
+          key="event-logs"
+          style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}
+        >
           <div
             style={{
-              marginTop: "4px",
-              fontSize: "12px",
-              color: tokens.colorNeutralForeground3,
-              lineHeight: 1.4,
+              padding: "4px 12px",
+              flexShrink: 0,
+              borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
+              backgroundColor: tokens.colorNeutralBackground3,
             }}
           >
-            {sourceContext.displayLabel}
-            {sourceContext.resolvedPath && ` • ${sourceContext.resolvedPath}`}
-            {sourceContext.evidenceFilePath &&
-            sourceContext.evidenceFilePath !== sourceContext.resolvedPath
-              ? ` • evidence ${sourceContext.evidenceFilePath}`
-              : ""}
+            <Button
+              appearance="subtle"
+              size="small"
+              icon={<ArrowLeft16Regular />}
+              onClick={() => setActiveTab("analysis")}
+            >
+              Back to analysis
+            </Button>
           </div>
-        </div>
-        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-          <Button
-            appearance="primary"
-            onClick={() => void captureDsregcmdSource()}
-            disabled={isAnalyzing}
-          >
-            Capture
-          </Button>
-          <Button
-            appearance="secondary"
-            onClick={() => void pasteDsregcmdSource()}
-            disabled={isAnalyzing}
-          >
-            Paste
-          </Button>
-          <Button
-            appearance="secondary"
-            onClick={() => void openSourceFileDialog()}
-            disabled={isAnalyzing}
-          >
-            Open Text File
-          </Button>
-          <Button
-            appearance="secondary"
-            onClick={() => void openSourceFolderDialog()}
-            disabled={isAnalyzing}
-          >
-            Open Evidence Folder
-          </Button>
-        </div>
-      </div>
-
-      {/* Tab strip */}
-      <div
-        style={{
-          display: "flex",
-          gap: 2,
-          padding: "0 12px",
-          borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
-          background: tokens.colorNeutralBackground3,
-          flexShrink: 0,
-        }}
-      >
-        <TabButton
-          label="Analysis"
-          isActive={activeTab === "analysis"}
-          onClick={() => setActiveTab("analysis")}
-        />
-        <TabButton
-          label="Event Logs"
-          count={eventLogEntryCount}
-          isActive={activeTab === "event-logs"}
-          onClick={() => setActiveTab("event-logs")}
-        />
-      </div>
-
-      {activeTab === "event-logs" && result.eventLogAnalysis ? (
-        <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
           <DsregcmdEventLogSurface eventLogAnalysis={result.eventLogAnalysis} />
         </div>
       ) : (
       <div
+        key="analysis"
+        ref={scrollContainerRef}
         style={{
           flex: 1,
           overflow: "auto",
@@ -469,6 +405,11 @@ export function DsregcmdWorkspace() {
           gap: "16px",
         }}
       >
+        <div
+          id={dsregcmdSectionDomId("overview")}
+          data-dsregcmd-section="overview"
+          style={{ display: "flex", flexDirection: "column", gap: "16px", flexShrink: 0 }}
+        >
         <div
           style={{
             display: "grid",
@@ -656,7 +597,9 @@ export function DsregcmdWorkspace() {
             </div>
           </div>
         </SectionFrame>
+        </div>
 
+        <div id={dsregcmdSectionDomId("findings")} data-dsregcmd-section="findings">
         <SectionFrame
           title="Issues Overview"
           caption="Ordered diagnostic findings with evidence, recommended checks, and suggested fixes."
@@ -679,7 +622,9 @@ export function DsregcmdWorkspace() {
             </div>
           )}
         </SectionFrame>
+        </div>
 
+        <div id={dsregcmdSectionDomId("facts")} data-dsregcmd-section="facts">
         <SectionFrame
           title="Facts by Group"
           caption="Backend-extracted facts organized for quick review rather than raw line order."
@@ -693,7 +638,7 @@ export function DsregcmdWorkspace() {
           >
             <Button
               appearance={showNotReported ? "primary" : "secondary"}
-              onClick={() => setShowNotReported((value) => !value)}
+              onClick={() => setShowNotReported(!showNotReported)}
             >
               {showNotReported
                 ? "Hide not reported fields"
@@ -716,7 +661,9 @@ export function DsregcmdWorkspace() {
             ))}
           </div>
         </SectionFrame>
+        </div>
 
+        <div id={dsregcmdSectionDomId("timeline")} data-dsregcmd-section="timeline">
         <SectionFrame
           title="Timeline"
           caption="Important timestamps surfaced from PRT, certificate, and diagnostics fields."
@@ -807,7 +754,9 @@ export function DsregcmdWorkspace() {
             </div>
           )}
         </SectionFrame>
+        </div>
 
+        <div id={dsregcmdSectionDomId("flows")} data-dsregcmd-section="flows">
         <SectionFrame
           title="Flows"
           caption="Pragmatic first-pass flow boxes for registration, management, and token health."
@@ -877,6 +826,7 @@ export function DsregcmdWorkspace() {
             />
           </div>
         </SectionFrame>
+        </div>
 
         <SectionFrame
           title="Explainer"
@@ -968,6 +918,7 @@ export function DsregcmdWorkspace() {
           </div>
         </SectionFrame>
 
+        <div id={dsregcmdSectionDomId("export")} data-dsregcmd-section="export">
         <SectionFrame
           title="Export"
           caption="No-dependency export controls for handing off or attaching analysis output."
@@ -1039,6 +990,7 @@ export function DsregcmdWorkspace() {
             />
           )}
         </SectionFrame>
+        </div>
       </div>
       )}
     </div>
