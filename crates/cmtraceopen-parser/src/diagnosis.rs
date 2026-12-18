@@ -2062,6 +2062,29 @@ fn redact_evidence(reference: &mut EvidenceRef, machines: &BTreeMap<String, Stri
 /// preserving equality across exports (ADR-004 revision 1, ruling 4).
 pub const REDACTED_REMOTE_HOST: &str = "[redacted]";
 
+/// Byte range of a Windows refusal code in a native remote coverage message.
+/// This preserves numeric evidence during masking. The caller supplies the coverage kind.
+pub fn remote_refusal_code_range(reason: &str) -> Option<std::ops::Range<usize>> {
+    const QUERY: &str = "the Event Log service refused the channel query (Windows error ";
+    if let Some(status) = reason.strip_prefix(QUERY) {
+        let code = match status {
+            "5: Access is denied)" => "5",
+            "1314: A required privilege is not held by the client)" => "1314",
+            _ => return None,
+        };
+        return Some(QUERY.len()..QUERY.len() + code.len());
+    }
+    // Tail startup, enumeration and interrupted reads can wrap the native error.
+    let body = reason.strip_suffix(')')?;
+    let body = body.strip_suffix(')').unwrap_or(body);
+    let (_, detail) = body.rsplit_once(": access denied (")?;
+    let code = match detail.rsplit_once(", error ") {
+        Some((_, code)) => code,
+        None => detail.strip_prefix("error ")?,
+    };
+    matches!(code, "5" | "1314").then(|| body.len() - code.len()..body.len())
+}
+
 /// Masks the normalized remote route without interpreting file paths as hosts.
 pub fn redacted_remote_source_label(source: &str) -> Option<String> {
     let machine = source.strip_prefix("Remote: ")?;
@@ -2124,7 +2147,20 @@ fn collect_machines_from_finding(
 fn redact_coverage_gap(gap: &mut CoverageGap, machines: &BTreeMap<String, String>) {
     gap.id = redact_identifier(&gap.id, machines);
     gap.source = redact_identifier(&gap.source, machines);
-    gap.detail = redact_identifier(&gap.detail, machines);
+    let remote = gap
+        .source
+        .strip_prefix(REDACTED_REMOTE_HOST)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'));
+    let code = remote_refusal_code_range(&gap.detail)
+        .filter(|slot| remote && machines.contains_key(&gap.detail[slot.clone()]));
+    gap.detail = if let Some(slot) = code {
+        let mut text = redact_identifier(&gap.detail[..slot.start], machines);
+        text.push_str(&gap.detail[slot.clone()]);
+        text.push_str(&redact_identifier(&gap.detail[slot.end..], machines));
+        text
+    } else {
+        redact_identifier(&gap.detail, machines)
+    };
     for evidence in &mut gap.evidence {
         redact_evidence(evidence, machines);
     }
@@ -2133,7 +2169,8 @@ fn redact_coverage_gap(gap: &mut CoverageGap, machines: &BTreeMap<String, String
 fn redact_finding(finding: &mut DiagnosisFinding, machines: &BTreeMap<String, String>) {
     finding.finding_id = redact_identifier(&finding.finding_id, machines);
     finding.title = redact_identifier(&finding.title, machines);
-    finding.summary = redact_identifier(&finding.summary, machines);
+    let mirrors_gap = finding.class == FindingClass::CoverageGap
+        && matches!(finding.coverage_gaps.as_slice(), [gap] if finding.summary == gap.detail);
     finding.recommended_checks = finding
         .recommended_checks
         .iter()
@@ -2144,6 +2181,11 @@ fn redact_finding(finding: &mut DiagnosisFinding, machines: &BTreeMap<String, St
     }
     for gap in &mut finding.coverage_gaps {
         redact_coverage_gap(gap, machines);
+    }
+    if mirrors_gap {
+        finding.summary.clone_from(&finding.coverage_gaps[0].detail);
+    } else {
+        finding.summary = redact_identifier(&finding.summary, machines);
     }
 }
 

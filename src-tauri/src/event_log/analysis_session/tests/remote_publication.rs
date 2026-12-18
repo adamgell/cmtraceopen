@@ -137,6 +137,60 @@ fn remote_numeric_alias_preserves_windows_refusal_codes() {
 }
 
 #[test]
+fn wrapped_remote_codes_survive_event_projection_without_exposing_numeric_aliases() {
+    use EvtxCoverageGapKind::{AccessDenied, Record};
+
+    let mut failures = Vec::new();
+    for (machine, channel, kind, reason, expected) in [
+        ("5", "/Security", AccessDenied,
+            "the Event Log service refused the channel query (Windows error 5: Access is denied)",
+            "the Event Log service refused the channel query (Windows error 5: Access is denied)"),
+        ("5", "/Security", AccessDenied,
+            "live tail unavailable (cannot open remote session to 5: access denied (Access is denied., error 5))",
+            "live tail unavailable (cannot open remote session to [redacted]: access denied (Access is denied., error 5))"),
+        ("1314", "", AccessDenied,
+            "remote source access denied (EvtOpenChannelEnum: access denied (error 1314))",
+            "remote source access denied (EvtOpenChannelEnum: access denied (error 1314))"),
+        ("5", "/Security", Record,
+            "query status could not be inspected after EvtQuery; channel completeness is unknown (EvtGetQueryInfo(EvtQueryStatuses): access denied (Access is denied., error 5))",
+            "query status could not be inspected after EvtQuery; channel completeness is unknown (EvtGetQueryInfo(EvtQueryStatuses): access denied (Access is denied., error 5))"),
+        ("5", "/Security", AccessDenied,
+            "private-marker on 5, error 5)",
+            "private-marker on [redacted], error [redacted])"),
+        ("15007", "", AccessDenied,
+            "remote source access denied (EvtOpenChannelEnum: access denied (error 15007))",
+            "remote source access denied (EvtOpenChannelEnum: access denied (error [redacted]))"),
+    ] {
+        for with_event in [false, true] {
+            let mut event = mdm_success_record(1);
+            event.computer = machine.into();
+            let session = finalized_session(if with_event { vec![event] } else { Vec::new() });
+            let mut gap = EvtxCoverageGap::new(format!("{machine}{channel}"), kind, reason);
+            gap.remote_machine = Some(machine.into());
+            validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+            let summary = session.diagnosis_snapshot().unwrap().summarize(vec![gap]);
+            let source = format!("[redacted]{channel}");
+            let state = if kind == Record {
+                CoverageState::ParseFailed
+            } else {
+                CoverageState::AccessDenied
+            };
+            let published = summary.coverage_gaps.iter().find(|gap| gap.source == source);
+            if !published.is_some_and(|gap| {
+                gap.state == state && gap.detail == expected && summary.findings.iter().any(|finding| {
+                    finding.summary == expected && finding.coverage_gaps.iter().any(|nested| {
+                        nested.id == gap.id && nested.detail == expected
+                    })
+                })
+            }) {
+                failures.push((reason, with_event, published.map(|gap| gap.detail.clone())));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
 fn numeric_host_cannot_hide_missing_receipt_coordinates() {
     let mut event = mdm_success_record(1);
     event.computer = "18".into();

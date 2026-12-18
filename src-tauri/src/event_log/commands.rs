@@ -1469,9 +1469,7 @@ fn redact_remote_coverage_reason(reason: String, machine: &str, token: &str) -> 
     let matching_reason = reason.to_ascii_lowercase();
     // Windows can omit the DNS root dot when reporting a remote endpoint.
     let machine = super::live::remote_host_key(machine).to_ascii_lowercase();
-    let refusal_code = machine.parse::<u32>().is_ok_and(|code| {
-        super::query_failure::is_access_refusal(code) && code.to_string() == machine
-    });
+    let refusal_code = cmtraceopen_parser::diagnosis::remote_refusal_code_range(&reason);
     let mut redacted = String::new();
     let mut copied_until = 0;
     for (start, matched) in matching_reason.match_indices(machine.as_str()) {
@@ -1490,19 +1488,9 @@ fn redact_remote_coverage_reason(reason: String, machine: &str, token: &str) -> 
         if follows_name || precedes_name {
             continue;
         }
-        // Numeric aliases can coincide with a Win32 code. Keep only the code
-        // position in the native query and session refusal messages.
-        if refusal_code {
-            let before = &reason[..start];
-            let query_code = before
-                == "the Event Log service refused the channel query (Windows error "
-                && tail.starts_with(": ");
-            let remote_code = tail == ")"
-                && (before.ends_with(": access denied (error ")
-                    || (before.ends_with(", error ") && before.contains(": access denied (")));
-            if query_code || remote_code {
-                continue;
-            }
+        // A numeric host may match the refusal code as well as the endpoint.
+        if refusal_code == Some(start..end) {
+            continue;
         }
         redacted.push_str(&reason[copied_until..start]);
         redacted.push_str(token);
