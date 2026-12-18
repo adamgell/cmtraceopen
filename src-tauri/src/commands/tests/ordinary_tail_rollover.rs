@@ -28,6 +28,16 @@ impl WatchedSource {
     }
 
     fn start_at(path: &Path, epoch: u64, byte_offset: u64, seed: Option<FileIdentity>) -> Self {
+        Self::start_selected(path, epoch, byte_offset, seed, ResolvedParser::plain_text())
+    }
+
+    fn start_selected(
+        path: &Path,
+        epoch: u64,
+        byte_offset: u64,
+        seed: Option<FileIdentity>,
+        parser_selection: ResolvedParser,
+    ) -> Self {
         let (send, events) = mpsc::channel();
         let event_path = path.to_str().unwrap().to_owned();
         let session = start_tail_session(
@@ -38,7 +48,7 @@ impl WatchedSource {
                 ),
                 replay_from_start: false,
                 byte_offset,
-                parser_selection: ResolvedParser::plain_text(),
+                parser_selection,
                 next_id: 0,
                 next_line: 1,
                 initial_logical_record: None,
@@ -127,6 +137,93 @@ fn ordinary_watcher_reports_invalid_utf8_after_deleted_suffix() {
 #[test]
 fn ordinary_watcher_flushes_deleted_source_on_shutdown_before_resume() {
     check_paused_deletion(true, &[]);
+}
+
+#[test]
+fn ordinary_watcher_counts_a_deleted_split_scalar_once_on_shutdown() {
+    check_paused_deletion(true, &[0xe2, 0x82]);
+}
+
+#[test]
+fn ordinary_watcher_reads_company_portal_continuations_before_debounce() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("Log_1.log");
+    let header = concat!(
+        "2024-11-15T16:50:07.2850341Z  INFO  Event  None  0  ",
+        "1487dc30-3bb0-46bf-98ee-76771bd9953e  12-0-0  [Sync] "
+    );
+    fs::write(&active, format!("{header}first\n{header}second\n")).unwrap();
+    let watch = WatchedSource::start_selected(
+        &active,
+        1,
+        0,
+        Some(identity(&active)),
+        ResolvedParser::company_portal(),
+    );
+    watch.event(|event| {
+        event["entries"][0]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("first"))
+    });
+    let mut writer = fs::OpenOptions::new().append(true).open(&active).unwrap();
+    writeln!(
+        writer,
+        "System.Net.Http.HttpRequestException: response status 403\n{header}third"
+    )
+    .unwrap();
+    drop(writer);
+    let batch = watch.events.recv_timeout(Duration::from_secs(5)).unwrap();
+    let message = batch.payload["entries"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("second") && message.contains("403"),
+        "{message}"
+    );
+}
+
+#[test]
+fn ordinary_watcher_discards_deleted_unverified_inventory_remainder() {
+    use cmtraceopen_parser::intune::device::windows::inventory::DeviceInventoryLogDialect;
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::DeleteFileW;
+
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("InventoryAdaptor.log");
+    let header = "[Thu Jul 30 13:05:02 2026][8604] - Oversized partial action.";
+    fs::write(&active, format!("{header}\n{}", "x".repeat(1024 * 1024))).unwrap();
+    let watch = WatchedSource::start_selected(
+        &active,
+        1,
+        0,
+        Some(identity(&active)),
+        ResolvedParser::intune_device_inventory(DeviceInventoryLogDialect::InventoryAdaptor),
+    );
+    watch.event(|event| event["parseErrors"] == 1);
+    watch.session.set_paused(true);
+    let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+    file.write_all(&[0xff]).unwrap();
+    drop(file);
+    let wide: Vec<u16> = active.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: wide is NUL-terminated for the duration of the call.
+    unsafe { DeleteFileW(PCWSTR(wide.as_ptr())) }.unwrap();
+    assert!(matches!(
+        watch.events.recv_timeout(Duration::from_millis(1500)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    watch.session.stop();
+    let gap = watch
+        .events
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .payload;
+    assert_eq!(gap["parseErrors"], 1);
+    assert!(gap["entries"].as_array().unwrap().is_empty());
+    assert!(matches!(
+        watch.events.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
 }
 
 #[cfg(windows)]

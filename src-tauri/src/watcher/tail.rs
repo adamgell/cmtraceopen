@@ -549,6 +549,13 @@ impl TailReader {
         // with the last verified rows, even if the replacement never arrives.
         if incomplete {
             batch.parse_errors = batch.parse_errors.saturating_add(1);
+            // The gap accounts for the discarded tail. Shutdown cannot
+            // complete a split scalar or an unverified inventory line.
+            self.pending_scalar_bytes.clear();
+            self.pending_scalar_selection = None;
+            self.pending_logical_record = None;
+            self.pending_initial_logical_record = None;
+            self.inventory_line_continuation = false;
         }
         batch.source_identity = self.file_identity;
         Ok(Some(batch))
@@ -2209,8 +2216,10 @@ where
                         tail_reader.last_modified = None;
                         // Coalesce bursts of ordinary writes before verifying the whole
                         // prefix. Rename, create and delete still get an immediate read.
-                        if matches!(event.kind, EventKind::Modify(kind)
-                            if !matches!(kind, notify::event::ModifyKind::Name(_)))
+                        // Company Portal must frame continuations before its debounce expires.
+                        if !company_portal_logical_framing(&tail_reader.parser_selection)
+                            && matches!(event.kind, EventKind::Modify(kind)
+                                if !matches!(kind, notify::event::ModifyKind::Name(_)))
                         {
                             dirty = true;
                             continue;
