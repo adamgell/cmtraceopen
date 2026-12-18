@@ -766,13 +766,16 @@ fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, Option<&
         }
         let key = current_key?;
         let (raw_name, value) = match reg_field(line) {
-            // Missing or doubled opening quotes can obscure the affected field.
-            None | Some(("\"\"", None)) => (
-                line.split_once('=')
+            None | Some(("\"\"", None)) => {
+                let name = line
+                    .split_once('=')
                     .or_else(|| line.split_once(char::is_whitespace))
-                    .map_or(line, |(name, _)| name.trim()),
-                None,
-            ),
+                    .map_or(line, |(name, _)| name.trim())
+                    .trim_end_matches('"');
+                // A dangling escape can consume the closing quote. Recover
+                // only the damaged name and never a value from this line.
+                (name.strip_suffix('\\').unwrap_or(name), None)
+            }
             Some(field) => field,
         };
         let name = raw_name.trim_matches('"');

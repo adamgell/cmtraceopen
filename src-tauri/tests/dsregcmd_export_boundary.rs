@@ -186,6 +186,31 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
 "EnrollmentState"=dword:00000001
 "#;
     let matching_tasks = r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"]}"#;
+    for (line, expected) in [
+        (r#""EnrollmentState\""=dword:00000006"#, Some(true)),
+        (r#""EnrollmentState\\"=dword:00000006"#, Some(true)),
+        (r#""EnrollmentState\=dword:00000006"#, None),
+        (r#""EnrollmentState\"=dword:00000006"#, None),
+    ] {
+        let other = entry.replace(r#""EnrollmentState"=dword:00000001"#, line);
+        for body in [format!("{entry}{other}"), format!("{other}{entry}")] {
+            std::fs::write(&export, format!("{root}\r\n{body}")).unwrap();
+            let result = analyze(matching_tasks);
+            let evidence = result.enrollment_evidence.unwrap();
+            assert_eq!(evidence.enrollment_count, 1, "{body}");
+            assert_eq!(
+                evidence.enrollments[0].enrollment_state,
+                expected.map(|_| 1),
+                "{body}"
+            );
+            assert_eq!(result.derived.mdm_enrolled, expected, "{body}");
+            assert_eq!(
+                result.derived.confirmed_enrollment_count,
+                Some(u32::from(expected.is_some())),
+                "{body}"
+            );
+        }
+    }
     let signed = entry.replace("00000001", "+0000001");
     let bare = signed.replace("dword:", "");
     for body in [
