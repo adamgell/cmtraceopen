@@ -1284,8 +1284,6 @@ mod tests {
 
     #[test]
     fn remote_publication_masks_json_alias_distinct_from_computer() {
-        use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
-
         let mut event = record("hello");
         event.source_label = "Remote: LAB-ALIAS".into();
         event.computer = "LAB-NODE".into();
@@ -1293,10 +1291,7 @@ mod tests {
         assert!(!json.contains("LAB-ALIAS"));
         assert!(!json.contains("LAB-NODE"));
         let restored: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            restored[0].source_label,
-            format!("Remote: {}", redact_field_value("host", "LAB-ALIAS"))
-        );
+        assert_eq!(restored[0].source_label, "Remote: [redacted]");
         assert_eq!(event.source_label, "Remote: LAB-ALIAS");
     }
 

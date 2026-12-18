@@ -2050,10 +2050,12 @@ fn redact_evidence(reference: &mut EvidenceRef, machines: &BTreeMap<String, Stri
     }
 }
 
+/// Event Logs has no caller-provided analysis secret. Mask remote aliases without
+/// preserving equality across exports (ADR-004 revision 1, ruling 4).
+pub const REDACTED_REMOTE_HOST: &str = "[redacted]";
+
 /// Masks the normalized remote route without interpreting file paths as hosts.
 pub fn redacted_remote_source_label(source: &str) -> Option<String> {
-    use crate::intune::apps::windows::common::redact_field_value;
-
     let machine = source.strip_prefix("Remote: ")?;
     if machine.is_empty()
         || machine.trim() != machine
@@ -2062,7 +2064,7 @@ pub fn redacted_remote_source_label(source: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!("Remote: {}", redact_field_value("host", machine)))
+    Some(format!("Remote: {REDACTED_REMOTE_HOST}"))
 }
 
 fn collect_machines_from_evidence(

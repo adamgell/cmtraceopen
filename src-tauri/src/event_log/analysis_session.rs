@@ -684,7 +684,7 @@ impl EventLogAnalysisSession {
 
     fn diagnosis_snapshot(&self) -> Result<DiagnosisSnapshot, String> {
         let timeline = self.finalized_timeline()?;
-        Ok(DiagnosisSnapshot {
+        let mut snapshot = DiagnosisSnapshot {
             event_projection: self.diagnosis_events.clone().finish(),
             text_findings: self.diagnosis_text_findings.clone(),
             identity_findings: self
@@ -728,7 +728,7 @@ impl EventLogAnalysisSession {
                 .edges
                 .iter()
                 .take(MAX_DIAGNOSIS_TIMELINE_EDGES)
-                .cloned()
+                .map(cmtraceopen_parser::diagnosis::adapt_timeline_edge)
                 .collect(),
             timeline_edge_count: timeline.edges.len(),
             timeline_coverage_gaps: timeline
@@ -748,7 +748,9 @@ impl EventLogAnalysisSession {
             retained_text_finding_bytes: self.diagnosis_text_finding_bytes,
             omitted_text_finding_count: self.omitted_text_finding_count,
             omitted_text_finding_bytes: self.omitted_text_finding_bytes,
-        })
+        };
+        snapshot.mask_event_origins(timeline);
+        Ok(snapshot)
     }
 }
 
@@ -757,7 +759,7 @@ struct DiagnosisSnapshot {
     text_findings: Vec<DiagnosisFinding>,
     identity_findings: Vec<DiagnosisFinding>,
     diagnosis_input_findings: Vec<DiagnosisFinding>,
-    timeline_edges: Vec<TimelineCorrelationEdge>,
+    timeline_edges: Vec<CorrelationEdge>,
     timeline_edge_count: usize,
     timeline_coverage_gaps: Vec<TimelineCoverageGap>,
     omitted_archive_text_records: usize,
@@ -769,14 +771,100 @@ struct DiagnosisSnapshot {
 }
 
 impl DiagnosisSnapshot {
+    // A neutral event may contribute an edge without contributing a diagnosis event.
+    // Replace typed event IDs before truncating them, using only this snapshot's row
+    // positions. The raw timeline remains the authority for record identity.
+    fn mask_event_origins(&mut self, timeline: &UnifiedTimeline) {
+        use cmtraceopen_parser::unified_timeline::TimelineOrigin;
+        let mut referenced = HashSet::new();
+        for edge in &self.timeline_edges {
+            for id in std::iter::once(&edge.left)
+                .chain(edge.right.iter())
+                .chain(&edge.candidate_ids)
+                .chain(edge.evidence.iter().map(|item| &item.origin_id))
+            {
+                referenced.insert(id.as_str());
+            }
+        }
+        for gap in &self.timeline_coverage_gaps {
+            referenced.insert(gap.source.as_str());
+        }
+        if referenced.is_empty() {
+            return;
+        }
+        let mut replacements = HashMap::new();
+        let origins = timeline
+            .items
+            .iter()
+            .map(|item| &item.origin)
+            .chain(timeline.unplaced.iter().map(|item| &item.origin));
+        for (index, origin) in origins.enumerate() {
+            let TimelineOrigin::Event {
+                stable_id,
+                source,
+                machine,
+                ..
+            } = origin
+            else {
+                continue;
+            };
+            if referenced.contains(stable_id.as_str()) {
+                let route = cmtraceopen_parser::diagnosis::redacted_remote_source_label(source);
+                if route.is_some() || machine.is_some() {
+                    replacements
+                        .entry(stable_id.as_str())
+                        .or_insert((index + 1, route.is_some()));
+                }
+            }
+        }
+        drop(referenced);
+        let project = |id: &mut String| {
+            if let Some((row, remote)) = replacements.get(id.as_str()) {
+                *id = format!("event:{row}");
+                return *remote;
+            }
+            false
+        };
+        for edge in &mut self.timeline_edges {
+            project(&mut edge.left);
+            for id in edge.right.iter_mut().chain(&mut edge.candidate_ids) {
+                project(id);
+            }
+            for item in &mut edge.evidence {
+                if project(&mut item.origin_id) && item.field == "providerChannelEventRecord" {
+                    // This composite key embeds the original remote source.
+                    item.value = cmtraceopen_parser::diagnosis::REDACTED_REMOTE_HOST.into();
+                }
+            }
+        }
+        for gap in &mut self.timeline_coverage_gaps {
+            project(&mut gap.source);
+        }
+    }
+
     fn summarize(self, coverage_gaps: Vec<EvtxCoverageGap>) -> DiagnosisSummary {
         let mut findings = self.text_findings;
         let mut tail_summary_ids = HashSet::new();
-        for gap in coverage_gaps {
+        let mut exact_detail_ids = HashSet::new();
+        for (position, gap) in coverage_gaps.into_iter().enumerate() {
             let is_tail_summary = gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced;
-            let finding = diagnosis_finding_for_gap(gap);
+            let is_receipt = gap.kind == EvtxCoverageGapKind::TailReceiptMissing
+                && gap.tail_sequence.is_some()
+                && gap.chunk_id.is_none()
+                && gap.event_record_id.is_none()
+                && gap.event_record_id_text.is_none();
+            let remote = gap.remote_machine.is_some();
+            let mut finding = diagnosis_finding_for_gap(gap);
+            if remote {
+                // A constant mask must not collapse separate sources with equal counts.
+                let row = format!("/row-{position}");
+                finding.finding_id.push_str(&row);
+                finding.coverage_gaps[0].id.push_str(&row);
+            }
             if is_tail_summary {
-                tail_summary_ids.extend(finding.coverage_gaps.iter().map(|gap| gap.id.clone()));
+                tail_summary_ids.insert(finding.coverage_gaps[0].id.clone());
+            } else if is_receipt {
+                exact_detail_ids.insert(finding.coverage_gaps[0].id.clone());
             }
             findings.push(finding);
         }
@@ -825,12 +913,9 @@ impl DiagnosisSnapshot {
                 ),
             ));
         }
-        let correlations = self
-            .timeline_edges
-            .iter()
-            .map(cmtraceopen_parser::diagnosis::adapt_timeline_edge)
-            .collect();
-        let mut summary = self.event_projection.into_summary(findings, correlations);
+        let mut summary = self
+            .event_projection
+            .into_summary(findings, self.timeline_edges);
         if !tail_summary_ids.is_empty() {
             // Keep already-bounded source totals ahead of detail rows while preserving the
             // parser's stable order in both groups. The response bounds still apply to both.
@@ -838,7 +923,8 @@ impl DiagnosisSnapshot {
                 .coverage_gaps
                 .sort_by_key(|gap| !tail_summary_ids.contains(&gap.id));
         }
-        bound_diagnosis_response(summary, &tail_summary_ids)
+        exact_detail_ids.extend(tail_summary_ids);
+        bound_diagnosis_response(summary, &exact_detail_ids)
     }
 }
 
@@ -1215,7 +1301,7 @@ fn pop_largest_detail_row(summary: &mut DiagnosisSummary) -> Option<usize> {
 
 fn bound_diagnosis_response(
     mut summary: DiagnosisSummary,
-    tail_summary_ids: &HashSet<String>,
+    exact_detail_ids: &HashSet<String>,
 ) -> DiagnosisSummary {
     let actionable_finding_count = summary
         .findings
@@ -1240,13 +1326,14 @@ fn bound_diagnosis_response(
     summary.correlations.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
     summary.events.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
 
-    // Validated totals contain a decimal count and fixed wording only. Keep them exact even
-    // when the count collides with a machine label that must be masked in source fields.
+    // Only restore fixed messages generated from validated numbers. A host can
+    // have the same spelling as an omission count or missing batch sequence.
     let tail_details = summary
         .coverage_gaps
         .iter()
-        .take_while(|gap| tail_summary_ids.contains(&gap.id))
-        .map(|gap| gap.detail.clone())
+        .enumerate()
+        .filter(|(_, gap)| exact_detail_ids.contains(&gap.id))
+        .map(|(index, gap)| (index, gap.detail.clone()))
         .collect::<Vec<_>>();
     let tail_finding_details = summary
         .findings
@@ -1257,15 +1344,15 @@ fn bound_diagnosis_response(
                 return None;
             };
             (finding.class == FindingClass::CoverageGap
-                && tail_summary_ids.contains(&gap.id)
+                && exact_detail_ids.contains(&gap.id)
                 && finding.summary == gap.detail)
                 .then(|| (index, gap.detail.clone()))
         })
         .collect::<Vec<_>>();
     let display_stats = compact_diagnosis_details(&mut summary);
     summary = cmtraceopen_parser::diagnosis::redacted_display_projection(summary);
-    for (gap, detail) in summary.coverage_gaps.iter_mut().zip(tail_details) {
-        gap.detail = detail;
+    for (index, detail) in tail_details {
+        summary.coverage_gaps[index].detail = detail;
     }
     for (index, detail) in tail_finding_details {
         let finding = &mut summary.findings[index];
@@ -1663,6 +1750,8 @@ pub fn evtx_close_analysis_session(
 mod tests {
     use super::*;
     use crate::event_log::models::{EvtxField, EvtxLevel, EvtxOriginKind};
+
+    mod remote_publication;
 
     fn record(id: u64, timestamp: i64, message: &str) -> EvtxRecord {
         EvtxRecord {
@@ -2873,8 +2962,6 @@ mod tests {
 
     #[test]
     fn diagnosis_response_redacts_remote_coverage_without_event_evidence() {
-        use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
-
         let mut session = EventLogAnalysisSession::new("remote-coverage-only".into());
         session.finalize().unwrap();
 
@@ -2916,12 +3003,14 @@ mod tests {
         let detail = format!("{count} additional live tail diagnostics were coalesced");
         for machine in machines {
             assert!(!json.contains(machine));
-            let source = format!("{}/Security", redact_field_value("host", machine));
-            let gap = summary
-                .coverage_gaps
-                .iter()
-                .find(|gap| gap.source == source && gap.detail == detail)
-                .expect("each remote source keeps its exact omission total");
+        }
+        let rows = summary
+            .coverage_gaps
+            .iter()
+            .filter(|gap| gap.source == "[redacted]/Security" && gap.detail == detail)
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), machines.len());
+        for gap in rows {
             assert!(summary.findings.iter().any(|finding| {
                 finding.summary == detail
                     && finding
@@ -2930,10 +3019,8 @@ mod tests {
                         .any(|nested| nested.id == gap.id)
             }));
         }
-        let redacted_refusal = format!(
-            "live tail unavailable (cannot open remote session to {}: Windows error 5)",
-            redact_field_value("host", machines[0])
-        );
+        let redacted_refusal =
+            "live tail unavailable (cannot open remote session to [redacted]: Windows error 5)";
         assert!(summary
             .findings
             .iter()
@@ -2944,9 +3031,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnosis_response_preserves_a_remote_token_during_event_projection() {
-        use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
-
+    fn diagnosis_response_preserves_the_remote_mask_during_event_projection() {
         let mut session = EventLogAnalysisSession::new("remote-coverage-marker".into());
         let machine = "host";
         let mut event = mdm_success_record(1);
@@ -2960,8 +3045,10 @@ mod tests {
 
         let summary = session.diagnosis_snapshot().unwrap().summarize(vec![gap]);
         assert_eq!(summary.events.len(), 1);
-        let source = format!("{}/Security", redact_field_value("host", machine));
-        assert!(summary.coverage_gaps.iter().any(|gap| gap.source == source));
+        assert!(summary
+            .coverage_gaps
+            .iter()
+            .any(|gap| gap.source == "[redacted]/Security"));
     }
 
     #[test]

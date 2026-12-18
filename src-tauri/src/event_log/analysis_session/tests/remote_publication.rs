@@ -1,0 +1,100 @@
+use super::*;
+
+#[test]
+fn remote_aliases_do_not_mint_global_tokens_or_merge_equal_totals() {
+    let session = finalized_session(Vec::new());
+    let aliases = ["LAB-TAIL-A", "LAB-TAIL-B", "[host:0123456789abcdef]"];
+    let gaps = aliases.map(|machine| {
+        let mut gap = EvtxCoverageGap::tail_diagnostics_summary(&format!("{machine}/Security"), 18);
+        gap.remote_machine = Some(machine.into());
+        gap
+    });
+    validate_diagnosis_coverage_gaps(&gaps).unwrap();
+    let summary = session.diagnosis_snapshot().unwrap().summarize(gaps.into());
+    let wire = serde_json::to_string(&summary).unwrap();
+    assert!(!wire.contains("[host:"), "{wire}");
+    for machine in aliases {
+        assert!(!wire.contains(machine));
+    }
+    let rows = summary
+        .coverage_gaps
+        .iter()
+        .filter(|gap| gap.detail == "18 additional live tail diagnostics were coalesced")
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), aliases.len());
+    assert!(rows.iter().all(|gap| gap.source == "[redacted]/Security"));
+    assert_eq!(
+        rows.iter().map(|gap| &gap.id).collect::<HashSet<_>>().len(),
+        aliases.len()
+    );
+    for row in rows {
+        assert!(summary.findings.iter().any(|finding| {
+            finding
+                .coverage_gaps
+                .iter()
+                .any(|gap| gap.id == row.id && gap.source == row.source)
+        }));
+    }
+}
+
+#[test]
+fn neutral_correlation_keeps_both_endpoints_private_without_retained_evidence() {
+    let mut rows = correlated_records(3);
+    rows.remove(0);
+    for row in &mut rows {
+        row.source_label = "Remote: LAB-ALIAS".into();
+        row.computer = "LAB-REAL".into();
+    }
+    let session = finalized_session(rows);
+    let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+    assert!(summary.events.is_empty());
+    assert!(summary.evidence.is_empty());
+    assert_eq!(summary.correlations.len(), 1);
+    let edge = &summary.correlations[0];
+    assert_ne!(edge.left, *edge.right.as_ref().unwrap());
+    let wire = serde_json::to_string(&summary).unwrap();
+    assert!(!wire.contains("LAB-ALIAS"));
+    assert!(!wire.contains("LAB-REAL"));
+    assert!(session.finalized_timeline().unwrap().edges[0]
+        .from_id
+        .contains("LAB-ALIAS"));
+}
+
+#[test]
+fn numeric_host_cannot_hide_missing_receipt_coordinates() {
+    let mut event = mdm_success_record(1);
+    event.computer = "18".into();
+    let session = finalized_session(vec![event]);
+    let mut gap = EvtxCoverageGap::new(
+        "18/Security",
+        EvtxCoverageGapKind::TailReceiptMissing,
+        "private-marker on 18, batch 999",
+    );
+    gap.remote_machine = Some("18".into());
+    gap.tail_sequence = Some(18);
+    gap.tail_watch_generation = Some(1);
+    let mut range = gap.clone();
+    range.tail_last_sequence = Some(20);
+    let gaps = vec![gap, range];
+    validate_diagnosis_coverage_gaps(&gaps).unwrap();
+    let summary = session.diagnosis_snapshot().unwrap().summarize(gaps);
+    let json = serde_json::to_string(&summary).unwrap();
+    assert!(!json.contains("private-marker"));
+    assert!(!json.contains("18/Security"));
+    for detail in [
+        "live tail batch 18 was not received",
+        "live tail batches 18–20 were not received",
+    ] {
+        assert!(summary
+            .coverage_gaps
+            .iter()
+            .any(|gap| { gap.source == "[redacted]/Security" && gap.detail == detail }));
+        assert!(summary.findings.iter().any(|finding| {
+            finding.summary == detail
+                && finding
+                    .coverage_gaps
+                    .iter()
+                    .any(|gap| gap.source == "[redacted]/Security" && gap.detail == detail)
+        }));
+    }
+}

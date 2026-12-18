@@ -1514,26 +1514,30 @@ pub(crate) fn diagnosis_finding_for_gap(
         .event_record_id_text
         .clone()
         .or_else(|| gap.event_record_id.map(|value| value.to_string()));
-    let reason = gap
-        .tail_diagnostics_count()
-        .map(|count| format!("{count} additional live tail diagnostics were coalesced"))
-        .unwrap_or(gap.reason);
+    let generated_detail = match (gap.kind, gap.tail_sequence, gap.tail_last_sequence) {
+        (EvtxCoverageGapKind::TailReceiptMissing, Some(first), Some(last)) => Some(format!(
+            "live tail batches {first}–{last} were not received"
+        )),
+        (EvtxCoverageGapKind::TailReceiptMissing, Some(sequence), None) => {
+            Some(format!("live tail batch {sequence} was not received"))
+        }
+        _ => gap
+            .tail_diagnostics_count()
+            .map(|count| format!("{count} additional live tail diagnostics were coalesced")),
+    };
     let (source, reason) = match gap.remote_machine.as_deref().and_then(|machine| {
         remote_coverage_suffix(&gap.source, machine).map(|suffix| (machine, suffix))
     }) {
         Some((machine, suffix)) => {
-            use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+            use cmtraceopen_parser::diagnosis::REDACTED_REMOTE_HOST;
 
-            let token = redact_field_value("host", machine);
-            // The omission reason came from a validated decimal count, which may resemble a host.
-            let reason = if gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced {
-                reason
-            } else {
-                redact_remote_coverage_reason(reason, machine, &token)
-            };
-            (format!("{token}{suffix}"), reason)
+            // Typed coordinates are numeric evidence even when the alias is a number.
+            let reason = generated_detail.unwrap_or_else(|| {
+                redact_remote_coverage_reason(gap.reason, machine, REDACTED_REMOTE_HOST)
+            });
+            (format!("{REDACTED_REMOTE_HOST}{suffix}"), reason)
         }
-        None => (gap.source, reason),
+        None => (gap.source, generated_detail.unwrap_or(gap.reason)),
     };
     let detail = match (gap.chunk_id, event_record_id) {
         (Some(chunk_id), Some(event_record_id)) => {
@@ -2285,8 +2289,6 @@ mod tests {
 
     #[test]
     fn remote_publication_accepts_host_only_enumeration_denial() {
-        use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
-
         let mut gap = super::EvtxCoverageGap::new(
             "LAB-TEST",
             super::EvtxCoverageGapKind::AccessDenied,
@@ -2295,10 +2297,7 @@ mod tests {
         gap.remote_machine = Some("LAB-TEST".into());
         super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
         let finding = super::diagnosis_finding_for_gap(gap);
-        assert_eq!(
-            finding.coverage_gaps[0].source,
-            redact_field_value("host", "LAB-TEST")
-        );
+        assert_eq!(finding.coverage_gaps[0].source, "[redacted]");
         assert!(!serde_json::to_string(&finding)
             .unwrap()
             .contains("LAB-TEST"));
@@ -2309,8 +2308,6 @@ mod tests {
         use cmtraceopen_parser::diagnosis::{
             adapt_event_entry, redacted_display_projection, summarize_cross_source,
         };
-        use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
-
         let mut record = diagnosis_record(super::super::models::EvtxOriginKind::Event, "");
         record.source_label = "Remote: LAB-ALIAS".into();
         record.computer = "LAB-NODE".into();
@@ -2324,10 +2321,7 @@ mod tests {
         let json = serde_json::to_string(&summary).unwrap();
         assert!(!json.contains("LAB-ALIAS"));
         assert!(!json.contains("LAB-NODE"));
-        assert!(json.contains(&format!(
-            "Remote: {}",
-            redact_field_value("host", "LAB-ALIAS")
-        )));
+        assert!(json.contains("Remote: [redacted]"));
     }
 
     #[test]
@@ -2577,8 +2571,6 @@ mod tests {
 
     #[test]
     fn diagnosis_masks_an_ascii_case_variant_at_the_end_of_a_sentence() {
-        use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
-
         let machine = "LAB-TAIL-A";
         let mut gap = super::EvtxCoverageGap::new(
             "LAB-TAIL-A/Security",
@@ -2590,10 +2582,7 @@ mod tests {
         let finding = super::diagnosis_finding_for_gap(gap);
         assert_eq!(
             finding.summary,
-            format!(
-                "Could not reach {}. LAB-TAIL-AX and LAB-TAIL-A.example are separate.",
-                redact_field_value("host", machine)
-            )
+            "Could not reach [redacted]. LAB-TAIL-AX and LAB-TAIL-A.example are separate."
         );
     }
 
