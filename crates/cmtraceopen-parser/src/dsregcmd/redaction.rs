@@ -189,10 +189,10 @@ impl IdentityLiterals {
         self.insert(literal, kind, literal.len() < MIN_UNBOUNDED_LITERAL_BYTES);
     }
 
-    // Facts keep only the final value, but earlier domains can still occur in prose.
-    fn collect_status_domains(&mut self, capture: &str) {
-        for range in super::parser::status_domain_name_ranges(capture) {
-            self.push_identifier(&capture[range], KIND_TENANT);
+    // Facts keep only the final value, but earlier identities can still occur in prose.
+    fn collect_status_identities(&mut self, capture: &str) {
+        for (key, range) in super::parser::status_identity_ranges(capture) {
+            self.push_identifier(&capture[range], status_identity_kind(&key));
         }
     }
 
@@ -403,7 +403,7 @@ pub(super) fn redacted_capture_analysis(
     capture: &str,
 ) -> DsregcmdAnalysisResult {
     let mut literals = collect_identity_literals(result);
-    literals.collect_status_domains(capture);
+    literals.collect_status_identities(capture);
     project_analysis(result, literals)
 }
 
@@ -472,17 +472,33 @@ pub fn redacted_status_text(input: &str) -> String {
     output
 }
 
+fn status_identity_kind(key: &str) -> &'static str {
+    if key == "deviceid" {
+        KIND_DEVICE
+    } else {
+        KIND_TENANT
+    }
+}
+
 fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
-    let short_domains = super::parser::status_domain_name_ranges(input)
-        .filter(|range| range.len() < MIN_UNBOUNDED_LITERAL_BYTES)
-        .map(|range| {
+    // Mask padded IDs whole before the shared grammar can split off a brace.
+    let fields = super::parser::status_identity_ranges(input)
+        .filter(|(key, range)| {
+            if key == "domainname" {
+                range.len() < MIN_UNBOUNDED_LITERAL_BYTES
+            } else {
+                input[range.clone()].contains(char::is_whitespace)
+            }
+        })
+        .map(|(key, range)| {
             let value = &input[range.clone()];
+            let kind = status_identity_kind(&key);
             let token = literals
                 .token_for(value)
-                .map_or_else(|| identity_token(value, KIND_TENANT), str::to_owned);
+                .map_or_else(|| identity_token(value, kind), str::to_owned);
             (range, token)
         });
-    redact_text_with_field_spans(input, short_domains)
+    redact_text_with_field_spans(input, fields)
         .map_source_gaps(|source, before, after| literals.scrub_gap(source, before, after))
 }
 
@@ -947,7 +963,7 @@ fn capture_literals(capture_output: &str) -> IdentityLiterals {
     let mut literals = IdentityLiterals::default();
     if let Ok(facts) = super::parser::parse_dsregcmd(capture_output) {
         collect_fact_literals(&facts, &mut literals);
-        literals.collect_status_domains(capture_output);
+        literals.collect_status_identities(capture_output);
     }
     literals
 }

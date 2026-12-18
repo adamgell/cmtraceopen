@@ -824,7 +824,17 @@ fn domain_gap_wrapped_identities_reach_typed_facts_and_mask_narrative() {
             "/tenantDetails/tenantName",
         ),
         ("TenantId", TENANT_ID, "/tenantDetails/tenantId"),
+        (
+            "TenantId",
+            &format!("\" {TENANT_ID} \""),
+            "/tenantDetails/tenantId",
+        ),
         ("DeviceId", DEVICE_ID, "/deviceDetails/deviceId"),
+        (
+            "DeviceId",
+            &format!("{{ {DEVICE_ID} }}"),
+            "/deviceDetails/deviceId",
+        ),
         ("User Identity", UPN, "/diagnostics/userIdentity"),
     ] {
         for eol in ["\n", "\r\n"] {
@@ -834,8 +844,10 @@ fn domain_gap_wrapped_identities_reach_typed_facts_and_mask_narrative() {
             );
             let status = redacted_status_text(&input);
             let published = published_analysis_json(&input);
-            assert!(!status.contains(marker), "{label} in {status:?}");
-            assert!(!published.contains(marker), "{label} in published analysis");
+            for raw in [marker, TENANT_ID, DEVICE_ID] {
+                assert!(!status.contains(raw), "{label} in {status:?}");
+                assert!(!published.contains(raw), "{label} in published analysis");
+            }
             let analysis: Value = serde_json::from_str(&published).unwrap();
             let facts = &analysis["facts"];
             let token = facts.pointer(path).and_then(Value::as_str).expect(label);
@@ -846,6 +858,33 @@ fn domain_gap_wrapped_identities_reach_typed_facts_and_mask_narrative() {
             assert!(status.starts_with(&prefix), "{status:?}");
             assert!(status.ends_with(&format!(" Server Message : {message}{eol}")));
         }
+    }
+}
+
+#[test]
+fn superseded_padded_tenant_ids_stay_private_in_narrative() {
+    let first = format!("\" {TENANT_ID} \"");
+    let last = format!("{{ {DEVICE_ID} }}");
+    let earlier = redact_field_value("tenant", &first);
+    let current = redact_field_value("tenant", &last);
+    let message = format!("discovery failed for {earlier} then {current}");
+    for eol in ["\n", "\r\n"] {
+        let input = format!(
+            " TenantId :{eol}  {first}{eol} TenantId :{eol}  {last}{eol} Server Message : discovery failed for {first} then {last}{eol}"
+        );
+        let status = redacted_status_text(&input);
+        let published = published_analysis_json(&input);
+        for raw in [TENANT_ID, DEVICE_ID] {
+            assert!(!status.contains(raw), "ID in {status:?}");
+            assert!(!published.contains(raw), "ID in published analysis");
+        }
+        let analysis: Value = serde_json::from_str(&published).unwrap();
+        assert_eq!(analysis["facts"]["tenantDetails"]["tenantId"], current);
+        assert_eq!(analysis["facts"]["registration"]["serverMessage"], message);
+        assert_eq!(
+            status,
+            format!(" TenantId :{eol}  {earlier}{eol} TenantId :{eol}  {current}{eol} Server Message : {message}{eol}")
+        );
     }
 }
 
@@ -926,6 +965,26 @@ fn wrapped_domain_does_not_claim_diagnostic_prose() {
     let facts = analyze_text(input, at).unwrap().facts;
     assert_eq!(facts.tenant_details.domain_name, None);
     assert_eq!(redacted_status_text(input), input);
+}
+
+#[test]
+fn blank_ids_do_not_claim_diagnostic_prose() {
+    let prose = "No domain controller was available.";
+    for eol in ["\n", "\r\n"] {
+        let input = format!(
+            " AzureAdJoined : YES{eol} TenantId :{eol} {prose}{eol} DeviceId :{eol} {prose}{eol} Server Message : {prose}{eol}"
+        );
+        let analysis = analyze_text(&input, Timestamp::UNIX_EPOCH).unwrap();
+        let facts = &analysis.facts;
+        assert_eq!(facts.join_state.azure_ad_joined, Some(true));
+        assert_eq!(facts.tenant_details.tenant_id, None);
+        assert_eq!(facts.device_details.device_id, None);
+        for id in ["missing-tenant", "missing-deviceid"] {
+            assert!(analysis.diagnostics.iter().any(|d| d.id == id), "{id}");
+        }
+        assert_eq!(facts.registration.server_message.as_deref(), Some(prose));
+        assert_eq!(redacted_status_text(&input), input);
+    }
 }
 
 #[test]

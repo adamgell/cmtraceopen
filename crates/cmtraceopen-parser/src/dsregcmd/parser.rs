@@ -40,8 +40,25 @@ pub(super) fn blank_field_boundaries(input: &str) -> impl Iterator<Item = usize>
                 }
             }
         }
-        (follows_blank && starts_redacted_field(row)).then_some(start)
+        if !follows_blank {
+            return None;
+        }
+        // Keep the shared field rules from masking the first word of prose.
+        // Quoted values and GUIDs still need the preceding label for masking.
+        let prose = row
+            .split_once(char::is_whitespace)
+            .is_some_and(|(word, _)| word.chars().all(char::is_alphabetic));
+        (prose || starts_redacted_field(row)).then_some(start)
     })
+}
+
+fn single_id_token(row: &str) -> bool {
+    let token = [('"', '"'), ('\'', '\''), ('{', '}')]
+        .into_iter()
+        .find_map(|(open, close)| row.strip_prefix(open)?.strip_suffix(close))
+        .unwrap_or(row)
+        .trim();
+    !token.is_empty() && !token.contains(char::is_whitespace)
 }
 
 fn wrapped_identity(input: &str, start: usize, key: &str) -> Option<std::ops::Range<usize>> {
@@ -55,7 +72,11 @@ fn wrapped_identity(input: &str, start: usize, key: &str) -> Option<std::ops::Ra
         start += candidate.len();
     };
     let row = line.trim();
-    let braced_id = matches!(key, "tenantid" | "deviceid") && row.ends_with('}');
+    let id = matches!(key, "tenantid" | "deviceid");
+    if id && !single_id_token(row) {
+        return None;
+    }
+    let braced_id = id && row.ends_with('}');
     if row.starts_with('[') {
         static DIAGNOSTIC: OnceLock<Regex> = OnceLock::new();
         let diagnostic = DIAGNOSTIC.get_or_init(|| {
@@ -136,12 +157,17 @@ fn status_fields(input: &str) -> impl Iterator<Item = (String, std::ops::Range<u
         })
 }
 
-/// Include present domains superseded by a later field in the typed facts.
-pub(super) fn status_domain_name_ranges(
+/// Keep source order for explicit field masking, including superseded values.
+pub(super) fn status_identity_ranges(
     input: &str,
-) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-    status_fields(input).filter_map(move |(key, range)| {
-        (key == "domainname" && normalize_absent(&input[range.clone()]).is_some()).then_some(range)
+) -> impl Iterator<Item = (String, std::ops::Range<usize>)> + '_ {
+    status_fields(input).filter(move |(key, range)| {
+        let value = &input[range.clone()];
+        match key.as_str() {
+            "domainname" => normalize_absent(value).is_some(),
+            "tenantid" | "deviceid" => normalize_absent(value).is_some() && single_id_token(value),
+            _ => false,
+        }
     })
 }
 
