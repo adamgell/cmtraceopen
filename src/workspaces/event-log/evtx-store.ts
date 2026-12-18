@@ -422,13 +422,15 @@ function carryLoadedTailCoverage(
   const loadedSources = new Set(
     [...channels].map((channel) => liveCoverageSource(remoteMachine, channel).source),
   );
-  const retained = state.tailCoverageGaps.filter(
-    (gap) => gap.remoteMachine === (remoteMachine ?? undefined) && (
-      loadedSources.has(gap.source) ||
-      (channels.size > 0 && gap.kind === "accessDenied" && !!gap.unreadChannel &&
-        gap.source === liveCoverageSource(remoteMachine, gap.unreadChannel).source)
-    ),
-  );
+  const retained = state.tailCoverageGaps.filter((gap) => {
+    if (gap.remoteMachine !== (remoteMachine ?? undefined)) return false;
+    if (loadedSources.has(gap.source)) return true;
+    if (channels.size === 0 || gap.kind !== "accessDenied") return false;
+    // Polling can report a sibling path without declaring that channel entirely unread.
+    return gap.unreadChannel
+      ? gap.source === liveCoverageSource(remoteMachine, gap.unreadChannel).source
+      : remoteMachine !== null && gap.source.startsWith(`${remoteMachine}/`);
+  });
   // A failed Stop still owns its warning until that specific watch recovers.
   const pendingStops = new Set(tailStopGapOwners.values());
   const warnings = state.tailCoverageGaps.filter((gap) =>
@@ -1987,7 +1989,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const retiredTailChannels = new Set(processedChannelNames.filter((channel) => !channelsWithPriorRows.has(channel)));
     const retiredTailSources = [...retiredTailChannels].map((channel) => liveCoverageSource(remoteMachine, channel));
     const keepTailCoverage = (gap: EvtxCoverageGap) =>
-      !retiredTailSources.some((source) => matchesLiveCoverageSource(gap, source));
+      gap.kind === "tailStop" || !retiredTailSources.some((source) => matchesLiveCoverageSource(gap, source));
     discardRetiringTailCoverage(retiredTailChannels);
     clearVisibleRequestPublication(requestId);
     activeLiveQueryRequestId = null;

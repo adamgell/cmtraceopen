@@ -1943,10 +1943,10 @@ describe("event-log live operations", () => {
     expect(invoke.mock.calls.some(([name]) => name === "evtx_enumerate_remote_channels")).toBe(false);
   });
 
-  it("keeps the failed Stop warning through Refresh until its own retry succeeds", async () => {
+  it.each(["Refresh", "Load"])("keeps the failed Stop warning through %s until its own retry succeeds", async (action) => {
     const channel = "Application";
     useEvtxStore.setState({ loadedChannels: new Set([channel]) });
-    const { startLiveTail, stopLiveTail, refreshLoadedChannels } = useEvtxStore.getState();
+    const { startLiveTail, stopLiveTail, refreshLoadedChannels, queryChannels } = useEvtxStore.getState();
     await startLiveTail();
     const requestId = requiredTailId();
     const retry = deferred<unknown>();
@@ -1968,21 +1968,26 @@ describe("event-log live operations", () => {
     await stopLiveTail();
     const warning = stopGap("unavailable");
     expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(warning);
-    await refreshLoadedChannels();
+    if (action === "Refresh") await refreshLoadedChannels();
+    else await queryChannels([channel]);
     expect(attempts).toBe(2);
     expect.soft(useEvtxStore.getState().tailCoverageGaps).toContainEqual(warning);
     retry.resolve({ requestId, channel, mode: "subscription", active: false, nextSequence: 0, coverageGaps: [] });
     await waitFor(() => expect(useEvtxStore.getState().tailCoverageGaps).not.toContainEqual(warning));
   });
 
-  it.each(["Start", "Load"])("keeps only the same-machine unloaded sibling refusal on %s", async (action) => {
+  it.each([
+    ["Start", undefined], ["Load", undefined],
+    ["Start", "ForwardedEvents"], ["Load", "ForwardedEvents"],
+  ] as const)("keeps only the same-machine unloaded sibling refusal on %s with unreadChannel %s", async (action, unreadChannel) => {
     const remoteMachine = "HOST-A";
     const channel = "Application";
     useEvtxStore.setState({ remoteMachine, loadedChannels: new Set([channel]) });
     const { startLiveTail, stopLiveTail, queryChannels } = useEvtxStore.getState();
     await startLiveTail();
     const refusal: EvtxCoverageGap = {
-      source: "HOST-A/ForwardedEvents", kind: "accessDenied", unreadChannel: "ForwardedEvents",
+      source: "HOST-A/ForwardedEvents", kind: "accessDenied",
+      ...(unreadChannel ? { unreadChannel } : {}),
       reason: "Polling read was refused",
     };
     const foreign = { ...refusal, source: "HOST-B/ForwardedEvents", remoteMachine: "HOST-B" };
