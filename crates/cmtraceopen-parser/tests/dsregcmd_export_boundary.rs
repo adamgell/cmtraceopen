@@ -799,6 +799,7 @@ fn domain_gap_wrapped_identities_reach_typed_facts_and_mask_narrative() {
     for (label, marker, path) in [
         ("Thumbprint", THUMBPRINT, "/deviceDetails/thumbprint"),
         ("TenantName", TENANT_DOMAIN, "/tenantDetails/tenantName"),
+        ("TenantName", "[Lab North]", "/tenantDetails/tenantName"),
         ("TenantId", TENANT_ID, "/tenantDetails/tenantId"),
         ("DeviceId", DEVICE_ID, "/deviceDetails/deviceId"),
         ("User Identity", UPN, "/diagnostics/userIdentity"),
@@ -822,6 +823,39 @@ fn domain_gap_wrapped_identities_reach_typed_facts_and_mask_narrative() {
             assert!(status.starts_with(&prefix), "{status:?}");
             assert!(status.ends_with(&format!(" Server Message : {message}{eol}")));
         }
+    }
+}
+
+#[test]
+fn domain_gap_wrapped_tenant_name_excludes_headings_and_switches() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    let at = "2025-01-01T00:00:00Z".parse().unwrap();
+    for row in [
+        "+----------------------------------------------------------------------+",
+        "| Device State                                                         |",
+        "-Password fixture-private",
+        "/Password fixture-private",
+        r#"["North","South"]"#,
+        "[42]",
+        "[0x801c0021]",
+    ] {
+        let input = format!(" TenantName :\n  {row}\n DomainJoined : YES\n");
+        let facts = analyze_text(&input, at).unwrap().facts;
+        assert_eq!(facts.tenant_details.tenant_name, None, "{row}");
+        assert_eq!(facts.join_state.domain_joined, Some(true));
+        let status = redacted_status_text(&input);
+        assert!(!status.contains("fixture-private"));
+        if row.starts_with('[') {
+            assert_eq!(status, input, "{row}");
+        }
+        assert_eq!(
+            status,
+            format!(
+                " TenantName :\n  {}\n DomainJoined : YES\n",
+                redact_text(row)
+            )
+        );
     }
 }
 

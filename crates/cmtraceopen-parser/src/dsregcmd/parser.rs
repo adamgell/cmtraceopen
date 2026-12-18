@@ -48,9 +48,23 @@ fn wrapped_identity(input: &str, start: usize, key: &str) -> Option<std::ops::Ra
     let line = input.get(start..)?.lines().next()?;
     let row = line.trim();
     let braced_id = matches!(key, "tenantid" | "deviceid") && row.ends_with('}');
+    if row.starts_with('[') {
+        static DIAGNOSTIC: OnceLock<Regex> = OnceLock::new();
+        let diagnostic = DIAGNOSTIC.get_or_init(|| {
+            Regex::new(r"(?i)^\[\s*0x[0-9a-f]+\s*\]$").expect("valid bracketed diagnostic regex")
+        });
+        if key != "tenantname"
+            || !line.starts_with([' ', '\t'])
+            || !row.contains(']')
+            || diagnostic.is_match(row)
+            || serde_json::from_str::<serde::de::IgnoredAny>(row).is_ok()
+        {
+            return None;
+        }
+    }
     if row.is_empty()
         || row.contains([':', '='])
-        || row.starts_with(['+', '|', '['])
+        || row.starts_with(['+', '|'])
         || (row.starts_with('{') && !braced_id)
         || starts_redacted_field(row)
     {
