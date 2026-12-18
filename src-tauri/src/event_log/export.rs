@@ -8,6 +8,7 @@
 //! Formatting is deliberately separate from writing files, so the rules below are unit-testable
 //! without touching the filesystem.
 
+use cmtraceopen_parser::diagnosis::redact_event_message;
 use cmtraceopen_parser::intune::apps::windows::common::{
     decode_entity_value, redact_split_xml_security_fields, redact_text, split_leading_token,
     starts_event_status_assignment, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
@@ -234,7 +235,7 @@ fn export_text_fits_next_pass(value: &str) -> bool {
 
 fn redact_shared_export_text(value: &str) -> String {
     if !value.contains("[sensitive:") {
-        return redact_text(value);
+        return redact_event_message(value);
     }
     let markers = export_marker_re();
     let mut originals = HashMap::new();
@@ -264,7 +265,7 @@ fn redact_shared_export_text(value: &str) -> String {
             }
         }
     });
-    let redacted = redact_text(&protected);
+    let redacted = redact_event_message(&protected);
     if originals.is_empty() {
         return redacted;
     }
@@ -280,11 +281,7 @@ fn redact_export_text(value: &str) -> String {
     if value.len() > MAX_REDACTION_TEXT_BYTES {
         return REDACTION_OVERSIZE_MARKER.to_owned();
     }
-    let embedded = cmtraceopen_parser::diagnosis::mask_event_cdata_markup(value);
-    let Some(projected) = redact_split_xml_security_fields(&embedded) else {
-        return REDACTION_OVERSIZE_MARKER.to_owned();
-    };
-    let mut redacted = redact_shared_export_text(&projected);
+    let mut redacted = redact_shared_export_text(value);
     let mut cursor = 0;
     while cursor < redacted.len() {
         let Some((relative_index, delimiter)) = redacted[cursor..]

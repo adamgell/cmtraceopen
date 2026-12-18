@@ -391,6 +391,7 @@ const CORRELATION_ID_NAMES: &[&str] = &[
     "activityid",
     "correlationid",
     "transactionid",
+    "eventrecordid",
     "relatedactivityid",
     "parentactivityid",
     "sessionid",
@@ -426,7 +427,7 @@ fn is_timestamp_name(name: &str) -> bool {
 fn is_xml_metadata_name(name: &str) -> bool {
     is_correlation_id_name(name)
         || is_timestamp_name(name.trim())
-        || ["Source Port", "SourcePort", "EventRecordID"]
+        || ["Source Port", "SourcePort"]
             .iter()
             .any(|label| name.trim().eq_ignore_ascii_case(label))
 }
@@ -765,17 +766,25 @@ fn error_exclusion_ranges(message: &str) -> [Vec<Range<usize>>; 4] {
     ]
 }
 
-/// Prepare an event message for whole-token matching against known error codes.
-/// Blank only excluded spans so another occurrence of the same code remains searchable.
-pub fn error_code_search_text(message: &str) -> String {
+/// Mask provider credentials and identities without changing diagnostic prose or code casing.
+pub fn redact_event_message(message: &str) -> String {
     if message.len() > MAX_REDACTION_TEXT_BYTES {
-        return String::new();
+        return REDACTION_OVERSIZE_MARKER.to_owned();
     }
-    let projected = if contains_xml_markup(message) {
+    if contains_xml_markup(message) {
         redact_diagnostic_xml(message)
     } else {
         redact_text(message)
-    };
+    }
+}
+
+/// Prepare an event message for whole-token matching against known error codes.
+/// Blank only excluded spans so another occurrence of the same code remains searchable.
+pub fn error_code_search_text(message: &str) -> String {
+    let projected = redact_event_message(message);
+    if projected == REDACTION_OVERSIZE_MARKER {
+        return String::new();
+    }
     let visible = blank_redaction_tokens(&projected);
     let mut text = blank_identity_ranges(&visible, &error_exclusion_ranges(&visible)).into_owned();
     text.make_ascii_lowercase();

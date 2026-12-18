@@ -264,6 +264,8 @@ fn ad_replication_does_not_pair_parentheses_across_server_fields() {
     for (description, expected) in [
         ("error:1355", true),
         ("SessionId=1355", false),
+        ("EventRecordID=1355", false),
+        ("EventRecordID=42; error:1355", true),
         ("https://mdm)edge.example:1355/", false),
     ] {
         let capture = format!(

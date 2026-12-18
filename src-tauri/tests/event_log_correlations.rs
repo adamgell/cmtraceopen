@@ -5,12 +5,25 @@ use serde_json::{from_value, json};
 
 #[test]
 fn ime_and_diagnostic_links_exclude_identity_and_port_values() {
+    let wide = format!("0x80070005 {}é", "x".repeat(68));
     for (code, label, unrelated, genuine) in [
+        (
+            "1355",
+            "1355 (Domain unavailable)",
+            "EventRecordID: 1355",
+            "EventRecordID: 42\rExit code:1355",
+        ),
         (
             "0x80070005",
             "0x80070005 (Access is denied)",
             "SessionId=0x80070005",
-            "SessionId=0x80070490; HRESULT 0x80070005",
+            wide.as_str(),
+        ),
+        (
+            "0x80070005",
+            "0x80070005 (Access is denied)",
+            "SessionId=0x80070005",
+            r#"Password="fixture-a"; ErrorCode=0x80070005"#,
         ),
         (
             "1355",
@@ -36,9 +49,7 @@ fn ime_and_diagnostic_links_exclude_identity_and_port_values() {
             "evidence": [], "nextChecks": [], "relatedErrorCodes": [label]
         }))
         .unwrap();
-        let wide = format!("0x80070005 {}é", "x".repeat(68));
         let account = format!("TargetUserName: {code}");
-        let genuine = if code == "0x80070005" { &wide } else { genuine };
         let oversized = format!(
             "<Event><Password>{}</Password><ErrorCode>{code}</ErrorCode></Event>",
             "x".repeat(256 * 1024)
@@ -62,6 +73,7 @@ fn ime_and_diagnostic_links_exclude_identity_and_port_values() {
             app_lib::intune::evtx_parser::build_corroboration_evidence(&entries, &links, "a");
         assert_eq!(evidence.len(), 1);
         assert!(evidence[0].contains(code));
+        assert!(!evidence[0].contains("fixture-a"));
         let mut actual: Vec<_> = links
             .iter()
             .map(|link| {

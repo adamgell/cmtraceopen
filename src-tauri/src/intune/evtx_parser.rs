@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cmtraceopen_parser::diagnosis::error_code_search_text;
+use cmtraceopen_parser::diagnosis::{
+    diagnosis_display_text_prefix, error_code_search_text, redact_event_message,
+};
 use cmtraceopen_parser::error_db::lookup::contains_code_token;
 use evtx::EvtxParser;
 use quick_xml::events::{BytesDecl, BytesRef, BytesStart, Event};
@@ -1667,14 +1669,12 @@ pub fn build_corroboration_evidence(
 
     for entry_id in relevant_entry_ids.iter().take(3) {
         if let Some(entry) = entry_map.get(entry_id) {
-            let truncated_msg = if entry.message.len() > 80 {
-                let mut end = 80;
-                while !entry.message.is_char_boundary(end) {
-                    end -= 1;
-                }
-                format!("{}...", &entry.message[..end])
+            let message = redact_event_message(&entry.message);
+            let prefix = diagnosis_display_text_prefix(&message, 80);
+            let truncated_msg = if prefix.len() < message.len() {
+                format!("{prefix}...")
             } else {
-                entry.message.clone()
+                message
             };
             evidence.push(format!(
                 "Windows Event Log: {} Event ID {} ({:?}) at {} \u{2014} {}",
