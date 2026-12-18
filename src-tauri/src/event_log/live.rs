@@ -18,9 +18,11 @@ use std::time::Duration;
 
 #[cfg(any(target_os = "windows", test))]
 use super::event_node::{extract_event_data, extract_system_fields, parse_event_xml};
+use super::models::{
+    ChannelEnabledState, EvtxChannelInfo, EvtxCoverageGap, EvtxCoverageGapKind, EvtxRecord,
+};
 #[cfg(target_os = "windows")]
-use super::models::{ChannelEnabledState, ChannelSourceType, EvtxClearResult, EvtxClearStatus};
-use super::models::{EvtxChannelInfo, EvtxCoverageGap, EvtxCoverageGapKind, EvtxRecord};
+use super::models::{ChannelSourceType, EvtxClearResult, EvtxClearStatus};
 // Only the Windows-only provider-message recovery path and its tests name this type, so it is
 // imported under the same gate: importing it unconditionally warns on macOS and Linux builds.
 #[cfg(any(target_os = "windows", test))]
@@ -842,8 +844,7 @@ pub fn enumerate_remote_channels(machine: &str) -> Result<Vec<EvtxChannelInfo>, 
 /// bulk paths; a configuration that cannot be opened or read says nothing about the channel, and
 /// reading that silence as "switched off" would hide a readable channel's events from the view.
 ///
-/// `session` is the enumeration's own session, so a remote enumeration reads the remote machine's
-/// configuration rather than this machine's.
+/// Enumeration and streamed queries use the source machine's session to read its configuration.
 #[cfg(target_os = "windows")]
 fn channel_enabled_state(session: Option<EVT_HANDLE>, channel: &str) -> ChannelEnabledState {
     let path = HSTRING::from(channel);
@@ -1062,8 +1063,8 @@ pub fn query_channel_streamed(
     is_cancelled: &AtomicBool,
     on_progress: impl Fn(usize, Option<usize>),
     on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
-) -> Result<ChannelScan, ChannelQueryError> {
-    query_channel_inner(
+) -> Result<(ChannelScan, ChannelEnabledState), ChannelQueryError> {
+    let scan = query_channel_inner(
         channel,
         filter,
         maps,
@@ -1074,7 +1075,8 @@ pub fn query_channel_streamed(
         is_cancelled,
         on_progress,
         on_batch,
-    )
+    )?;
+    Ok((scan, channel_enabled_state(None, channel)))
 }
 
 /// Queries one channel from a remote computer using the current Windows credentials.
@@ -1090,10 +1092,10 @@ pub fn query_remote_channel_streamed(
     is_cancelled: &AtomicBool,
     on_progress: impl Fn(usize, Option<usize>),
     on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
-) -> Result<ChannelScan, ChannelQueryError> {
+) -> Result<(ChannelScan, ChannelEnabledState), ChannelQueryError> {
     let (session, machine) = open_remote_session(machine)?;
     let source_label = format!("Remote: {machine}");
-    query_channel_inner(
+    let scan = query_channel_inner(
         channel,
         filter,
         maps,
@@ -1104,7 +1106,8 @@ pub fn query_remote_channel_streamed(
         is_cancelled,
         on_progress,
         on_batch,
-    )
+    )?;
+    Ok((scan, channel_enabled_state(Some(session.raw()), channel)))
 }
 
 /// Reads a channel, handing each fetched batch to `on_batch` as it is built.
@@ -1763,8 +1766,19 @@ fn append_tail_coverage(
         } else if !gaps.contains(&gap) {
             if gaps.len() < MAX_TAIL_COVERAGE_GAPS - 1 {
                 gaps.push(gap);
-            } else {
-                omitted = omitted.saturating_add(1);
+                continue;
+            }
+            omitted = omitted.saturating_add(1);
+            if gap.kind != EvtxCoverageGapKind::AccessDenied {
+                continue;
+            }
+            // Count the displaced provider diagnostic and retain the refusal for replay.
+            if let Some(index) = gaps
+                .iter()
+                .rposition(|kept| kept.kind == EvtxCoverageGapKind::Provider)
+            {
+                gaps.remove(index);
+                gaps.push(gap);
             }
         }
     }
@@ -2608,7 +2622,7 @@ pub fn query_channel_streamed(
     _max_events: Option<u64>,
     _on_progress: impl Fn(usize, Option<usize>),
     _on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
-) -> Result<ChannelScan, ChannelQueryError> {
+) -> Result<(ChannelScan, ChannelEnabledState), ChannelQueryError> {
     Err("Live event log queries are only available on Windows."
         .to_string()
         .into())
@@ -2625,7 +2639,7 @@ pub fn query_remote_channel_streamed(
     _max_events: Option<u64>,
     _on_progress: impl Fn(usize, Option<usize>),
     _on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
-) -> Result<ChannelScan, ChannelQueryError> {
+) -> Result<(ChannelScan, ChannelEnabledState), ChannelQueryError> {
     Err("Remote event log queries are only available on Windows."
         .to_string()
         .into())
@@ -4806,7 +4820,7 @@ mod live_service_tests {
             "remote channels must retain normalized machine provenance"
         );
         let mut received = Vec::new();
-        let scan = query_remote_channel_streamed(
+        let (scan, _) = query_remote_channel_streamed(
             &machine,
             CHANNEL,
             &EventQueryFilter::default(),
@@ -4856,7 +4870,7 @@ mod live_service_tests {
         let normalized = normalize_remote_machine_name(&machine).expect("valid remote machine");
         for _attempt in 0..3 {
             let mut received = Vec::new();
-            let scan = query_remote_channel_streamed(
+            let (scan, _) = query_remote_channel_streamed(
                 &machine,
                 CHANNEL,
                 &EventQueryFilter::default(),

@@ -61,3 +61,52 @@ fn lost_stop_reply_can_be_replayed_once_for_the_same_watch() {
     );
     assert!(stop_channel_tail(request, channel).is_err());
 }
+
+#[test]
+fn replay_keeps_a_pending_refusal_when_provider_diagnostics_fill_the_batch() {
+    let source = "fixture/Security";
+    let stored = Mutex::new(Vec::new());
+    let batch = |sequence, coverage_gaps| EvtxTailBatch {
+        request_id: "request".into(),
+        channel: "Security".into(),
+        sequence,
+        mode: EvtxLiveMode::Polling,
+        records: Vec::new(),
+        coverage_gaps,
+    };
+    let mut refusal =
+        EvtxCoverageGap::new(source, EvtxCoverageGapKind::AccessDenied, "Lecture refusée");
+    refusal.unread_channel = Some("Security".into());
+    deliver_tail_batch(&stored, source, batch(4, vec![refusal.clone()]), |_| {
+        Err("disconnected")
+    });
+
+    let providers: Vec<_> = (0..MAX_TAIL_COVERAGE_GAPS - 1)
+        .map(|index| {
+            provider_message_gap(
+                source,
+                &format!("Example.Provider.{index}"),
+                ProviderMessageStage::FormatMessage,
+                15027,
+            )
+        })
+        .collect();
+    let verify = |replay: &EvtxTailBatch| {
+        let gaps = &replay.coverage_gaps;
+        assert_eq!(gaps.len(), MAX_TAIL_COVERAGE_GAPS);
+        assert!(gaps.contains(&refusal));
+        assert_eq!(
+            gaps.last()
+                .and_then(EvtxCoverageGap::tail_diagnostics_count),
+            Some(2)
+        );
+        Ok::<_, &str>(())
+    };
+    deliver_tail_batch(&stored, source, batch(5, providers.clone()), verify);
+    assert!(!has_pending_tail_coverage(&stored));
+    deliver_tail_batch(&stored, source, batch(6, providers), |_| {
+        Err("disconnected")
+    });
+    deliver_tail_batch(&stored, source, batch(7, vec![refusal.clone()]), verify);
+    assert!(!has_pending_tail_coverage(&stored));
+}

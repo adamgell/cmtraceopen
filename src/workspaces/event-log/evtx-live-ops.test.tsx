@@ -2191,6 +2191,8 @@ describe("event-log live operations", () => {
     async (when) => {
       const applicationReply = deferred<unknown>();
       const systemReply = deferred<unknown>();
+      let systemRegistered = false;
+      let successfulSystemStops = 0;
       let oldRequestId: string | undefined;
       const tailStatus = (requestId: string, channel: string, active: boolean) => ({
         requestId,
@@ -2207,13 +2209,21 @@ describe("event-log live operations", () => {
         if (name === "evtx_start_tail") {
           oldRequestId ??= requestId;
           if (requestId === oldRequestId) {
-            return channel === "Application" ? applicationReply.promise : systemReply.promise;
+            if (channel === "Application") return applicationReply.promise;
+            const status = await systemReply.promise;
+            systemRegistered = true;
+            return status;
           }
           return tailStatus(requestId, channel, true);
         }
         if (name === "evtx_stop_tail") {
           if (requestId === oldRequestId && channel === "Application") {
             throw new Error("No watcher was registered for the refusal");
+          }
+          if (requestId === oldRequestId && channel === "System") {
+            if (!systemRegistered) throw new Error("System watch is not registered");
+            systemRegistered = false;
+            successfulSystemStops++;
           }
           return { ...tailStatus(requestId, channel, false), mode: "subscription" };
         }
@@ -2239,7 +2249,7 @@ describe("event-log live operations", () => {
         .filter(([name, args]) => name === "evtx_stop_tail" && args.requestId === oldRequestId)
         .map(([, args]) => args.channel);
       expect(supersededStops).not.toContain("Application");
-      expect(supersededStops).toContain("System");
+      expect(successfulSystemStops).toBe(1);
     }
   );
 
@@ -2837,6 +2847,41 @@ describe("event-log live operations", () => {
     expect(useEvtxStore.getState().tailCoverageGaps.some((gap) => gap.source === source)).toBe(false);
   });
 
+  it("keeps archived tail loss when an incremental query merges rows after denied Clear", async () => {
+    const channel = "Application";
+    const stale: EvtxCoverageGap = { source: channel, kind: "provider", reason: "No provider message" };
+    const total = tailOmission(channel, 9);
+    useEvtxStore.setState({
+      loadedChannels: new Set([channel]), records: [tailRecord(10)], coverageDetails: [stale],
+    });
+    const { startLiveTail, clearChannel, stopLiveTail, queryChannels } = useEvtxStore.getState();
+    await startLiveTail();
+    const requestId = requiredTailId();
+    invoke.mockResolvedValueOnce({
+      requestId, channel, mode: "subscription", active: false, nextSequence: 1, coverageGaps: [total],
+    }).mockResolvedValueOnce({ channel, result: { status: "denied", detail: "Clear denied" } });
+    expect((await clearChannel(channel, true)).status).toBe("denied");
+    await stopLiveTail();
+    const archived = useEvtxStore.getState().coverageDetails.filter(
+      (gap) => gap.tailWatchGeneration === watchGeneration(requestId),
+    );
+    expect(archived).toContainEqual(missingReceipt(requestId, 0));
+    expect(archived).toContainEqual(expect.objectContaining({ kind: "tailDelivery" }));
+
+    invoke.mockImplementationOnce(async (_name, args) => {
+      requiredListener("evtx-record-stream-complete")({
+        payload: { channel, requestId: args.requestId, sequenceCount: 0, totalRecords: 1 },
+      });
+      return { records: [tailRecord(11)], channels: [], coverageGaps: [] };
+    });
+    await queryChannels([channel]);
+    const state = useEvtxStore.getState();
+    expect(state.records.map((record) => record.eventRecordId)).toEqual([10, 11]);
+    expect(state.coverageDetails).not.toContainEqual(stale);
+    expect.soft(state.coverageDetails).toEqual(expect.arrayContaining(archived));
+    expect.soft(state.tailCoverageGaps).toContainEqual(total);
+  });
+
   it("keeps tail evidence for surviving rows when a reread is denied", async () => {
     const channel = "Application";
     const lost: EvtxCoverageGap = { source: channel, kind: "tailDelivery", reason: "Subscription callback failed" };
@@ -2989,30 +3034,25 @@ describe("event-log live operations", () => {
       expect(state.tailCoverageGaps.some((gap) => gap.kind === "tailStop")).toBe(false);
       expect(state.loadedChannels.has("Application")).toBe(true);
       expect(state.coverageDetails.some((gap) => gap.source === stoppedSystem.source)).toBe(false);
-      if (secondChannel === "Application") {
-        expect(state.coverageDetails.some((gap) => gap.source === owner.source)).toBe(false);
-        expect(state.tailCoverageGaps.some((gap) => gap.source === owner.source)).toBe(false);
-      } else {
-        expect(state.records).toContainEqual(expect.objectContaining({ eventRecordId: 10 }));
-        expect(state.coverageDetails.filter((gap) => gap.source === owner.source)).toEqual([
-          { ...nativeLoss, remoteMachine, tailWatchGeneration: watchGeneration(requestId) },
-          {
-            ...owner,
-            kind: "tailReceiptMissing",
-            reason: "live tail batch 3 was not received",
-            tailSequence: 3,
-            tailWatchGeneration: watchGeneration(requestId),
-          },
-        ]);
-        expect(state.tailCoverageGaps).toContainEqual({ ...tailOmission(owner.source, 13), remoteMachine });
-        expect(state.tailCoverageGaps.filter((gap) => gap.kind === "accessDenied")).toEqual([
-          { ...refusal, remoteMachine },
-        ]);
-        expect(state.tailCoverageGaps).not.toContainEqual(expect.objectContaining({ kind: "tailPollingFallback" }));
+      expect(state.records).toContainEqual(expect.objectContaining({ eventRecordId: 10 }));
+      expect(state.coverageDetails.filter((gap) => gap.source === owner.source)).toEqual([
+        { ...nativeLoss, remoteMachine, tailWatchGeneration: watchGeneration(requestId) },
+        {
+          ...owner,
+          kind: "tailReceiptMissing",
+          reason: "live tail batch 3 was not received",
+          tailSequence: 3,
+          tailWatchGeneration: watchGeneration(requestId),
+        },
+      ]);
+      expect(state.tailCoverageGaps).toContainEqual({ ...tailOmission(owner.source, 13), remoteMachine });
+      expect(state.tailCoverageGaps.filter((gap) => gap.kind === "accessDenied")).toEqual([
+        { ...refusal, remoteMachine },
+      ]);
+      expect(state.tailCoverageGaps).not.toContainEqual(expect.objectContaining({ kind: "tailPollingFallback" }));
 
-        await useEvtxStore.getState().queryChannels(["Setup"]);
-        expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual({ ...refusal, remoteMachine });
-      }
+      await useEvtxStore.getState().queryChannels(["Setup"]);
+      expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual({ ...refusal, remoteMachine });
     },
   );
 
@@ -3074,7 +3114,8 @@ describe("event-log live operations", () => {
       tailWatchGeneration: watchGeneration(requestId),
     }));
     await useEvtxStore.getState().queryChannels(["Application"]);
-    expect(useEvtxStore.getState().tailCoverageGaps.some((gap) => gap.source === "Application")).toBe(false);
+    expect(useEvtxStore.getState().records.map((row) => row.eventRecordId)).toEqual([10]);
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(tailOmission("Application", 13));
   });
 
   it("counts a superseded watch's diagnostics-only flush once", async () => {

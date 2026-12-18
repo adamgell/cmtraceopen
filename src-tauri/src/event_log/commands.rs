@@ -1,9 +1,7 @@
-#[cfg(not(target_os = "windows"))]
-use super::models::EvtxLiveMode;
-// Named only by the Windows query path, which is where these channel entries are built, and by
-// the portable decision it calls.
 #[cfg(any(target_os = "windows", test))]
 use super::models::ChannelEnabledState;
+#[cfg(not(target_os = "windows"))]
+use super::models::EvtxLiveMode;
 use super::models::{
     EvtxChannelInfo, EvtxClearResult, EvtxClearStatus, EvtxCoverageGap, EvtxCoverageGapKind,
     EvtxParseResult, EvtxTailStatus, MAX_SAFE_EVENT_RECORD_ID,
@@ -131,35 +129,21 @@ struct QueryAggregation {
     undelivered_terminals: Vec<EvtxRecordStreamComplete>,
 }
 
-/// What a scan proves about its channel's configuration.
-///
-/// A delivered event proves the channel exists and is recording, and so does a read that finished
-/// with nothing missing, because the service refuses a channel that is switched off. A read that
-/// delivered nothing and reports a gap proves neither: the service refused or failed the channel,
-/// which says no more about its configuration than a query that failed outright. This underclaims
-/// one case, a channel whose every event failed to parse, but `Unknown` is still acquired, so no
-/// channel is hidden by it.
-#[cfg(any(target_os = "windows", test))]
-fn scan_enabled_state(scan: &super::live::ChannelScan) -> ChannelEnabledState {
-    if scan.delivered == 0 && !scan.gaps.is_empty() {
-        ChannelEnabledState::Unknown
-    } else {
-        ChannelEnabledState::Enabled
-    }
-}
-
 #[cfg(any(target_os = "windows", test))]
 impl QueryAggregation {
     fn absorb_channel(
         &mut self,
         channel: &str,
         coverage_source: &str,
-        outcome: Result<super::live::ChannelScan, super::query_failure::ChannelQueryError>,
+        outcome: Result<
+            (super::live::ChannelScan, ChannelEnabledState),
+            super::query_failure::ChannelQueryError,
+        >,
         terminal_emit: Result<(), (EvtxRecordStreamComplete, String)>,
     ) -> (usize, ChannelEnabledState) {
         let summary = match outcome {
-            Ok(scan) => {
-                let summary = (scan.delivered, scan_enabled_state(&scan));
+            Ok((scan, enabled_state)) => {
+                let summary = (scan.delivered, enabled_state);
                 self.absorb_scan(channel, coverage_source, scan);
                 summary
             }
@@ -339,7 +323,8 @@ fn query_source_channel(
     is_cancelled: &AtomicBool,
     on_progress: impl Fn(usize, Option<usize>),
     on_batch: impl FnMut(&mut Vec<super::models::EvtxRecord>) -> Result<(), String>,
-) -> Result<super::live::ChannelScan, super::query_failure::ChannelQueryError> {
+) -> Result<(super::live::ChannelScan, ChannelEnabledState), super::query_failure::ChannelQueryError>
+{
     match remote_machine {
         Some(machine) => super::live::query_remote_channel_streamed(
             machine,
@@ -460,7 +445,7 @@ async fn query_channels_impl(
                         },
                     );
                     let sequence_count = sequence;
-                    let total_records = outcome.as_ref().map(|scan| scan.delivered).unwrap_or(0);
+                    let total_records = outcome.as_ref().map(|(scan,_)| scan.delivered).unwrap_or(0);
                     let terminal = EvtxRecordStreamComplete {
                         channel: batch_channel.clone(),
                         request_id: batch_request_id,
@@ -2067,8 +2052,7 @@ mod tests {
 
     #[test]
     fn a_channel_the_service_refused_outright_has_an_unknown_configuration() {
-        // Nothing was read, so nothing shows the channel is recording. A refusal says no more
-        // about the configuration than a query that failed outright, which is also unknown.
+        // No configuration evidence was available for the refused channel.
         for status in [5, 1314, 15007] {
             let mut scan = scan_with(0, Vec::new());
             super::super::live::append_query_status_gaps(
@@ -2081,9 +2065,16 @@ mod tests {
                 ]),
             );
 
+            let mut aggregation = super::QueryAggregation::default();
+            let (_, state) = aggregation.absorb_channel(
+                "Security",
+                "Security",
+                Ok((scan, super::ChannelEnabledState::Unknown)),
+                Ok(()),
+            );
             assert_eq!(
-                super::scan_enabled_state(&scan),
-                super::super::models::ChannelEnabledState::Unknown,
+                state,
+                super::ChannelEnabledState::Unknown,
                 "status {status}"
             );
         }
@@ -2163,7 +2154,9 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_that_was_read_is_enabled() {
+    fn a_read_preserves_the_probed_configuration_and_coverage() {
+        use super::ChannelEnabledState::{Disabled, Enabled, Unknown};
+
         let refused_partway = super::super::live::ScanGap {
             kind: super::super::models::EvtxCoverageGapKind::AccessDenied,
             read_failure_path: Some("Security".to_string()),
@@ -2174,19 +2167,26 @@ mod tests {
         let unparsable = super::super::live::ScanGap::record(
             "Application: 1 events could not be read and are missing from this view".to_string(),
         );
-        for (scan, case) in [
-            (scan_with(0, Vec::new()), "read whole and empty"),
-            (
-                scan_with(3, vec![refused_partway]),
-                "refused after events were read",
-            ),
-            (scan_with(2, vec![unparsable]), "read with a record gap"),
+        let mut disabled = scan_with(1, vec![unparsable]);
+        disabled.records.push(diagnosis_record(
+            super::super::models::EvtxOriginKind::Event,
+            "raw fallback",
+        ));
+        for (scan, channel, configured) in [
+            (scan_with(0, Vec::new()), "Application", Enabled),
+            (scan_with(3, vec![refused_partway]), "Security", Unknown),
+            (disabled, "Application", Disabled),
         ] {
+            let delivered = scan.delivered;
+            let records = scan.records.len();
+            let gaps = scan.gaps.len();
+            let mut aggregation = super::QueryAggregation::default();
             assert_eq!(
-                super::scan_enabled_state(&scan),
-                super::super::models::ChannelEnabledState::Enabled,
-                "{case}"
+                aggregation.absorb_channel(channel, channel, Ok((scan, configured)), Ok(())),
+                (delivered, configured)
             );
+            assert_eq!(aggregation.records.len(), records);
+            assert_eq!(aggregation.coverage_gaps.len(), gaps);
         }
     }
 

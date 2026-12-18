@@ -1843,6 +1843,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       if (waitingForClearRequestId === requestId) waitingForClearRequestId = null;
       if (!isCurrentRequest(requestId)) return;
     }
+    // Streamed rows may appear before this query commits. Keep the previous
+    // watch's delivery history for channels that already have retained rows.
+    const channelsWithPriorRows = new Set<string>();
+    for (const { channel } of get().records) channelsWithPriorRows.add(channel);
     const filterSnapshot = snapshotFilterInputs(
       get().timeWindow,
       get().filterEventIds,
@@ -1959,8 +1963,11 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       }
     }
     const processedChannelNames = [...processedChannels];
-    const processedLiveSources = processedChannelNames.map((channel) => liveCoverageSource(remoteMachine, channel));
-    discardRetiringTailCoverage(processedChannels);
+    const retiredTailChannels = new Set(processedChannelNames.filter((channel) => !channelsWithPriorRows.has(channel)));
+    const retiredTailSources = [...retiredTailChannels].map((channel) => liveCoverageSource(remoteMachine, channel));
+    const keepTailCoverage = (gap: EvtxCoverageGap) =>
+      !retiredTailSources.some((source) => matchesLiveCoverageSource(gap, source));
+    discardRetiringTailCoverage(retiredTailChannels);
     clearVisibleRequestPublication(requestId);
     activeLiveQueryRequestId = null;
     set((state) => {
@@ -1992,16 +1999,15 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         ),
         coverageDetails: mergeStructuredCoverageGaps(
           state.coverageDetails.filter(
-            (detail) =>
-              !processedChannelNames.some((channel) =>
-                coverageDetailBelongsToChannel(detail, channel, remoteMachine)
-              )
+            (detail) => isTailDeliveryLoss(detail)
+              ? keepTailCoverage(detail)
+              : !processedChannelNames.some((channel) =>
+                  coverageDetailBelongsToChannel(detail, channel, remoteMachine)
+                )
           ),
           reportedDetails
         ),
-        tailCoverageGaps: state.tailCoverageGaps.filter(
-          (gap) => !processedLiveSources.some((source) => matchesLiveCoverageSource(gap, source)),
-        ),
+        tailCoverageGaps: state.tailCoverageGaps.filter(keepTailCoverage),
         isLoading: false,
         loadError: state.loadError ?? loadError,
       };

@@ -33,7 +33,7 @@ fn terminal_emit_failure_preserves_the_unread_security_channel() {
     let (delivered, enabled) = aggregation.absorb_channel(
         "Security",
         "HOST-A/Security",
-        Ok(scan),
+        Ok((scan, ChannelEnabledState::Unknown)),
         Err(failed_terminal(0, 0)),
     );
     assert_eq!(delivered, 0);
@@ -66,11 +66,11 @@ fn terminal_emit_failure_preserves_the_delivered_count_and_cancellation() {
     let (delivered, enabled) = aggregation.absorb_channel(
         "Security",
         "Security",
-        Ok(scan),
+        Ok((scan, ChannelEnabledState::Unknown)),
         Err(failed_terminal(3, 42)),
     );
     assert_eq!(delivered, 42);
-    assert_eq!(enabled, ChannelEnabledState::Enabled);
+    assert_eq!(enabled, ChannelEnabledState::Unknown);
     assert!(aggregation.coverage_gaps.iter().any(|gap| {
         gap.kind == EvtxCoverageGapKind::Cancelled && gap.reason.contains("42 events")
     }));
@@ -91,7 +91,12 @@ fn terminal_emit_failure_preserves_the_delivered_count_and_cancellation() {
 #[test]
 fn delivered_terminal_keeps_the_flat_query_reply() {
     let mut aggregation = QueryAggregation::default();
-    aggregation.absorb_channel("Security", "Security", Ok(scan_with(0, vec![])), Ok(()));
+    aggregation.absorb_channel(
+        "Security",
+        "Security",
+        Ok((scan_with(0, vec![]), ChannelEnabledState::Unknown)),
+        Ok(()),
+    );
     let wire = serde_json::to_value(aggregation.finish(vec![], 0)).unwrap();
     assert_eq!(
         wire,
@@ -100,4 +105,20 @@ fn delivered_terminal_keeps_the_flat_query_reply() {
             "errorMessages": [], "coverageGaps": [], "coverage": [], "archiveMembers": []
         })
     );
+}
+
+#[test]
+fn reading_events_without_configuration_evidence_keeps_the_state_unknown() {
+    for count in [3, 0] {
+        let mut aggregation = QueryAggregation::default();
+        let (delivered, state) = aggregation.absorb_channel(
+            "Security",
+            "HOST-A/Security",
+            Ok((scan_with(count, Vec::new()), ChannelEnabledState::Unknown)),
+            Ok(()),
+        );
+        assert_eq!(delivered, count);
+        assert!(aggregation.coverage_gaps.is_empty());
+        assert_eq!(state, ChannelEnabledState::Unknown, "delivered {count}");
+    }
 }
