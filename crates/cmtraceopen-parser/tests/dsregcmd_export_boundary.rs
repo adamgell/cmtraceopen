@@ -377,7 +377,7 @@ fn published_scp(controller: &str, error: &str) -> Value {
         }),
         ..Default::default()
     };
-    let result = analyze_text_with_evidence(STATUS_CAPTURE, evidence, Utc::now()).unwrap();
+    let result = analyze_text_with_evidence(STATUS_CAPTURE, evidence, Timestamp::now()).unwrap();
     serde_json::to_value(result).unwrap()["activeEvidence"]["scpQuery"].take()
 }
 
