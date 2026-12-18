@@ -1062,6 +1062,29 @@ fn domain_gap_empty_device_field_preserves_next_label() {
 }
 
 #[test]
+fn status_endpoint_token_suffix_keeps_the_following_service_version() {
+    for eol in ["\n", "\r\n"] {
+        for url in [
+            "https://login.example.test/t/oauth2/token",
+            "HTTPS://login.example.test/client-token",
+            "https://login.example.test/auth;v=1/token",
+            "https://login.example.test/auth?x=1&redirect=/token",
+        ] {
+            let capture = format!(
+                " AzureAdJoined : YES{eol} AccessTokenUrl : {url}{eol} JoinSrvVersion : 2.0{eol} DomainJoined : NO{eol}"
+            );
+            let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).unwrap();
+            assert_eq!(
+                analysis.facts.service_endpoints.join_srv_version.as_deref(),
+                Some("2.0"),
+                "{url}"
+            );
+            assert_eq!(analysis.facts.join_state.domain_joined, Some(false));
+        }
+    }
+}
+
+#[test]
 fn wrapped_status_secrets_do_not_become_typed_facts() {
     for eol in ["\n", "\r\n"] {
         for (label, continuation) in [
@@ -1072,6 +1095,23 @@ fn wrapped_status_secrets_do_not_become_typed_facts() {
             ("ADFS Refresh Token :", "server-message=fixture-private"),
             ("[PASSWORD:", "user_context=fixture-private]"),
             ("[[PASSWORD=", "user_context=fixture-private]]"),
+            (
+                &format!("installer.exe -Command https://login.example.test/oauth2/token{eol}installer.exe /Token"),
+                "user_context=fixture-private",
+            ),
+            (
+                &format!("installer.exe -Command{eol}installer.exe /Token"),
+                "user_context=fixture-private",
+            ),
+            (
+                "installer.exe https://login.example.test/oauth2/token /Token",
+                "user_context=fixture-private",
+            ),
+            (
+                "installer.exe https://login.example.test/ /Token",
+                "user_context=fixture-private",
+            ),
+            ("installer.exe --token", "user_context=fixture-private"),
             (
                 "installer.exe -Authorization",
                 "user_context=fixture-private",

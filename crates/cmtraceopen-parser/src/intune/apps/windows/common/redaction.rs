@@ -256,7 +256,8 @@ fn user_path_re() -> &'static Regex {
     })
 }
 
-/// A command line or credential value supplied inline after a flag.
+/// Match the switch and separator without consuming its value. A value can
+/// contain a later switch whose own credential starts on the next line.
 ///
 /// Two properties matter here and both were bugs before:
 ///
@@ -277,14 +278,44 @@ fn user_path_re() -> &'static Regex {
 /// The value deliberately runs to the end of the line rather than the next
 /// token: a `-Command` value is multi-token by nature, and over-masking a
 /// trailing switch is safe where under-masking a second secret token is not.
-fn command_line_re() -> &'static Regex {
+fn command_flag_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r"(?i)(?P<flag>[-/](?:Command|EncodedCommand|Password|Secret|ClientSecret|Token|AccessToken|ApiKey|Api[-_]?Key|Credential|Authorization)[\s:=]+)(?P<value>[^\r\n]+)",
+            r"(?i)[-/](?:Command|EncodedCommand|Password|Secret|ClientSecret|Token|AccessToken|ApiKey|Api[-_]?Key|Credential|Authorization)[\s:=]+",
         )
-        .expect("command line regex must compile")
+        .expect("command flag regex must compile")
     })
+}
+
+fn mask_commands(source: RedactedText) -> RedactedText {
+    let mut output = RedactedText::default();
+    let mut cursor = 0;
+    // Scan the unchanged input. Replacing a value must not hide a later label.
+    for flag in command_flag_re().find_iter(&source.text) {
+        let start = flag.end();
+        if start < cursor {
+            continue;
+        }
+        let rest = &source.text[start..];
+        let end = start + rest.find(['\r', '\n']).unwrap_or(rest.len());
+        if start == end {
+            continue;
+        }
+        output.copy_from(&source, cursor..start);
+        output.append(project_trimmed(
+            source.slice(start..end),
+            "command",
+            false,
+            false,
+        ));
+        cursor = end;
+    }
+    if cursor == 0 {
+        return source;
+    }
+    output.copy_from(&source, cursor..source.text.len());
+    output
 }
 
 /// An MSI-property-style credential: `PASSWORD=hunter2` with no sigil at all.
@@ -310,8 +341,20 @@ pub(crate) fn wrapped_credential_value(previous: &str, row: &str, value_offset: 
         return false;
     }
     let joined = format!("{previous}\n{row}");
+    // A URL path such as /oauth2/token is not a wrapped switch. A separate
+    // switch after that URL still owns its value on the following line.
+    if command_flag_re().find_iter(&joined).any(|flag| {
+        flag.start() < previous.len()
+            && flag.end() > previous.len()
+            && flag.end() < joined.len()
+            && !joined[..flag.start()]
+                .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                .next()
+                .is_some_and(|prefix| prefix.contains("://"))
+    }) {
+        return true;
+    }
     [
-        command_line_re(),
         msi_property_re(),
         bracketed_msi_property_re(),
         nested_msi_property_re(),
@@ -341,7 +384,7 @@ pub(crate) fn starts_redacted_field(line: &str) -> bool {
             .find(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '='))
             .unwrap_or(body.len());
         let probe = format!("-{} x", &body[..end]);
-        if command_line_re()
+        if command_flag_re()
             .find(&probe)
             .is_some_and(|m| m.start() == 0)
         {
@@ -1322,11 +1365,7 @@ pub(crate) fn redact_text_with_field_spans(
             )
         })
     });
-    let masked = masked.replace_all(command_line_re(), |source, caps| {
-        source.replace_value(caps, "value", |value| {
-            project_trimmed(value, "command", false, false)
-        })
-    });
+    let masked = mask_commands(masked);
     let masked = masked.replace_all(sid_re(), |_, caps| {
         RedactedText::generated(
             &stable_token("sid", &caps[0].to_ascii_uppercase()),
