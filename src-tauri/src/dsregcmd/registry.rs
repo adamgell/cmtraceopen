@@ -254,9 +254,16 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 return false;
             }
             if let Some(path) = reg_key_header(line) {
-                return !path
-                    .get(..5)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("HKEY_"));
+                let hive = path.split('\\').next().unwrap_or_default();
+                return ![
+                    "HKEY_LOCAL_MACHINE",
+                    "HKEY_CURRENT_USER",
+                    "HKEY_USERS",
+                    "HKEY_CLASSES_ROOT",
+                    "HKEY_CURRENT_CONFIG",
+                ]
+                .iter()
+                .any(|known| hive.eq_ignore_ascii_case(known));
             }
             // A damaged header can lose both brackets. Never let its values
             // bind to the preceding GUID. A registry value may quote a key path.

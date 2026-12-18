@@ -205,6 +205,39 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
         assert_eq!(result.derived.confirmed_enrollment_count, Some(0), "{body}");
     }
 
+    for (hive, expected) in [
+        ("HKEY_CURRENT_USER", Some(false)),
+        ("hkey_users", Some(false)),
+        ("HKEY_CLASSES_ROOT", Some(false)),
+        ("HKEY_CURRENT_CONFIG", Some(false)),
+        ("HKEY_LOCAL_MACHIN", None),
+        ("HKEY_LOCAL_MACHINEX", None),
+    ] {
+        let key = ENROLLMENTS.replacen("HKEY_LOCAL_MACHINE", hive, 1);
+        let child = "00000000-aaaa-4444-bbbb-111111111111";
+        std::fs::write(&export, format!("{root}\r\n[{key}\\{child}]\r\n")).unwrap();
+        let result = analyze(r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#);
+        assert_eq!(result.derived.mdm_enrolled, expected, "{hive}");
+        assert_eq!(
+            result.derived.confirmed_enrollment_count,
+            expected.map(|_| 0),
+            "{hive}"
+        );
+        assert_eq!(
+            result.enrollment_evidence.is_some(),
+            expected.is_some(),
+            "{hive}"
+        );
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "enrollment-missing-on-joined"),
+            expected == Some(false),
+            "{hive}"
+        );
+    }
+
     for child in [
         "aAaAaAaG-1111-2222-3333-bBbBbBbBbBbB",
         "aAaAaAa\u{FF27}-1111-2222-3333-bBbBbBbBbBbB",
