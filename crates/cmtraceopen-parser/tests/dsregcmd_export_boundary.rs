@@ -856,6 +856,37 @@ fn published_tasks_mask_embedded_identity_literals() {
 
 const EMBEDDED_GUID: &str = "deadbeef-2222-3333-4444-555555555555";
 
+#[test]
+fn published_tasks_mask_overwritten_capture_identities() {
+    use cmtraceopen_parser::dsregcmd::DsregcmdScheduledTaskEvidence;
+
+    let capture = STATUS_CAPTURE
+        .replace(
+            "DomainName : corp.contoso.com",
+            "DomainName : CORP\n DomainName : {deadbeef\n DomainName : corp.contoso.com",
+        )
+        .replace("AADSTS50126 Invalid", "AADSTS50126 CORP Invalid");
+    assert!(capture.contains("DomainName : CORP\n DomainName : {deadbeef"));
+    assert!(capture.contains("AADSTS50126 CORP Invalid"));
+    let evidence = DsregcmdBundleEvidence {
+        scheduled_task_evidence: Some(DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: vec![EMBEDDED_GUID.into()],
+        }),
+        ..Default::default()
+    };
+    let result = analyze_text_with_evidence(&capture, evidence, Timestamp::UNIX_EPOCH)
+        .expect("capture parses");
+    let message = result.facts.registration.server_message.as_deref().unwrap();
+    assert!(message.contains("AADSTS50126"));
+    assert!(!message.to_ascii_lowercase().contains("corp"));
+    assert!(result.scheduled_task_evidence.is_none());
+    assert_eq!(result.masked_task_matches(), &[Vec::<usize>::new()]);
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("deadbeef"));
+}
+
 fn embedded_guid_without_mdm_urls(
     registry: &str,
     task: &str,
