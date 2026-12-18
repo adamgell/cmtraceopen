@@ -621,7 +621,11 @@ fn blank_identity_ranges<'a>(message: &'a str, identifiers: &[Vec<Range<usize>>]
     }
     let mut bytes = message.as_bytes().to_vec();
     for range in identifiers.iter().flatten() {
-        bytes[range.clone()].fill(b' ');
+        for byte in &mut bytes[range.clone()] {
+            if !matches!(*byte, b'\r' | b'\n') {
+                *byte = b' ';
+            }
+        }
     }
     Cow::Owned(String::from_utf8(bytes).expect("identifier ranges are complete UTF-8 spans"))
 }
@@ -702,8 +706,8 @@ fn xml_error_exclusions(message: &str) -> Vec<Range<usize>> {
 
 fn error_exclusion_ranges(message: &str) -> [Vec<Range<usize>>; 4] {
     static SOURCE_PORT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?imR)^[ \t]*Source[ \t]+Port[ \t]*:[ \t]*([0-9]+)\b")
-            .expect("rendered source port regex")
+        Regex::new(r"(?imR)(?:^|[,;])[ \t]*Source[ \t]+Port[ \t]*[:=][ \t]*([0-9]+)\b")
+            .expect("source port field regex")
     });
     let guids = guid_re()
         .find_iter(message)

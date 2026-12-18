@@ -462,6 +462,46 @@ fn fallback_details_exclude_a_dotted_activity_id_from_error_tokens() {
 }
 
 #[test]
+fn diagnosis_boundary_structured_source_port_is_not_an_error_code() {
+    let fields = [
+        "Status=Success".into(),
+        "Source Port=1355".into(),
+        "ErrorCode=0x80070005".into(),
+    ];
+    let event = adapt_event_entry_with_data(event_entry("MDM enrollment event received"), &fields);
+    let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+    assert_eq!(codes, ["0x80070005"]);
+}
+
+#[test]
+fn diagnosis_boundary_xml_session_id_preserves_physical_line_breaks() {
+    for end in ["\r", "\n", "\r\n"] {
+        let xml = format!(
+            "<Event><ErrorCode>0x80070005</ErrorCode><SessionId>8765{end}4321</SessionId>Policy version DEADBEEF</Event>"
+        );
+        let event = adapt_event_entry_with_data_and_raw_xml(
+            event_entry("MDM enrollment event received"),
+            &[],
+            &xml,
+        );
+        for tokens in [enrich_error_tokens(&xml), event.error_tokens] {
+            let codes: Vec<_> = tokens.iter().map(|t| t.raw.as_str()).collect();
+            assert_eq!(codes, ["0x80070005"], "{xml:?}");
+        }
+    }
+}
+
+#[test]
+fn repeated_url_ports_do_not_mask_a_final_exit_code() {
+    use cmtraceopen_parser::error_db::lookup::contains_code_token;
+
+    let mut text = "https://mdm.example:1355/,".repeat(4096);
+    assert!(!contains_code_token(&text, "1355"));
+    text.push_str(" exit code:1355");
+    assert!(contains_code_token(&text, "1355"));
+}
+
+#[test]
 fn rendered_failure_context_stops_at_the_source_port_line_boundary() {
     for end in ["\r", "\n", "\r\n"] {
         for message in [

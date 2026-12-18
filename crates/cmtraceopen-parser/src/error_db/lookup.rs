@@ -52,23 +52,27 @@ fn follows_url_authority(prefix: &str, suffix: &str) -> bool {
     let Some(before_port) = prefix.strip_suffix(':') else {
         return false;
     };
-    before_port
-        .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
-        .next()
-        .and_then(|token| token.rsplit_once("://"))
-        .filter(|(_, authority)| {
-            let leading_end = before_port.len() - authority.len() - "://".len();
-            !authority.contains(['/', '?', '#'])
-                && !closes_url_wrapper(&before_port[..leading_end], authority, suffix)
-        })
-        .and_then(|(_, authority)| authority.rsplit('@').next())
-        .is_some_and(|host| {
-            !host.is_empty()
-                && ((host.starts_with('[') && host.ends_with(']'))
-                    || host
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || ".-_%~!$&'()*+,;=".contains(c)))
-        })
+    // Stop at the nearest scheme delimiter or text boundary, even in long URL lists.
+    let Some((slash, '/')) = before_port
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '/' | '?' | '#'))
+    else {
+        return false;
+    };
+    let Some(leading) = before_port[..=slash].strip_suffix("://") else {
+        return false;
+    };
+    let authority = &before_port[slash + 1..];
+    if closes_url_wrapper(leading, authority, suffix) {
+        return false;
+    }
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    !host.is_empty()
+        && ((host.starts_with('[') && host.ends_with(']'))
+            || host
+                .chars()
+                .all(|c| c.is_alphanumeric() || ".-_%~!$&'()*+,;=".contains(c)))
 }
 
 fn closes_url_wrapper(leading: &str, authority: &str, suffix: &str) -> bool {

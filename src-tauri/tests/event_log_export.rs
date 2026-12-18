@@ -193,7 +193,12 @@ fn repeated_exports_keep_identity_tokens_stable_before_prose() {
         assert!(!json.contains("FIXTURE-C"));
         assert!(!json.contains(".fragment"));
         let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
-        assert!(rows[1].message.starts_with(&masked[0].message));
+        for (index, row) in rows.iter().enumerate() {
+            assert!(
+                row.message.starts_with(&masked[0].message),
+                "{field} row {index} lost the baseline identity token"
+            );
+        }
         assert_eq!(
             export_records(&rows, ExportFormat::Json).unwrap(),
             json,
