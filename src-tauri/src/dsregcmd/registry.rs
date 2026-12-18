@@ -254,20 +254,22 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 return false;
             }
             if let Some(path) = reg_key_header(line) {
-                let hive = path.split('\\').next().unwrap_or_default();
-                return ![
-                    "HKEY_LOCAL_MACHINE",
-                    "HKEY_CURRENT_USER",
-                    "HKEY_USERS",
-                    "HKEY_CLASSES_ROOT",
-                    "HKEY_CURRENT_CONFIG",
-                ]
-                .iter()
-                .any(|known| hive.eq_ignore_ascii_case(known));
+                let mut components = path.split('\\');
+                let hive = components.next().unwrap_or_default();
+                return components.any(str::is_empty)
+                    || ![
+                        "HKEY_LOCAL_MACHINE",
+                        "HKEY_CURRENT_USER",
+                        "HKEY_USERS",
+                        "HKEY_CLASSES_ROOT",
+                        "HKEY_CURRENT_CONFIG",
+                    ]
+                    .iter()
+                    .any(|known| hive.eq_ignore_ascii_case(known));
             }
             // A damaged header can lose both brackets. Never let its values
             // bind to the preceding GUID. A registry value may quote a key path.
-            reg_assignment(line).is_none()
+            !matches!(reg_field(line), Some((_, Some(_))))
                 && (line.starts_with('[')
                     || line.ends_with(']')
                     || line
@@ -739,12 +741,16 @@ fn parse_reg_snapshot(content: &str) -> RegistryKeyMap {
 
 /// Registry names can contain '=' or an escaped quote. Only the equals
 /// sign after the complete name separates the value.
-fn reg_assignment(line: &str) -> Option<(&str, &str)> {
-    static ASSIGNMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"^(@|"(?:\\.|[^"\\])*")\s*="#).expect("valid registry assignment")
+fn reg_field(line: &str) -> Option<(&str, Option<&str>)> {
+    static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^(?:@|"(?:\\.|[^"\\])*")"#).expect("valid registry name")
     });
-    let parts = ASSIGNMENT.captures(line)?;
-    Some((parts.get(1)?.as_str(), line[parts.get(0)?.end()..].trim()))
+    let name = NAME.find(line)?.as_str();
+    let value = line[name.len()..]
+        .trim_start()
+        .strip_prefix('=')
+        .map(str::trim);
+    Some((name, value))
 }
 
 fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
@@ -759,13 +765,15 @@ fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, Option<&
             return None;
         }
         let key = current_key?;
-        let (raw_name, value) = match reg_assignment(line) {
-            Some((name, value)) => (name, Some(value)),
-            // Preserve malformed names as unknown votes on the affected field.
-            None => (
-                line.split_once('=').map_or(line, |(name, _)| name.trim()),
+        let (raw_name, value) = match reg_field(line) {
+            // Missing or doubled opening quotes can obscure the affected field.
+            None | Some(("\"\"", None)) => (
+                line.split_once('=')
+                    .or_else(|| line.split_once(char::is_whitespace))
+                    .map_or(line, |(name, _)| name.trim()),
                 None,
             ),
+            Some(field) => field,
         };
         let name = raw_name.trim_matches('"');
         (!name.is_empty() && name != "@").then_some((key, raw_name, value))

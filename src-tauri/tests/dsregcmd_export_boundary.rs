@@ -239,6 +239,9 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
     }
 
     for child in [
+        r"\00000000-aaaa-4444-bbbb-111111111111",
+        r"00000000-aaaa-4444-bbbb-111111111111\\FirstSync",
+        r"Context\",
         "aAaAaAaG-1111-2222-3333-bBbBbBbBbBbB",
         "aAaAaAa\u{FF27}-1111-2222-3333-bBbBbBbBbBbB",
         "aAaAaAaA\u{FF0D}1111-2222-3333-bBbBbBbBbBbB",
@@ -439,6 +442,13 @@ fn enrollment_export_malformed_state_names_leave_the_state_unknown() {
     for (valid, other) in [(&bare, &braced), (&braced, &bare)] {
         let control = enrollment_export(valid).unwrap();
         assert_eq!(control.enrollments[0].enrollment_state, Some(1));
+        for replacement in ["\"dword:00000000", " dword:00000000"] {
+            let damaged = other.replace("\"=dword:00000001", replacement);
+            for body in [format!("{valid}{damaged}"), format!("{damaged}{valid}")] {
+                let evidence = enrollment_export(&body).unwrap();
+                assert_eq!(evidence.enrollments[0].enrollment_state, None, "{body}");
+            }
+        }
         for name in [
             "\"EnrollmentState",
             "EnrollmentState\"",
