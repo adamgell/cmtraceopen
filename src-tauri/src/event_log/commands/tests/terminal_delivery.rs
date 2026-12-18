@@ -6,14 +6,21 @@ use crate::event_log::live::{append_query_status_gaps, QueryPathStatus, QuerySta
 
 #[test]
 fn sibling_refusal_has_one_consistent_diagnostic_and_a_redacted_finding() {
+    for path in ["HOST-A/ForwardedEvents", "host-a/ForwardedEvents"] {
+        assert_sibling_refusal_is_redacted(path);
+    }
+}
+
+fn assert_sibling_refusal_is_redacted(path: &str) {
+    let statuses = crate::event_log::live::decode_query_path_status_list(
+        vec![path.into()],
+        vec![1314],
+        "HOST-A/Application",
+        Some("HOST-A"),
+    )
+    .unwrap();
     let mut scan = scan_with(0, Vec::new());
-    append_query_status_gaps(
-        &mut scan,
-        &QueryStatusInspection::Available(vec![QueryPathStatus {
-            path: "HOST-A/ForwardedEvents".into(),
-            status: 1314,
-        }]),
-    );
+    append_query_status_gaps(&mut scan, &QueryStatusInspection::Available(statuses));
     let mut aggregation = QueryAggregation::default();
     aggregation.absorb_scan("Application", "HOST-A/Application", scan);
     assert_eq!(aggregation.coverage_gaps.len(), 1);
@@ -22,19 +29,23 @@ fn sibling_refusal_has_one_consistent_diagnostic_and_a_redacted_finding() {
     assert_eq!(gap.source, "HOST-A/ForwardedEvents");
     assert_eq!(gap.unread_channel, None);
     assert!(gap.reason.contains("1314"));
-    assert!(!gap.reason.contains("HOST-A"));
+    assert!(!gap.reason.to_ascii_lowercase().contains("host-a"));
     assert_eq!(
         aggregation.error_messages,
         [format!("{}: {}", gap.source, gap.reason)]
     );
 
     gap.remote_machine = Some("HOST-A".into());
+    super::super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
     let finding = super::super::diagnosis_finding_for_gap(gap);
     assert_eq!(
         finding.coverage_gaps[0].source,
         "[redacted]/ForwardedEvents"
     );
-    assert!(!serde_json::to_string(&finding).unwrap().contains("HOST-A"));
+    assert!(!serde_json::to_string(&finding)
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("host-a"));
 }
 
 fn failed_terminal(

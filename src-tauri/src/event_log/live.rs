@@ -449,9 +449,12 @@ fn qualify_query_status_path(
         {
             return coverage_channel.to_string();
         }
-        if !path.contains('/') {
-            return format!("{prefix}{path}");
-        }
+        let channel = match path.split_once('/') {
+            Some((host, channel)) if host.eq_ignore_ascii_case(machine) => channel,
+            Some(_) => return path.to_string(),
+            None => path,
+        };
+        return format!("{prefix}{channel}");
     } else if path.eq_ignore_ascii_case(coverage_channel) {
         return coverage_channel.to_string();
     }
