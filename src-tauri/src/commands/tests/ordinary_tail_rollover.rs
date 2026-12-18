@@ -115,6 +115,17 @@ fn ordinary_watcher_resumes_after_a_same_length_rewrite_during_pause() {
 
 #[test]
 fn ordinary_watcher_releases_deleted_source_without_publishing_during_pause() {
+    check_paused_deletion(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn ordinary_watcher_flushes_deleted_source_on_shutdown_before_resume() {
+    check_paused_deletion(true);
+}
+
+#[cfg(windows)]
+fn check_paused_deletion(stop: bool) {
     use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -139,7 +150,11 @@ fn ordinary_watcher_releases_deleted_source_without_publishing_during_pause() {
     let mut new = File::create_new(&active).unwrap();
     writeln!(new, "fresh").unwrap();
     drop(new);
-    watch.session.set_paused(false);
+    if stop {
+        watch.session.stop();
+    } else {
+        watch.session.set_paused(false);
+    }
     let end = watch
         .events
         .recv_timeout(Duration::from_secs(5))
@@ -147,6 +162,13 @@ fn ordinary_watcher_releases_deleted_source_without_publishing_during_pause() {
         .payload;
     assert_eq!(end["entries"][0]["message"], "old suffix");
     assert_eq!(end["reset"], false);
+    if stop {
+        assert!(matches!(
+            watch.events.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        return;
+    }
     let reset = watch.event(|event| event["reset"] == true);
     assert_eq!(reset.payload["entries"][0]["message"], "fresh");
 }

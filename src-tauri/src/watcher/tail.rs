@@ -2184,7 +2184,6 @@ where
         let mut paused_end: Option<TailBatch> = None;
         loop {
             if stop_flag_clone.load(Ordering::Relaxed) {
-                emit_final_tail_batch(&mut tail_reader, &mut publish);
                 log::info!("Tail watcher stopped for {}", watch_path.display());
                 break;
             }
@@ -2208,10 +2207,7 @@ where
                         continue;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        emit_final_tail_batch(&mut tail_reader, &mut publish);
-                        break;
-                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
 
@@ -2234,6 +2230,14 @@ where
             }
             poll_at = Instant::now() + poll_interval;
         }
+
+        // A deletion during Pause already drained the reader. Preserve its
+        // final rows on both explicit shutdown and notification disconnect.
+        #[cfg(windows)]
+        if let Some(end) = paused_end.filter(TailBatch::is_reportable) {
+            publish(end, tail_reader.first_generation_id);
+        }
+        emit_final_tail_batch(&mut tail_reader, publish);
     })?;
 
     Ok(TailSession { stop_flag, paused })
