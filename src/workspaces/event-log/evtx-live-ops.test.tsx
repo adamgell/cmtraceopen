@@ -1839,14 +1839,18 @@ describe("event-log live operations", () => {
     expect(failed.tailCoverageGaps).toEqual([stopGap("Command 'evtx_stop_tail' failed.")]);
     expect(useEvtxStore.getState().tailCoverageGaps).toEqual([]);
   });
-  it("blocks Clear while a stale restored watch on the same machine is stopping", async () => {
+  it.each([
+    ["LAB-A", "lab-a"],
+    ["LAB-A.example.", "lab-a.example"],
+    ["LAB-A.example", "lab-a.example."],
+  ])("blocks Clear while a stale restored watch on %s is stopping under %s", async (original, alias) => {
     const channel = "Application";
     const { reset, startLiveTail, clearChannel } = useEvtxStore.getState();
     const select = (remoteMachine: string) => {
       reset();
       useEvtxStore.setState({ sourceMode: "live", remoteMachine, loadedChannels: new Set([channel]) });
     };
-    select("LAB-A");
+    select(original);
     await startLiveTail();
     const restored = deferred<void>();
     const cleanup = deferred<void>();
@@ -1870,7 +1874,7 @@ describe("event-log live operations", () => {
     await waitFor(() => expect(restoredId).toBeDefined());
     select("LAB-B");
     expect((await startLiveTail())[0]?.active).toBe(true);
-    select("lab-a");
+    select(alias);
     restored.resolve(undefined);
     expect((await first).status).toBe("denied");
     expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { channel, requestId: restoredId });

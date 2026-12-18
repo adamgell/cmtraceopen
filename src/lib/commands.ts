@@ -3,6 +3,7 @@ import { isFirewallCoverage, isFirewallDecoding, isFirewallRecord } from "./fire
 import type { FirewallControlToken } from "../types/log";
 import { invoke } from "@tauri-apps/api/core";
 import { boundUtf8WithDigest } from "./bounded-utf8";
+import { remoteHostKey } from "./event-log-machine";
 import type {
   AggregateParseResult,
   FolderListingResult,
@@ -2393,7 +2394,7 @@ function boundDiagnosisCoverageReason(reason: string, remoteMachine?: string): s
   const end = marker.index + remoteMachine.length - 1;
   const contextStart = Math.max(0, start - 2);
   const asciiLowercase = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-  const alias = asciiLowercase(remoteMachine).replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
+  const alias = asciiLowercase(remoteHostKey(remoteMachine)).replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
   // A sentence period ends a hostname, while a dot followed by a label does not.
   const labelChar = "[\\p{Alphabetic}\\p{Number}_-]";
   const leftChar = "[\\p{Alphabetic}\\p{Number}_.-]";

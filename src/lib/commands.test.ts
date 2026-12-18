@@ -1736,6 +1736,22 @@ describe("event-log analysis diagnosis IPC boundary", () => {
     expect(new TextEncoder().encode(coverageGaps[1]?.reason).byteLength).toBeLessThanOrEqual(limit);
   });
 
+  it("hides a clipped remote host even when the reported name omits the DNS root dot", async () => {
+    const remoteMachine = "Lab-Tail-A.example.";
+    const limit = EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT;
+    const prefix = "x".repeat(limit - 31 - 10 - 2) + ": ";
+    const reason = prefix + "LAB-TAIL-A.EXAMPLE: refused " + "y".repeat(100);
+    vi.mocked(invoke).mockResolvedValueOnce(makeValidDiagnosisSummary());
+
+    await diagnoseEventLogAnalysisSession("analysis-session", [
+      { source: remoteMachine + "/Application", remoteMachine, kind: "tailStart", reason },
+    ]);
+
+    const { coverageGaps } = vi.mocked(invoke).mock.calls[0][1] as { coverageGaps: EvtxCoverageGap[] };
+    expect(coverageGaps[0]?.remoteMachine).toBe(remoteMachine);
+    expect(coverageGaps[0]?.reason.replace(/…\[truncated:[0-9a-f]{16}\]$/u, "")).toBe(prefix);
+  });
+
   it("bounds oversized coverage fields and reports exact projection accounting", async () => {
     const oversized = "🙂".repeat(100_000);
     const coverageGaps: EvtxCoverageGap[] = Array.from(

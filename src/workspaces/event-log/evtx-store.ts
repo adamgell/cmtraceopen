@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { remoteHostKey } from "../../lib/event-log-machine";
 import {
   assertParseResultShape,
   formatCoverageGap,
@@ -1270,7 +1271,7 @@ function applyParseResult(
 }
 
 function clearMachineKey(machine: string | null): string | null {
-  return machine?.toLowerCase() ?? null;
+  return machine === null ? null : remoteHostKey(machine).toLowerCase();
 }
 
 export function isEventLogSourceClearing(state: EvtxState): boolean {
