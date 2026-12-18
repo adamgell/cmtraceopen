@@ -1467,7 +1467,12 @@ fn redact_remote_coverage_reason(reason: String, machine: &str, token: &str) -> 
         |character: char| character.is_alphanumeric() || matches!(character, '-' | '_');
     // ASCII case folding keeps byte offsets valid for the original UTF-8 reason.
     let matching_reason = reason.to_ascii_lowercase();
-    let machine = machine.to_ascii_lowercase();
+    // Windows can omit the DNS root dot when reporting a remote endpoint.
+    let machine = machine
+        .strip_suffix('.')
+        .filter(|name| name.ends_with(is_name_character))
+        .unwrap_or(machine)
+        .to_ascii_lowercase();
     let mut redacted = String::new();
     let mut copied_until = 0;
     for (start, matched) in matching_reason.match_indices(machine.as_str()) {

@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn remote_denial_masks_both_root_dot_spellings_without_hiding_a_longer_name() {
+    let session = finalized_session(Vec::new());
+    for (machine, reported) in [
+        ("LAB-TAIL-A.example.", "lab-tail-a.example"),
+        ("LAB-TAIL-A.example", "lab-tail-a.example."),
+    ] {
+        let mut gap = EvtxCoverageGap::new(
+            format!("{machine}/Security"),
+            EvtxCoverageGapKind::AccessDenied,
+            format!("Cannot open remote session to {reported} (Windows error 5). LAB-TAIL-A.example.other is separate."),
+        );
+        gap.remote_machine = Some(machine.into());
+        validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(vec![gap]);
+        let wire = serde_json::to_string(&summary)
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            !wire
+                .replace("lab-tail-a.example.other", "")
+                .contains("lab-tail-a.example"),
+            "{machine}"
+        );
+        assert!(summary.coverage_gaps.iter().any(|gap| {
+            gap.state == CoverageState::AccessDenied
+                && gap.source == "[redacted]/Security"
+                && gap.detail.contains("[redacted]")
+                && gap.detail.contains("Windows error 5")
+                && gap.detail.contains("LAB-TAIL-A.example.other")
+        }));
+    }
+}
+
+#[test]
 fn remote_aliases_do_not_mint_global_tokens_or_merge_equal_totals() {
     let session = finalized_session(Vec::new());
     let aliases = ["LAB-TAIL-A", "LAB-TAIL-B", "[host:0123456789abcdef]"];
