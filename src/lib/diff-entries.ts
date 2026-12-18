@@ -1,4 +1,5 @@
 import type { LogEntry } from "../types/log";
+import { effectiveTimestamps } from "./merge-entries";
 
 // ── Types ─────────────────────────────────────────────────────────────
 
@@ -21,6 +22,29 @@ export interface DiffState {
   onlyBKeys: Set<string>;
   entryClassification: Map<number, "common" | "only-a" | "only-b">;
   stats: DiffStats;
+}
+
+const displayEntries = new WeakMap<DiffState, readonly LogEntry[]>();
+
+export function getDiffDisplayEntries(diff: DiffState): readonly LogEntry[] {
+  const cached = displayEntries.get(diff);
+  if (cached) return cached;
+  const entries = diff.entriesA.concat(diff.entriesB);
+  if (diff.displayMode === "unified") {
+    const times = new Map<LogEntry, number | null>();
+    for (const side of [diff.entriesA, diff.entriesB]) {
+      const keys = effectiveTimestamps(side);
+      side.forEach((entry, index) => times.set(entry, keys[index]));
+    }
+    entries.sort((a, b) => {
+      const left = times.get(a);
+      const right = times.get(b);
+      if (left == null || right == null) return Number(left == null) - Number(right == null);
+      return left - right;
+    });
+  }
+  displayEntries.set(diff, entries);
+  return entries;
 }
 
 export interface DiffStats {

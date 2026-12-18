@@ -28,7 +28,7 @@ use crate::models::log_entry::{
 };
 
 /// Backend-owned parser selection used for both initial parsing and tailing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResolvedParser {
     pub parser: ParserKind,
     pub implementation: ParserImplementation,

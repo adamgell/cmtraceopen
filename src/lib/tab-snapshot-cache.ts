@@ -20,6 +20,9 @@ export type SourceOpenMode =
 
 /** Snapshot of parsed file state cached for instant tab restoration. */
 export interface TabEntrySnapshot {
+  ordinaryTailSeed?: string;
+  /** Accepted rows since a reset. The associated native checkpoint restarts at byte zero. */
+  resetReceipt?: { epoch: number; sequence: number; sourceIdentity?: string };
   entries: LogEntry[];
   formatDetected: LogFormat | null;
   parserSelection: ParserSelectionInfo | null;

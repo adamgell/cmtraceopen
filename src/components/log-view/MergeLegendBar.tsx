@@ -81,6 +81,22 @@ export function MergeLegendBar() {
               }}
             />
             <span>{fileBaseName(fp)}</span>
+            {mergedTabState.unavailableTails?.has(fp) && (
+              <span
+                title="Live updates could not start for this source."
+                style={{ color: tokens.colorStatusWarningForeground1, fontWeight: 600 }}
+              >
+                Not live
+              </span>
+            )}
+            {mergedTabState.partialArchiveSources?.has(fp) && (
+              <span
+                title="Some archived rows in this session could not be read or parsed."
+                style={{ color: tokens.colorStatusWarningForeground1, fontWeight: 600 }}
+              >
+                Partial coverage
+              </span>
+            )}
             <span style={{ color: tokens.colorNeutralForeground3, fontWeight: 600 }}>
               {count}
             </span>

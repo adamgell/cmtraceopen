@@ -21,10 +21,10 @@ function wallClock(display: string | null): string | null {
 }
 
 export function compareEntryTimes(a: LogEntry, b: LogEntry): number {
-  // Ordinary undated rows retain their legacy numeric-zero ordering in every
-  // comparison. Only firewall rows without an epoch form the unplaced group.
-  const leftTime = a.firewall ? a.timestamp : a.timestamp ?? 0;
-  const rightTime = b.firewall ? b.timestamp : b.timestamp ?? 0;
+  // A merged continuation sorts with its record without acquiring a displayed time.
+  // Firewall rows without an epoch keep their source-local wall-clock ordering.
+  const leftTime = a.firewall ? a.timestamp : a.timestamp ?? a.mergeTimestamp ?? 0;
+  const rightTime = b.firewall ? b.timestamp : b.timestamp ?? b.mergeTimestamp ?? 0;
   if (leftTime != null && rightTime != null) return leftTime - rightTime;
   if (leftTime != null) return -1;
   if (rightTime != null) return 1;

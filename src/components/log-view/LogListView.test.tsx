@@ -2,6 +2,9 @@ import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LogListView } from "./LogListView";
+import { formatLogEntryTimestamp } from "../../lib/date-time-format";
+import { mergeEntries } from "../../lib/merge-entries";
+import { firewallEntry } from "../../test-utils/firewall";
 import { useFilterStore } from "../../stores/filter-store";
 import { useLogStore } from "../../stores/log-store";
 import { useMarkerStore } from "../../stores/marker-store";
@@ -59,7 +62,7 @@ vi.mock("./LogRow", () => ({
     rowDomId: string;
     onToggleMarker?: (filePath: string, lineId: number) => void;
   }) => (
-    <div id={rowDomId} className="log-row">
+    <div id={rowDomId} className="log-row" data-time={formatLogEntryTimestamp(entry) ?? ""}>
       <button
         aria-label={`Toggle marker ${entry.id}`}
         onClick={() => onToggleMarker?.(entry.filePath, entry.id)}
@@ -286,6 +289,63 @@ describe("LogListView", () => {
     expect(saveMarkers).toHaveBeenNthCalledWith(1, firstPath);
     expect(saveMarkers).toHaveBeenNthCalledWith(2, secondPath);
   });
+  it("keeps unplaced merged firewall rows last in file order on descending Date/Time", () => {
+    const local = ["2042-04-05 01:00:00", "2042-04-05 23:00:00"].map(
+      (timestampDisplay, index) => firewallEntry({
+        id: index + 1, lineNumber: index + 4, timestampDisplay, message: `local:${index + 4}`,
+      }),
+    );
+    const entries = mergeEntries({
+      app: [makeEntry(1, "/logs/app.log", "epoch"), { ...makeEntry(2, "/logs/app.log", "later"), timestamp: 5 }],
+      local,
+    });
+    useLogStore.setState({ sourceOpenMode: "merged", entries, activeColumns: ["dateTime", "message"] });
+    const view = render(<LogListView />);
+    const sort = view.getByTitle("Sort by Date/Time");
+    fireEvent.click(sort);
+    fireEvent.click(sort);
+    expect(Array.from(view.container.querySelectorAll(".log-row"), (row) => row.textContent))
+      .toEqual(["later", "epoch", "local:4", "local:5"]);
+    expect(view.getByText("local:4")).toHaveAttribute("data-time", local[0].timestampDisplay);
+  });
+
+  it("keeps merged continuations attached when sorting by Date/Time", () => {
+    const rows = (file: string, times: (number | null)[]) =>
+      times.map((timestamp, index) => ({
+        ...makeEntry(index + 1, `/logs/${file}.log`, `${file}:${index + 1}`),
+        timestamp,
+        timestampDisplay: null,
+      }));
+    const entries = mergeEntries({
+      app: rows("app", [null, 1_000, null, 3_000, null]),
+      ime: rows("ime", [-1, 0, 1_000, 2_000]),
+      notes: rows("notes", [null, null]),
+    });
+    useLogStore.setState({
+      sourceOpenMode: "merged",
+      entries,
+      activeColumns: ["severity", "dateTime", "message"],
+    });
+    const view = render(<LogListView />);
+    const sort = view.getByTitle("Sort by Date/Time");
+    const order = () => Array.from(view.container.querySelectorAll(".log-row"),
+      (row) => row.textContent);
+    const early = ["app:1", "app:2", "app:3", "ime:3"];
+    const late = ["app:4", "app:5"];
+    const undated = ["notes:1", "notes:2"];
+    const ascending = ["ime:1", "ime:2", ...early, "ime:4", ...late, ...undated];
+    const descending = [...late, "ime:4", ...early, "ime:2", "ime:1", ...undated];
+    expect(order()).toEqual(ascending);
+    fireEvent.click(sort);
+    const first = order();
+    fireEvent.click(sort);
+    expect([first, order()]).toEqual([ascending, descending]);
+    for (const message of ["app:1", "app:3", "app:5", ...undated]) {
+      expect(view.getByText(message)).toHaveAttribute("data-time", "");
+    }
+    expect(view.getByText("app:2").getAttribute("data-time")).toBeTruthy();
+  });
+
   it("names the active row when it is inside the virtual window", () => {
     virtualWindow.limit = null;
     const entries = [1, 2, 3, 4, 5].map((n) => makeEntry(n, "/logs/alpha.log"));

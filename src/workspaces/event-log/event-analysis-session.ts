@@ -377,10 +377,20 @@ function analysisRecordInput(record: EvtxRecord): {
   return { input, serializedBytes: inputBytes };
 }
 
-function analysisEntryInput(entry: LogEntry): {
+function analysisEntryInput(displayEntry: LogEntry): {
   input: EventLogAnalysisLogEntryInput;
   serializedBytes: number;
 } {
+  let entry = displayEntry;
+  if (displayEntry.sourceRecordId !== undefined || displayEntry.retiredSource !== undefined) {
+    const { sourceRecordId, mergeTimestamp: _mergeTimestamp, retiredSource, ...sourceEntry } = displayEntry;
+    entry = {
+      ...sourceEntry,
+      id: sourceRecordId ?? sourceEntry.id,
+      filePath: retiredSource?.path ?? sourceEntry.filePath,
+    };
+  }
+
   const originalSerializedBytes = entrySerializedBytes(entry);
   let input: EventLogAnalysisLogEntryInput = {
     entry,

@@ -62,9 +62,16 @@ pub fn parse_file_identified(
     parse_file_with_artifacts(path).map(|a| (a.result, a.selection, a.identity))
 }
 
+pub(crate) fn prefix_sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
 pub struct NativeParseArtifacts {
+    pub(crate) prefix_sha256: Option<[u8; 32]>,
     pub result: ParseResult,
     pub selection: ResolvedParser,
+    pub(crate) next_tail_line: u32,
     pub identity: Option<crate::fs_identity::FileIdentity>,
     pub firewall: Option<firewall_source::FirewallSourceSnapshot>,
 }
@@ -102,6 +109,8 @@ pub fn parse_file_with_artifacts(path: &str) -> Result<NativeParseArtifacts, Str
                     // The EVTX reader opens its own handle, so no identity is claimed
                     // for it rather than one that might describe a later file.
                     return Ok(NativeParseArtifacts {
+                        prefix_sha256: None,
+                        next_tail_line: result.total_lines.saturating_add(1),
                         result,
                         selection,
                         identity: None,
@@ -142,6 +151,13 @@ fn parse_opened_file_with_artifacts(
     // their existing decoding behavior, including CRLF normalization.
     let content = decode_bytes(&bytes, detect_encoding(&bytes))?;
     let selection = detect::detect_parser(path, &content);
+    // IME can finish a record before the physical line ends. Capture this
+    // from the same decoded snapshot as the byte offset, before any rotation.
+    let open_ime_line = matches!(
+        selection.specialization,
+        Some(crate::models::log_entry::ParserSpecialization::Ime)
+    ) && !content.is_empty()
+        && !content.ends_with('\n');
     let (mut result, firewall) =
         if selection.parser == crate::models::log_entry::ParserKind::WindowsFirewall {
             drop(content);
@@ -156,6 +172,12 @@ fn parse_opened_file_with_artifacts(
         };
     result.modified_unix_ms = modified_unix_ms;
     Ok(NativeParseArtifacts {
+        prefix_sha256: firewall.is_none().then(|| prefix_sha256(&bytes)),
+        next_tail_line: if open_ime_line {
+            result.total_lines.max(1)
+        } else {
+            result.total_lines.saturating_add(1)
+        },
         result,
         selection,
         identity,

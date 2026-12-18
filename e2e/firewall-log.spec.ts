@@ -15,6 +15,8 @@ test("synthetic firewall open, raw fields, coverage, replacement and empty reset
     snapshot.firewallCoverage = firewallCoverage({ padding: { count: "12", lines: [1] }, unplacedTimestamps: { count: "1", lines: [4] } });
     const testWindow = window as typeof window & { firewallControl?: unknown; copiedRaw?: string };
     window.__e2e_ipc_overrides__["open_log_file"] = () => snapshot;
+    let watchEpoch = 0;
+    window.__e2e_ipc_overrides__["allocate_tail_watch_epoch"] = () => ++watchEpoch;
     window.__e2e_ipc_overrides__["start_tail"] = (args: { firewallControl: unknown }) => { testWindow.firewallControl = args.firewallControl; };
     window.__e2e_ipc_overrides__["stop_tail"] = () => {};
     window.__e2e_ipc_overrides__["resume_tail"] = () => {};

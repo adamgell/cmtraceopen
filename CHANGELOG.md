@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Tailing around comparisons**: The comparison uses a fixed snapshot while the source log continues to receive live rows. Closing the comparison shows the updated log. Late tail events cannot refill a closed merged view.
+
+- **Merged tabs update live**: A tab made with Merge tabs now tails every one of its source files, starting where each file's tab had read to, and slots new lines into time order without re-sorting the whole timeline. Previously it was a snapshot of the moment it was created and kept tailing only the file that had been open. Pause, close, truncation/rotation and multi-line record amendments apply per source, and a source hidden in the merge legend keeps accumulating lines. Windows Firewall sources in a merged tab remain a snapshot.
+
+- **Verified Windows rollover history**: When a merged tab can verify that the old file was renamed, it keeps the preceding generation and any complete rows read from its archive. A buffered final line is included when the archive reaches a readable end. The replacement starts at line one. If a merged log misses a batch or replayed rows disagree with the displayed history, the tab shows **Partial coverage**. Live updates for that source pause across watcher restarts until a complete replacement arrives. Merging a log after truncation uses its current rows. Opening a log from macOS diagnostics stops the previous merged view from overwriting it.
+
+- **Untimestamped lines in merged tabs**: Lines with no timestamp of their own, such as stack-trace frames in timestamped text logs, now stay under the record above them in the same file instead of collecting at the end of the merged timeline. Their Date/Time column stays empty. Files with no timestamps at all are still placed after every timestamped entry, and correlated-entry lookup accounts for the new ordering.
+
 ### Security
 
 - Secure Boot elevation passes file paths as literal arguments and preserves PowerShell output and exit codes, including when a path contains spaces, apostrophes or brackets (#682).

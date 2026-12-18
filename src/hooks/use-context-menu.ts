@@ -10,6 +10,7 @@ import { useFilterStore } from "../stores/filter-store";
 import { useLogStore } from "../stores/log-store";
 import { useUiStore } from "../stores/ui-store";
 import { useMarkerStore } from "../stores/marker-store";
+import { findMergedActiveLine } from "../lib/merge-entries";
 import type { LogEntry } from "../types/log";
 
 function truncate(text: string, max: number): string {
@@ -33,12 +34,26 @@ function formatLine(entry: LogEntry): string {
   return parts.join("\t");
 }
 
-export function useContextMenu() {
+export function useContextMenu(fromMergedTab: boolean) {
   const addQuickFilter = useFilterStore((s) => s.addQuickFilter);
 
   const showContextMenu = useCallback(
     async (entry: LogEntry, event: React.MouseEvent) => {
       event.preventDefault();
+
+      const initialMerge = fromMergedTab ? useLogStore.getState().mergedTabState : null;
+      const sourcePaths = !entry.retiredSource && initialMerge?.mergedEntries.includes(entry)
+        ? initialMerge.sourceFilePaths
+        : undefined;
+      const currentMergedRow = (state: ReturnType<typeof useLogStore.getState>) => {
+        const merged = state.mergedTabState;
+        if (!sourcePaths || state.sourceOpenMode !== "merged" || merged?.sourceFilePaths !== sourcePaths) {
+          return undefined;
+        }
+        return merged.mergedEntries.find(
+          (row) => row.id === entry.id && row.filePath === entry.filePath && !row.retiredSource,
+        );
+      };
 
       const errorCode = findErrorCode(entry);
       const messagePreview = truncate(entry.message, 40);
@@ -126,14 +141,17 @@ export function useContextMenu() {
           text: "Jump to Line\u2026",
           action: () => {
             setTimeout(() => {
+              if (fromMergedTab && !currentMergedRow(useLogStore.getState())) return;
               const input = window.prompt("Jump to line:");
               if (!input) return;
               const targetLine = parseInt(input, 10);
               if (isNaN(targetLine)) return;
               const logState = useLogStore.getState();
+              if (fromMergedTab && !currentMergedRow(logState)) return;
               const entries = logState.entries;
-              const target = entries.find((e) => e.lineNumber >= targetLine)
-                ?? entries[entries.length - 1];
+              const target = fromMergedTab
+                ? findMergedActiveLine(entries, entry.filePath, targetLine)
+                : entries.find((e) => e.lineNumber >= targetLine) ?? entries[entries.length - 1];
               if (target) {
                 logState.selectEntry(target.id);
               }
@@ -219,13 +237,17 @@ export function useContextMenu() {
         );
       }
 
-      if (entry.sourceFile) {
+      const sourceFile = entry.retiredSource ? null : entry.sourceFile;
+      const canOpenSource = () =>
+        !fromMergedTab || currentMergedRow(useLogStore.getState())?.sourceFile === sourceFile;
+      if (sourceFile && canOpenSource()) {
         items.push(
           await MenuItem.new({
             id: "open-source-file",
-            text: `Open Source File`,
+            text: "Open Source File",
             action: () => {
-              invoke("reveal_in_file_manager", { path: entry.sourceFile! }).catch(console.error);
+              if (!canOpenSource()) return;
+              invoke("reveal_in_file_manager", { path: sourceFile }).catch(console.error);
             },
           })
         );
@@ -234,7 +256,7 @@ export function useContextMenu() {
       const menu = await Menu.new({ items });
       await menu.popup();
     },
-    [addQuickFilter]
+    [addQuickFilter, fromMergedTab]
   );
 
   return { showContextMenu };
