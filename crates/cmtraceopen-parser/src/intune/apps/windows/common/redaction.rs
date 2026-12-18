@@ -1094,7 +1094,10 @@ pub(crate) fn project_xml_fields<'a>(
     }
     if blank_repeats.is_none()
         && (!value.contains('<')
-            || (!value.contains('&') && !value.contains("<![CDATA[") && !value.contains("<!--")))
+            || (!value.contains('&')
+                && !value.contains("<![CDATA[")
+                && !value.contains("<!--")
+                && !value.contains("<?")))
     {
         return Some(Cow::Borrowed(value));
     }
@@ -1113,7 +1116,7 @@ pub(crate) fn project_xml_fields<'a>(
     for span in spans {
         let tag = &value[span.clone()];
         let cdata = tag.strip_prefix("<![CDATA[");
-        let joined = cdata.is_some() || tag.starts_with("<!--");
+        let joined = cdata.is_some() || tag.starts_with("<!--") || tag.starts_with("<?");
         let source = &value[cursor..span.start];
         if joined
             || cursor != start

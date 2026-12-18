@@ -2296,8 +2296,8 @@ fn mask_xml_layer(
                 body.push_str(&value[from..end]);
                 continue;
             }
-            Ok(Event::Comment(_)) if body_start.is_some() => {
-                // A comment is outside the text. The next CDATA still records a break.
+            Ok(Event::Comment(_) | Event::PI(_)) if body_start.is_some() => {
+                // Neither contributes text. The next CDATA still records a break.
                 continue;
             }
             event => event,
@@ -2323,24 +2323,18 @@ fn mask_xml_layer(
             boundaries.clear();
         }
         let (element, empty) = match event {
-            Ok(Event::Comment(_)) if mode == XmlMask::Complete => {
-                // Keep the text boundary for credential masking, but a comment is not evidence.
+            Ok(Event::Comment(_) | Event::PI(_)) if mode == XmlMask::Complete => {
+                // Keep the text boundary for masking without treating markup as evidence.
                 copy_visible(&mut masked, copied, start);
                 masked.push_str("<!---->");
                 copied = reader.buffer_position() as usize;
                 continue;
             }
             Ok(Event::Start(_) | Event::Empty(_)) if mode == XmlMask::CdataOnly => continue,
-            Ok(Event::PI(_)) if mode != XmlMask::Complete => continue,
+            Ok(Event::PI(_)) => continue,
             Err(_) if mode == XmlMask::EventPart => break,
             Ok(Event::Start(element)) => (element, false),
             Ok(Event::Empty(element)) => (element, true),
-            Ok(Event::PI(_)) => {
-                copy_visible(&mut masked, copied, start);
-                masked.push_str("[redacted]");
-                copied = reader.buffer_position() as usize;
-                continue;
-            }
             Ok(Event::Eof) => break,
             Err(_) => {
                 copy_visible(&mut masked, copied, start);
@@ -2550,7 +2544,9 @@ fn adapt_event_entry_for_family(
     let mut identity_fields = RenderedFields::new();
     let mut hidden_xml = HiddenEventFields::default();
     let mut pending_credential = EMPTY_CREDENTIAL.is_match(&entry.message);
-    for field in event_data {
+    let may_have_clipped_values =
+        entry.message.len() <= MAX_REDACTION_TEXT_BYTES && entry.message.contains("...");
+    for (index, field) in event_data.iter().enumerate() {
         let hidden = pending_credential;
         let assignment = split_event_data_field(field);
         let sensitive = assignment
@@ -2606,6 +2602,21 @@ fn adapt_event_entry_for_family(
             }
         } else if !hidden {
             token_fields.push((Some(visible_fields.len() - 1), field.as_str()));
+            // A native fallback can cut an identifier before its identifying suffix.
+            // Suppress only the unsafe duplicate. The complete field remains evidence.
+            if let Some((name, value)) = assignment.filter(|_| may_have_clipped_values && index < 5)
+            {
+                if let Cow::Owned(short) = event_data_summary_value(value) {
+                    if entry.message.contains(&short)
+                        && event_data_summary_value(&redact_event_message(value)) != short
+                    {
+                        identity_fields
+                            .entry(name.trim().to_owned())
+                            .or_default()
+                            .push(Cow::Owned(short));
+                    }
+                }
+            }
         }
     }
     if let Cow::Owned(message) =

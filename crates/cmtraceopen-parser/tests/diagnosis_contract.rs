@@ -1943,6 +1943,40 @@ fn nested_secret_does_not_contradict_mdm_success() {
 }
 
 #[test]
+fn fallback_diagnosis_masks_identifiers_cut_mid_value() {
+    use cmtraceopen_parser::diagnosis::event_data_summary_value;
+    for (value, fragment) in [
+        ("jane.doe@example.invalid", "jane.doe"),
+        ("S-1-5-21-397955417-626881126-188441444-1010", "S-1-5-21"),
+    ] {
+        let full = format!("{} {value}", "x".repeat(68));
+        let short = event_data_summary_value(&full);
+        assert!(short.ends_with(&format!("{fragment}...")));
+        let message = format!("Status: Failure; Message: {short}; ErrorCode: 0x80070005");
+        let event = adapt_event_entry_with_data(
+            event_entry(&message),
+            &[
+                "Status=Failure".into(),
+                format!("Message={full}"),
+                "ErrorCode=0x80070005".into(),
+            ],
+        );
+        let summary = redacted_display_projection(summarize_cross_source(
+            vec![event],
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(summary
+            .findings
+            .iter()
+            .any(|finding| finding.class == FindingClass::ConfirmedFailure));
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(!serialized.contains(fragment), "fallback leaked {fragment}");
+        assert!(serialized.contains("0x80070005"));
+    }
+}
+
+#[test]
 fn structured_account_name_does_not_contradict_mdm_success() {
     let mut entry = event_entry("MDM enrollment event received");
     entry.severity = EventLogSeverity::Information;
@@ -2043,6 +2077,8 @@ fn multiline_message_masks_the_account_in_tokens_and_projected_findings() {
 fn xml_account_boundaries_keep_only_the_adjacent_error_code() {
     for field in [
         r#"<Message>Account&#x20;Name: 0x80070490</Message>"#,
+        r#"<Data Name="Message">Account Name: <?trace source="unit"?>0x80070490</Data>"#,
+        r#"<Data Name="Message">Workstation<?trace source="unit"?> Name: 0x80070490</Data>"#,
         r#"<Data Name="Message">Account Name: <![CDATA[0x80070490]]></Data>"#,
         r#"<Data Name="Message"><![CDATA[Account Name: ]]>0x80070490</Data>"#,
         r#"<Data Name="Account Name">0x80070490</Data>"#,

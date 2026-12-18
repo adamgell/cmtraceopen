@@ -346,6 +346,8 @@ fn xml_account_boundaries_hide_the_account_and_keep_the_adjacent_error_code() {
     let error = r#"<Data Name="ErrorCode">0x80070005</Data>"#;
     for field in [
         r#"<Data Name="Message">Account Name: <![CDATA[0x80070490]]></Data>"#,
+        r#"<Data Name="Message">Account Name: <?trace source="unit"?>0x80070490</Data>"#,
+        r#"<Data Name="Message">Workstation<?trace source="unit"?> Name: 0x80070490</Data>"#,
         r#"<Data Name="Message"><![CDATA[Account Name: ]]>0x80070490</Data>"#,
         r#"<Data Name="Account Name">0x80070490</Data>"#,
         r#"<Data Name="Account Name"><![CDATA[0x80070490]]></Data>"#,
