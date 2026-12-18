@@ -186,6 +186,7 @@ describe("buildEventLogAnalysisSession", () => {
       level: "Information",
       computer: "TEST-PC",
       message: oversizedMessage,
+      sessionId: "S".repeat(300),
       eventData,
       rawXml: "<Event><System><EventID>42</EventID></System></Event>",
       sourceLabel: "sample.evtx",
@@ -222,6 +223,10 @@ describe("buildEventLogAnalysisSession", () => {
 
     const projected = outboundRecords[0].record;
     expect(projected).not.toBe(record);
+    expect(projected.sessionId).toBe(
+      `${"S".repeat(225)}…[truncated:366cc5419687a304]`,
+    );
+    expect(record.sessionId).toBe("S".repeat(300));
     expect(projected.provider).toBe(record.provider);
     expect(projected.channel).toBe(record.channel);
     expect(projected.eventId).toBe(record.eventId);

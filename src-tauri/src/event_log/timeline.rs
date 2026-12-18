@@ -8,11 +8,11 @@
 
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
-    bundle_from_source, correlate_origins_with_omissions, event_copy_key, event_origin_base_id,
+    bundle_from_source, correlate_origins_with_prior_gaps, event_copy_key, event_origin_base_id,
     event_record_reuse_gap, from_log_entry, has_reused_event_record_numbers,
-    is_transport_projected, merge, origin_sort_cmp, TimelineItem, TimelineOrigin, TimelineSeverity,
-    UnifiedTimeline, UnplacedItem, UnplacedReason, REUSED_EVENT_RECORD_ID,
-    TRANSPORT_PROJECTED_EVENT,
+    is_transport_projected, merge, origin_sort_cmp, TimelineCoverageGap, TimelineItem,
+    TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem, UnplacedReason,
+    MAX_CORRELATION_GAPS, REUSED_EVENT_RECORD_ID, TRANSPORT_PROJECTED_EVENT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -45,9 +45,16 @@ fn severity_of(level: EvtxLevel) -> TimelineSeverity {
 }
 
 fn compact_text_digest(value: &str) -> String {
+    compact_digest(value, false)
+}
+
+fn compact_digest(value: &str, fold_ascii: bool) -> String {
     let mut first = 2_166_136_261_u32;
     let mut second = first ^ 0x9e37_79b9;
-    for &byte in value.as_bytes() {
+    for mut byte in value.bytes() {
+        if fold_ascii {
+            byte.make_ascii_lowercase();
+        }
         first = (first ^ u32::from(byte)).wrapping_mul(16_777_619);
         second = (second ^ u32::from(byte ^ 0xa5)).wrapping_mul(16_777_619);
     }
@@ -74,10 +81,18 @@ fn compact_timeline_text(value: &str, max_bytes: usize) -> (String, bool) {
 // Use the same UTF-8 boundary and digest as boundUtf8WithDigest in the
 // browser. A projected peer still disproves uniqueness of a complete pair.
 fn compact_timeline_identity(value: &mut String) -> bool {
+    compact_identity_field(value, false)
+}
+
+fn compact_correlation_identity(value: &mut String) -> bool {
+    compact_identity_field(value, true)
+}
+
+fn compact_identity_field(value: &mut String, fold_ascii: bool) -> bool {
     if value.len() <= MAX_TIMELINE_IDENTITY_TEXT_BYTES {
         return false;
     }
-    let suffix = format!("…[truncated:{}]", compact_text_digest(value));
+    let suffix = format!("…[truncated:{}]", compact_digest(value, fold_ascii));
     let mut end = MAX_TIMELINE_IDENTITY_TEXT_BYTES - suffix.len();
     while !value.is_char_boundary(end) {
         end -= 1;
@@ -102,7 +117,7 @@ fn compact_timeline_origin(origin: &mut TimelineOrigin) -> bool {
                 changed |= compact_timeline_identity(value);
             }
             changed |= component.as_mut().is_some_and(compact_timeline_identity);
-            changed |= machine.as_mut().is_some_and(compact_timeline_identity);
+            changed |= machine.as_mut().is_some_and(compact_correlation_identity);
             changed |= bundle.as_mut().is_some_and(compact_timeline_identity);
         }
         TimelineOrigin::Event {
@@ -123,20 +138,21 @@ fn compact_timeline_origin(origin: &mut TimelineOrigin) -> bool {
             ..
         } => {
             changed |= compact_event_stable_id(stable_id);
-            for value in [source, channel, provider] {
-                changed |= compact_timeline_identity(value);
+            changed |= compact_timeline_identity(source);
+            for value in [channel, provider] {
+                changed |= compact_correlation_identity(value);
             }
             for value in [
                 machine,
-                bundle,
                 activity_id,
                 related_activity_id,
                 session_id,
                 device_id,
                 user_id,
-                process_start_time,
-                record_id_text,
             ] {
+                changed |= value.as_mut().is_some_and(compact_correlation_identity);
+            }
+            for value in [bundle, process_start_time, record_id_text] {
                 changed |= value.as_mut().is_some_and(compact_timeline_identity);
             }
             if identity_conflicts.len() > MAX_TIMELINE_IDENTITY_CONFLICTS {
@@ -666,29 +682,11 @@ fn select_correlation_origins<'a>(
 /// Provider/channel/record identity alone is unique row provenance, not a cross-record
 /// correlation candidate. Skipping those ordinary origins is neutral and keeps an all-channel
 /// timeline from materializing hundreds of thousands of owned correlation observations.
-fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize) {
-    // A preview, decimal spelling or occurrence suffix can differ between copies.
-    // Retain every navigation row but count each source observation only once.
-    {
-        let mut seen = HashMap::new();
-        for origin in timeline
-            .items
-            .iter_mut()
-            .map(|item| &mut item.origin)
-            .chain(timeline.unplaced.iter_mut().map(|item| &mut item.origin))
-        {
-            if let TimelineOrigin::Event {
-                stable_id,
-                observation_digest: Some(digest),
-                duplicate_of,
-                ..
-            } = origin
-            {
-                let first = seen.entry(&*digest).or_insert(stable_id.as_str());
-                *duplicate_of = (*first != stable_id.as_str()).then(|| (*first).to_owned());
-            }
-        }
-    }
+fn refresh_correlations_with_limit(
+    timeline: &mut UnifiedTimeline,
+    limit: usize,
+    prior_gaps: &[&TimelineCoverageGap],
+) {
     let all_origins = || {
         timeline
             .items
@@ -749,7 +747,8 @@ fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize)
         .skip(retained_origin_count)
         .take(omitted_origin_count)
         .chain(origins().filter(|origin| is_transport_projected(origin)));
-    let (edges, mut gaps) = correlate_origins_with_omissions(projection.origins, omitted_origins);
+    let (edges, mut gaps) =
+        correlate_origins_with_prior_gaps(projection.origins, omitted_origins, prior_gaps);
     let reuse_gap = event_record_reuse_gap();
     if !gaps.contains(&reuse_gap) && has_reused_event_record_numbers(origins()) {
         gaps.push(reuse_gap);
@@ -764,10 +763,6 @@ fn refresh_correlations_with_limit(timeline: &mut UnifiedTimeline, limit: usize)
     }
     timeline.edges = edges;
     timeline.coverage_gaps = gaps;
-}
-
-fn refresh_correlations(timeline: &mut UnifiedTimeline) {
-    refresh_correlations_with_limit(timeline, MAX_TIMELINE_CORRELATION_ORIGINS);
 }
 
 enum PendingEventItem {
@@ -959,7 +954,11 @@ impl TimelineBuilder {
         )
     }
 
-    pub(crate) fn finish(mut self) -> UnifiedTimeline {
+    pub(crate) fn finish(self) -> UnifiedTimeline {
+        self.finish_with_prior_gaps(&[])
+    }
+
+    fn finish_with_prior_gaps(mut self, prior: &[TimelineCoverageGap]) -> UnifiedTimeline {
         self.events.sort_by(|left, right| {
             left.message()
                 .cmp(right.message())
@@ -979,12 +978,33 @@ impl TimelineBuilder {
             .map(|item| &item.origin)
             .chain(unplaced.iter().map(|item| &item.origin))
             .filter(|origin| matches!(origin, TimelineOrigin::Event { .. }));
+        // Only preexisting rows can own a saved gap. Index the bounded gap
+        // list rather than copying the entire set of retained row IDs.
+        let mut pending: HashMap<_, _> = prior
+            .iter()
+            .take(MAX_CORRELATION_GAPS)
+            .map(|gap| (gap.source.as_str(), gap))
+            .collect();
+        let mut prior_gaps = Vec::new();
+        if !pending.is_empty() {
+            for origin in retained.clone() {
+                if let TimelineOrigin::Event { stable_id, .. } = origin {
+                    if let Some(gap) = pending.remove(stable_id.as_str()) {
+                        prior_gaps.push(gap);
+                    }
+                }
+            }
+        }
         let retained_len = retained.clone().count();
         let mut occurrences = event_occurrences(
             retained.chain(self.events.iter().map(PendingEvent::origin)),
             retained_len,
         )
         .into_iter();
+        // Display sorting can put a new copy ahead of the retained original.
+        // Reserve originals first, then surviving copies, then new observations.
+        let mut seen = HashMap::new();
+        let mut copies = Vec::new();
         for (origin, occurrence) in placed
             .iter_mut()
             .map(|item| &mut item.origin)
@@ -993,10 +1013,43 @@ impl TimelineBuilder {
             .zip(&mut occurrences)
         {
             apply_event_occurrence(origin, occurrence, false);
+            match origin {
+                TimelineOrigin::Event {
+                    observation_digest: Some(_),
+                    duplicate_of: Some(_),
+                    ..
+                } => copies.push(origin),
+                TimelineOrigin::Event {
+                    stable_id,
+                    observation_digest: Some(digest),
+                    ..
+                } => {
+                    seen.insert(&*digest, stable_id.as_str());
+                }
+                _ => {}
+            }
         }
-
-        for (mut pending, occurrence) in self.events.into_iter().zip(occurrences) {
+        for (pending, occurrence) in self.events.iter_mut().zip(occurrences) {
             apply_event_occurrence(pending.origin_mut(), occurrence, true);
+        }
+        for origin in copies
+            .into_iter()
+            .chain(self.events.iter_mut().map(PendingEvent::origin_mut))
+        {
+            if let TimelineOrigin::Event {
+                stable_id,
+                observation_digest: Some(digest),
+                duplicate_of,
+                ..
+            } = origin
+            {
+                let first = seen.entry(&*digest).or_insert(stable_id.as_str());
+                *duplicate_of = (*first != stable_id.as_str()).then(|| (*first).to_owned());
+            }
+        }
+        drop(seen);
+
+        for pending in self.events {
             match pending.item {
                 PendingEventItem::Placed(item) => placed.push(item),
                 PendingEventItem::Unplaced(item) => unplaced.push(item),
@@ -1004,7 +1057,11 @@ impl TimelineBuilder {
         }
 
         let mut timeline = merge(placed, unplaced);
-        refresh_correlations(&mut timeline);
+        refresh_correlations_with_limit(
+            &mut timeline,
+            MAX_TIMELINE_CORRELATION_ORIGINS,
+            &prior_gaps,
+        );
         timeline.projection = cmtraceopen_parser::unified_timeline::TimelineProjection {
             compacted_items: self.bounded_projection_item_count,
             projected_messages: self.projected_message_count,
@@ -1114,7 +1171,7 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[E
             }
         }
     }
-    *timeline = builder.finish();
+    *timeline = builder.finish_with_prior_gaps(&prior);
     timeline
         .coverage_gaps
         .extend(prior.into_iter().filter(|gap| {
@@ -1606,7 +1663,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut timeline = build(&[], &records);
 
-        refresh_correlations_with_limit(&mut timeline, 2);
+        refresh_correlations_with_limit(&mut timeline, 2, &[]);
 
         assert_eq!(timeline.edges.len(), 1);
         let edge = &timeline.edges[0];
@@ -1668,7 +1725,7 @@ mod tests {
             omitted.activity_id = Some(activity_id.into());
             let mut timeline = build(&[], &[first.clone(), second.clone(), omitted]);
 
-            refresh_correlations_with_limit(&mut timeline, 2);
+            refresh_correlations_with_limit(&mut timeline, 2, &[]);
 
             assert_eq!(timeline.edges.len(), 1, "{machine} {activity_id}");
             assert_eq!(

@@ -304,8 +304,10 @@ fn omitted_reused_id_disproves_a_unique_partner_but_a_replay_does_not() {
         if let TimelineOrigin::Event { activity_id, .. } = &mut other {
             *activity_id = Some("other-activity".into());
         }
-        let (full, _) = correlate_origins([&a, &b, &other]);
+        let (full, full_gaps) = correlate_origins([&a, &b, &other]);
         let (limited, limited_gaps) = correlate_origins_with_omissions([&a, &b], [&other]);
+        assert!(full_gaps.contains(&event_record_reuse_gap()));
+        assert!(limited_gaps.contains(&event_record_reuse_gap()), "{id}");
         if id == "activity-a" {
             let gap = limited[0]
                 .coverage
@@ -340,6 +342,7 @@ fn omitted_reused_id_disproves_a_unique_partner_but_a_replay_does_not() {
             correlate_origins_with_omissions([&a, &b], [&other]),
         ] {
             assert_eq!(result.len(), 1);
+            assert!(!gaps.contains(&event_record_reuse_gap()));
             let edge = &result[0];
             assert_eq!(edge.id, expected.id);
             assert_eq!(edge.strength, expected.strength, "projected {id}");

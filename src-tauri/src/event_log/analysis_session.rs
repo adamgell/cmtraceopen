@@ -300,10 +300,11 @@ impl EventLogAnalysisSession {
                 if let DiagnosisRecordIdentity::Malformed { detail } = &identity {
                     *self.identity_gap_counts.entry(detail.clone()).or_default() += 1;
                     sanitize_malformed_timeline_record(&mut record);
+                    // Sanitization discarded evidence needed to prove two rows are copies.
                     self.builder
                         .as_mut()
                         .expect("active builder checked above")
-                        .push_analysis_record(&record, original_serialized_bytes.is_some());
+                        .push_analysis_record(&record, true);
                     continue;
                 }
             }
@@ -2735,6 +2736,39 @@ mod tests {
         assert!(projection_gap
             .detail
             .contains("omitted 6 nested detail rows"));
+    }
+
+    #[test]
+    fn malformed_session_rows_cannot_prove_copies_after_sanitization() {
+        use cmtraceopen_parser::unified_timeline::{origin_id, TimelineOrigin};
+
+        let mut first = record(1234, 1_000, "malformed identity");
+        first.event_record_id_text = Some("not-decimal".into());
+        first.activity_id = Some("{first-activity}".into());
+        let mut second = first.clone();
+        second.raw_xml =
+            "<Event><System><EventRecordID>1234</EventRecordID></System></Event>".into();
+        let page = finalized_session(vec![first, second]).page(0, 2).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_ne!(
+            origin_id(&page.items[0].origin),
+            origin_id(&page.items[1].origin)
+        );
+        assert_eq!(page.total_edges, 0);
+        assert_eq!(page.total_coverage_gaps, 1);
+        assert_eq!(
+            page.coverage_gaps_preview[0].source,
+            "event-record-identity"
+        );
+        assert!(page.items.iter().all(|item| matches!(
+            &item.origin,
+            TimelineOrigin::Event {
+                activity_id: None,
+                duplicate_of: None,
+                observation_digest: None,
+                ..
+            }
+        )));
     }
 
     #[test]
