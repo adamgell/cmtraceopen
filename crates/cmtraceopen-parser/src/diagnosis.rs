@@ -6,7 +6,9 @@
 //! source-specific evidence that produced a conclusion.
 
 use crate::error_db::lookup::{detect_error_code_spans, lookup_error_code, ErrorLookupResult};
-use crate::intune::apps::windows::common::redact_text;
+use crate::intune::apps::windows::common::{
+    redact_text, redact_text_with_field_spans, redact_text_with_spans, split_leading_token,
+};
 use crate::intune::apps::windows::ime::models::{EventLogChannel, EventLogEntry, EventLogSeverity};
 use crate::intune::enrollment::windows::esp::{
     EspDiagnosticFinding, EspEvidenceRef, EspFindingConfidence, EspFindingSeverity,
@@ -1399,6 +1401,10 @@ pub fn adapt_event_entry_with_data(entry: EventLogEntry, event_data: &[String]) 
 }
 
 fn redact_diagnostic_xml(value: &str) -> String {
+    redact_text(&mask_diagnostic_xml_fields(value))
+}
+
+fn mask_diagnostic_xml_fields(value: &str) -> String {
     const SENSITIVE_FIELDS: &str = concat!(
         "Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|",
         "SerialKey|Serial|ApiKey|Api_Key|ApiSecret|Api_Secret|AccessToken|",
@@ -1456,10 +1462,9 @@ fn redact_diagnostic_xml(value: &str) -> String {
     let masked = SENSITIVE_NAMED_ELEMENT_RE
         .replace_all(&masked, "$1[redacted]$2")
         .into_owned();
-    let masked = SENSITIVE_NAMED_ELEMENT_OPEN_RE
+    SENSITIVE_NAMED_ELEMENT_OPEN_RE
         .replace_all(&masked, "<${tag}>")
-        .into_owned();
-    redact_text(&masked)
+        .into_owned()
 }
 
 /// Adapts an event while scanning both normalized fields and the provider's raw XML for error
@@ -1972,20 +1977,70 @@ pub struct DiagnosisSummary {
     pub overview: DiagnosisOverview,
 }
 
-fn redact_identifier(value: &str, machines: &BTreeMap<String, String>) -> String {
-    let mut redacted = redact_diagnostic_xml(value);
-    let mut ordered = machines.iter().collect::<Vec<_>>();
-    ordered.sort_by(|left, right| {
-        right
-            .0
-            .len()
-            .cmp(&left.0.len())
-            .then_with(|| left.0.cmp(right.0))
-    });
-    for (machine, replacement) in ordered {
-        redacted = redacted.replace(machine, replacement);
+// Match longest first at each source position. Never scan a replacement again.
+fn replace_machine_names(value: &str, names: &[(&str, &str)]) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut cursor = 0;
+    for (start, _) in value.char_indices() {
+        if start < cursor {
+            continue;
+        }
+        if let Some(&(name, replacement)) = names
+            .iter()
+            .find(|&&(name, _)| value[start..].starts_with(name))
+        {
+            output.push_str(&value[cursor..start]);
+            output.push_str(replacement);
+            cursor = start + name.len();
+        }
     }
-    redacted
+    output.push_str(&value[cursor..]);
+    output
+}
+
+fn redact_identifier(value: &str, machines: &BTreeMap<String, String>) -> String {
+    let mut ordered = machines
+        .iter()
+        .filter(|(name, _)| !name.is_empty() && value.contains(name.as_str()))
+        .map(|(name, replacement)| (name.as_str(), replacement.as_str()))
+        .collect::<Vec<_>>();
+    if ordered.is_empty() {
+        return redact_diagnostic_xml(value);
+    }
+    ordered.sort_unstable_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    let (routes, names): (Vec<_>, Vec<_>) = ordered
+        .into_iter()
+        .partition(|(name, _)| name.starts_with("Remote: "));
+
+    // Mask recorded routes before a SID, address or XML rule can split them.
+    let masked = if routes.is_empty() {
+        mask_diagnostic_xml_fields(value)
+    } else {
+        mask_diagnostic_xml_fields(&replace_machine_names(value, &routes))
+    };
+    if names.is_empty() {
+        return redact_text(&masked);
+    }
+    let tracked = if routes.is_empty() {
+        redact_text_with_spans(&masked)
+    } else {
+        let label = format!("Remote: {REDACTED_REMOTE_HOST}");
+        let labels = masked
+            .match_indices(&label)
+            .map(|(start, text)| (start..start + text.len(), text.to_owned()));
+        redact_text_with_field_spans(&masked, labels)
+    };
+    tracked.map_source_gaps(|source, _, _| replace_machine_names(source, &names))
+}
+
+// Native delivery gaps carry the watch generation only in this ID prefix.
+fn redact_coverage_id(value: &str, machines: &BTreeMap<String, String>) -> String {
+    if let Some((token, rest)) = split_leading_token(value) {
+        if token.starts_with("[tailwatch:") && rest.starts_with('/') {
+            return format!("{token}{}", redact_identifier(rest, machines));
+        }
+    }
+    redact_identifier(value, machines)
 }
 
 fn redact_evidence(reference: &mut EvidenceRef, machines: &BTreeMap<String, String>) {
@@ -2036,11 +2091,54 @@ fn redact_evidence(reference: &mut EvidenceRef, machines: &BTreeMap<String, Stri
     }
 }
 
+/// Event Logs has no caller-provided analysis secret. Mask remote aliases without
+/// preserving equality across exports (ADR-004 revision 1, ruling 4).
+pub const REDACTED_REMOTE_HOST: &str = "[redacted]";
+
+/// Byte range of a Windows refusal code in a native remote coverage message.
+/// This preserves numeric evidence during masking. The caller supplies the coverage kind.
+pub fn remote_refusal_code_range(reason: &str) -> Option<std::ops::Range<usize>> {
+    const QUERY: &str = "the Event Log service refused the channel query (Windows error ";
+    if let Some(status) = reason.strip_prefix(QUERY) {
+        let code = match status {
+            "5: Access is denied)" => "5",
+            "1314: A required privilege is not held by the client)" => "1314",
+            _ => return None,
+        };
+        return Some(QUERY.len()..QUERY.len() + code.len());
+    }
+    // Tail startup, enumeration and interrupted reads can wrap the native error.
+    let body = reason.strip_suffix(')')?;
+    let body = body.strip_suffix(')').unwrap_or(body);
+    let (_, detail) = body.rsplit_once(": access denied (")?;
+    let code = match detail.rsplit_once(", error ") {
+        Some((_, code)) => code,
+        None => detail.strip_prefix("error ")?,
+    };
+    matches!(code, "5" | "1314").then(|| body.len() - code.len()..body.len())
+}
+
+/// Masks the normalized remote route without interpreting file paths as hosts.
+pub fn redacted_remote_source_label(source: &str) -> Option<String> {
+    let machine = source.strip_prefix("Remote: ")?;
+    if machine.is_empty()
+        || machine.trim() != machine
+        || machine.contains(['/', '\\'])
+        || machine.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(format!("Remote: {REDACTED_REMOTE_HOST}"))
+}
+
 fn collect_machines_from_evidence(
     reference: &EvidenceRef,
     machines: &mut BTreeMap<String, String>,
 ) {
     if let EvidenceRef::Event(value) = reference {
+        if let Some(masked) = redacted_remote_source_label(&value.source) {
+            machines.insert(value.source.clone(), masked);
+        }
         if let Some(machine) = value.machine.as_deref() {
             let (label, value) = machine.split_once('=').unwrap_or(("ComputerName", machine));
             let replacement = redact_labeled_value(label, value);
@@ -2080,18 +2178,35 @@ fn collect_machines_from_finding(
 }
 
 fn redact_coverage_gap(gap: &mut CoverageGap, machines: &BTreeMap<String, String>) {
-    gap.id = redact_identifier(&gap.id, machines);
+    gap.id = redact_coverage_id(&gap.id, machines);
     gap.source = redact_identifier(&gap.source, machines);
-    gap.detail = redact_identifier(&gap.detail, machines);
+    let remote = gap
+        .source
+        .strip_prefix(REDACTED_REMOTE_HOST)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'));
+    let code = remote_refusal_code_range(&gap.detail).filter(|_| remote);
+    gap.detail = if let Some(slot) = code {
+        let mut text = redact_identifier(&gap.detail[..slot.start], machines);
+        text.push_str(&gap.detail[slot.clone()]);
+        text.push_str(&redact_identifier(&gap.detail[slot.end..], machines));
+        text
+    } else {
+        redact_identifier(&gap.detail, machines)
+    };
     for evidence in &mut gap.evidence {
         redact_evidence(evidence, machines);
     }
 }
 
 fn redact_finding(finding: &mut DiagnosisFinding, machines: &BTreeMap<String, String>) {
-    finding.finding_id = redact_identifier(&finding.finding_id, machines);
+    finding.finding_id = if finding.class == FindingClass::CoverageGap {
+        redact_coverage_id(&finding.finding_id, machines)
+    } else {
+        redact_identifier(&finding.finding_id, machines)
+    };
     finding.title = redact_identifier(&finding.title, machines);
-    finding.summary = redact_identifier(&finding.summary, machines);
+    let mirrors_gap = finding.class == FindingClass::CoverageGap
+        && matches!(finding.coverage_gaps.as_slice(), [gap] if finding.summary == gap.detail);
     finding.recommended_checks = finding
         .recommended_checks
         .iter()
@@ -2102,6 +2217,11 @@ fn redact_finding(finding: &mut DiagnosisFinding, machines: &BTreeMap<String, St
     }
     for gap in &mut finding.coverage_gaps {
         redact_coverage_gap(gap, machines);
+    }
+    if mirrors_gap {
+        finding.summary.clone_from(&finding.coverage_gaps[0].detail);
+    } else {
+        finding.summary = redact_identifier(&finding.summary, machines);
     }
 }
 
