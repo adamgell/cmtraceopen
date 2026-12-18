@@ -523,6 +523,7 @@ pub fn extract_events(
             name,
             guid,
             status,
+            origin: event_origin(line),
             start_time: line.evidence_timestamp().map(str::to_owned),
             end_time: None,
             duration_secs: None,
@@ -647,6 +648,7 @@ fn extract_appworkload_event(
             name,
             guid: guid.clone(),
             status,
+            origin: event_origin(line),
             start_time: line.evidence_timestamp().map(str::to_owned),
             end_time: None,
             duration_secs: None,
@@ -675,6 +677,7 @@ fn extract_appworkload_event(
         name,
         guid,
         status,
+        origin: event_origin(line),
         start_time: line.evidence_timestamp().map(str::to_owned),
         end_time: None,
         duration_secs: None,
@@ -1558,6 +1561,34 @@ fn ends_with_ascii_case_insensitive(value: &str, suffix: &str) -> bool {
         .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
+/// Capture enough identity to recognize a rotated copy without retaining the raw log twice.
+fn event_origin(line: &ImeLine) -> super::models::EventOrigin {
+    use sha2::{Digest, Sha256};
+    if line.timestamp.is_none() && line.timestamp_utc.is_none() {
+        return Default::default();
+    }
+    let mut digest = Sha256::new();
+    for field in [&line.timestamp, &line.timestamp_utc, &line.component] {
+        if let Some(value) = field {
+            digest.update((value.len() as u64).to_le_bytes());
+            digest.update(value.as_bytes());
+        } else {
+            digest.update(u64::MAX.to_le_bytes());
+        }
+    }
+    digest.update(
+        line.timezone_offset
+            .map_or(i64::MIN, i64::from)
+            .to_le_bytes(),
+    );
+    digest.update(line.thread.map_or(-1, i64::from).to_le_bytes());
+    digest.update(line.message.as_bytes());
+    super::models::EventOrigin {
+        record: Some(digest.finalize().into()),
+        completion: None,
+    }
+}
+
 fn pair_events(events: &mut Vec<IntuneEvent>) {
     let mut consumed_end_indices: HashSet<usize> = HashSet::new();
     let mut open_events: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1589,6 +1620,7 @@ fn pair_events(events: &mut Vec<IntuneEvent>) {
             continue;
         }
 
+        events[start_index].origin.completion = events[index].origin.record;
         events[start_index].end_time = events[index].start_time.clone();
         events[start_index].status = events[index].status;
         events[start_index].error_code = events[index]

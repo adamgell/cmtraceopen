@@ -118,6 +118,14 @@ pub enum IntuneStatus {
     Unknown,
 }
 
+/// In-memory identity of the source rows, before timezone conversion and pairing.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct EventOrigin {
+    pub(super) record: Option<[u8; 32]>,
+    pub(super) completion: Option<[u8; 32]>,
+}
+
 /// A single Intune event extracted from log analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -156,6 +164,9 @@ pub struct IntuneEvent {
     /// GUID of the parent Win32App this script detection belongs to
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_app_guid: Option<String>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub origin: EventOrigin,
 }
 
 impl IntuneEvent {

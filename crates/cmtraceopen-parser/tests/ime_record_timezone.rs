@@ -330,6 +330,102 @@ fn different_fold_clocks_preserve_distinct_observations() {
     );
 }
 
+fn failure_records() -> (&'static str, &'static str) {
+    let mut lines = include_str!("fixtures/intune/apps/windows/win32/reporting-failure-after-local-outcome/evidence/ime-current/current/IntuneManagementExtension.log").lines().skip(1);
+    (lines.next().unwrap(), lines.next().unwrap())
+}
+
+fn ime_observations(
+    content: &str,
+    source: &str,
+) -> Vec<cmtraceopen_parser::intune::apps::windows::ime::models::IntuneEvent> {
+    use cmtraceopen_parser::intune::apps::windows::ime::{
+        event_tracker::extract_events, guid_registry::GuidRegistry,
+    };
+    extract_events(&parse_ime_content(content), source, &GuidRegistry::new())
+}
+
+#[test]
+fn rotated_fold_failure_is_counted_once_per_source_clock() {
+    use cmtraceopen_parser::intune::apps::windows::ime::timeline::build_timeline;
+    in_timezone(
+        "rotated_fold_failure_is_counted_once_per_source_clock",
+        "America/New_York",
+        || {
+            let terminal = failure_records()
+                .1
+                .replace("7-31-2026", "11-01-2026")
+                .replace("10:01:00.000+000", "01:30:00.000");
+            for (clock, expected) in [("01:45", 2), ("01:30", 1)] {
+                let mut events = ime_observations(&terminal, "IntuneManagementExtension.log");
+                events.extend(ime_observations(
+                    &terminal.replace("01:30", clock),
+                    "IntuneManagementExtension-1.log",
+                ));
+                assert_eq!(events.len(), 2);
+                assert!(events
+                    .iter()
+                    .all(|e| e.status_is_failed() && e.start_time.is_none()));
+                let timeline = build_timeline(events);
+                assert_eq!(timeline.len(), expected, "{clock}");
+                assert!(timeline.iter().all(|e| e.start_time_epoch.is_none()));
+            }
+        },
+    );
+}
+
+#[test]
+fn rotated_terminal_copy_preserves_the_complete_failure() {
+    use cmtraceopen_parser::intune::apps::windows::ime::timeline::build_timeline;
+    let (start, terminal) = failure_records();
+    let mut events = ime_observations(
+        &format!("{start}\n{terminal}"),
+        "IntuneManagementExtension.log",
+    );
+    events.extend(ime_observations(
+        terminal,
+        "IntuneManagementExtension-1.log",
+    ));
+    assert_eq!(events.len(), 2);
+    assert!(events[0].end_time.is_some());
+    assert_eq!(events[0].end_time, events[1].start_time);
+    for _ in 0..2 {
+        let timeline = build_timeline(events.clone());
+        assert_eq!(timeline.len(), 1);
+        assert!(timeline[0].status_is_failed());
+        assert_eq!(timeline[0].error_code.as_deref(), Some("0x80072EE2"));
+        assert_eq!(timeline[0].duration_secs, Some(60.0));
+        assert_eq!(timeline[0].source_file, "IntuneManagementExtension.log");
+        events.reverse();
+    }
+}
+
+#[test]
+fn different_gap_clocks_preserve_distinct_observations() {
+    use cmtraceopen_parser::intune::apps::windows::ime::timeline::build_timeline;
+    in_timezone(
+        "different_gap_clocks_preserve_distinct_observations",
+        "Europe/London",
+        || {
+            let gap = fold_record().replace("11-01-2026", "03-29-2026");
+            let content = format!("{gap}\n{}", gap.replace("01:30", "01:45"));
+            let lines = parse_ime_content(&content);
+            assert_ne!(lines[0].timestamp, lines[1].timestamp);
+            assert_eq!(
+                lines[0].timestamp_utc.as_deref(),
+                Some("2026-03-29T01:00:00.000Z")
+            );
+            assert_eq!(lines[0].timestamp_utc, lines[1].timestamp_utc);
+            let events = ime_observations(&content, "IntuneManagementExtension.log");
+            assert_eq!(events.len(), 2);
+            let timeline = build_timeline(events);
+            assert_eq!(timeline.len(), 2);
+            assert_ne!(timeline[0].line_number, timeline[1].line_number);
+            assert_eq!(timeline[0].start_time_epoch, timeline[1].start_time_epoch);
+        },
+    );
+}
+
 #[test]
 fn explicit_source_offsets_remain_authoritative() {
     for zone in ["Europe/London", "America/New_York", "UTC"] {

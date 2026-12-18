@@ -1476,30 +1476,17 @@ fn should_replace_download_signal(
     candidate_state: DownloadSignalState,
     candidate_timestamp: Option<&str>,
 ) -> bool {
-    match compare_optional_timestamps(candidate_timestamp, existing.timestamp.as_deref()) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => {
-            download_signal_rank(candidate_state) >= download_signal_rank(existing.state)
-        }
-    }
-}
-
-fn compare_optional_timestamps(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
-    match (left, right) {
-        (Some(left), Some(right)) => match (
-            timeline::parse_timestamp(left),
-            timeline::parse_timestamp(right),
-        ) {
-            (Some(left_time), Some(right_time)) => {
-                left_time.cmp(&right_time).then_with(|| left.cmp(right))
-            }
-            _ => left.cmp(right),
-        },
-        (Some(_), None) => std::cmp::Ordering::Greater,
-        (None, Some(_)) => std::cmp::Ordering::Less,
-        (None, None) => std::cmp::Ordering::Equal,
-    }
+    // A later success can establish recovery only if the failure can be placed in time.
+    let priority = |state, timestamp: Option<&str>| {
+        let instant = timestamp.and_then(timeline::parse_timestamp);
+        (
+            state == DownloadSignalState::Failed && instant.is_none(),
+            instant,
+            download_signal_rank(state),
+        )
+    };
+    priority(candidate_state, candidate_timestamp)
+        > priority(existing.state, existing.timestamp.as_deref())
 }
 
 fn download_signal_rank(state: DownloadSignalState) -> u8 {
@@ -1661,6 +1648,10 @@ mod guid_diag_tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "intune/tests/download_summary.rs"]
+mod download_summary;
 
 #[cfg(test)]
 mod tests {
@@ -1865,6 +1856,7 @@ mod tests {
             end_time_epoch: None,
             script_body: None,
             parent_app_guid: None,
+            origin: Default::default(),
         };
         let guid_a = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
         let guid_b = "11111111-2222-3333-4444-555555555555";
@@ -1924,6 +1916,7 @@ mod tests {
             end_time_epoch: None,
             script_body: None,
             parent_app_guid: None,
+            origin: Default::default(),
         }];
 
         let added = super::merge_synthesized_downloads(&mut downloads, &events);
@@ -1980,6 +1973,7 @@ mod tests {
             end_time_epoch: None,
             script_body: None,
             parent_app_guid: None,
+            origin: Default::default(),
         }];
 
         let added = super::merge_synthesized_downloads(&mut downloads, &events);
@@ -2024,6 +2018,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 2,
@@ -2042,6 +2037,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 3,
@@ -2060,6 +2056,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 4,
@@ -2078,6 +2075,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ];
         let downloads = vec![DownloadStat {
@@ -2168,6 +2166,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 2,
@@ -2186,6 +2185,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ];
 
@@ -2245,6 +2245,7 @@ mod tests {
             end_time_epoch: None,
             script_body: None,
             parent_app_guid: None,
+            origin: Default::default(),
         }];
         let downloads = vec![DownloadStat {
             content_id: "content-1".to_string(),
@@ -2317,6 +2318,7 @@ mod tests {
                         end_time_epoch: None,
                         script_body: None,
                         parent_app_guid: None,
+                        origin: Default::default(),
                     }],
                     &[],
                 ),
@@ -2345,6 +2347,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 2,
@@ -2363,6 +2366,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ];
 
@@ -2393,6 +2397,7 @@ mod tests {
             end_time_epoch: None,
             script_body: None,
             parent_app_guid: None,
+            origin: Default::default(),
         }];
 
         let summary = build_summary(&events, &[]);
@@ -2423,6 +2428,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 2,
@@ -2441,6 +2447,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 3,
@@ -2459,6 +2466,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ];
 
@@ -2489,6 +2497,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 2,
@@ -2507,6 +2516,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ];
         let downloads = vec![DownloadStat {

@@ -16,7 +16,8 @@ struct TimelineEvent {
 
 #[derive(Hash, PartialEq, Eq)]
 struct ExactEventKey {
-    source_identity: String,
+    source_identity: std::path::PathBuf,
+    origin: super::models::EventOrigin,
     event_type: IntuneEventType,
     status: IntuneStatus,
     start_time: Option<String>,
@@ -59,16 +60,46 @@ pub fn build_timeline(events: Vec<IntuneEvent>) -> Vec<IntuneEvent> {
     timeline.into_iter().map(|entry| entry.event).collect()
 }
 
-/// The tracker already removes consumed completion rows. A missing start cannot
-/// establish that two observations came from the same point in time.
+fn rotation_family(event: &IntuneEvent) -> std::path::PathBuf {
+    Path::new(&event.source_file).with_file_name(normalized_source_identity(&event.source_file))
+}
+
+/// An overlapping rotation can carry just the terminal row of a complete pair.
+/// Prefer that pair regardless of the order in which the files were read.
 fn deduplicate_events(events: Vec<IntuneEvent>) -> Vec<TimelineEvent> {
+    let consumed: HashSet<_> = events
+        .iter()
+        .filter_map(|event| {
+            let terminal = event.origin.completion?;
+            Some((
+                rotation_family(event),
+                terminal,
+                event.event_type,
+                event.guid.clone(),
+            ))
+        })
+        .collect();
     let mut seen = HashSet::with_capacity(events.len());
     events
         .into_iter()
         .filter(|event| {
-            event.start_time.is_none()
+            let source_identity = rotation_family(event);
+            if event.origin.completion.is_none() {
+                if let Some(record) = event.origin.record {
+                    if consumed.contains(&(
+                        source_identity.clone(),
+                        record,
+                        event.event_type,
+                        event.guid.clone(),
+                    )) {
+                        return false;
+                    }
+                }
+            }
+            (event.start_time.is_none() && event.origin.record.is_none())
                 || seen.insert(ExactEventKey {
-                    source_identity: normalized_source_identity(&event.source_file),
+                    source_identity,
+                    origin: event.origin,
                     event_type: event.event_type,
                     status: event.status,
                     start_time: event.start_time.clone(),
@@ -296,6 +327,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -314,6 +346,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ])
         .expect("timestamp bounds");
@@ -348,6 +381,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -366,6 +400,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ];
 
@@ -395,6 +430,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -413,6 +449,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ]);
 
@@ -439,6 +476,7 @@ mod tests {
             end_time_epoch: None,
             script_body: None,
             parent_app_guid: None,
+            origin: Default::default(),
         };
 
         let timeline = build_timeline(vec![event.clone(), event]);
@@ -464,6 +502,7 @@ mod tests {
             end_time_epoch: None,
             script_body: None,
             parent_app_guid: None,
+            origin: Default::default(),
         };
 
         let mut rotated = event.clone();
@@ -495,6 +534,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -513,6 +553,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ]);
 
@@ -570,6 +611,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -588,6 +630,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ]);
 
@@ -620,6 +663,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 99,
@@ -638,6 +682,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ]);
 
