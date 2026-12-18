@@ -1328,10 +1328,10 @@ fn blank_rendered_identity_fields<'a>(
             continue;
         }
         let tail = &message[start..];
-        let Some(separator) = tail.find([':', ';', '\r', '\n']) else {
+        let Some(separator) = tail.find([':', '=', ';', '\r', '\n']) else {
             break;
         };
-        if tail.as_bytes()[separator] != b':' {
+        if !matches!(tail.as_bytes()[separator], b':' | b'=') {
             continue;
         }
         let Some(values) = fields.get(tail[..separator].trim()) else {
@@ -2195,7 +2195,7 @@ fn sensitive_xml_label(label: &str) -> bool {
         Regex::new(&format!(r"(?i)\A(?:{SENSITIVE_FIELDS})\z"))
             .expect("diagnosis sensitive XML field regex")
     });
-    SENSITIVE.is_match(label)
+    SENSITIVE.is_match(label) || canonical_sensitive_label(label).is_some()
 }
 
 fn mask_xml_layer(
@@ -2351,8 +2351,7 @@ fn mask_xml_layer(
                 let key = attribute.key.local_name();
                 if !attribute.key.as_ref().starts_with("xmlns:")
                     && !key.as_ref().eq_ignore_ascii_case("key")
-                    && (sensitive_xml_label(key.as_ref())
-                        || canonical_sensitive_label(key.as_ref()).is_some())
+                    && sensitive_xml_label(key.as_ref())
                 {
                     omitted_attrs.push(attr_start..end);
                 }
@@ -2519,6 +2518,9 @@ fn adapt_event_entry_for_family(
     let mut pending_credential = EMPTY_CREDENTIAL.is_match(&entry.message);
     for field in event_data {
         let hidden = pending_credential;
+        let assignment = split_event_data_field(field);
+        let sensitive = assignment
+            .is_some_and(|(name, _)| !is_event_identity(name) && sensitive_xml_label(name.trim()));
         if hidden {
             pending_credential = unfinished_event_part(field);
             if !pending_credential {
@@ -2527,11 +2529,13 @@ fn adapt_event_entry_for_family(
             }
         } else {
             pending_credential = EMPTY_CREDENTIAL.is_match(field);
-            visible_fields.push(field.as_str());
+            if !sensitive {
+                visible_fields.push(field.as_str());
+            }
         }
-        if let Some((name, value)) = split_event_data_field(field)
-            .filter(|(name, _)| hidden || is_event_identity(name) || is_xml_metadata_name(name))
-        {
+        if let Some((name, value)) = assignment.filter(|(name, _)| {
+            hidden || sensitive || is_event_identity(name) || is_xml_metadata_name(name)
+        }) {
             if hidden {
                 let key = name.trim().to_ascii_lowercase();
                 // Native EventData assigns Data1, Data2, ... to anonymous Data

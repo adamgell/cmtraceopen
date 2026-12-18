@@ -2268,6 +2268,59 @@ fn diagnosis_credential_attributes_mask_custom_credentials() {
 }
 
 #[test]
+fn diagnosis_masks_compound_credentials_in_xml_labels_and_elements() {
+    use cmtraceopen_parser::diagnosis::redact_event_message;
+
+    for body in [
+        "<ProviderPassword>0xDEADBEEF</ProviderPassword>",
+        r#"<Data Name="CustomPassPhrase">0xDEADBEEF</Data>"#,
+        r#"<Data Name="FooPwd">0xDEADBEEF</Data>"#,
+        r#"<Data Key="MyTokenBlob">0xDEADBEEF</Data>"#,
+        r#"<Data Id="CredentialCustom">0xDEADBEEF</Data>"#,
+    ] {
+        let xml = format!(
+            r#"<Event>{body}<Monkey KeyboardLayout="en-US">safe</Monkey><ErrorCode>0x80070005</ErrorCode></Event>"#
+        );
+        let event = adapt_event_entry_with_data_and_raw_xml(
+            event_entry("Enrollment failed"),
+            &["Status=Failed".into()],
+            &xml,
+        );
+        let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+        assert_eq!(codes, ["0x80070005"], "{body}");
+        let output = redact_event_message(&xml);
+        assert!(!output.contains("0xDEADBEEF"), "{body}");
+        assert!(output.contains(r#"<Monkey KeyboardLayout="en-US">safe</Monkey>"#));
+        assert!(output.contains("<ErrorCode>0x80070005</ErrorCode>"));
+    }
+}
+
+#[test]
+fn diagnosis_masks_compound_credentials_in_normalized_event_data() {
+    for field in ["CustomPassPhrase", "FooPassword", "CredentialCustom"] {
+        let rendered = format!("Enrollment failed; {field}=0xDEADBEEF; {field}: 0xDEADBEEF");
+        let event = adapt_event_entry_with_data(
+            event_entry(&rendered),
+            &[
+                "Status=Failed".into(),
+                format!("{field}=0xDEADBEEF"),
+                "ErrorCode=0x80070005".into(),
+            ],
+        );
+        let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+        assert_eq!(codes, ["0x80070005"], "{field}");
+        let summary = redacted_display_projection(summarize_cross_source(
+            vec![event],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let wire = serde_json::to_string(&summary).unwrap();
+        assert!(!wire.contains("0xDEADBEEF"), "{field}");
+        assert!(wire.contains("0x80070005"), "{field}");
+    }
+}
+
+#[test]
 fn diagnosis_projection_masks_code_shaped_secrets_from_event_data_and_xml() {
     let mut entry = event_entry("Enrollment completed");
     entry.severity = EventLogSeverity::Information;
