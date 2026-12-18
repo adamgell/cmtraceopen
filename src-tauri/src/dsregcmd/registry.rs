@@ -260,17 +260,13 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             }
             // A damaged header can lose both brackets. Never let its values
             // bind to the preceding GUID. A registry value may quote a key path.
-            static VALUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-                regex::Regex::new(r#"^(?:@|"(?:\\.|[^"\\])*")\s*="#)
-                    .expect("valid registry assignment")
-            });
-            !VALUE.is_match(line)
+            reg_assignment(line).is_none()
                 && (line.starts_with('[')
                     || line.ends_with(']')
                     || line
                         .as_bytes()
-                        .windows(ENROLLMENTS_ROOT_KEY.len())
-                        .any(|part| part.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY.as_bytes())))
+                        .windows(5)
+                        .any(|part| part.eq_ignore_ascii_case(b"HKEY_")))
         })
     {
         return None;
@@ -734,6 +730,16 @@ fn parse_reg_snapshot(content: &str) -> RegistryKeyMap {
     registry
 }
 
+/// Registry names can contain '=' or an escaped quote. Only the equals
+/// sign after the complete name separates the value.
+fn reg_assignment(line: &str) -> Option<(&str, &str)> {
+    static ASSIGNMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^(@|"(?:\\.|[^"\\])*")\s*="#).expect("valid registry assignment")
+    });
+    let parts = ASSIGNMENT.captures(line)?;
+    Some((parts.get(1)?.as_str(), line[parts.get(0)?.end()..].trim()))
+}
+
 fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
     let mut current_key = None;
     content.lines().filter_map(move |line| {
@@ -746,10 +752,14 @@ fn reg_named_values(content: &str) -> impl Iterator<Item = (&str, &str, Option<&
             return None;
         }
         let key = current_key?;
-        let (name, value) = line
-            .split_once('=')
-            .map_or((line, None), |(name, value)| (name, Some(value.trim())));
-        let raw_name = name.trim();
+        let (raw_name, value) = match reg_assignment(line) {
+            Some((name, value)) => (name, Some(value)),
+            // Preserve malformed names as unknown votes on the affected field.
+            None => (
+                line.split_once('=').map_or(line, |(name, _)| name.trim()),
+                None,
+            ),
+        };
         let name = raw_name.trim_matches('"');
         (!name.is_empty() && name != "@").then_some((key, raw_name, value))
     })

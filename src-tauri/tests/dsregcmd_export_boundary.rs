@@ -325,7 +325,12 @@ fn missing_both_header_delimiters_cannot_reassign_enrollment_state() {
     let child = r"00000000-aaaa-4444-bbbb-111111111111";
     let previous = format!(r"[{ENROLLMENTS}\{DEVICE_ID}]");
     for prefix in ["", "!", "\u{fffd}", "]", "bad "] {
-        for root in [ENROLLMENTS.to_owned(), ENROLLMENTS.to_ascii_lowercase()] {
+        for root in [
+            ENROLLMENTS.to_owned(),
+            ENROLLMENTS.to_ascii_lowercase(),
+            r"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Enrollments".to_owned(),
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\Other".to_owned(),
+        ] {
             let damaged = format!("{prefix}{root}\\{child}\r\n\"EnrollmentState\"=dword:00000001");
             assert_eq!(enrollment_export(&format!("{previous}\r\n{damaged}")), None);
             assert_eq!(enrollment_export(&damaged), None);
@@ -343,6 +348,25 @@ fn missing_both_header_delimiters_cannot_reassign_enrollment_state() {
         assert_eq!(evidence.enrollment_count, 1);
         assert_eq!(evidence.enrollments[0].enrollment_state, None);
     }
+}
+
+#[test]
+fn quoted_backup_names_are_not_votes_for_the_active_enrollment() {
+    let body = format!(
+        r#"[{ENROLLMENTS}\{DEVICE_ID}]
+"EnrollmentState"=dword:00000001
+"EnrollmentState=Backup"="note"
+"ProviderID"="expected"
+"ProviderID=Old"="other"
+"UPN"="sample@example.test"
+"UPN=Old"="another@example.test"
+"#
+    );
+    let evidence = enrollment_export(&body).unwrap();
+    let record = &evidence.enrollments[0];
+    assert_eq!(record.enrollment_state, Some(1));
+    assert_eq!(record.provider_id.as_deref(), Some("expected"));
+    assert_eq!(record.upn.as_deref(), Some("sample@example.test"));
 }
 
 #[test]
