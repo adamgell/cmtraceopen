@@ -1442,6 +1442,14 @@ export async function startEventLogTail(args: {
   return response;
 }
 
+export async function stopEventLogTail(requestId: string, channel: string): Promise<EvtxTailStatus> {
+  const status = await invokeCommand("evtx_stop_tail", { requestId, channel });
+  if (status.active || status.channel !== channel || status.requestId !== requestId) {
+    return invalidCommandResponse("evtx_stop_tail");
+  }
+  return status;
+}
+
 const DIAGNOSIS_COVERAGE_STATES = new Set([
   "covered",
   "unknown",
@@ -3311,6 +3319,7 @@ const COMMAND_DECODERS = {
   evtx_parse_manifest: decodeEventLogParseResult,
   evtx_clear_channel: decodeEventLogClearResponse,
   evtx_start_tail: decodeEventLogTailStatus,
+  evtx_stop_tail: decodeEventLogTailStatus,
   evtx_create_export_session: decodeEventLogExportSessionStatus,
   evtx_append_export_chunk: decodeEventLogExportSessionStatus,
   evtx_finalize_export_session: decodeEventLogExportResult,
