@@ -1744,8 +1744,19 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     // The active live refetch can still settle while its native request is current.
     const requestId = beginRequest("liveQuery");
     if (requestId === null) return;
+    // A reset subscriber can open a source without replacing the request ID.
+    const current = get();
+    if (current.loadGeneration !== state.loadGeneration) {
+      activeLiveQueryRequestId = null;
+      if (pendingSourceOpenGeneration !== current.loadGeneration) {
+        // Expansion failed and finished before the subscriber returned.
+        sourceOpenErrorGeneration = current.loadGeneration;
+      }
+      refreshBeforeLoad();
+      return;
+    }
     // A subscriber can start Clear while beginRequest publishes the tail reset.
-    if (state.sourceMode === "live" && isEventLogSourceClearing(get())) {
+    if (state.sourceMode === "live" && isEventLogSourceClearing(current)) {
       activeLiveQueryRequestId = null;
       refreshRequested = true;
       if (mode === preserveSourceOpenError) sourceOpenErrorGeneration = state.loadGeneration;
