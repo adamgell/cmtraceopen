@@ -21,6 +21,8 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **Find match contrast (#890)** now uses an outline so the severity text keeps its original background and contrast.
+- **Event Log bookmarks (#971)** now use event content and the record number to distinguish events that reuse a number. Older numbered bookmarks lack the content needed to identify the original event. Recreate them on the intended rows.
+- **Timeline correlation (#887, #971)** counts confirmed copies once and links to the original when selected. Each copy remains available for navigation. Reused record numbers produce a coverage gap. Competing identities can make a match ambiguous. Coverage distinguishes evidence lost in transport from events omitted by an input limit. Rust callers constructing `TimelineOrigin::Event` should see the [parser API notes](crates/cmtraceopen-parser/README.md#versioning).
 
 ### Fixed
 

@@ -125,3 +125,626 @@ fn multiple_failures_scenario_yields_two_distinct_incidents() {
         "incidents should be far apart in time"
     );
 }
+
+#[cfg(feature = "event-log")]
+fn activity_event() -> app_lib::event_log::models::EvtxRecord {
+    serde_json::from_value(serde_json::json!({
+        "id": 0, "eventRecordId": 1234, "timestamp": "", "timestampEpoch": 1000,
+        "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+        "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+        "eventId": 76, "level": "Information", "computer": "TESTHOST-01",
+        "message": "first", "sourceLabel": "Live", "activityId": "{first-activity}"
+    }))
+    .expect("native event fixture")
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn projected_long_session_disproves_an_exact_pair() {
+    use app_lib::event_log::timeline::build;
+    use cmtraceopen_parser::unified_timeline::{
+        correlate_origins_with_omissions, TimelineCorrelationStrength, TimelineOrigin,
+        TRANSPORT_PROJECTED_EVENT,
+    };
+
+    // Simulate the third row crossing the browser transport limit. These are
+    // the prefixes and suffixes from boundUtf8WithDigest(value, 256).
+    for (unit, count, digest) in [
+        ("s", 225, "366cc5419687a304"),
+        ("é", 112, "2748e2355fc020ac"),
+    ] {
+        let mut first = activity_event();
+        first.activity_id = None;
+        first.session_id = Some(unit.repeat(300));
+        let mut second = first.clone();
+        second.event_record_id += 1;
+        let mut peer = second.clone();
+        peer.event_record_id += 1;
+        peer.session_id = Some(format!("{}…[truncated:{digest}]", unit.repeat(count)));
+        let pair = build(&[], &[first, second]);
+        assert_eq!(pair.edges.len(), 1);
+        assert_eq!(pair.edges[0].strength, TimelineCorrelationStrength::Exact);
+        let mut omitted = build(&[], &[peer]).items.remove(0).origin;
+        let TimelineOrigin::Event {
+            observation_digest,
+            identity_conflicts,
+            ..
+        } = &mut omitted
+        else {
+            panic!("expected event");
+        };
+        *observation_digest = None;
+        identity_conflicts.push(TRANSPORT_PROJECTED_EVENT.to_owned());
+        let (edges, _) = correlate_origins_with_omissions(
+            pair.items.iter().map(|item| &item.origin),
+            [&omitted],
+        );
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].strength, TimelineCorrelationStrength::Ambiguous);
+        assert!(edges[0]
+            .coverage
+            .gap
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("transport projection"));
+    }
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn duplicate_event_rows_do_not_corroborate_themselves() {
+    use app_lib::event_log::timeline::{append, build};
+    use cmtraceopen_parser::unified_timeline::{origin_id, TimelineCorrelationKeyKind};
+
+    let first = activity_event();
+    let copies = [first.clone(), first.clone()];
+    let built = build(&[], &copies);
+    let mut appended = build(&[], &copies[..1]);
+    append(&mut appended, &[], &copies[1..]);
+    assert_eq!(appended, built);
+    assert_eq!(built.items.len(), 2);
+    let ids = built
+        .items
+        .iter()
+        .map(|item| origin_id(&item.origin))
+        .collect::<Vec<_>>();
+    assert_ne!(ids[0], ids[1]);
+    assert!(built.edges.is_empty(), "{:?}", built.edges);
+    assert!(cmtraceopen_parser::unified_timeline::correlate_timeline(
+        &built.items,
+        &built.unplaced
+    )
+    .0
+    .is_empty());
+
+    let mut later = first.clone();
+    later.timestamp_epoch = 2_000;
+    let mut distinct = build(&[], &copies[..1]);
+    append(&mut distinct, &[], std::slice::from_ref(&later));
+    assert_eq!(distinct, build(&[], &[first.clone(), later]));
+    assert_eq!(distinct.edges.len(), 1);
+    assert_eq!(
+        distinct.edges[0].key.kind,
+        TimelineCorrelationKeyKind::ActivityId
+    );
+
+    let mut undated = first.clone();
+    undated.timestamp_epoch = 0;
+    let mut unplaced = build(&[], std::slice::from_ref(&undated));
+    append(&mut unplaced, &[], &[undated]);
+    assert_eq!(unplaced.unplaced.len(), 2);
+    assert!(unplaced.edges.is_empty());
+
+    let mut peer = first.clone();
+    peer.event_record_id += 1;
+    peer.timestamp_epoch = 3_000;
+    peer.message = "related to first".into();
+    append(&mut appended, &[], std::slice::from_ref(&peer));
+    assert_eq!(appended, build(&[], &[first.clone(), first, peer]));
+    assert_eq!(appended.items.len(), 3);
+    assert_eq!(appended.edges.len(), 1);
+    let edge = &appended.edges[0];
+    let peer_id = origin_id(&appended.items[2].origin);
+    assert_eq!(edge.key.kind, TimelineCorrelationKeyKind::ActivityId);
+    assert!(ids.contains(&edge.from_id));
+    assert_eq!(edge.to_id.as_deref(), Some(peer_id.as_str()));
+
+    for original in [&built, &appended, &distinct, &unplaced] {
+        let wire = serde_json::to_string(original).unwrap();
+        assert!(!wire.contains("observationDigest"));
+        assert!(!wire.contains("observation_digest"));
+        let restored: cmtraceopen_parser::unified_timeline::UnifiedTimeline =
+            serde_json::from_str(&wire).unwrap();
+        let (edges, _) = cmtraceopen_parser::unified_timeline::correlate_timeline(
+            &restored.items,
+            &restored.unplaced,
+        );
+        assert_eq!(edges, original.edges, "{} rows", original.items.len());
+    }
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn event_observation_is_independent_of_preview_budget() {
+    use app_lib::event_log::timeline::{append, build};
+
+    let first = activity_event();
+    let mut filler = first.clone();
+    filler.activity_id = None;
+    filler.timestamp_epoch = 2_000;
+    filler.message = "x".repeat(8 * 1024);
+    let mut records = Vec::with_capacity(8194);
+    for index in 0..8192 {
+        filler.event_record_id = 2_000 + index;
+        if index == 8191 {
+            filler.message.truncate(8 * 1024 - first.message.len() - 1);
+        }
+        records.push(filler.clone());
+    }
+    records.extend([first.clone(), first]);
+    let mut timeline = build(&[], &records);
+    assert_eq!(timeline.items.len(), records.len());
+    let pair = &timeline.items[..2];
+    assert!(pair.iter().all(|row| row.timestamp_ms == 1_000));
+    assert!(pair.iter().any(|row| row.message == "first"));
+    assert!(pair.iter().any(|row| row.message.contains("digest=")));
+
+    assert!(timeline.edges.is_empty(), "{:?}", timeline.edges);
+
+    let mut selected = timeline.clone();
+    selected
+        .items
+        .retain(|row| !row.message.contains("digest="));
+    let mut two = filler.clone();
+    two.event_record_id = 12_001;
+    two.message = "yy".into();
+    append(&mut selected, &[], &[two]);
+    assert!(selected.items.iter().all(|row| row.message != "yy"));
+    // A projected placeholder must not consume the final byte of preview budget.
+    filler.message = "y".into();
+    filler.event_record_id = 12_000;
+    append(&mut timeline, &[], &[filler]);
+    assert!(timeline.items.iter().any(|row| row.message == "y"));
+    let mut gaps = timeline
+        .coverage_gaps
+        .iter()
+        .filter(|gap| gap.source == "timeline-message-projection");
+    assert!(gaps
+        .next()
+        .unwrap()
+        .reason
+        .contains("67108864 preview bytes"));
+    assert!(gaps.next().is_none());
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn event_observation_keeps_distinct_undated_competitors() {
+    use app_lib::event_log::timeline::{append, build};
+    use cmtraceopen_parser::unified_timeline::TimelineCorrelationStrength;
+
+    let mut first = activity_event();
+    first.timestamp_epoch = 0;
+    first.message = "first record".into();
+    let mut second = first.clone();
+    second.message = "second record".into();
+    let mut peer = activity_event();
+    peer.event_record_id += 1;
+    let rows = [first, second, peer];
+    let mut split = build(&[], &rows[..1]);
+    append(&mut split, &[], &rows[1..]);
+    for timeline in [build(&[], &rows), split] {
+        assert_eq!(timeline.unplaced.len(), 2);
+        assert_eq!(timeline.items.len(), 1);
+        let wire = serde_json::to_string(&timeline).unwrap();
+        assert!(!wire.contains("first record"));
+        assert!(!wire.contains("second record"));
+        assert!(!wire.contains("observationDigest"));
+        assert!(!wire.contains("observation_digest"));
+        assert_eq!(timeline.edges.len(), 3, "{:?}", timeline.edges);
+        assert!(timeline
+            .edges
+            .iter()
+            .all(|edge| edge.strength == TimelineCorrelationStrength::Ambiguous));
+    }
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn event_observation_ignores_decimal_transport_spelling() {
+    use app_lib::event_log::timeline::{append, build};
+    use cmtraceopen_parser::unified_timeline::origin_id;
+
+    let first = activity_event();
+    let mut padded = first.clone();
+    padded.event_record_id_text = Some("0001234".into());
+    let rows = [first, padded];
+    let mut split = build(&[], &rows[..1]);
+    append(&mut split, &[], &rows[1..]);
+    for timeline in [build(&[], &rows), split] {
+        assert_eq!(timeline.items.len(), 2);
+        assert_ne!(
+            origin_id(&timeline.items[0].origin),
+            origin_id(&timeline.items[1].origin)
+        );
+        assert!(timeline.edges.is_empty(), "{:?}", timeline.edges);
+    }
+}
+
+#[cfg(feature = "event-log")]
+mod native_observation_identity {
+    use super::activity_event;
+    use app_lib::event_log::maps::MappedColumn;
+    use app_lib::event_log::models::{EvtxField, EvtxRecord};
+    use app_lib::event_log::timeline::{append, build};
+    use cmtraceopen_parser::unified_timeline::{
+        event_record_reuse_gap, origin_id, TimelineCorrelationStrength, UnifiedTimeline,
+    };
+
+    #[test]
+    fn restored_event_cannot_corroborate_an_identical_append() {
+        let row = activity_event();
+        let built = build(&[], std::slice::from_ref(&row));
+        let mut restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&built).unwrap()).unwrap();
+        append(&mut restored, &[], &[row]);
+        assert_eq!(restored.items.len(), 2);
+        assert!(restored
+            .edges
+            .iter()
+            .all(|edge| edge.strength != TimelineCorrelationStrength::Exact));
+    }
+
+    #[test]
+    fn restored_record_reuse_survives_native_overlap() {
+        use cmtraceopen_parser::unified_timeline::{
+            has_reused_event_record_numbers, is_transport_projected,
+        };
+
+        let first = activity_event();
+        let mut later = first.clone();
+        later.timestamp_epoch = 2_000;
+        let built = build(&[], &[first.clone(), later]);
+        assert!(built.coverage_gaps.contains(&event_record_reuse_gap()));
+        let mut restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&built).unwrap()).unwrap();
+        append(&mut restored, &[], &[first]);
+        let projected = restored
+            .items
+            .iter()
+            .map(|item| &item.origin)
+            .find(|origin| is_transport_projected(origin))
+            .expect("restored row overlapping the native append");
+        assert!(restored.coverage_gaps.contains(&event_record_reuse_gap()));
+        assert!(has_reused_event_record_numbers([projected]));
+    }
+
+    #[test]
+    fn restored_copy_cannot_corroborate_its_native_original() {
+        use cmtraceopen_parser::unified_timeline::{correlate_origins, TimelineOrigin};
+
+        let first = activity_event();
+        let built = build(&[], &[first.clone(), first.clone(), first]);
+        let restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&built).unwrap()).unwrap();
+        let native = &built.items[0].origin;
+        let native_copy = &built.items[1].origin;
+        let copy = &restored.items[1].origin;
+        assert!(matches!(
+            copy,
+            TimelineOrigin::Event { duplicate_of: Some(id), .. } if id == &origin_id(native)
+        ));
+        for (left, right) in [
+            (native, copy),
+            (native_copy, &restored.items[0].origin),
+            (native_copy, &restored.items[2].origin),
+        ] {
+            for pair in [[left, right], [right, left]] {
+                let (edges, gaps) = correlate_origins(pair);
+                assert!(edges.is_empty(), "{edges:?}");
+                assert!(!gaps.contains(&event_record_reuse_gap()));
+            }
+        }
+        let mut competitor = copy.clone();
+        if let TimelineOrigin::Event { event_id, .. } = &mut competitor {
+            *event_id += 1;
+        }
+        let (edges, gaps) = correlate_origins([native, &competitor]);
+        assert_eq!(edges.len(), 1);
+        assert!(gaps.contains(&event_record_reuse_gap()));
+    }
+
+    #[test]
+    fn restored_selection_keeps_the_only_selected_copy_as_a_competitor() {
+        use cmtraceopen_parser::unified_timeline::correlate_origins;
+
+        let a = activity_event();
+        let mut b = a.clone();
+        b.event_record_id += 1;
+        b.timestamp_epoch = 2_000;
+        let mut c = a.clone();
+        c.event_record_id += 2;
+        c.timestamp_epoch = 3_000;
+        let built = build(&[], &[a.clone(), a, b, c]);
+        let restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&built).unwrap()).unwrap();
+        for timeline in [built, restored] {
+            let selected = &timeline.items[1..];
+            assert_eq!(selected[0].timestamp_ms, 1_000);
+            let (edges, _) = correlate_origins(selected.iter().map(|item| &item.origin));
+            assert_eq!(edges.len(), 3, "{edges:?}");
+            assert!(edges
+                .iter()
+                .all(|edge| edge.strength == TimelineCorrelationStrength::Ambiguous));
+        }
+    }
+
+    fn original_copy_and_peer() -> (UnifiedTimeline, UnifiedTimeline) {
+        let a = activity_event();
+        let mut b = a.clone();
+        b.event_record_id += 1;
+        b.timestamp_epoch = 2_000;
+        let native = build(&[], &[a.clone(), a, b]);
+        let restored = serde_json::from_str(&serde_json::to_string(&native).unwrap()).unwrap();
+        (native, restored)
+    }
+
+    #[test]
+    fn native_copy_order_preserves_the_selected_original_endpoint() {
+        use cmtraceopen_parser::unified_timeline::correlate_origins;
+
+        let (native, restored) = original_copy_and_peer();
+        let copy = &native.items[1].origin;
+        let peer = &native.items[2].origin;
+        for original in [&native.items[0].origin, &restored.items[0].origin] {
+            let expected = correlate_origins([original, peer]);
+            assert_eq!(expected.0.len(), 1);
+            for rows in [[original, copy, peer], [copy, original, peer]] {
+                assert_eq!(correlate_origins(rows), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn native_copy_order_preserves_reuse_discovered_after_append() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_origins, has_reused_event_record_numbers,
+        };
+
+        let (before, restored_before) = original_copy_and_peer();
+        let mut after = before.clone();
+        let mut later = activity_event();
+        later.timestamp_epoch = 3_000;
+        append(&mut after, &[], &[later]);
+        let restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&after).unwrap()).unwrap();
+
+        let old_copy = &before.items[1].origin;
+        let new_copy = &after.items[1].origin;
+        let original = &restored.items[0].origin;
+        let peer = &after.items[2].origin;
+        assert_eq!(origin_id(old_copy), origin_id(new_copy));
+        assert!(!has_reused_event_record_numbers([old_copy]));
+        assert!(has_reused_event_record_numbers([new_copy]));
+        let expected = correlate_origins([original, peer]);
+        assert_eq!(expected.0.len(), 1);
+        assert!(expected.1.contains(&event_record_reuse_gap()));
+        for copies in [[new_copy, old_copy], [old_copy, new_copy]] {
+            let result = correlate_origins(copies.into_iter().chain([original, peer]));
+            assert_eq!(result, expected);
+        }
+        let old_restored = &restored_before.items[0].origin;
+        for rows in [[old_restored, new_copy], [new_copy, old_restored]] {
+            let (edges, gaps) = correlate_origins(rows);
+            assert!(
+                edges.is_empty(),
+                "a restored event cannot corroborate its own native copy"
+            );
+            assert!(gaps.contains(&event_record_reuse_gap()));
+        }
+        let original_before_reuse = &before.items[0].origin;
+        for rows in [
+            [original_before_reuse, new_copy, peer],
+            [new_copy, original_before_reuse, peer],
+        ] {
+            assert_eq!(correlate_origins(rows), expected);
+        }
+    }
+
+    #[test]
+    fn restored_copy_remains_a_competitor_after_append() {
+        let (_, mut selected) = original_copy_and_peer();
+        selected.items.remove(0);
+        let mut c = activity_event();
+        c.event_record_id += 2;
+        c.timestamp_epoch = 3_000;
+        append(&mut selected, &[], &[c]);
+        assert_eq!(selected.items.len(), 3);
+        assert_eq!(selected.edges.len(), 3, "{:?}", selected.edges);
+        assert!(selected
+            .edges
+            .iter()
+            .all(|edge| edge.strength == TimelineCorrelationStrength::Ambiguous));
+    }
+
+    #[test]
+    fn restored_copy_and_native_original_are_not_omitted_competitors() {
+        use cmtraceopen_parser::unified_timeline::correlate_origins_with_omissions;
+
+        let (native, restored) = original_copy_and_peer();
+        let original = &native.items[0].origin;
+        let copy = &restored.items[1].origin;
+        let peer = &restored.items[2].origin;
+        for (retained, omitted) in [(original, copy), (copy, original)] {
+            let (edges, gaps) = correlate_origins_with_omissions([retained, peer], [omitted]);
+            assert_eq!(edges.len(), 1);
+            assert_eq!(edges[0].strength, TimelineCorrelationStrength::Exact);
+            assert!(edges[0].coverage.gap.is_none());
+            assert!(gaps.is_empty(), "{gaps:?}");
+        }
+    }
+
+    #[test]
+    fn restored_copy_keeps_a_distinct_id_after_same_record_append() {
+        let (native, restored) = original_copy_and_peer();
+        for mut selected in [native, restored] {
+            selected.items.remove(0);
+            let copy_id = origin_id(&selected.items[0].origin);
+            let mut later = activity_event();
+            later.timestamp_epoch = 3_000;
+            append(&mut selected, &[], &[later]);
+            assert_eq!(selected.items.len(), 3);
+            assert_eq!(origin_id(&selected.items[0].origin), copy_id);
+            assert_ne!(origin_id(&selected.items[2].origin), copy_id);
+            assert!(selected
+                .edges
+                .iter()
+                .all(|edge| edge.strength != TimelineCorrelationStrength::Exact));
+        }
+    }
+
+    #[test]
+    fn restored_copy_with_conflicting_activity_remains_a_competitor() {
+        use cmtraceopen_parser::unified_timeline::TimelineOrigin;
+
+        let (_, mut selected) = original_copy_and_peer();
+        selected.items.truncate(2);
+        if let TimelineOrigin::Event { activity_id, .. } = &mut selected.items[0].origin {
+            *activity_id = Some("{second-activity}".into());
+        }
+        let mut b = activity_event();
+        b.event_record_id += 1;
+        b.timestamp_epoch = 2_000;
+        let mut c = b.clone();
+        c.event_record_id += 1;
+        c.timestamp_epoch = 3_000;
+        append(&mut selected, &[], &[b, c]);
+        assert_eq!(selected.edges.len(), 3, "{:?}", selected.edges);
+        assert!(selected
+            .edges
+            .iter()
+            .all(|edge| edge.strength == TimelineCorrelationStrength::Ambiguous));
+    }
+
+    fn both(rows: &[EvtxRecord]) -> [UnifiedTimeline; 2] {
+        let mut split = build(&[], &rows[..1]);
+        append(&mut split, &[], &rows[1..]);
+        [build(&[], rows), split]
+    }
+
+    fn competing(change: impl FnOnce(&mut EvtxRecord)) {
+        let first = activity_event();
+        let mut second = first.clone();
+        change(&mut second);
+        let mut peer = first.clone();
+        peer.event_record_id += 1;
+        for timeline in both(&[first, second, peer]) {
+            assert_eq!(timeline.items.len(), 3);
+            assert!(timeline.coverage_gaps.contains(&event_record_reuse_gap()));
+            assert_eq!(timeline.edges.len(), 3, "{:?}", timeline.edges);
+            assert!(timeline
+                .edges
+                .iter()
+                .all(|edge| edge.strength == TimelineCorrelationStrength::Ambiguous));
+        }
+    }
+
+    #[test]
+    fn different_thread() {
+        competing(|row| row.thread_id = Some(4321));
+    }
+
+    #[test]
+    fn different_payload() {
+        competing(|row| {
+            row.event_data.push(EvtxField {
+                name: "PayloadData1".into(),
+                value: "other-secret".into(),
+            });
+        });
+    }
+
+    #[test]
+    fn different_xml() {
+        competing(|row| {
+            row.raw_xml =
+                "<Event><System><EventRecordID>1234</EventRecordID></System></Event>".into();
+        });
+    }
+
+    #[test]
+    fn different_timestamp_text_at_same_millisecond() {
+        competing(|row| row.timestamp = "1970-01-01T00:00:01.000Z".into());
+    }
+
+    fn copies(first: EvtxRecord, second: EvtxRecord) {
+        for timeline in both(&[first, second]) {
+            assert_eq!(timeline.items.len(), 2);
+            assert_ne!(
+                origin_id(&timeline.items[0].origin),
+                origin_id(&timeline.items[1].origin)
+            );
+            assert!(timeline.edges.is_empty());
+            assert!(!timeline.coverage_gaps.contains(&event_record_reuse_gap()));
+        }
+    }
+
+    #[test]
+    fn restored_copies_with_a_long_source_do_not_corroborate_each_other() {
+        use cmtraceopen_parser::unified_timeline::correlate_timeline;
+
+        let mut row = activity_event();
+        row.source_label = row.source_label.repeat(65);
+        for timeline in both(&[row.clone(), row]) {
+            assert_eq!(timeline.items.len(), 2);
+            assert!(timeline.edges.is_empty());
+            assert!(
+                timeline.coverage_gaps.iter().any(|gap| {
+                    gap.source == "timeline-item-projection"
+                        && gap.reason.contains("2 timeline items")
+                }),
+                "{:?}",
+                timeline.coverage_gaps
+            );
+            let restored: UnifiedTimeline =
+                serde_json::from_str(&serde_json::to_string(&timeline).unwrap()).unwrap();
+            let (edges, _) = correlate_timeline(&restored.items, &restored.unplaced);
+            assert!(edges.is_empty(), "{edges:?}");
+        }
+    }
+
+    #[test]
+    fn numbered_copies_are_not_record_reuse() {
+        let first = activity_event();
+        copies(first.clone(), first);
+    }
+
+    #[test]
+    fn numbered_copies_without_activity_are_not_record_reuse() {
+        let mut first = activity_event();
+        first.activity_id = None;
+        copies(first.clone(), first);
+    }
+
+    #[test]
+    fn mutable_grid_fields_and_decimal_spelling_are_not_evidence() {
+        let first = activity_event();
+        let mut second = first.clone();
+        second.id = 99;
+        second.event_record_id_text = Some("0001234".into());
+        second.mapped.push(MappedColumn {
+            property: "PayloadData1".into(),
+            text: "first".into(),
+            complete: true,
+        });
+        copies(first, second);
+    }
+
+    #[test]
+    fn missing_record_copies_do_not_corroborate_each_other() {
+        let mut first = activity_event();
+        first.event_record_id = 0;
+        copies(first.clone(), first);
+    }
+}
