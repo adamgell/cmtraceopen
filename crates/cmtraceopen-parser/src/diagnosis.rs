@@ -626,7 +626,63 @@ fn blank_identity_ranges<'a>(message: &'a str, identifiers: &[Vec<Range<usize>>]
     Cow::Owned(String::from_utf8(bytes).expect("identifier ranges are complete UTF-8 spans"))
 }
 
-fn error_exclusion_ranges(message: &str) -> [Vec<Range<usize>>; 3] {
+/// Adjacent XML text and CDATA belong to the same value. Keep the input intact
+/// for the token scanner and map only split GUIDs back to their original bytes.
+fn split_xml_guid_ranges(message: &str) -> Vec<Range<usize>> {
+    use quick_xml::{events::Event, Reader};
+
+    let mut ranges = Vec::new();
+    if !message.contains("<![CDATA[") {
+        return ranges;
+    }
+    let xml = message.trim_start_matches('\u{feff}');
+    let mut reader = Reader::from_str(xml);
+    let mut depth = 0usize;
+    let mut text = String::new();
+    let mut offsets = Vec::<(usize, usize)>::new();
+    while let Ok(event) = reader.read_event() {
+        let end = message.len() - xml.len() + reader.buffer_position() as usize;
+        let span = match event {
+            Event::Text(body) if depth > 0 => Some(end - body.into_inner().len()..end),
+            Event::CData(body) if depth > 0 => {
+                let end = end - "]]>".len();
+                Some(end - body.into_inner().len()..end)
+            }
+            Event::Start(_) => {
+                depth += 1;
+                None
+            }
+            Event::End(_) if depth > 0 => {
+                depth -= 1;
+                None
+            }
+            Event::Eof => break,
+            _ => None,
+        };
+        if let Some(span) = span {
+            offsets.push((text.len(), span.start - text.len()));
+            text.push_str(&message[span]);
+            continue;
+        }
+        if offsets.len() > 1 {
+            let source = |byte: usize| {
+                let part = offsets.partition_point(|&(start, _)| start <= byte) - 1;
+                byte + offsets[part].1
+            };
+            for matched in guid_re().find_iter(&text) {
+                let range = source(matched.start())..source(matched.end() - 1) + 1;
+                if range.len() > matched.len() {
+                    ranges.push(range);
+                }
+            }
+        }
+        text.clear();
+        offsets.clear();
+    }
+    ranges
+}
+
+fn error_exclusion_ranges(message: &str) -> [Vec<Range<usize>>; 4] {
     static SOURCE_PORT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?imR)^[ \t]*Source[ \t]+Port[ \t]*:[ \t]*([0-9]+)\b")
             .expect("rendered source port regex")
@@ -639,7 +695,12 @@ fn error_exclusion_ranges(message: &str) -> [Vec<Range<usize>>; 3] {
         .captures_iter(message)
         .map(|caps| caps.get(1).expect("port digits").range())
         .collect();
-    [guids, correlation_id_ranges(message), ports]
+    [
+        guids,
+        correlation_id_ranges(message),
+        ports,
+        split_xml_guid_ranges(message),
+    ]
 }
 
 /// Prepare an event message for whole-token matching against known error codes.

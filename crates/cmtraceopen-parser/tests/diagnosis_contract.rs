@@ -1294,6 +1294,37 @@ fn xml_account_boundaries_keep_only_the_adjacent_error_code() {
 }
 
 #[test]
+fn diagnosis_ignores_a_guid_split_across_cdata_and_keeps_the_following_error() {
+    for trace in [
+        "80070005<![CDATA[-abcd-efab-abcd-abcdefabcdef]]>",
+        "<![CDATA[80070005]]>-abcd-efab-abcd-abcdefabcdef",
+        "<![CDATA[80070005]]><![CDATA[-abcd-efab-abcd-abcdefabcdef]]>",
+        "80070005<![CDATA[]]>-abcd-efab-<![CDATA[abcd-]]>abcdefabcdef",
+    ] {
+        let xml = format!(
+            "<Event><Message>é Error status trace {trace} then ErrorCode=0x80070490</Message></Event>"
+        );
+        let event = adapt_event_entry_with_data_and_raw_xml(
+            event_entry("MDM enrollment event received"),
+            &[],
+            &xml,
+        );
+        let codes: Vec<_> = event
+            .error_tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect();
+        assert_eq!(codes, ["0x80070490"], "{trace}");
+    }
+    // A sibling element is a new value, even when its text resembles a GUID suffix.
+    let separate = enrich_error_tokens(
+        "<Event><ErrorCode>80070005</ErrorCode><Message><![CDATA[-abcd-efab-abcd-abcdefabcdef]]></Message></Event>",
+    );
+    assert_eq!(separate.len(), 1);
+    assert_eq!(separate[0].raw, "80070005");
+}
+
+#[test]
 fn cdata_keeps_visible_error_codes_without_scanning_hidden_values() {
     for body in [
         "Status < 10, ErrorCode=0x80070005",
