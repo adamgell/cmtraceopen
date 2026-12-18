@@ -62,7 +62,13 @@ pub fn parse_file_identified(
     parse_file_with_artifacts(path).map(|a| (a.result, a.selection, a.identity))
 }
 
+pub(crate) fn prefix_sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
 pub struct NativeParseArtifacts {
+    pub(crate) prefix_sha256: Option<[u8; 32]>,
     pub result: ParseResult,
     pub selection: ResolvedParser,
     pub(crate) next_tail_line: u32,
@@ -103,6 +109,7 @@ pub fn parse_file_with_artifacts(path: &str) -> Result<NativeParseArtifacts, Str
                     // The EVTX reader opens its own handle, so no identity is claimed
                     // for it rather than one that might describe a later file.
                     return Ok(NativeParseArtifacts {
+                        prefix_sha256: None,
                         next_tail_line: result.total_lines.saturating_add(1),
                         result,
                         selection,
@@ -165,6 +172,7 @@ fn parse_opened_file_with_artifacts(
         };
     result.modified_unix_ms = modified_unix_ms;
     Ok(NativeParseArtifacts {
+        prefix_sha256: firewall.is_none().then(|| prefix_sha256(&bytes)),
         next_tail_line: if open_ime_line {
             result.total_lines.max(1)
         } else {

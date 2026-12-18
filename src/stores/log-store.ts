@@ -1783,7 +1783,7 @@ export const useLogStore = create<LogState>((set, get) => ({
     } : payload;
     const batchThrough = batch.observedThroughLine ?? 0;
     let replayAfter: number | undefined;
-    if (previous && (retiring || (!payload.reset && sameSource))) {
+    if (previous && (retiring || !payload.reset)) {
       if (epoch > previous.epoch && sequence === 1) replayAfter = seedLine;
       if (epoch === previous.epoch && sequence === previous.sequence + 1) {
         replayAfter = previous.replayThroughLine;

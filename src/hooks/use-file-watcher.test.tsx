@@ -246,6 +246,35 @@ describe("useFileWatcher tail start state", () => {
     expect(useLogStore.getState().totalLines).toBe(2);
   });
 
+  it.each([false, true])("receives the immediate first batch after listener registration (strict=%s)", async (reactStrictMode) => {
+    const entry = multilineEntry();
+    const ready = deferred<void>();
+    const retired = vi.fn();
+    if (reactStrictMode) eventMocks.listen.mockResolvedValueOnce(retired);
+    eventMocks.listen.mockImplementationOnce(async (_event, listener) => {
+      await ready.promise;
+      eventMocks.tailListener = listener;
+      return eventMocks.unlisten;
+    });
+    startTailMock.mockImplementationOnce(async () => {
+      eventMocks.tailListener?.({ payload: emptyTailPayload({ entries: [entry], observedThroughLine: 3 }) });
+    });
+    useLogStore.setState({
+      openFilePath: entry.filePath, sourceOpenMode: "single-file",
+      ordinaryTailSeed: "fixture-seed", formatDetected: "Timestamped",
+    });
+
+    renderHook(() => useFileWatcher(), { reactStrictMode });
+    await act(async () => { useLogStore.setState({ isPaused: true }); });
+    if (reactStrictMode) expect(retired).toHaveBeenCalledOnce();
+    expect.soft(startTailMock).not.toHaveBeenCalled();
+    await act(async () => { ready.resolve(); });
+
+    expect(startTailMock).toHaveBeenCalledOnce();
+    expect(useLogStore.getState().entries).toMatchObject([entry]);
+    expect(pauseTail).toHaveBeenCalledWith(entry.filePath, ordinaryTailEpoch(entry.filePath));
+  });
+
   it("unlistens from tail events when the hook unmounts", async () => {
     const { unmount } = renderHook(() => useFileWatcher());
     await waitFor(() => expect(eventMocks.tailListener).not.toBeNull());
@@ -2212,6 +2241,37 @@ describe("merged tab live tailing", () => {
       });
       expect(messages()).toEqual(["ime start", "ime later", "agent rotated"]);
       expect(merged()?.partialArchiveSources?.has(AGENT)).toBe(true);
+    },
+  );
+
+  it.each(["same watch", "matching", "changed", "split conflict"])(
+    "checks merged replay without native identity (%s)", async mode => {
+      seedMergedTab();
+      const first = renderHook(() => useFileWatcher());
+      await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));
+      const line2 = { ...tailed(AGENT, 2, 3_000, "agent finished"), id: 1 };
+      const line3 = { ...tailed(AGENT, 3, 3_500, "agent next"), id: 2 };
+      const line4 = { ...tailed(AGENT, 4, 5_000, "[Sync] started"), id: 3 };
+      emit({ filePath: AGENT, entries: [line2, line3] });
+      const before = messages();
+      expect(before).toContain(line3.message);
+      const conflict = mode === "changed" || mode === "split conflict";
+      if (mode === "same watch") {
+        emit({ filePath: AGENT, entries: [line4] });
+      } else {
+        const epoch = ordinaryTailEpoch(AGENT);
+        first.unmount();
+        renderHook(() => useFileWatcher());
+        await waitFor(() => expect(ordinaryTailEpoch(AGENT)).toBeGreaterThan(epoch));
+        const split = mode === "split conflict";
+        if (split) emit({ filePath: AGENT, entries: [line2] });
+        const replay = conflict ? { ...line3, message: "[Sync] finished" } : line3;
+        emit({ filePath: AGENT, entries: split ? [replay, line4] : [line2, replay, line4] });
+      }
+      const merged = useLogStore.getState().mergedTabState;
+      expect(messages()).toEqual(conflict ? before : [...before, line4.message]);
+      expect(merged?.representedThrough?.[AGENT]).toBe(conflict ? 3 : 4);
+      expect(merged?.partialArchiveSources?.has(AGENT) ?? false).toBe(conflict);
     },
   );
 

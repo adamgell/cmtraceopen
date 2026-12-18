@@ -5,6 +5,37 @@ use std::fs;
 const INVENTORY: &str =
     include_str!("../../../tests/corpus/intune_device_inventory/clean/InventoryAdaptor.log_");
 
+#[test]
+fn unidentifiable_growth_must_match_every_consumed_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("basic.log");
+    let first = "15/01/2024 08:00:00 First entry\n";
+    let second = "15/01/2024 08:00:01 Second entry\n";
+    let third = "15/01/2024 08:00:02 Third entry\n";
+    let selection =
+        ResolvedParser::generic_timestamped(crate::parser::timestamped::DateOrder::DayFirst);
+    let mut reader = TailReader::new(path.clone(), 0, selection, 0, 1);
+    fs::write(&path, first).unwrap();
+    assert_eq!(reader.read_new_entries().unwrap().entries.len(), 1);
+
+    // Model a provider that lost file identity at the preceding poll.
+    reader.seed_file_identity(None);
+    fs::write(&path, format!("{first}{second}")).unwrap();
+    let append = reader.read_new_entries().unwrap();
+    assert!(!append.reset);
+    assert_eq!(append.entries.len(), 1);
+
+    reader.seed_file_identity(None);
+    let changed = second.replace("Second", "Newest");
+    fs::write(&path, format!("{first}{changed}{third}")).unwrap();
+    let batch = reader.read_new_entries().unwrap();
+    assert!(batch.reset);
+    assert!(batch.replaced_identity.is_none());
+    assert_eq!(batch.entries.len(), 3);
+    assert_eq!(batch.entries[1].message, "Newest entry");
+    assert_eq!(batch.entries[2].line_number, 3);
+}
+
 #[cfg(windows)]
 #[test]
 fn retired_growth_after_length_sample_marks_coverage_incomplete() {

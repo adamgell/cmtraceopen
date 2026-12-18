@@ -433,6 +433,7 @@ mod firewall_control_tests {
         state.open_files.lock().unwrap().insert(
             path.clone(),
             OpenFile {
+                prefix_sha256: a.prefix_sha256,
                 path: path.clone(),
                 parser_selection: a.selection,
                 initial_logical_record: None,

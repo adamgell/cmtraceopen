@@ -33,6 +33,9 @@ impl WatchedSource {
         let session = start_tail_session(
             path.to_path_buf(),
             TailStart {
+                prefix_sha256: crate::parser::prefix_sha256(
+                    &fs::read(path).unwrap()[..byte_offset as usize],
+                ),
                 replay_from_start: false,
                 byte_offset,
                 parser_selection: ResolvedParser::plain_text(),

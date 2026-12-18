@@ -1,6 +1,6 @@
 import { sameFirewallControl } from "../stores/firewall-state";
-import { useEffect } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { useEffect, useRef } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getTailSourceOpenMode, useLogStore } from "../stores/log-store";
 import {
   allocateTailWatchEpoch,
@@ -54,7 +54,7 @@ function launchSourceWatch(
   }, onFailure);
 }
 
-function startSourceWatches(watches: SourceWatch[], generation: number): () => void {
+function startSourceWatches(watches: SourceWatch[], generation: number, listener: Promise<UnlistenFn>): () => void {
   const firewallWatches = new Map<string, Exclude<TailWatchControl, number>>();
   const ordinarySources = new Map<string, string>();
   const firewallSourceIds = new Map<string, string>();
@@ -123,7 +123,7 @@ function startSourceWatches(watches: SourceWatch[], generation: number): () => v
   if ((ordinarySources.size > 0 || firewallSourceIds.size > 0) && isCurrent()) {
     // Native IDs survive WebView reloads. Each source in this view shares
     // an epoch and is still addressed by its own path.
-    allocateTailWatchEpoch().then(epoch => {
+    Promise.all([allocateTailWatchEpoch(), listener]).then(([epoch]) => {
       if (!isCurrent()) return;
       ordinaryWatches = new Map(Array.from(ordinarySources.keys(), path => [path, epoch]));
       if (ordinaryWatches.size > 0) useLogStore.getState().beginOrdinaryWatches(ordinaryWatches);
@@ -148,7 +148,7 @@ function startSourceWatches(watches: SourceWatch[], generation: number): () => v
       }
     }, err => {
       if (!isCurrent()) return;
-      console.error("Failed to allocate tail watcher epoch:", err);
+      console.error("Failed to initialize tail watcher:", err);
       if (!mergedTails || ordinarySources.size === 0) return;
       useLogStore.setState(state => {
         const merged = state.mergedTabState;
@@ -191,21 +191,7 @@ export function useFileWatcher() {
   const formatDetected = useLogStore((s) => s.formatDetected);
   const mergedSourceTails = useLogStore((s) => s.mergedTabState?.sourceTails);
   const isPaused = useLogStore((s) => s.isPaused);
-  const appendEntries = useLogStore((s) => s.appendEntries);
-  const amendEntry = useLogStore((s) => s.amendEntry);
-  const appendAggregateEntries = useLogStore((s) => s.appendAggregateEntries);
-  const amendAggregateEntry = useLogStore((s) => s.amendAggregateEntry);
-  const observeAggregateTailLine = useLogStore((s) => s.observeAggregateTailLine);
-  const recordAggregateTailParseErrors = useLogStore(
-    (s) => s.recordAggregateTailParseErrors,
-  );
-  const resetEntries = useLogStore((s) => s.resetEntries);
-  const resetAggregateEntries = useLogStore((s) => s.resetAggregateEntries);
-  const appendMergedEntries = useLogStore((s) => s.appendMergedEntries);
-  const amendMergedEntry = useLogStore((s) => s.amendMergedEntry);
-  const resetMergedEntries = useLogStore((s) => s.resetMergedEntries);
-  const setParserSelection = useLogStore((s) => s.setParserSelection);
-  const setTotalLines = useLogStore((s) => s.setTotalLines);
+  const listener = useTailListener();
   const firewallSessionKey = useLogStore(s => {
     const mode = getTailSourceOpenMode(s);
     if (mode === "aggregate-folder") {
@@ -224,6 +210,8 @@ export function useFileWatcher() {
 
   // Start/stop tailing when file changes
   useEffect(() => {
+    const ready = listener.current;
+    if (!ready) return;
     const live = useLogStore.getState();
     if (
       live.aggregateTailGeneration !== aggregateTailGeneration ||
@@ -234,7 +222,7 @@ export function useFileWatcher() {
       return startSourceWatches(live.aggregateFiles.map(file => ({
         path: file.filePath,
         ordinaryTailSeed: file.ordinaryTailSeed,
-      })), aggregateTailGeneration);
+      })), aggregateTailGeneration, ready);
     }
 
     if (sourceOpenMode === "merged") {
@@ -245,6 +233,7 @@ export function useFileWatcher() {
       return startSourceWatches(
         Object.entries(mergedSourceTails).map(([path, ordinaryTailSeed]) => ({ path, ordinaryTailSeed })),
         aggregateTailGeneration,
+        ready,
       );
     }
 
@@ -261,8 +250,8 @@ export function useFileWatcher() {
 
     return startSourceWatches([{
       path: openFilePath, ordinaryTailSeed: live.ordinaryTailSeed,
-    }], aggregateTailGeneration);
-  }, [aggregateTailGeneration, aggregateTailKey, firewallSessionKey, formatDetected, mergedSourceTails, openFilePath, sourceOpenMode]);
+    }], aggregateTailGeneration, ready);
+  }, [aggregateTailGeneration, aggregateTailKey, firewallSessionKey, formatDetected, listener, mergedSourceTails, openFilePath, sourceOpenMode]);
 
   // Handle pause/resume
   useEffect(() => {
@@ -303,9 +292,14 @@ export function useFileWatcher() {
     );
   }, [aggregateFiles, firewallSessionKey, isPaused, mergedSourceTails, openFilePath, sourceOpenMode]);
 
-  // Listen for new tail entries from the Rust backend
+}
+
+function useTailListener() {
+  const registration = useRef<Promise<UnlistenFn> | null>(null);
   useEffect(() => {
-    const unlisten = listen<unknown>("tail-new-entries", (event) => {
+    let disposed = false;
+    const ready = listen<unknown>("tail-new-entries", (event) => {
+      if (disposed) return;
       const payload = parseTailPayload(event.payload);
       if (!payload) {
         console.error("Ignored invalid tail payload from the backend");
@@ -321,6 +315,13 @@ export function useFileWatcher() {
         reset,
       } = payload;
       const state = useLogStore.getState();
+      const {
+        amendAggregateEntry, amendEntry, amendMergedEntry,
+        appendAggregateEntries, appendEntries, appendMergedEntries,
+        observeAggregateTailLine, recordAggregateTailParseErrors,
+        resetAggregateEntries, resetEntries, resetMergedEntries,
+        setParserSelection, setTotalLines,
+      } = state;
       const mode = getTailSourceOpenMode(state);
       // Merged tabs do not tail firewall sources (see createMergedTab). A late
       // firewall event must not reconcile its rows into the merged view.
@@ -507,22 +508,19 @@ export function useFileWatcher() {
       });
     });
 
+    registration.current = ready;
+    let unlisten: UnlistenFn | undefined;
+    void ready.then(fn => {
+      if (disposed) fn();
+      else unlisten = fn;
+    }, () => {
+      // Active sources report registration failures during startup.
+    });
     return () => {
-      unlisten.then((fn) => fn());
+      disposed = true;
+      registration.current = null;
+      unlisten?.();
     };
-  }, [
-    amendAggregateEntry,
-    amendEntry,
-    amendMergedEntry,
-    appendAggregateEntries,
-    appendEntries,
-    appendMergedEntries,
-    observeAggregateTailLine,
-    recordAggregateTailParseErrors,
-    resetAggregateEntries,
-    resetEntries,
-    resetMergedEntries,
-    setParserSelection,
-    setTotalLines,
-  ]);
+  }, []);
+  return registration;
 }

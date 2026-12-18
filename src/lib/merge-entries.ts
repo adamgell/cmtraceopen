@@ -120,6 +120,7 @@ export function compareMergedEntries(a: LogEntry, b: LogEntry): number {
   }
   const fileCmp = a.filePath.localeCompare(b.filePath);
   if (fileCmp !== 0) return fileCmp;
+  if (a.filePath !== b.filePath) return a.filePath < b.filePath ? -1 : 1;
   // Keep continuations with their generation when logical file and sort time match.
   const aRetired = a.retiredSource !== undefined;
   const bRetired = b.retiredSource !== undefined;

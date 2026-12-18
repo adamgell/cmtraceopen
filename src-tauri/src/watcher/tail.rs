@@ -11,6 +11,7 @@ use cmtraceopen_parser::intune::device::windows::inventory::{
 use cmtraceopen_parser::intune::portal::windows::company_portal::logs::looks_like_record_start;
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::error_db::lookup::{detect_error_code_spans, ErrorCodeSpan};
 use crate::fs_identity::{file_identity, identities_differ, FileIdentity};
@@ -290,6 +291,9 @@ impl VerifiedRetiredSource {
 pub struct TailReader {
     path: PathBuf,
     byte_offset: u64,
+    /// The opening digest is replaced with a resumable hash after the first successful poll.
+    seed_prefix: Option<[u8; 32]>,
+    consumed: Option<Sha256>,
     /// Identity of the file generation currently being tailed, so a replacement is
     /// detected by what the file *is* rather than how large it is.
     file_identity: Option<FileIdentity>,
@@ -379,14 +383,15 @@ impl TailReader {
         next_line: u32,
         initial_logical_record: Option<InitialLogicalRecord>,
     ) -> Self {
-        // Encoding is determined by at most the three BOM bytes. The initial
-        // source has already been parsed, so tail setup must not read it again.
+        // Only the BOM is needed here. The watcher verifies the seed on its own handle.
         let encoding = detect_file_encoding(&path);
 
         Self {
             path,
             byte_offset,
             file_identity: None,
+            seed_prefix: None,
+            consumed: None,
             #[cfg(windows)]
             opened_generation: None,
             #[cfg(windows)]
@@ -429,12 +434,47 @@ impl TailReader {
         }
     }
 
+    /// Check the exact bytes preceding the offset on restart. Without stable file IDs,
+    /// also check them before extending the displayed generation or regaining an ID.
+    fn verified_prefix(
+        &self,
+        file: &mut std::fs::File,
+        recheck: bool,
+    ) -> std::io::Result<Option<Sha256>> {
+        if let Some(consumed) = &self.consumed {
+            if !recheck {
+                return Ok(Some(consumed.clone()));
+            }
+        }
+        let mut hash = Sha256::new();
+        let mut remaining = self.byte_offset;
+        let mut block = [0u8; 16 * 1024];
+        while remaining > 0 {
+            let count = remaining.min(block.len() as u64) as usize;
+            file.read_exact(&mut block[..count])?;
+            hash.update(&block[..count]);
+            remaining -= count as u64;
+        }
+        let expected = self.seed_prefix.or_else(|| {
+            self.consumed
+                .as_ref()
+                .map(|hash| hash.clone().finalize().into())
+        });
+        if expected.is_some_and(|digest| digest != <[u8; 32]>::from(hash.clone().finalize())) {
+            return Ok(None);
+        }
+        Ok(Some(hash))
+    }
+
     fn commit_opened_generation(
         &mut self,
         file: std::fs::File,
         identity: Option<FileIdentity>,
         reset: bool,
+        consumed: Sha256,
     ) {
+        self.seed_prefix = None;
+        self.consumed = Some(consumed);
         self.file_identity = identity;
         #[cfg(windows)]
         {
@@ -461,7 +501,18 @@ impl TailReader {
         let current_identity = file_identity(&file, &metadata);
         if identities_differ(self.file_identity, current_identity) {
             self.pending_reset = Some(PendingReset::Replaced);
-        } else if file_size < self.byte_offset && self.pending_reset.is_none() {
+        }
+        let recheck = (self.file_identity.is_none() || current_identity.is_none())
+            && (file_size != self.byte_offset
+                || current_identity != self.file_identity
+                || self.company_portal_debounce_elapsed(now)
+                || self.pending_parser_selection_changed());
+        let prefix = if self.pending_reset.is_none() && file_size >= self.byte_offset {
+            self.verified_prefix(&mut file, recheck)?
+        } else {
+            None
+        };
+        if prefix.is_none() && self.pending_reset.is_none() {
             self.pending_reset = Some(PendingReset::Truncated);
             // A subsequent replacement cannot prove the truncated bytes were preserved.
             #[cfg(windows)]
@@ -470,13 +521,14 @@ impl TailReader {
             }
         }
         let reset = self.pending_reset.is_some();
+        let mut consumed = prefix.unwrap_or_default();
         let read_offset = if reset { 0 } else { self.byte_offset };
         let mut batch = TailBatch::empty(false);
         batch.source_identity = current_identity;
 
         if !reset && self.pending_parser_selection_changed() {
             batch.append(self.finalize_pending_input());
-            self.commit_opened_generation(file, current_identity, false);
+            self.commit_opened_generation(file, current_identity, false, consumed);
             return Ok(batch);
         }
 
@@ -487,7 +539,7 @@ impl TailReader {
             if debounce_elapsed {
                 batch.append(self.flush_pending_logical_record());
             }
-            self.commit_opened_generation(file, current_identity, false);
+            self.commit_opened_generation(file, current_identity, false, consumed);
             return Ok(batch);
         }
 
@@ -504,6 +556,7 @@ impl TailReader {
         } else {
             self.encoding
         };
+        consumed.update(&buffer);
         let decoded = self.decode_tail_bytes(buffer, encoding, reset, false)?;
         // Keep the held record available for retry or rollover if reading or decoding fails.
         // Flush before framing the new text so a late continuation stays separate.
@@ -519,6 +572,7 @@ impl TailReader {
                 OrdinaryTailSeed {
                     path: self.path.clone(),
                     start: TailStart {
+                        prefix_sha256: parser::prefix_sha256(&[]),
                         replay_from_start: true,
                         byte_offset: 0,
                         parser_selection: self.parser_selection.clone(),
@@ -593,7 +647,7 @@ impl TailReader {
             batch.reset = true;
         }
 
-        self.commit_opened_generation(file, current_identity, reset);
+        self.commit_opened_generation(file, current_identity, reset, consumed);
         self.pending_reset = None;
         self.byte_offset = read_offset;
         Ok(self.apply_decoded_tail(decoded, encoding, file_size, now, batch, false))
@@ -1899,6 +1953,7 @@ impl TailSession {
 /// including the identity of the file whose bytes produced `byte_offset`.
 #[derive(Serialize, serde::Deserialize)]
 pub struct TailStart {
+    pub prefix_sha256: [u8; 32],
     pub replay_from_start: bool,
     pub byte_offset: u64,
     pub parser_selection: ResolvedParser,
@@ -1967,6 +2022,7 @@ where
     F: Fn(TailBatch, u64) + Send + 'static,
 {
     let TailStart {
+        prefix_sha256,
         replay_from_start,
         byte_offset,
         parser_selection,
@@ -2013,6 +2069,7 @@ where
         };
         // The first notification may already be queued when the reader starts.
         tail_reader.seed_file_identity(file_identity);
+        tail_reader.seed_prefix = Some(prefix_sha256);
         if replay_from_start {
             tail_reader.pending_reset = Some(PendingReset::Replay);
         }

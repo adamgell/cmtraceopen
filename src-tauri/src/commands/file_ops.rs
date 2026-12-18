@@ -206,6 +206,7 @@ fn prepare_open_result(
     artifacts: parser::NativeParseArtifacts,
 ) -> (NativeParseResult, OpenFile, u32) {
     let parser::NativeParseArtifacts {
+        prefix_sha256,
         result,
         selection,
         next_tail_line,
@@ -222,6 +223,7 @@ fn prepare_open_result(
         result,
     };
     let opened = OpenFile {
+        prefix_sha256,
         path: PathBuf::from(&response.file_path),
         parser_selection: selection,
         initial_logical_record,
@@ -247,9 +249,13 @@ fn ordinary_tail_seed(
     ) {
         return Ok(None);
     }
+    let Some(prefix_sha256) = opened.prefix_sha256 else {
+        return Ok(None);
+    };
     OrdinaryTailSeed {
         path: opened.path.clone(),
         start: TailStart {
+            prefix_sha256,
             replay_from_start: false,
             byte_offset: opened.byte_offset,
             parser_selection: opened.parser_selection.clone(),

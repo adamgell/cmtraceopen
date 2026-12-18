@@ -32,6 +32,7 @@ const MAX_SAFE_WATCH_EPOCH: u64 = 9_007_199_254_740_991;
 #[allow(dead_code)]
 /// Represents a currently open log file.
 pub struct OpenFile {
+    pub prefix_sha256: Option<[u8; 32]>,
     pub firewall: Option<crate::watcher::firewall::FirewallOwner>,
     pub path: PathBuf,
     pub parser_selection: ResolvedParser,

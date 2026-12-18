@@ -81,6 +81,65 @@ fn ordinary_ime_tail_keeps_the_opening_physical_line_until_its_lf() {
 }
 
 #[test]
+fn ordinary_restart_checks_the_parsed_prefix_on_the_same_file() {
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let initial = SIMPLE_CORPUS.lines().collect::<Vec<_>>().join("\n") + "\n";
+    let rewritten = initial.replace("policy update", "policy Update");
+    assert_ne!(initial, rewritten);
+    assert_eq!(initial.len(), rewritten.len());
+    for (changed, append) in [(false, true), (true, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("basic.log");
+        std::fs::write(&path, &initial).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let parsed = open_log_file_impl(path.to_str().unwrap(), &AppState::new(vec![])).unwrap();
+        let seed = parsed.ordinary_tail_seed.as_deref().unwrap();
+        if changed {
+            std::fs::write(&path, &rewritten).unwrap();
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        assert_eq!(file.metadata().unwrap().len(), parsed.byte_offset);
+        if append {
+            writeln!(file, "{}", initial.lines().next().unwrap()).unwrap();
+        }
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let start = OrdinaryTailSeed::decode_for_path(seed, &path).unwrap();
+        let identity = start.file_identity.unwrap();
+        let (send, receive) = mpsc::channel();
+        let session = tail::start_tail_session(path, start, move |batch, first_id| {
+            let _ = send.send(TailPayload::ordinary(String::new(), 2, batch, first_id));
+        })
+        .unwrap();
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        session.stop();
+        let batch = result.expect("restart must publish the rewritten prefix even without growth");
+        assert_eq!(batch.source_identity, Some(identity.wire_token()));
+        assert!(batch.replaced_identity.is_none());
+        assert_eq!(batch.reset, changed, "changed={changed}, append={append}");
+        if changed {
+            assert_eq!(
+                batch.entries.len(),
+                parsed.entries.len() + usize::from(append)
+            );
+            assert_eq!(batch.entries[0].source_record_id, Some(0));
+            assert_eq!(batch.entries[0].entry.line_number, 1);
+            assert_eq!(batch.entries[1].entry.message, "Processing policy Update");
+            assert!(batch.ordinary_tail_seed.is_some());
+        } else {
+            assert_eq!(batch.entries.len(), 1);
+            assert_eq!(batch.entries[0].entry.line_number, parsed.total_lines + 1);
+        }
+    }
+}
+
+#[test]
 fn ordinary_reset_restarts_at_the_rewritten_file_origin() {
     use std::sync::mpsc;
     use std::time::Duration;

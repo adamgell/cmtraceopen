@@ -71,6 +71,28 @@ describe("mergeEntries continuation lines", () => {
     expect(merged.map((row) => row.mergeTimestamp)).toEqual([5, 6, null, null]);
   });
 
+  it("keeps canonically equivalent paths grouped in either input order", () => {
+    const nfd = "C:\\logs\\cafe\u0301.log";
+    const nfc = "C:\\logs\\caf\u00e9.log";
+    expect(nfd.localeCompare(nfc)).toBe(0);
+
+    const rows = (path: string) => [
+      entry(path, 1, 1_000),
+      { ...entry(path, 2, null), timestampDisplay: "Jan 15 14:30:00" },
+      entry(path, 3, null),
+    ];
+
+    for (const [first, second] of [[nfd, nfc], [nfc, nfd]]) {
+      const merged = mergeEntries({ [first]: rows(first), [second]: rows(second) });
+      expect(merged.map(row => [row.filePath, row.lineNumber, row.mergeTimestamp]))
+        .toEqual([
+          [nfd, 1, 1_000], [nfc, 1, 1_000],
+          [nfd, 2, null], [nfd, 3, null],
+          [nfc, 2, null], [nfc, 3, null],
+        ]);
+    }
+  });
+
   it("leaves the displayed timestamp of a continuation line empty", () => {
     const merged = mergeEntries({
       app: [entry("C:\\logs\\app.log", 1, 1_000), entry("C:\\logs\\app.log", 2, null)],
