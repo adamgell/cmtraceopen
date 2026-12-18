@@ -761,11 +761,14 @@ pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
     // Exclude identifier text from context without moving byte offsets. Keep the
     // scanner input separate so the shared detector's UTF-16 spans stay valid.
     let context = blank_identity_ranges(message, &identifiers);
+    let mut matches_known = crate::error_db::lookup::code_token_matcher(message);
     let mut candidates = detect_error_code_spans(message)
         .into_iter()
         .filter_map(|span| {
             let (start, raw) = utf16_slice(message, span.start, span.end)?;
-            (!overlaps_identifier(start, start + raw.len())).then(|| (start, raw.to_string()))
+            let end = start + raw.len();
+            (!overlaps_identifier(start, end) && matches_known(start, end, true))
+                .then(|| (start, raw.to_string()))
         })
         .collect::<Vec<_>>();
     let mut matches_code = crate::error_db::lookup::code_token_matcher(message);
@@ -775,9 +778,7 @@ pub fn enrich_error_tokens(message: &str) -> Vec<ErrorToken> {
             return None;
         }
         let raw = matched.as_str();
-        if raw.bytes().all(|byte| byte.is_ascii_digit())
-            && !matches_code(matched.start(), matched.end(), true)
-        {
+        if !matches_code(matched.start(), matched.end(), true) {
             return None;
         }
         let explicit = raw.starts_with("0x")
@@ -1860,7 +1861,20 @@ fn redact_diagnostic_xml(value: &str) -> String {
 }
 
 fn starts_xml_markup(after_lt: &str) -> bool {
-    after_lt.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | ':' | '/' | '!' | '?'))
+    if after_lt.starts_with(['/', '!', '?']) {
+        return true;
+    }
+    if !after_lt.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | ':')) {
+        return false;
+    }
+    // A symbolic comparison can begin with a name. An XML element name
+    // must end at whitespace or a tag delimiter, not punctuation like ';'.
+    after_lt
+        .chars()
+        .find(|c| {
+            c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
+        })
+        .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
 }
 
 fn contains_xml_markup(value: &str) -> bool {
@@ -1868,10 +1882,12 @@ fn contains_xml_markup(value: &str) -> bool {
 }
 
 fn mask_sensitive_xml(value: &str) -> String {
-    mask_xml_layer(value, true)
+    mask_xml_layer(value, true, &BTreeMap::new())
 }
 
-fn mask_xml_layer(value: &str, inspect_cdata: bool) -> String {
+type HiddenEventFields<'a> = BTreeMap<String, std::collections::BTreeSet<&'a str>>;
+
+fn mask_xml_layer(value: &str, inspect_cdata: bool, hidden: &HiddenEventFields<'_>) -> String {
     const SENSITIVE_FIELDS: &str = concat!(
         "Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|",
         "SerialKey|Serial|ApiKey|Api_Key|ApiSecret|Api_Secret|AccessToken|",
@@ -1921,7 +1937,7 @@ fn mask_xml_layer(value: &str, inspect_cdata: bool) -> String {
                 }
                 masked.push_str(&value[copied..start]);
                 masked.push_str("<![CDATA[");
-                masked.push_str(&mask_xml_layer(body, false));
+                masked.push_str(&mask_xml_layer(body, false, hidden));
                 masked.push_str("]]>");
                 copied = reader.buffer_position() as usize;
                 continue;
@@ -1941,7 +1957,26 @@ fn mask_xml_layer(value: &str, inspect_cdata: bool) -> String {
             _ => continue,
         };
         // Inspect each label, including duplicates, without rescanning earlier attributes.
-        let sensitive = SENSITIVE.is_match(element.local_name().as_ref())
+        // A provider can repeat the same credential continuation in its raw
+        // XML. Exclude that value without hiding a separate field of the same name.
+        let sensitive_label = |label: &str| {
+            if SENSITIVE.is_match(label) {
+                return true;
+            }
+            if hidden.is_empty() {
+                return false;
+            }
+            let key = label.trim().to_ascii_lowercase();
+            let Some(values) = hidden.get(&key) else {
+                return false;
+            };
+            let rest = &value[reader.buffer_position() as usize..];
+            let text = rest.split('<').next().unwrap_or_default().trim();
+            text.is_empty()
+                || quick_xml::escape::unescape(text)
+                    .map_or(true, |decoded| values.contains(decoded.trim()))
+        };
+        let sensitive = sensitive_label(element.local_name().as_ref())
             || element.attributes().with_checks(false).any(|attribute| {
                 let Ok(attribute) = attribute else {
                     return true;
@@ -1954,7 +1989,7 @@ fn mask_xml_layer(value: &str, inspect_cdata: bool) -> String {
                     return false;
                 }
                 match attribute.normalized_value(XmlVersion::Implicit1_0) {
-                    Ok(label) => SENSITIVE.is_match(label.trim()),
+                    Ok(label) => sensitive_label(label.trim()),
                     Err(_) => true,
                 }
             });
@@ -2084,6 +2119,7 @@ fn adapt_event_entry_for_family(
     let mut token_fields = Vec::with_capacity(event_data.len());
     let mut visible_fields = Vec::with_capacity(event_data.len());
     let mut identity_fields = BTreeMap::<_, Vec<_>>::new();
+    let mut hidden_xml = HiddenEventFields::new();
     let mut pending_credential = EMPTY_CREDENTIAL.is_match(&entry.message);
     for field in event_data {
         let hidden = pending_credential;
@@ -2098,8 +2134,14 @@ fn adapt_event_entry_for_family(
             visible_fields.push(field.as_str());
         }
         if let Some((name, value)) = split_event_data_field(field).filter(|(name, _)| {
-            hidden || event_identity_kind(name).is_some() || is_correlation_id_name(name)
+            hidden || event_identity_kind(name).is_some() || is_xml_metadata_name(name)
         }) {
+            if hidden {
+                hidden_xml
+                    .entry(name.trim().to_ascii_lowercase())
+                    .or_default()
+                    .insert(value.trim());
+            }
             // A fallback message can repeat a hidden structured value.
             let values = identity_fields.entry(name.trim()).or_default();
             values.push(Cow::Borrowed(value));
@@ -2116,7 +2158,11 @@ fn adapt_event_entry_for_family(
     let visible_xml = if raw_xml.is_empty() {
         String::new()
     } else {
-        redact_diagnostic_xml(raw_xml)
+        crate::intune::apps::windows::common::redact_xml_text(&mask_xml_layer(
+            raw_xml,
+            true,
+            &hidden_xml,
+        ))
     };
     let mut explicit_failure_signal = false;
     let mut explicit_success_signal = false;

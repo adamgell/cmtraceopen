@@ -478,6 +478,18 @@ fn diagnosis_boundary_success_ignores_ports_and_record_ids() {
     let cases = [
         ("Url=https://mdm.example:1355/", ""),
         (
+            "SourcePort=1355",
+            r#"<Event><EventData><Data Name="SourcePort">1355</Data></EventData></Event>"#,
+        ),
+        (
+            "EventRecordID=4242",
+            "<Event><System><EventRecordID>4242</EventRecordID></System></Event>",
+        ),
+        (
+            "SystemTime=2026-10-06T18:40:00.000Z",
+            r#"<Event><System><TimeCreated SystemTime="2026-10-06T18:40:00.000Z"/></System></Event>"#,
+        ),
+        (
             "",
             r#"<Event><EventData><Data Name="Source Port">1355</Data></EventData></Event>"#,
         ),
@@ -538,6 +550,11 @@ fn diagnosis_boundary_hidden_status_cannot_confirm_failure() {
     for (message, fields, xml) in [
         ("CredentialData:", vec!["Status=Failed".into()], ""),
         (
+            "CredentialData:",
+            vec!["Status=Failed".into()],
+            r#"<Event><EventData><Data Name="Status">Failed</Data></EventData></Event>"#,
+        ),
+        (
             "MDM enrollment event received",
             vec![],
             r#"<Event><CredentialData><Data Name="Status">Failed</Data></CredentialData></Event>"#,
@@ -554,6 +571,38 @@ fn diagnosis_boundary_hidden_status_cannot_confirm_failure() {
             "{message}"
         );
     }
+}
+
+#[test]
+fn diagnosis_boundary_credential_xml_does_not_restore_a_hidden_value() {
+    let xml = r#"<Event><EventData><Data Name="Payload">0xDEADBEEF</Data><Data Name="ErrorCode">0x80070005</Data></EventData></Event>"#;
+    let event = adapt_event_entry_with_data_and_raw_xml(
+        event_entry("CredentialData:"),
+        &["Payload=0xDEADBEEF".into()],
+        xml,
+    );
+    let tokens: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+    assert_eq!(tokens, ["0x80070005"]);
+}
+
+#[test]
+fn diagnosis_boundary_signed_and_hex_codes_need_whole_tokens() {
+    for input in ["code_0x80070005", "code_-2147024891"] {
+        assert!(enrich_error_tokens(input).is_empty(), "{input}");
+    }
+    for input in ["0x80070005", "-2147024891", "0xZZZZ"] {
+        assert_eq!(enrich_error_tokens(input)[0].raw, input);
+    }
+}
+
+#[test]
+fn diagnosis_boundary_semicolon_account_is_not_searchable() {
+    let filtered = cmtraceopen_parser::diagnosis::error_code_search_text(
+        "Status: Success; Account Name: 0x80070005; Status: untrusted-tail\nErrorCode: 0x80070490",
+    );
+    assert!(!filtered.contains("0x80070005"));
+    assert!(!filtered.contains("untrusted-tail"));
+    assert!(filtered.contains("0x80070490"));
 }
 
 #[test]
@@ -1160,6 +1209,37 @@ fn credential_xml_keeps_only_the_verified_sibling_code() {
         );
         let codes: Vec<_> = event.error_tokens.iter().map(|code| code.raw.as_str()).collect();
         assert_eq!(codes, ["0x80070005"], "{xml}");
+    }
+}
+
+#[test]
+fn diagnosis_boundary_symbolic_comparison_preserves_adjacent_evidence() {
+    let message = "RetryCount<MaxRetries; ErrorCode=0x80070005";
+    assert!(cmtraceopen_parser::diagnosis::error_code_search_text(message).contains("0x80070005"));
+    let event = adapt_event_entry_with_data(event_entry(message), &["Status=Success".into()]);
+    assert_eq!(event.error_tokens[0].raw, "0x80070005");
+    assert!(event
+        .findings
+        .iter()
+        .any(|f| f.class == FindingClass::ContradictoryEvidence));
+    assert!(!cmtraceopen_parser::diagnosis::error_code_search_text(
+        "<CredentialData>fixture 0x80070490"
+    )
+    .contains("0x80070490"));
+}
+
+#[test]
+fn diagnosis_boundary_url_wrapper_does_not_cross_physical_lines() {
+    use cmtraceopen_parser::error_db::lookup::contains_code_token;
+    for end in ["\n", "\r\n", "\r"] {
+        for open in ["Retry (", "details=\"("] {
+            let text = format!("{open}{end}https://mdm)edge.example:1355/");
+            assert!(!contains_code_token(&text, "1355"), "{text:?}");
+            assert!(contains_code_token(
+                &format!("{text} exit code:1355"),
+                "1355"
+            ));
+        }
     }
 }
 

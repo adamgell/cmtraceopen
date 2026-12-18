@@ -73,6 +73,11 @@ fn url_port_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
     let mut last_close = None;
     text.match_indices("://").filter_map(move |(scheme, _)| {
         for byte in text[scanned..scheme].bytes() {
+            if matches!(byte, b'\r' | b'\n') {
+                prose = 0;
+                quoted = None;
+                continue;
+            }
             if byte == b'"' {
                 quoted = quoted.is_none().then_some(0usize);
                 continue;

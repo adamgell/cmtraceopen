@@ -182,6 +182,15 @@ fn xml_account_boundaries_hide_the_account_and_keep_the_adjacent_error_code() {
 }
 
 #[test]
+fn rendered_account_after_status_stays_private() {
+    let message = "Status: Success; Account Name: fixture-account; Status: untrusted-tail\nErrorCode: 0x80070490";
+    let json = export_records(&[record(message)], ExportFormat::Json).unwrap();
+    assert!(!json.contains("fixture-account"));
+    assert!(!json.contains("untrusted-tail"));
+    assert!(json.contains("0x80070490"));
+}
+
+#[test]
 fn repeated_exports_keep_identity_tokens_stable_before_prose() {
     for field in ["ComputerName", "DeviceId", "TenantId"] {
         let raw = format!("{field}=FIXTURE-C");
