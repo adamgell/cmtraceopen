@@ -793,6 +793,7 @@ fn diagnosis_boundary_session_id_comments_keep_only_the_sibling_error() {
 
     for identity in [
         "<SessionId><!--provider-->0x80070490</SessionId>",
+        "<SessionId><?trace?>0x80070490</SessionId>",
         r#"<Data Name="SessionId">fixture<!--provider-->0x80070490</Data>"#,
     ] {
         let xml = format!("<Event>{identity}<ErrorCode>0x80070005</ErrorCode></Event>");
@@ -1943,36 +1944,67 @@ fn nested_secret_does_not_contradict_mdm_success() {
 }
 
 #[test]
-fn fallback_diagnosis_masks_identifiers_cut_mid_value() {
-    use cmtraceopen_parser::diagnosis::event_data_summary_value;
-    for (value, fragment) in [
-        ("jane.doe@example.invalid", "jane.doe"),
-        ("S-1-5-21-397955417-626881126-188441444-1010", "S-1-5-21"),
-    ] {
-        let full = format!("{} {value}", "x".repeat(68));
-        let short = event_data_summary_value(&full);
-        assert!(short.ends_with(&format!("{fragment}...")));
-        let message = format!("Status: Failure; Message: {short}; ErrorCode: 0x80070005");
-        let event = adapt_event_entry_with_data(
-            event_entry(&message),
-            &[
-                "Status=Failure".into(),
-                format!("Message={full}"),
-                "ErrorCode=0x80070005".into(),
-            ],
+fn rendered_security_labels_split_by_markup_stay_private() {
+    for markup in [r#"<?trace source="unit"?>"#, "<!--trace-->"] {
+        let text = format!(
+            "Enrollment failed\r\nWorkstation{markup} Name: 0x80070490\r\nErrorCode: 0x80070005"
         );
+        let event = adapt_event_entry(event_entry(&text));
         let summary = redacted_display_projection(summarize_cross_source(
             vec![event],
             Vec::new(),
             Vec::new(),
         ));
-        assert!(summary
-            .findings
-            .iter()
-            .any(|finding| finding.class == FindingClass::ConfirmedFailure));
-        let serialized = serde_json::to_string(&summary).unwrap();
-        assert!(!serialized.contains(fragment), "fallback leaked {fragment}");
-        assert!(serialized.contains("0x80070005"));
+        let wire = serde_json::to_string(&summary).unwrap();
+        assert!(!wire.contains("0x80070490"), "{markup}");
+        assert!(wire.contains("0x80070005"));
+    }
+}
+
+#[test]
+fn processing_instruction_in_guid_retains_only_adjacent_error() {
+    let xml = "<Event><Message>80070490<?trace?>-abcd-4fab-8fed-abcdefabcdef</Message><ErrorCode>0x80070005</ErrorCode></Event>";
+    let tokens = enrich_error_tokens(xml);
+    let codes: Vec<_> = tokens.iter().map(|token| token.raw.as_str()).collect();
+    assert_eq!(codes, ["0x80070005"]);
+}
+
+#[test]
+fn fallback_diagnosis_masks_identifiers_cut_mid_value() {
+    use cmtraceopen_parser::diagnosis::event_data_summary_value;
+    for label in ["Message", "Provider:Message", "Provider=Message"] {
+        for (value, fragment) in [
+            ("jane.doe@example.invalid", "jane.doe"),
+            ("S-1-5-21-397955417-626881126-188441444-1010", "S-1-5-21"),
+        ] {
+            let full = format!("{} {value}", "x".repeat(68));
+            let short = event_data_summary_value(&full);
+            assert!(short.ends_with(&format!("{fragment}...")));
+            let message = format!("Status: Failure; {label}: {short}; ErrorCode: 0x80070005");
+            let event = adapt_event_entry_with_data(
+                event_entry(&message),
+                &[
+                    "Status=Failure".into(),
+                    format!("{label}={full}"),
+                    "ErrorCode=0x80070005".into(),
+                ],
+            );
+            let summary = redacted_display_projection(summarize_cross_source(
+                vec![event],
+                Vec::new(),
+                Vec::new(),
+            ));
+            assert!(summary
+                .findings
+                .iter()
+                .any(|finding| finding.class == FindingClass::ConfirmedFailure));
+            let serialized = serde_json::to_string(&summary).unwrap();
+            assert!(
+                !serialized.contains(fragment),
+                "{label} fallback leaked {fragment}"
+            );
+            assert!(serialized.contains("0x80070005"));
+        }
     }
 }
 

@@ -443,6 +443,10 @@ fn xml_element_text_len(text: &str, element: &str) -> Option<usize> {
             remaining = &comment[comment.find("-->")? + 3..];
             continue;
         }
+        if let Some(instruction) = markup.strip_prefix("<?") {
+            remaining = &instruction[instruction.find("?>")? + 2..];
+            continue;
+        }
         let closing = markup.strip_prefix("</")?.strip_prefix(element)?;
         let length = text.len() - markup.len();
         return (length > 0 && closing.trim_start().starts_with('>')).then_some(length);
@@ -695,7 +699,11 @@ fn xml_error_exclusions(message: &str) -> Vec<Range<usize>> {
     use quick_xml::{events::Event, Reader};
 
     let mut ranges = Vec::new();
-    if !message.contains("<![CDATA[") && !message.contains("&#") && !message.contains("<!--") {
+    if !message.contains("<![CDATA[")
+        && !message.contains("&#")
+        && !message.contains("<!--")
+        && !message.contains("<?")
+    {
         return ranges;
     }
     let xml = message.trim_start_matches('\u{feff}');
@@ -710,9 +718,8 @@ fn xml_error_exclusions(message: &str) -> Vec<Range<usize>> {
         let end = message.len() - xml.len() + reader.buffer_position() as usize;
         let mut space = None;
         let span = match event {
-            // A comment contributes no characters to an inline identifier.
-            // Keep its source gap in the offsets, just as for CDATA delimiters.
-            Event::Comment(_) if depth > 0 => continue,
+            // Both forms of markup leave a gap in the source but add no text.
+            Event::Comment(_) | Event::PI(_) if depth > 0 => continue,
             Event::Text(body) if depth > 0 => Some(end - body.into_inner().len()..end),
             Event::CData(body) if depth > 0 => {
                 let end = end - "]]>".len();
@@ -1320,6 +1327,57 @@ pub fn event_data_summary_value(value: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(format!("{head}..."))
+}
+
+/// The native fallback repeats up to five fields as "name: preview". The
+/// structured spelling is "name=value". Compare the two to locate the real
+/// separator even when the provider name itself contains ':' or '='.
+fn mask_clipped_event_values(message: &mut String, fields: &[String]) {
+    if message.len() > MAX_REDACTION_TEXT_BYTES || !message.contains("...") {
+        return;
+    }
+    let mut offset = 0;
+    for field in fields.iter().take(5) {
+        let rest = &message[offset..];
+        let name_len = field
+            .bytes()
+            .zip(rest.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let Some(value) = field
+            .get(name_len..)
+            .and_then(|tail| tail.strip_prefix('='))
+        else {
+            break;
+        };
+        let Some(rendered) = rest
+            .get(name_len..)
+            .and_then(|tail| tail.strip_prefix(": "))
+        else {
+            break;
+        };
+        let preview = event_data_summary_value(value);
+        let Some(tail) = rendered.strip_prefix(preview.as_ref()) else {
+            break;
+        };
+        let last = tail.is_empty();
+        if !last && !tail.starts_with("; ") {
+            break;
+        }
+        let start = offset + name_len + 2;
+        let end = start + preview.len();
+        // A truncated account may have lost the suffix that identifies it.
+        // Keep the complete structured field for projection and error matching.
+        if matches!(preview, Cow::Owned(_))
+            && event_data_summary_value(&redact_event_message(value)) != preview
+        {
+            message.replace_range(start..end, &" ".repeat(preview.len()));
+        }
+        if last {
+            break;
+        }
+        offset = end + 2;
+    }
 }
 
 type RenderedFields<'a> = BTreeMap<String, Vec<Cow<'a, str>>>;
@@ -2544,9 +2602,8 @@ fn adapt_event_entry_for_family(
     let mut identity_fields = RenderedFields::new();
     let mut hidden_xml = HiddenEventFields::default();
     let mut pending_credential = EMPTY_CREDENTIAL.is_match(&entry.message);
-    let may_have_clipped_values =
-        entry.message.len() <= MAX_REDACTION_TEXT_BYTES && entry.message.contains("...");
-    for (index, field) in event_data.iter().enumerate() {
+    mask_clipped_event_values(&mut entry.message, event_data);
+    for field in event_data {
         let hidden = pending_credential;
         let assignment = split_event_data_field(field);
         let sensitive = assignment
@@ -2602,21 +2659,6 @@ fn adapt_event_entry_for_family(
             }
         } else if !hidden {
             token_fields.push((Some(visible_fields.len() - 1), field.as_str()));
-            // A native fallback can cut an identifier before its identifying suffix.
-            // Suppress only the unsafe duplicate. The complete field remains evidence.
-            if let Some((name, value)) = assignment.filter(|_| may_have_clipped_values && index < 5)
-            {
-                if let Cow::Owned(short) = event_data_summary_value(value) {
-                    if entry.message.contains(&short)
-                        && event_data_summary_value(&redact_event_message(value)) != short
-                    {
-                        identity_fields
-                            .entry(name.trim().to_owned())
-                            .or_default()
-                            .push(Cow::Owned(short));
-                    }
-                }
-            }
         }
     }
     if let Cow::Owned(message) =
@@ -3194,11 +3236,7 @@ impl<'a> MachineReplacements<'a> {
 }
 
 fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
-    let mut redacted = if value.contains("<![CDATA[") || value.contains("</") {
-        redact_diagnostic_xml(value)
-    } else {
-        redact_text(&mask_sensitive_xml(value))
-    };
+    let mut redacted = redact_event_message(value);
     if redacted == crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER {
         return redacted;
     }
