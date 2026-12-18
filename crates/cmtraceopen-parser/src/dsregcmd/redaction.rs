@@ -192,7 +192,15 @@ impl IdentityLiterals {
     // Facts keep only the final value, but earlier identities can still occur in prose.
     fn collect_status_identities(&mut self, capture: &str) {
         for (key, range) in super::parser::status_identity_ranges(capture) {
-            self.push_identifier(&capture[range], status_identity_kind(&key));
+            let value = &capture[range];
+            let kind = status_identity_kind(&key);
+            self.push_identifier(value, kind);
+            if matches!(key.as_str(), "tenantid" | "deviceid") {
+                let inner = super::parser::id_token(value);
+                if inner != value {
+                    self.push_identifier(inner, kind);
+                }
+            }
         }
     }
 

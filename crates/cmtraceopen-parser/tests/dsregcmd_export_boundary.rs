@@ -1062,6 +1062,101 @@ fn domain_gap_empty_device_field_preserves_next_label() {
 }
 
 #[test]
+fn wrapped_status_secrets_do_not_become_typed_facts() {
+    for eol in ["\n", "\r\n"] {
+        for (label, continuation) in [
+            ("Password :", "user_context=fixture-private"),
+            ("CredentialData =", "server-message=fixture-private"),
+            ("-Authorization:", "user_context=fixture-private"),
+            ("-Authorization", "user_context=fixture-private"),
+            ("ADFS Refresh Token :", "server-message=fixture-private"),
+        ] {
+            let capture = format!(" AzureAdJoined : YES{eol} TenantId :{eol} DeviceId :{eol} {label}{eol} {continuation}{eol} DomainJoined : NO{eol}");
+            assert!(
+                !redacted_status_text(&capture).contains("fixture-private"),
+                "{label}"
+            );
+            for analysis in [
+                analyze_text(&capture, Timestamp::UNIX_EPOCH).unwrap(),
+                analyze_text_with_evidence(
+                    &capture,
+                    DsregcmdBundleEvidence::default(),
+                    Timestamp::UNIX_EPOCH,
+                )
+                .unwrap(),
+            ] {
+                assert!(
+                    !serde_json::to_string(&analysis)
+                        .unwrap()
+                        .contains("fixture-private"),
+                    "{label}"
+                );
+                assert_eq!(analysis.facts.join_state.domain_joined, Some(false));
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapped_status_diagnostics_keep_their_typed_values() {
+    let at = "2025-03-10T10:30:00Z".parse::<Timestamp>().unwrap();
+    for eol in ["\n", "\r\n"] {
+        let capture = format!(" AzureAdJoined :{eol} YES{eol} DomainJoined : YES{eol} AzureAdPrt : YES{eol} AzureAdPrtUpdateTime : 2025-03-10 05:00:00.000 UTC{eol} Client Time : 2025-03-10 10:30:00.000 UTC{eol} User Context :{eol} SYSTEM{eol} SessionIsNotRemote : NO{eol}");
+        let result = analyze_text(&capture, at).unwrap();
+        assert_eq!(result.facts.join_state.azure_ad_joined, Some(true));
+        assert_eq!(result.derived.remote_session_system, Some(true));
+        assert!(result
+            .diagnostics
+            .iter()
+            .any(|d| d.id == "remote-session-system"));
+    }
+}
+
+#[test]
+fn wrapped_status_booleans_cannot_imply_enrollment_or_user_context() {
+    for eol in ["\n", "\r\n"] {
+        let capture = format!(" AzureAdJoined : YES{eol} MdmUrl :{eol} NO{eol} User Context :{eol} YES{eol} ADFS Refresh Token :{eol} YES{eol}");
+        let result = analyze_text(&capture, Timestamp::UNIX_EPOCH).unwrap();
+        assert_eq!(result.derived.mdm_enrolled, None);
+        assert_eq!(result.facts.management_details.mdm_url, None);
+        assert_eq!(result.facts.diagnostics.user_context, None);
+        assert_eq!(result.facts.sso_state.adfs_refresh_token, Some(true));
+    }
+}
+
+#[test]
+fn wrapped_status_diagnostic_codes_after_blank_ids_stay_visible() {
+    for key in ["TenantId", "DeviceId"] {
+        for eol in ["\n", "\r\n"] {
+            let capture =
+                format!(" {key} :{eol} [0x801c0021] No domain controller was available.{eol}");
+            assert_eq!(redacted_status_text(&capture), capture);
+        }
+    }
+}
+
+#[test]
+fn wrapped_status_superseded_padded_ids_cover_bare_repeats() {
+    for key in ["TenantId", "DeviceId"] {
+        for padded in [
+            format!("\" {TENANT_ID} \""),
+            format!("{{ {TENANT_ID} }}"),
+            format!("' {TENANT_ID} '"),
+        ] {
+            let capture = format!(" {key} : {padded}\r\n {key} : {DEVICE_ID}\r\n Server Message : discovery failed for {TENANT_ID}\r\n");
+            assert!(
+                !redacted_status_text(&capture).contains(TENANT_ID),
+                "{key} {padded}"
+            );
+            assert!(
+                !published_analysis_json(&capture).contains(TENANT_ID),
+                "{key} {padded}"
+            );
+        }
+    }
+}
+
+#[test]
 fn blank_ids_cannot_swallow_plain_credential_labels() {
     let secret = redact_field_value("secret", "fixture-private");
     let wrapped = redact_field_value("secret", "user_context=fixture-private");

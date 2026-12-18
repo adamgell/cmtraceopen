@@ -304,6 +304,28 @@ fn msi_property_re() -> &'static Regex {
     })
 }
 
+/// Whether this status row supplies a value to the preceding credential label.
+pub(crate) fn wrapped_credential_value(previous: &str, row: &str) -> bool {
+    if !previous.ends_with([':', '=']) && !previous.starts_with(['-', '/']) {
+        return false;
+    }
+    let joined = format!("{previous}\n{row}");
+    [
+        command_line_re(),
+        msi_property_re(),
+        credential_data_field_re(),
+    ]
+    .into_iter()
+    .any(|pattern| {
+        pattern.captures_iter(&joined).any(|captures| {
+            captures.get(0).is_some_and(|m| m.start() < previous.len())
+                && captures
+                    .name("value")
+                    .is_some_and(|value| value.start() > previous.len())
+        })
+    })
+}
+
 /// Recognize a leading label even when its value wraps onto another line.
 pub(crate) fn starts_redacted_field(line: &str) -> bool {
     let switch = line

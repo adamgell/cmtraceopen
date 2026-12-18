@@ -1,7 +1,7 @@
 use regex::Regex;
 
 use crate::dsregcmd::models::DsregcmdFacts;
-use crate::intune::apps::windows::common::starts_redacted_field;
+use crate::intune::apps::windows::common::{starts_redacted_field, wrapped_credential_value};
 use std::sync::OnceLock;
 
 fn field_line_re() -> &'static Regex {
@@ -48,20 +48,33 @@ pub(super) fn blank_field_boundaries(input: &str) -> impl Iterator<Item = usize>
         let prose = row
             .split_once(char::is_whitespace)
             .is_some_and(|(word, _)| word.chars().all(char::is_alphabetic));
-        (prose || starts_redacted_field(row)).then_some(start)
+        (prose || bracketed_diagnostic(row) || starts_redacted_field(row)).then_some(start)
     })
 }
 
-fn single_id_token(row: &str) -> bool {
-    let token = [('"', '"'), ('\'', '\''), ('{', '}')]
+fn bracketed_diagnostic(row: &str) -> bool {
+    static DIAGNOSTIC: OnceLock<Regex> = OnceLock::new();
+    let diagnostic = DIAGNOSTIC.get_or_init(|| {
+        Regex::new(r"(?i)^\[\s*0x[0-9a-f]+(?:\s*/\s*0x[0-9a-f]+)*(?:\s*:[^\]]*)?\s*\](?:\s|$)")
+            .expect("valid bracketed diagnostic regex")
+    });
+    diagnostic.is_match(row)
+}
+
+pub(super) fn id_token(row: &str) -> &str {
+    [('"', '"'), ('\'', '\''), ('{', '}')]
         .into_iter()
         .find_map(|(open, close)| row.strip_prefix(open)?.strip_suffix(close))
         .unwrap_or(row)
-        .trim();
+        .trim()
+}
+
+fn single_id_token(row: &str) -> bool {
+    let token = id_token(row);
     !token.is_empty() && !token.contains(char::is_whitespace)
 }
 
-fn wrapped_identity(input: &str, start: usize, key: &str) -> Option<std::ops::Range<usize>> {
+fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range<usize>> {
     let mut start = start;
     let mut lines = input.get(start..)?.split_inclusive('\n');
     let line = loop {
@@ -71,26 +84,30 @@ fn wrapped_identity(input: &str, start: usize, key: &str) -> Option<std::ops::Ra
         }
         start += candidate.len();
     };
+    if !matches!(
+        key,
+        "domainname" | "tenantname" | "tenantid" | "deviceid" | "thumbprint" | "useridentity"
+    ) {
+        let row = line.trim();
+        return ((parse_bool(row).is_some()
+            && boolean_field(&mut DsregcmdFacts::default(), key).is_some())
+            || (key == "usercontext" && row.eq_ignore_ascii_case("SYSTEM")))
+        .then_some(start..start + line.len());
+    }
     let row = line.trim();
     let id = matches!(key, "tenantid" | "deviceid");
     if id && !single_id_token(row) {
         return None;
     }
     let braced_id = id && row.ends_with('}');
-    if row.starts_with('[') {
-        static DIAGNOSTIC: OnceLock<Regex> = OnceLock::new();
-        let diagnostic = DIAGNOSTIC.get_or_init(|| {
-            Regex::new(r"(?i)^\[\s*0x[0-9a-f]+(?:\s*/\s*0x[0-9a-f]+)*(?:\s*:[^\]]*)?\s*\](?:\s|$)")
-                .expect("valid bracketed diagnostic regex")
-        });
-        if key != "tenantname"
+    if row.starts_with('[')
+        && (key != "tenantname"
             || !line.starts_with([' ', '\t'])
             || !row.contains(']')
-            || diagnostic.is_match(row)
-            || serde_json::from_str::<serde::de::IgnoredAny>(row).is_ok()
-        {
-            return None;
-        }
+            || bracketed_diagnostic(row)
+            || serde_json::from_str::<serde::de::IgnoredAny>(row).is_ok())
+    {
+        return None;
     }
     // A delimiter inside a tenant display name such as [Lab: North] is
     // part of the value. Outside the brackets it can introduce a new field.
@@ -128,25 +145,25 @@ fn status_fields(input: &str) -> impl Iterator<Item = (String, std::ops::Range<u
     field_line_re()
         .captures_iter(input)
         .filter_map(move |fields| {
-            if fields.get(0)?.start() < consumed_until {
+            let line = fields.get(0)?;
+            if line.start() < consumed_until {
+                return None;
+            }
+            // A wrapped credential can look like a second status field. Never
+            // publish its value on its own, detached from the credential label.
+            let previous = input[..line.start()]
+                .trim_end()
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .trim();
+            if wrapped_credential_value(previous, line.as_str()) {
                 return None;
             }
             let key = normalize_key(fields.get(1)?.as_str());
             let mut range = fields.get(2)?.range();
-            if range.is_empty()
-                && matches!(
-                    key.as_str(),
-                    "domainname"
-                        | "tenantname"
-                        | "tenantid"
-                        | "deviceid"
-                        | "thumbprint"
-                        | "useridentity"
-                )
-            {
-                // The field match includes an optional CR, leaving only LF to skip.
-                // A wrapped display name may itself look like a field.
-                if let Some(wrapped) = wrapped_identity(input, fields.get(0)?.end() + 1, &key) {
+            if range.is_empty() {
+                if let Some(wrapped) = wrapped_value(input, line.end() + 1, &key) {
                     consumed_until = wrapped.end;
                     range = wrapped;
                 }
@@ -201,24 +218,38 @@ pub(crate) fn parse_dsregcmd(input: &str) -> Result<DsregcmdFacts, String> {
     Ok(facts)
 }
 
+fn boolean_field<'a>(facts: &'a mut DsregcmdFacts, key: &str) -> Option<&'a mut Option<bool>> {
+    Some(match key {
+        "azureadjoined" => &mut facts.join_state.azure_ad_joined,
+        "domainjoined" => &mut facts.join_state.domain_joined,
+        "workplacejoined" => &mut facts.join_state.workplace_joined,
+        "enterprisejoined" => &mut facts.join_state.enterprise_joined,
+        "tpmprotected" => &mut facts.device_details.tpm_protected,
+        "ngcset" => &mut facts.user_state.ngc_set,
+        "wamdefaultset" => &mut facts.user_state.wam_default_set,
+        "isdevicejoined" => &mut facts.user_state.is_device_joined,
+        "isuserazuread" => &mut facts.user_state.is_user_azure_ad,
+        "policyenabled" => &mut facts.user_state.policy_enabled,
+        "postlogonenabled" => &mut facts.user_state.post_logon_enabled,
+        "deviceeligible" => &mut facts.user_state.device_eligible,
+        "sessionisnotremote" => &mut facts.user_state.session_is_not_remote,
+        "azureadprt" => &mut facts.sso_state.azure_ad_prt,
+        "enterpriseprt" => &mut facts.sso_state.enterprise_prt,
+        "onpremtgt" => &mut facts.sso_state.on_prem_tgt,
+        "cloudtgt" => &mut facts.sso_state.cloud_tgt,
+        "adfsrefreshtoken" => &mut facts.sso_state.adfs_refresh_token,
+        "adfsraisready" => &mut facts.sso_state.adfs_ra_is_ready,
+        "aadrecoveryenabled" => &mut facts.post_join_diagnostics.aad_recovery_enabled,
+        _ => return None,
+    })
+}
+
 fn apply_field(facts: &mut DsregcmdFacts, key: &str, value: &str) -> bool {
+    if let Some(slot) = boolean_field(facts, key) {
+        *slot = parse_bool(value);
+        return true;
+    }
     match key {
-        "azureadjoined" => {
-            facts.join_state.azure_ad_joined = parse_bool(value);
-            true
-        }
-        "domainjoined" => {
-            facts.join_state.domain_joined = parse_bool(value);
-            true
-        }
-        "workplacejoined" => {
-            facts.join_state.workplace_joined = parse_bool(value);
-            true
-        }
-        "enterprisejoined" => {
-            facts.join_state.enterprise_joined = parse_bool(value);
-            true
-        }
         "tenantid" => set_string(&mut facts.tenant_details.tenant_id, value),
         "tenantname" => set_string(&mut facts.tenant_details.tenant_name, value),
         "domainname" => set_string(&mut facts.tenant_details.domain_name, value),
@@ -229,10 +260,6 @@ fn apply_field(facts: &mut DsregcmdFacts, key: &str, value: &str) -> bool {
         }
         "keycontainerid" => set_string(&mut facts.device_details.key_container_id, value),
         "keyprovider" => set_string(&mut facts.device_details.key_provider, value),
-        "tpmprotected" => {
-            facts.device_details.tpm_protected = parse_bool(value);
-            true
-        }
         "deviceauthstatus" => set_string(&mut facts.device_details.device_auth_status, value),
         "mdmurl" => set_string(&mut facts.management_details.mdm_url, value),
         "mdmcomplianceurl" | "dmcomplianceurl" => {
@@ -266,54 +293,14 @@ fn apply_field(facts: &mut DsregcmdFacts, key: &str, value: &str) -> bool {
         }
         "webauthnsrvurl" => set_string(&mut facts.service_endpoints.web_authn_srv_url, value),
         "webauthnsrvid" => set_string(&mut facts.service_endpoints.web_authn_srv_id, value),
-        "ngcset" => {
-            facts.user_state.ngc_set = parse_bool(value);
-            true
-        }
         "ngckeyid" => set_string(&mut facts.user_state.ngc_key_id, value),
         "canreset" => set_string(&mut facts.user_state.can_reset, value),
-        "wamdefaultset" => {
-            facts.user_state.wam_default_set = parse_bool(value);
-            true
-        }
         "wamdefaultauthority" => set_string(&mut facts.user_state.wam_default_authority, value),
         "wamdefaultid" => set_string(&mut facts.user_state.wam_default_id, value),
         "wamdefaultguid" => set_string(&mut facts.user_state.wam_default_guid, value),
-        "isdevicejoined" => {
-            facts.user_state.is_device_joined = parse_bool(value);
-            true
-        }
-        "isuserazuread" => {
-            facts.user_state.is_user_azure_ad = parse_bool(value);
-            true
-        }
-        "policyenabled" => {
-            facts.user_state.policy_enabled = parse_bool(value);
-            true
-        }
-        "postlogonenabled" => {
-            facts.user_state.post_logon_enabled = parse_bool(value);
-            true
-        }
-        "deviceeligible" => {
-            facts.user_state.device_eligible = parse_bool(value);
-            true
-        }
-        "sessionisnotremote" => {
-            facts.user_state.session_is_not_remote = parse_bool(value);
-            true
-        }
-        "azureadprt" => {
-            facts.sso_state.azure_ad_prt = parse_bool(value);
-            true
-        }
         "azureadprtauthority" => set_string(&mut facts.sso_state.azure_ad_prt_authority, value),
         "azureadprtupdatetime" => set_string(&mut facts.sso_state.azure_ad_prt_update_time, value),
         "acquireprtdiagnostics" => set_string(&mut facts.sso_state.acquire_prt_diagnostics, value),
-        "enterpriseprt" => {
-            facts.sso_state.enterprise_prt = parse_bool(value);
-            true
-        }
         "enterpriseprtupdatetime" => {
             set_string(&mut facts.sso_state.enterprise_prt_update_time, value)
         }
@@ -322,22 +309,6 @@ fn apply_field(facts: &mut DsregcmdFacts, key: &str, value: &str) -> bool {
         }
         "enterpriseprtauthority" => {
             set_string(&mut facts.sso_state.enterprise_prt_authority, value)
-        }
-        "onpremtgt" => {
-            facts.sso_state.on_prem_tgt = parse_bool(value);
-            true
-        }
-        "cloudtgt" => {
-            facts.sso_state.cloud_tgt = parse_bool(value);
-            true
-        }
-        "adfsrefreshtoken" => {
-            facts.sso_state.adfs_refresh_token = parse_bool(value);
-            true
-        }
-        "adfsraisready" => {
-            facts.sso_state.adfs_ra_is_ready = parse_bool(value);
-            true
         }
         "kerbtoplevelnames" => set_string(&mut facts.sso_state.kerb_top_level_names, value),
         "previousprtattempt" => set_string(&mut facts.diagnostics.previous_prt_attempt, value),
@@ -376,10 +347,6 @@ fn apply_field(facts: &mut DsregcmdFacts, key: &str, value: &str) -> bool {
         "servermessage" => set_string(&mut facts.registration.server_message, value),
         "servererrordescription" => {
             set_string(&mut facts.registration.server_error_description, value)
-        }
-        "aadrecoveryenabled" => {
-            facts.post_join_diagnostics.aad_recovery_enabled = parse_bool(value);
-            true
         }
         "keysigntest" => set_string(&mut facts.post_join_diagnostics.key_sign_test, value),
         _ => false,
