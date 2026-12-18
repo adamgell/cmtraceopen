@@ -69,12 +69,5 @@
       "packageDescription": "Open-source CMTrace log viewer with built-in Intune diagnostics. Includes both the full and lite editions.",
       "publisherUrl": "https://github.com/adamgell/cmtraceopen"
     }
-  },
-  "digitalSignature": {
-    "signWith": "AzureTrustedSigning",
-    "endpoint": "%SIGNING_ENDPOINT%",
-    "codeSigningAccountName": "%SIGNING_ACCOUNT_NAME%",
-    "certificateProfileName": "%SIGNING_PROFILE_NAME%",
-    "timestampServer": "http://timestamp.acs.microsoft.com"
   }
 }
