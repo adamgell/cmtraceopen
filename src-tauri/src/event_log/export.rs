@@ -8,7 +8,7 @@
 //! Formatting is deliberately separate from writing files, so the rules below are unit-testable
 //! without touching the filesystem.
 
-use cmtraceopen_parser::diagnosis::{has_sensitive_xml_fragment, redact_event_message};
+use cmtraceopen_parser::diagnosis::{canonical_sensitive_label, redact_event_message};
 use cmtraceopen_parser::intune::apps::windows::common::{
     decode_entity_value, redact_split_xml_security_fields, redact_text, split_leading_token,
     starts_event_status_assignment, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
@@ -771,75 +771,6 @@ fn xml_tag_name(tag: &str) -> Option<String> {
         })
         .next()?;
     (!name.is_empty()).then(|| xml_local_name(name).to_owned())
-}
-
-const SENSITIVE_XML_LABELS: &[&str] = &[
-    "Computer",
-    "ComputerName",
-    "DeviceName",
-    "MachineName",
-    "HostName",
-    "SubjectUserName",
-    "SubjectDomainName",
-    "RemoteHost",
-    "SerialNumber",
-    "Serial",
-    "DeviceId",
-    "HardwareHash",
-    "DeviceHardwareData",
-    "TargetUserName",
-    "UserName",
-    "UserPrincipalName",
-    "RunAsUser",
-    "UserId",
-    "Account",
-    "AADTenantId",
-    "TenantId",
-    "Password",
-    "Pwd",
-    "Passphrase",
-    "ApiKey",
-    "ApiSecret",
-    "AccessToken",
-    "RefreshToken",
-    "BearerToken",
-    "Token",
-    "Secret",
-    "SecretKey",
-    "PrivateKey",
-    "LicenseKey",
-    "ProductKey",
-    "ClientSecret",
-    "Credential",
-    "Credentials",
-    "CredentialData",
-    "Authorization",
-];
-
-fn canonical_sensitive_label(name: &str) -> Option<&'static str> {
-    if name.eq_ignore_ascii_case("SensitiveXmlValue") {
-        return Some("SensitiveXmlValue");
-    }
-    SENSITIVE_XML_LABELS
-        .iter()
-        .copied()
-        .find_map(|label| {
-            let matches = label.eq_ignore_ascii_case(name)
-                || (name.len() > label.len()
-                    && name
-                        .get(name.len() - label.len()..)
-                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(label)));
-            matches.then_some(if label.eq_ignore_ascii_case("Computer") {
-                "ComputerName"
-            } else if label.eq_ignore_ascii_case("Pwd") {
-                "Password"
-            } else if label.eq_ignore_ascii_case("Serial") {
-                "SerialNumber"
-            } else {
-                label
-            })
-        })
-        .or_else(|| has_sensitive_xml_fragment(name).then_some("SensitiveXmlValue"))
 }
 
 fn sensitive_xml_label(name: &str) -> Option<&'static str> {

@@ -2066,8 +2066,78 @@ fn xml_field_text(source: &str) -> Option<String> {
     }
 }
 
+const SENSITIVE_XML_LABELS: &[&str] = &[
+    "Computer",
+    "ComputerName",
+    "DeviceName",
+    "MachineName",
+    "HostName",
+    "SubjectUserName",
+    "SubjectDomainName",
+    "RemoteHost",
+    "SerialNumber",
+    "Serial",
+    "DeviceId",
+    "HardwareHash",
+    "DeviceHardwareData",
+    "TargetUserName",
+    "UserName",
+    "UserPrincipalName",
+    "RunAsUser",
+    "UserId",
+    "Account",
+    "AADTenantId",
+    "TenantId",
+    "Password",
+    "Pwd",
+    "Passphrase",
+    "ApiKey",
+    "ApiSecret",
+    "AccessToken",
+    "RefreshToken",
+    "BearerToken",
+    "Token",
+    "Secret",
+    "SecretKey",
+    "PrivateKey",
+    "LicenseKey",
+    "ProductKey",
+    "ClientSecret",
+    "Credential",
+    "Credentials",
+    "CredentialData",
+    "Authorization",
+];
+
+/// Resolve a sensitive field name to the canonical label used for event export.
+pub fn canonical_sensitive_label(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("SensitiveXmlValue") {
+        return Some("SensitiveXmlValue");
+    }
+    SENSITIVE_XML_LABELS
+        .iter()
+        .copied()
+        .find_map(|label| {
+            let matches = label.eq_ignore_ascii_case(name)
+                || (name.len() > label.len()
+                    && name
+                        .get(name.len() - label.len()..)
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(label)));
+            matches.then_some(if label.eq_ignore_ascii_case("Computer") {
+                "ComputerName"
+            } else if label.eq_ignore_ascii_case("Pwd") {
+                "Password"
+            } else if label.eq_ignore_ascii_case("Serial") {
+                "SerialNumber"
+            } else {
+                label
+            })
+        })
+        .or_else(|| has_sensitive_xml_fragment(name).then_some("SensitiveXmlValue"))
+}
+
 /// Match a credential component in a compound XML name using the export vocabulary.
-pub fn has_sensitive_xml_fragment(name: &str) -> bool {
+fn has_sensitive_xml_fragment(name: &str) -> bool {
     const FRAGMENTS: &[&str] = &[
         "credential",
         "key",
@@ -2282,7 +2352,7 @@ fn mask_xml_layer(
                 if !attribute.key.as_ref().starts_with("xmlns:")
                     && !key.as_ref().eq_ignore_ascii_case("key")
                     && (sensitive_xml_label(key.as_ref())
-                        || has_sensitive_xml_fragment(key.as_ref()))
+                        || canonical_sensitive_label(key.as_ref()).is_some())
                 {
                     omitted_attrs.push(attr_start..end);
                 }

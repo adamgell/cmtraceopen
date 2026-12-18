@@ -2242,6 +2242,18 @@ fn diagnosis_credential_attributes_preserve_message_and_sibling_error() {
 }
 
 #[test]
+fn diagnosis_masks_compound_passphrase_attribute_and_preserves_public_fields() {
+    use cmtraceopen_parser::diagnosis::redact_event_message;
+
+    let xml = r#"<Event><Message CustomPassPhrase="fixture-private-227" KeyboardLayout="en-US">safe</Message><ErrorCode>0x80070005</ErrorCode></Event>"#;
+    let output = redact_event_message(xml);
+    assert!(!output.contains("fixture-private-227"));
+    assert!(output.contains(r#"KeyboardLayout="en-US""#));
+    assert!(output.contains(">safe</Message>"));
+    assert!(output.contains("<ErrorCode>0x80070005</ErrorCode>"));
+}
+
+#[test]
 fn diagnosis_credential_attributes_mask_custom_credentials() {
     let xml = r#"<Event><Message CredentialCustom="0xDEADBEEF">safe</Message><ErrorCode>0x80070005</ErrorCode></Event>"#;
     let event = adapt_event_entry_with_data(event_entry(xml), &["Status=Failed".into()]);
