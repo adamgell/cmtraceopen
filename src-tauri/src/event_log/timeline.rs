@@ -10,9 +10,9 @@ use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
     bundle_from_source, correlate_origins_with_prior_gaps, event_copy_key, event_copy_priority,
     event_origin_base_id, event_record_reuse_gap, from_log_entry, has_reused_event_record_numbers,
-    is_transport_projected, merge, origin_sort_cmp, TimelineCoverageGap, TimelineItem,
-    TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem, UnplacedReason,
-    MAX_CORRELATION_GAPS, REUSED_EVENT_RECORD_ID, TRANSPORT_PROJECTED_EVENT,
+    is_transport_projected, merge, origin_sort_cmp, retained_omissions, TimelineCorrelationEdge,
+    TimelineCoverageGap, TimelineItem, TimelineOrigin, TimelineSeverity, UnifiedTimeline,
+    UnplacedItem, UnplacedReason, REUSED_EVENT_RECORD_ID, TRANSPORT_PROJECTED_EVENT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -970,10 +970,14 @@ impl TimelineBuilder {
     }
 
     pub(crate) fn finish(self) -> UnifiedTimeline {
-        self.finish_with_prior_gaps(&[])
+        self.finish_with_prior_gaps(&[], &[])
     }
 
-    fn finish_with_prior_gaps(mut self, prior: &[TimelineCoverageGap]) -> UnifiedTimeline {
+    fn finish_with_prior_gaps(
+        mut self,
+        prior: &[TimelineCoverageGap],
+        prior_edges: &[TimelineCorrelationEdge],
+    ) -> UnifiedTimeline {
         self.events.sort_by(|left, right| {
             left.message()
                 .cmp(right.message())
@@ -993,22 +997,8 @@ impl TimelineBuilder {
             .map(|item| &item.origin)
             .chain(unplaced.iter().map(|item| &item.origin))
             .filter(|origin| matches!(origin, TimelineOrigin::Event { .. }));
-        // Only preexisting rows can own a saved gap. Index the bounded gap
-        // list rather than copying the entire set of retained row IDs.
-        let mut pending: HashMap<_, Vec<_>> = HashMap::new();
-        for gap in prior.iter().take(MAX_CORRELATION_GAPS) {
-            pending.entry(gap.source.as_str()).or_default().push(gap);
-        }
-        let mut prior_gaps = Vec::new();
-        if !pending.is_empty() {
-            for origin in retained.clone() {
-                if let TimelineOrigin::Event { stable_id, .. } = origin {
-                    if let Some(gaps) = pending.remove(stable_id.as_str()) {
-                        prior_gaps.extend(gaps);
-                    }
-                }
-            }
-        }
+        let omissions = retained_omissions(retained.clone(), prior, prior_edges);
+        let prior_gaps: Vec<_> = omissions.iter().collect();
         let retained_len = retained.clone().count();
         let mut occurrences = event_occurrences(
             retained.chain(self.events.iter().map(PendingEvent::origin)),
@@ -1188,7 +1178,7 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[E
             }
         }
     }
-    *timeline = builder.finish_with_prior_gaps(&prior);
+    *timeline = builder.finish_with_prior_gaps(&prior, &timeline.edges);
     timeline
         .coverage_gaps
         .extend(prior.into_iter().filter(|gap| {

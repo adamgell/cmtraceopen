@@ -847,6 +847,70 @@ const CORRELATION_INPUT_PEER_REASON: &str =
 const TRANSPORT_PROJECTED_PEER_REASON: &str =
     "transport projection removed evidence needed to distinguish event identities";
 
+fn omission_reason(reason: &str) -> Option<&'static str> {
+    match reason {
+        CORRELATION_INPUT_ID_REASON => Some(CORRELATION_INPUT_ID_REASON),
+        CORRELATION_INPUT_PEER_REASON => Some(CORRELATION_INPUT_PEER_REASON),
+        TRANSPORT_PROJECTED_PEER_REASON => Some(TRANSPORT_PROJECTED_PEER_REASON),
+        _ => None,
+    }
+}
+
+/// Bind saved omission witnesses to surviving events before append rewrites copy links.
+pub fn retained_omissions<'a>(
+    retained: impl Iterator<Item = &'a TimelineOrigin>,
+    gaps: &[TimelineCoverageGap],
+    edges: &[TimelineCorrelationEdge],
+) -> Vec<TimelineCoverageGap> {
+    use std::collections::BTreeMap;
+
+    // A bounded detail list can omit a witness still cited by an edge.
+    let edge_gaps = edges
+        .iter()
+        .take(MAX_CORRELATION_RELATIONS)
+        .filter_map(|edge| {
+            let gap = edge.coverage.gap.as_ref()?;
+            (edge.coverage.state == TimelineCorrelationCoverageState::Gap
+                && (gap.source == edge.from_id || edge.to_id.as_ref() == Some(&gap.source)))
+            .then_some(gap)
+        });
+    let mut pending = BTreeMap::new();
+    for gap in gaps.iter().take(MAX_CORRELATION_GAPS).chain(edge_gaps) {
+        if let Some(reason) = omission_reason(&gap.reason) {
+            pending.entry(gap.source.as_str()).or_insert((reason, None));
+        }
+    }
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    for origin in retained {
+        let TimelineOrigin::Event {
+            stable_id,
+            duplicate_of,
+            ..
+        } = origin
+        else {
+            continue;
+        };
+        for id in std::iter::once(stable_id).chain(duplicate_of.iter()) {
+            if let Some((_, best)) = pending.get_mut(id.as_str()) {
+                if best.is_none_or(|old| event_copy_priority(origin) > event_copy_priority(old)) {
+                    *best = Some(origin);
+                }
+            }
+        }
+    }
+    pending
+        .into_values()
+        .filter_map(|(reason, best)| {
+            Some(TimelineCoverageGap {
+                source: origin_id(best?),
+                reason: reason.to_owned(),
+            })
+        })
+        .collect()
+}
+
 fn disambiguate_observation_ids(
     observations: &[TimelineCorrelationObservation],
 ) -> Vec<TimelineCorrelationObservation> {
@@ -990,13 +1054,13 @@ fn correlate_observations_inner<'a>(
     let mut groups_with_omitted_peers = BTreeSet::new();
     let mut origins_with_omitted_peers = BTreeMap::new();
     // An existing omission can weaken a fresh relation but cannot create one.
-    // Ignore saved edges, scores and all free-form notes.
-    for gap in prior_gaps.iter().take(MAX_CORRELATION_GAPS) {
-        let reason = match gap.reason.as_str() {
-            CORRELATION_INPUT_ID_REASON => CORRELATION_INPUT_ID_REASON,
-            CORRELATION_INPUT_PEER_REASON => CORRELATION_INPUT_PEER_REASON,
-            TRANSPORT_PROJECTED_PEER_REASON => TRANSPORT_PROJECTED_PEER_REASON,
-            _ => continue,
+    // A bounded edge can cite a witness omitted from the bounded detail list.
+    for gap in prior_gaps
+        .iter()
+        .take(MAX_CORRELATION_GAPS + MAX_CORRELATION_RELATIONS)
+    {
+        let Some(reason) = omission_reason(&gap.reason) else {
+            continue;
         };
         if let Some((id, _)) = by_id.get_key_value(&gap.source) {
             origins_with_omitted_peers.insert(id.as_str(), reason);
@@ -1430,10 +1494,20 @@ fn correlate_observations_inner<'a>(
         MAX_CORRELATION_GAPS
     };
     let omitted_count = gap_set.len().saturating_sub(retained_limit);
+    // Preserve omission witnesses before reproducible detail when space runs out.
     let mut gaps = gap_set
-        .into_iter()
+        .iter()
+        .filter(|(_, reason)| truncated && omission_reason(reason).is_some())
+        .chain(
+            gap_set
+                .iter()
+                .filter(|(_, reason)| !truncated || omission_reason(reason).is_none()),
+        )
         .take(retained_limit)
-        .map(|(source, reason)| TimelineCoverageGap { source, reason })
+        .map(|(source, reason)| TimelineCoverageGap {
+            source: source.clone(),
+            reason: reason.clone(),
+        })
         .collect::<Vec<_>>();
     if truncated {
         let gap_label = if omitted_count == 1 { "gap" } else { "gaps" };

@@ -846,6 +846,122 @@ mod native_observation_identity {
     }
 
     #[test]
+    fn appending_at_the_gap_limit_preserves_an_omitted_peer_gap() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_origins_with_omissions, TimelineCorrelationConfidence, MAX_CORRELATION_GAPS,
+        };
+
+        let mut rows = vec![activity_event(); 5];
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.event_record_id += index as u64;
+            if index >= 3 {
+                row.activity_id = Some("{second-activity}".into());
+            }
+        }
+        let mut partial = build(&[], &rows[..3]);
+        let omitted = partial.items.pop().unwrap();
+        // These process notes sort before the Live endpoints and fill the detail budget.
+        let mut noise = vec![activity_event(); MAX_CORRELATION_GAPS - 1];
+        for (index, row) in noise.iter_mut().enumerate() {
+            row.event_record_id += (rows.len() + index) as u64;
+            row.source_label = "AAAA".into();
+            row.activity_id = None;
+            row.process_start_time = Some("invalid".into());
+        }
+        partial.items.extend(build(&[], &noise).items);
+        (partial.edges, partial.coverage_gaps) = correlate_origins_with_omissions(
+            partial.items.iter().map(|item| &item.origin),
+            [&omitted.origin],
+        );
+        assert_eq!(partial.coverage_gaps.len(), MAX_CORRELATION_GAPS);
+        assert_eq!(partial.edges.len(), 1);
+        let prior = partial.edges[0].clone();
+        assert_eq!(prior.strength, TimelineCorrelationStrength::Ambiguous);
+        assert_eq!(prior.confidence, TimelineCorrelationConfidence::Unknown);
+        assert!(prior.coverage.gap.is_some());
+
+        let control = build(&[], &rows[3..]);
+        assert_eq!(control.edges.len(), 1);
+        assert_eq!(
+            control.edges[0].strength,
+            TimelineCorrelationStrength::Exact
+        );
+        let restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&partial).unwrap()).unwrap();
+        for mut selected in [partial, restored] {
+            append(&mut selected, &[], &rows[3..]);
+            assert_eq!(selected.edges.len(), 2);
+            assert!(selected.edges.contains(&control.edges[0]));
+            let edge = selected.edges.iter().find(|e| e.id == prior.id).unwrap();
+            assert_eq!(edge.strength, TimelineCorrelationStrength::Ambiguous);
+            assert_eq!(edge.confidence, TimelineCorrelationConfidence::Unknown);
+            assert_eq!(edge.coverage, prior.coverage);
+            assert!(selected.coverage_gaps.len() <= MAX_CORRELATION_GAPS);
+        }
+    }
+
+    #[test]
+    fn copy_only_append_preserves_omitted_peer_gaps_from_originals() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_origins_with_omissions, TimelineCorrelationConfidence, TimelineOrigin,
+        };
+
+        let mut rows = vec![activity_event(); 4];
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.event_record_id += index as u64;
+        }
+        rows[3].activity_id = Some("{second-activity}".into());
+        let mut partial = build(
+            &[],
+            &[
+                rows[0].clone(),
+                rows[0].clone(),
+                rows[1].clone(),
+                rows[1].clone(),
+            ],
+        );
+        let omitted = build(&[], &rows[2..3]);
+        let correlate = |timeline: &UnifiedTimeline| {
+            correlate_origins_with_omissions(
+                timeline.items.iter().map(|item| &item.origin),
+                [&omitted.items[0].origin],
+            )
+        };
+        (partial.edges, partial.coverage_gaps) = correlate(&partial);
+        assert_eq!(partial.coverage_gaps.len(), 2);
+        partial.items.retain(|item| {
+            matches!(
+                &item.origin,
+                TimelineOrigin::Event {
+                    duplicate_of: Some(_),
+                    ..
+                }
+            )
+        });
+        assert_eq!(partial.items.len(), 2);
+        let expected = correlate(&partial);
+        assert_eq!(expected.0.len(), 1);
+        assert_eq!(
+            expected.0[0].strength,
+            TimelineCorrelationStrength::Ambiguous
+        );
+        assert_eq!(
+            expected.0[0].confidence,
+            TimelineCorrelationConfidence::Unknown
+        );
+        assert_eq!(expected.1.len(), 2);
+        assert_ne!(expected.1, partial.coverage_gaps);
+
+        let restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&partial).unwrap()).unwrap();
+        let after = [partial, restored].map(|mut selected| {
+            append(&mut selected, &[], &rows[3..]);
+            (selected.edges, selected.coverage_gaps)
+        });
+        assert_eq!(after, [expected.clone(), expected]);
+    }
+
+    #[test]
     fn restored_copy_remains_a_competitor_after_append() {
         let (_, mut selected) = original_copy_and_peer();
         selected.items.remove(0);
