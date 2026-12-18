@@ -66,5 +66,5 @@ export interface WorkspaceDefinition {
   /** Handler for opening a source in this workspace. */
   onOpenSource?: (source: LogSource, trigger: string) => Promise<void>;
   /** Handler for opening a path directly (drag-and-drop, file association). */
-  onOpenPath?: (path: string) => Promise<void>;
+  onOpenPath?: (path: string, trigger?: string) => Promise<void>;
 }

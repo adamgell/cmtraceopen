@@ -1,0 +1,57 @@
+use super::*;
+
+#[test]
+fn bulk_stop_keeps_the_first_channel_until_retry() {
+    let mut registry = TailRegistry::default();
+    let request = "bulk-stop";
+    for index in 0..129 {
+        let channel = format!("Channel-{index}");
+        let status = EvtxTailStatus {
+            request_id: request.to_owned(),
+            channel: channel.clone(),
+            mode: EvtxLiveMode::Polling,
+            active: false,
+            next_sequence: index,
+            coverage_gaps: Vec::new(),
+        };
+        registry.remember_stop(tail_key(request, &channel), &status);
+    }
+    let key = tail_key(request, "Channel-0");
+    assert_eq!(registry.take_receipt(&key).unwrap().next_sequence, 0);
+    assert!(registry.take_receipt(&key).is_none());
+}
+
+#[test]
+fn lost_stop_reply_can_be_replayed_once_for_the_same_watch() {
+    let request = "lost-stop-reply";
+    let channel = "Application";
+    let stopped = Arc::new(AtomicBool::new(false));
+    let tail = ActiveTail {
+        request_id: request.into(),
+        channel: channel.into(),
+        mode: EvtxLiveMode::Polling,
+        stop: Arc::clone(&stopped),
+        sequence: Arc::new(AtomicU64::new(7)),
+        coverage_gaps: Arc::new(Mutex::new(vec!["delivery failed".into()])),
+        subscription: None,
+        context: None,
+        session: None,
+        worker: None,
+    };
+    active_tails()
+        .lock()
+        .unwrap()
+        .insert(tail_key(request, channel), tail);
+    let first = stop_channel_tail(request, channel).expect("registered watch");
+    assert!(stopped.load(Ordering::Acquire));
+    assert!(!first.active);
+    assert_eq!(first.next_sequence, 7);
+    assert_eq!(first.coverage_gaps, ["delivery failed"]);
+    assert!(stop_channel_tail(request, "System").is_err());
+    let retry = stop_channel_tail(request, channel).expect("lost Stop reply");
+    assert_eq!(
+        serde_json::to_value(retry).unwrap(),
+        serde_json::to_value(first).unwrap()
+    );
+    assert!(stop_channel_tail(request, channel).is_err());
+}

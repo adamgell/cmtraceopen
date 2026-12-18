@@ -7,14 +7,14 @@ import {
   Suspense,
   type ReactNode,
 } from "react";
-import { ProgressBar, Spinner, tokens } from "@fluentui/react-components";
+import { Button, ProgressBar, Spinner, tokens } from "@fluentui/react-components";
 import {
   closeEventLogAnalysisSession,
   queryEventLogAnalysisTimeline,
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
-import { useEvtxStore } from "./evtx-store";
+import { cancelActiveLoad, useEvtxStore } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import { getLogListMetrics } from "../../lib/log-accessibility";
@@ -209,6 +209,7 @@ export function EventLogWorkspace() {
   const timeWindow = useEvtxStore((s) => s.timeWindow);
   const isLoading = useEvtxStore((s) => s.isLoading);
   const loadError = useEvtxStore((s) => s.loadError);
+  const clearError = useEvtxStore((s) => s.deferredClearError);
   const logEntries = useLogStore((s) => s.entries);
   const activeLogSource = useLogStore((s) => s.activeSource);
   const logSourceOpenMode = useLogStore((s) => s.sourceOpenMode);
@@ -593,17 +594,40 @@ export function EventLogWorkspace() {
     return <SourcePicker />;
   }
 
+  const loadErrorAlert = (loadError || clearError) && (
+    <div
+      role="alert"
+      style={{
+        color: tokens.colorPaletteRedForeground1,
+        padding: "4px 12px",
+      }}
+    >
+      {loadError}
+      {clearError && <div>{clearError.channel}: {clearError.message}</div>}
+    </div>
+  );
+
   if (isLoading && records.length === 0) {
     return (
-      <div
-        style={{
-          flex: 1,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-        }}
-      >
-        <Spinner label="Loading event logs..." />
+      <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
+        {loadErrorAlert}
+        <div
+          style={{
+            flex: 1,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: tokens.spacingVerticalS,
+          }}
+        >
+          <Spinner label="Loading event logs..." />
+          {sourceMode === "live" && channels.length > 0 && (
+            <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
+              Stop load
+            </Button>
+          )}
+        </div>
       </div>
     );
   }
@@ -617,17 +641,7 @@ export function EventLogWorkspace() {
         overflow: "hidden",
       }}
     >
-      {loadError && (
-        <div
-          role="alert"
-          style={{
-            color: tokens.colorPaletteRedForeground1,
-            padding: "4px 12px",
-          }}
-        >
-          {loadError}
-        </div>
-      )}
+      {loadErrorAlert}
       {diagnosisError && (
         <div
           role="alert"

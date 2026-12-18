@@ -1,6 +1,6 @@
-import { expandEventLogSources } from "../../lib/commands";
+import { expandEventLogSources, inspectPathKind } from "../../lib/commands";
 import type { LogSource } from "../../types/log";
-import { useEvtxStore } from "./evtx-store";
+import { type EventLogSourceOpenOperation, useEvtxStore } from "./evtx-store";
 import type {
   EventLogSourceCoverage,
   EventLogSourceManifest,
@@ -8,6 +8,7 @@ import type {
 } from "./types";
 
 export type EventLogOpenSource =
+  | { kind: "path"; path: string }
   | { kind: "file"; path: string }
   | { kind: "folder"; path: string }
   | { kind: "wildcard"; path: string }
@@ -18,22 +19,12 @@ export type EventLogOpenSource =
 const MAX_COVERAGE_DETAILS = 3;
 const MAX_DIAGNOSTIC_FIELD_LENGTH = 160;
 
-interface SourceOpenOperation {
-  loadGeneration: number;
-}
-
-function beginSourceOpen(): SourceOpenOperation {
-  return {
-    loadGeneration: useEvtxStore.getState().supersedePendingLoad(),
-  };
-}
-
-function isCurrentSourceOpen(operation: SourceOpenOperation): boolean {
+function isCurrentSourceOpen(operation: EventLogSourceOpenOperation): boolean {
   return useEvtxStore.getState().loadGeneration === operation.loadGeneration;
 }
 
 function startSourceLoad(
-  operation: SourceOpenOperation,
+  operation: EventLogSourceOpenOperation,
   load: () => Promise<void>,
 ): Promise<void> {
   const pending = load();
@@ -41,14 +32,6 @@ function startSourceLoad(
   // that generation so the current parse is not mistaken for the transition that superseded it.
   operation.loadGeneration = useEvtxStore.getState().loadGeneration;
   return pending;
-}
-
-async function expandCurrentSource(
-  sources: EventLogSourceSelection[],
-  operation: SourceOpenOperation,
-): Promise<EventLogSourceManifest | null> {
-  const manifest = await expandEventLogSources(sources);
-  return isCurrentSourceOpen(operation) ? manifest : null;
 }
 
 function boundedDiagnosticField(value: string): string {
@@ -87,10 +70,10 @@ function requireManifestEntries(
 export async function openEventLogSources(
   sources: EventLogSourceSelection[],
 ): Promise<void> {
-  const operation = beginSourceOpen();
+  const operation = useEvtxStore.getState().beginSourceOpen();
   try {
-    const manifest = await expandCurrentSource(sources, operation);
-    if (!manifest) return;
+    const manifest = await expandEventLogSources(sources);
+    if (!isCurrentSourceOpen(operation)) return;
     requireManifestEntries(manifest, "No .evtx files were found.");
     await startSourceLoad(operation, () =>
       useEvtxStore.getState().parseManifest(manifest),
@@ -101,21 +84,54 @@ export async function openEventLogSources(
       .getState()
       .setLoadError(error instanceof Error ? error.message : String(error));
     throw error;
+  } finally {
+    operation.finish();
   }
 }
 
 /** Open a single source while preserving known-source folder discovery. */
 export async function openEventLogSource(source: EventLogOpenSource): Promise<void> {
-  const operation = beginSourceOpen();
+  const operation = useEvtxStore.getState().beginSourceOpen();
+  try {
+    // Publishing the initial generation can synchronously start a newer query.
+    if (!isCurrentSourceOpen(operation)) return;
+    if (source.kind !== "path") {
+      await openSourceAttempt(source, operation);
+      return;
+    }
 
+    const { path } = source;
+    const kind = await inspectPathKind(path).catch(() => "unknown" as const);
+    if (!isCurrentSourceOpen(operation)) return;
+    if (kind !== "unknown") {
+      await openSourceAttempt({ kind, path }, operation);
+      return;
+    }
+
+    try {
+      await openSourceAttempt({ kind: "file", path }, operation);
+    } catch {
+      // An error subscriber can queue a query before this rejection reaches us.
+      if (!isCurrentSourceOpen(operation)) return;
+      await openEventLogSource({ kind: "folder", path });
+    }
+  } finally {
+    operation.finish();
+  }
+}
+
+async function openSourceAttempt(
+  source: Exclude<EventLogOpenSource, { kind: "path" }>,
+  operation: EventLogSourceOpenOperation,
+): Promise<void> {
   try {
     if (
       source.kind === "wildcard" ||
       source.kind === "archive" ||
       source.kind === "vss"
     ) {
-      const manifest = await expandCurrentSource([source], operation);
-      if (!manifest) return;
+      const manifest = await expandEventLogSources([source]);
+      if (!isCurrentSourceOpen(operation)) return;
       requireManifestEntries(manifest, "No .evtx files were found.");
       await startSourceLoad(operation, () =>
         useEvtxStore.getState().parseManifest(manifest),
@@ -138,11 +154,8 @@ export async function openEventLogSource(source: EventLogOpenSource): Promise<vo
       return;
     }
 
-    const manifest = await expandCurrentSource(
-      [{ kind: "folder", path }],
-      operation,
-    );
-    if (!manifest) return;
+    const manifest = await expandEventLogSources([{ kind: "folder", path }]);
+    if (!isCurrentSourceOpen(operation)) return;
     requireManifestEntries(
       manifest,
       source.kind === "known"
