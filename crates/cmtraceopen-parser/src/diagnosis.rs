@@ -412,13 +412,11 @@ const CORRELATION_ID_NAMES: &[&str] = &[
 const ERROR_CONTEXT_MARKERS: [&str; 6] =
     ["error", "hresult", "code", "status", "failed", "failure"];
 
-fn is_correlation_id_name(name: &str) -> bool {
-    let normalized: String = name
-        .chars()
+fn normalized_id_name(name: &str) -> String {
+    name.chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|character| character.to_ascii_lowercase())
-        .collect();
-    CORRELATION_ID_NAMES.contains(&normalized.as_str())
+        .collect()
 }
 
 fn is_timestamp_name(name: &str) -> bool {
@@ -426,7 +424,7 @@ fn is_timestamp_name(name: &str) -> bool {
 }
 
 fn is_xml_metadata_name(name: &str) -> bool {
-    is_correlation_id_name(name)
+    CORRELATION_ID_NAMES.contains(&normalized_id_name(name).as_str())
         || is_timestamp_name(name.trim())
         || ["Source Port", "SourcePort"]
             .iter()
@@ -506,6 +504,7 @@ fn collect_identity_assignment(
         return;
     }
     let name = assignment.as_str();
+    let normalized = normalized_id_name(name);
     let value = &text[field.end()..];
     let length = if is_timestamp_name(name) {
         // Consume the entire unquoted ISO value, including fractional seconds and offsets.
@@ -524,9 +523,7 @@ fn collect_identity_assignment(
                     identity_value_len(value)
                 }
             })
-    } else if name.eq_ignore_ascii_case("EventRecordID")
-        || name.eq_ignore_ascii_case("EventRecordIDText")
-    {
+    } else if matches!(normalized.as_str(), "eventrecordid" | "eventrecordidtext") {
         let inline = value.trim_start_matches([' ', '\t', '\u{a0}']);
         if captures.name("quoted").is_some()
             && field.as_str().ends_with(':')
@@ -543,7 +540,7 @@ fn collect_identity_assignment(
         } else {
             identity_value_len(inline).map(|end| value.len() - inline.len() + end)
         }
-    } else if is_correlation_id_name(name) {
+    } else if CORRELATION_ID_NAMES.contains(&normalized.as_str()) {
         identity_value_len(value)
     } else {
         None
@@ -2188,12 +2185,29 @@ fn mask_xml_layer(
             };
             !empty && hidden_xml_value(&value[start..], values)
         };
+        let tag_end = reader.buffer_position() as usize;
+        let mut attr_start = start + 1 + element.name().as_ref().len();
+        let mut omitted_attrs = Vec::new();
         let sensitive = sensitive_label(element.local_name().as_ref())
             || element.attributes().with_checks(false).any(|attribute| {
                 let Ok(attribute) = attribute else {
                     return true;
                 };
+                // Use raw quoted spans to preserve entity escapes and CDATA boundaries.
+                let Some(open) = input[attr_start..tag_end].find(['"', '\'']) else {
+                    return true;
+                };
+                let end = attr_start + open + attribute.value.len() + 2;
+                if end > tag_end {
+                    return true;
+                }
                 let key = attribute.key.local_name();
+                if !attribute.key.as_ref().starts_with("xmlns:")
+                    && sensitive_xml_label(key.as_ref())
+                {
+                    omitted_attrs.push(attr_start..end);
+                }
+                attr_start = end;
                 if !["name", "key", "id"]
                     .iter()
                     .any(|label| key.as_ref().eq_ignore_ascii_case(label))
@@ -2206,6 +2220,10 @@ fn mask_xml_layer(
                 }
             });
         if !sensitive {
+            for attr in omitted_attrs {
+                copy_visible(&mut masked, copied, attr.start);
+                copied = attr.end;
+            }
             continue;
         }
         copy_visible(&mut masked, copied, start);

@@ -531,6 +531,8 @@ fn event_record_ids_do_not_create_error_links() {
         r#"{"eventRecordId":1355,"eventRecordIdText":"1355"}"#,
         "{\"eventRecordId\":\n  1355,\"eventRecordIdText\":\n  \"1355\"}",
         "EventRecordID:\u{a0}1355",
+        "Event Record ID:\u{a0}1355",
+        "Event_Record_ID:\u{a0}1355",
     ] {
         assert!(
             !error_code_search_text(metadata).contains("1355"),
@@ -2197,6 +2199,42 @@ fn xml_account_boundaries_mask_a_normalized_message() {
             assert!(!wire.contains(hidden), "{body} {wire}");
         }
         assert!(wire.contains("0x80070005"), "{body} {wire}");
+    }
+}
+
+#[test]
+fn diagnosis_credential_attributes_preserve_message_and_sibling_error() {
+    use cmtraceopen_parser::diagnosis::redact_event_message;
+
+    for attribute in [
+        r#"Password="fixture-private-227""#,
+        r#"rEfReShToKeN='fixture-private&#45;227'"#,
+        r#"p:PrivateKey="0xDEADBEEF""#,
+    ] {
+        let xml = format!(
+            r#"<Event xmlns:p="urn:fixture"><Message {attribute}>safe</Message><ErrorCode>0x80070005</ErrorCode></Event>"#
+        );
+        let event = adapt_event_entry_with_data(event_entry(&xml), &["Status=Failed".into()]);
+        let raw =
+            adapt_event_entry_with_data_and_raw_xml(event_entry("Enrollment failed"), &[], &xml);
+        for source in [&event, &raw] {
+            let codes: Vec<_> = source.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+            assert_eq!(codes, ["0x80070005"], "{attribute}");
+        }
+        let summary = redacted_display_projection(summarize_cross_source(
+            vec![event],
+            Vec::new(),
+            Vec::new(),
+        ));
+        for output in [
+            redact_event_message(&xml),
+            serde_json::to_string(&summary).unwrap(),
+        ] {
+            assert!(!output.contains("fixture-private"), "{attribute}");
+            assert!(!output.contains("0xDEADBEEF"), "{attribute}");
+            assert!(output.contains(">safe</Message>"), "{attribute}");
+            assert!(output.contains("0x80070005"), "{attribute}");
+        }
     }
 }
 
