@@ -123,6 +123,20 @@ fn published_analysis_json(capture: &str) -> String {
 }
 
 #[test]
+fn wrapped_upn_protects_only_the_generated_token_from_typed_literal_scrubbing() {
+    let capture = concat!(
+        " TenantName : 71502daf0141f764\r\n",
+        " Server Message : [upn:71502daf0141f764] alice@\r\n",
+        "contoso.example HRESULT=0x80070005\r\n",
+    );
+    let projected = redacted_status_text(capture);
+    assert!(!projected.contains("alice@"));
+    assert!(!projected.contains("contoso.example"));
+    assert_eq!(projected.matches("71502daf0141f764").count(), 1);
+    assert!(projected.contains(" [upn:71502daf0141f764]\r\n HRESULT=0x80070005"));
+}
+
+#[test]
 fn the_published_analysis_carries_no_planted_identity() {
     let published = published_analysis_json(STATUS_CAPTURE);
 
@@ -158,6 +172,130 @@ fn a_sid_user_identity_is_masked_without_losing_the_diagnosis_it_produced() {
         !published.contains(USER_SID),
         "the published analysis leaks the user SID ({USER_SID})"
     );
+}
+
+#[test]
+fn directory_sync_does_not_join_words_across_server_fields() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Message : directory sync\n Server Error Description : pending\n"
+    );
+    let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+    let registration = &analysis.facts.registration;
+    assert_eq!(
+        registration.server_message.as_deref(),
+        Some("directory sync")
+    );
+    assert_eq!(
+        registration.server_error_description.as_deref(),
+        Some("pending")
+    );
+    assert!(!analysis
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.id == "entra-sync-pending"));
+}
+
+#[test]
+fn directory_sync_cites_the_field_containing_the_complete_phrase() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Message : A retry\n Server Error Description : Directory sync pending\n"
+    );
+    let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+    let diagnostic = analysis
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.id == "entra-sync-pending")
+        .expect("the description reports pending synchronization");
+    assert!(diagnostic
+        .evidence
+        .iter()
+        .any(|line| line == "Server Error Description: Directory sync pending"));
+    assert!(diagnostic.related_error_codes.is_empty());
+}
+
+#[test]
+fn tenant_lookup_does_not_join_words_across_server_fields() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Message : tenant uuid\n Server Error Description : not found\n"
+    );
+    let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+    let registration = &analysis.facts.registration;
+    assert_eq!(registration.server_message.as_deref(), Some("tenant uuid"));
+    assert_eq!(
+        registration.server_error_description.as_deref(),
+        Some("not found")
+    );
+    assert!(!analysis
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.id == "tenant-uuid-not-found"));
+}
+
+#[test]
+fn tenant_lookup_cites_the_field_containing_the_complete_phrase() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Message : A retry\n Server Error Description : Tenant UUID not found\n"
+    );
+    let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+    let diagnostic = analysis
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.id == "tenant-uuid-not-found")
+        .expect("the description reports a tenant lookup failure");
+    assert!(diagnostic
+        .evidence
+        .iter()
+        .any(|line| line == "Server Error Description: Tenant UUID not found"));
+    assert!(!diagnostic
+        .evidence
+        .iter()
+        .any(|line| line.starts_with("Server Message:")));
+}
+
+#[test]
+fn registration_does_not_diagnose_identity_values_as_error_codes() {
+    for (field, code, rule) in [
+        ("Server Error Description", "AADSTS50155", "aadsts50155"),
+        ("Client ErrorCode", "0x801c0021", "drs-discovery-code"),
+    ] {
+        for (suffix, expected) in [("", false), (" ErrorCode=", true)] {
+            let extra = if expected { code } else { "" };
+            let capture = format!("{SID_CAPTURE} {field} : SessionId={code}{suffix}{extra}\n");
+            let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+            assert_eq!(
+                analysis
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.id == rule),
+                expected,
+                "{rule}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ad_replication_does_not_pair_parentheses_across_server_fields() {
+    for (description, expected) in [
+        ("error:1355", true),
+        ("SessionId=1355", false),
+        ("EventRecordID=1355", false),
+        ("EventRecordID=42; error:1355", true),
+        ("https://mdm)edge.example:1355/", false),
+    ] {
+        let capture = format!(
+            "{SID_CAPTURE} Server Message : A retry (\n Server Error Description : {description}\n"
+        );
+        let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+        assert_eq!(
+            analysis
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.id == "ad-replication-issue"),
+            expected,
+            "{description}"
+        );
+    }
 }
 
 #[test]

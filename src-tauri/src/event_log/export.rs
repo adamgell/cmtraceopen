@@ -8,11 +8,15 @@
 //! Formatting is deliberately separate from writing files, so the rules below are unit-testable
 //! without touching the filesystem.
 
-use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+use cmtraceopen_parser::diagnosis::{canonical_sensitive_label, redact_event_message};
+use cmtraceopen_parser::intune::apps::windows::common::{
+    decode_entity_value, redact_split_xml_security_fields, redact_text, split_leading_token,
+    starts_event_status_assignment, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use super::models::{canonical_event_record_id_text, EvtxRecord};
@@ -103,7 +107,18 @@ fn validate_mapped_property(property: &str) -> Result<(), String> {
 
 fn redact_mapped_property(property: &str) -> String {
     let redacted = redact_text(property);
+    let mut marker_end = 0;
     for (index, delimiter) in redacted.char_indices() {
+        if index < marker_end {
+            continue;
+        }
+        // A generated token's colon does not introduce a property value.
+        if delimiter == '[' {
+            if let Some((marker, _)) = split_export_marker(&redacted[index..]) {
+                marker_end = index + marker.len();
+            }
+            continue;
+        }
         if delimiter != '=' && delimiter != ':' {
             continue;
         }
@@ -135,17 +150,152 @@ fn mapped_property_label(property: &str) -> &str {
         })
         .unwrap_or(property)
 }
+fn split_export_marker(value: &str) -> Option<(&str, &str)> {
+    if let Some(token) = split_leading_token(value) {
+        return Some(token);
+    }
+    let label = value.strip_prefix("[sensitive:")?;
+    let end = label.find(['[', ']'])?;
+    let name = &label[..end];
+    if label.as_bytes()[end] == b']'
+        && (name == "XmlData" || sensitive_xml_label(name) == Some(name))
+    {
+        return Some(value.split_at("[sensitive:".len() + end + 1));
+    }
+    None
+}
+
+fn is_export_value_boundary(character: char) -> bool {
+    character.is_ascii_whitespace() || matches!(character, ',' | ';' | ')' | ']' | '}')
+}
+
+fn export_value_marker_len(value: &str) -> usize {
+    let mut rest = value;
+    while let Some((_, tail)) = split_export_marker(rest) {
+        rest = tail;
+    }
+    value.len() - rest.len()
+}
+
+fn export_value_end(value: &str) -> usize {
+    let mut rest = value;
+    while let Some(character) = rest.chars().next() {
+        if let Some((_, tail)) = split_export_marker(rest) {
+            rest = tail;
+        } else if is_export_value_boundary(character) || rest.starts_with("</") {
+            break;
+        } else {
+            rest = &rest[character.len_utf8()..];
+        }
+    }
+    value.len() - rest.len()
+}
+
+fn closing_export_quote(value: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (index, character) in value.char_indices() {
+        if !escaped && character == quote {
+            return Some(index);
+        }
+        escaped = !escaped && character == '\\';
+    }
+    None
+}
+
+fn export_marker_re() -> &'static Regex {
+    static MARKERS: OnceLock<Regex> = OnceLock::new();
+    MARKERS.get_or_init(|| {
+        Regex::new(r"\[sensitive:[A-Za-z]+\]|\[exportmarker:[a-fA-F0-9]{16}\]")
+            .expect("export marker pattern")
+    })
+}
+
+fn is_native_export_marker(token: &str) -> bool {
+    token.starts_with("[sensitive:") && split_export_marker(token).is_some()
+}
+
+fn export_text_fits_next_pass(value: &str) -> bool {
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return false;
+    }
+    if !value.contains("[sensitive:") {
+        return true;
+    }
+    // The shared rules see a fixed-width placeholder in place of each native marker.
+    let placeholder_bytes = "[exportmarker:0000000000000000]".len();
+    let protected_bytes = export_marker_re()
+        .find_iter(value)
+        .map(|matched| matched.as_str())
+        .filter(|token| is_native_export_marker(token))
+        .fold(value.len(), |bytes, token| {
+            bytes - token.len() + placeholder_bytes
+        });
+    protected_bytes <= MAX_REDACTION_TEXT_BYTES
+}
+
+fn redact_shared_export_text(value: &str) -> String {
+    if !value.contains("[sensitive:") {
+        return redact_event_message(value);
+    }
+    let markers = export_marker_re();
+    let mut originals = HashMap::new();
+    let mut next_id = 0usize;
+    // Quoted field redaction can expose literal marker names encoded as numeric entities.
+    // Reserve them using the shared decoder without changing the text sent for redaction.
+    let decoded = value.contains("&#").then(|| decode_entity_value(value));
+    let used: HashSet<_> = std::iter::once(value)
+        .chain(decoded.as_deref())
+        .flat_map(|input| markers.find_iter(input))
+        .map(|token| token.as_str())
+        .filter(|token| token.starts_with("[exportmarker:"))
+        .collect();
+    // The shared redactor recognizes stable tokens. Protect native label markers with that
+    // spelling during the shared pass so its field rules still see the entire field and any tail.
+    let protected = markers.replace_all(value, |captures: &regex::Captures<'_>| {
+        let token = &value[captures.get(0).expect("whole marker match").range()];
+        if !is_native_export_marker(token) {
+            return token.to_owned();
+        }
+        loop {
+            let placeholder = format!("[exportmarker:{next_id:016x}]");
+            next_id += 1;
+            if !used.contains(placeholder.as_str()) {
+                originals.insert(placeholder.clone(), token);
+                return placeholder;
+            }
+        }
+    });
+    let redacted = redact_event_message(&protected);
+    if originals.is_empty() {
+        return redacted;
+    }
+    markers
+        .replace_all(&redacted, |captures: &regex::Captures<'_>| {
+            let token = &captures[0];
+            originals.get(token).copied().unwrap_or(token).to_owned()
+        })
+        .into_owned()
+}
+
 fn redact_export_text(value: &str) -> String {
-    let mut redacted = redact_text(value);
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
+    }
+    let mut redacted = redact_shared_export_text(value);
     let mut cursor = 0;
     while cursor < redacted.len() {
         let Some((relative_index, delimiter)) = redacted[cursor..]
             .char_indices()
-            .find(|(_, character)| *character == '=' || *character == ':')
+            .find(|(_, character)| matches!(character, '[' | '=' | ':'))
         else {
             break;
         };
         let index = cursor + relative_index;
+        if delimiter == '[' {
+            cursor =
+                index + split_export_marker(&redacted[index..]).map_or(1, |(token, _)| token.len());
+            continue;
+        }
         let key = redacted[..index]
             .rsplit(|character: char| {
                 character.is_ascii_whitespace()
@@ -166,17 +316,67 @@ fn redact_export_text(value: &str) -> String {
         else {
             break;
         };
-        let value_start = value_start + value_offset;
-        let value_end = redacted[value_start..]
-            .char_indices()
-            .find(|(_, character)| {
-                character.is_ascii_whitespace() || matches!(character, ',' | ';' | ')' | ']' | '}')
-            })
-            .map(|(offset, _)| value_start + offset)
-            .unwrap_or(redacted.len());
-        let marker = format!("[sensitive:{sensitive}]");
-        redacted.replace_range(value_start..value_end, &marker);
-        cursor = value_start + marker.len();
+        let next = value_start + value_offset;
+        if redacted[value_start..next].contains(['\r', '\n'])
+            && starts_event_status_assignment(&redacted[next..])
+        {
+            cursor = next;
+            continue;
+        }
+        let value_start = next;
+        let quote = redacted[value_start..]
+            .chars()
+            .next()
+            .filter(|ch| matches!(ch, '"' | '\''));
+        let content_start = value_start + usize::from(quote.is_some());
+        let content = &redacted[content_start..];
+        let marker_len = export_value_marker_len(content);
+        let (unquoted_start, quote_and_markers) = if let Some(quote) = quote {
+            let line_end = content.find(['\r', '\n']).unwrap_or(content.len());
+            match closing_export_quote(&content[..line_end], quote) {
+                Some(end) => {
+                    let suffix_start = end + 1;
+                    let unquoted_start =
+                        suffix_start + export_value_marker_len(&content[suffix_start..]);
+                    (unquoted_start, &content[end..unquoted_start])
+                }
+                None => (line_end, ""),
+            }
+        } else {
+            (marker_len, "")
+        };
+        // An adjacent bare suffix after a closing quote belongs to the same value.
+        let value_end = unquoted_start + export_value_end(&content[unquoted_start..]);
+        if marker_len + quote_and_markers.len() == value_end {
+            cursor = content_start + value_end;
+            continue;
+        }
+        let mut replacement = format!("[sensitive:{sensitive}]");
+        if content[..marker_len].ends_with(&replacement) {
+            replacement.clear();
+        }
+        replacement.push_str(quote_and_markers);
+        redacted.replace_range(
+            content_start + marker_len..content_start + value_end,
+            &replacement,
+        );
+        cursor = content_start + marker_len + replacement.len();
+    }
+    if !export_text_fits_next_pass(&redacted) {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
+    }
+    // A raw unquoted ID ends at whitespace. Once it becomes a token, the shared
+    // rules also protect spaced identity tails. Apply that rule on the first export.
+    if redacted != value
+        && redacted.match_indices('[').any(|(index, _)| {
+            split_leading_token(&redacted[index..])
+                .is_some_and(|(_, tail)| tail.starts_with([' ', '\t']))
+        })
+    {
+        redacted = redact_shared_export_text(&redacted);
+        if !export_text_fits_next_pass(&redacted) {
+            return REDACTION_OVERSIZE_MARKER.to_owned();
+        }
     }
     redacted
 }
@@ -340,12 +540,61 @@ pub(crate) fn row_of(record: &EvtxRecord, mapped: &[String]) -> Vec<String> {
     row
 }
 
+fn fallback_field_count(record: &EvtxRecord) -> Option<usize> {
+    let fields = &record.event_data;
+    if fields.is_empty() || record.message.len() > MAX_REDACTION_TEXT_BYTES {
+        return None;
+    }
+    let matches_summary = |count: usize| {
+        fields[..count]
+            .iter()
+            .all(|field| field.name.len() <= record.message.len())
+            && record.message == super::rendered::build_event_data_summary(&fields[..count])
+    };
+    let limit = fields.len().min(5);
+    if matches_summary(limit) {
+        return Some(limit);
+    }
+    // The renderer appends identity conflicts after building its fallback.
+    // Verify the derived suffix because a provider can use the same name.
+    (1..limit).rev().find(|&count| {
+        let (original, suffix) = fields.split_at(count);
+        suffix[0].name == "IdentityConflict"
+            && matches_summary(count)
+            && super::event_node::extract_event_identity(original)
+                .conflicts
+                .iter()
+                .map(|value| ("IdentityConflict", value))
+                .eq(suffix
+                    .iter()
+                    .map(|field| (field.name.as_str(), &field.value)))
+    })
+}
+
 /// Produces the default-safe projection used by every export format.
 ///
 /// Redaction is performed immediately before serialization so the interactive
 /// record remains useful in memory while neither normalized fields nor provider
 /// XML can bypass the export boundary.
 pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
+    let event_data: Vec<_> = record
+        .event_data
+        .iter()
+        .map(|field| super::models::EvtxField {
+            name: redact_mapped_property(&field.name),
+            value: redact_labeled_value(mapped_property_label(&field.name), &field.value),
+        })
+        .collect();
+    let message = if let Some(count) = fallback_field_count(record) {
+        let summary = super::rendered::build_event_data_summary(&event_data[..count]);
+        if export_text_fits_next_pass(&summary) {
+            summary
+        } else {
+            REDACTION_OVERSIZE_MARKER.to_owned()
+        }
+    } else {
+        redact_export_text(&record.message)
+    };
     // Construct the projection field-by-field rather than cloning `record` first. In particular,
     // `redact_raw_xml` must see the size cap before an unbounded provider payload is copied.
     EvtxRecord {
@@ -359,15 +608,8 @@ pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
         event_id: record.event_id,
         level: record.level,
         computer: redact_labeled_value("ComputerName", &record.computer),
-        message: redact_export_text(&record.message),
-        event_data: record
-            .event_data
-            .iter()
-            .map(|field| super::models::EvtxField {
-                name: redact_mapped_property(&field.name),
-                value: redact_labeled_value(mapped_property_label(&field.name), &field.value),
-            })
-            .collect(),
+        message,
+        event_data,
         raw_xml: redact_raw_xml(&record.raw_xml),
         source_label: redact_export_text(&record.source_label),
         origin_kind: record.origin_kind,
@@ -406,13 +648,8 @@ pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
             .iter()
             .map(|column| {
                 let property = redact_mapped_property(&column.property);
-                let labeled =
+                let text =
                     redact_labeled_value(mapped_property_label(&column.property), &column.text);
-                let text = if labeled == column.text {
-                    redact_export_text(&column.text)
-                } else {
-                    labeled
-                };
                 super::maps::MappedColumn {
                     property,
                     text,
@@ -424,15 +661,24 @@ pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
 }
 
 fn redact_labeled_value(label: &str, value: &str) -> String {
-    if let Some(sensitive) = sensitive_xml_label(label) {
-        return format!("[sensitive:{sensitive}]");
-    }
-    let prefix = format!("{label}=");
+    let (label, value) = match named_xml_redaction_label(label) {
+        Some("SecurityIdentity") => {
+            // A second line inside a structured identity belongs to the same field.
+            let value = value.trim();
+            if value.contains(['\r', '\n']) {
+                return "restricted".to_owned();
+            }
+            (label.trim(), value)
+        }
+        Some(sensitive) => return format!("[sensitive:{sensitive}]"),
+        None => (label, value),
+    };
+    let prefix = format!("{label}:");
     let redacted = redact_export_text(&format!("{prefix}{value}"));
-    redacted
-        .strip_prefix(&prefix)
-        .unwrap_or(&redacted)
-        .to_owned()
+    // A synthetic outer label hides the first line of an embedded Security message.
+    // Restore its boundary even if a later line already changed in the labeled pass.
+    let inner = redacted.strip_prefix(&prefix).unwrap_or(&redacted);
+    redact_export_text(inner)
 }
 
 fn redact_xml_value(label: &str, value: &str) -> String {
@@ -527,115 +773,6 @@ fn xml_tag_name(tag: &str) -> Option<String> {
     (!name.is_empty()).then(|| xml_local_name(name).to_owned())
 }
 
-const SENSITIVE_XML_LABELS: &[&str] = &[
-    "Computer",
-    "ComputerName",
-    "DeviceName",
-    "MachineName",
-    "HostName",
-    "SubjectUserName",
-    "SubjectDomainName",
-    "RemoteHost",
-    "SerialNumber",
-    "Serial",
-    "DeviceId",
-    "HardwareHash",
-    "DeviceHardwareData",
-    "TargetUserName",
-    "UserName",
-    "UserPrincipalName",
-    "RunAsUser",
-    "UserId",
-    "Account",
-    "AADTenantId",
-    "TenantId",
-    "Password",
-    "Pwd",
-    "Passphrase",
-    "ApiKey",
-    "ApiSecret",
-    "AccessToken",
-    "RefreshToken",
-    "BearerToken",
-    "Token",
-    "Secret",
-    "SecretKey",
-    "PrivateKey",
-    "LicenseKey",
-    "ProductKey",
-    "ClientSecret",
-    "Credential",
-    "Credentials",
-    "CredentialData",
-    "Authorization",
-];
-
-fn has_sensitive_xml_fragment(name: &str) -> bool {
-    const FRAGMENTS: &[&str] = &[
-        "credential",
-        "key",
-        "passphrase",
-        "password",
-        "secret",
-        "token",
-        "userprincipal",
-        "username",
-    ];
-    let bytes = name.as_bytes();
-    let mut part_start = 0;
-    let mut index = 0;
-    while index <= bytes.len() {
-        let at_end = index == bytes.len();
-        let separator = !at_end && matches!(bytes[index], b'_' | b'-' | b'.');
-        let case_boundary = !at_end
-            && index > part_start
-            && bytes[index].is_ascii_uppercase()
-            && (bytes[index - 1].is_ascii_lowercase()
-                || (bytes[index - 1].is_ascii_uppercase()
-                    && bytes
-                        .get(index + 1)
-                        .is_some_and(|byte| byte.is_ascii_lowercase())));
-        if at_end || separator || case_boundary {
-            if part_start < index
-                && FRAGMENTS
-                    .iter()
-                    .any(|fragment| name[part_start..index].eq_ignore_ascii_case(fragment))
-            {
-                return true;
-            }
-            part_start = if separator { index + 1 } else { index };
-        }
-        index += 1;
-    }
-    false
-}
-
-fn canonical_sensitive_label(name: &str) -> Option<&'static str> {
-    if name.eq_ignore_ascii_case("SensitiveXmlValue") {
-        return Some("SensitiveXmlValue");
-    }
-    SENSITIVE_XML_LABELS
-        .iter()
-        .copied()
-        .find_map(|label| {
-            let matches = label.eq_ignore_ascii_case(name)
-                || (name.len() > label.len()
-                    && name
-                        .get(name.len() - label.len()..)
-                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(label)));
-            matches.then_some(if label.eq_ignore_ascii_case("Computer") {
-                "ComputerName"
-            } else if label.eq_ignore_ascii_case("Pwd") {
-                "Password"
-            } else if label.eq_ignore_ascii_case("Serial") {
-                "SerialNumber"
-            } else {
-                label
-            })
-        })
-        .or_else(|| has_sensitive_xml_fragment(name).then_some("SensitiveXmlValue"))
-}
-
 fn sensitive_xml_label(name: &str) -> Option<&'static str> {
     if safe_xml_element(name) {
         None
@@ -671,6 +808,21 @@ fn safe_xml_element(name: &str) -> bool {
             | "renderinginfo"
             | "param"
     )
+}
+
+fn named_xml_redaction_label(name: &str) -> Option<&'static str> {
+    static SECURITY: OnceLock<Regex> = OnceLock::new();
+    let security = SECURITY.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\A(?:(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain)|",
+            r"Workstation[ \t]+Name|Source[ \t]+Network[ \t]+Address)\z",
+        ))
+        .expect("rendered Security XML label pattern")
+    });
+    if security.is_match(name.trim()) {
+        return Some("SecurityIdentity");
+    }
+    sensitive_xml_label(name)
 }
 
 fn xml_element_redaction_label(name: &str, inherited_label: Option<&str>) -> Option<String> {
@@ -793,7 +945,11 @@ fn redact_sensitive_xml_text(text: &str, label: &str) -> String {
     // Every text node below a sensitive ancestor is sensitive as a whole. The shared free-text
     // redactor intentionally preserves safe suffixes after a credential token, which would leak
     // part of a nested XML value here. Use the explicit subtree marker instead.
-    let redacted = format!("[sensitive:{label}]");
+    let redacted = if label == "SecurityIdentity" {
+        "restricted".to_owned()
+    } else {
+        format!("[sensitive:{label}]")
+    };
     format!("{}{}{}", &text[..start], redacted, &text[end..])
 }
 
@@ -822,6 +978,11 @@ fn redact_raw_xml(xml: &str) -> String {
     if xml.len() > MAX_RAW_XML_BYTES {
         return OVERSIZED_RAW_XML_MARKER.to_owned();
     }
+    let embedded = cmtraceopen_parser::diagnosis::mask_event_cdata_markup(xml);
+    let Some(projected) = redact_split_xml_security_fields(&embedded) else {
+        return OVERSIZED_RAW_XML_MARKER.to_owned();
+    };
+    let xml = projected.as_ref();
     let labeled = event_data_pattern().replace_all(xml, |captures: &regex::Captures<'_>| {
         let label = if captures["label"].eq_ignore_ascii_case("Computer") {
             "ComputerName"
@@ -948,7 +1109,7 @@ fn redact_raw_xml(xml: &str) -> String {
             let name = xml_tag_name(tag).unwrap_or_default();
             let own_label = xml_element_redaction_label(&name, inherited).or_else(|| {
                 xml_name_attribute(tag)
-                    .and_then(|label| sensitive_xml_label(&label).map(str::to_owned))
+                    .and_then(|label| named_xml_redaction_label(&label).map(str::to_owned))
             });
             stack.push((name, own_label));
         }
@@ -975,6 +1136,222 @@ pub fn export_records(records: &[EvtxRecord], format: ExportFormat) -> Result<St
 mod tests {
     use super::*;
     use crate::event_log::models::EvtxLevel;
+
+    #[test]
+    fn native_fallback_account_preserves_the_following_status() {
+        use crate::event_log::models::EvtxField;
+        let mut event = record("");
+        event.event_data = vec![
+            EvtxField {
+                name: "Account Name".into(),
+                value: "fixture-account".into(),
+            },
+            EvtxField {
+                name: "Status".into(),
+                value: "0x80070005".into(),
+            },
+        ];
+        event.message = crate::event_log::rendered::build_event_data_summary(&event.event_data);
+        let provider = record(&event.message);
+        let json = export_records(&[event, provider], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        assert!(rows[0].message.ends_with("; Status: 0x80070005"));
+        assert!(!rows[1].message.contains("0x80070005"));
+        assert!(!json.contains("fixture-account"));
+        assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+    }
+
+    #[test]
+    fn rendered_security_logon_fields_stay_redacted_across_export_formats() {
+        let message = concat!(
+            "Account Name: fixture-account\n",
+            "Account Domain: FIXTUREDOMAIN\n",
+            "Workstation Name: fixture-workstation\n",
+            "Source Network Address: 192.0.2.15\n",
+            "Source Network Address: (none)\n",
+            "Network Account Name: fixture-user@example.invalid\n",
+            "UserName: fixture-user@example.invalid",
+        );
+        let labels = [
+            "Account Name",
+            "Account Domain",
+            "Workstation Name",
+            "Source Network Address",
+        ];
+        for label in labels {
+            assert!(redact_text(message).contains(&format!("{label}: restricted")));
+        }
+        let upn_line = redact_text("UserName: fixture-user@example.invalid");
+        let upn = upn_line.strip_prefix("UserName: ").unwrap();
+        assert!(upn.starts_with("[upn:"));
+
+        let mut event = record(message);
+        event.raw_xml = format!("<Event><Message>{message}</Message></Event>");
+        let projected = redact_record(&event);
+        for format in [
+            ExportFormat::Csv,
+            ExportFormat::Tsv,
+            ExportFormat::Json,
+            ExportFormat::Html,
+            ExportFormat::Xml,
+            ExportFormat::RawXml,
+        ] {
+            let output = export_records(std::slice::from_ref(&event), format).unwrap();
+            let repeated = export_records(std::slice::from_ref(&projected), format).unwrap();
+            for label in labels {
+                assert!(
+                    output.contains(&format!("{label}: restricted")),
+                    "{format:?} lost a protected field"
+                );
+            }
+            for identity in [
+                "fixture-account",
+                "FIXTUREDOMAIN",
+                "fixture-workstation",
+                "192.0.2.15",
+                "fixture-user@example.invalid",
+            ] {
+                assert!(
+                    !output.contains(identity),
+                    "{format:?} retained fixture identity"
+                );
+            }
+            assert!(output.contains("Source Network Address: (none)"));
+            assert!(output.contains(&format!("Network Account Name: {upn}")));
+            assert!(output.contains(&upn_line));
+            assert_eq!(output, repeated, "{format:?} changed on a second pass");
+        }
+    }
+
+    #[test]
+    fn repeated_exports_keep_shared_account_tokens_intact() {
+        use cmtraceopen_parser::diagnosis::{
+            redacted_display_projection, DiagnosisSummary, EventEvidenceRef, EvidenceRef,
+        };
+
+        let message = r"SubjectUserName=CONTOSO\Comment User";
+        let display = redacted_display_projection(DiagnosisSummary {
+            evidence: vec![EvidenceRef::Event(EventEvidenceRef {
+                source: message.into(),
+                provider: "Security".into(),
+                event_id: 4624,
+                record_id: 42,
+                record_id_text: None,
+                fallback_identity: None,
+                machine: None,
+                channel: None,
+                activity_id: None,
+            })],
+            ..Default::default()
+        });
+        let EvidenceRef::Event(evidence) = &display.evidence[0] else {
+            panic!("expected projected event evidence");
+        };
+        let shared_projection = &evidence.source;
+        assert!(shared_projection.contains("[account:"));
+        assert_eq!(&redact_export_text(shared_projection), shared_projection);
+
+        let mut event = record(message);
+        event.raw_xml = format!("<Event><Message>{message}</Message></Event>");
+        let mut displayed_event = record(shared_projection);
+        displayed_event.raw_xml = format!("<Event><Message>{shared_projection}</Message></Event>");
+        let projected = redact_record(&event);
+        for format in [
+            ExportFormat::Csv,
+            ExportFormat::Tsv,
+            ExportFormat::Json,
+            ExportFormat::Html,
+            ExportFormat::Xml,
+            ExportFormat::RawXml,
+        ] {
+            let first = export_records(std::slice::from_ref(&event), format).unwrap();
+            let second = export_records(std::slice::from_ref(&projected), format).unwrap();
+            assert!(
+                first.contains(shared_projection.as_str()),
+                "{format:?} lost the shared account token"
+            );
+            assert_eq!(first, second, "{format:?} changed on a second pass");
+            let displayed = export_records(std::slice::from_ref(&displayed_event), format).unwrap();
+            assert_eq!(first, displayed, "{format:?} rewrote display projection");
+            assert!(!first.contains("]]"), "{format:?} nested a token");
+        }
+    }
+
+    #[test]
+    fn export_text_preserves_markers_and_masks_unprojected_values() {
+        let projected =
+            "CredentialCustom=[sensitive:SensitiveXmlValue]; [account:0123456789abcdef]";
+        let original = "CredentialCustom=ABC123456; [account:0123456789abcdef]";
+        assert_eq!(redact_export_text(original), projected);
+        assert_eq!(redact_export_text(projected), projected);
+        assert_eq!(
+            redact_export_text("CredentialCustom=[sensitive:SensitiveXmlValue]ABC123456"),
+            "CredentialCustom=[sensitive:SensitiveXmlValue]"
+        );
+    }
+
+    #[test]
+    fn expanding_export_fields_obey_the_limit_on_the_first_pass() {
+        let account = "\nAccount Name: fixture";
+        let native = " CredentialCustom=fixture";
+        let native_projected = " CredentialCustom=[sensitive:SensitiveXmlValue]";
+        let limit = MAX_REDACTION_TEXT_BYTES;
+        let normal = format!("{}{account}", "x".repeat(limit - account.len()));
+        let with_native_marker = format!("{}{native}", "x".repeat(limit - native_projected.len()));
+        let expected = REDACTION_OVERSIZE_MARKER;
+
+        let outputs = [
+            redact_export_text(&normal),
+            redact_export_text(&with_native_marker),
+        ];
+        assert_eq!(
+            outputs.each_ref().map(|output| output == expected),
+            [true, true]
+        );
+        for output in outputs {
+            assert_eq!(redact_export_text(&output), output);
+        }
+    }
+
+    #[test]
+    fn export_text_preserves_quoted_and_adjacent_markers_for_shared_fields() {
+        let native_marker = "SerialNumber=[sensitive:SerialNumber]";
+        assert_eq!(redact_export_text(native_marker), native_marker);
+        let quoted_native_marker = r#"SerialNumber="[sensitive:SerialNumber]""#;
+        assert_eq!(
+            redact_export_text(quoted_native_marker),
+            quoted_native_marker
+        );
+        let with_existing_placeholder = format!("[exportmarker:0000000000000000] {native_marker}");
+        assert_eq!(
+            redact_export_text(&with_existing_placeholder),
+            with_existing_placeholder
+        );
+
+        for value in [
+            r#"SerialNumber="ABC123456""#,
+            "SerialNumber=[sensitive:0123456789abcdef]ABC123456",
+        ] {
+            let projected = redact_text(value);
+            assert!(!projected.contains("ABC123456"));
+            assert_eq!(redact_export_text(value), projected);
+            assert_eq!(redact_export_text(&projected), projected);
+        }
+    }
+
+    #[test]
+    fn export_text_masks_a_quoted_tail_after_a_marker() {
+        let raw = r#"CredentialCustom="[account:0123456789abcdef]ABC123456"; EventID=4624"#;
+        let expected = r#"CredentialCustom="[account:0123456789abcdef][sensitive:SensitiveXmlValue]"; EventID=4624"#;
+        assert_eq!(redact_export_text(raw), expected);
+        assert_eq!(redact_export_text(expected), expected);
+
+        let native_raw =
+            r"CredentialCustom='[sensitive:SensitiveXmlValue]before\'after'; EventID=4624";
+        let native_expected = "CredentialCustom='[sensitive:SensitiveXmlValue]'; EventID=4624";
+        assert_eq!(redact_export_text(native_raw), native_expected);
+        assert_eq!(redact_export_text(native_expected), native_expected);
+    }
 
     fn record(message: &str) -> EvtxRecord {
         EvtxRecord {
