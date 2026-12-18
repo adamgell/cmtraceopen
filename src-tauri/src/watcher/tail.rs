@@ -522,6 +522,33 @@ impl TailReader {
         result.is_ok() && (info.DeletePending || info.NumberOfLinks == 0)
     }
 
+    #[cfg(windows)]
+    fn take_deleted_tail(
+        &mut self,
+        now: Instant,
+    ) -> Result<Option<TailBatch>, crate::error::AppError> {
+        if !self
+            .opened_generation
+            .as_ref()
+            .is_some_and(Self::delete_pending)
+        {
+            return Ok(None);
+        }
+        // Take the handle before any fallible read so a pending deletion can finish.
+        let mut old = self
+            .opened_generation
+            .take()
+            .expect("checked held generation");
+        self.pending_reset = Some(PendingReset::Truncated);
+        let end = old.metadata()?.len();
+        if end < self.byte_offset || self.verified_prefix(&mut old, true)?.is_none() {
+            return Ok(None);
+        }
+        let (mut batch, _) = self.read_retired_input(&mut old, end, now)?;
+        batch.source_identity = self.file_identity;
+        Ok(Some(batch))
+    }
+
     /// Read new content and evaluate the continuation debounce at the supplied instant.
     fn read_new_entries_at(&mut self, now: Instant) -> Result<TailBatch, crate::error::AppError> {
         let mut file = match std::fs::File::open(&self.path) {
@@ -531,25 +558,9 @@ impl TailReader {
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                ) && self
-                    .opened_generation
-                    .as_ref()
-                    .is_some_and(Self::delete_pending) =>
+                ) =>
             {
-                // A delete-pending handle can prevent the writer recreating this name.
-                // Take it before any fallible read. A renamed archive stays attached.
-                let mut old = self
-                    .opened_generation
-                    .take()
-                    .expect("checked held generation");
-                self.pending_reset = Some(PendingReset::Truncated);
-                let end = old.metadata()?.len();
-                if end < self.byte_offset || self.verified_prefix(&mut old, true)?.is_none() {
-                    return Err(error.into());
-                }
-                let (mut batch, _) = self.read_retired_input(&mut old, end, now)?;
-                batch.source_identity = self.file_identity;
-                return Ok(batch);
+                return self.take_deleted_tail(now)?.ok_or_else(|| error.into());
             }
             Err(error) => return Err(error.into()),
         };
@@ -2166,6 +2177,11 @@ where
             on_new_entries(batch, first_id);
         };
 
+        // The directory can stay busy indefinitely. Sibling events must never
+        // postpone the first read, the next poll or a continuation deadline.
+        let mut poll_at = Instant::now();
+        #[cfg(windows)]
+        let mut paused_end: Option<TailBatch> = None;
         loop {
             if stop_flag_clone.load(Ordering::Relaxed) {
                 emit_final_tail_batch(&mut tail_reader, &mut publish);
@@ -2173,37 +2189,50 @@ where
                 break;
             }
 
-            // Wait for a notify event or poll timeout
-            match rx.recv_timeout(poll_interval) {
-                Ok(Ok(event)) => {
-                    // Only react to modify/create events for our file
-                    match event.kind {
-                        EventKind::Modify(_) | EventKind::Create(_)
-                            if event.paths.iter().any(|p| p == &watch_path)
-                                && !paused_clone.load(Ordering::Relaxed) =>
+            let remaining = poll_at.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                match rx.recv_timeout(remaining) {
+                    Ok(Ok(event)) => {
+                        if !matches!(
+                            event.kind,
+                            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+                        ) || !event.paths.iter().any(|path| path == &watch_path)
                         {
-                            // A writer can preserve both file length and modification time.
-                            tail_reader.last_modified = None;
-                            emit_read_tail_batches(&mut tail_reader, &mut publish);
+                            continue;
                         }
-                        _ => {}
+                        // Keep the invalidation even if the notification arrives during Pause.
+                        tail_reader.last_modified = None;
                     }
-                }
-                Ok(Err(e)) => {
-                    log::warn!("Watcher error: {}", e);
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    // Periodic poll — check for changes even without FS event
-                    if !paused_clone.load(Ordering::Relaxed) {
-                        emit_read_tail_batches(&mut tail_reader, &mut publish);
+                    Ok(Err(error)) => {
+                        log::warn!("Watcher error: {error}");
+                        continue;
                     }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    emit_final_tail_batch(&mut tail_reader, &mut publish);
-                    log::info!("Watcher channel disconnected");
-                    break;
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        emit_final_tail_batch(&mut tail_reader, &mut publish);
+                        break;
+                    }
                 }
             }
+
+            if paused_clone.load(Ordering::Relaxed) {
+                tail_reader.last_modified = None;
+                // Pause presentation without preventing deletion. At most one
+                // old handle can be drained before polling resumes.
+                #[cfg(windows)]
+                match tail_reader.take_deleted_tail(Instant::now()) {
+                    Ok(Some(batch)) => paused_end = Some(tail_reader.finish_deferred_reset(batch)),
+                    Ok(None) => {}
+                    Err(error) => log::warn!("Could not drain a deleted log during pause: {error}"),
+                }
+            } else {
+                #[cfg(windows)]
+                if let Some(end) = paused_end.take().filter(TailBatch::is_reportable) {
+                    publish(end, tail_reader.first_generation_id);
+                }
+                emit_read_tail_batches(&mut tail_reader, &mut publish);
+            }
+            poll_at = Instant::now() + poll_interval;
         }
     })?;
 

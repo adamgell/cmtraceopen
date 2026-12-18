@@ -89,6 +89,90 @@ fn identity(path: &Path) -> FileIdentity {
 }
 
 #[test]
+fn ordinary_watcher_resumes_after_a_same_length_rewrite_during_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("A.log");
+    write_line(&active, "first");
+    let modified = active.metadata().unwrap().modified().unwrap();
+    let watch = WatchedSource::start(&active, 1);
+    watch.event(|event| event["entries"][0]["message"] == "first");
+    watch.session.set_paused(true);
+    write_line(&active, "other");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&active)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(matches!(
+        watch.events.recv_timeout(Duration::from_millis(900)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    watch.session.set_paused(false);
+    let event = watch.event(|event| event["reset"] == true);
+    assert_eq!(event.payload["entries"][0]["message"], "other");
+}
+
+#[test]
+fn ordinary_watcher_releases_deleted_source_without_publishing_during_pause() {
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::DeleteFileW;
+
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("A.log");
+    write_line(&active, "first");
+    let watch = WatchedSource::start(&active, 1);
+    watch.event(|event| event["entries"][0]["message"] == "first");
+    watch.session.set_paused(true);
+    let mut writer = fs::OpenOptions::new().append(true).open(&active).unwrap();
+    writeln!(writer, "old suffix").unwrap();
+    drop(writer);
+    let wide: Vec<u16> = active.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: wide is NUL-terminated for the duration of the call.
+    unsafe { DeleteFileW(PCWSTR(wide.as_ptr())) }.unwrap();
+    assert!(matches!(
+        watch.events.recv_timeout(Duration::from_millis(1_500)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    let mut new = File::create_new(&active).unwrap();
+    writeln!(new, "fresh").unwrap();
+    drop(new);
+    watch.session.set_paused(false);
+    let end = watch
+        .events
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .payload;
+    assert_eq!(end["entries"][0]["message"], "old suffix");
+    assert_eq!(end["reset"], false);
+    let reset = watch.event(|event| event["reset"] == true);
+    assert_eq!(reset.payload["entries"][0]["message"], "fresh");
+}
+
+#[test]
+fn ordinary_watcher_reads_despite_continuous_sibling_notifications() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("A.log");
+    let sibling = dir.path().join("B.log");
+    write_line(&active, "first");
+    let watch = WatchedSource::start(&active, 1);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        write_line(&sibling, "busy");
+        if let Ok(batch) = watch.events.recv_timeout(Duration::from_millis(40)) {
+            assert_eq!(batch.payload["entries"][0]["message"], "first");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sibling activity starved the watcher"
+        );
+    }
+}
+
+#[test]
 fn ordinary_watcher_reports_verified_retired_path_and_replacement_line_one() {
     let dir = tempfile::tempdir().unwrap();
     let active = dir.path().join("A.log");
