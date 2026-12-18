@@ -3345,6 +3345,61 @@ describe("event-log live operations", () => {
     expect(banner.queryByText(totals[255])).not.toBeInTheDocument();
   });
 
+  it.each(["late", "mixed", "superseded"])(
+    "retains a retired sibling refusal without granting receipt ownership (%s)",
+    async (order) => {
+      const remoteMachine = "HOST-A";
+      const channel = "Application";
+      useEvtxStore.setState({ remoteMachine, loadedChannels: new Set([channel]) });
+      await useEvtxStore.getState().startLiveTail();
+      const requestId = requiredTailId();
+      const watch = { requestId, channel, mode: "polling" };
+      const emit = requiredListener("evtx-tail-batch");
+      emit({ payload: { ...watch, sequence: 0, records: [], coverageGaps: [] } });
+      const refusal: EvtxCoverageGap = {
+        source: "HOST-A/ForwardedEvents", kind: "accessDenied", unreadChannel: "ForwardedEvents",
+        reason: "Polling read was refused",
+      };
+      const failedPath: EvtxCoverageGap = {
+        source: "HOST-A/Setup", kind: "record", reason: "The channel query failed",
+      };
+      const owner = tailOmission("HOST-A/Application", 4);
+      const flush = (coverageGaps: EvtxCoverageGap[]) => emit({ payload: {
+        ...watch, sequence: 1, records: [], coverageGaps,
+      } });
+      const bridge = requiredInvoke();
+      invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+        if (name !== "evtx_stop_tail" || args.requestId !== requestId) return bridge(name, args);
+        if (order === "superseded") flush([owner, refusal, failedPath]);
+        return { ...watch, active: false, nextSequence: 2, coverageGaps: [] };
+      });
+      if (order === "superseded") {
+        await useEvtxStore.getState().startLiveTail();
+        await waitFor(() => expect(useEvtxStore.getState().tailCoverageGaps)
+          .toContainEqual({ ...owner, remoteMachine }));
+      } else {
+        await useEvtxStore.getState().stopLiveTail();
+        flush([
+          { ...failedPath, source: "archives/Setup" },
+          { source: refusal.source, kind: "tailDelivery", tailSequence: 1, reason: "Native emit failed" },
+        ]);
+        expect(useEvtxStore.getState().tailCoverageGaps).toEqual([
+          { ...missingReceipt(requestId, 1), source: owner.source, remoteMachine },
+        ]);
+        flush(order === "late" ? [refusal] : [owner, refusal, failedPath]);
+      }
+      const { tailCoverageGaps, coverageDetails, records } = useEvtxStore.getState();
+      expect(tailCoverageGaps).toContainEqual({ ...refusal, remoteMachine });
+      if (order !== "late") {
+        expect(tailCoverageGaps).toContainEqual({ ...failedPath, remoteMachine });
+        expect(tailCoverageGaps).toContainEqual({ ...owner, remoteMachine });
+      }
+      expect(tailCoverageGaps).toHaveLength(order === "late" ? 1 : 3);
+      expect(coverageDetails).toEqual([]);
+      expect(records).toEqual([]);
+    },
+  );
+
   it("records final sequence gaps reported when stopping a live tail", async () => {
     useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {

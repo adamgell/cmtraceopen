@@ -308,6 +308,11 @@ function tailCoverageOwner(requestId: string, channel: string): TailCoverageOwne
   };
 }
 
+function isRemoteChannelStatus(gap: EvtxCoverageGap, owner: LiveCoverageSource): boolean {
+  return (gap.kind === "accessDenied" || gap.kind === "record") &&
+    owner.remoteMachine !== undefined && gap.source.startsWith(`${owner.remoteMachine}/`);
+}
+
 function tagLiveCoverageGaps(
   gaps: EvtxCoverageGap[],
   owner: LiveCoverageSource,
@@ -317,11 +322,7 @@ function tagLiveCoverageGaps(
   return gaps.map((gap) => {
     if (gap.source !== owner.source) {
       // A channel status on a sibling path identifies its host without owning this watch's receipts.
-      const machine = owner.remoteMachine;
-      const channelStatus = gap.kind === "accessDenied" || gap.kind === "record";
-      return channelStatus && machine !== undefined && gap.source.startsWith(`${machine}/`)
-        ? { ...gap, remoteMachine: machine }
-        : gap;
+      return isRemoteChannelStatus(gap, owner) ? { ...gap, remoteMachine: owner.remoteMachine } : gap;
     }
     if (tailWatchGeneration !== undefined && isTailDeliveryLoss(gap)) {
       return { ...gap, ...owner, tailWatchGeneration };
@@ -549,7 +550,9 @@ function canUpdateStaleTailGap(outcome: TailStopOutcome): boolean {
 }
 
 function retiredBatchGaps(payload: EvtxTailBatch, owner: TailCoverageOwner): EvtxCoverageGap[] | null {
-  const gaps = payload.coverageGaps.filter((gap) => gap.source === owner.source.source);
+  const gaps = payload.coverageGaps.filter(
+    (gap) => gap.source === owner.source.source || isRemoteChannelStatus(gap, owner.source),
+  );
   if (payload.coverageGaps.length > 0 && gaps.length === 0) return null;
   const delivery = tagLiveCoverageGaps(gaps, owner.source, owner.tailWatchGeneration);
   if (payload.records.length > 0) {
@@ -620,7 +623,7 @@ function archiveRetiredTailStop(outcome: TailStopOutcome, key: string): void {
       return state;
     }
     const terminal = mergeTailStopCoverage(watch.delivery, outcome)
-      .filter((gap) => matchesLiveCoverageSource(gap, source));
+      .filter((gap) => matchesLiveCoverageSource(gap, source) || isRemoteChannelStatus(gap, source));
     return {
       // Only replace inferred holes carried from this watch. A previous watch
       // can have an independent loss with the same channel and sequence.
