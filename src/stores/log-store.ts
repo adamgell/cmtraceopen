@@ -568,6 +568,27 @@ function canShareImeLine(entry: LogEntry): boolean {
     (entry.format === "Plain" && entry.tags?.includes("cmtrace:unparsed-ime-record") === true);
 }
 
+// A single physical line can contain multiple complete IME records.
+function afterReplayBoundary(row: LogEntry, line: number, ordinal: number): boolean {
+  return row.lineNumber > line ||
+    (row.lineNumber === line && canShareImeLine(row) && (row.sourceRecordId ?? -1) > ordinal);
+}
+
+function matchesContinuation(
+  row: LogEntry, amendment: TailEntryAmendment, through: number,
+): boolean {
+  const start = amendment.messageUtf16Start;
+  if (row.message[start] !== "\n" || through > entryEndLine(row) ||
+      !canApplyTailAmendment({ ...row, message: row.message.slice(0, start) }, amendment)) return false;
+  const lines = through - amendment.continuationStartLine + 1;
+  const expected = row.message.slice(start).split("\n").slice(0, lines + 1).join("\n");
+  const actual = amendment.messageSuffix.split("\n").slice(0, lines + 1).join("\n");
+  const end = start + expected.length;
+  return expected === actual &&
+    JSON.stringify((row.errorCodeSpans ?? []).filter(span => span.end > start && span.start < end)) ===
+    JSON.stringify(amendment.errorCodeSpans.filter(span => span.start < end));
+}
+
 function freshMergedRows(
   incoming: readonly LogEntry[], displayed: readonly LogEntry[], filePath: string, through: number,
 ): LogEntry[] {
@@ -1724,6 +1745,9 @@ export const useLogStore = create<LogState>((set, get) => ({
     if (previous?.epoch === epoch && sequence <= previous.sequence) return null;
     const cursor = representedLine(merged, filePath);
     const seedLine = previous?.seedLine ?? cursor;
+    const seedRecordId = previous?.seedRecordId ?? (seedLine === 0 ? -1 : merged.mergedEntries.reduce((last, row) =>
+      row.filePath === filePath && !row.retiredSource ? Math.max(last, row.sourceRecordId ?? -1) : last, -1));
+    const replayRecordId = previous?.epoch === epoch ? previous.replayThroughRecordId ?? seedRecordId : seedRecordId;
     // A failed emission consumes a sequence number. Its batch could have
     // replaced the entire file, so no later append can identify the cached rows.
     const expectedSequence = previous?.epoch === epoch ? previous.sequence + 1 : 1;
@@ -1734,7 +1758,7 @@ export const useLogStore = create<LogState>((set, get) => ({
         partialArchiveSources: new Set(merged.partialArchiveSources).add(filePath),
         tailEvents: {
           ...merged.tailEvents,
-          [filePath]: { ...previous, epoch, sequence, seedLine, awaitingReset: true },
+          [filePath]: { ...previous, epoch, sequence, seedLine, seedRecordId, awaitingReset: true },
         },
       } });
       return null;
@@ -1752,28 +1776,49 @@ export const useLogStore = create<LogState>((set, get) => ({
       sameSource && through >= cursor;
     // A restart can flush its last open record from the retired handle. Only
     // the old generation can prove a replay in that case.
-    const retiredBatch = !missedPublication && payload.reset && !sameSource && replacedIdentity !== undefined &&
-      previous?.sourceIdentity === replacedIdentity ? retiredSource?.finalBatch : undefined;
-    const batch = retiredBatch ?? payload;
+    const retiring = !missedPublication && payload.reset && !sameSource && !!retiredSource &&
+      replacedIdentity !== undefined && previous?.sourceIdentity === replacedIdentity;
+    const batch = retiring ? retiredSource.finalBatch ?? {
+      entries: [], amendments: [], observedThroughLine: null, parseErrors: 0,
+    } : payload;
     const batchThrough = batch.observedThroughLine ?? 0;
     let replayAfter: number | undefined;
-    if (previous && (retiredBatch || (!payload.reset && sameSource))) {
+    if (previous && (retiring || (!payload.reset && sameSource))) {
       if (epoch > previous.epoch && sequence === 1) replayAfter = seedLine;
       if (epoch === previous.epoch && sequence === previous.sequence + 1) {
         replayAfter = previous.replayThroughLine;
       }
     }
-    const offsetReplay = batch.parseErrors === 0 && replayAfter !== undefined && replayAfter < cursor &&
+    let amendmentConflict = false;
+    for (const amendment of batch.amendments) {
+      if (replayAfter === undefined || replayAfter >= cursor) break;
+      const row = merged.mergedEntries.find(entry => entry.filePath === filePath && !entry.retiredSource &&
+        entry.sourceRecordId === amendment.entryId && entry.lineNumber === amendment.entryLineNumber);
+      const end = Math.min(cursor, amendment.continuationEndLine);
+      if (!row || amendment.continuationStartLine !== replayAfter + 1 || !matchesContinuation(row, amendment, end)) {
+        amendmentConflict = true;
+        break;
+      }
+      replayAfter = end;
+    }
+    const owesPrefix = (line: number, ordinal: number) => line < cursor ||
+      (line === cursor && merged.mergedEntries.some(row => row.filePath === filePath && !row.retiredSource &&
+        afterReplayBoundary(row, line, ordinal)));
+    const needsProof = replayAfter !== undefined && owesPrefix(replayAfter, replayRecordId);
+    const offsetReplay = batch.parseErrors === 0 && needsProof &&
       batch.entries.some((entry) => entry.lineNumber <= cursor);
-    // Read coverage may include the next header before its row is emitted.
+    // Observed coverage can include an open header that hasn't produced a record yet.
     const replayEnd = offsetReplay ? maxEntryEndLine(batch.entries, 0) : 0;
+    const endRecordId = offsetReplay ? batch.entries.reduce((last, row) =>
+      Math.max(last, row.sourceRecordId ?? -1), replayRecordId) : replayRecordId;
     let replay = false;
     let replayAmendment: ReplayAmendment | undefined;
     if (resetReplay || offsetReplay) {
       const lowerBound = replayAfter ?? 0;
       const displayedRows = merged.mergedEntries.filter((entry) =>
         entry.filePath === filePath && !entry.retiredSource &&
-        (resetReplay || (entry.lineNumber > lowerBound && entry.lineNumber <= replayEnd))
+        (resetReplay || (afterReplayBoundary(entry, lowerBound, replayRecordId) &&
+          !afterReplayBoundary(entry, replayEnd, endRecordId)))
       );
       const readbackRows = batch.entries.filter((entry) => entry.lineNumber <= cursor);
       const readbackByRecord = new Map(readbackRows.map(entry => [entry.sourceRecordId, entry]));
@@ -1814,14 +1859,12 @@ export const useLogStore = create<LogState>((set, get) => ({
     }
     // A restart must account for the rows between the seed and the displayed
     // cursor before its new rows can extend that generation.
-    const failedReplay = replayAfter !== undefined && replayAfter < cursor &&
-      (batch.parseErrors > 0 || (batch.entries.length > 0 && !replay));
+    const unfinished = needsProof && (!replay || owesPrefix(replayEnd, endRecordId));
+    const failedReplay = amendmentConflict || (needsProof &&
+      (batch.parseErrors > 0 || (batch.entries.length > 0 && !replay) || (retiring && unfinished)));
     if (!payload.reset && failedReplay) return awaitReplacement();
-    let replayThroughLine: number | undefined;
-    if (!payload.reset && replayAfter !== undefined && replayEnd < cursor) {
-      if (batch.entries.length === 0) replayThroughLine = replayAfter;
-      else if (offsetReplay && replay && replayEnd > replayAfter) replayThroughLine = replayEnd;
-    }
+    const replayThroughLine = unfinished ? (replay ? replayEnd : replayAfter) : undefined;
+    const replayThroughRecordId = unfinished ? endRecordId : undefined;
     const reset = payload.reset && !(resetReplay && replay);
     const archiveGap = missedPublication || failedReplay ||
       (previous !== undefined && previous.epoch !== epoch && !previous.sourceIdentity);
@@ -1873,7 +1916,11 @@ export const useLogStore = create<LogState>((set, get) => ({
       retainedGenerations,
       tailEvents: {
         ...merged.tailEvents,
-        [filePath]: { epoch, sequence, sourceIdentity, generation, seedLine, replayThroughLine },
+        [filePath]: {
+          epoch, sequence, sourceIdentity, generation, replayThroughLine, replayThroughRecordId,
+          seedLine: payload.ordinaryTailSeed ? 0 : seedLine,
+          seedRecordId: payload.ordinaryTailSeed ? -1 : seedRecordId,
+        },
       },
     };
     // An identity-only receipt can establish or withdraw proof without adding a row.

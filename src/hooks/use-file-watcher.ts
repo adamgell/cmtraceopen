@@ -31,6 +31,13 @@ function launchSourceWatch(
   onStarted?: () => void,
 ) {
   const control = "ordinaryWatchEpoch" in start ? start.ordinaryWatchEpoch : start.firewallControl;
+  // A replacement checkpoint belongs to the file, even across a watch retry.
+  if ("ordinaryWatchEpoch" in start && getTailSourceOpenMode(useLogStore.getState()) !== "single-file") {
+    const cached = getCachedTabSnapshot(path);
+    if (cached?.resetReceipt && cached.ordinaryTailSeed) {
+      start = { ...start, ordinaryTailSeed: cached.ordinaryTailSeed };
+    }
+  }
   startTail(path, start).then(() => {
     const current = useLogStore.getState();
     const firewall = current.firewallSources[path];
@@ -332,6 +339,36 @@ export function useFileWatcher() {
         if (useLogStore.getState().ordinaryWatchEpochs.get(filePath) === epoch) update();
       };
 
+      // Preserve native row IDs when copying a reset source out of a combined view.
+      const cacheSource = () => {
+        const cached = getCachedTabSnapshot(filePath);
+        if (!cached || (!payload.ordinaryTailSeed && !cached.resetReceipt)) return;
+        const live = useLogStore.getState();
+        const merged = mode === "merged" ? live.mergedTabState : null;
+        const totalLines = merged ? merged.tailCursors?.[filePath]
+          : live.aggregateFiles.find(file => file.filePath === filePath)?.totalLines;
+        if (totalLines === undefined) return;
+        let entries = newEntries;
+        if (!reset) {
+          const nativeIds = new Map(cached.entries.map(row => [row.sourceRecordId, row.id]));
+          for (const row of newEntries) nativeIds.set(row.sourceRecordId, row.id);
+          entries = [];
+          for (const row of merged?.mergedEntries ?? live.entries) {
+            if (row.filePath !== filePath || row.retiredSource) continue;
+            const id = nativeIds.get(row.sourceRecordId);
+            if (id === undefined || row.sourceRecordId === undefined) return;
+            const { mergeTimestamp: _time, ...entry } = row;
+            entries.push({ ...entry, id });
+          }
+          entries.sort((a, b) => a.id - b.id);
+        }
+        setCachedTabSnapshot(filePath, {
+          ...cached, entries, totalLines, byteOffset: 0,
+          ordinaryTailSeed: payload.ordinaryTailSeed ?? cached.ordinaryTailSeed,
+          resetReceipt: { epoch, sequence: payload.ordinaryTailSequence ?? 0, sourceIdentity: payload.sourceIdentity },
+        });
+      };
+
       if (mode === "aggregate-folder") {
         const isTrackedFile = state.aggregateFiles.some((file) => file.filePath === filePath);
 
@@ -353,6 +390,7 @@ export function useFileWatcher() {
           if (observedThroughLine !== null) {
             applyWhileCurrent(() => observeAggregateTailLine(filePath, observedThroughLine));
           }
+          applyWhileCurrent(cacheSource);
           return;
         }
 
@@ -367,6 +405,7 @@ export function useFileWatcher() {
         if (observedThroughLine !== null) {
           applyWhileCurrent(() => observeAggregateTailLine(filePath, observedThroughLine));
         }
+        applyWhileCurrent(cacheSource);
         return;
       }
 
@@ -396,6 +435,7 @@ export function useFileWatcher() {
             const { retiredSource, retiredFinalBatch } = admitted;
             resetMergedEntries(filePath, newEntries, observedThroughLine, retiredSource, retiredFinalBatch, admitted.replayAmendment);
           });
+          applyMergedTail(cacheSource);
           return;
         }
 
@@ -409,6 +449,7 @@ export function useFileWatcher() {
 
         // Read coverage can advance before an open record is emitted.
         applyMergedTail(() => appendMergedEntries(filePath, newEntries, observedThroughLine));
+        applyMergedTail(cacheSource);
         return;
       }
 

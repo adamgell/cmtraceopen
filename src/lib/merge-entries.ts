@@ -39,8 +39,10 @@ export interface MergedTabState {
     generation?: number;
     /** Physical line covered by the original snapshot when this source first reported. */
     seedLine: number;
+    seedRecordId?: number;
     /** Last verified line while this watch is replaying the snapshot's tail. */
     replayThroughLine?: number;
+    replayThroughRecordId?: number;
   }>;
 }
 
