@@ -2321,6 +2321,45 @@ fn diagnosis_masks_compound_credentials_in_normalized_event_data() {
 }
 
 #[test]
+fn diagnosis_masks_rendered_compound_credential_repeats() {
+    for (message, xml) in [
+        ("FooPassword:0xDEADBEEF FooPwd:pwdsecret", ""),
+        ("foopassword:0xDEADBEEF FOOPWD:pwdsecret", ""),
+        ("FooPassword = 0xDEADBEEF FooPwd:pwdsecret", ""),
+        (
+            "Enrollment failed",
+            "<Event><Message>FooPassword:0xDEADBEEF</Message></Event>",
+        ),
+        (
+            "Enrollment failed",
+            "<Event><Message><![CDATA[FooPassword:0xDEAD]]><![CDATA[BEEF]]></Message></Event>",
+        ),
+    ] {
+        let event = adapt_event_entry_with_data_and_raw_xml(
+            event_entry(message),
+            &[
+                "Status=Failed".into(),
+                "FooPassword=0xDEADBEEF".into(),
+                "FooPwd=pwdsecret".into(),
+                "ErrorCode=0x80070005".into(),
+            ],
+            xml,
+        );
+        let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+        assert_eq!(codes, ["0x80070005"], "{message} {xml}");
+        let summary = redacted_display_projection(summarize_cross_source(
+            vec![event],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let wire = serde_json::to_string(&summary).unwrap();
+        assert!(!wire.contains("0xDEADBEEF"), "{message} {xml}");
+        assert!(!wire.contains("pwdsecret"), "{message}");
+        assert!(wire.contains("0x80070005"));
+    }
+}
+
+#[test]
 fn diagnosis_projection_masks_code_shaped_secrets_from_event_data_and_xml() {
     let mut entry = event_entry("Enrollment completed");
     entry.severity = EventLogSeverity::Information;

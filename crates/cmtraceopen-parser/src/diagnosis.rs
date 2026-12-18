@@ -1308,51 +1308,62 @@ pub fn event_data_summary_value(value: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{head}..."))
 }
 
+type RenderedFields<'a> = BTreeMap<String, Vec<Cow<'a, str>>>;
+
 fn blank_rendered_identity_fields<'a>(
     message: &'a str,
-    fields: &BTreeMap<&str, Vec<Cow<'_, str>>>,
+    identities: &RenderedFields<'_>,
+    credentials: &RenderedFields<'_>,
 ) -> Cow<'a, str> {
-    if fields.is_empty() {
+    if identities.is_empty() && credentials.is_empty() {
         return Cow::Borrowed(message);
     }
 
+    let horizontal = |ch: char| ch.is_whitespace() && !matches!(ch, '\r' | '\n');
     let mut masked = String::new();
     let mut copied_until = 0;
-    let field_starts = std::iter::once(0).chain(
-        message
-            .match_indices([';', '\r', '\n'])
-            .map(|(index, _)| index + 1),
-    );
-    for start in field_starts {
-        if start < copied_until {
+    let mut segment = 0;
+    let mut at_boundary = true;
+    for (index, delimiter) in message.match_indices([':', '=', ';', '\r', '\n']) {
+        let start = segment.max(copied_until);
+        segment = index + 1;
+        if !matches!(delimiter, ":" | "=") {
+            at_boundary = true;
             continue;
         }
-        let tail = &message[start..];
-        let Some(separator) = tail.find([':', '=', ';', '\r', '\n']) else {
-            break;
-        };
-        if !matches!(tail.as_bytes()[separator], b':' | b'=') {
+        let initial = std::mem::replace(&mut at_boundary, false);
+        if index < start {
             continue;
         }
-        let Some(values) = fields.get(tail[..separator].trim()) else {
-            continue;
-        };
-        // Match the complete structured value before looking for the next
-        // field, since the native fallback can render separators in a value.
-        let horizontal = |ch: char| ch.is_whitespace() && !matches!(ch, '\r' | '\n');
-        let value = tail[separator + 1..].trim_start_matches(horizontal);
+        // Credential repeats can follow another assignment with only a space
+        // between them. Ordinary identity labels still require a field boundary.
+        let prefix = message[start..index].trim_end_matches(horizontal);
+        let label = prefix.rsplit(horizontal).next().unwrap_or_default();
+        let (from, values, credential) =
+            if let Some(values) = credentials.get(&label.to_ascii_lowercase()) {
+                (start + prefix.len() - label.len(), values, true)
+            } else if let Some(values) = identities.get(prefix.trim()).filter(|_| initial) {
+                (start, values, false)
+            } else {
+                continue;
+            };
+        // The native fallback can render separators inside a structured value.
+        let value = message[segment..].trim_start_matches(horizontal);
         let end = values
             .iter()
             .filter_map(|known| {
                 let known = known.trim_matches(horizontal);
-                let rest = value.strip_prefix(known)?.trim_start_matches(horizontal);
-                (rest.is_empty() || rest.starts_with([';', '\r', '\n']))
-                    .then_some(message.len() - value.len() + known.len())
+                let tail = value.strip_prefix(known)?;
+                let rest = tail.trim_start_matches(horizontal);
+                (rest.is_empty()
+                    || rest.starts_with([';', '\r', '\n'])
+                    || (credential && !known.is_empty() && tail.starts_with(horizontal)))
+                .then_some(message.len() - value.len() + known.len())
             })
             .max();
         if let Some(end) = end {
-            masked.push_str(&message[copied_until..start]);
-            masked.extend(std::iter::repeat_n(' ', end - start));
+            masked.push_str(&message[copied_until..from]);
+            masked.extend(std::iter::repeat_n(' ', end - from));
             copied_until = end;
         }
     }
@@ -2002,7 +2013,12 @@ enum XmlMask {
 }
 
 fn mask_sensitive_xml(value: &str) -> String {
-    mask_xml_layer(value, None, &BTreeMap::new(), XmlMask::Complete)
+    mask_xml_layer(
+        value,
+        None,
+        &HiddenEventFields::default(),
+        XmlMask::Complete,
+    )
 }
 
 pub(crate) fn mask_event_part_markup(value: &str) -> Cow<'_, str> {
@@ -2012,7 +2028,7 @@ pub(crate) fn mask_event_part_markup(value: &str) -> Cow<'_, str> {
     Cow::Owned(mask_xml_layer(
         value,
         None,
-        &BTreeMap::new(),
+        &HiddenEventFields::default(),
         XmlMask::EventPart,
     ))
 }
@@ -2025,12 +2041,16 @@ pub fn mask_event_cdata_markup(xml: &str) -> Cow<'_, str> {
     Cow::Owned(mask_xml_layer(
         xml,
         None,
-        &BTreeMap::new(),
+        &HiddenEventFields::default(),
         XmlMask::CdataOnly,
     ))
 }
 
-type HiddenEventFields<'a> = BTreeMap<String, std::collections::BTreeSet<&'a str>>;
+#[derive(Default)]
+struct HiddenEventFields<'a> {
+    continuations: BTreeMap<String, std::collections::BTreeSet<&'a str>>,
+    credentials: RenderedFields<'a>,
+}
 
 // Match the native reader's complete field, not just its first text node.
 // An interrupted or nested value cannot prove that a hidden field is different.
@@ -2269,10 +2289,17 @@ fn mask_xml_layer(
             event => event,
         };
         if let Some(from) = body_start.take() {
-            if (mode == XmlMask::Complete && start > body_end) || contains_xml_markup(&body) {
+            // Work on the joined body so a CDATA boundary cannot hide a repeated value.
+            // Blanking preserves byte offsets for the original section boundaries.
+            let rendered =
+                blank_rendered_identity_fields(&body, &RenderedFields::new(), &hidden.credentials);
+            if matches!(rendered, Cow::Owned(_))
+                || (mode == XmlMask::Complete && start > body_end)
+                || contains_xml_markup(&body)
+            {
                 masked.push_str(&value[copied..from]);
                 masked.push_str(&mask_xml_layer(
-                    &body,
+                    &rendered,
                     Some(&boundaries),
                     hidden,
                     XmlMask::Complete,
@@ -2289,6 +2316,19 @@ fn mask_xml_layer(
             boundaries.clear();
         }
         let (element, empty) = match event {
+            Ok(Event::Text(_)) if !hidden.credentials.is_empty() && cdata_breaks.is_none() => {
+                let end = reader.buffer_position() as usize;
+                if let Cow::Owned(text) = blank_rendered_identity_fields(
+                    &value[start..end],
+                    &RenderedFields::new(),
+                    &hidden.credentials,
+                ) {
+                    copy_visible(&mut masked, copied, start);
+                    masked.push_str(&text);
+                    copied = end;
+                }
+                continue;
+            }
             Ok(Event::Comment(_)) if mode == XmlMask::Complete => {
                 // Keep the text boundary for credential masking, but a comment is not evidence.
                 copy_visible(&mut masked, copied, start);
@@ -2322,11 +2362,11 @@ fn mask_xml_layer(
             if sensitive_xml_label(label) {
                 return true;
             }
-            if hidden.is_empty() {
+            if hidden.continuations.is_empty() {
                 return false;
             }
             let key = label.trim().to_ascii_lowercase();
-            let Some(values) = hidden.get(&key) else {
+            let Some(values) = hidden.continuations.get(&key) else {
                 return false;
             };
             !empty && hidden_xml_value(&value[start..], values)
@@ -2513,8 +2553,8 @@ fn adapt_event_entry_for_family(
     let mut entry = entry;
     let mut token_fields = Vec::with_capacity(event_data.len());
     let mut visible_fields = Vec::with_capacity(event_data.len());
-    let mut identity_fields = BTreeMap::<_, Vec<_>>::new();
-    let mut hidden_xml = HiddenEventFields::new();
+    let mut identity_fields = RenderedFields::new();
+    let mut hidden_xml = HiddenEventFields::default();
     let mut pending_credential = EMPTY_CREDENTIAL.is_match(&entry.message);
     for field in event_data {
         let hidden = pending_credential;
@@ -2546,14 +2586,26 @@ fn adapt_event_entry_for_family(
                     .is_some_and(|n| n.parse::<usize>().is_ok())
                 {
                     hidden_xml
+                        .continuations
                         .entry("data".into())
                         .or_default()
                         .insert(value.trim());
                 }
-                hidden_xml.entry(key).or_default().insert(value.trim());
+                hidden_xml
+                    .continuations
+                    .entry(key)
+                    .or_default()
+                    .insert(value.trim());
             }
             // A fallback message can repeat a hidden structured value.
-            let values = identity_fields.entry(name.trim()).or_default();
+            let values = if sensitive && !is_xml_metadata_name(name) {
+                hidden_xml
+                    .credentials
+                    .entry(name.trim().to_ascii_lowercase())
+                    .or_default()
+            } else {
+                identity_fields.entry(name.trim().to_owned()).or_default()
+            };
             values.push(Cow::Borrowed(value));
             if let Cow::Owned(short) = event_data_summary_value(value) {
                 values.push(Cow::Owned(short));
@@ -2562,7 +2614,9 @@ fn adapt_event_entry_for_family(
             token_fields.push((Some(visible_fields.len() - 1), field.as_str()));
         }
     }
-    if let Cow::Owned(message) = blank_rendered_identity_fields(&entry.message, &identity_fields) {
+    if let Cow::Owned(message) =
+        blank_rendered_identity_fields(&entry.message, &identity_fields, &hidden_xml.credentials)
+    {
         entry.message = message;
     }
     let visible_xml = if raw_xml.len() > MAX_REDACTION_TEXT_BYTES {
