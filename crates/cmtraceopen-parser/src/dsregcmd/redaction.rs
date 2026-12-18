@@ -191,10 +191,8 @@ impl IdentityLiterals {
 
     // Facts keep only the final value, but earlier domains can still occur in prose.
     fn collect_status_domains(&mut self, capture: &str) {
-        for line in capture.lines() {
-            if let Some(range) = super::parser::status_domain_name_range(line) {
-                self.push_identifier(&line[range], KIND_TENANT);
-            }
+        for range in super::parser::status_domain_name_ranges(capture) {
+            self.push_identifier(&capture[range], KIND_TENANT);
         }
     }
 
@@ -302,14 +300,19 @@ impl IdentityLiterals {
         }
         let mut scrubbed = String::with_capacity(value.len());
         let mut cursor = 0;
+        let mut masked_end = 0;
         for (start, (end, token)) in matches {
             if start >= cursor {
-                scrubbed.push_str(&value[cursor..start]);
+                if start > masked_end {
+                    scrubbed.push_str(&value[masked_end..start]);
+                }
                 scrubbed.push_str(token);
                 cursor = end;
             }
+            // A displaced hit can cover more source without displacing the next token.
+            masked_end = masked_end.max(end);
         }
-        scrubbed.push_str(&value[cursor..]);
+        scrubbed.push_str(&value[masked_end..]);
         scrubbed
     }
 }
@@ -470,19 +473,15 @@ pub fn redacted_status_text(input: &str) -> String {
 }
 
 fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
-    let mut offset = 0;
-    let short_domains = input.split_inclusive('\n').filter_map(|line| {
-        let line_start = offset;
-        offset += line.len();
-        // Mask each explicit short field, including occurrences superseded in the facts.
-        let range = super::parser::status_domain_name_range(line)
-            .filter(|range| range.len() < MIN_UNBOUNDED_LITERAL_BYTES)?;
-        let value = &line[range.clone()];
-        let token = literals
-            .token_for(value)
-            .map_or_else(|| identity_token(value, KIND_TENANT), str::to_owned);
-        Some((line_start + range.start..line_start + range.end, token))
-    });
+    let short_domains = super::parser::status_domain_name_ranges(input)
+        .filter(|range| range.len() < MIN_UNBOUNDED_LITERAL_BYTES)
+        .map(|range| {
+            let value = &input[range.clone()];
+            let token = literals
+                .token_for(value)
+                .map_or_else(|| identity_token(value, KIND_TENANT), str::to_owned);
+            (range, token)
+        });
     redact_text_with_field_spans(input, short_domains)
         .map_source_gaps(|source, before, after| literals.scrub_gap(source, before, after))
 }

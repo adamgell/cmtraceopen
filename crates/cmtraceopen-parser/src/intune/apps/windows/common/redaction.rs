@@ -325,6 +325,7 @@ pub(crate) fn starts_redacted_field(line: &str) -> bool {
     let Some((key, _)) = switch.unwrap_or(line).split_once([':', '=']) else {
         return false;
     };
+    let key = key.trim_start_matches('{').trim().trim_matches(['"', '\'']);
     if !key
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch.is_whitespace())

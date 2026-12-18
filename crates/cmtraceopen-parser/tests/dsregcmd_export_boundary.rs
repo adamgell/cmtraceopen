@@ -767,6 +767,76 @@ fn domain_gap_keeps_the_original_neighbor_across_a_masked_sid() {
 }
 
 #[test]
+fn domain_gap_wrapped_domain_masks_the_value_and_narrative() {
+    let domain = redact_field_value("tenant", ON_PREM_DOMAIN);
+    let at = "2025-01-01T00:00:00Z".parse().unwrap();
+    for eol in ["\n", "\r\n"] {
+        let input = format!(
+            " DomainName :{eol} DomainJoined : YES{eol} DomainName :{eol}  {ON_PREM_DOMAIN}{eol} Server Message : discovery failed for {ON_PREM_DOMAIN}{eol}"
+        );
+        let expected = format!("discovery failed for {domain}");
+        assert_eq!(
+            redacted_status_text(&input),
+            format!(
+                " DomainName :{eol} DomainJoined : YES{eol} DomainName :{eol}  {domain}{eol} Server Message : {expected}{eol}"
+            )
+        );
+        let facts = analyze_text(&input, at).unwrap().facts;
+        assert_eq!(
+            facts.tenant_details.domain_name.as_deref(),
+            Some(domain.as_str())
+        );
+        assert_eq!(facts.join_state.domain_joined, Some(true));
+        assert_eq!(
+            facts.registration.server_message.as_deref(),
+            Some(expected.as_str())
+        );
+    }
+}
+
+#[test]
+fn domain_gap_overlapping_domains_leave_no_fragment() {
+    let input = format!(
+        " DomainName : corp.contoso\n DomainName : {TENANT_DOMAIN}\n Server Message : discovery failed for corp.{TENANT_DOMAIN}. Next: corp.contoso{TENANT_DOMAIN}\n"
+    );
+    let first = redact_field_value("tenant", "corp.contoso");
+    let second = redact_field_value("tenant", TENANT_DOMAIN);
+    let at = "2025-01-01T00:00:00Z".parse().unwrap();
+    let facts = analyze_text(&input, at).unwrap().facts;
+    let message = facts.registration.server_message.unwrap();
+    let adjacent = format!(". Next: {first}{second}");
+    let overlap = message
+        .strip_suffix(&adjacent)
+        .expect("two adjacent tokens");
+    let masked = Regex::new(r"^discovery failed for (?:\[tenant:[[:xdigit:]]+\])+$").unwrap();
+    assert!(masked.is_match(overlap), "partial identity in {message}");
+    assert!(redacted_status_text(&input).ends_with(&format!(" Server Message : {message}\n")));
+}
+
+#[test]
+fn domain_gap_blank_ids_preserve_command_switches() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    for (switch, value) in [
+        ("-EncodedCommand:", "ZgBpAHgAdAB1AHIAZQA="),
+        ("-Password", "fixture-private"),
+    ] {
+        let field = format!("{switch} {value}");
+        let masked = redact_text(&field);
+        assert!(!masked.contains(value), "standalone {field:?}");
+        for eol in ["\n", "\r\n"] {
+            for id in ["TenantId", "DeviceId"] {
+                let prefix = format!(" {id} :{eol} ");
+                assert_eq!(
+                    redacted_status_text(&format!("{prefix}{field}")),
+                    format!("{prefix}{masked}")
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn domain_gap_multiline_json_and_wrapped_guids_remain_private() {
     use cmtraceopen_parser::intune::apps::windows::common::redact_text;
 
@@ -840,6 +910,8 @@ fn blank_ids_cannot_swallow_shared_fields() {
             ("-Authorization: fixture-private", "fixture-private"),
             ("-Api-Key= fixture-private", "fixture-private"),
             ("ComputerName : DC01", "DC01"),
+            (r#"{"ComputerName": "DC01"}"#, "DC01"),
+            (r#"{"Password": "fixture-private"}"#, "fixture-private"),
             ("RunAsUser = fixture-user", "fixture-user"),
             (
                 &format!("-Authorization:{eol} user_context=fixture-private"),
