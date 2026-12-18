@@ -78,16 +78,6 @@ fn wrapped_diagnostic(key: &str, row: &str) -> bool {
     match key {
         "usercontext" => row.eq_ignore_ascii_case("SYSTEM"),
         "httpstatus" => parse_u16(row).is_some_and(|status| (100..=599).contains(&status)),
-        "clienterrorcode" | "servererrorcode" | "attemptstatus" | "httperror" => {
-            let digits = row
-                .strip_prefix("0x")
-                .or_else(|| row.strip_prefix("0X"))
-                .unwrap_or(row);
-            !digits.is_empty()
-                && digits.len() <= 8
-                && digits.bytes().all(|b| b.is_ascii_hexdigit())
-                && (digits.len() != row.len() || digits.bytes().all(|b| b.is_ascii_digit()))
-        }
         "devicecertificatevalidity" => row
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
@@ -102,7 +92,7 @@ fn wrapped_diagnostic(key: &str, row: &str) -> bool {
         | "enterpriseprtexpirytime"
         | "previousprtattempt"
         | "previousregistration" => super::derive::parse_dsregcmd_timestamp(row).is_some(),
-        _ if key.ends_with("url") || key == "endpointuri" => {
+        _ if key.ends_with("url") || key.ends_with("authority") || key == "endpointuri" => {
             static ENDPOINT: OnceLock<Regex> = OnceLock::new();
             ENDPOINT
                 .get_or_init(|| {
@@ -111,15 +101,25 @@ fn wrapped_diagnostic(key: &str, row: &str) -> bool {
                 })
                 .is_match(row)
         }
-        _ if key.ends_with("test") => {
-            let (outcome, detail) = row.split_once(char::is_whitespace).unwrap_or((row, ""));
-            ["PASS", "PASSED", "FAIL", "FAILED", "SKIPPED"]
-                .iter()
-                .any(|v| outcome.eq_ignore_ascii_case(v))
-                && (detail.is_empty() || bracketed_diagnostic(detail.trim()))
+        _ if boolean_field(&mut DsregcmdFacts::default(), key).is_some() => {
+            parse_bool(row).is_some()
         }
         _ => {
-            parse_bool(row).is_some() && boolean_field(&mut DsregcmdFacts::default(), key).is_some()
+            // For ordinary text fields keep the whole continuation, including
+            // compound error codes. Never consume a sibling assignment or heading.
+            if row.starts_with(['+', '|', '{']) || starts_redacted_field(row) {
+                return false;
+            }
+            if let Some((label, _)) = row.split_once([':', '=']) {
+                return matches!(
+                    key,
+                    "servermessage" | "servererrordescription" | "servererrorcode"
+                ) && label
+                    .get(..6)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("aadsts"))
+                    && label[6..].parse::<u32>().is_ok();
+            }
+            true
         }
     }
 }
@@ -236,7 +236,9 @@ pub(super) fn status_identity_ranges(
     status_fields(input, FieldUse::Masking).filter(move |(key, range)| {
         let value = &input[range.clone()];
         match key.as_str() {
-            "domainname" => normalize_absent(value).is_some(),
+            "domainname" | "thumbprint" | "useridentity" | "tenantname" => {
+                normalize_absent(value).is_some()
+            }
             "tenantid" | "deviceid" => normalize_absent(value).is_some() && single_id_token(value),
             _ => false,
         }

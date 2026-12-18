@@ -194,7 +194,11 @@ impl IdentityLiterals {
         for (key, range) in super::parser::status_identity_ranges(capture) {
             let value = &capture[range];
             let kind = status_identity_kind(&key);
-            self.push_identifier(value, kind);
+            if key == "tenantname" {
+                self.push_display_name(value, kind);
+            } else {
+                self.push_identifier(value, kind);
+            }
             if matches!(key.as_str(), "tenantid" | "deviceid") {
                 let inner = super::parser::id_token(value);
                 if inner != value {
@@ -481,22 +485,21 @@ pub fn redacted_status_text(input: &str) -> String {
 }
 
 fn status_identity_kind(key: &str) -> &'static str {
-    if key == "deviceid" {
-        KIND_DEVICE
-    } else {
-        KIND_TENANT
+    match key {
+        "deviceid" => KIND_DEVICE,
+        "thumbprint" => KIND_THUMBPRINT,
+        "useridentity" => KIND_UPN,
+        _ => KIND_TENANT,
     }
 }
 
 fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
     // Mask padded IDs whole before the shared grammar can split off a brace.
     let fields = super::parser::status_identity_ranges(input)
-        .filter(|(key, range)| {
-            if key == "domainname" {
-                range.len() < MIN_UNBOUNDED_LITERAL_BYTES
-            } else {
-                input[range.clone()].contains(char::is_whitespace)
-            }
+        .filter(|(key, range)| match key.as_str() {
+            "domainname" => range.len() < MIN_UNBOUNDED_LITERAL_BYTES,
+            "tenantid" | "deviceid" => input[range.clone()].contains(char::is_whitespace),
+            _ => false,
         })
         .map(|(key, range)| {
             let value = &input[range.clone()];
@@ -965,14 +968,13 @@ fn collect_identity_literals(result: &DsregcmdAnalysisResult) -> IdentityLiteral
 
 /// The identity literals one capture's command output contributes.
 ///
-/// Output that does not parse is not an error here; the classification simply
-/// has nothing to read.
+/// A snippet with no publishable facts can still contain repeated identities.
 fn capture_literals(capture_output: &str) -> IdentityLiterals {
     let mut literals = IdentityLiterals::default();
     if let Ok(facts) = super::parser::parse_dsregcmd(capture_output) {
         collect_fact_literals(&facts, &mut literals);
-        literals.collect_status_identities(capture_output);
     }
+    literals.collect_status_identities(capture_output);
     literals
 }
 

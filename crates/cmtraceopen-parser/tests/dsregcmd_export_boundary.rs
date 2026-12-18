@@ -1217,11 +1217,50 @@ fn wrapped_status_sample_values_preserve_the_same_evidence() {
         let analysis = analyze_text(capture, Timestamp::UNIX_EPOCH).unwrap();
         serde_json::to_value(analysis.facts).unwrap()
     };
-    let expected = facts(sample);
-    for line in sample.lines() {
-        let (key, value) = line.split_once(" : ").unwrap();
-        let wrapped = sample.replacen(line, &format!("{key} :\n   {value}"), 1);
-        assert_eq!(facts(&wrapped), expected, "wrapped {key}");
+    for original in [sample, STATUS_CAPTURE, SID_CAPTURE] {
+        let expected = facts(original);
+        for line in original.lines().filter(|row| row.contains(" : ")) {
+            let (key, value) = line.split_once(" : ").unwrap();
+            let wrapped = original.replacen(line, &format!("{key} :\n   {value}"), 1);
+            assert_eq!(facts(&wrapped), expected, "wrapped {key}");
+        }
+    }
+}
+
+#[test]
+fn wrapped_status_compound_diagnostics_match_the_inline_analysis() {
+    for (key, value) in [
+        ("Server ErrorCode", "0x801c0021/1312"),
+        ("Server ErrorCode", "[1312]"),
+        ("Server Message", "AADSTS50126 Invalid username or password"),
+        (
+            "DeviceAuthStatus",
+            "FAILED. Device is either disabled or deleted",
+        ),
+    ] {
+        let evidence = |separator: &str| {
+            let text =
+                format!(" AzureAdJoined : YES\n {key} :{separator}{value}\n DomainJoined : YES\n");
+            let result = analyze_text(&text, Timestamp::UNIX_EPOCH).unwrap();
+            serde_json::to_value((result.facts, result.diagnostics)).unwrap()
+        };
+        assert_eq!(evidence(" "), evidence("\r\n  "), "{key}");
+    }
+}
+
+#[test]
+fn wrapped_status_credential_payloads_are_masked_in_snippets_and_analysis() {
+    for (key, value) in [
+        ("Thumbprint", THUMBPRINT),
+        ("UserIdentity", "synthetic-principal"),
+        ("TenantName", "SyntheticTenant"),
+        ("DomainName", "corp.contoso.com"),
+    ] {
+        let snippet = format!(" -Authorization\n {key}={value}\n discovery failed for {value}\n");
+        assert!(!redacted_status_text(&snippet).contains(value), "{key}");
+        let capture = format!(" AzureAdJoined : YES\n -Authorization\n {key}={value}\n Server Message : failed for {value}\n");
+        assert!(!redacted_status_text(&capture).contains(value), "{key}");
+        assert!(!published_analysis_json(&capture).contains(value), "{key}");
     }
 }
 
