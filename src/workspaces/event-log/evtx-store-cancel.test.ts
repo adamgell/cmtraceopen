@@ -285,11 +285,14 @@ describe("cancelling an in-flight channel load", () => {
   });
 
   it.each([
-    { operation: "load", beforeReply: false },
-    { operation: "refresh", beforeReply: false },
-    { operation: "load", beforeReply: true },
-    { operation: "refresh", beforeReply: true },
-  ])("does not replay queued filters after stopping a completed $operation (later edit before reply $beforeReply)", async ({ operation, beforeReply }) => {
+    { operation: "load", beforeReply: false, stopAgain: false },
+    { operation: "refresh", beforeReply: false, stopAgain: false },
+    { operation: "load", beforeReply: true, stopAgain: false },
+    { operation: "refresh", beforeReply: true, stopAgain: false },
+    { operation: "load", beforeReply: true, stopAgain: true },
+    { operation: "refresh", beforeReply: true, stopAgain: true },
+  ])("does not replay queued filters after stopping a completed $operation (early edit $beforeReply, repeat Stop $stopAgain)", async ({ operation, beforeReply, stopAgain }) => {
+    const freshId = stopAgain ? 1002 : 1001;
     const channel = "Application";
     const finalReply = deferred<void>();
     const queries: string[] = [];
@@ -317,24 +320,28 @@ describe("cancelling an in-flight channel load", () => {
     state.setFilterEventIds("1000");
     await cancelActiveLoad();
     if (beforeReply) state.setFilterEventIds("1001");
+    if (stopAgain) await cancelActiveLoad();
     expect(queries).toHaveLength(1);
     finalReply.resolve(undefined);
     await load;
-    if (!beforeReply) {
+    if (!beforeReply || stopAgain) {
       await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
       expect(queries).toHaveLength(1);
       expect(useEvtxStore.getState().records.map((row) => row.eventRecordId)).toEqual([11]);
       expect(useEvtxStore.getState().coverageDetails).toEqual([]);
       expect(useEvtxStore.getState().loadedChannels).toEqual(new Set([channel]));
-      state.setFilterEventIds("1001");
+      state.setFilterEventIds(String(freshId));
     }
     await vi.waitFor(() => expect(queries).toHaveLength(2));
     await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
     expect(queries).toHaveLength(2);
     expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({
       requestId: queries[1],
-      filter: expect.objectContaining({ eventIds: [{ kind: "single", id: 1001 }] }),
+      filter: expect.objectContaining({ eventIds: [{ kind: "single", id: freshId }] }),
     }));
+    expect(invoke.mock.calls.filter(([name]) => name === "evtx_cancel_channel_query")).toEqual([
+      ["evtx_cancel_channel_query", { requestId: queries[0] }],
+    ]);
     expect(useEvtxStore.getState().records.map((row) => row.eventRecordId)).toEqual([12]);
   });
 

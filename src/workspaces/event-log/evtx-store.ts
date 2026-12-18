@@ -3023,14 +3023,19 @@ export async function cancelActiveLoad(): Promise<void> {
     return;
   }
   const stop = (liveQueryStop ??= requestLiveQueryStop(activeRequestId));
-  if (!(await stop) && liveQueryStop === stop) liveQueryStop = null;
+  const stopped = await stop;
+  if (liveQueryStop !== stop) return;
+  if (!stopped) {
+    liveQueryStop = null;
+    return;
+  }
+  // Each Stop retires queued edits, even when it shares an earlier acknowledgement.
+  if (useEvtxStore.getState().isLoading) discardQueuedRefresh();
 }
 
 async function requestLiveQueryStop(requestId: string): Promise<boolean> {
   try {
     await invoke("evtx_cancel_channel_query", { requestId });
-    // A filter edit after acknowledgement belongs to the next read.
-    if (isCurrentRequest(requestId)) discardQueuedRefresh();
     return true;
   } catch (error) {
     console.warn("[evtx] Failed to cancel active load:", error);
