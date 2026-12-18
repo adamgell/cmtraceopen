@@ -147,7 +147,9 @@ fn compact_timeline_origin(origin: &mut TimelineOrigin) -> bool {
             ..
         } => {
             changed |= compact_event_stable_id(stable_id);
-            changed |= compact_timeline_identity(source);
+            let fold_source =
+                cmtraceopen_parser::unified_timeline::source_uses_windows_case(source);
+            changed |= compact_identity_field(source, fold_source);
             for value in [channel, provider] {
                 changed |= compact_correlation_identity(value);
             }
@@ -507,6 +509,7 @@ fn from_event_with_timestamp(
         timestamp_ms,
         severity: severity_of(record.level),
         message: compact_timeline_text(&record.message, MAX_TIMELINE_MESSAGE_BYTES).0,
+        message_projected: false,
         origin,
     })
 }
@@ -888,6 +891,7 @@ impl TimelineBuilder {
             .saturating_add(original_message.len());
         self.projected_message_bytes = self.projected_message_bytes.saturating_add(projected.len());
         item.message = projected;
+        item.message_projected = true;
     }
 
     pub(crate) fn push_log_entry(&mut self, entry: &LogEntry) {
@@ -1136,13 +1140,12 @@ pub fn build(entries: &[LogEntry], records: &[EvtxRecord]) -> UnifiedTimeline {
 /// Appends new log and event records while preserving existing placed and unplaced items.
 pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[EvtxRecord]) {
     let prior_counts = timeline.projection;
-    let displayed_bytes: usize = timeline.items.iter().map(|item| item.message.len()).sum();
-    // Selections can remove placeholders without freeing retained preview bytes.
-    let retained = if prior_counts.projected_messages > 0 {
-        displayed_bytes.min(prior_counts.retained_bytes)
-    } else {
-        displayed_bytes
-    };
+    let retained: usize = timeline
+        .items
+        .iter()
+        .filter(|item| !item.message_projected)
+        .map(|item| item.message.len())
+        .sum();
     let mut builder = TimelineBuilder {
         retained_message_preview_bytes: retained.min(MAX_TIMELINE_MESSAGE_PREVIEW_BYTES),
         bounded_projection_item_count: prior_counts.compacted_items,

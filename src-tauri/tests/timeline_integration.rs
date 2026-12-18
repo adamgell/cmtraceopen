@@ -405,6 +405,24 @@ fn event_observation_is_independent_of_preview_budget() {
         .reason
         .contains("67108864 preview bytes"));
     assert!(gaps.next().is_none());
+
+    let mut next = activity_event();
+    next.activity_id = None;
+    next.event_record_id = 12_002;
+    next.message = "extra".into();
+    append(&mut timeline, &[], std::slice::from_ref(&next));
+    assert_eq!(timeline.projection.projected_messages, 2);
+    assert!(timeline.items.iter().all(|row| row.message != "extra"));
+
+    let count = timeline.items.len();
+    timeline.items.retain(|row| row.message != "first");
+    assert_eq!(timeline.items.len(), count - 1);
+    next.event_record_id += 1;
+    next.message = "again".into();
+    append(&mut timeline, &[], &[next]);
+    assert!(timeline.items.iter().any(|row| row.message == "again"));
+    assert_eq!(timeline.projection.projected_messages, 2);
+    assert_eq!(timeline.projection.retained_bytes, 64 * 1024 * 1024);
 }
 
 #[cfg(feature = "event-log")]
@@ -905,6 +923,30 @@ mod native_observation_identity {
         );
         let restored: UnifiedTimeline =
             serde_json::from_str(&serde_json::to_string(&partial).unwrap()).unwrap();
+        if fill_with_omissions {
+            let cited = &prior.coverage.gap.as_ref().unwrap().source;
+            let survivor = if cited == &prior.from_id {
+                prior.to_id.as_ref().unwrap()
+            } else {
+                &prior.from_id
+            };
+            let mut fresh = activity_event();
+            fresh.event_record_id += 10_000;
+            for original in [&partial, &restored] {
+                let mut selected = original.clone();
+                selected
+                    .items
+                    .retain(|item| origin_id(&item.origin) == *survivor);
+                assert_eq!(selected.items.len(), 1);
+                append(&mut selected, &[], std::slice::from_ref(&fresh));
+                assert_eq!(selected.edges.len(), 1);
+                let edge = &selected.edges[0];
+                assert_eq!(edge.strength, TimelineCorrelationStrength::Ambiguous);
+                assert_eq!(edge.confidence, TimelineCorrelationConfidence::Unknown);
+                assert_eq!(&edge.coverage.gap.as_ref().unwrap().source, survivor);
+                assert!(selected.coverage_gaps.len() <= MAX_CORRELATION_GAPS);
+            }
+        }
         for mut selected in [partial, restored] {
             append(&mut selected, &[], &rows[3..]);
             assert_eq!(selected.edges.len(), 2);
@@ -1113,6 +1155,35 @@ mod native_observation_identity {
             );
             assert!(timeline.edges.is_empty());
             assert!(!timeline.coverage_gaps.contains(&event_record_reuse_gap()));
+        }
+    }
+
+    #[test]
+    fn long_path_record_reuse_preserves_navigation_and_platform_case() {
+        for (prefix, reused) in [
+            (format!("/evidence/{}", "staging/".repeat(40)), false),
+            (format!(r"C:\evidence\{}", "staging\\".repeat(40)), true),
+        ] {
+            let mut first = activity_event();
+            first.source_label = format!("{prefix}Capture.evtx");
+            let mut later = first.clone();
+            later.source_label = format!("{prefix}capture.evtx");
+            later.timestamp_epoch = 2_000;
+            let rows = [first, later];
+            let ids = rows
+                .each_ref()
+                .map(|row| origin_id(&build(&[], std::slice::from_ref(row)).items[0].origin));
+            assert_ne!(ids[0], ids[1]);
+            for timeline in both(&rows) {
+                assert_eq!(timeline.items.len(), 2);
+                assert_eq!(origin_id(&timeline.items[0].origin), ids[0]);
+                assert_eq!(origin_id(&timeline.items[1].origin), ids[1]);
+                assert_eq!(
+                    timeline.coverage_gaps.contains(&event_record_reuse_gap()),
+                    reused,
+                    "{prefix}"
+                );
+            }
         }
     }
 

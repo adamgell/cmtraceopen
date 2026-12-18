@@ -364,6 +364,53 @@ fn omitted_reused_id_disproves_a_unique_partner_but_a_replay_does_not() {
 }
 
 #[test]
+fn record_reuse_requires_distinct_known_native_digests_for_the_same_public_identity() {
+    use cmtraceopen_parser::unified_timeline::{
+        correlate_origins, correlate_origins_with_omissions, event_record_reuse_gap,
+        has_reused_event_record_numbers, TimelineOrigin,
+    };
+
+    let event = |digest: Option<u8>| {
+        let mut origin: TimelineOrigin = serde_json::from_value(serde_json::json!({
+            "kind": "event", "stableId": "activity-a", "source": "Live", "machine": "TESTHOST",
+            "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+            "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+            "eventId": 76, "recordId": 7, "activityId": "shared-activity"
+        }))
+        .expect("event origin");
+        if let TimelineOrigin::Event {
+            observation_digest, ..
+        } = &mut origin
+        {
+            *observation_digest = digest.map(|byte| [byte; 32]);
+        }
+        origin
+    };
+    let (restored, first, replay, other) =
+        (event(None), event(Some(1)), event(Some(1)), event(Some(2)));
+    let gap = event_record_reuse_gap();
+    for (retained, candidate, expected) in [
+        (vec![&restored], &restored, false),
+        (vec![&restored], &first, false),
+        (vec![&first], &restored, false),
+        (vec![&first], &replay, false),
+        (vec![&first], &other, true),
+        (vec![&restored, &first], &other, true),
+    ] {
+        let mut all = retained.clone();
+        all.push(candidate);
+        let detected = has_reused_event_record_numbers(all.iter().copied());
+        let (_, full) = correlate_origins(all);
+        let (_, limited) = correlate_origins_with_omissions(retained, [candidate]);
+        assert_eq!(
+            (detected, full.contains(&gap), limited.contains(&gap)),
+            (expected, expected, expected),
+            "direct, retained, omitted"
+        );
+    }
+}
+
+#[test]
 fn excluded_reused_record_numbers_are_skipped_evidence() {
     use cmtraceopen_parser::unified_timeline::event_record_reuse_gap;
 

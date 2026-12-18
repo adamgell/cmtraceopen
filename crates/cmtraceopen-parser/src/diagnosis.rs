@@ -2381,6 +2381,7 @@ mod tests {
                 coverage: TimelineCorrelationCoverage {
                     state: coverage,
                     gap,
+                    other_omission: None,
                 },
             };
             assert_eq!(
