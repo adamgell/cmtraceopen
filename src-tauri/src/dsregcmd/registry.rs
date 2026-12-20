@@ -556,7 +556,7 @@ fn load_registry_map_or_empty(path: &Path, artifact_paths: &mut Vec<String>) -> 
     }
 }
 
-fn decode_reg_content(bytes: &[u8], strict_utf16: bool) -> Option<String> {
+pub(crate) fn decode_reg_content(bytes: &[u8], strict_utf16: bool) -> Option<String> {
     for (bom, encoding) in [
         ([0xFF, 0xFE], encoding_rs::UTF_16LE),
         ([0xFE, 0xFF], encoding_rs::UTF_16BE),

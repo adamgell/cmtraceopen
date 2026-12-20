@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- DsRegCmd can now export a separate copy of a capture bundle with identity fields masked. The export stops before writing files if the capture cannot be classified or an artifact cannot be decoded. The original stays unchanged (#628).
 - **Tailing around comparisons**: The comparison uses a fixed snapshot while the source log continues to receive live rows. Closing the comparison shows the updated log. Late tail events cannot refill a closed merged view.
 
 - **Merged tabs update live**: A tab made with Merge tabs now tails every one of its source files, starting where each file's tab had read to, and slots new lines into time order without re-sorting the whole timeline. Previously it was a snapshot of the moment it was created and kept tailing only the file that had been open. Pause, close, truncation/rotation and multi-line record amendments apply per source, and a source hidden in the merge legend keeps accumulating lines. Windows Firewall sources in a merged tab remain a snapshot.

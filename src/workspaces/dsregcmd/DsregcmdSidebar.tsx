@@ -1,4 +1,4 @@
-import { useMemo, type CSSProperties, type MouseEvent } from "react";
+import { useMemo, useState, type CSSProperties, type MouseEvent } from "react";
 import { tokens } from "@fluentui/react-components";
 import {
   DSREGCMD_SECTION_IDS,
@@ -9,7 +9,9 @@ import {
 import { buildTimelineItems } from "./dsregcmd-formatters";
 import { useDsregcmdDerived } from "./use-dsregcmd-derived";
 import { getVisibleFactRows } from "./FactGroupRenderer";
-import { SourceStatusNotice } from "../../components/common/sidebar-primitives";
+import { SidebarActionButton, SourceStatusNotice } from "../../components/common/sidebar-primitives";
+import { useAppActions } from "../../hooks/use-app-actions";
+import { getSafeErrorMessage } from "../../lib/commands";
 import { formatDisplayDateTime } from "../../lib/date-time-format";
 import { getBaseName } from "../../lib/file-paths";
 import { getLogListMetrics, LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
@@ -127,6 +129,23 @@ export function DsregcmdSidebar() {
   const setActiveTab = useDsregcmdStore((s) => s.setActiveTab);
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const { factGroups } = useDsregcmdDerived();
+  const isAnalyzing = useDsregcmdStore((s) => s.isAnalyzing);
+  const resultRevision = useDsregcmdStore((s) => s.resultRevision);
+  const { exportDsregcmdBundle } = useAppActions();
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState<{ revision: number; detail: string } | null>(null);
+
+  async function exportBundle() {
+    setExportError(null);
+    setIsExporting(true);
+    try {
+      await exportDsregcmdBundle();
+    } catch (error) {
+      setExportError({ revision: resultRevision, detail: getSafeErrorMessage(error) });
+    } finally {
+      setIsExporting(false);
+    }
+  }
 
   const fontSize = getLogListMetrics(logListFontSize).fontSize;
   const smallFont = Math.max(9, fontSize - 2);
@@ -365,6 +384,25 @@ export function DsregcmdSidebar() {
           On this page
         </div>
         {NAV_ORDER.map(renderItem)}
+        {hasResult && sourceContext.bundlePath && (
+          <div style={{ padding: "8px 16px", fontSize: smallFont, color: tokens.colorNeutralForeground2 }}>
+            <SidebarActionButton
+              label="Export shareable bundle"
+              disabled={isAnalyzing || isExporting}
+              onClick={() => void exportBundle()}
+            />
+            {exportError?.revision === resultRevision && (
+              <SourceStatusNotice
+                kind="error"
+                message="Could not finish the shareable export."
+                detail={exportError.detail}
+              />
+            )}
+            <div style={{ marginTop: "4px" }}>
+              Export a copy with identity details masked. The original bundle stays unchanged.
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Reason text exists only while an item references it, so it is not
