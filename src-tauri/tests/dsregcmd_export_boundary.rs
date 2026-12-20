@@ -69,6 +69,10 @@ fn the_ipc_analysis_carries_no_planted_identity() {
     }
 }
 
+fn joined_status_with_mdm_urls() -> String {
+    format!("{STATUS_CAPTURE} MdmUrl : https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc\n MdmComplianceUrl : https://portal.manage.microsoft.com/?portalAction=Compliance\n")
+}
+
 #[test]
 fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
     let bundle = tempfile::tempdir().unwrap();
@@ -80,23 +84,32 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
     let root = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\r\n";
     let export = registry.join("enrollments.reg");
     std::fs::write(&export, root).unwrap();
-    let analyze = |artifact: &str| {
-        std::fs::write(tasks.join("enterprise-mgmt-tasks.json"), artifact).unwrap();
+    let read = || {
         tauri::async_runtime::block_on(analyze_dsregcmd(
-            STATUS_CAPTURE.to_owned(),
+            joined_status_with_mdm_urls(),
             Some(bundle.path().to_str().unwrap().to_owned()),
         ))
         .unwrap()
     };
+    let analyze = |artifact: &str| {
+        std::fs::write(tasks.join("enterprise-mgmt-tasks.json"), artifact).unwrap();
+        read()
+    };
     for (artifact, expected) in [
+        (None, None),
         (
-            r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
+            Some(r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#),
             Some(false),
         ),
-        (r#"{"enterpriseMgmtGuids":[]}"#, None),
-        (r#"{"enterpriseMgmtGuids":[],"querySucceeded":false}"#, None),
+        (Some(r#"{"enterpriseMgmtGuids":[]}"#), None),
+        (
+            Some(r#"{"enterpriseMgmtGuids":[],"querySucceeded":false}"#),
+            None,
+        ),
     ] {
-        let result = analyze(artifact);
+        let result = artifact.map_or_else(read, analyze);
+        let artifact = artifact.unwrap_or("absent");
+        assert_eq!(result.derived.mdm_urls_present, Some(true), "{artifact}");
         assert_eq!(result.derived.mdm_enrolled, expected, "{artifact}");
         assert_eq!(
             result.derived.confirmed_enrollment_count,
@@ -319,10 +332,11 @@ fn assert_damaged_enrollment_header_is_unknown(previous: &str, artifact: &str) {
     .unwrap();
     std::fs::write(tasks.join("enterprise-mgmt-tasks.json"), artifact).unwrap();
     let result = tauri::async_runtime::block_on(analyze_dsregcmd(
-        STATUS_CAPTURE.to_owned(),
+        joined_status_with_mdm_urls(),
         Some(bundle.path().to_str().unwrap().to_owned()),
     ))
     .unwrap();
+    assert_eq!(result.derived.mdm_urls_present, Some(true));
     assert_eq!(result.derived.mdm_enrolled, None);
     assert_eq!(result.derived.confirmed_enrollment_count, None);
     assert!(result.enrollment_evidence.is_none());
@@ -351,10 +365,16 @@ fn damaged_enrollment_header_cannot_assign_state_to_the_previous_key() {
 
 #[test]
 fn joined_enrollment_header_cannot_establish_absence() {
-    assert_damaged_enrollment_header_is_unknown(
+    for previous in [
         r#""Note"="ok"["#,
-        r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
-    );
+        r#""Note"="ok""#,
+        r#""EnrollmentState"=dword:00000001"#,
+    ] {
+        assert_damaged_enrollment_header_is_unknown(
+            previous,
+            r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
+        );
+    }
 }
 
 #[test]
@@ -367,10 +387,33 @@ fn joined_enrollment_header_cannot_reassign_child_state() {
 }
 
 #[test]
+fn joined_enrollment_header_after_metadata_cannot_establish_absence() {
+    for opener in ["[", " \t[", ""] {
+        assert_damaged_enrollment_header_is_unknown(
+            &format!(r"[{ENROLLMENTS}\Status]{opener}"),
+            r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
+        );
+    }
+}
+
+#[test]
+fn joined_enrollment_header_after_unassigned_name_cannot_reassign_child_state() {
+    let previous = format!("[{ENROLLMENTS}\\{{11111111-2222-3333-4444-555555555555}}]\r\n");
+    for opener in ["[", ""] {
+        assert_damaged_enrollment_header_is_unknown(
+            &format!(r#"{previous}"UPN"{opener}"#),
+            r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"],"querySucceeded":true}"#,
+        );
+    }
+}
+
+#[test]
 fn joined_enrollment_header_inside_quoted_data_is_literal() {
     let header = format!(r"[{ENROLLMENTS}\{DEVICE_ID}]").replace('\\', r"\\");
-    let body = format!(r#""Note"="ok{header}""#);
+    let body = format!(r#""Note"="ok]{header}""#);
     assert_eq!(enrollment_export(&body).unwrap().enrollment_count, 0);
+    let metadata = format!(r"[{ENROLLMENTS}\Status[Backup]]");
+    assert_eq!(enrollment_export(&metadata).unwrap().enrollment_count, 0);
 }
 
 fn enrollment_export(
