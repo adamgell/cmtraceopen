@@ -27,6 +27,15 @@ fn assert_manifest_update(before: &str, existing: &str, after: &str) {
 }
 
 #[test]
+fn preserves_leading_utf8_bom_and_element_boundaries() {
+  assert_manifest_update(
+    "\u{feff}<manifest><application>",
+    "",
+    "</application></manifest>",
+  );
+}
+
+#[test]
 fn ignores_closing_tags_in_inline_comments() {
   assert_manifest_update(
     "<manifest><application><!-- </application> --><activity/>",
@@ -50,6 +59,37 @@ fn replaces_same_line_marker_pair_without_losing_surrounding_xml() {
   assert_manifest_update(
     "<manifest><application><activity/>",
     &format!("{marker}<service/>{marker}"),
+    "</application></manifest>",
+  );
+}
+
+#[test]
+fn marker_pair_must_share_the_same_parent() {
+  let marker = xml_block_comment("test");
+  for (parent, input) in [
+    (
+      "application",
+      format!("<manifest>{marker}<application>{marker}</application></manifest>"),
+    ),
+    (
+      "manifest",
+      format!("<manifest><application>{marker}</application>{marker}</manifest>"),
+    ),
+    (
+      "application",
+      format!("<manifest><application><activity>{marker}</activity><activity>{marker}</activity></application></manifest>"),
+    ),
+  ] {
+    assert!(insert_into_xml(&input, "test", parent, "<meta-data/>").is_err(), "{input}");
+  }
+}
+
+#[test]
+fn marker_pair_can_enclose_balanced_children() {
+  let marker = xml_block_comment("test");
+  assert_manifest_update(
+    "<manifest><application>",
+    &format!("{marker}<service><intent-filter/></service>{marker}"),
     "</application></manifest>",
   );
 }

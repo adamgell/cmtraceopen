@@ -145,10 +145,18 @@ fn insert_into_xml(
 
   let block_comment = xml_block_comment(block_identifier);
   let newline = if xml.contains("\r\n") { "\r\n" } else { "\n" };
-  let mut reader = Reader::from_str(xml);
   let mut rewritten = String::with_capacity(xml.len());
+  // Reader positions exclude a leading UTF-8 BOM.
+  let xml = if let Some(body) = xml.strip_prefix('\u{feff}') {
+    rewritten.push('\u{feff}');
+    body
+  } else {
+    xml
+  };
+  let mut reader = Reader::from_str(xml);
   let mut copied = 0;
   let mut in_block = false;
+  let mut block_depth = 0usize;
 
   loop {
     let start = reader.buffer_position() as usize;
@@ -157,6 +165,10 @@ fn insert_into_xml(
     match event {
       Event::Comment(_) if xml[start..end] == block_comment => {
         if in_block {
+          anyhow::ensure!(
+            block_depth == 0,
+            "Generated Android manifest markers cross elements: {block_identifier}"
+          );
           copied = end;
           // Remove generated lines without consuming adjacent inline XML.
           let line_start = rewritten.rfind('\n').map_or(0, |i| i + 1);
@@ -169,8 +181,15 @@ fn insert_into_xml(
         }
         in_block = !in_block;
       }
+      Event::Start(_) if in_block => block_depth += 1,
+      Event::End(_) if in_block => {
+        anyhow::ensure!(
+          block_depth > 0,
+          "Unmatched generated Android manifest marker: {block_identifier}"
+        );
+        block_depth -= 1;
+      }
       Event::End(tag) if tag.name().as_ref() == parent_tag => {
-        anyhow::ensure!(!in_block, "Unmatched generated Android manifest marker: {block_identifier}");
         rewritten.push_str(&xml[copied..start]);
         copied = start;
         let line = rewritten.rsplit('\n').next().unwrap();
