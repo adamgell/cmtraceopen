@@ -243,6 +243,9 @@ pub fn load_proxy_evidence(bundle_path: &Path) -> Option<DsregcmdProxyEvidence> 
 pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollmentEvidence> {
     let path = registry_file_path(bundle_path, ENROLLMENTS_FILE)?;
     let content = read_registry_export(&path, true)?;
+    static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^"(?:\\.|[^"\\])*"$"#).expect("valid registry string")
+    });
     let mut continuing_hex = false;
     if !reg_key_headers(&content)
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
@@ -287,6 +290,11 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             }
             let (name, value) = reg_field_or_damaged_name(line);
             if let Some(value) = value {
+                // A lost newline can join the next key header to this value.
+                // Brackets are data only within a complete quoted string.
+                if value.contains('[') && !QUOTED.is_match(value) {
+                    return true;
+                }
                 continuing_hex = value.ends_with('\\')
                     && value
                         .get(..3)
@@ -362,9 +370,6 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 });
             record_vote(&mut fields.state, state);
         } else if name.eq_ignore_ascii_case("UPN") || name.eq_ignore_ascii_case("ProviderID") {
-            static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-                regex::Regex::new(r#"^"(?:\\.|[^"\\])*"$"#).expect("valid registry string")
-            });
             let text = value
                 .filter(|raw| QUOTED.is_match(raw))
                 .and_then(parse_registry_value)
