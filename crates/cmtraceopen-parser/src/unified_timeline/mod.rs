@@ -574,8 +574,7 @@ pub fn has_reused_event_record_numbers<'a>(
 }
 
 struct RecordOccurrence<'a> {
-    original: &'a str,
-    event_id: u32,
+    origin: &'a TimelineOrigin,
     digest: Option<&'a [u8; 32]>,
 }
 
@@ -604,13 +603,10 @@ impl<'a> EventRecordReuse<'a> {
             return;
         }
         let TimelineOrigin::Event {
-            duplicate_of,
-            stable_id,
             source,
             hidden_windows_case,
             machine,
             channel,
-            event_id,
             record_id,
             record_id_text,
             observation_digest,
@@ -647,19 +643,17 @@ impl<'a> EventRecordReuse<'a> {
         ) else {
             return;
         };
-        let original = duplicate_of.as_deref().unwrap_or(stable_id);
         let digest = observation_digest.as_ref();
         let scope = (source, machine, channel);
         let first = if retain {
-            self.by_scope
-                .entry(scope)
-                .or_default()
-                .entry(record)
-                .or_insert(RecordOccurrence {
-                    original,
-                    event_id: *event_id,
-                    digest,
-                })
+            use std::collections::hash_map::Entry;
+            match self.by_scope.entry(scope).or_default().entry(record) {
+                Entry::Vacant(entry) => {
+                    entry.insert(RecordOccurrence { origin, digest });
+                    return;
+                }
+                Entry::Occupied(entry) => entry.into_mut(),
+            }
         } else {
             // Probe retained scopes without growing the index for omitted events.
             let Some(first) = self
@@ -671,9 +665,10 @@ impl<'a> EventRecordReuse<'a> {
             };
             first
         };
-        self.found = first.original != original
-            || first.event_id != *event_id
-            || first.digest.zip(digest).is_some_and(|(a, b)| a != b);
+        self.found = match first.digest.zip(digest) {
+            Some((a, b)) => a != b,
+            None => event_copy_evidence(first.origin) != event_copy_evidence(origin),
+        };
         // A restored row may precede both native observations.
         first.digest = first.digest.or(digest);
     }
@@ -1092,7 +1087,7 @@ fn correlate_observations_inner<'a>(
     quarantine_reused_record_keys: bool,
     mut records: EventRecordReuse<'a>,
     conflicting_ids: &HashSet<&str>,
-    omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
+    omitted_origins: impl IntoIterator<Item = (&'a TimelineOrigin, bool)>,
     prior_gaps: &[&TimelineCoverageGap],
 ) -> (
     Vec<TimelineCorrelationEdge>,
@@ -1148,8 +1143,12 @@ fn correlate_observations_inner<'a>(
             }
         }
     }
-    for origin in omitted_origins {
+    for (origin, is_peer) in omitted_origins {
+        // A replay can carry a reuse warning learned after the retained observation.
         records.observe(origin, false);
+        if !is_peer {
+            continue;
+        }
         let projected = is_transport_projected(origin);
         let observation = observation_from_origin(origin);
         // After replay and copy filtering, even a projected row can conflict
@@ -1168,13 +1167,11 @@ fn correlate_observations_inner<'a>(
         };
         for key in observation.exact_keys {
             let kind = correlation_kind(&key.kind);
+            if kind == TimelineCorrelationKeyKind::ProviderChannelEventRecord {
+                continue;
+            }
             let group_key = (machine.clone(), kind, key.value);
             if let Some((group, members)) = exact_groups.get_key_value(&group_key) {
-                if group.1 == TimelineCorrelationKeyKind::ProviderChannelEventRecord {
-                    // A distinct omitted observation can expose reuse but cannot form a pair.
-                    records.found |= !projected && !members.contains(&observation.origin_id);
-                    continue;
-                }
                 if groups_with_omitted_peers.insert((group, projected)) {
                     for member in members {
                         let reason = origins_with_omitted_peers
@@ -1656,13 +1653,14 @@ pub fn correlate_origins<'a>(
     correlate_origins_with_omissions(origins, std::iter::empty())
 }
 
-/// Prefer an original, then any reuse warning, then the lowest decimal occurrence.
+/// Prefer an original, then native evidence, a reuse warning and the lowest occurrence.
 /// Compare only equivalent observations. Non-event origins have no priority.
 pub fn event_copy_priority(origin: &TimelineOrigin) -> Option<impl Ord + '_> {
     let TimelineOrigin::Event {
         identity_conflicts,
         duplicate_of,
         stable_id,
+        observation_digest,
         ..
     } = origin
     else {
@@ -1670,6 +1668,7 @@ pub fn event_copy_priority(origin: &TimelineOrigin) -> Option<impl Ord + '_> {
     };
     Some((
         duplicate_of.is_none(),
+        observation_digest.is_some(),
         identity_conflicts
             .iter()
             .any(|name| name == REUSED_EVENT_RECORD_ID),
@@ -1681,26 +1680,13 @@ pub fn event_copy_priority(origin: &TimelineOrigin) -> Option<impl Ord + '_> {
 /// Equal keys alone cannot establish that two native events are copies.
 pub fn event_copy_key(origin: &TimelineOrigin) -> Option<impl Eq + std::hash::Hash + '_> {
     let TimelineOrigin::Event {
-        stable_id,
         source,
         hidden_windows_case,
         machine,
-        bundle,
         channel,
-        provider,
-        process_id,
-        activity_id,
-        related_activity_id,
-        session_id,
-        device_id,
-        user_id,
-        process_start_time,
-        identity_conflicts,
-        event_id,
         record_id,
         record_id_text,
-        observation_digest: _,
-        duplicate_of,
+        ..
     } = origin
     else {
         return None;
@@ -1713,16 +1699,38 @@ pub fn event_copy_key(origin: &TimelineOrigin) -> Option<impl Eq + std::hash::Ha
             value.parse::<u64>().map_err(|_| value)
         });
     Some((
+        (source, hidden_windows_case),
+        machine,
+        channel,
+        number,
+        event_copy_evidence(origin)?,
+    ))
+}
+
+// The reuse index has already normalized source, machine, channel and record number.
+fn event_copy_evidence(origin: &TimelineOrigin) -> Option<impl Eq + std::hash::Hash + '_> {
+    let TimelineOrigin::Event {
+        stable_id,
+        duplicate_of,
+        bundle,
+        provider,
+        event_id,
+        process_id,
+        activity_id,
+        related_activity_id,
+        session_id,
+        device_id,
+        user_id,
+        process_start_time,
+        identity_conflicts,
+        ..
+    } = origin
+    else {
+        return None;
+    };
+    Some((
         duplicate_of.as_ref().unwrap_or(stable_id),
-        (
-            (source, hidden_windows_case),
-            machine,
-            bundle,
-            channel,
-            provider,
-            event_id,
-            number,
-        ),
+        (bundle, provider, event_id),
         (
             process_id,
             activity_id,
@@ -1813,13 +1821,13 @@ pub fn correlate_origins_with_prior_gaps<'a>(
         native_digest: Option<&'a [u8; 32]>,
         multiple_digests: bool,
         original: Option<&'a TimelineOrigin>,
+        restored_original: bool,
         restored_copy_slot: Option<usize>,
         copy: bool,
     }
     let mut digests = HashMap::new();
     let mut reused_digests = HashSet::new();
     let mut reused_originals = HashSet::new();
-    let mut public_events = HashSet::new();
     let mut retained = HashMap::<_, Retained>::new();
     let mut selected: Vec<&TimelineOrigin> = Vec::new();
     for origin in origins {
@@ -1859,7 +1867,7 @@ pub fn correlate_origins_with_prior_gaps<'a>(
             } else if is_copy {
                 *group.restored_copy_slot.get_or_insert(selected.len())
             } else {
-                public_events.insert(origin);
+                group.restored_original = true;
                 selected.len()
             };
             if let Some(&current) = selected.get(slot) {
@@ -1894,7 +1902,7 @@ pub fn correlate_origins_with_prior_gaps<'a>(
         group.copy |= is_copy;
         true
     });
-    let omitted_origins = omitted_origins.into_iter().filter(|&origin| {
+    let is_omitted_peer = |origin: &'a TimelineOrigin| {
         let Some((key, digest, is_copy)) = event(origin) else {
             return false;
         };
@@ -1907,8 +1915,11 @@ pub fn correlate_origins_with_prior_gaps<'a>(
         if digest.is_some() && group.native_digest.is_some() {
             return true;
         }
-        !is_copy && !group.copy && !public_events.contains(origin)
-    });
+        !is_copy && !group.copy && (digest.is_some() || !group.restored_original)
+    };
+    let omitted_origins = omitted_origins
+        .into_iter()
+        .map(|origin| (origin, is_omitted_peer(origin)));
     let mut records = EventRecordReuse::retained(origins.iter().copied());
     records.found |= !reused_originals.is_empty();
     let conflicting_ids = conflicting_event_ids(&origins);
@@ -1931,7 +1942,8 @@ pub fn correlate_origins_with_prior_gaps<'a>(
         .collect::<Vec<_>>();
     let projected = origins
         .into_iter()
-        .filter(|origin| is_transport_projected(origin));
+        .filter(|origin| is_transport_projected(origin))
+        .map(|origin| (origin, true));
     correlate_observations_inner(
         &observations,
         true,

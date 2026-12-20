@@ -504,6 +504,19 @@ mod native_observation_identity {
     }
 
     #[test]
+    fn restored_append_detects_reuse_across_event_ids() {
+        let built = build(&[], &[activity_event()]);
+        let mut restored: UnifiedTimeline =
+            serde_json::from_str(&serde_json::to_string(&built).unwrap()).unwrap();
+        let mut other = activity_event();
+        other.event_id = 77;
+        other.activity_id = Some("{second-activity}".into());
+        append(&mut restored, &[], &[other]);
+        assert_eq!(restored.items.len(), 2);
+        assert!(restored.coverage_gaps.contains(&event_record_reuse_gap()));
+    }
+
+    #[test]
     fn restored_record_reuse_survives_native_overlap() {
         use cmtraceopen_parser::unified_timeline::{
             has_reused_event_record_numbers, is_transport_projected,
@@ -744,9 +757,33 @@ mod native_observation_identity {
     }
 
     #[test]
+    fn mixed_copy_selection_preserves_the_restored_omission() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_timeline, TimelineCorrelationConfidence, TimelineOmission,
+        };
+
+        let (mut native, restored) = original_copy_and_peer();
+        append(&mut native, &[], &[activity_event()]);
+        let rows = &mut native.items[1..];
+        rows[0] = restored.items[1].clone();
+        rows[0].omission = Some(TimelineOmission::MissingPeer);
+        for _ in 0..2 {
+            let (edges, gaps) = correlate_timeline(rows, &[]);
+            assert_eq!(edges.len(), 1);
+            let edge = &edges[0];
+            assert_eq!(edge.strength, TimelineCorrelationStrength::Ambiguous);
+            assert_eq!(edge.confidence, TimelineCorrelationConfidence::Unknown);
+            let gap = edge.coverage.gap.as_ref().expect("omitted peer");
+            assert_eq!(gap.source, edge.from_id);
+            assert!(gaps.contains(gap));
+            rows.swap(0, 1);
+        }
+    }
+
+    #[test]
     fn native_copy_order_preserves_reuse_discovered_after_append() {
         use cmtraceopen_parser::unified_timeline::{
-            correlate_origins, has_reused_event_record_numbers,
+            correlate_origins, correlate_origins_with_omissions, has_reused_event_record_numbers,
         };
 
         let (before, restored_before) = original_copy_and_peer();
@@ -781,6 +818,10 @@ mod native_observation_identity {
             assert!(gaps.contains(&event_record_reuse_gap()));
         }
         let original_before_reuse = &before.items[0].origin;
+        assert_eq!(
+            correlate_origins_with_omissions([original_before_reuse, peer], [new_copy]),
+            expected
+        );
         for rows in [
             [original_before_reuse, new_copy, peer],
             [new_copy, original_before_reuse, peer],

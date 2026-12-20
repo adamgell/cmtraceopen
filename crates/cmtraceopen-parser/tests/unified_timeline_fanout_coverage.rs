@@ -266,6 +266,28 @@ fn omitted_reused_id_disproves_a_unique_partner_but_a_replay_does_not() {
 
     use cmtraceopen_parser::unified_timeline::{correlate_origins, event_record_reuse_gap};
 
+    let restored = |fields: [&str; 2]| {
+        let mut origin = a.clone();
+        if let TimelineOrigin::Event {
+            identity_conflicts, ..
+        } = &mut origin
+        {
+            *identity_conflicts = fields.into_iter().map(String::from).collect();
+        }
+        origin
+    };
+    let original = restored(["userId", "deviceId"]);
+    let replay = restored(["deviceId", "userId"]);
+    let expected = correlate_origins([&original, &b]);
+    assert_eq!(expected.0.len(), 1);
+    assert_eq!(expected.0[0].strength, TimelineCorrelationStrength::Exact);
+    let (retained, _) = correlate_origins([&original, &b, &replay]);
+    assert_eq!(retained[0].strength, TimelineCorrelationStrength::Exact);
+    assert_eq!(
+        correlate_origins_with_omissions([&original, &b], [&replay]),
+        expected
+    );
+
     let copy = a.clone();
     let (copies, copy_gaps) = correlate_origins([&a, &b, &copy]);
     assert_eq!(copies.len(), 1);
@@ -384,6 +406,20 @@ fn omitted_restored_copy_with_conflicting_activity_preserves_record_reuse() {
     let expected = (Vec::new(), vec![event_record_reuse_gap()]);
     assert_eq!(correlate_origins([&a, &b]), expected);
     assert_eq!(correlate_origins_with_omissions([&a], [&b]), expected);
+
+    use cmtraceopen_parser::unified_timeline::has_reused_event_record_numbers;
+
+    let mut padded = b;
+    if let TimelineOrigin::Event { record_id_text, .. } = &mut padded {
+        *record_id_text = Some("0007".into());
+    }
+    let detected = has_reused_event_record_numbers([&a, &padded]);
+    let full = correlate_origins([&a, &padded]);
+    let bounded = correlate_origins_with_omissions([&a], [&padded]);
+    assert_eq!(
+        (detected, full, bounded),
+        (true, expected.clone(), expected)
+    );
 }
 
 #[test]

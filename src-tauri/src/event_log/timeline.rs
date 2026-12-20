@@ -545,13 +545,18 @@ fn event_occurrences<'a>(
     for origin in origins.clone() {
         if let TimelineOrigin::Event {
             stable_id,
+            event_id,
             observation_digest,
             ..
         } = origin
         {
-            let (first, reused, _) = by_id
+            let (first, first_event_id, reused, _) = by_id
                 .entry(event_origin_base_id(stable_id))
-                .or_insert((None, false, 0));
+                .or_insert((None, None, false, 0));
+            // JSON drops the digest, but distinct event IDs still prove record reuse.
+            if !is_transport_projected(origin) {
+                *reused |= *first_event_id.get_or_insert(*event_id) != *event_id;
+            }
             if let Some(digest) = observation_digest {
                 *reused |= *first.get_or_insert(digest) != digest;
             }
@@ -570,7 +575,8 @@ fn event_occurrences<'a>(
                 return EventOccurrence::default();
             };
             let base = event_origin_base_id(stable_id);
-            let (first, reused, next) = by_id.get_mut(base).expect("event occurrence was counted");
+            let (first, _, reused, next) =
+                by_id.get_mut(base).expect("event occurrence was counted");
             if position < retained_len {
                 // The row count covers dense suffixes. A selection can leave holes.
                 if let Some(suffix) = stable_id[base.len()..]
