@@ -599,19 +599,13 @@ fn is_escaped_json_boundary(value: &str, start: usize) -> bool {
 }
 
 fn scan_entity_encoded_value(value: &str, start: usize) -> Option<(usize, usize)> {
-    let mut cursor = start;
-    while let Some(relative) = value[cursor..].find("&quot;") {
-        let quote = cursor + relative;
-        let mut slash_count = 0;
-        let mut before = quote;
-        while before > start && value.as_bytes()[before - 1] == b'\\' {
-            slash_count += 1;
-            before -= 1;
+    const QUOTE: &[u8] = b"&quot;";
+    let mut escaped = false;
+    for (offset, window) in value.as_bytes()[start..].windows(QUOTE.len()).enumerate() {
+        if !escaped && window.eq_ignore_ascii_case(QUOTE) {
+            return Some((start + offset, QUOTE.len()));
         }
-        if slash_count == 0 {
-            return Some((quote, "&quot;".len()));
-        }
-        cursor = quote + "&quot;".len();
+        escaped = window[0] == b'\\' && !escaped;
     }
     None
 }
@@ -1415,6 +1409,7 @@ fn project_rendered_fields(
         &upn_patterns().0,
         &upn_patterns().1,
         quoted_provider_field_re(),
+        numeric_provider_field_re(),
         encoded_provider_field_re(),
     ]
     .map(|pattern| {
@@ -1423,7 +1418,7 @@ fn project_rendered_fields(
             .filter_map(|caps| {
                 let whole = caps.get(0).expect("field match");
                 let field = caps.name("property").unwrap_or(whole);
-                if caps.name("key").is_some() {
+                if caps.name("key").is_some() || caps.name("number").is_some() {
                     provider_mask(&caps)?;
                 } else if caps.name("escaped").is_some() || caps.name("entity").is_some() {
                     provider_mask(&caps)?;
@@ -1749,7 +1744,7 @@ fn quoted_provider_field_re() -> &'static Regex {
     FIELD.get_or_init(|| {
         Regex::new(concat!(
             r#"(?P<key>"(?:\\[^\r\n]|[^"\\\r\n])+")\s*:\s*"#,
-            r#"(?P<value>"(?P<body>(?:\\[^\r\n]|[^"\\\r\n])*)")"#,
+            r#"(?P<value>"(?P<body>(?:\\[^\r\n]|[^"\\\r\n])*\\?)"?)"#,
         ))
         .expect("quoted provider field regex")
     })
@@ -1781,6 +1776,43 @@ fn provider_mask(caps: &regex::Captures<'_>) -> Option<ProviderMask> {
             .iter()
             .any(|alias| label.eq_ignore_ascii_case(alias)))
     .then_some(ProviderMask::Sensitive)
+}
+
+fn numeric_provider_field_re() -> &'static Regex {
+    static FIELD: OnceLock<Regex> = OnceLock::new();
+    FIELD.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?i)(?:(?P<key>"(?:\\[^\r\n]|[^"\\\r\n])+")"#,
+            r#"|&quot;(?P<entity>[\w. \t-]+)&quot;|\\"(?P<escaped>[\w. \t-]+)\\")\s*:\s*"#,
+            r"(?P<number>-?[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)",
+        ))
+        .expect("numeric provider field regex")
+    })
+}
+
+fn mask_numeric_provider_fields(source: RedactedText) -> RedactedText {
+    if !source.text.contains(['"', '&']) {
+        return source;
+    }
+    source.replace_all(numeric_provider_field_re(), |source, caps| {
+        let Some(mask) = provider_mask(caps) else {
+            return source.slice(caps.get(0).expect("whole numeric field").range());
+        };
+        let quote = if caps.name("entity").is_some() {
+            "&quot;"
+        } else if caps.name("escaped").is_some() {
+            r#"\""#
+        } else {
+            "\""
+        };
+        source.replace_value(caps, "number", |field| {
+            let token = match mask {
+                ProviderMask::Security { .. } => "restricted".to_owned(),
+                ProviderMask::Sensitive => stable_token("sensitive", &field.text),
+            };
+            RedactedText::generated(&format!("{quote}{token}{quote}"), &field.text)
+        })
+    })
 }
 
 fn mask_quoted_provider_fields(value: RedactedText) -> RedactedText {
@@ -1856,6 +1888,8 @@ pub(crate) fn redact_text_with_field_spans(
 }
 
 fn redact_tracked(source: RedactedText, value: &str) -> RedactedText {
+    // Mask numeric members before an unquoted assignment can consume the next key.
+    let source = mask_numeric_provider_fields(source);
     let masked = redact_secret_and_upn_tokens(source);
     let masked = masked.replace_all(credential_data_field_re(), |source, caps| {
         source.replace_value(caps, "value", |value| {

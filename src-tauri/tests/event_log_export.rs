@@ -431,6 +431,32 @@ fn nested_security_labels_are_masked_in_fields_and_fallback_descriptions() {
 }
 
 #[test]
+fn private_json_values_never_supply_evtx_error_codes() {
+    use cmtraceopen_parser::diagnosis::error_code_search_text;
+    use cmtraceopen_parser::error_db::lookup::contains_code_token;
+
+    for message in [
+        r#"{"Account Name":1722,"ErrorCode":"0x80070005"}"#,
+        r#"{"ErrorCode":"0x80070005","Account Name":"1722 fixture-account"#,
+        r#"{"ErrorCode":"0x80070005","FooPassword":"hunter2 1722"#,
+    ] {
+        let raw = message.to_ascii_lowercase();
+        let search = error_code_search_text(message);
+        let matches =
+            |code: &str| contains_code_token(&raw, code) && contains_code_token(&search, code);
+        let json = export_records(&[record(message)], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        assert!(!matches("1722"), "{search} {json}");
+        assert!(matches("0x80070005"), "{search}");
+        for private in ["1722", "fixture-account", "hunter2"] {
+            assert!(!json.contains(private), "{json}");
+        }
+        assert!(rows[0].message.contains("0x80070005"));
+        assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+    }
+}
+
+#[test]
 fn quoted_provider_json_masks_private_fields_and_keeps_error_on_reexport() {
     let message =
         r#"{"Account Name":"fixture-account","FooPassword":"hunter2","ErrorCode":"0x80070005"}"#;
@@ -479,6 +505,33 @@ fn quoted_provider_json_masks_private_fields_and_keeps_error_on_reexport() {
             }
             assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
         }
+    }
+}
+
+#[test]
+fn entity_quoted_account_does_not_hide_the_next_password_from_redaction() {
+    use cmtraceopen_parser::diagnosis::redact_event_message;
+
+    let message =
+        r#"{"Account Name":"fixture-account\\","Password":"hunter2","ErrorCode":"0x80070005"}"#
+            .replace('"', "&quot;");
+    for message in [
+        message.clone(),
+        message.replace(r"\\&quot;", r"\\\&quot;fixture-tail\\\\&quot;"),
+        message.replace(r"\\&quot;", "&QUOT;"),
+    ] {
+        let projected = redact_event_message(&message);
+        let json = export_records(&[record(&message)], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        for text in [&projected, &rows[0].message, &json] {
+            assert!(
+                !text.contains("fixture-") && !text.contains("hunter2"),
+                "{text}"
+            );
+            assert!(text.contains("&quot;Password&quot;"), "{text}");
+            assert!(text.contains("0x80070005"), "{text}");
+        }
+        assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
     }
 }
 
