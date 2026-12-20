@@ -2110,12 +2110,20 @@ pub fn remote_refusal_code_range(reason: &str) -> Option<std::ops::Range<usize>>
     // Tail startup, enumeration and interrupted reads can wrap the native error.
     let body = reason.strip_suffix(')')?;
     let body = body.strip_suffix(')').unwrap_or(body);
-    let (_, detail) = body.rsplit_once(": access denied (")?;
+    let (detail, allowed): (&str, &[&str]) =
+        if let Some((_, detail)) = body.rsplit_once(": access denied (") {
+            (detail, &["5", "1314"])
+        } else {
+            let (_, detail) = body.rsplit_once(": credentials rejected (")?;
+            (detail, &["86", "1326", "1327", "1385"])
+        };
     let code = match detail.rsplit_once(", error ") {
         Some((_, code)) => code,
         None => detail.strip_prefix("error ")?,
     };
-    matches!(code, "5" | "1314").then(|| body.len() - code.len()..body.len())
+    allowed
+        .contains(&code)
+        .then(|| body.len() - code.len()..body.len())
 }
 
 /// Masks the normalized remote route without interpreting file paths as hosts.

@@ -3,6 +3,52 @@ use cmtraceopen_parser::diagnosis::{
 };
 
 #[test]
+fn remote_credential_codes_survive_numeric_machine_redaction() {
+    use cmtraceopen_parser::diagnosis::{
+        finding_for_coverage, CoverageState, REDACTED_REMOTE_HOST,
+    };
+
+    for code in [86, 1326, 1327, 1385] {
+        let machine = code.to_string();
+        for (context, detail, preserve) in [
+            ("credentials rejected", "Logon failure, error ", true),
+            ("credentials rejected", "error ", true),
+            ("remote source query failed", "error ", false),
+            ("access denied", "error ", false),
+        ] {
+            let reason =
+                format!("cannot open remote session to {machine}: {context} ({detail}{code})");
+            let finding =
+                finding_for_coverage(REDACTED_REMOTE_HOST, CoverageState::AccessDenied, reason);
+            let mut summary = DiagnosisSummary::default();
+            summary.evidence.push(EvidenceRef::Event(EventEvidenceRef {
+                source: format!("Remote: {machine}"),
+                provider: "Provider".into(),
+                event_id: 404,
+                record_id: 1,
+                record_id_text: None,
+                fallback_identity: None,
+                machine: Some(machine.clone()),
+                channel: None,
+                activity_id: None,
+            }));
+            summary.coverage_gaps.push(finding.coverage_gaps[0].clone());
+            summary.findings.push(finding);
+            let published = redacted_display_projection(summary);
+            let text = &published.coverage_gaps[0].detail;
+            assert!(!text.contains(&format!("session to {machine}:")), "{text}");
+            assert_eq!(
+                text.ends_with(&format!("error {code})")),
+                preserve,
+                "{text}"
+            );
+            assert_eq!(&published.findings[0].summary, text);
+            assert_eq!(&published.findings[0].coverage_gaps[0].detail, text);
+        }
+    }
+}
+
+#[test]
 fn machine_redaction_scrubs_raw_lookalikes_but_preserves_generated_tokens() {
     let mut summary = DiagnosisSummary::default();
     // The numeric machine also occurs inside the generated UPN digest.
