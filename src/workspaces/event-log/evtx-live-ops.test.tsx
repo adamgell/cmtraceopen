@@ -2579,7 +2579,7 @@ describe("event-log live operations", () => {
       if (name === "evtx_start_tail") watchId ??= requestId;
       if (requestId !== watchId) return defaultInvoke(name, args);
 
-      const mode = "subscription" as const;
+      const mode = channel === "System" && sibling === "delivered" ? "polling" : "subscription";
       if (name === "evtx_start_tail") {
         if (channel === "Setup") {
           await setupStart.promise;
@@ -2633,10 +2633,19 @@ describe("event-log live operations", () => {
     await nextTask();
     if (sibling === "delivered" || sibling === "late") {
       emit({ payload: {
-        requestId, channel: "System", sequence: sibling === "late" ? 1 : 0, mode: "subscription",
-        records: [{ ...tailRecord(12), channel: "System" }], coverageGaps: [],
+        requestId, channel: "System", sequence: sibling === "late" ? 1 : 0,
+        mode: sibling === "delivered" ? "polling" : "subscription",
+        records: [{ ...tailRecord(12), channel: "System" }],
+        coverageGaps: sibling === "delivered" ? [{
+          source: "System", kind: "tailPollingFallback", reason: "using polling after subscription was unsupported",
+        }] : [],
       } });
       expect(useEvtxStore.getState().tailChannels.has("System")).toBe(true);
+      if (sibling === "delivered") {
+        expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(
+          expect.objectContaining({ source: "System", kind: "tailPollingFallback" }),
+        );
+      }
     } else if (sibling === "started") {
       setupStart.resolve(undefined);
       await starting;
@@ -2665,6 +2674,9 @@ describe("event-log live operations", () => {
     expect.soft(state.tailChannels.size).toBe(0);
     expect(state.tailCoverageGaps.filter((gap) => gap.source === "System" && gap.kind === "tailDiagnosticsCoalesced"))
       .toEqual([tailOmission("System", 9)]);
+    expect(state.tailCoverageGaps).not.toContainEqual(
+      expect.objectContaining({ source: "System", kind: "tailPollingFallback" }),
+    );
     if (sibling === "late") {
       const gaps = () => {
         const current = useEvtxStore.getState();
@@ -3512,7 +3524,7 @@ describe("event-log live operations", () => {
     expect(banner.queryByText(totals[255])).not.toBeInTheDocument();
   });
 
-  it.each(["late", "superseded"])("preserves a local polling sibling refusal on %s delivery", async (order) => {
+  it.each(["late", "mixed", "superseded"])("preserves a local polling sibling refusal on %s delivery", async (order) => {
     const channel = "Application";
     useEvtxStore.setState({ remoteMachine: null, loadedChannels: new Set([channel]) });
     await useEvtxStore.getState().startLiveTail();
@@ -3520,7 +3532,12 @@ describe("event-log live operations", () => {
     const watch = { requestId, channel, mode: "polling" };
     const refusal: EvtxCoverageGap = { source: "Security", kind: "accessDenied", reason: "Read refused" };
     const emit = requiredListener("evtx-tail-batch");
-    const flush = () => emit({ payload: { ...watch, sequence: 0, records: [], coverageGaps: [refusal] } });
+    const failedPath: EvtxCoverageGap = {
+      source: "Setup", kind: "record",
+      reason: "the Event Log service reported a channel query failure (Windows error 15007)",
+    };
+    const expected = order === "mixed" ? [tailOmission(channel, 4), refusal, failedPath] : [refusal];
+    const flush = (coverageGaps = expected) => emit({ payload: { ...watch, sequence: 0, records: [], coverageGaps } });
     const bridge = requiredInvoke();
     invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
       if (name !== "evtx_stop_tail" || args.requestId !== requestId) return bridge(name, args);
@@ -3532,9 +3549,14 @@ describe("event-log live operations", () => {
     } else {
       await useEvtxStore.getState().stopLiveTail();
       expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(missingReceipt(requestId, 0));
+      if (order === "mixed") {
+        flush([{ ...failedPath, source: "archives/Setup" }]);
+        expect(useEvtxStore.getState().tailCoverageGaps).toEqual([missingReceipt(requestId, 0)]);
+      }
       flush();
     }
-    await waitFor(() => expect(useEvtxStore.getState().tailCoverageGaps).toEqual([refusal]));
+    await waitFor(() => expect(useEvtxStore.getState().tailCoverageGaps).toHaveLength(expected.length));
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual(expect.arrayContaining(expected));
     expect(useEvtxStore.getState().coverageDetails).toEqual([]);
   });
 
@@ -3590,6 +3612,22 @@ describe("event-log live operations", () => {
       expect(tailCoverageGaps).toHaveLength(order === "late" ? 1 : 3);
       expect(coverageDetails).toEqual([]);
       expect(records).toEqual([]);
+      if (order === "mixed") {
+        invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+          if (name !== "evtx_query_remote_channels") return bridge(name, args);
+          requiredListener("evtx-record-stream-complete")({
+            payload: { channel: "System", requestId: args.requestId, sequenceCount: 0, totalRecords: 0 },
+          });
+          return { records: [], channels: [], coverageGaps: [] };
+        });
+        await useEvtxStore.getState().queryChannels(["System"]);
+        const loaded = useEvtxStore.getState();
+        expect(loaded.loadedChannels.has(channel)).toBe(true);
+        expect(loaded.loadedChannels.has("System")).toBe(true);
+        expect(loaded.tailCoverageGaps).toContainEqual({ ...failedPath, remoteMachine });
+        expect(loaded.tailCoverageGaps).toContainEqual({ ...owner, remoteMachine });
+        expect(loaded.tailCoverageGaps).toContainEqual({ ...refusal, remoteMachine });
+      }
     },
   );
 

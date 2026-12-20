@@ -311,11 +311,14 @@ function tailCoverageOwner(requestId: string, channel: string): TailCoverageOwne
 
 function isSiblingChannelStatus(gap: EvtxCoverageGap, remoteMachine: string | undefined): boolean {
   if (gap.remoteMachine !== undefined && gap.remoteMachine !== remoteMachine) return false;
-  // A local polling refusal names the failed channel directly, even if that
-  // channel never supplied records. It does not own the reporting watch.
-  if (remoteMachine === undefined) return gap.kind === "accessDenied";
-  return (gap.kind === "accessDenied" || gap.kind === "record") &&
-    gap.source.startsWith(`${remoteMachine}/`);
+  if (gap.kind !== "accessDenied" && gap.kind !== "record") return false;
+  if (remoteMachine !== undefined) return gap.source.startsWith(`${remoteMachine}/`);
+  if (gap.kind === "accessDenied") return true;
+  // A bare local channel can fail before enumeration. A path-like source
+  // must match a known live channel before it can repair a retired receipt.
+  return !/[\\/:]|\.evtx$/i.test(gap.source) || useEvtxStore.getState().channels.some(
+    (channel) => channel.sourceType === "live" && channel.name === gap.source,
+  );
 }
 
 function tagLiveCoverageGaps(
@@ -431,11 +434,8 @@ function carryLoadedTailCoverage(
   const retained = state.tailCoverageGaps.filter((gap) => {
     if (gap.remoteMachine !== (remoteMachine ?? undefined)) return false;
     if (loadedSources.has(gap.source)) return true;
-    if (channels.size === 0 || gap.kind !== "accessDenied") return false;
-    // Polling can report a sibling path without declaring that channel entirely unread.
-    return gap.unreadChannel
-      ? gap.source === liveCoverageSource(remoteMachine, gap.unreadChannel).source
-      : isSiblingChannelStatus(gap, remoteMachine ?? undefined);
+    if (channels.size === 0 || !isSiblingChannelStatus(gap, remoteMachine ?? undefined)) return false;
+    return !gap.unreadChannel || gap.source === liveCoverageSource(remoteMachine, gap.unreadChannel).source;
   });
   // A failed Stop still owns its warning until that specific watch recovers.
   const pendingStops = new Set(tailStopGapOwners.values());
@@ -2470,7 +2470,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       tailCoverageGaps: completedStops.reduce(
         mergeTailStopCoverage,
         reconcileTailStopFailures(current.tailCoverageGaps, latestStops),
-      ),
+      ).filter((gap) => remainingChannels.size > 0 || gap.kind !== "tailPollingFallback"),
     }));
   },
 
