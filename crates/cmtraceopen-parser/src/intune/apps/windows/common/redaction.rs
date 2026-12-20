@@ -1458,7 +1458,12 @@ fn project_rendered_fields(
         // even when both values end at the same offset.
         let mut overlapping = false;
         while let Some((other, next)) = fields.next_if(|(_, next)| next.start < span.end) {
-            if kind == 1 && other == 2 && next.start == span.start {
+            // The MSI rule accepts commas in unquoted command arguments. A numeric
+            // provider member already has a boundary before the next JSON field.
+            if other == 2
+                && ((kind == 1 && next.start == span.start)
+                    || (kind == 6 && text[span.end..].starts_with([',', '}', ']'])))
+            {
                 continue;
             }
             overlapping |= other == 0 || next.end > span.end;
@@ -1784,7 +1789,8 @@ fn numeric_provider_field_re() -> &'static Regex {
         Regex::new(concat!(
             r#"(?i)(?:(?P<key>"(?:\\[^\r\n]|[^"\\\r\n])+")"#,
             r#"|&quot;(?P<entity>[\w. \t-]+)&quot;|\\"(?P<escaped>[\w. \t-]+)\\")\s*:\s*"#,
-            r"(?P<number>-?[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)",
+            // A digit prefix can begin an opaque credential. Mask through the field boundary.
+            r"(?P<number>-?[0-9][^\s,;}\]<>]*)",
         ))
         .expect("numeric provider field regex")
     })

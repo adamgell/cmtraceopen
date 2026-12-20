@@ -431,6 +431,49 @@ fn nested_security_labels_are_masked_in_fields_and_fallback_descriptions() {
 }
 
 #[test]
+fn numeric_password_prefix_never_exposes_the_remaining_value() {
+    use cmtraceopen_parser::diagnosis::redact_event_message;
+
+    for (message, private) in [
+        (
+            r#""Password": 123fixture-tail ErrorCode=0x80070005"#,
+            "fixture-tail",
+        ),
+        (r#""Password": 123e+ ErrorCode=0x80070005"#, "e+"),
+        (
+            r#""Password": 0xDEADBEEF ErrorCode=0x80070005"#,
+            "xDEADBEEF",
+        ),
+        (r#"{"Password":-1.722e+3,"ErrorCode":"0x80070005"}"#, "e+3"),
+    ] {
+        let projected = redact_event_message(message);
+        let json = export_records(&[record(message)], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        for text in [&projected, &rows[0].message] {
+            assert!(!text.contains(private), "{message} -> {text}");
+            assert!(text.contains("0x80070005"), "{message} -> {text}");
+        }
+        assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+    }
+}
+
+#[test]
+fn split_numeric_xml_password_keeps_the_adjacent_error_code() {
+    use cmtraceopen_parser::diagnosis::redact_event_message;
+
+    let xml = r#"<Event><Message><![CDATA[{"Password":17]]><![CDATA[22,"ErrorCode":"0x80070005"}]]></Message></Event>"#;
+    let mut event = record("");
+    event.raw_xml = xml.into();
+    let projected = redact_event_message(xml);
+    let exported = export_records(&[event], ExportFormat::RawXml).unwrap();
+    for text in [projected, exported] {
+        let visible = text.replace("<![CDATA[", "").replace("]]>", "");
+        assert!(!visible.contains("1722"), "{text}");
+        assert!(visible.contains("0x80070005"), "{text}");
+    }
+}
+
+#[test]
 fn private_json_values_never_supply_evtx_error_codes() {
     use cmtraceopen_parser::diagnosis::error_code_search_text;
     use cmtraceopen_parser::error_db::lookup::contains_code_token;
