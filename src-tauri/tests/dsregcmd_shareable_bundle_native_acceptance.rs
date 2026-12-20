@@ -72,8 +72,9 @@ mod joininfo_controls {
         let root = bundle.path();
         fs::write(root.join("manifest.json"), "{}").expect("manifest");
         fs::write(root.join("dsregcmd-status.txt"), "AzureAdJoined : NO\n").expect("status");
-        fs::create_dir_all(root.join("evidence/registry")).expect("registry folder");
-        fs::write(root.join(relative_path), bytes).expect("registry export");
+        let artifact = root.join(relative_path);
+        fs::create_dir_all(artifact.parent().expect("artifact parent")).expect("artifact folder");
+        fs::write(artifact, bytes).expect("synthetic artifact");
         let result = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
             root.to_string_lossy().into_owned(),
             destination.path().to_string_lossy().into_owned(),
@@ -89,6 +90,92 @@ mod joininfo_controls {
             fs::read_to_string(Path::new(&exported.bundle_path).join(relative_path))
                 .expect("registry evidence"),
         )
+    }
+
+    #[test]
+    fn both_status_files_protect_unlabelled_tenant_ids_in_notes() {
+        const PRIMARY: &str = "evidence/command-output/dsregcmd-status.txt";
+        const NOTES: &str = "evidence/notes.txt";
+        const UNRELATED: &str = "4a1f7c2e-9b3d-4e5f-8a6b-1c2d3e4f5a6b";
+        for fallback in ["dsregcmd-status.txt", "DSREGCMD-STATUS.TXT"] {
+            let bundle = tempfile::tempdir().unwrap();
+            let destination = tempfile::tempdir().unwrap();
+            let root = bundle.path();
+            fs::create_dir_all(root.join("evidence/command-output")).unwrap();
+            fs::write(root.join("manifest.json"), "{}").unwrap();
+            let raw = [
+                (PRIMARY, format!("AzureAdJoined : YES\nTenantId : {GUID}\n")),
+                (
+                    fallback,
+                    format!("AzureAdJoined : YES\nTenantId : {OTHER}\n"),
+                ),
+                (NOTES, format!("{GUID} {OTHER} {UNRELATED}\n")),
+            ];
+            for (path, text) in &raw {
+                fs::write(root.join(path), text).unwrap();
+            }
+            let exported = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
+                root.to_string_lossy().into_owned(),
+                destination.path().to_string_lossy().into_owned(),
+            ))
+            .expect("export both status files");
+            let published = Path::new(&exported.bundle_path);
+            for (path, original) in &raw {
+                assert_eq!(fs::read(root.join(path)).unwrap(), original.as_bytes());
+                let text = fs::read_to_string(published.join(path)).unwrap();
+                assert!(!text.to_ascii_uppercase().contains(GUID), "{path}");
+                assert!(!text.to_ascii_lowercase().contains(OTHER), "{path}");
+                if *path == NOTES {
+                    assert_eq!(text.matches("[tenant:").count(), 2, "{fallback}");
+                    assert!(text.contains(UNRELATED));
+                } else {
+                    assert!(text.contains("AzureAdJoined : YES"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_identity_bearing_artifact_paths_before_publication() {
+        let registry = format!("Windows Registry Editor Version 5.00\n\n[{ROOT}\\{GUID}]\n");
+        let ordinary = format!("evidence/registry/{OTHER}.reg");
+        let projected =
+            project_registry(&ordinary, registry.as_bytes()).expect("unrelated filename");
+        assert!(!projected.to_ascii_uppercase().contains(GUID));
+        assert_eq!(
+            project_registry("evidence/review/notes.txt", b"ok").as_deref(),
+            Some("ok")
+        );
+        let filename = format!("evidence/registry/{}.reg", GUID.to_ascii_lowercase());
+        let refused = [
+            project_registry("evidence/alice@example.test/notes.txt", b"ok").is_none(),
+            project_registry(&filename, registry.as_bytes()).is_none(),
+        ];
+        assert_eq!(
+            refused,
+            [true, true],
+            "directory UPN and registry-only GUID filename"
+        );
+    }
+
+    #[test]
+    fn refuses_identity_bearing_json_keys_before_publication() {
+        let path = "evidence/review/notes.json";
+        let ordinary = r#"{"items":[{"name":"ok"}]}"#;
+        assert_eq!(
+            project_registry(path, ordinary.as_bytes()).as_deref(),
+            Some(ordinary)
+        );
+        let refused = [
+            r#"{"alice@example.test":"ok"}"#,
+            r#"{"items":[{"alice\u0040example.test":"ok"}]}"#,
+        ]
+        .map(|json| project_registry(path, json.as_bytes()).is_none());
+        assert_eq!(
+            refused,
+            [true, true],
+            "top-level and nested decoded UPN keys"
+        );
     }
 
     #[test]

@@ -704,14 +704,10 @@ pub fn redacted_bundle_artifacts(
     artifacts
         .into_iter()
         .map(|artifact| {
+            projection.check_export_name(&artifact.relative_path)?;
             let text = if is_json_artifact(&artifact.relative_path) {
                 project_json_artifact(&projection, &artifact.relative_path, &artifact.text)?
-            } else if artifact
-                .relative_path
-                .rsplit(['/', '\\'])
-                .next()
-                .is_some_and(|name| name.eq_ignore_ascii_case("dsregcmd-status.txt"))
-            {
+            } else if is_status_artifact(&artifact.relative_path) {
                 artifact
                     .text
                     .split_inclusive('\n')
@@ -755,6 +751,13 @@ fn project_artifact_text(projection: &Projection, text: &str) -> String {
         .collect()
 }
 
+fn is_status_artifact(relative_path: &str) -> bool {
+    relative_path
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("dsregcmd-status.txt"))
+}
+
 /// Whether an artifact's path identifies it as JSON, which is what decides how
 /// its text is projected.
 ///
@@ -777,8 +780,8 @@ fn is_json_artifact(relative_path: &str) -> bool {
 /// preceded by a tab, which the same matcher already treats as a boundary — the
 /// same way it treats the account form in non-JSON text.
 ///
-/// Numbers, booleans, nulls and object keys are left exactly as they are: they
-/// carry no identity text, and a key is schema rather than capture content.
+/// Object keys must survive unchanged to preserve the schema. Refuse an
+/// identity-bearing key before publication, including inside nested arrays.
 ///
 /// The re-serialized form is compact rather than a replica of the input's
 /// whitespace, and object members come out in the map's own order rather than
@@ -798,7 +801,7 @@ fn project_json_artifact(
         )
     })?;
 
-    project_json_value(projection, &mut value);
+    project_json_value(projection, &mut value)?;
 
     serde_json::to_string(&value).map_err(|error| {
         format!(
@@ -807,25 +810,37 @@ fn project_json_artifact(
     })
 }
 
-/// Apply the projection to every string value in a JSON tree, recursively.
-fn project_json_value(projection: &Projection, value: &mut serde_json::Value) {
+/// Project decoded values and verify names before serializing the JSON tree.
+fn project_json_value(
+    projection: &Projection,
+    value: &mut serde_json::Value,
+) -> Result<(), String> {
     match value {
         serde_json::Value::String(text) => *text = projection.text(text),
         serde_json::Value::Array(items) => {
-            for item in items.iter_mut() {
-                project_json_value(projection, item);
+            for item in items {
+                project_json_value(projection, item)?;
             }
         }
         serde_json::Value::Object(members) => {
-            for member in members.values_mut() {
-                project_json_value(projection, member);
+            for (key, member) in members {
+                projection.check_export_name(key)?;
+                project_json_value(projection, member)?;
             }
         }
         serde_json::Value::Number(_) | serde_json::Value::Bool(_) | serde_json::Value::Null => {}
     }
+    Ok(())
 }
 
 impl Projection {
+    fn check_export_name(&self, name: &str) -> Result<(), String> {
+        if self.text(name) != name {
+            return Err("Cannot export a bundle with a sensitive artifact path or JSON key".into());
+        }
+        Ok(())
+    }
+
     fn facts(&self, facts: &DsregcmdFacts) -> DsregcmdFacts {
         DsregcmdFacts {
             join_state: DsregcmdJoinState {
@@ -1295,6 +1310,12 @@ fn bundle_projection(
     .map_err(|_| "Cannot export bundle: dsregcmd capture classification failed".to_string())?;
     let mut literals = collect_identity_literals(&result);
     literals.collect_status_identities(capture_text);
+    // A second status file can identify unlabelled values in other artifacts.
+    for artifact in artifacts {
+        if is_status_artifact(&artifact.relative_path) && artifact.text != capture_text {
+            literals.collect_status_identities(&artifact.text);
+        }
+    }
     for artifact in artifacts {
         if artifact
             .relative_path
