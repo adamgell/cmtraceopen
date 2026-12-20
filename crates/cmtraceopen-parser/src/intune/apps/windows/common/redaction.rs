@@ -1802,6 +1802,21 @@ fn numeric_provider_field_re() -> &'static Regex {
     })
 }
 
+fn scan_escaped_json_key(value: &str, start: usize) -> Option<(usize, usize)> {
+    // Two JSON layers encode each literal backslash as four backslashes.
+    // A closing quote adds one and an interior quote adds three.
+    let mut slashes = 0usize;
+    for (offset, byte) in value.bytes().enumerate().skip(start) {
+        match byte {
+            b'\\' => slashes += 1,
+            b'"' if slashes % 4 == 1 => return Some((offset - 1, 2)),
+            b'"' if slashes % 4 != 3 => return None,
+            _ => slashes = 0,
+        }
+    }
+    None
+}
+
 fn numeric_provider_mask(text: &str, caps: &regex::Captures<'_>) -> Option<ProviderMask> {
     let field = caps.get(0)?;
     let before = text[..field.start()].trim_end();
@@ -1819,7 +1834,7 @@ fn numeric_provider_mask(text: &str, caps: &regex::Captures<'_>) -> Option<Provi
             key.byte_offset()
         } else {
             let (end, delimiter) = if next.starts_with(r#"\""#) {
-                scan_escaped_json_value(next, r#"\""#.len())?
+                scan_escaped_json_key(next, r#"\""#.len())?
             } else if next.get(.."&quot;".len())?.eq_ignore_ascii_case("&quot;") {
                 scan_entity_encoded_value(next, "&quot;".len())?
             } else {

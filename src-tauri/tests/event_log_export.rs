@@ -515,7 +515,17 @@ fn private_json_values_never_supply_evtx_error_codes() {
         r#"{"ErrorCode":"0x80070005","Account Name":"1722 fixture-account"#.to_owned(),
         r#"{"ErrorCode":"0x80070005","FooPassword":"hunter2 1722"#.to_owned(),
     ];
-    for key in ["@timestamp", "", "Event\"ID"] {
+    for key in [
+        "@timestamp",
+        "",
+        "Event\"ID",
+        "C:\\",
+        "end\\\\",
+        "Event\":ID",
+        "Event\\\":ID",
+        "Event\"},tail",
+        "line\n\t\r\u{0008}\u{000c}\u{0001}",
+    ] {
         let key = serde_json::to_string(key).unwrap();
         let raw = format!(r#"{{"Account Name":1722,{key}:326,"ErrorCode":"0x80070005"}}"#);
         let escaped = serde_json::to_string(&raw).unwrap();
