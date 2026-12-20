@@ -1407,16 +1407,20 @@ fn blank_rendered_identity_fields<'a>(
         if index < start {
             continue;
         }
-        // Credential repeats can follow a space or comma. Ordinary identity
-        // labels still require a field boundary.
-        let credential_boundary = |ch| horizontal(ch) || ch == ',';
+        // Credential repeats can also appear as quoted JSON members. Ordinary
+        // identity labels still require a field boundary.
+        let credential_boundary = |ch| horizontal(ch) || matches!(ch, ',' | '{' | '}');
         let prefix = message[start..index].trim_end_matches(horizontal);
         let label = prefix
             .rsplit(credential_boundary)
             .next()
             .unwrap_or_default();
+        let key = match label.as_bytes() {
+            [b'"', .., b'"'] | [b'\'', .., b'\''] => &label[1..label.len() - 1],
+            _ => label,
+        };
         let (from, values, credential) =
-            if let Some(values) = credentials.get(&label.to_ascii_lowercase()) {
+            if let Some(values) = credentials.get(&key.to_ascii_lowercase()) {
                 (start + prefix.len() - label.len(), values, true)
             } else if let Some(values) = identities.get(prefix.trim()).filter(|_| initial) {
                 (start, values, false)
@@ -2095,7 +2099,7 @@ enum XmlMask {
     CdataOnly,
 }
 
-fn mask_sensitive_xml(value: &str) -> String {
+pub(crate) fn mask_sensitive_xml(value: &str) -> String {
     mask_xml_layer(
         value,
         None,

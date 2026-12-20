@@ -593,6 +593,33 @@ fn xml_security_identity_masks_nested_attributes() {
 }
 
 #[test]
+fn nested_xml_identity_masks_survive_json_reexport() {
+    let mut event = record("MDM enrollment event received");
+    event.raw_xml = concat!(
+        "<Event><EventData><Password>",
+        r#"<Data Key="Workstation Name" Value="fixture-key"/>"#,
+        r#"<Data Id="Source Network Address" Value="fixture-id"/>"#,
+        r#"</Password><Data Name="ErrorCode">0x80070005</Data>"#,
+        "</EventData></Event>",
+    )
+    .into();
+    let json = export_records(&[event], ExportFormat::Json).unwrap();
+    let first: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+    let xml = &first[0].raw_xml;
+    assert!(
+        !xml.contains("fixture-key") && !xml.contains("fixture-id"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(r#"<Data Name="ErrorCode">0x80070005</Data>"#),
+        "{xml}"
+    );
+    let json = export_records(&first, ExportFormat::Json).unwrap();
+    let second: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+    assert_eq!(first[0].raw_xml, second[0].raw_xml);
+}
+
+#[test]
 fn cdata_credentials_stay_private_in_all_xml_exports() {
     let error = r#"<Data Name="ErrorCode">0x80070005</Data>"#;
     let mut leaks = Vec::new();

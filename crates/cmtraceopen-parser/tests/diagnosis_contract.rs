@@ -2516,6 +2516,16 @@ fn diagnosis_masks_rendered_compound_credential_repeats() {
         ("FooPassword:'0xDEADBEEF' FooPwd='pwdsecret' ErrorCode=0x80070005", ""),
         (r#"FooPassword="0xDEADBEEF" FooPwd:"pwdsecret" ErrorCode=0x80070005"#, ""),
         ("FooPassword:0xDEADBEEF,FooPwd:pwdsecret,ErrorCode=0x80070005", ""),
+        (r#"{"FooPassword":"0xDEADBEEF","ErrorCode":"0x80070005"}"#, ""),
+        (r#"  { "ErrorCode" : "0x80070005", "FooPwd" : "pwdsecret","FooPassword" : "0xDEADBEEF"}"#, ""),
+        (
+            "Enrollment failed",
+            r#"<Event><Message>{"FooPassword":"0xDEADBEEF","FooPwd":"pwdsecret","ErrorCode":"0x80070005"}</Message></Event>"#,
+        ),
+        (
+            "Enrollment failed",
+            r#"<Event><Message>"ErrorCode":"0x80070005","FooPassword":"0xDEADBEEF"</Message></Event>"#,
+        ),
         (
             "Enrollment failed",
             r#"<Event><Message>FooPassword:'0xDEADBEEF',FooPwd="pwdsecret",ErrorCode=0x80070005</Message></Event>"#,

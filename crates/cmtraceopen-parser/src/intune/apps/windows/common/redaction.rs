@@ -1586,12 +1586,16 @@ pub(crate) fn redact_xml_text(
     value: &str,
     blank_repeats: Option<&CredentialMask<'_>>,
 ) -> RedactedText {
+    redact_preprocessed(xml_security_fields(value, blank_repeats))
+}
+
+fn xml_security_fields(value: &str, blank_repeats: Option<&CredentialMask<'_>>) -> RedactedText {
     let Some(projected) = project_xml_fields_tracked(value, blank_repeats) else {
         return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
     };
     let mut masked = RedactedText::default();
     append_xml_security_fields(&mut masked, &projected);
-    redact_preprocessed(masked)
+    masked
 }
 
 fn append_xml_security_fields(masked: &mut RedactedText, value: &RedactedText) {
@@ -1737,29 +1741,39 @@ fn redact_preprocessed(source: RedactedText) -> RedactedText {
     redact_tracked(source, &original)
 }
 
-pub(crate) fn redact_text_with_spans(value: &str) -> RedactedText {
-    redact_text_with_field_spans(value, std::iter::empty())
+fn redact_text_with_spans(value: &str) -> RedactedText {
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
+    }
+    redact_tracked(RedactedText::source(value), value)
 }
 
-/// Apply the shared grammar with preclassified field replacements. Ranges are
-/// ordered and disjoint byte spans in the original input.
+/// Classify ordered, disjoint field ranges after XML and rendered labels have
+/// been masked. Their replacements can change every subsequent byte offset.
 pub(crate) fn redact_text_with_field_spans(
     value: &str,
-    replacements: impl Iterator<Item = (std::ops::Range<usize>, String)>,
+    classify: impl FnOnce(&str) -> Vec<(std::ops::Range<usize>, String)>,
 ) -> RedactedText {
     if value.len() > MAX_REDACTION_TEXT_BYTES {
         return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
     }
-
+    let prepared = if value.contains('<') {
+        xml_security_fields(&crate::diagnosis::mask_sensitive_xml(value), None)
+    } else {
+        redact_security_event_fields(RedactedText::source(value))
+    };
+    if prepared.text.len() > MAX_REDACTION_TEXT_BYTES {
+        return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
+    }
     let mut source = RedactedText::default();
     let mut cursor = 0;
-    for (range, token) in replacements {
-        source.text.push_str(&value[cursor..range.start]);
-        source.push_generated(&token, &value[range.clone()]);
+    for (range, token) in classify(&prepared.text) {
+        source.copy_from(&prepared, cursor..range.start);
+        source.push_generated(&token, &prepared.text[range.clone()]);
         cursor = range.end;
     }
-    source.text.push_str(&value[cursor..]);
-    redact_tracked(source, value)
+    source.copy_from(&prepared, cursor..prepared.text.len());
+    redact_tracked(source, &prepared.text)
 }
 
 fn redact_tracked(source: RedactedText, value: &str) -> RedactedText {

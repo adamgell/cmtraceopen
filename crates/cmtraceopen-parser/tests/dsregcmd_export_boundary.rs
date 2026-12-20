@@ -214,6 +214,46 @@ fn directory_sync_cites_the_field_containing_the_complete_phrase() {
 }
 
 #[test]
+fn directory_sync_export_masks_password_in_description_and_citation() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Error Description : Directory sync pending <Password>fixture-private</Password> HRESULT=0x80070005 on {COMPUTER_NAME}\n"
+    );
+    let evidence = DsregcmdBundleEvidence {
+        event_log_analysis: Some(attached_events("PRT acquisition failed".into())),
+        ..Default::default()
+    };
+    let result = analyze_text_with_evidence(&capture, evidence, Timestamp::UNIX_EPOCH).unwrap();
+    let published = serde_json::to_value(result).unwrap();
+    let host = redact_field_value("host", &COMPUTER_NAME.to_ascii_lowercase());
+    assert_eq!(
+        published["eventLogAnalysis"]["entries"][0]["computer"],
+        host
+    );
+    let description = published["facts"]["registration"]["serverErrorDescription"]
+        .as_str()
+        .expect("exported server description");
+    assert!(description.starts_with("Directory sync pending"));
+    assert!(description.ends_with(&format!("HRESULT=0x80070005 on {host}")));
+    let diagnostic = published["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "entra-sync-pending")
+        .expect("the visible phrase diagnoses pending synchronization");
+    let citation = format!("Server Error Description: {description}");
+    assert!(diagnostic["evidence"]
+        .as_array()
+        .unwrap()
+        .contains(&Value::String(citation)));
+    let json = published.to_string();
+    assert!(!json.contains(COMPUTER_NAME));
+    assert!(
+        !json.contains("fixture-private"),
+        "server description or citation leaked the password"
+    );
+}
+
+#[test]
 fn tenant_lookup_does_not_join_words_across_server_fields() {
     let capture = format!(
         "{SID_CAPTURE} Server Message : tenant uuid\n Server Error Description : not found\n"
@@ -369,6 +409,32 @@ fn the_raw_capture_text_projects_the_same_identifiers() {
         projected.contains("AADSTS50126"),
         "over-masking: the error code was lost from the status text"
     );
+}
+
+#[test]
+fn status_text_masks_server_description_password() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Error Description : Directory sync pending <Password>fixture-private</Password> HRESULT=0x80070005 on {DEVICE_ID}\r\n"
+    );
+    let status = redacted_status_text(&capture);
+    assert!(status.contains("Server Error Description : Directory sync pending"));
+    assert!(status.contains("HRESULT=0x80070005 on "));
+    assert!(!status.contains(DEVICE_ID));
+    assert!(
+        !status.contains("fixture-private"),
+        "status leaked password"
+    );
+}
+
+#[test]
+fn status_text_masks_server_message_account_name() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Message : A retry\r\nAccount Name: fixture-private\r\nErrorCode=0x801c03f2\r\n"
+    );
+    let status = redacted_status_text(&capture);
+    assert!(status.contains("Server Message : A retry\r\nAccount Name:"));
+    assert!(status.ends_with("\r\nErrorCode=0x801c03f2\r\n"));
+    assert!(!status.contains("fixture-private"), "status leaked account");
 }
 
 /// Text the parser cannot read still gets the shared grammar, so a pasted

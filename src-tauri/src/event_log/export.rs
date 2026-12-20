@@ -864,9 +864,10 @@ fn redact_xml_tag(
         let attr_local_name = xml_local_name(attr_name);
         let value = &tag[opening + 1..end];
         let label = if attr_local_name.eq_ignore_ascii_case("value") {
-            context_sensitive_label
-                .or(own_label.filter(|label| !label.eq_ignore_ascii_case("XmlData")))
+            own_label
+                .filter(|label| !label.eq_ignore_ascii_case("XmlData"))
                 .or(inherited_label)
+                .or(context_sensitive_label)
                 .or(context_label)
                 .or(own_label)
                 .unwrap_or(attr_local_name)
@@ -1051,8 +1052,8 @@ fn redact_raw_xml(xml: &str) -> String {
             output.push_str(&redact_xml_tag(tag, inherited, own, field.as_deref()));
             if !tag.trim_end().ends_with("/>") {
                 let sensitive = own
-                    .or_else(|| field.as_deref().and_then(named_xml_redaction_label))
-                    .or(inherited);
+                    .or(inherited)
+                    .or_else(|| field.as_deref().and_then(named_xml_redaction_label));
                 stack.push(XmlScope {
                     data_label: field.filter(|_| name.eq_ignore_ascii_case("Data")),
                     sensitive,
