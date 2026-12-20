@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- The webview now restricts production scripts to local assets and allows Tauri IPC for native commands (#681). The splash screen uses a linked stylesheet so the app can apply its layout and Fluent theme at runtime. Development builds use a separate policy for Vite.
 - Secure Boot elevation passes file paths as literal arguments and preserves PowerShell output and exit codes, including when a path contains spaces, apostrophes or brackets (#682).
 
 ### Changed
