@@ -2122,6 +2122,33 @@ describe("remote event sources", () => {
     },
   );
 
+  it.each([
+    { kind: "accessDenied", reason: "EvtOpenChannelEnum: Accès refusé (5)" },
+    { kind: "accessDenied", reason: "Zugriff verweigert (1314)" },
+    { kind: "record", reason: "access denied" },
+  ] as const)("uses typed remote enumeration coverage for $reason", async ({ kind, reason }) => {
+    const machine = "2001:db8::1";
+    invoke.mockRejectedValueOnce({ kind, reason });
+    await useEvtxStore.getState().enumerateRemoteChannels(machine);
+
+    const state = useEvtxStore.getState();
+    const expected = { source: machine, remoteMachine: machine, kind, reason };
+    expect(state.loadError).toContain(reason);
+    expect(state.coverageGaps).toEqual([`${machine}: ${reason}`]);
+    expect(state.coverageDetails).toEqual([expected]);
+    expect(mergeDiagnosisCoverageGaps(
+      state.coverageDetails, [], state.coverageGaps, state.tailCoverageGaps,
+    )).toEqual([expected]);
+  });
+
+  it("never infers remote enumeration refusal from an untyped exception", async () => {
+    invoke.mockRejectedValueOnce(new Error("access denied"));
+    await useEvtxStore.getState().enumerateRemoteChannels("lab-host");
+    expect(useEvtxStore.getState().coverageDetails).toEqual([{
+      source: "lab-host", remoteMachine: "lab-host", kind: "record", reason: "access denied",
+    }]);
+  });
+
   it("clears local data before a failed remote source switch", async () => {
     useEvtxStore.setState({
       sourceMode: "live",
@@ -2129,7 +2156,7 @@ describe("remote event sources", () => {
       channels: [{ name: "Application", eventCount: 3, sourceType: "live" }],
       records: [{ ...streamedRecord("Application"), id: 0 }],
     });
-    invoke.mockRejectedValueOnce(new Error("access denied"));
+    invoke.mockRejectedValueOnce({ kind: "accessDenied", reason: "remote source access denied (access denied)" });
 
     await useEvtxStore.getState().enumerateRemoteChannels("lab-host");
 
@@ -2145,7 +2172,7 @@ describe("remote event sources", () => {
   it("qualifies remote enumeration denial once without inventing a channel", async () => {
     const machine = "LAB-REDACTION-Q7";
     const reason = `remote source access denied (${machine}, error 5)`;
-    invoke.mockRejectedValueOnce(new Error(`${machine}: ${reason}`));
+    invoke.mockRejectedValueOnce({ kind: "accessDenied", reason });
 
     await useEvtxStore.getState().enumerateRemoteChannels(machine);
 
@@ -2158,9 +2185,7 @@ describe("remote event sources", () => {
   });
 
   it("records remote enumeration denial or unavailability as coverage", async () => {
-    invoke.mockRejectedValueOnce(
-      new Error("lab-host: remote source unavailable (error 53)")
-    );
+    invoke.mockRejectedValueOnce({ kind: "record", reason: "remote source unavailable (error 53)" });
 
     await useEvtxStore.getState().enumerateRemoteChannels("lab-host");
 

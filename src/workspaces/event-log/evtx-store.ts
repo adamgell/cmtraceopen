@@ -1742,24 +1742,22 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         if (!isCurrentRequest(requestId)) return;
         if (activeLiveQueryRequestId !== requestId && get().loadGeneration !== generation) return;
         activeLiveQueryRequestId = null;
-        const message = error instanceof Error ? error.message : String(error);
-        const remoteMachine = get().remoteMachine;
-        const remoteGaps: EvtxCoverageGap[] = [];
-        if (remoteMachine) {
-          const prefix = `${remoteMachine}:`;
-          const qualified = message.startsWith(prefix);
-          const detail = qualified ? message.slice(prefix.length).trimStart() : message;
-          const denied = /^(?:[^:]+: )?(?:(?:remote source )?access denied|credentials rejected)(?: \(|$)/.test(detail);
-          const category = denied ? "remote source access denied"
-            : detail.includes("unavailable") ? "remote source unavailable"
-            : "remote source query failed";
-          remoteGaps.push({
-            source: remoteMachine,
-            remoteMachine,
-            kind: denied ? "accessDenied" : "record",
-            reason: qualified ? detail : `${category} (${detail})`,
-          });
+        let kind: EvtxCoverageGap["kind"] = "record";
+        let message: string;
+        if (
+          remoteMachine &&
+          typeof error === "object" && error !== null &&
+          "kind" in error && (error.kind === "accessDenied" || error.kind === "record") &&
+          "reason" in error && typeof error.reason === "string"
+        ) {
+          kind = error.kind;
+          message = error.reason;
+        } else {
+          message = error instanceof Error ? error.message : String(error);
         }
+        const remoteGaps: EvtxCoverageGap[] = remoteMachine
+          ? [{ source: remoteMachine, remoteMachine, kind, reason: message }]
+          : [];
         set((state) => ({
           isLoading: false,
           loadError: state.loadError ?? message,

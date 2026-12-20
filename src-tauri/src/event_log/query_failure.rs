@@ -49,7 +49,35 @@ pub struct ChannelQueryError {
     pub message: String,
 }
 
+pub(super) fn is_remote_credential_refusal(code: u32) -> bool {
+    // ERROR_LOGON_FAILURE, ERROR_INVALID_PASSWORD, ERROR_ACCOUNT_RESTRICTION,
+    // ERROR_LOGON_TYPE_NOT_GRANTED.
+    matches!(code, 1326 | 86 | 1327 | 1385)
+}
+
+/// A remote enumeration failure concerns the machine before any channel is known.
+#[derive(Debug, serde::Serialize)]
+pub struct RemoteEnumerationFailure {
+    pub kind: EvtxCoverageGapKind,
+    pub reason: String,
+}
+
 impl ChannelQueryError {
+    /// Classify the native code before sending the original explanation to the operator.
+    pub fn into_remote_enumeration_failure(self) -> RemoteEnumerationFailure {
+        let denied = self
+            .code
+            .is_some_and(|code| is_access_refusal(code) || is_remote_credential_refusal(code));
+        RemoteEnumerationFailure {
+            kind: if denied {
+                EvtxCoverageGapKind::AccessDenied
+            } else {
+                EvtxCoverageGapKind::Record
+            },
+            reason: self.message,
+        }
+    }
+
     /// A failure the Event Log service reported with Windows error `code`.
     pub fn win32(code: u32, message: String) -> Self {
         Self {

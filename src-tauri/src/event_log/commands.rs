@@ -294,18 +294,15 @@ pub async fn evtx_enumerate_channels() -> Result<Vec<EvtxChannelInfo>, String> {
 #[tauri::command]
 pub async fn evtx_enumerate_remote_channels(
     machine: String,
-) -> Result<Vec<EvtxChannelInfo>, String> {
+) -> Result<Vec<EvtxChannelInfo>, super::query_failure::RemoteEnumerationFailure> {
     #[cfg(target_os = "windows")]
-    {
+    let result =
         tokio::task::spawn_blocking(move || super::live::enumerate_remote_channels(&machine))
             .await
-            .map_err(|e| format!("Task join error: {e}"))?
-    }
+            .unwrap_or_else(|error| Err(format!("Task join error: {error}").into()));
     #[cfg(not(target_os = "windows"))]
-    {
-        let _ = machine;
-        Err("Remote event log queries are only available on Windows.".to_string())
-    }
+    let result = super::live::enumerate_remote_channels(&machine);
+    result.map_err(super::query_failure::ChannelQueryError::into_remote_enumeration_failure)
 }
 
 #[cfg(target_os = "windows")]
@@ -2742,8 +2739,10 @@ mod tests {
         let result = tauri::async_runtime::block_on(super::evtx_enumerate_remote_channels(
             "lab-host".to_string(),
         ));
+        let failure = result.expect_err("remote enumeration must be unsupported");
+        assert_eq!(failure.kind, super::EvtxCoverageGapKind::Record);
         assert_eq!(
-            result.expect_err("remote enumeration must be unsupported"),
+            failure.reason,
             "Remote event log queries are only available on Windows."
         );
     }

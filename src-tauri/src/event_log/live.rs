@@ -36,7 +36,7 @@ use super::parser::DescriptionOutcome;
 use super::provider_db::ProviderStore;
 use super::query_failure::ChannelQueryError;
 #[cfg(any(target_os = "windows", test))]
-use super::query_failure::{channel_failure_kind, is_access_refusal};
+use super::query_failure::{channel_failure_kind, is_access_refusal, is_remote_credential_refusal};
 #[cfg(target_os = "windows")]
 use cmtraceopen_parser::event_query::build_query;
 use cmtraceopen_parser::event_query::EventQueryFilter;
@@ -838,13 +838,13 @@ fn open_remote_session(machine: &str) -> Result<(OwnedEvtHandle, String), Channe
 /// Enumerate all registered Windows Event Log channels on the local system.
 #[cfg(target_os = "windows")]
 pub fn enumerate_channels() -> Result<Vec<EvtxChannelInfo>, String> {
-    enumerate_channels_for_session(None, ChannelSourceType::Live)
+    enumerate_channels_for_session(None, ChannelSourceType::Live).map_err(|error| error.message)
 }
 
 /// Enumerate channels from a remote computer using the current Windows credentials.
 #[cfg(target_os = "windows")]
-pub fn enumerate_remote_channels(machine: &str) -> Result<Vec<EvtxChannelInfo>, String> {
-    let (session, machine) = open_remote_session(machine).map_err(|error| error.message)?;
+pub fn enumerate_remote_channels(machine: &str) -> Result<Vec<EvtxChannelInfo>, ChannelQueryError> {
+    let (session, machine) = open_remote_session(machine)?;
     enumerate_channels_for_session(Some(session.raw()), ChannelSourceType::Remote { machine })
 }
 
@@ -896,7 +896,7 @@ fn channel_enabled_state(session: Option<EVT_HANDLE>, channel: &str) -> ChannelE
 fn enumerate_channels_for_session(
     session: Option<EVT_HANDLE>,
     source_type: ChannelSourceType,
-) -> Result<Vec<EvtxChannelInfo>, String> {
+) -> Result<Vec<EvtxChannelInfo>, ChannelQueryError> {
     // Use raw wevtapi.dll FFI — the high-level windows crate wrapper may not
     // pass NULL correctly for the local-computer session handle.
     #[link(name = "wevtapi")]
@@ -913,10 +913,9 @@ fn enumerate_channels_for_session(
     let raw_handle = unsafe { EvtOpenChannelEnum(session.map(|h| h.0).unwrap_or(0), 0) };
     if raw_handle == 0 {
         let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
-        return Err(format_channel_code(
-            "EvtOpenChannelEnum",
+        return Err(ChannelQueryError::win32(
             error,
-            session.is_some(),
+            format_channel_code("EvtOpenChannelEnum", error, session.is_some()),
         ));
     }
     let enum_handle = OwnedEvtHandle::new(EVT_HANDLE(raw_handle));
@@ -954,10 +953,9 @@ fn enumerate_channels_for_session(
                 // ERROR_INSUFFICIENT_BUFFER — resize and retry
                 buffer.resize(used as usize, 0);
             } else {
-                return Err(format_channel_code(
-                    "EvtNextChannelPath",
+                return Err(ChannelQueryError::win32(
                     err,
-                    session.is_some(),
+                    format_channel_code("EvtNextChannelPath", err, session.is_some()),
                 ));
             }
         }
@@ -1984,13 +1982,6 @@ fn subscription_unavailable(error: &Error) -> bool {
     matches!(win32_code(error), 1 | 50 | 120 | 127)
 }
 
-#[cfg(any(target_os = "windows", test))]
-fn is_remote_credential_refusal(code: u32) -> bool {
-    // ERROR_LOGON_FAILURE, ERROR_INVALID_PASSWORD, ERROR_ACCOUNT_RESTRICTION,
-    // ERROR_LOGON_TYPE_NOT_GRANTED.
-    matches!(code, 1326 | 86 | 1327 | 1385)
-}
-
 /// Whether a clear that failed with Windows error `code` was refused, as opposed to the channel
 /// being unavailable. Decided apart from the Windows call so it is tested on every platform.
 #[cfg(any(target_os = "windows", test))]
@@ -2560,8 +2551,12 @@ pub fn enumerate_channels() -> Result<Vec<EvtxChannelInfo>, String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn enumerate_remote_channels(_machine: &str) -> Result<Vec<EvtxChannelInfo>, String> {
-    Err("Remote event log queries are only available on Windows.".to_string())
+pub fn enumerate_remote_channels(
+    _machine: &str,
+) -> Result<Vec<EvtxChannelInfo>, ChannelQueryError> {
+    Err("Remote event log queries are only available on Windows."
+        .to_string()
+        .into())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -4876,12 +4871,16 @@ mod live_service_tests {
     fn remote_credential_failure_is_not_reported_as_an_empty_channel() {
         let machine = std::env::var("CMTRACE_REMOTE_DENIED_MACHINE")
             .expect("set CMTRACE_REMOTE_DENIED_MACHINE for the Windows credential scenario");
-        let error = enumerate_remote_channels(&machine).expect_err("remote access should fail");
+        let failure = enumerate_remote_channels(&machine)
+            .expect_err("remote access should fail")
+            .into_remote_enumeration_failure();
+        assert_eq!(failure.kind, EvtxCoverageGapKind::AccessDenied);
         assert!(
-            error.contains("credentials rejected") || error.contains("access denied"),
-            "remote denial must retain the native credential/access classification: {error}"
+            failure.reason.contains("credentials rejected")
+                || failure.reason.contains("access denied"),
+            "remote denial must retain the native credential/access classification: {failure:?}"
         );
-        assert!(!error.contains("0 events"));
+        assert!(!failure.reason.contains("0 events"));
     }
 
     #[ignore = "requires a reachable Windows Event Log source"]
