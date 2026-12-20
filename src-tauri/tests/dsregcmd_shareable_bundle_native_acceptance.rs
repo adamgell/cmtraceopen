@@ -453,33 +453,68 @@ mod windows {
         values.iter().map(|value| occurrences(value, needle)).sum()
     }
 
+    fn strip_token<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+        let body = text.strip_prefix(prefix)?;
+        if !body.get(..16)?.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        body[16..].strip_prefix(']')
+    }
+
     fn account_replacement_count(message: &str) -> usize {
         message
             .match_indices('[')
-            .filter_map(|(start, _)| {
-                let text = &message[start..];
-                text.strip_prefix("[tenant:")
-                    .or_else(|| text.strip_prefix("[account:"))
-            })
-            .filter(|body| {
-                let bytes = body.as_bytes();
-                bytes.get(16) == Some(&b']') && bytes[..16].iter().all(u8::is_ascii_hexdigit)
+            .filter(|(start, _)| {
+                let text = &message[*start..];
+                strip_token(text, "[tenant:").is_some() || strip_token(text, "[account:").is_some()
             })
             .count()
     }
 
+    fn account_separator(ch: char) -> bool {
+        ch.is_whitespace() || "()[]{}:=,;\"'<>|".contains(ch)
+    }
+
+    fn qualified_account<'a>(word: &'a str, domains: &[&str]) -> Option<&'a str> {
+        let (domain, account) = word.split_once('\\')?;
+        (!account.is_empty()
+            && !account.starts_with('\\')
+            && domains
+                .iter()
+                .any(|known| domain.eq_ignore_ascii_case(known)))
+        .then_some(account)
+    }
+
     fn qualified_pairs(message: &str, domains: &[&str]) -> usize {
         message
-            .split(|ch: char| ch.is_whitespace() || "()[]{}:=,;\"'<>|".contains(ch))
-            .filter_map(|word| word.split_once('\\'))
-            .filter(|(domain, account)| {
-                !account.is_empty()
-                    && !account.starts_with('\\')
-                    && domains
-                        .iter()
-                        .any(|known| domain.eq_ignore_ascii_case(known))
-            })
+            .split(account_separator)
+            .filter_map(|word| qualified_account(word, domains))
             .count()
+    }
+
+    fn tokenized_pairs(raw: &str, mut projected: &str, domains: &[&str]) -> Option<usize> {
+        let mut matched = 0;
+        for part in raw.split_inclusive(account_separator) {
+            let word = part.trim_end_matches(account_separator);
+            let separator = &part[word.len()..];
+            if let Some(account) = qualified_account(word, domains) {
+                projected = if let Some(rest) = strip_token(projected, "[account:") {
+                    rest
+                } else {
+                    let tail = strip_token(projected, "[tenant:")?.strip_prefix('\\')?;
+                    strip_token(tail, "[account:").or_else(|| tail.strip_prefix(account))?
+                };
+                matched += 1;
+            } else if domains.iter().any(|known| word.eq_ignore_ascii_case(known)) {
+                // A separate domain can also be masked, but earns no account credit.
+                projected =
+                    strip_token(projected, "[tenant:").or_else(|| projected.strip_prefix(word))?;
+            } else {
+                projected = projected.strip_prefix(word)?;
+            }
+            projected = projected.strip_prefix(separator)?;
+        }
+        projected.is_empty().then_some(matched)
     }
 
     fn restricted_account_line(raw: &str, projected: &str) -> bool {
@@ -512,9 +547,7 @@ mod windows {
                 if restricted_account_line(before, after) {
                     return pairs;
                 }
-                let tokens = account_replacement_count(after)
-                    .saturating_sub(account_replacement_count(before));
-                pairs.min(tokens)
+                tokenized_pairs(before, after, domains).unwrap_or(0)
             })
             .sum()
     }
@@ -664,7 +697,7 @@ mod windows {
     #[test]
     fn acceptance_counts_the_exported_restricted_account_field() {
         const EVENTS: &str = "evidence/event-logs/dsregcmd-events.json";
-        let export_account = |domain: &str, raw: &str| {
+        let export_event = |domain: &str, raw: &str| {
             let status =
                 format!("AzureAdJoined : YES\nDomainJoined : YES\nDomainName : {domain}\n");
             let log = synthetic_event_log(raw);
@@ -676,7 +709,10 @@ mod windows {
             .expect("export synthetic account event");
             let mut decoded = event_log_artifact(&[(EVENTS.into(), exported)]);
             assert_eq!(decoded.entries.len(), 1);
-            let message = decoded.entries.pop().unwrap().message;
+            decoded.entries.pop().unwrap().message
+        };
+        let export_account = |domain: &str, raw: &str| {
+            let message = export_event(domain, raw);
             assert_eq!(message, "Account Name:\trestricted");
             message
         };
@@ -733,6 +769,33 @@ mod windows {
         assert_eq!(
             aliases("Account Name:\tCONTOSO\\one (aka CONTOSO\\two)", projected),
             2
+        );
+
+        let prose = r"sign-in for ACME\one on ACME";
+        let exported = export_event("ACME", prose);
+        assert_eq!(qualified_pairs(prose, &["ACME"]), 1);
+        let (first, last) = exported
+            .strip_prefix("sign-in for ")
+            .and_then(|text| text.split_once(r"\one on "))
+            .expect("the exported prose preserves the qualified account and context");
+        assert_eq!(first, last);
+        assert!(first.starts_with("[tenant:"));
+        assert_eq!(account_replacement_count(first), 1);
+        assert_eq!(count(prose, &exported), 1);
+        assert_eq!(
+            count(
+                raw,
+                "Account Name:\t[tenant:1234567890abcdef]\\[account:fedcba0987654321]"
+            ),
+            1
+        );
+        assert_eq!(
+            [
+                count(prose, "sign-in for  on [tenant:1234567890abcdef]"),
+                count(raw, "Other Field:\t[account:1234567890abcdef]"),
+            ],
+            [0, 0],
+            "a replacement must occupy the original account's position and field"
         );
     }
 
