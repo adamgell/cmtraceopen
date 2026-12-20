@@ -445,8 +445,9 @@ pub(crate) fn starts_redacted_field(line: &str) -> bool {
         (sensitive_field_re(), "field"),
     ];
     if line.starts_with(['{', '[', '"', '\'', '\\', '&'])
-        && (escaped_json_field_re().is_match(line)
-            || entity_encoded_field_re().is_match(line)
+        && (encoded_provider_field_re()
+            .captures_iter(line)
+            .any(|caps| provider_mask(&caps).is_some())
             || fields.iter().any(|(rule, _)| rule.is_match(line)))
     {
         return true;
@@ -537,33 +538,16 @@ fn credential_data_field_re() -> &'static Regex {
     })
 }
 
-/// JSON properties whose delimiters are HTML entities.
-///
-/// The expression finds only the field and opening delimiter. The value is
-/// scanned below so an escaped `\&quot;` inside it cannot be mistaken for the
-/// closing delimiter.
-fn entity_encoded_field_re() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Regex::new(
-            r#"(?is)&quot;(?P<field>RunAsUser|RunAsAccount|TargetUserName|UserName|UserPrincipalName|LoggedOnUser|Account|UserId|Upn|SubjectUserName|SubjectDomainName|ComputerName|Computer|MachineName|HostName|DeviceName|RemoteHost|Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|SerialKey|Serial|ApiKey|Api_Key|ApiSecret|Api_Secret|AccessToken|Access_Token|Token|Secret|ClientSecret|Client_Secret|Credential|Credentials|CredentialData|Authorization|AADTenantId|TenantId|DeviceId|HardwareHash|DeviceHardwareData)&quot;\s*:\s*&quot;"#,
-        )
-        .expect("entity-encoded field redaction pattern must compile")
-    })
-}
-
-/// JSON properties whose delimiters are escaped with backslashes.
-///
-/// As with entity-encoded fields, only the prefix is matched. A value scanner
-/// distinguishes a one-backslash delimiter from an escaped quote, while also
-/// recognizing a delimiter after a literal backslash at the end of a value.
-fn escaped_json_field_re() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Regex::new(
-            r#"(?is)\\"(?P<field>RunAsUser|RunAsAccount|TargetUserName|UserName|UserPrincipalName|LoggedOnUser|Account|UserId|Upn|SubjectUserName|SubjectDomainName|ComputerName|Computer|MachineName|HostName|DeviceName|RemoteHost|Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|SerialKey|Serial|ApiKey|Api_Key|ApiSecret|Api_Secret|AccessToken|Access_Token|Token|Secret|ClientSecret|Client_Secret|Credential|Credentials|CredentialData|Authorization|AADTenantId|TenantId|DeviceId|HardwareHash|DeviceHardwareData)\\"\s*:\s*\\""#,
-        )
-        .expect("escaped JSON field redaction pattern must compile")
+/// Match only the key and opening delimiter. The encoding-specific scanners
+/// distinguish an escaped quote inside the value from its closing delimiter.
+fn encoded_provider_field_re() -> &'static Regex {
+    static FIELD: OnceLock<Regex> = OnceLock::new();
+    FIELD.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?i)&quot;(?P<entity>[\w. \t-]+)&quot;\s*:\s*&quot;"#,
+            r#"|\\"(?P<escaped>[\w. \t-]+)\\"\s*:\s*\\""#,
+        ))
+        .expect("encoded provider field regex")
     })
 }
 
@@ -788,27 +772,44 @@ fn encode_entities_tracked(value: &RedactedText, quotes: bool) -> RedactedText {
     encoded
 }
 
-fn redact_encoded_fields(
-    value: &RedactedText,
-    regex: &Regex,
-    scan: fn(&str, usize) -> Option<(usize, usize)>,
-    decode: fn(&RedactedText) -> RedactedText,
-    encode: fn(&RedactedText) -> RedactedText,
-) -> RedactedText {
+fn encoded_value_end(text: &str, start: usize, caps: &regex::Captures<'_>) -> (usize, usize) {
+    if caps.name("escaped").is_some() {
+        scan_escaped_json_value(text, start)
+    } else {
+        scan_entity_encoded_value(text, start)
+    }
+    .unwrap_or((text.len(), 0))
+}
+
+fn redact_encoded_fields(value: &RedactedText) -> RedactedText {
     let mut output = RedactedText::default();
     let mut cursor = 0;
-    while let Some(captures) = regex.captures_at(&value.text, cursor) {
-        let matched = captures
-            .get(0)
-            .expect("encoded field capture includes the prefix");
-        let value_start = matched.end();
-        output.copy_from(value, cursor..value_start);
-        let (value_end, delimiter_len) =
-            scan(&value.text, value_start).unwrap_or((value.text.len(), 0));
-        let decoded = decode(&value.slice(value_start..value_end));
-        output.append(encode(&project_quoted(&decoded, "sensitive", false)));
-        output.copy_from(value, value_end..value_end + delimiter_len);
-        cursor = value_end + delimiter_len;
+    while let Some(caps) = encoded_provider_field_re().captures_at(&value.text, cursor) {
+        let start = caps.get(0).expect("encoded field prefix").end();
+        output.copy_from(value, cursor..start);
+        cursor = start;
+        let Some(mask) = provider_mask(&caps) else {
+            continue;
+        };
+        let (end, delimiter) = encoded_value_end(&value.text, start, &caps);
+        let body = value.slice(start..end);
+        let escaped = caps.name("escaped").is_some();
+        let decoded = if escaped {
+            decode_json_escaped_tracked(&body)
+        } else {
+            decode_entity_tracked(&body, false)
+        };
+        let projected = match mask {
+            ProviderMask::Security { address } => mask_security_value(decoded, address),
+            ProviderMask::Sensitive => project_quoted(&decoded, "sensitive", false),
+        };
+        output.append(if escaped {
+            encode_json_escaped_tracked(&projected)
+        } else {
+            encode_entity_tracked(&projected)
+        });
+        output.copy_from(value, end..end + delimiter);
+        cursor = end + delimiter;
     }
     output.copy_from(value, cursor..value.text.len());
     output
@@ -1413,14 +1414,23 @@ fn project_rendered_fields(
         msi_property_re(),
         &upn_patterns().0,
         &upn_patterns().1,
+        quoted_provider_field_re(),
+        encoded_provider_field_re(),
     ]
     .map(|pattern| {
         pattern
             .captures_iter(text)
-            .map(|caps| {
+            .filter_map(|caps| {
                 let whole = caps.get(0).expect("field match");
                 let field = caps.name("property").unwrap_or(whole);
-                field.start()..whole.end()
+                if caps.name("key").is_some() {
+                    provider_mask(&caps)?;
+                } else if caps.name("escaped").is_some() || caps.name("entity").is_some() {
+                    provider_mask(&caps)?;
+                    let (end, delimiter) = encoded_value_end(text, whole.end(), &caps);
+                    return Some(field.start()..end + delimiter);
+                }
+                Some(field.start()..whole.end())
             })
             .peekable()
     });
@@ -1734,33 +1744,61 @@ fn mask_security_value(field: RedactedText, address: bool) -> RedactedText {
     token
 }
 
-fn mask_quoted_provider_fields(value: RedactedText) -> RedactedText {
-    if !value.text.contains('"') {
-        return value;
-    }
+fn quoted_provider_field_re() -> &'static Regex {
     static FIELD: OnceLock<Regex> = OnceLock::new();
-    let pattern = FIELD.get_or_init(|| {
+    FIELD.get_or_init(|| {
         Regex::new(concat!(
             r#"(?P<key>"(?:\\[^\r\n]|[^"\\\r\n])+")\s*:\s*"#,
             r#"(?P<value>"(?P<body>(?:\\[^\r\n]|[^"\\\r\n])*)")"#,
         ))
         .expect("quoted provider field regex")
-    });
-    value.replace_all(pattern, |source, caps| {
-        let key = serde_json::from_str::<String>(&caps["key"]).unwrap_or_default();
-        let label = key.trim();
-        if let Some(security) = security_event_field_re().captures(&format!("{label}:")) {
-            return source.replace_value(caps, "body", |field| {
-                mask_security_value(field, security.name("address").is_some())
-            });
-        }
-        if crate::diagnosis::canonical_sensitive_label(label).is_some() {
-            return source.replace_value(caps, "value", |field| {
-                project_quoted(&field, "sensitive", true)
-            });
-        }
-        source.slice(caps.get(0).expect("whole quoted field").range())
     })
+}
+
+enum ProviderMask {
+    Security { address: bool },
+    Sensitive,
+}
+
+fn provider_mask(caps: &regex::Captures<'_>) -> Option<ProviderMask> {
+    let key = if let Some(key) = caps.name("key") {
+        Cow::Owned(serde_json::from_str::<String>(key.as_str()).ok()?)
+    } else {
+        Cow::Borrowed(
+            caps.name("escaped")
+                .or_else(|| caps.name("entity"))?
+                .as_str(),
+        )
+    };
+    let label = key.trim();
+    if let Some(security) = security_event_field_re().captures(&format!("{label}:")) {
+        return Some(ProviderMask::Security {
+            address: security.name("address").is_some(),
+        });
+    }
+    (crate::diagnosis::canonical_sensitive_label(label).is_some()
+        || ["LoggedOnUser", "Upn", "SerialKey"]
+            .iter()
+            .any(|alias| label.eq_ignore_ascii_case(alias)))
+    .then_some(ProviderMask::Sensitive)
+}
+
+fn mask_quoted_provider_fields(value: RedactedText) -> RedactedText {
+    if !value.text.contains('"') {
+        return value;
+    }
+    value.replace_all(
+        quoted_provider_field_re(),
+        |source, caps| match provider_mask(caps) {
+            Some(ProviderMask::Security { address }) => {
+                source.replace_value(caps, "body", |field| mask_security_value(field, address))
+            }
+            Some(ProviderMask::Sensitive) => source.replace_value(caps, "value", |field| {
+                project_quoted(&field, "sensitive", true)
+            }),
+            None => source.slice(caps.get(0).expect("whole quoted field").range()),
+        },
+    )
 }
 
 /// A new status assignment after a line break is not a wrapped identifier.
@@ -1948,20 +1986,7 @@ fn redact_tracked(source: RedactedText, value: &str) -> RedactedText {
         )
     });
     let masked = mask_quoted_provider_fields(masked);
-    let masked = redact_encoded_fields(
-        &masked,
-        escaped_json_field_re(),
-        scan_escaped_json_value,
-        decode_json_escaped_tracked,
-        encode_json_escaped_tracked,
-    );
-    let masked = redact_encoded_fields(
-        &masked,
-        entity_encoded_field_re(),
-        scan_entity_encoded_value,
-        |value| decode_entity_tracked(value, false),
-        encode_entity_tracked,
-    );
+    let masked = redact_encoded_fields(&masked);
     if masked.text.len() > MAX_REDACTION_TEXT_BYTES {
         RedactedText::generated(REDACTION_OVERSIZE_MARKER, "")
     } else {

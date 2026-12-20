@@ -434,36 +434,52 @@ fn nested_security_labels_are_masked_in_fields_and_fallback_descriptions() {
 fn quoted_provider_json_masks_private_fields_and_keeps_error_on_reexport() {
     let message =
         r#"{"Account Name":"fixture-account","FooPassword":"hunter2","ErrorCode":"0x80070005"}"#;
-    let mut event = record(message);
-    event.event_data = serde_json::from_value(json!([
-        {"name": "Account Name", "value": "fixture-account"},
-        {"name": "FooPassword", "value": "hunter2"},
-        {"name": "Message", "value": message},
-        {"name": "ErrorCode", "value": "0x80070005"}
-    ]))
-    .unwrap();
-    event.mapped = serde_json::from_value(json!([
-        {"property": "PayloadData1", "text": message, "complete": true}
-    ]))
-    .unwrap();
-    event.raw_xml = format!(r#"<Event><Data Name="Message"><![CDATA[{message}]]></Data></Event>"#);
-    let json = export_records(&[event], ExportFormat::Json).unwrap();
-    let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
-    let row = &rows[0];
-    assert!(
-        !json.contains("fixture-account") && !json.contains("hunter2"),
-        "{json}"
-    );
-    assert_eq!(row.event_data[3].value, "0x80070005");
-    for text in [
-        &row.message,
-        &row.event_data[2].value,
-        &row.mapped[0].text,
-        &row.raw_xml,
+    for message in [
+        message.to_owned(),
+        message.replace('"', r#"\""#),
+        message.replace('"', "&quot;"),
     ] {
-        assert!(text.contains("0x80070005"), "{text}");
+        let mut event = record(&message);
+        event.event_data = serde_json::from_value(json!([
+            {"name": "Account Name", "value": "fixture-account"},
+            {"name": "FooPassword", "value": "hunter2"},
+            {"name": "Message", "value": message},
+            {"name": "ErrorCode", "value": "0x80070005"}
+        ]))
+        .unwrap();
+        event.mapped = serde_json::from_value(json!([
+            {"property": "PayloadData1", "text": message, "complete": true}
+        ]))
+        .unwrap();
+        for body in [
+            message.clone(),
+            message
+                .replace("Account Name", "Account]]><![CDATA[ Name")
+                .replace("FooPassword", "FooPass]]><!--p--><![CDATA[word"),
+            message.replacen(':', ":]]><![CDATA[", 2),
+            message.replacen(':', ":]]><!--p--><![CDATA[", 2),
+        ] {
+            event.raw_xml =
+                format!(r#"<Event><Data Name="Message"><![CDATA[{body}]]></Data></Event>"#);
+            let json = export_records(std::slice::from_ref(&event), ExportFormat::Json).unwrap();
+            let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+            let row = &rows[0];
+            assert!(
+                !json.contains("fixture-account") && !json.contains("hunter2"),
+                "{body} {json}"
+            );
+            assert_eq!(row.event_data[3].value, "0x80070005");
+            for text in [
+                &row.message,
+                &row.event_data[2].value,
+                &row.mapped[0].text,
+                &row.raw_xml,
+            ] {
+                assert!(text.contains("0x80070005"), "{body} {text}");
+            }
+            assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+        }
     }
-    assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
 }
 
 #[test]
