@@ -141,16 +141,10 @@ fn eastern_clock_classification_changes_only_at_the_transition_endpoint() {
 /// machine's offset. Resolving through the system time zone keeps the epoch and the rendered
 /// record on one wall clock.
 ///
-/// Two wall clocks a zone cannot place resolve to `None`, and the record keeps
-/// its text with no epoch: a clock inside a DST gap that the probes below cannot
-/// bound, and a clock a fall-back transition repeats. Both are genuinely
-/// ambiguous from the stamp alone. Choosing an occurrence would be a guess: a
-/// gap or repeated hour is either read with a neighbouring offset, which orders
-/// it before the records that led up to it or after the ones that follow, or
-/// carried from record to record, which either drags an hour of records forward
-/// on a small stamp inversion between writer threads or steps backwards across a
-/// sparse interval inside the repeated hour. A missing epoch is visible to every
-/// consumer; a wrong one is not.
+/// On native hosts, clocks skipped by a forward jump map to the transition
+/// instant. The record keeps its original wall-clock text. If the zone cannot
+/// establish that transition, the epoch stays absent. A repeated clock also
+/// has no epoch because the stamp alone cannot identify its occurrence.
 pub(crate) fn local_wall_clock_millis(naive: DateTime) -> Option<i64> {
     let zone = TimeZone::system();
     if BROWSER_LOCAL_CLOCK {
@@ -168,18 +162,13 @@ pub(crate) fn local_wall_clock_millis(naive: DateTime) -> Option<i64> {
             .ok()
             .map(crate::timestamp::epoch_millis),
         AmbiguousOffset::Fold { .. } => None,
-        AmbiguousOffset::Gap { .. } => {
-            let hour = jiff::SignedDuration::from_hours(1);
-            let before = zone
-                .to_ambiguous_timestamp(naive.checked_sub(hour).ok()?)
-                .unambiguous()
-                .ok()?;
-            let after = zone
-                .to_ambiguous_timestamp(naive.checked_add(hour).ok()?)
-                .unambiguous()
-                .ok()?;
-            let transition = zone.following(before).next()?.timestamp();
-            (transition <= after).then_some(crate::timestamp::epoch_millis(transition))
+        AmbiguousOffset::Gap { before, after } => {
+            // Subtracting the larger post-gap offset puts the lower bound
+            // before the transition. At the gap start, the upper bound is exact.
+            let lower = after.to_timestamp(naive).ok()?;
+            let upper = before.to_timestamp(naive).ok()?;
+            let transition = zone.following(lower).next()?.timestamp();
+            (transition <= upper).then_some(crate::timestamp::epoch_millis(transition))
         }
     }
 }

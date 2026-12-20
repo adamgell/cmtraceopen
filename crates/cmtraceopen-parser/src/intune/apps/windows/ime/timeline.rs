@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use jiff::{civil::DateTime, tz::Offset};
@@ -63,6 +64,18 @@ fn rotation_family(event: &IntuneEvent) -> std::path::PathBuf {
     Path::new(&event.source_file).with_file_name(normalized_source_identity(&event.source_file))
 }
 
+// Prefer more context rows, independent of the width of rendered line numbers.
+// Keep one whole observation so its detail and source location stay together.
+fn rotation_copy_rank(event: &IntuneEvent) -> (Reverse<usize>, &str, u32, &str, &str) {
+    (
+        Reverse(event.detail.lines().count()),
+        &event.source_file,
+        event.line_number,
+        &event.name,
+        &event.detail,
+    )
+}
+
 /// An overlapping rotation can carry just the terminal row of a complete pair.
 /// Prefer that pair regardless of the order in which the files were read.
 fn deduplicate_events(events: Vec<IntuneEvent>) -> Vec<TimelineEvent> {
@@ -78,45 +91,56 @@ fn deduplicate_events(events: Vec<IntuneEvent>) -> Vec<TimelineEvent> {
             ))
         })
         .collect();
-    let mut seen = HashSet::with_capacity(events.len());
-    events
-        .into_iter()
-        .filter(|event| {
-            let source_identity = rotation_family(event);
-            if event.origin.completion.is_none() {
-                if let Some(record) = event.origin.record {
-                    if consumed.contains(&(
-                        source_identity.clone(),
-                        record,
-                        event.event_type,
-                        event.guid.clone(),
-                    )) {
-                        return false;
-                    }
+    let mut seen = HashMap::with_capacity(events.len());
+    let mut retained = Vec::with_capacity(events.len());
+    for event in events {
+        let source_identity = rotation_family(&event);
+        if event.origin.completion.is_none() {
+            if let Some(record) = event.origin.record {
+                if consumed.contains(&(
+                    source_identity.clone(),
+                    record,
+                    event.event_type,
+                    event.guid.clone(),
+                )) {
+                    continue;
                 }
             }
-            // A start row alone cannot prove two clockless outcomes are copies.
-            event
-                .origin
-                .completion
-                .is_some_and(|end| end.record.is_none())
-                || (event.start_time.is_none() && event.origin.record.is_none())
-                || seen.insert(ExactEventKey {
-                    source_identity,
-                    origin: event.origin,
-                    event_type: event.event_type,
-                    status: event.status,
-                    start_time: event.start_time.clone(),
-                    end_time: event.end_time.clone(),
-                    guid: event.guid.clone(),
-                    // Rendered context can include segment-specific line numbers.
-                    display: event
-                        .origin
-                        .record
-                        .is_none()
-                        .then(|| (event.name.clone(), event.detail.clone())),
-                })
-        })
+        }
+        // A start row alone cannot prove two clockless outcomes are copies.
+        let uncertain = event
+            .origin
+            .completion
+            .is_some_and(|end| end.record.is_none())
+            || (event.start_time.is_none() && event.origin.record.is_none());
+        if !uncertain {
+            let key = ExactEventKey {
+                source_identity,
+                origin: event.origin,
+                event_type: event.event_type,
+                status: event.status,
+                start_time: event.start_time.clone(),
+                end_time: event.end_time.clone(),
+                guid: event.guid.clone(),
+                // Rendered context can include segment-specific line numbers.
+                display: event
+                    .origin
+                    .record
+                    .is_none()
+                    .then(|| (event.name.clone(), event.detail.clone())),
+            };
+            let index = *seen.entry(key).or_insert(retained.len());
+            if let Some(current) = retained.get_mut(index) {
+                if rotation_copy_rank(&event) < rotation_copy_rank(current) {
+                    *current = event;
+                }
+                continue;
+            }
+        }
+        retained.push(event);
+    }
+    retained
+        .into_iter()
         .map(|event| TimelineEvent {
             parsed_time: parsed_event_time(&event),
             event,

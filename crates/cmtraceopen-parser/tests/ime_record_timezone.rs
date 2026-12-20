@@ -401,6 +401,36 @@ fn appworkload_overlap_ignores_rendered_line_numbers() {
 }
 
 #[test]
+fn rotated_failure_keeps_the_richer_context_in_either_order() {
+    use cmtraceopen_parser::intune::apps::windows::ime::timeline::build_timeline;
+    let (_, attrs) = failure_records().1.split_once("]LOG]!>").unwrap();
+    let loaded = format!("<![LOG[[Win32App][ReportingManager] App with id: a1b2c3d4-e5f6-7890-abcd-ef1234567890 has been loaded.]LOG]!>{attrs}");
+    let failure = format!("<![LOG[Download failed for app id: a1b2c3d4-e5f6-7890-abcd-ef1234567890 with error code = 0x87D30067]LOG]!>{attrs}");
+    let mut events = ime_observations(&failure, "AppWorkload-1.log");
+    events.extend(ime_observations(
+        &format!("{loaded}\n{failure}"),
+        "AppWorkload.log",
+    ));
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].origin, events[1].origin);
+    let rich = events[1].clone();
+    assert!(rich.detail.contains("has been loaded."));
+    events.extend(ime_observations(
+        &failure.replace("0x87D30067", "0x80072EE2"),
+        "AppWorkload-2.log",
+    ));
+    for _ in 0..2 {
+        let timeline = build_timeline(events.clone());
+        assert_eq!(timeline.len(), 2);
+        let retained = timeline.iter().find(|e| e.origin == rich.origin).unwrap();
+        assert_eq!(retained.detail, rich.detail);
+        assert_eq!(retained.source_file, rich.source_file);
+        assert_eq!(retained.line_number, rich.line_number);
+        events.reverse();
+    }
+}
+
+#[test]
 fn rotated_terminal_copy_preserves_the_complete_failure() {
     use cmtraceopen_parser::intune::apps::windows::ime::timeline::build_timeline;
     let (start, terminal) = failure_records();
@@ -429,27 +459,29 @@ fn rotated_terminal_copy_preserves_the_complete_failure() {
 #[test]
 fn different_gap_clocks_preserve_distinct_observations() {
     use cmtraceopen_parser::intune::apps::windows::ime::timeline::build_timeline;
-    in_timezone(
-        "different_gap_clocks_preserve_distinct_observations",
-        "Europe/London",
-        || {
-            let gap = fold_record().replace("11-01-2026", "03-29-2026");
-            let content = format!("{gap}\n{}", gap.replace("01:30", "01:45"));
-            let lines = parse_ime_content(&content);
-            assert_ne!(lines[0].timestamp, lines[1].timestamp);
-            assert_eq!(
-                lines[0].timestamp_utc.as_deref(),
-                Some("2026-03-29T01:00:00.000Z")
-            );
-            assert_eq!(lines[0].timestamp_utc, lines[1].timestamp_utc);
-            let events = ime_observations(&content, "IntuneManagementExtension.log");
-            assert_eq!(events.len(), 2);
-            let timeline = build_timeline(events);
-            assert_eq!(timeline.len(), 2);
-            assert_ne!(timeline[0].line_number, timeline[1].line_number);
-            assert_eq!(timeline[0].start_time_epoch, timeline[1].start_time_epoch);
-        },
-    );
+    for (zone, second_clock) in [("Europe/London", "01:45"), ("Antarctica/Troll", "02:30")] {
+        in_timezone(
+            "different_gap_clocks_preserve_distinct_observations",
+            zone,
+            || {
+                let gap = fold_record().replace("11-01-2026", "03-29-2026");
+                let content = format!("{gap}\n{}", gap.replace("01:30", second_clock));
+                let lines = parse_ime_content(&content);
+                assert_ne!(lines[0].timestamp, lines[1].timestamp);
+                assert_eq!(
+                    lines[0].timestamp_utc.as_deref(),
+                    Some("2026-03-29T01:00:00.000Z")
+                );
+                assert_eq!(lines[0].timestamp_utc, lines[1].timestamp_utc);
+                let events = ime_observations(&content, "IntuneManagementExtension.log");
+                assert_eq!(events.len(), 2);
+                let timeline = build_timeline(events);
+                assert_eq!(timeline.len(), 2);
+                assert_ne!(timeline[0].line_number, timeline[1].line_number);
+                assert_eq!(timeline[0].start_time_epoch, timeline[1].start_time_epoch);
+            },
+        );
+    }
 }
 
 fn unframed_policy(wall: &str) -> String {
