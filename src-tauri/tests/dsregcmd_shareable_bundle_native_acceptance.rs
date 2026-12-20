@@ -6,6 +6,109 @@
 //! and pass --ignored --nocapture to the test harness.
 //! The report contains only fixed labels, counts, and booleans.
 
+#[cfg(feature = "dsregcmd")]
+#[test]
+fn shareable_export_masks_a_tenant_guid_found_only_in_the_joininfo_key() {
+    use app_lib::commands::dsregcmd::export_dsregcmd_shareable_bundle;
+    use std::{fs, path::Path};
+
+    const TENANT: &str = "8f9b2b41-1c0d-4f3a-9a1b-7d2e5c6f8a90";
+    const REGISTRY: &str = "evidence/registry/cdj-joininfo.reg";
+    let bundle = tempfile::tempdir().expect("synthetic bundle");
+    let destination = tempfile::tempdir().expect("synthetic destination");
+    let root = bundle.path();
+    fs::write(root.join("manifest.json"), "{}").expect("synthetic manifest");
+    fs::write(
+        root.join("dsregcmd-status.txt"),
+        "\n AzureAdJoined : YES\n DomainJoined : YES\n",
+    )
+    .expect("status without tenant fields");
+    fs::create_dir_all(root.join("evidence/registry")).expect("registry folder");
+    let original = root.join(REGISTRY);
+    let registry = format!(
+        "Windows Registry Editor Version 5.00\n\n\
+         [HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo\\{TENANT}]\n"
+    );
+    fs::write(&original, registry).expect("synthetic JoinInfo export");
+    let before = fs::read_to_string(&original).expect("read original JoinInfo");
+    assert!(before.contains(TENANT));
+
+    let exported = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
+        root.to_string_lossy().into_owned(),
+        destination.path().to_string_lossy().into_owned(),
+    ))
+    .expect("export synthetic bundle");
+    assert_eq!(
+        fs::read(&original).expect("reread original"),
+        before.as_bytes()
+    );
+    let projected = fs::read_to_string(Path::new(&exported.bundle_path).join(REGISTRY))
+        .expect("export must retain JoinInfo evidence");
+    assert!(projected.contains(r"\CloudDomainJoin\JoinInfo\"));
+    assert!(
+        !projected.to_ascii_lowercase().contains(TENANT),
+        "the shareable JoinInfo key exposes the registry-only tenant GUID"
+    );
+}
+
+#[cfg(feature = "dsregcmd")]
+mod joininfo_controls {
+    use app_lib::commands::dsregcmd::export_dsregcmd_shareable_bundle;
+    use std::{fs, path::Path};
+
+    const ROOT: &str = r"hklm\system\CurrentControlSet\Control\CloudDomainJoin\JOININFO";
+    const GUID: &str = "8F9B2B41-1C0D-4F3A-9A1B-7D2E5C6F8A90";
+    const OTHER: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const THUMBPRINT: &str = "8E1B0C4A5D6F70819A2B3C4D5E6F70819A2B3C4D";
+    const REGISTRY: &str = "evidence/registry/other.REG";
+
+    fn project(headers: &str) -> Option<String> {
+        let bundle = tempfile::tempdir().expect("synthetic bundle");
+        let destination = tempfile::tempdir().expect("synthetic destination");
+        let root = bundle.path();
+        fs::write(root.join("manifest.json"), "{}").expect("manifest");
+        fs::write(root.join("dsregcmd-status.txt"), "AzureAdJoined : NO\n").expect("status");
+        fs::create_dir_all(root.join("evidence/registry")).expect("registry folder");
+        fs::write(root.join(REGISTRY), headers).expect("registry export");
+        let result = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
+            root.to_string_lossy().into_owned(),
+            destination.path().to_string_lossy().into_owned(),
+        ));
+        let Ok(exported) = result else {
+            assert!(fs::read_dir(destination.path())
+                .expect("destination")
+                .next()
+                .is_none());
+            return None;
+        };
+        Some(fs::read_to_string(Path::new(&exported.bundle_path).join(REGISTRY)).expect("JoinInfo"))
+    }
+
+    #[test]
+    fn masks_only_join_identifiers_and_preserves_the_projection() {
+        let raw = format!(
+            "Windows Registry Editor Version 5.00\r\n\r\n\
+             [{ROOT}\\{{{GUID}}}\\{OTHER}]\r\n\
+             [{ROOT}\\{THUMBPRINT}]\r\n\
+             [HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments\\{{{OTHER}}}]\r\n"
+        );
+        let once = project(&raw).expect("project valid JoinInfo keys");
+        assert!(!once.to_ascii_uppercase().contains(GUID));
+        assert!(!once.to_ascii_uppercase().contains(THUMBPRINT));
+        assert_eq!(once.matches(OTHER).count(), 2);
+        assert_eq!(once.matches("[joininfo:").count(), 2);
+        assert_eq!(project(&once).as_deref(), Some(once.as_str()));
+    }
+
+    #[test]
+    fn refuses_broken_joininfo_headers_before_publication() {
+        for broken in [format!("[{ROOT}\\{GUID}"), format!("[{ROOT}\\{{{GUID}]")] {
+            let raw = format!("Windows Registry Editor Version 5.00\n\n{broken}\n");
+            assert!(project(&raw).is_none(), "malformed JoinInfo was published");
+        }
+    }
+}
+
 #[cfg(not(all(feature = "dsregcmd", target_os = "windows")))]
 #[test]
 #[ignore = "requires Windows and the dsregcmd feature"]

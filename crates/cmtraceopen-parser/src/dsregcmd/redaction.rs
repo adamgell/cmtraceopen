@@ -701,7 +701,7 @@ pub fn redacted_bundle_artifacts(
     evaluated_at: DateTime<Utc>,
 ) -> Result<Vec<DsregcmdBundleArtifact>, String> {
     let projection = Projection {
-        literals: bundle_literals(capture_text, evidence, evaluated_at)?,
+        literals: bundle_literals(capture_text, evidence, &artifacts, evaluated_at)?,
     };
 
     artifacts
@@ -1282,20 +1282,12 @@ fn capture_literals(capture_output: &str) -> IdentityLiterals {
     literals
 }
 
-/// The identity literals one whole capture contributes.
-///
-/// The assembled analysis already carries every class this lane classifies —
-/// the command output's own facts, the enrollment UPNs, the SCP domain and
-/// directory id, and the event-log computer names — so its classification is
-/// read directly rather than rebuilt beside it. A second collector would be a
-/// second list, and a class added to the analysis would then reach the typed
-/// projection while quietly missing the hand-off.
-///
-/// Refuse publication when the capture cannot be classified. Falling back to
-/// the same invalid capture would discard the evidence's identity literals.
+/// Classify assembled evidence first so its typed identities keep their tokens.
+/// A JoinInfo key can survive without a corresponding status or SCP field.
 fn bundle_literals(
     capture_text: &str,
     evidence: DsregcmdBundleEvidence,
+    artifacts: &[DsregcmdBundleArtifact],
     evaluated_at: DateTime<Utc>,
 ) -> Result<IdentityLiterals, String> {
     let result = super::analyze_text_with_evidence_preserving_local_values(
@@ -1304,7 +1296,65 @@ fn bundle_literals(
         evaluated_at,
     )
     .map_err(|_| "Cannot export bundle: dsregcmd capture classification failed".to_string())?;
-    Ok(collect_identity_literals(&result))
+    let mut literals = collect_identity_literals(&result);
+    for artifact in artifacts {
+        if artifact
+            .relative_path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("reg"))
+        {
+            collect_joininfo_keys(&artifact.text, &mut literals)?;
+        }
+    }
+    Ok(literals)
+}
+
+/// Only the immediate child identifies the join. A key alone does not
+/// establish a tenant. Descendants can contain unrelated correlation IDs.
+fn collect_joininfo_keys(text: &str, literals: &mut IdentityLiterals) -> Result<(), String> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    const INVALID: &str = "Cannot export bundle with a malformed JoinInfo registry key";
+    const KIND: &str = "joininfo";
+    static ROOT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i-u)(?:HKEY_LOCAL_MACHINE|HKLM)\\SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo\\")
+            .expect("JoinInfo registry root")
+    });
+    static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A(?:[[:xdigit:]]{8}(?:-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}|[[:xdigit:]]{40}|[[:xdigit:]]{64})\z")
+            .expect("JoinInfo GUID or certificate thumbprint")
+    });
+
+    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        let Some(root) = ROOT.find(line) else {
+            continue;
+        };
+        if !matches!(line[..root.start()].trim_end(), "[" | "[-") {
+            return Err(INVALID.into());
+        }
+        let path = line[root.end()..]
+            .strip_suffix(']')
+            .ok_or(INVALID)?
+            .trim_end();
+        let mut parts = path.split('\\');
+        let child = parts.next().ok_or(INVALID)?;
+        if parts.any(|part| part.is_empty() || part.contains(['[', ']'])) {
+            return Err(INVALID.into());
+        }
+        let id = child
+            .strip_prefix('{')
+            .and_then(|inner| inner.strip_suffix('}'))
+            .unwrap_or(child);
+        if id.starts_with('[') && redact_field_value(KIND, id) == id {
+            continue;
+        }
+        if !IDENTIFIER.is_match(id) {
+            return Err(INVALID.into());
+        }
+        literals.push(id, KIND, LiteralOrigin::TypedSensitive);
+    }
+    Ok(())
 }
 
 fn collect_fact_literals(facts: &DsregcmdFacts, literals: &mut IdentityLiterals) {
