@@ -540,10 +540,6 @@ fn correlation_kind(kind: &TimelineCorrelationKeyKind) -> TimelineCorrelationKey
     }
 }
 
-fn keys_match(left: &TimelineCorrelationKey, right: &TimelineCorrelationKey) -> bool {
-    correlation_kind(&left.kind) == correlation_kind(&right.kind) && left.value == right.value
-}
-
 fn validated_process_start(value: Option<&str>) -> Option<String> {
     let raw = value?.trim();
     if raw.is_empty() {
@@ -1109,7 +1105,7 @@ pub fn correlate_observations(
         false,
         EventRecordReuse::default(),
         &HashSet::new(),
-        &HashMap::new(),
+        &[],
         std::iter::empty(),
         &[],
     );
@@ -1121,7 +1117,7 @@ fn correlate_observations_inner<'a>(
     quarantine_reused_record_keys: bool,
     mut records: EventRecordReuse<'a>,
     conflicting_ids: &HashSet<&str>,
-    compacted: &HashMap<&str, CompactedIdentities>,
+    compacted: &[CompactedIdentities],
     omitted_origins: impl IntoIterator<Item = (&'a TimelineOrigin, bool)>,
     prior_gaps: &[&TimelineCoverageGap],
 ) -> (
@@ -1135,29 +1131,32 @@ fn correlate_observations_inner<'a>(
     let mut ordered: Vec<_> = disambiguated.iter().collect();
     ordered.sort_by(|left, right| left.origin_id.cmp(&right.origin_id));
 
-    let mut exact_groups = BTreeMap::<_, BTreeSet<String>>::new();
+    let mut exact_groups = BTreeMap::<_, BTreeMap<String, &TimelineCorrelationKey>>::new();
     let mut secondary_groups: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let by_id: BTreeMap<_, _> = ordered
         .iter()
         .map(|observation| (observation.origin_id.clone(), *observation))
         .collect();
 
-    for observation in &ordered {
-        let Some(machine) = normalize_machine_identity(observation.machine.as_deref()) else {
+    // One navigation ID may merge keys from differently shortened observations.
+    // Group the original keys and retain their actual fields for citations.
+    for (index, observation) in observations.iter().enumerate() {
+        let Some(machine) = by_id[&observation.origin_id].machine.as_ref() else {
             continue;
         };
+        let fields = compacted.get(index).copied().unwrap_or_default();
         for key in &observation.exact_keys {
             exact_groups
                 .entry((
                     machine.clone(),
                     correlation_kind(&key.kind),
                     key.value.clone(),
-                    compacted
-                        .get(observation.origin_id.as_str())
-                        .map_or(0, |fields| fields.group(&key.kind)),
+                    fields.group(&key.kind),
                 ))
                 .or_default()
-                .insert(observation.origin_id.clone());
+                .entry(observation.origin_id.clone())
+                .and_modify(|existing| *existing = (*existing).min(key))
+                .or_insert(key);
         }
         for key in &observation.secondary_keys {
             secondary_groups
@@ -1223,7 +1222,7 @@ fn correlate_observations_inner<'a>(
                     continue;
                 };
                 if groups_with_omitted_peers.insert((group, projected)) {
-                    for member in members {
+                    for member in members.keys() {
                         let reason = origins_with_omitted_peers
                             .entry(member.as_str())
                             .or_insert(TRANSPORT_PROJECTED_PEER_REASON);
@@ -1241,11 +1240,11 @@ fn correlate_observations_inner<'a>(
 
     type Relation = (String, String);
     let mut exact_candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut relation_keys: BTreeMap<Relation, BTreeSet<TimelineCorrelationKey>> = BTreeMap::new();
+    let mut relation_keys = BTreeMap::new();
     let mut fanout_gaps = BTreeSet::new();
     let mut skipped_exact_peers: BTreeMap<&str, Vec<(&str, String)>> = BTreeMap::new();
     let mut relation_budget = MAX_CORRELATION_RELATIONS;
-    for ((_, kind, value, _), ids) in &exact_groups {
+    for ((_, kind, _, _), ids) in &exact_groups {
         if ids.len() < 2 {
             continue;
         }
@@ -1271,12 +1270,12 @@ fn correlate_observations_inner<'a>(
             None
         };
         if let Some(reason) = skip_reason {
-            for id in ids {
+            for id in ids.keys() {
                 fanout_gaps.insert((id.clone(), reason.clone()));
                 let peers = skipped_exact_peers.entry(id).or_default();
                 // One witness can be the edge's known partner. Two distinct
                 // witnesses suffice to detect any skipped competing partner.
-                for peer in ids.iter().filter(|peer| *peer != id).take(2) {
+                for peer in ids.keys().filter(|peer| *peer != id).take(2) {
                     if peers.len() == 2 {
                         break;
                     }
@@ -1287,9 +1286,9 @@ fn correlate_observations_inner<'a>(
             }
             continue;
         }
-        let ids: Vec<_> = ids.iter().cloned().collect();
-        for (left_index, left) in ids.iter().enumerate() {
-            for right in ids.iter().skip(left_index + 1) {
+        let ordered_ids: Vec<_> = ids.keys().cloned().collect();
+        for (left_index, left) in ordered_ids.iter().enumerate() {
+            for right in ordered_ids.iter().skip(left_index + 1) {
                 relation_budget -= 1;
                 exact_candidates
                     .entry(left.clone())
@@ -1299,20 +1298,12 @@ fn correlate_observations_inner<'a>(
                     .entry(right.clone())
                     .or_default()
                     .insert(left.clone());
-                let relation = (left.clone(), right.clone());
-                for endpoint in [left, right] {
-                    if let Some(observation) = by_id.get(endpoint) {
-                        relation_keys.entry(relation.clone()).or_default().extend(
-                            observation
-                                .exact_keys
-                                .iter()
-                                .filter(|key| {
-                                    correlation_kind(&key.kind) == *kind && key.value == *value
-                                })
-                                .cloned(),
-                        );
-                    }
-                }
+                let fields = [ids[left], ids[right]];
+                let choice = (fields[0].min(fields[1]), fields);
+                let best = relation_keys
+                    .entry((left.clone(), right.clone()))
+                    .or_insert(choice);
+                *best = (*best).min(choice);
             }
         }
     }
@@ -1383,20 +1374,18 @@ fn correlate_observations_inner<'a>(
     let mut candidate_output_budget = MAX_CORRELATION_CANDIDATE_BYTES;
     let mut edge_output_budget = MAX_CORRELATION_EDGE_BYTES;
     let mut edge_output_truncated = false;
-    for (relation, keys) in relation_keys
+    let exact_relations = relation_keys
         .into_iter()
-        .map(|(relation, keys)| (relation, (keys, true)))
-        .chain(
-            candidate_relations
-                .into_iter()
-                .map(|(relation, keys)| (relation, (keys, false))),
-        )
-    {
+        .map(|(relation, (key, fields))| (relation, key.clone(), Some(fields)));
+    let secondary_relations = candidate_relations.into_iter().map(|(relation, keys)| {
+        let key = keys.into_iter().next().expect("relation has a key");
+        (relation, key, None)
+    });
+    for ((left, right), key, fields) in exact_relations.chain(secondary_relations) {
         if edge_output_truncated {
             continue;
         }
-        let (left, right) = relation;
-        let (keys, exact) = keys;
+        let exact = fields.is_some();
         let mut candidates = BTreeSet::new();
         if exact {
             candidates.extend(exact_candidates.get(&left).into_iter().flatten().cloned());
@@ -1447,23 +1436,17 @@ fn correlate_observations_inner<'a>(
             TimelineCorrelationStrength::Candidate => TimelineCorrelationConfidence::Low,
             TimelineCorrelationStrength::Ambiguous => TimelineCorrelationConfidence::Unknown,
         };
-        let key = keys.into_iter().next().expect("relation has a key");
         let mut evidence = Vec::new();
-        for endpoint in [&left, &right] {
-            if let Some(observation) = by_id.get(endpoint) {
-                let matching = observation
-                    .exact_keys
-                    .iter()
-                    .chain(observation.secondary_keys.iter())
-                    .find(|candidate| keys_match(candidate, &key))
-                    .cloned()
-                    .unwrap_or_else(|| key.clone());
-                evidence.push(TimelineCorrelationEvidence {
-                    origin_id: endpoint.clone(),
-                    field: key_label(&matching.kind).to_string(),
-                    value: matching.value,
-                });
-            }
+        for (index, endpoint) in [&left, &right].into_iter().enumerate() {
+            let field = match fields {
+                Some(pair) => key_label(&pair[index].kind),
+                None => key_label(&key.kind),
+            };
+            evidence.push(TimelineCorrelationEvidence {
+                origin_id: endpoint.clone(),
+                field: field.to_string(),
+                value: key.value.clone(),
+            });
         }
         let candidate_bytes = if ambiguous {
             candidates
@@ -1991,21 +1974,7 @@ pub fn correlate_origins_with_prior_gaps<'a>(
         .map(|origin| (origin, is_omitted_peer(origin)));
     records.found |= !reused_originals.is_empty();
     let conflicting_ids = conflicting_event_ids(&origins);
-    let compacted = origins
-        .iter()
-        .copied()
-        .filter_map(|origin| match origin {
-            TimelineOrigin::Event {
-                stable_id,
-                compacted_identities,
-                ..
-            } if !compacted_identities.is_empty() && !is_transport_projected(origin) => {
-                Some((stable_id.as_str(), *compacted_identities))
-            }
-            _ => None,
-        })
-        .collect();
-    let observations = origins
+    let (observations, compacted): (Vec<_>, Vec<_>) = origins
         .iter()
         .copied()
         .filter(|origin| !is_transport_projected(origin))
@@ -2019,9 +1988,13 @@ pub fn correlate_origins_with_prior_gaps<'a>(
                     key.kind != TimelineCorrelationKeyKind::ProviderChannelEventRecord
                 });
             }
-            observation
+            let fields = match origin {
+                TimelineOrigin::Event {compacted_identities, ..} => *compacted_identities,
+                _ => CompactedIdentities::default(),
+            };
+            (observation, fields)
         })
-        .collect::<Vec<_>>();
+        .unzip();
     let projected = origins
         .into_iter()
         .filter(|origin| is_transport_projected(origin))

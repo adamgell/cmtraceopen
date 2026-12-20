@@ -670,6 +670,60 @@ mod native_observation_identity {
     }
 
     #[test]
+    fn merged_origin_keeps_compacted_session_competition_in_both_orders() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_origins, TimelineCorrelationConfidence,
+        };
+
+        let mut a = activity_event();
+        a.activity_id = None;
+        let mut b = a.clone();
+        b.device_id = Some("d".repeat(300));
+        a.session_id = Some("s".repeat(300));
+        let mut c = a.clone();
+        c.event_record_id += 1;
+        let mut d = a.clone();
+        d.event_record_id += 2;
+        let [a, b, c, d] = [a, b, c, d].map(|row| build(&[], &[row]).items.remove(0).origin);
+        assert_eq!(origin_id(&a), origin_id(&b));
+        let (pair, _) = correlate_origins([&c, &d]);
+        assert_eq!(pair.len(), 1);
+        assert_eq!(pair[0].strength, TimelineCorrelationStrength::Exact);
+        for rows in [[&a, &b, &c, &d], [&b, &a, &c, &d]] {
+            let (edges, _) = correlate_origins(rows);
+            let edge = edges.iter().find(|e| e.id == pair[0].id).expect("C/D edge");
+            assert_eq!(edge.strength, TimelineCorrelationStrength::Ambiguous);
+            assert_eq!(edge.confidence, TimelineCorrelationConfidence::Unknown);
+        }
+    }
+
+    #[test]
+    fn compacted_related_activity_cites_only_the_matching_field() {
+        use cmtraceopen_parser::unified_timeline::TimelineCorrelationKeyKind;
+
+        let preview = format!("{}…[truncated:366cc5419687a304]", "s".repeat(225));
+        let mut a = activity_event();
+        a.related_activity_id = Some("s".repeat(300));
+        a.activity_id = Some(preview.clone());
+        let mut b = a.clone();
+        b.event_record_id += 1;
+        b.activity_id = None;
+        let timeline = build(&[], &[a, b]);
+        assert_eq!(timeline.edges.len(), 1);
+        let edge = &timeline.edges[0];
+        assert_eq!(edge.strength, TimelineCorrelationStrength::Exact);
+        assert_eq!(edge.key.kind, TimelineCorrelationKeyKind::RelatedActivityId);
+        assert_eq!(edge.key.value, preview);
+        assert_eq!(edge.evidence.len(), 2);
+        for item in &timeline.items {
+            let id = origin_id(&item.origin);
+            let evidence = edge.evidence.iter().find(|e| e.origin_id == id).unwrap();
+            assert_eq!(evidence.field, "relatedActivityId");
+            assert_eq!(evidence.value, preview);
+        }
+    }
+
+    #[test]
     fn mixed_originals_with_one_digest_cannot_prove_a_unique_partner() {
         use cmtraceopen_parser::unified_timeline::{
             correlate_origins, correlate_origins_with_omissions, event_copy_key,
