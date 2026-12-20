@@ -349,6 +349,30 @@ fn damaged_enrollment_header_cannot_assign_state_to_the_previous_key() {
     );
 }
 
+#[test]
+fn joined_enrollment_header_cannot_establish_absence() {
+    assert_damaged_enrollment_header_is_unknown(
+        r#""Note"="ok"["#,
+        r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
+    );
+}
+
+#[test]
+fn joined_enrollment_header_cannot_reassign_child_state() {
+    let previous = format!("[{ENROLLMENTS}\\{{11111111-2222-3333-4444-555555555555}}]\r\n");
+    assert_damaged_enrollment_header_is_unknown(
+        &format!(r#"{previous}"Note"="ok"["#),
+        r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"],"querySucceeded":true}"#,
+    );
+}
+
+#[test]
+fn joined_enrollment_header_inside_quoted_data_is_literal() {
+    let header = format!(r"[{ENROLLMENTS}\{DEVICE_ID}]").replace('\\', r"\\");
+    let body = format!(r#""Note"="ok{header}""#);
+    assert_eq!(enrollment_export(&body).unwrap().enrollment_count, 0);
+}
+
 fn enrollment_export(
     body: &str,
 ) -> Option<cmtraceopen_parser::dsregcmd::DsregcmdEnrollmentEvidence> {
