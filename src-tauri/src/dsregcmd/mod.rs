@@ -33,6 +33,47 @@ pub use cmtraceopen_parser::dsregcmd::{
 
 pub mod registry;
 
+pub(crate) fn plain_bundle_entry(path: &std::path::Path) -> Result<bool, crate::error::AppError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(windows)]
+    let redirected = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let redirected = metadata.is_symlink();
+    if redirected {
+        return Err(crate::error::AppError::InvalidInput(format!(
+            "Cannot verify an unredirected dsregcmd bundle path '{}'.",
+            path.display()
+        )));
+    }
+    Ok(true)
+}
+
+/// Only accept plain entries below this capture's root, including intermediate folders.
+pub(crate) fn bundle_file(root: &std::path::Path, relative: &str) -> Option<std::path::PathBuf> {
+    let mut path = root.to_path_buf();
+    if !plain_bundle_entry(&path).ok()? {
+        return None;
+    }
+    for part in std::path::Path::new(relative).components() {
+        let std::path::Component::Normal(name) = part else {
+            return None;
+        };
+        path.push(name);
+        if !plain_bundle_entry(&path).ok()? {
+            return None;
+        }
+    }
+    path.is_file().then_some(path)
+}
+
 /// Desktop entry point — same contract as the crate's `analyze_text` but
 /// wraps the parse error into the Tauri-facing `AppError`.
 ///
