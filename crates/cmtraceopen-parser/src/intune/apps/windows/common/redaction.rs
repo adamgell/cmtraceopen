@@ -1478,7 +1478,10 @@ fn project_rendered_fields(
             RedactedText::generated("restricted", raw)
         } else if kind == 0 {
             mask_rendered_labels(source.slice(span.clone()))
-        } else if decoded_entities || boundaries.get(next_cut).is_some_and(|&at| at < span.end) {
+        } else if kind == 6
+            || decoded_entities
+            || boundaries.get(next_cut).is_some_and(|&at| at < span.end)
+        {
             redact_text_with_spans(raw)
         } else {
             continue;
@@ -1808,11 +1811,23 @@ fn numeric_provider_mask(text: &str, caps: &regex::Captures<'_>) -> Option<Provi
         return None;
     }
     if let Some(next) = after.strip_prefix(',') {
-        static NEXT_KEY: OnceLock<Regex> = OnceLock::new();
-        let key = NEXT_KEY.get_or_init(|| {
-            Regex::new(&format!(r"\A{PROVIDER_MEMBER_KEY}")).expect("provider member key regex")
-        });
-        if !key.is_match(next.trim_start()) {
+        // The next key can be any JSON string, including an empty or escaped name.
+        let next = next.trim_start();
+        let end = if next.starts_with('"') {
+            let mut key = serde_json::Deserializer::from_str(next).into_iter::<String>();
+            key.next()?.ok()?;
+            key.byte_offset()
+        } else {
+            let (end, delimiter) = if next.starts_with(r#"\""#) {
+                scan_escaped_json_value(next, r#"\""#.len())?
+            } else if next.get(.."&quot;".len())?.eq_ignore_ascii_case("&quot;") {
+                scan_entity_encoded_value(next, "&quot;".len())?
+            } else {
+                return None;
+            };
+            end + delimiter
+        };
+        if !next[end..].trim_start().starts_with(':') {
             return None;
         }
     } else if !after.is_empty() && !after.starts_with('}') {

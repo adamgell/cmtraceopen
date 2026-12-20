@@ -509,11 +509,27 @@ fn private_json_values_never_supply_evtx_error_codes() {
     use cmtraceopen_parser::diagnosis::error_code_search_text;
     use cmtraceopen_parser::error_db::lookup::contains_code_token;
 
-    for message in [
-        r#"{"Account Name":1722,"ErrorCode":"0x80070005"}"#,
-        r#"{"ErrorCode":"0x80070005","Account Name":"1722 fixture-account"#,
-        r#"{"ErrorCode":"0x80070005","FooPassword":"hunter2 1722"#,
-    ] {
+    let numeric = r#"{"Account Name":1722,"ErrorCode":"0x80070005"}"#;
+    let mut messages = vec![
+        numeric.to_owned(),
+        r#"{"ErrorCode":"0x80070005","Account Name":"1722 fixture-account"#.to_owned(),
+        r#"{"ErrorCode":"0x80070005","FooPassword":"hunter2 1722"#.to_owned(),
+    ];
+    for key in ["@timestamp", "", "Event\"ID"] {
+        let key = serde_json::to_string(key).unwrap();
+        let raw = format!(r#"{{"Account Name":1722,{key}:326,"ErrorCode":"0x80070005"}}"#);
+        let escaped = serde_json::to_string(&raw).unwrap();
+        messages.extend([
+            raw.replace('"', "&quot;"),
+            escaped[1..escaped.len() - 1].to_owned(),
+            raw,
+        ]);
+    }
+    for boundary in [r#""Account Name""#, ",", r#""ErrorCode""#] {
+        let split = numeric.replacen(boundary, &format!("]]><![CDATA[{boundary}"), 1);
+        messages.push(format!("<Message><![CDATA[{split}]]></Message>"));
+    }
+    for message in &messages {
         let raw = message.to_ascii_lowercase();
         let search = error_code_search_text(message);
         let matches =
@@ -526,6 +542,9 @@ fn private_json_values_never_supply_evtx_error_codes() {
             assert!(!json.contains(private), "{json}");
         }
         assert!(rows[0].message.contains("0x80070005"));
+        if message.contains(":326,") {
+            assert!(rows[0].message.contains(":326,"), "{message} -> {json}");
+        }
         assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
     }
 }
