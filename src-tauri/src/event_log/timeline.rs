@@ -9,11 +9,12 @@
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
     bundle_from_source, correlate_origins_with_prior_gaps, event_copy_key, event_copy_priority,
-    event_origin_base_id, event_record_reuse_gap, from_log_entry, has_reused_event_record_numbers,
-    is_transport_projected, merge, origin_sort_cmp, retained_omissions, TimelineCorrelationEdge,
-    TimelineCoverageGap, TimelineItem, TimelineOmission, TimelineOrigin, TimelineSeverity,
-    UnifiedTimeline, UnplacedItem, UnplacedReason, MAX_TIMELINE_CORRELATION_ORIGINS,
-    REUSED_EVENT_RECORD_ID, TRANSPORT_PROJECTED_EVENT,
+    event_origin_base_id, event_record_fields, event_record_reuse_gap, from_log_entry,
+    has_reused_event_record_numbers, is_transport_projected, merge, origin_sort_cmp,
+    retained_omissions, TimelineCorrelationEdge, TimelineCoverageGap, TimelineItem,
+    TimelineOmission, TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem,
+    UnplacedReason, MAX_TIMELINE_CORRELATION_ORIGINS, REUSED_EVENT_RECORD_ID,
+    TRANSPORT_PROJECTED_EVENT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -545,17 +546,23 @@ fn event_occurrences<'a>(
     for origin in origins.clone() {
         if let TimelineOrigin::Event {
             stable_id,
-            event_id,
             observation_digest,
             ..
         } = origin
         {
-            let (first, first_event_id, reused, _) = by_id
+            let (first, first_origin, reused, _) = by_id
                 .entry(event_origin_base_id(stable_id))
                 .or_insert((None, None, false, 0));
-            // JSON drops the digest, but distinct event IDs still prove record reuse.
-            if !is_transport_projected(origin) {
-                *reused |= *first_event_id.get_or_insert(*event_id) != *event_id;
+            if is_transport_projected(origin) {
+                continue;
+            }
+            // Compare public evidence before overlap projection hides a restored row.
+            if let Some(previous) = *first_origin {
+                if !*reused && (first.is_none() || observation_digest.is_none()) {
+                    *reused = event_record_fields(previous) != event_record_fields(origin);
+                }
+            } else {
+                *first_origin = Some(origin);
             }
             if let Some(digest) = observation_digest {
                 *reused |= *first.get_or_insert(digest) != digest;
@@ -595,7 +602,9 @@ fn event_occurrences<'a>(
             *next += 1;
             EventOccurrence {
                 index,
-                repeated: *reused,
+                // Restored-only rows remain visible to the reuse detector. Adding a
+                // marker here would drop their occurrence suffixes from the sort key.
+                repeated: first.is_some() && *reused,
                 restored_overlap: first.is_some() && observation_digest.is_none(),
             }
         })

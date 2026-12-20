@@ -1712,6 +1712,21 @@ fn event_copy_evidence(origin: &TimelineOrigin) -> Option<impl Eq + std::hash::H
     let TimelineOrigin::Event {
         stable_id,
         duplicate_of,
+        ..
+    } = origin
+    else {
+        return None;
+    };
+    Some((
+        duplicate_of.as_ref().unwrap_or(stable_id),
+        event_record_fields(origin)?,
+    ))
+}
+
+/// Public fields that distinguish unprojected events within one record scope.
+/// Navigation suffixes and copy links are independent of these fields.
+pub fn event_record_fields(origin: &TimelineOrigin) -> Option<impl Eq + std::hash::Hash + '_> {
+    let TimelineOrigin::Event {
         bundle,
         provider,
         event_id,
@@ -1729,7 +1744,6 @@ fn event_copy_evidence(origin: &TimelineOrigin) -> Option<impl Eq + std::hash::H
         return None;
     };
     Some((
-        duplicate_of.as_ref().unwrap_or(stable_id),
         (bundle, provider, event_id),
         (
             process_id,
@@ -1879,9 +1893,11 @@ pub fn correlate_origins_with_prior_gaps<'a>(
         }
         selected.push(origin);
     }
+    let mut records = EventRecordReuse::default();
     let mut origins = selected;
     origins.retain_mut(|origin| {
-        let Some((key, digest, is_copy)) = event(origin) else {
+        let observation = *origin;
+        let Some((key, digest, is_copy)) = event(observation) else {
             return true;
         };
         let Some(group) = retained.get_mut(&key) else {
@@ -1894,12 +1910,14 @@ pub fn correlate_origins_with_prior_gaps<'a>(
                     *origin = original;
                 }
             }
-            return true;
+        } else {
+            if group.copy || (is_copy && group.original.is_some()) {
+                return false;
+            }
+            group.copy |= is_copy;
         }
-        if group.copy || (is_copy && group.original.is_some()) {
-            return false;
-        }
-        group.copy |= is_copy;
+        // Keep the native digest even when navigation uses the restored original.
+        records.observe(observation, true);
         true
     });
     let is_omitted_peer = |origin: &'a TimelineOrigin| {
@@ -1920,7 +1938,6 @@ pub fn correlate_origins_with_prior_gaps<'a>(
     let omitted_origins = omitted_origins
         .into_iter()
         .map(|origin| (origin, is_omitted_peer(origin)));
-    let mut records = EventRecordReuse::retained(origins.iter().copied());
     records.found |= !reused_originals.is_empty();
     let conflicting_ids = conflicting_event_ids(&origins);
     let observations = origins

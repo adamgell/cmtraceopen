@@ -472,8 +472,20 @@ fn record_reuse_requires_distinct_known_native_digests_for_the_same_public_ident
     };
     let (restored, first, replay, other) =
         (event(None), event(Some(1)), event(Some(1)), event(Some(2)));
+    let mut native_copy = first.clone();
+    if let TimelineOrigin::Event {
+        stable_id,
+        duplicate_of,
+        ..
+    } = &mut native_copy
+    {
+        *duplicate_of = Some(stable_id.clone());
+        *stable_id = "activity-a-1".into();
+    }
     let gap = event_record_reuse_gap();
     for (retained, candidate, expected) in [
+        (vec![&restored, &native_copy], &other, true),
+        (vec![&native_copy, &restored], &other, true),
         (vec![&restored], &restored, false),
         (vec![&restored], &first, false),
         (vec![&first], &restored, false),

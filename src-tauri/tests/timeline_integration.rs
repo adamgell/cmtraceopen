@@ -505,15 +505,25 @@ mod native_observation_identity {
 
     #[test]
     fn restored_append_detects_reuse_across_event_ids() {
-        let built = build(&[], &[activity_event()]);
-        let mut restored: UnifiedTimeline =
-            serde_json::from_str(&serde_json::to_string(&built).unwrap()).unwrap();
-        let mut other = activity_event();
-        other.event_id = 77;
-        other.activity_id = Some("{second-activity}".into());
-        append(&mut restored, &[], &[other]);
-        assert_eq!(restored.items.len(), 2);
-        assert!(restored.coverage_gaps.contains(&event_record_reuse_gap()));
+        let wire = serde_json::to_string(&build(&[], &[activity_event()])).unwrap();
+        for (event_id, activity, reused) in [
+            (76, "{first-activity}", false),
+            (77, "{first-activity}", true),
+            (77, "{second-activity}", true),
+            (76, "{second-activity}", true),
+        ] {
+            let mut restored: UnifiedTimeline = serde_json::from_str(&wire).unwrap();
+            let mut other = activity_event();
+            other.event_id = event_id;
+            other.activity_id = Some(activity.into());
+            append(&mut restored, &[], &[other]);
+            assert_eq!(restored.items.len(), 2);
+            assert_eq!(
+                restored.coverage_gaps.contains(&event_record_reuse_gap()),
+                reused,
+                "event {event_id}, activity {activity}"
+            );
+        }
     }
 
     #[test]
