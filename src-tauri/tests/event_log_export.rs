@@ -581,7 +581,10 @@ fn xml_security_identity_masks_nested_attributes() {
     )
     .into();
     let xml = export_records(&[event], ExportFormat::RawXml).unwrap();
-    assert!(!xml.contains("fixture") && !xml.contains("private"), "{xml}");
+    assert!(
+        !xml.contains("fixture") && !xml.contains("private"),
+        "{xml}"
+    );
     assert!(xml.contains("hello &amp; provider"), "{xml}");
     assert!(
         xml.contains(r#"<Data Name="ErrorCode">0x80070005</Data>"#),
