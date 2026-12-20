@@ -1418,7 +1418,9 @@ fn project_rendered_fields(
             .filter_map(|caps| {
                 let whole = caps.get(0).expect("field match");
                 let field = caps.name("property").unwrap_or(whole);
-                if caps.name("key").is_some() || caps.name("number").is_some() {
+                if caps.name("number").is_some() {
+                    numeric_provider_mask(text, &caps)?;
+                } else if caps.name("key").is_some() {
                     provider_mask(&caps)?;
                 } else if caps.name("escaped").is_some() || caps.name("entity").is_some() {
                     provider_mask(&caps)?;
@@ -1460,9 +1462,8 @@ fn project_rendered_fields(
         while let Some((other, next)) = fields.next_if(|(_, next)| next.start < span.end) {
             // The MSI rule accepts commas in unquoted command arguments. A numeric
             // provider member already has a boundary before the next JSON field.
-            if other == 2
-                && ((kind == 1 && next.start == span.start)
-                    || (kind == 6 && text[span.end..].starts_with([',', '}', ']'])))
+            if (kind == 1 && other == 2 && next.start == span.start)
+                || (kind == 6 && matches!(other, 1 | 2))
             {
                 continue;
             }
@@ -1783,17 +1784,41 @@ fn provider_mask(caps: &regex::Captures<'_>) -> Option<ProviderMask> {
     .then_some(ProviderMask::Sensitive)
 }
 
+const PROVIDER_MEMBER_KEY: &str = concat!(
+    r#"(?i)(?:(?P<key>"(?:\\[^\r\n]|[^"\\\r\n])+")"#,
+    r#"|&quot;(?P<entity>[\w. \t-]+)&quot;|\\"(?P<escaped>[\w. \t-]+)\\")\s*:\s*"#,
+);
+
 fn numeric_provider_field_re() -> &'static Regex {
     static FIELD: OnceLock<Regex> = OnceLock::new();
     FIELD.get_or_init(|| {
-        Regex::new(concat!(
-            r#"(?i)(?:(?P<key>"(?:\\[^\r\n]|[^"\\\r\n])+")"#,
-            r#"|&quot;(?P<entity>[\w. \t-]+)&quot;|\\"(?P<escaped>[\w. \t-]+)\\")\s*:\s*"#,
-            // A digit prefix can begin an opaque credential. Mask through the field boundary.
-            r"(?P<number>-?[0-9][^\s,;}\]<>]*)",
+        Regex::new(&format!(
+            r"{PROVIDER_MEMBER_KEY}(?P<number>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)"
         ))
         .expect("numeric provider field regex")
     })
+}
+
+fn numeric_provider_mask(text: &str, caps: &regex::Captures<'_>) -> Option<ProviderMask> {
+    let field = caps.get(0)?;
+    let before = text[..field.start()].trim_end();
+    let after = text[field.end()..].trim_start();
+    // Joined XML fields also reach the redactor as isolated key/value pairs.
+    if !before.is_empty() && !before.ends_with(['{', ',']) {
+        return None;
+    }
+    if let Some(next) = after.strip_prefix(',') {
+        static NEXT_KEY: OnceLock<Regex> = OnceLock::new();
+        let key = NEXT_KEY.get_or_init(|| {
+            Regex::new(&format!(r"\A{PROVIDER_MEMBER_KEY}")).expect("provider member key regex")
+        });
+        if !key.is_match(next.trim_start()) {
+            return None;
+        }
+    } else if !after.is_empty() && !after.starts_with('}') {
+        return None;
+    }
+    provider_mask(caps)
 }
 
 fn mask_numeric_provider_fields(source: RedactedText) -> RedactedText {
@@ -1801,7 +1826,7 @@ fn mask_numeric_provider_fields(source: RedactedText) -> RedactedText {
         return source;
     }
     source.replace_all(numeric_provider_field_re(), |source, caps| {
-        let Some(mask) = provider_mask(caps) else {
+        let Some(mask) = numeric_provider_mask(&source.text, caps) else {
             return source.slice(caps.get(0).expect("whole numeric field").range());
         };
         let quote = if caps.name("entity").is_some() {

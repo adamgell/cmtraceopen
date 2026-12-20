@@ -431,6 +431,37 @@ fn nested_security_labels_are_masked_in_fields_and_fallback_descriptions() {
 }
 
 #[test]
+fn numeric_provider_members_do_not_split_free_text_credentials() {
+    use cmtraceopen_parser::diagnosis::redact_event_message;
+
+    for message in [
+        "\"CredentialData\": 1234 fixture-tail\nErrorCode=0x80070005",
+        "\"UserName\": 1234 Fixture Person\nErrorCode=0x80070005",
+        r#""Password": 123,fixture-tail ErrorCode=0x80070005"#,
+        r#"{"CredentialData":1234,"UserName": 1234 , "EventID":326,"ErrorCode":"0x80070005","Password":123 }"#,
+    ] {
+        let projected = redact_event_message(message);
+        let json = export_records(&[record(message)], ExportFormat::Json).unwrap();
+        let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
+        for text in [&projected, &rows[0].message] {
+            for private in ["fixture-tail", "Fixture", "Person", ": 123", ":123"] {
+                assert!(!text.contains(private), "{message} -> {text}");
+            }
+            assert!(text.contains("0x80070005"), "{message} -> {text}");
+            if message.starts_with('{') {
+                let fields: serde_json::Value = serde_json::from_str(text).unwrap();
+                assert_eq!(fields["EventID"], 326);
+                assert_eq!(fields["ErrorCode"], "0x80070005");
+                for key in ["CredentialData", "UserName", "Password"] {
+                    assert!(fields[key].is_string(), "{text}");
+                }
+            }
+        }
+        assert_eq!(export_records(&rows, ExportFormat::Json).unwrap(), json);
+    }
+}
+
+#[test]
 fn numeric_password_prefix_never_exposes_the_remaining_value() {
     use cmtraceopen_parser::diagnosis::redact_event_message;
 
