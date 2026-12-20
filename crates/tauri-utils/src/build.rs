@@ -156,7 +156,7 @@ fn insert_into_xml(
   let mut reader = Reader::from_str(xml);
   let mut copied = 0;
   let mut in_block = false;
-  let mut block_depth = 0usize;
+  let mut target_stack = Vec::new();
 
   loop {
     let start = reader.buffer_position() as usize;
@@ -164,11 +164,11 @@ fn insert_into_xml(
     let end = reader.buffer_position() as usize;
     match event {
       Event::Comment(_) if xml[start..end] == block_comment => {
+        anyhow::ensure!(
+          target_stack.last() == Some(&true),
+          "Generated Android manifest marker outside <{parent_tag}>: {block_identifier}"
+        );
         if in_block {
-          anyhow::ensure!(
-            block_depth == 0,
-            "Generated Android manifest markers cross elements: {block_identifier}"
-          );
           copied = end;
           // Remove generated lines without consuming adjacent inline XML.
           let line_start = rewritten.rfind('\n').map_or(0, |i| i + 1);
@@ -181,15 +181,21 @@ fn insert_into_xml(
         }
         in_block = !in_block;
       }
-      Event::Start(_) if in_block => block_depth += 1,
-      Event::End(_) if in_block => {
+      Event::Start(tag) | Event::Empty(tag) if in_block && tag.name().as_ref() == parent_tag => {
+        anyhow::bail!("Generated Android manifest block encloses <{parent_tag}>: {block_identifier}");
+      }
+      Event::Start(tag) => target_stack.push(tag.name().as_ref() == parent_tag),
+      Event::End(_) => {
+        let Some(is_target) = target_stack.pop() else {
+          anyhow::bail!("Unmatched Android manifest closing tag");
+        };
+        if !is_target {
+          continue;
+        }
         anyhow::ensure!(
-          block_depth > 0,
+          !in_block,
           "Unmatched generated Android manifest marker: {block_identifier}"
         );
-        block_depth -= 1;
-      }
-      Event::End(tag) if tag.name().as_ref() == parent_tag => {
         rewritten.push_str(&xml[copied..start]);
         copied = start;
         let line = rewritten.rsplit('\n').next().unwrap();
@@ -212,10 +218,7 @@ fn insert_into_xml(
     }
   }
 
-  anyhow::ensure!(
-    !in_block,
-    "Unmatched generated Android manifest marker: {block_identifier}"
-  );
+  anyhow::ensure!(target_stack.is_empty(), "Unclosed Android manifest element");
   rewritten.push_str(&xml[copied..]);
   Ok(rewritten)
 }

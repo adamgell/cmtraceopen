@@ -69,6 +69,20 @@ fn marker_pair_must_share_the_same_parent() {
   for (parent, input) in [
     (
       "application",
+      format!("<manifest>{marker}<application><activity/></application>{marker}</manifest>"),
+    ),
+    (
+      "application",
+      format!("<manifest>{marker}<meta-data/>{marker}<application></application></manifest>"),
+    ),
+    (
+      "activity",
+      format!(
+        "<application><activity></activity>{marker}<meta-data/>{marker}<activity></activity></application>"
+      ),
+    ),
+    (
+      "application",
       format!("<manifest>{marker}<application>{marker}</application></manifest>"),
     ),
     (
