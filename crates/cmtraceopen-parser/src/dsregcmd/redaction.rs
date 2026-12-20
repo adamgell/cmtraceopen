@@ -1326,6 +1326,25 @@ fn collect_joininfo_keys(text: &str, literals: &mut IdentityLiterals) -> Result<
             .expect("JoinInfo GUID or certificate thumbprint")
     });
 
+    fn component(part: &str) -> Result<&str, &'static str> {
+        let value = part
+            .strip_prefix('{')
+            .and_then(|inner| inner.strip_suffix('}'))
+            .unwrap_or(part);
+        if value.is_empty() {
+            return Err(INVALID);
+        }
+        // An earlier export may have masked the same identity at any depth.
+        if value.contains(['[', ']'])
+            && (!value.starts_with('[')
+                || !value.ends_with(']')
+                || redact_field_value(KIND, value) != value)
+        {
+            return Err(INVALID);
+        }
+        Ok(value)
+    }
+
     for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
         let Some(root) = ROOT.find(line) else {
             continue;
@@ -1338,15 +1357,11 @@ fn collect_joininfo_keys(text: &str, literals: &mut IdentityLiterals) -> Result<
             .ok_or(INVALID)?
             .trim_end();
         let mut parts = path.split('\\');
-        let child = parts.next().ok_or(INVALID)?;
-        if parts.any(|part| part.is_empty() || part.contains(['[', ']'])) {
-            return Err(INVALID.into());
+        let id = component(parts.next().ok_or(INVALID)?)?;
+        for part in parts {
+            component(part)?;
         }
-        let id = child
-            .strip_prefix('{')
-            .and_then(|inner| inner.strip_suffix('}'))
-            .unwrap_or(child);
-        if id.starts_with('[') && redact_field_value(KIND, id) == id {
+        if id.starts_with('[') {
             continue;
         }
         if !IDENTIFIER.is_match(id) {

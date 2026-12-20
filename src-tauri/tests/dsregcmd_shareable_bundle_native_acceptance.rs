@@ -115,6 +115,7 @@ mod joininfo_controls {
         let raw = format!(
             "Windows Registry Editor Version 5.00\r\n\r\n\
              [{ROOT}\\{{{GUID}}}\\{OTHER}]\r\n\
+             [{ROOT}\\{{{GUID}}}\\{THUMBPRINT}]\r\n\
              [{ROOT}\\{THUMBPRINT}]\r\n\
              [HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments\\{{{OTHER}}}]\r\n"
         );
@@ -122,13 +123,17 @@ mod joininfo_controls {
         assert!(!once.to_ascii_uppercase().contains(GUID));
         assert!(!once.to_ascii_uppercase().contains(THUMBPRINT));
         assert_eq!(once.matches(OTHER).count(), 2);
-        assert_eq!(once.matches("[joininfo:").count(), 2);
+        assert_eq!(once.matches("[joininfo:").count(), 4);
         assert_eq!(project(&once).as_deref(), Some(once.as_str()));
     }
 
     #[test]
     fn refuses_broken_joininfo_headers_before_publication() {
-        for broken in [format!("[{ROOT}\\{GUID}"), format!("[{ROOT}\\{{{GUID}]")] {
+        for broken in [
+            format!("[{ROOT}\\{GUID}"),
+            format!("[{ROOT}\\{{{GUID}]"),
+            format!("[{ROOT}\\{GUID}\\[unrecognized]]"),
+        ] {
             let raw = format!("Windows Registry Editor Version 5.00\n\n{broken}\n");
             assert!(project(&raw).is_none(), "malformed JoinInfo was published");
         }
