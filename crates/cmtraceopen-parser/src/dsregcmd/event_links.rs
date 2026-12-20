@@ -91,7 +91,7 @@ mod tests {
     use crate::intune::apps::windows::ime::models::{
         EventLogAnalysis, EventLogAnalysisSource, EventLogChannel, EventLogEntry, EventLogSeverity,
     };
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     const SAMPLE: &str = r#"
  AzureAdJoined : NO
@@ -141,7 +141,8 @@ mod tests {
             event_log_analysis: events,
             ..Default::default()
         };
-        crate::dsregcmd::analyze_text_with_evidence(text, evidence, Utc::now()).expect("analyze")
+        crate::dsregcmd::analyze_text_with_evidence(text, evidence, Timestamp::now())
+            .expect("analyze")
     }
 
     fn linked_ids(result: &crate::dsregcmd::models::DsregcmdAnalysisResult) -> Vec<(u64, String)> {

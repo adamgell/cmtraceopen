@@ -7,11 +7,12 @@
 //! lives here so that whole-file parsing and incremental tailing share exactly
 //! one set of dialect regexes.
 
-use chrono::{DateTime, NaiveDateTime};
+use jiff::{civil::DateTime, tz::Offset};
 use regex::{Captures, Regex};
 use std::sync::OnceLock;
 
 use crate::models::log_entry::{LogEntry, LogFormat, Severity};
+use crate::timestamp::{clock_has_leap_second, EvidenceTimestamp};
 
 /// Maximum UTF-8 byte length of one in-memory Device Inventory logical record.
 ///
@@ -514,9 +515,10 @@ fn looks_like_harvester_record(line: &str) -> bool {
 fn parse_harvester(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
     let date = caps.name("date").expect("date capture").as_str();
     let time = caps.name("time").expect("time capture").as_str();
-    let timestamp =
-        NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%m/%d/%Y %I:%M:%S %p").ok();
+    let timestamp = DateTime::strptime("%m/%d/%Y %I:%M:%S %p", format!("{date} {time}")).ok();
     let valid = timestamp.is_some();
+    let (timestamp, timestamp_display) =
+        inventory_timestamp_fields(timestamp, time, "%m-%d-%Y %H:%M:");
     let message = caps.name("message").expect("message capture").as_str();
     let severity = match caps.name("level").expect("level capture").as_str() {
         "Information" => Severity::Info,
@@ -531,9 +533,8 @@ fn parse_harvester(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
             message,
             severity,
             EntryMetadata {
-                timestamp: timestamp.map(|value| value.and_utc().timestamp_millis()),
-                timestamp_display: timestamp
-                    .map(|value| value.format("%m-%d-%Y %H:%M:%S.000").to_string()),
+                timestamp,
+                timestamp_display,
                 ..EntryMetadata::default()
             },
         ),
@@ -543,7 +544,7 @@ fn parse_harvester(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
 
 fn parse_adaptor(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
     let timestamp_text = caps.name("timestamp").expect("timestamp capture").as_str();
-    let timestamp = NaiveDateTime::parse_from_str(timestamp_text, "%a %b %e %H:%M:%S %Y").ok();
+    let timestamp = DateTime::strptime("%a %b %e %H:%M:%S %Y", timestamp_text).ok();
     // `(?P<pid>\d+)` bounds the character class but not the digit count, so a
     // log line can carry a PID wider than u32. Log content is untrusted, and
     // this same path runs inside the tail thread, so an unreadable PID degrades
@@ -555,6 +556,8 @@ fn parse_adaptor(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
         .parse::<u32>()
         .ok();
     let valid = timestamp.is_some() && pid.is_some();
+    let (timestamp, timestamp_display) =
+        inventory_timestamp_fields(timestamp, timestamp_text, "%Y-%m-%d %H:%M:");
     let message = caps.name("message").expect("message capture").as_str();
 
     (
@@ -563,9 +566,8 @@ fn parse_adaptor(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
             message,
             Severity::Info,
             EntryMetadata {
-                timestamp: timestamp.map(|value| value.and_utc().timestamp_millis()),
-                timestamp_display: timestamp
-                    .map(|value| value.format("%Y-%m-%d %H:%M:%S.000").to_string()),
+                timestamp,
+                timestamp_display,
                 thread: pid,
                 thread_display: pid.map(|pid| format!("{pid} (0x{pid:X})")),
                 ..EntryMetadata::default()
@@ -575,12 +577,31 @@ fn parse_adaptor(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
     )
 }
 
+fn inventory_timestamp_fields(
+    timestamp: Option<DateTime>,
+    source_clock: &str,
+    display_prefix: &str,
+) -> (Option<i64>, Option<String>) {
+    let leap = clock_has_leap_second(source_clock);
+    let epoch = timestamp
+        .and_then(|value| Offset::UTC.to_timestamp(value).ok())
+        .and_then(|instant| EvidenceTimestamp::new(instant, leap))
+        .map(EvidenceTimestamp::epoch_millis);
+    let display = timestamp.map(|value| {
+        let second = if leap { 60 } else { value.second() };
+        format!("{}{second:02}.000", value.strftime(display_prefix))
+    });
+    (epoch, display)
+}
+
 fn parse_rotation(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
     let timestamp_text = caps.name("timestamp").expect("timestamp capture").as_str();
-    let timestamp = DateTime::parse_from_rfc3339(timestamp_text).ok();
+    let timestamp = crate::timestamp::parse_rfc3339_zoned(timestamp_text).ok();
     let valid = timestamp.is_some();
     let message = caps.name("message").expect("message capture").as_str();
-    let timezone_offset = timestamp.map(|value| value.offset().local_minus_utc() / 60);
+    let timezone_offset = timestamp
+        .as_ref()
+        .map(|value| value.offset().seconds() / 60);
 
     // Severity is neutral here and resolved in `parse_content` once
     // continuations have been attached: the contract is Error only when the
@@ -592,9 +613,21 @@ fn parse_rotation(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
             message,
             Severity::Info,
             EntryMetadata {
-                timestamp: timestamp.map(|value| value.timestamp_millis()),
-                timestamp_display: timestamp
-                    .map(|value| value.format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
+                timestamp: timestamp.as_ref().map(|value| {
+                    crate::timestamp::epoch_millis(value.timestamp())
+                        + if timestamp_text.get(17..19) == Some("60") {
+                            1000
+                        } else {
+                            0
+                        }
+                }),
+                timestamp_display: timestamp.map(|value| {
+                    let mut display = value.strftime("%Y-%m-%d %H:%M:%S%.3f").to_string();
+                    if timestamp_text.get(17..19) == Some("60") {
+                        display.replace_range(17..19, "60");
+                    }
+                    display
+                }),
                 timezone_offset,
                 ..EntryMetadata::default()
             },

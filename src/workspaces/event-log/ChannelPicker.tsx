@@ -1,20 +1,16 @@
-import { memo, useMemo, useRef, useState, useEffect, useCallback } from "react";
+import { memo, useMemo, useRef, useState, useCallback } from "react";
 import {
   Button,
-  Dialog,
-  DialogActions,
-  DialogBody,
-  DialogContent,
-  DialogSurface,
-  DialogTitle,
   Input,
-  Select,
   tokens,
 } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
-import { useModalOwnership } from "../../hooks/use-modal-ownership";
 import { useUiStore } from "../../stores/ui-store";
-import { cancelActiveLoad, channelCanHoldEvents, useEvtxStore } from "./evtx-store";
+import { cancelActiveLoad, channelCanHoldEvents, isEventLogSourceClearing, useEvtxStore } from "./evtx-store";
+import { ChannelClearControls, ChannelClearDialog } from "./ChannelClearControls";
+import { useChannelClear } from "./use-channel-clear";
+import { EvtxResizeHandle } from "./EvtxResizeHandle";
+import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
 import type { EvtxChannelInfo } from "./types";
 
 // ── Tree data structure ─────────────────────────────────────────────────────
@@ -110,34 +106,18 @@ function getSortedChildren(node: TreeNode): TreeNode[] {
 
 const MIN_SIDEBAR_WIDTH = 200;
 const MAX_SIDEBAR_WIDTH = 500;
-const DEFAULT_SIDEBAR_WIDTH = 300;
+const DEFAULT_SIDEBAR_WIDTH = 250;
+const CHANNEL_PANE_ID = "evtx-channel-pane";
 
 // ── Component ───────────────────────────────────────────────────────────────
 
 export function ChannelPicker() {
   const tailMode = useEvtxStore((s) => s.tailMode);
+  const clearingSource = useEvtxStore(isEventLogSourceClearing);
   const startLiveTail = useEvtxStore((s) => s.startLiveTail);
   const stopLiveTail = useEvtxStore((s) => s.stopLiveTail);
   const clearChannel = useEvtxStore((s) => s.clearChannel);
-  const [clearTarget, setClearTarget] = useState<string | null>(null);
-  const clearTargetRef = useRef<string | null>(null);
-  const clearInFlightRef = useRef<string | null>(null);
-  const clearSelectRef = useRef<HTMLSelectElement | null>(null);
-  const clearStatusRef = useRef<HTMLDivElement | null>(null);
-  const clearAlertRef = useRef<HTMLDivElement | null>(null);
   const channelFilterRef = useRef<HTMLInputElement | null>(null);
-  const restoreClearFocusRef = useRef(false);
-  const clearWorkflowOwnsFocusRef = useRef(false);
-  const clearExternalFocusTargetRef = useRef<HTMLElement | null>(null);
-  const clearDialogWasOpenRef = useRef(false);
-  const clearDialogSubmittedRef = useRef(false);
-  const [clearingChannel, setClearingChannel] = useState<string | null>(null);
-  const [confirmClear, setConfirmClear] = useState(false);
-  const ownsClearConfirmation = useModalOwnership(
-    "eventLogChannelClear",
-    confirmClear,
-  );
-  const [clearError, setClearError] = useState<string | null>(null);
   const channels = useEvtxStore((s) => s.channels);
   const selectedChannels = useEvtxStore((s) => s.selectedChannels);
   const toggleChannel = useEvtxStore((s) => s.toggleChannel);
@@ -155,93 +135,25 @@ export function ChannelPicker() {
   const [search, setSearch] = useState("");
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(["Windows Logs"]));
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
-  const resizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  // On a narrow window the workspace caps this pane below `sidebarWidth`; the handle reports and
+  // steps from the width actually rendered, and its maximum never exceeds the cap.
+  const { ref: paneRef, ...paneMeasure } = useRowCappedSize(2, sidebarWidth);
+  const resizeRange = effectiveResizeRange(
+    sidebarWidth,
+    MIN_SIDEBAR_WIDTH,
+    MAX_SIDEBAR_WIDTH,
+    paneMeasure,
+  );
 
-  useEffect(() => {
-    if (clearingChannel !== null) {
-      clearStatusRef.current?.focus();
-      return;
-    }
-    if (!restoreClearFocusRef.current) return;
-    restoreClearFocusRef.current = false;
-    clearExternalFocusTargetRef.current = null;
-    if (clearError !== null) {
-      clearAlertRef.current?.focus();
-    } else {
-      (clearSelectRef.current ?? channelFilterRef.current)?.focus();
-    }
-  }, [clearingChannel, clearError]);
-
-  useEffect(() => {
-    if (clearingChannel === null) {
-      const previousTarget = clearExternalFocusTargetRef.current;
-      clearExternalFocusTargetRef.current = null;
-      if (
-        previousTarget !== null &&
-        !previousTarget.isConnected &&
-        document.activeElement === document.body &&
-        useUiStore.getState().modalOwner === null
-      ) {
-        channelFilterRef.current?.focus();
-      }
-      return;
-    }
-
-    const rememberExternalFocus = (event: FocusEvent) => {
-      if (
-        event.target instanceof HTMLElement &&
-        event.target !== clearStatusRef.current
-      ) {
-        clearExternalFocusTargetRef.current = event.target;
-      }
-    };
-    document.addEventListener("focusin", rememberExternalFocus);
-    return () => document.removeEventListener("focusin", rememberExternalFocus);
-  }, [clearingChannel]);
-
-  useEffect(() => {
-    if (confirmClear) {
-      clearDialogWasOpenRef.current = true;
-      return;
-    }
-    if (!clearDialogWasOpenRef.current) return;
-    clearDialogWasOpenRef.current = false;
-    if (!clearDialogSubmittedRef.current) {
-      (clearSelectRef.current ?? channelFilterRef.current)?.focus();
-    }
-    clearDialogSubmittedRef.current = false;
-  }, [confirmClear]);
-
-  useEffect(() => {
-    if (clearingChannel !== null) return;
-    const target = clearTargetRef.current;
-    if (target === null || loadedChannels.has(target)) return;
-    clearTargetRef.current = null;
-    setClearTarget(null);
-    setClearError(null);
-  }, [clearingChannel, loadedChannels]);
-
-  useEffect(() => {
-    const onMouseMove = (e: MouseEvent) => {
-      if (!resizeRef.current) return;
-      setSidebarWidth(
-        Math.max(MIN_SIDEBAR_WIDTH, Math.min(resizeRef.current.startWidth + (e.clientX - resizeRef.current.startX), MAX_SIDEBAR_WIDTH))
-      );
-    };
-    const onMouseUp = () => {
-      if (resizeRef.current) {
-        resizeRef.current = null;
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-      }
-    };
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
-    return () => {
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
-    };
-  }, []);
+  const clearWorkflow = useChannelClear({
+    clearChannel,
+    loadedChannels,
+    channelFilterRef,
+    isDeferredError: (channel, message) => {
+      const deferred = useEvtxStore.getState().deferredClearError;
+      return deferred?.channel === channel && deferred.message === message;
+    },
+  });
 
   const { windowsLogs, serviceTree } = useMemo(() => buildTree(channels), [channels]);
 
@@ -266,14 +178,30 @@ export function ChannelPicker() {
   }, []);
 
   return (
-    <div style={{ display: "flex", flexShrink: 0 }}>
+    // The pane is exactly `sidebarWidth` wide including its 1 px right border (spec 5.2). The
+    // resize strip is overlaid on that border rather than adding a band beside it.
+    <div
+      id={CHANNEL_PANE_ID}
+      ref={paneRef}
+      style={{
+        display: "flex",
+        // Shrinkable only so the 40% cap on the workspace's channel wrapper (the body row's
+        // flex child) can take effect. A percentage cap here would resolve against that
+        // shrink-to-fit wrapper, i.e. against the pane's own width.
+        flexShrink: 1,
+        position: "relative",
+        boxSizing: "border-box",
+        width: `${sidebarWidth}px`,
+        minWidth: 0,
+        borderRight: `1px solid ${tokens.colorNeutralStroke2}`,
+      }}
+    >
       <div
         style={{
           display: "flex",
           flexDirection: "column",
           height: "100%",
-          width: `${sidebarWidth}px`,
-          minWidth: `${MIN_SIDEBAR_WIDTH}px`,
+          width: "100%",
           backgroundColor: tokens.colorNeutralBackground2,
           overflow: "hidden",
         }}
@@ -333,6 +261,7 @@ export function ChannelPicker() {
                   <Button
                     size="small"
                     appearance="primary"
+                    disabled={clearingSource}
                     onClick={loadSelectedChannels}
                     style={{ flex: 1, fontSize: `${metrics.fontSize}px` }}
                   >
@@ -343,7 +272,7 @@ export function ChannelPicker() {
               <Button
                 size="small"
                 appearance="subtle"
-                disabled={isLoading}
+                disabled={isLoading || clearingSource}
                 onClick={refreshLoadedChannels}
                 title="Reload all loaded channels"
                 style={{ fontSize: `${metrics.fontSize}px` }}
@@ -358,7 +287,7 @@ export function ChannelPicker() {
                 <Button
                   size="small"
                   appearance={tailMode ? "secondary" : "subtle"}
-                  disabled={isLoading}
+                  disabled={isLoading || clearingSource}
                   onClick={() => {
                     void (tailMode ? stopLiveTail() : startLiveTail());
                   }}
@@ -375,140 +304,18 @@ export function ChannelPicker() {
                   </span>
                 )}
               </div>
-              <div style={{ display: "flex", gap: "4px", alignItems: "center" }}>
-                <Select
-                  ref={clearSelectRef}
-                  aria-label="Channel to clear"
-                  value={clearTarget ?? ""}
-                  disabled={clearingChannel !== null}
-                  onChange={(_, data) => {
-                    const channel = data.value || null;
-                    clearTargetRef.current = channel;
-                    setClearTarget(channel);
-                    setClearError(null);
-                  }}
-                  style={{ flex: 1, minWidth: 0, fontSize: `${metrics.fontSize}px` }}
-                >
-                  <option value="">Select channel to clear…</option>
-                  {[...loadedChannels].sort().map((channel) => (
-                    <option key={channel} value={channel}>
-                      {channel}
-                    </option>
-                  ))}
-                </Select>
-                <Button
-                  disabled={!clearTarget || isLoading || clearingChannel !== null}
-                  onClick={() => {
-                    if (!clearTarget) return;
-                    clearDialogSubmittedRef.current = false;
-                    setClearError(null);
-                    setConfirmClear(true);
-                  }}
-                  style={{ fontSize: `${metrics.fontSize}px` }}
-                >
-                  Clear
-                </Button>
-              </div>
-              {clearingChannel !== null && (
-                <div
-                  ref={clearStatusRef}
-                  role="status"
-                  tabIndex={-1}
-                  onFocus={() => {
-                    clearWorkflowOwnsFocusRef.current = true;
-                  }}
-                  onBlur={() => {
-                    clearWorkflowOwnsFocusRef.current = false;
-                  }}
-                  style={{ fontSize: `${smallFontSize}px` }}
-                >
-                  Clearing {clearingChannel}…
-                </div>
-              )}
-              {clearError && (
-                <div
-                  ref={clearAlertRef}
-                  role="alert"
-                  tabIndex={-1}
-                  style={{
-                    color: tokens.colorPaletteRedForeground1,
-                    fontSize: `${smallFontSize}px`,
-                  }}
-                >
-                  {clearError}
-                </div>
-              )}
+              <ChannelClearControls
+                workflow={clearWorkflow}
+                loadedChannels={loadedChannels}
+                isLoading={isLoading}
+                isClearingSource={clearingSource}
+                fontSize={metrics.fontSize}
+                smallFontSize={smallFontSize}
+              />
             </>
           )}
         </div>
-        <Dialog
-          open={ownsClearConfirmation}
-          onOpenChange={(_, data) => {
-            setConfirmClear(data.open);
-            if (data.open) setClearError(null);
-          }}
-        >
-          <DialogSurface>
-            <DialogBody>
-              <DialogTitle>Clear event channel?</DialogTitle>
-              <DialogContent>
-                This permanently removes every event currently stored in{" "}
-                <strong>{clearingChannel ?? clearTarget}</strong>. The action requires an
-                already elevated application and cannot be undone.
-              </DialogContent>
-              <DialogActions>
-                <Button appearance="secondary" onClick={() => setConfirmClear(false)}>
-                  Cancel
-                </Button>
-                <Button
-                  appearance="primary"
-                  onClick={() => {
-                    if (!clearTarget || clearInFlightRef.current !== null) return;
-                    const channel = clearTarget;
-                    clearDialogSubmittedRef.current = true;
-                    clearWorkflowOwnsFocusRef.current = true;
-                    clearExternalFocusTargetRef.current = null;
-                    clearInFlightRef.current = channel;
-                    setClearingChannel(channel);
-                    setClearError(null);
-                    setConfirmClear(false);
-                    const releasePendingClear = () => {
-                      if (clearInFlightRef.current !== channel) return false;
-                      restoreClearFocusRef.current = clearWorkflowOwnsFocusRef.current;
-                      clearWorkflowOwnsFocusRef.current = false;
-                      clearInFlightRef.current = null;
-                      setClearingChannel(null);
-                      return clearTargetRef.current === channel;
-                    };
-                    void clearChannel(channel, true)
-                      .then((result) => {
-                        if (!releasePendingClear()) return;
-                        if (result.status === "cleared") {
-                          clearTargetRef.current = null;
-                          setClearTarget(null);
-                          setClearError(null);
-                        } else if ("detail" in result) {
-                          setClearError(result.detail);
-                        } else {
-                          setClearError(
-                            result.status === "cancelled"
-                              ? "Clear was cancelled."
-                              : `${channel} is already empty.`
-                          );
-                        }
-                      })
-                      .catch((error: unknown) => {
-                        if (!releasePendingClear()) return;
-                        setClearError(error instanceof Error ? error.message : String(error));
-                      });
-                  }}
-                >
-                  Clear channel
-                </Button>
-              </DialogActions>
-            </DialogBody>
-          </DialogSurface>
-        </Dialog>
+        <ChannelClearDialog workflow={clearWorkflow} />
 
         {/* Tree */}
         <div style={{ flex: 1, overflowY: "auto", padding: "2px 0", fontSize: `${metrics.fontSize}px` }}>
@@ -593,19 +400,20 @@ export function ChannelPicker() {
         </div>
       </div>
 
-      {/* Resize handle */}
-      <div
-        style={{
-          width: "4px",
-          cursor: "col-resize",
-          backgroundColor: tokens.colorNeutralStroke2,
-          flexShrink: 0,
-        }}
-        onMouseDown={(e) => {
-          e.preventDefault();
-          resizeRef.current = { startX: e.clientX, startWidth: sidebarWidth };
-          document.body.style.cursor = "col-resize";
-          document.body.style.userSelect = "none";
+      <EvtxResizeHandle
+        orientation="vertical"
+        edge="end"
+        label="Resize channel pane"
+        controls={CHANNEL_PANE_ID}
+        value={resizeRange.value}
+        min={resizeRange.min}
+        max={resizeRange.max}
+        direction={1}
+        onChange={(next) => {
+          // Only an interaction that changes the visible width may change the stored one; while
+          // the cap binds, a proposal equal to the rendered width must not overwrite the request.
+          const proposed = proposeResize(next, resizeRange);
+          if (proposed !== null) setSidebarWidth(proposed);
         }}
       />
     </div>

@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
@@ -13,10 +14,12 @@ use super::bundle_ops::{
 };
 use super::known_sources::KnownSourcePathKind;
 use crate::intune::apps::windows::ime::models::EvidenceBundleMetadata;
-use crate::models::log_entry::{AggregateParsedFileResult, LogEntry, ParseResult, PathDiagnostic};
+use crate::models::log_entry::{
+    AggregateParsedFileResult, LogEntry, ParseResult, ParserKind, PathDiagnostic,
+};
 use crate::parser;
 use crate::state::app_state::{AppState, OpenFile};
-use crate::watcher::tail::InitialLogicalRecord;
+use crate::watcher::tail::{InitialLogicalRecord, OrdinaryTailSeed, TailStart};
 const MAX_FOLDER_LISTING_ENTRIES: usize = 4_096;
 const MAX_FOLDER_LISTING_WORK: usize = 16_384;
 const MAX_FOLDER_LISTING_ERRORS: usize = 4_096;
@@ -156,6 +159,8 @@ pub struct NativeParseResult {
     #[serde(flatten)]
     pub result: ParseResult,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordinary_tail_seed: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub firewall_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub firewall_decoding: Option<crate::watcher::firewall::FirewallDecodingStatus>,
@@ -171,6 +176,8 @@ impl std::ops::Deref for NativeParseResult {
 pub struct NativeAggregateFileResult {
     #[serde(flatten)]
     pub result: AggregateParsedFileResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordinary_tail_seed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub firewall_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,10 +202,14 @@ pub struct NativeAggregateParseResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub child_errors: Vec<PathDiagnostic>,
 }
-fn prepare_open_result(artifacts: parser::NativeParseArtifacts) -> (NativeParseResult, OpenFile) {
+fn prepare_open_result(
+    artifacts: parser::NativeParseArtifacts,
+) -> (NativeParseResult, OpenFile, u32) {
     let parser::NativeParseArtifacts {
+        prefix_sha256,
         result,
         selection,
+        next_tail_line,
         identity,
         firewall,
     } = artifacts;
@@ -206,11 +217,13 @@ fn prepare_open_result(artifacts: parser::NativeParseArtifacts) -> (NativeParseR
     let firewall =
         firewall.map(|snapshot| crate::watcher::firewall::FirewallOwner::new(snapshot, identity));
     let response = NativeParseResult {
+        ordinary_tail_seed: None,
         firewall_session_id: firewall.as_ref().map(|owner| owner.session_id.clone()),
         firewall_decoding: firewall.as_ref().map(|owner| owner.decoding.clone()),
         result,
     };
     let opened = OpenFile {
+        prefix_sha256,
         path: PathBuf::from(&response.file_path),
         parser_selection: selection,
         initial_logical_record,
@@ -218,26 +231,78 @@ fn prepare_open_result(artifacts: parser::NativeParseArtifacts) -> (NativeParseR
         file_identity: identity,
         firewall,
     };
-    (response, opened)
+    (response, opened, next_tail_line)
+}
+
+fn next_record_id(entries: &[LogEntry]) -> u64 {
+    entries.last().map_or(0, |entry| entry.id.saturating_add(1))
+}
+
+fn ordinary_tail_seed(
+    opened: &OpenFile,
+    next_id: u64,
+    next_line: u32,
+) -> Result<Option<String>, crate::error::AppError> {
+    if matches!(
+        opened.parser_selection.parser,
+        ParserKind::WindowsFirewall | ParserKind::Registry
+    ) {
+        return Ok(None);
+    }
+    let Some(prefix_sha256) = opened.prefix_sha256 else {
+        return Ok(None);
+    };
+    OrdinaryTailSeed {
+        path: opened.path.clone(),
+        start: TailStart {
+            prefix_sha256,
+            replay_from_start: false,
+            byte_offset: opened.byte_offset,
+            parser_selection: opened.parser_selection.clone(),
+            next_id,
+            next_line,
+            initial_logical_record: opened.initial_logical_record.clone(),
+            file_identity: opened.file_identity,
+        },
+    }
+    .encode()
+    .map(Some)
+}
+
+fn remember_firewall_source(files: &mut HashMap<PathBuf, OpenFile>, opened: OpenFile) {
+    if opened.firewall.is_some() {
+        files.insert(opened.path.clone(), opened);
+    } else {
+        files.remove(&opened.path);
+    }
 }
 
 // ── Tauri Commands ──────────────────────────────────────────────────────
 
 /// Open and parse a log file, auto-detecting its format.
-/// Stores the backend parser selection in AppState for tail reading.
+/// Return the ordinary watch seed with the parse, or store a firewall owner.
 #[tauri::command]
 pub fn open_log_file(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<NativeParseResult, crate::error::AppError> {
-    let artifacts = parser::parse_file_with_artifacts(&path)
-        .map_err(|reason| classify_open_failure(&path, reason))?;
-    let (result, opened) = prepare_open_result(artifacts);
-    state
+    open_log_file_impl(&path, &state)
+}
+
+pub(super) fn open_log_file_impl(
+    path: &str,
+    state: &AppState,
+) -> Result<NativeParseResult, crate::error::AppError> {
+    let artifacts = parser::parse_file_with_artifacts(path)
+        .map_err(|reason| classify_open_failure(path, reason))?;
+    let (mut result, opened, next_line) = prepare_open_result(artifacts);
+    result.ordinary_tail_seed =
+        ordinary_tail_seed(&opened, next_record_id(&result.entries), next_line)?;
+    let mut files = state
         .open_files
         .lock()
-        .map_err(|e| crate::error::AppError::State(e.to_string()))?
-        .insert(opened.path.clone(), opened);
+        .map_err(|e| crate::error::AppError::State(e.to_string()))?;
+    remember_firewall_source(&mut files, opened);
     Ok(result)
 }
 
@@ -245,8 +310,7 @@ pub fn open_log_file(
 /// IPC response. This eliminates N-1 IPC round-trips compared to calling
 /// `open_log_file` N times individually from the frontend.
 ///
-/// Each file is parsed independently and its backend parser selection is stored
-/// in AppState for future tail reading.
+/// Each file has its own ordinary watch seed or firewall owner.
 /// Payload emitted as `"parse-progress"` for each file that finishes parsing.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -371,8 +435,10 @@ pub fn parse_files_batch(
     for item in results {
         match item {
             Ok(artifacts) => {
-                let (result, opened) = prepare_open_result(artifacts);
-                open_files.insert(opened.path.clone(), opened);
+                let (mut result, opened, next_line) = prepare_open_result(artifacts);
+                result.ordinary_tail_seed =
+                    ordinary_tail_seed(&opened, next_record_id(&result.entries), next_line)?;
+                remember_firewall_source(&mut open_files, opened);
                 parse_results.push(result);
             }
             Err(_) => {
@@ -392,7 +458,7 @@ pub fn parse_files_batch(
 }
 
 /// Open and parse every file in a folder, returning one combined log stream.
-/// Stores backend parser selections in AppState so each included file can be tailed.
+/// Keep each child's watch seed or firewall ownership separate.
 #[tauri::command]
 pub fn open_log_folder_aggregate(
     path: String,
@@ -442,13 +508,15 @@ fn open_log_folder_aggregate_impl(
                 continue;
             }
         };
-        let (response, opened) = prepare_open_result(artifacts);
+        let (response, opened, next_line) = prepare_open_result(artifacts);
         let final_entry_line_number = response.entries.last().map(|entry| entry.line_number);
+        let next_id = next_record_id(&response.entries);
         let result = response.result;
         total_lines = total_lines.saturating_add(result.total_lines);
         parse_errors = parse_errors.saturating_add(result.parse_errors);
         aggregate_entries.extend(result.entries);
         aggregate_files.push(NativeAggregateFileResult {
+            ordinary_tail_seed: None,
             firewall_session_id: response.firewall_session_id,
             firewall_decoding: response.firewall_decoding,
             firewall_coverage: result.firewall_coverage,
@@ -460,7 +528,7 @@ fn open_log_folder_aggregate_impl(
                 byte_offset: result.byte_offset,
             },
         });
-        open_file_states.push((opened, result.total_lines, final_entry_line_number));
+        open_file_states.push((opened, next_id, next_line, final_entry_line_number));
     }
 
     let file_order: std::collections::HashMap<String, usize> = aggregate_files
@@ -485,7 +553,9 @@ fn open_log_folder_aggregate_impl(
             .open_files
             .lock()
             .map_err(|e| crate::error::AppError::State(e.to_string()))?;
-        for (mut opened, file_total_lines, final_entry_line_number) in open_file_states {
+        for ((mut opened, next_id, next_line, final_entry_line_number), file) in
+            open_file_states.into_iter().zip(&mut aggregate_files)
+        {
             if InitialLogicalRecord::supports_parser(&opened.parser_selection) {
                 let file_path = opened.path.to_string_lossy();
                 opened.initial_logical_record = final_entry_line_number
@@ -497,12 +567,13 @@ fn open_log_folder_aggregate_impl(
                     .and_then(|entry| {
                         InitialLogicalRecord::from_entry(
                             entry,
-                            file_total_lines,
+                            file.total_lines,
                             &opened.parser_selection,
                         )
                     });
             }
-            open_files.insert(opened.path.clone(), opened);
+            file.ordinary_tail_seed = ordinary_tail_seed(&opened, next_id, next_line)?;
+            remember_firewall_source(&mut open_files, opened);
         }
     }
 
@@ -543,22 +614,13 @@ pub fn write_text_output_file(
     fs::write(&path, contents).map_err(crate::error::AppError::Io)
 }
 
-/// Returns file paths passed as CLI arguments at startup via OS file association.
-///
-/// When the user opens `.log` files with CMTrace Open (e.g. by selecting
-/// multiple files and choosing "Open with"), the OS launches the application
-/// with the file paths as command-line arguments. This command retrieves those
-/// paths so the frontend can open them. Consumed on the first call.
+/// Claims startup arguments and Finder documents together so the frontend
+/// can open a multi-file selection as one stream. Later claims return no paths.
 #[tauri::command]
 pub fn get_initial_file_paths(
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, crate::error::AppError> {
-    let mut guard = state
-        .initial_file_paths
-        .lock()
-        .map_err(|e| crate::error::AppError::State(e.to_string()))?;
-    let paths = std::mem::take(&mut *guard);
-    Ok(paths)
+    state.take_initial_file_paths()
 }
 
 /// Returns the file paths a second launch handed to the window that is running.
@@ -1181,8 +1243,9 @@ mod tests {
         open_log_folder_aggregate_impl, PathDiagnostic, MAX_FOLDER_LISTING_ERRORS,
     };
     use crate::state::app_state::AppState;
+    use crate::watcher::tail::OrdinaryTailSeed;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Proves the wiring, not just the classifier: an unreadable folder must
@@ -1301,14 +1364,18 @@ mod tests {
             .find(|entry| entry.file_path == later_path)
             .expect("later aggregate entry")
             .id;
-        let stored_seed_id = state
-            .open_files
-            .lock()
-            .expect("open files lock")
-            .get(PathBuf::from(later_path.as_ref()).as_path())
-            .and_then(|open_file| open_file.initial_logical_record.as_ref())
-            .expect("later aggregate tail seed")
-            .entry_id_for_test();
+        let file_seed = result
+            .files
+            .iter()
+            .find(|file| file.file_path == later_path)
+            .and_then(|file| file.ordinary_tail_seed.as_deref())
+            .expect("later aggregate tail seed");
+        let stored_seed_id =
+            OrdinaryTailSeed::decode_for_path(file_seed, Path::new(later_path.as_ref()))
+                .expect("seed belongs to the later file")
+                .initial_logical_record
+                .expect("later aggregate tail seed")
+                .entry_id_for_test();
 
         fs::remove_dir_all(&dir).expect("remove temp aggregate folder");
 
@@ -1763,7 +1830,7 @@ mod firewall_wire_tests {
         let path = dir.path().join("invented.log");
         std::fs::write(&path, SYNTHETIC).unwrap();
         let a = parser::parse_file_with_artifacts(path.to_str().unwrap()).unwrap();
-        let (response, opened) = prepare_open_result(a);
+        let (response, opened, _) = prepare_open_result(a);
         assert_eq!(
             response.firewall_session_id.as_deref(),
             Some(opened.firewall.as_ref().unwrap().session_id.as_str())
@@ -1776,7 +1843,7 @@ mod firewall_wire_tests {
             1
         );
         std::fs::write(&path, "ordinary text\n").unwrap();
-        let (response, opened) =
+        let (response, opened, _) =
             prepare_open_result(parser::parse_file_with_artifacts(path.to_str().unwrap()).unwrap());
         let wire = serde_json::to_value(&response).unwrap();
         assert!(wire.get("firewallSessionId").is_none());

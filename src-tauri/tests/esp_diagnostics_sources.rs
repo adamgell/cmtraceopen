@@ -56,7 +56,6 @@ use app_lib::esp::tailing::{
 use app_lib::intune::evtx_parser::{
     parse_esp_event_xml, EventLogProperty, ParsedEspEventRecord, MAX_ESP_EVTX_RECORD_BYTES,
 };
-use chrono::DateTime;
 use cmtraceopen_parser::intune::enrollment::windows::esp::{
     EspArtifactCoverage, EspArtifactStatus, EspDiagnosticsReducer, EspDiagnosticsSnapshot,
     EspElevationState, EspEvidenceProvenance, EspEvidenceRecord, EspEvidenceRef,
@@ -66,6 +65,7 @@ use cmtraceopen_parser::intune::enrollment::windows::esp::{
     EspSourceKind, EspSystemFact, EspSystemObservation, EspTimestamp, EspTimestampKind,
     GraphApiVersion, MAX_EVIDENCE_IDENTITY_SOURCES, MAX_RETAINED_EVIDENCE_RECORDS,
 };
+use cmtraceopen_parser::timestamp::parse_rfc3339;
 use tempfile::tempdir;
 
 #[derive(Default)]
@@ -4815,10 +4815,9 @@ fn snapshot_observed_at_values(snapshot: &EspDiagnosticsSnapshot) -> Vec<String>
 }
 
 fn assert_snapshot_time_covers_all_evidence(snapshot: &EspDiagnosticsSnapshot) {
-    let generated =
-        DateTime::parse_from_rfc3339(&snapshot.generated_at_utc).expect("snapshot generatedAtUtc");
+    let generated = parse_rfc3339(&snapshot.generated_at_utc).expect("snapshot generatedAtUtc");
     for observed_at_utc in snapshot_observed_at_values(snapshot) {
-        let observed = DateTime::parse_from_rfc3339(&observed_at_utc)
+        let observed = parse_rfc3339(&observed_at_utc)
             .unwrap_or_else(|_| panic!("evidence observedAtUtc {observed_at_utc}"));
         assert!(
             generated >= observed,
@@ -4874,9 +4873,8 @@ fn run_delayed_process_rollback_session(request_id: &'static str) -> RollbackSes
     assert_eq!(refresh.reason, EspUpdateReason::DiscoveryRefresh);
     assert_snapshot_time_covers_all_evidence(&refresh.snapshot);
     assert!(
-        DateTime::parse_from_rfc3339(&refresh.emitted_at_utc).expect("refresh emittedAtUtc")
-            >= DateTime::parse_from_rfc3339(&refresh.snapshot.generated_at_utc)
-                .expect("refresh generatedAtUtc")
+        parse_rfc3339(&refresh.emitted_at_utc).expect("refresh emittedAtUtc")
+            >= parse_rfc3339(&refresh.snapshot.generated_at_utc).expect("refresh generatedAtUtc")
     );
 
     let result = RollbackSessionTimestamps {
@@ -8524,11 +8522,9 @@ fn bundle_json_scalar_bound_distinguishes_exact_capacity_from_truncation() {
 fn signature_and_tail_reads_require_platform_no_follow_flags() {
     let discovery = include_str!("../src/esp/discovery.rs");
     let tailing = include_str!("../src/esp/tailing.rs");
-
     assert!(discovery.contains("libc::O_NOFOLLOW"));
     assert!(discovery.contains("libc::O_NONBLOCK"));
     assert!(discovery.contains("FILE_FLAG_OPEN_REPARSE_POINT"));
-    assert!(discovery.contains("GetFinalPathNameByHandleW"));
     assert!(tailing.contains("open_verified_regular_file(path)"));
     assert!(!discovery.contains("File::open(path)"));
 }

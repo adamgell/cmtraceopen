@@ -339,7 +339,7 @@ pub fn extract_downloads(
                 timestamp_epoch: ts
                     .as_deref()
                     .and_then(parse_timestamp)
-                    .map(|dt| dt.and_utc().timestamp_millis()),
+                    .map(|timestamp| timestamp.epoch_millis()),
                 timestamp: ts,
             });
         }
@@ -657,7 +657,7 @@ fn finalize_download(
         timestamp_epoch: ts
             .as_deref()
             .and_then(parse_timestamp)
-            .map(|dt| dt.and_utc().timestamp_millis()),
+            .map(|timestamp| timestamp.epoch_millis()),
         timestamp: ts,
     })
 }

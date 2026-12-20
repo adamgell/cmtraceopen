@@ -80,9 +80,15 @@
 //! a fifth (Ruling 5). A lane that forked the derivation would keep the unkeyed
 //! one, and the fix would not reach it.
 
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
+
+use aho_corasick::{AhoCorasick, BuildError};
+
 use crate::intune::apps::windows::common::{
-    caseless_equal, find_ignore_case, fold_with_offsets, redact_field_value, redact_text,
-    FoldedChar,
+    append_caseless_char, caseless_key, redact_field_value, redact_text,
+    redact_text_with_field_spans, redact_text_with_spans, MAX_REDACTION_INPUT_BYTES,
+    REMOVED_OVERSIZE,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
@@ -110,15 +116,50 @@ const KIND_THUMBPRINT: &str = "thumbprint";
 const KIND_UPN: &str = "upn";
 const KIND_HOST: &str = "host";
 
-/// Shortest classified value scrubbed out of free text.
+/// Minimum length for unbounded matching and for classifying a display name.
 ///
 /// A tenant display name can be a short ordinary word, and a value that short
 /// cannot be told apart from prose once it sits unlabelled in a sentence.
 /// Scrubbing it would mangle readable evidence without protecting anything the
-/// typed field does not already cover. The floor stays below the shortest real
-/// domain, device id and thumbprint, so every shaped identifier is still
-/// covered.
-const MIN_SCRUBBED_LITERAL_BYTES: usize = 6;
+/// typed field does not already cover.
+///
+const MIN_UNBOUNDED_LITERAL_BYTES: usize = 6;
+
+/// Shortest typed identifier admitted to the generic scrub. Four- and five-byte
+/// identities require token boundaries. Shorter values can be masked in explicit fields.
+const MIN_SCRUBBED_IDENTIFIER_BYTES: usize = 4;
+
+#[derive(Clone)]
+struct ClassifiedLiteral {
+    kind: &'static str,
+    canonical: String,
+    token: String,
+    requires_boundary: bool,
+}
+
+// Charge every overlapping hit before looking up its folded key.
+const MAX_MATCH_BYTES_PER_GAP: usize = 4 * 1024 * 1024;
+
+fn on_token_boundary(
+    haystack: &str,
+    start: usize,
+    end: usize,
+    before: Option<char>,
+    after: Option<char>,
+) -> bool {
+    fn continues_identifier(mut neighbors: impl Iterator<Item = char>) -> bool {
+        // A dot joins adjacent identifier components but can also end a sentence.
+        let adjacent = match neighbors.next() {
+            Some('.') => neighbors.next(),
+            character => character,
+        };
+        adjacent
+            .is_some_and(|character| character.is_alphanumeric() || matches!(character, '-' | '_'))
+    }
+
+    !continues_identifier(haystack[..start].chars().rev().chain(before))
+        && !continues_identifier(haystack[end..].chars().chain(after))
+}
 
 /// Every identity value this lane classified, paired with the token that
 /// replaces it.
@@ -133,111 +174,166 @@ const MIN_SCRUBBED_LITERAL_BYTES: usize = 6;
 /// that write a case mapping out (`İ` against `i` plus U+0307).
 #[derive(Default)]
 struct IdentityLiterals {
-    /// Literal as classified, paired with its token, longest literal first.
-    ///
-    /// The scrub no longer depends on that order —
-    /// [`IdentityLiterals::leftmost_longest_match`] takes the longest match at
-    /// the leftmost position itself, so a literal that sits inside a longer one
-    /// still cannot cut the longer one in half — but the table is left in the
-    /// order it has always held rather than reshuffled for no observable
-    /// difference.
-    values: Vec<(String, String)>,
+    // The matcher picks the longest span at the leftmost position independently of key order.
+    values: BTreeMap<String, ClassifiedLiteral>,
+    matcher: OnceCell<Result<AhoCorasick, BuildError>>,
 }
 
 impl IdentityLiterals {
-    /// Classify one identity value. Values too short to be told apart from
-    /// prose are skipped rather than scrubbed out of narrative over-eagerly.
-    fn push(&mut self, value: &str, kind: &str) {
+    /// Classify an identifier using its original trimmed length. Canonical case
+    /// mapping can expand a spelling past the boundary threshold.
+    fn push_identifier(&mut self, value: &str, kind: &'static str) {
         let literal = value.trim();
-        if literal.len() < MIN_SCRUBBED_LITERAL_BYTES {
+        if literal.len() < MIN_SCRUBBED_IDENTIFIER_BYTES {
             return;
         }
+        self.insert(literal, kind, literal.len() < MIN_UNBOUNDED_LITERAL_BYTES);
+    }
 
-        // The table is keyed by, holds, and mints from the canonical form, so a
-        // second spelling of an identity already classified cannot reach a
-        // second token.
+    // Facts keep only the final value, but earlier identities can still occur in prose.
+    fn collect_status_identities(&mut self, capture: &str) {
+        for (key, range) in super::parser::status_identity_ranges(capture) {
+            let value = &capture[range];
+            let kind = status_identity_kind(&key);
+            if key == "tenantname" {
+                self.push_display_name(value, kind);
+            } else {
+                self.push_identifier(value, kind);
+            }
+            if matches!(key.as_str(), "tenantid" | "deviceid") {
+                let inner = super::parser::id_token(value);
+                if inner != value {
+                    self.push_identifier(inner, kind);
+                }
+            }
+        }
+    }
+
+    /// Classify a display name, which may be a short ordinary word.
+    fn push_display_name(&mut self, value: &str, kind: &'static str) {
+        let literal = value.trim();
+        if literal.len() < MIN_UNBOUNDED_LITERAL_BYTES {
+            return;
+        }
+        self.insert(literal, kind, false);
+    }
+
+    /// Preserve the first token and the more conservative rule for equal spellings.
+    fn insert(&mut self, literal: &str, kind: &'static str, requires_boundary: bool) {
+        self.matcher.take();
         let canonical = canonical_identity(literal);
-        if self
+        let entry = self
             .values
-            .iter()
-            .any(|(classified, _)| caseless_equal(classified, &canonical))
-        {
-            return;
+            .entry(caseless_key(&canonical))
+            .and_modify(|entry| entry.requires_boundary |= requires_boundary)
+            .or_insert_with(|| ClassifiedLiteral {
+                kind,
+                canonical,
+                token: identity_token(literal, kind),
+                requires_boundary,
+            });
+        // Match the full braced spelling before a shorter literal can claim the opening brace.
+        if let Some(guid) = super::extended::unbraced_guid(&entry.canonical) {
+            let alias = caseless_key(&format!("{{{guid}}}"));
+            let classified = entry.clone();
+            self.values.insert(alias, classified);
         }
-
-        self.values.push((canonical, identity_token(literal, kind)));
-        self.values.sort_by(|left, right| {
-            right
-                .0
-                .len()
-                .cmp(&left.0.len())
-                .then_with(|| left.0.cmp(&right.0))
-        });
     }
 
     /// The token this identity already reached, when it is one of the classified
     /// ones. Caseless-equal spellings are one identity, so they all reach the
     /// token the table minted for the first of them.
+    fn classified(&self, value: &str) -> Option<&ClassifiedLiteral> {
+        self.values.get(&caseless_key(&canonical_identity(value)))
+    }
+
     fn token_for(&self, value: &str) -> Option<&str> {
-        let canonical = canonical_identity(value);
-        self.values
-            .iter()
-            .find(|(classified, _)| caseless_equal(classified, &canonical))
-            .map(|(_, token)| token.as_str())
+        self.classified(value).map(|entry| entry.token.as_str())
     }
 
     /// Replace every occurrence of a classified literal, whatever its case.
     ///
-    /// Runs after the shared grammar in every free-text pipeline: the shaped
+    /// Runs on source gaps after the shared grammar in each free-text pipeline:
+    /// generated spans are copied by the projection. The shaped
     /// rules must see the original text, or scrubbing a tenant domain on its
     /// own would break the mail-address match on a principal name that contains
     /// it and leak the local part.
     fn scrub(&self, value: &str) -> String {
+        self.scrub_gap(value, None, None)
+    }
+
+    fn scrub_gap(&self, value: &str, before: Option<char>, after: Option<char>) -> String {
         if self.values.is_empty() {
             return value.to_string();
         }
 
-        // One folded view of the text, shared by every literal. The fold is the
-        // grammar's, not this lane's.
-        let folded = fold_with_offsets(value);
-        let mut scrubbed = String::with_capacity(value.len());
-        let mut cursor = 0;
+        // Reuse one search automaton across all source gaps in this projection.
+        // A long repeated prefix must not restart a search at every source byte.
+        let Ok(matcher) = self
+            .matcher
+            .get_or_init(|| AhoCorasick::new(self.values.keys()))
+        else {
+            return "[redacted]".to_owned();
+        };
 
-        while let Some((start, end, token)) = self.leftmost_longest_match(value, &folded, cursor) {
-            scrubbed.push_str(&value[cursor..start]);
-            scrubbed.push_str(token);
-            cursor = end;
+        // A key can expand a source character. Accept only matches whose
+        // endpoints coincide with the start and end of whole source characters.
+        let mut key = String::with_capacity(value.len());
+        let mut spans = Vec::new();
+        for (start, ch) in value.char_indices() {
+            let key_start = key.len() + usize::from(!key.is_empty());
+            append_caseless_char(&mut key, ch);
+            spans.push((key_start..key.len(), start..start + ch.len_utf8()));
         }
-        scrubbed.push_str(&value[cursor..]);
-        scrubbed
-    }
 
-    /// The leftmost match, longest at that position, as `(start, end, token)`
-    /// with byte offsets into `haystack` itself.
-    ///
-    /// Each literal asks the grammar's cursor search for its next occurrence at
-    /// or after `cursor`; the leftmost of those answers wins, and a tie there
-    /// goes to the longest match, so a literal that sits inside a longer one can
-    /// never cut the longer one in half.
-    fn leftmost_longest_match<'a>(
-        &'a self,
-        haystack: &str,
-        folded: &[FoldedChar],
-        cursor: usize,
-    ) -> Option<(usize, usize, &'a str)> {
-        let mut best: Option<(usize, usize, &'a str)> = None;
-        for (literal, token) in &self.values {
-            let Some((start, end)) = find_ignore_case(haystack, literal, folded, cursor) else {
+        // A longer match may be ineligible at its boundary, and raw token
+        // spellings cannot shield identifiers. Filter before breaking ties.
+        let mut matches = BTreeMap::new();
+        let mut remaining = MAX_MATCH_BYTES_PER_GAP;
+        for hit in matcher.find_overlapping_iter(&key) {
+            let Some(next) = remaining.checked_sub(hit.end() - hit.start()) else {
+                return REMOVED_OVERSIZE.to_owned();
+            };
+            remaining = next;
+            let literal = &self.values[&key[hit.range()]];
+            if literal.canonical == literal.token {
+                continue;
+            }
+            let Ok(first) = spans.binary_search_by_key(&hit.start(), |(range, _)| range.start)
+            else {
                 continue;
             };
-            let replaces = best.is_none_or(|(best_start, best_end, _)| {
-                start < best_start || (start == best_start && end > best_end)
-            });
-            if replaces {
-                best = Some((start, end, token.as_str()));
+            let Ok(last) = spans.binary_search_by_key(&hit.end(), |(range, _)| range.end) else {
+                continue;
+            };
+            let start = spans[first].1.start;
+            let end = spans[last].1.end;
+            if literal.requires_boundary && !on_token_boundary(value, start, end, before, after) {
+                continue;
+            }
+            let best = matches
+                .entry(start)
+                .or_insert((end, literal.token.as_str()));
+            if end > best.0 {
+                *best = (end, &literal.token);
             }
         }
-        best
+        let mut scrubbed = String::with_capacity(value.len());
+        let mut cursor = 0;
+        let mut masked_end = 0;
+        for (start, (end, token)) in matches {
+            if start >= cursor {
+                if start > masked_end {
+                    scrubbed.push_str(&value[masked_end..start]);
+                }
+                scrubbed.push_str(token);
+                cursor = end;
+            }
+            // A displaced hit can cover more source without displacing the next token.
+            masked_end = masked_end.max(end);
+        }
+        scrubbed.push_str(&value[masked_end..]);
+        scrubbed
     }
 }
 
@@ -256,7 +352,8 @@ impl IdentityLiterals {
 /// The fold is Unicode-aware (`to_lowercase`, not `to_ascii_lowercase`), because
 /// a non-ASCII letter has to fold the same way here as it does in the scrub.
 fn canonical_identity(value: &str) -> String {
-    value.trim().to_lowercase()
+    let value = value.trim();
+    super::extended::enrollment_guid_key(value).unwrap_or_else(|| value.to_lowercase())
 }
 
 /// The token an identity value reaches, wherever it is projected.
@@ -268,12 +365,9 @@ fn canonical_identity(value: &str) -> String {
 /// value with no distinctive shape is minted through the shared minter.
 fn identity_token(value: &str, kind: &str) -> String {
     let canonical = canonical_identity(value);
-    let shaped = redact_text(&canonical);
-    if shaped == canonical {
-        redact_field_value(kind, &canonical)
-    } else {
-        shaped
-    }
+    // Whole grammar tokens are already masked. A partial match still leaves
+    // source text, so mask the complete shaped value as one typed identity.
+    redact_field_value(kind, &redact_text(&canonical))
 }
 
 /// The projection: the classification above, applied to a whole analysis.
@@ -282,10 +376,88 @@ struct Projection {
 }
 
 impl Projection {
+    fn classify_enrollment_keys(&mut self, result: &DsregcmdAnalysisResult) {
+        let registry = result
+            .enrollment_evidence
+            .iter()
+            .flat_map(|evidence| &evidence.enrollments)
+            .filter_map(|entry| entry.guid.as_deref());
+        let tasks = result
+            .scheduled_task_evidence
+            .iter()
+            .flat_map(|evidence| &evidence.enterprise_mgmt_guids)
+            .map(String::as_str);
+        let keys: std::collections::HashSet<_> = registry
+            .chain(tasks)
+            .filter_map(super::extended::enrollment_guid_key)
+            .collect();
+        // Inspect all keys before inserting aliases so the matcher is built only once here.
+        let mut masked = Vec::new();
+        for key in keys {
+            let braced = format!("{{{key}}}");
+            if self.text(&key) != key || self.text(&braced) != braced {
+                masked.push(key);
+            }
+        }
+        for key in masked {
+            self.literals.push_identifier(&key, "sensitive");
+        }
+    }
+
+    fn scheduled_tasks(
+        &self,
+        result: &DsregcmdAnalysisResult,
+    ) -> (Option<DsregcmdScheduledTaskEvidence>, Vec<Vec<usize>>) {
+        use super::extended::enrollment_guid_key;
+        use std::collections::HashMap;
+
+        let mut masked = result.masked_task_matches.clone();
+        let Some(tasks) = result
+            .scheduled_task_evidence
+            .clone()
+            .and_then(DsregcmdScheduledTaskEvidence::validated)
+        else {
+            return (None, masked);
+        };
+        if tasks.enterprise_mgmt_guids.is_empty() {
+            return (Some(tasks), masked);
+        }
+
+        // Keep the original key for matching whenever projection masks any part of it.
+        let mut slots = HashMap::new();
+        let mut visible = Vec::new();
+        for guid in tasks.enterprise_mgmt_guids {
+            let Some(key) = enrollment_guid_key(&guid) else {
+                continue;
+            };
+            if self.literals.token_for(&key).is_none() {
+                visible.push(guid);
+            } else {
+                slots.insert(key, masked.len());
+                masked.push(Vec::new());
+            }
+        }
+        if let Some(registry) = &result.enrollment_evidence {
+            for (index, entry) in registry.enrollments.iter().enumerate() {
+                let Some(key) = entry.guid.as_deref().and_then(enrollment_guid_key) else {
+                    continue;
+                };
+                if let Some(&slot) = slots.get(&key) {
+                    masked[slot].push(index);
+                }
+            }
+        }
+        let evidence = (!visible.is_empty()).then_some(DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: visible,
+        });
+        (evidence, masked)
+    }
+
     /// A free-text field: the shared grammar first, then this lane's literal
     /// scrub.
     fn text(&self, value: &str) -> String {
-        self.literals.scrub(&redact_text(value))
+        redact_text_with_spans(value)
+            .map_source_gaps(|source, before, after| self.literals.scrub_gap(source, before, after))
     }
 
     fn text_opt(&self, value: &Option<String>) -> Option<String> {
@@ -307,8 +479,13 @@ impl Projection {
     fn identity(&self, value: &Option<String>, kind: &str) -> Option<String> {
         value
             .as_deref()
-            .map(|value| match self.literals.token_for(value) {
-                Some(token) => token.to_string(),
+            .map(|value| match self.literals.classified(value) {
+                // Raw mask spellings can contain other identities. Recheck them
+                // using the first classification, even across different fields.
+                Some(entry) if entry.token == entry.canonical => {
+                    redact_field_value(entry.kind, &self.literals.scrub(&entry.token))
+                }
+                Some(entry) => entry.token.clone(),
                 None => identity_token(value, kind),
             })
     }
@@ -316,9 +493,25 @@ impl Projection {
 
 /// Project a fully assembled analysis into the form callers may publish.
 pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisResult {
-    let projection = Projection {
-        literals: collect_identity_literals(result),
-    };
+    project_analysis(result, collect_identity_literals(result))
+}
+
+pub(super) fn redacted_capture_analysis(
+    result: &DsregcmdAnalysisResult,
+    capture: &str,
+) -> DsregcmdAnalysisResult {
+    let mut literals = collect_identity_literals(result);
+    literals.collect_status_identities(capture);
+    project_analysis(result, literals)
+}
+
+fn project_analysis(
+    result: &DsregcmdAnalysisResult,
+    literals: IdentityLiterals,
+) -> DsregcmdAnalysisResult {
+    let mut projection = Projection { literals };
+    projection.classify_enrollment_keys(result);
+    let (scheduled_task_evidence, masked_task_matches) = projection.scheduled_tasks(result);
 
     DsregcmdAnalysisResult {
         facts: projection.facts(&result.facts),
@@ -341,10 +534,8 @@ pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisRes
             .active_evidence
             .as_ref()
             .map(|active| projection.active_evidence(active)),
-        scheduled_task_evidence: result
-            .scheduled_task_evidence
-            .as_ref()
-            .map(|scheduled| projection.scheduled_task_evidence(scheduled)),
+        scheduled_task_evidence,
+        masked_task_matches,
         event_log_analysis: result
             .event_log_analysis
             .as_ref()
@@ -366,10 +557,46 @@ pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisRes
 /// read it back from a bundle, so masking where it is *stored* would change what
 /// they conclude rather than what they publish.
 pub fn redacted_status_text(input: &str) -> String {
-    Projection {
-        literals: capture_literals(input),
+    if input.len() > MAX_REDACTION_INPUT_BYTES {
+        return REMOVED_OVERSIZE.to_owned();
     }
-    .text(input)
+    let literals = capture_literals(input);
+    let mut output = String::with_capacity(input.len());
+    let mut start = 0;
+    for end in super::parser::blank_field_boundaries(input).chain([input.len()]) {
+        output.push_str(&redact_status_section(&input[start..end], &literals));
+        start = end;
+    }
+    output
+}
+
+fn status_identity_kind(key: &str) -> &'static str {
+    match key {
+        "deviceid" => KIND_DEVICE,
+        "thumbprint" => KIND_THUMBPRINT,
+        "useridentity" => KIND_UPN,
+        _ => KIND_TENANT,
+    }
+}
+
+fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
+    // Mask padded IDs whole before the shared grammar can split off a brace.
+    let fields = super::parser::status_identity_ranges(input)
+        .filter(|(key, range)| match key.as_str() {
+            "domainname" => range.len() < MIN_UNBOUNDED_LITERAL_BYTES,
+            "tenantid" | "deviceid" => input[range.clone()].contains(char::is_whitespace),
+            _ => false,
+        })
+        .map(|(key, range)| {
+            let value = &input[range.clone()];
+            let kind = status_identity_kind(&key);
+            let token = literals
+                .token_for(value)
+                .map_or_else(|| identity_token(value, kind), str::to_owned);
+            (range, token)
+        });
+    redact_text_with_field_spans(input, fields)
+        .map_source_gaps(|source, before, after| literals.scrub_gap(source, before, after))
 }
 
 impl Projection {
@@ -516,6 +743,8 @@ impl Projection {
             capture_confidence: derived.capture_confidence,
             capture_confidence_reason: self.text(&derived.capture_confidence_reason),
             mdm_enrolled: derived.mdm_enrolled,
+            confirmed_enrollment_count: derived.confirmed_enrollment_count,
+            mdm_urls_present: derived.mdm_urls_present,
             missing_mdm: derived.missing_mdm,
             compliance_url_present: derived.compliance_url_present,
             missing_compliance_url: derived.missing_compliance_url,
@@ -660,21 +889,8 @@ impl Projection {
             tenant_domain: self.identity(&scp.tenant_domain, KIND_TENANT),
             azuread_id: self.identity(&scp.azuread_id, KIND_TENANT),
             keywords: self.texts(&scp.keywords),
-            domain_controller: self.text_opt(&scp.domain_controller),
+            domain_controller: self.identity(&scp.domain_controller, KIND_HOST),
             error: self.text_opt(&scp.error),
-        }
-    }
-
-    fn scheduled_task_evidence(
-        &self,
-        scheduled: &DsregcmdScheduledTaskEvidence,
-    ) -> DsregcmdScheduledTaskEvidence {
-        DsregcmdScheduledTaskEvidence {
-            // EnterpriseMgmt task GUIDs are schedule identifiers; the shared
-            // grammar documents GUIDs as correlation keys rather than
-            // organization identifiers, and the event-log diagnostics match
-            // enrollment records to them by value.
-            enterprise_mgmt_guids: scheduled.enterprise_mgmt_guids.clone(),
         }
     }
 
@@ -809,7 +1025,7 @@ fn collect_identity_literals(result: &DsregcmdAnalysisResult) -> IdentityLiteral
     if let Some(enrollment) = &result.enrollment_evidence {
         for entry in &enrollment.enrollments {
             if let Some(upn) = entry.upn.as_deref() {
-                literals.push(upn, KIND_UPN);
+                literals.push_identifier(upn, KIND_UPN);
             }
         }
     }
@@ -827,27 +1043,33 @@ fn collect_identity_literals(result: &DsregcmdAnalysisResult) -> IdentityLiteral
 
 /// The identity literals one capture's command output contributes.
 ///
-/// Output that does not parse is not an error here; the classification simply
-/// has nothing to read.
+/// A snippet with no publishable facts can still contain repeated identities.
 fn capture_literals(capture_output: &str) -> IdentityLiterals {
     let mut literals = IdentityLiterals::default();
     if let Ok(facts) = super::parser::parse_dsregcmd(capture_output) {
         collect_fact_literals(&facts, &mut literals);
     }
+    literals.collect_status_identities(capture_output);
     literals
 }
 
 fn collect_fact_literals(facts: &DsregcmdFacts, literals: &mut IdentityLiterals) {
+    // The tenant name is a display name -- a label someone chose, which may be a
+    // short ordinary word -- and is the one field here whose shape says nothing
+    // about whether the text is an identity.
+    if let Some(value) = facts.tenant_details.tenant_name.as_deref() {
+        literals.push_display_name(value, KIND_TENANT);
+    }
+
     for (value, kind) in [
         (facts.tenant_details.tenant_id.as_deref(), KIND_TENANT),
-        (facts.tenant_details.tenant_name.as_deref(), KIND_TENANT),
         (facts.tenant_details.domain_name.as_deref(), KIND_TENANT),
         (facts.device_details.device_id.as_deref(), KIND_DEVICE),
         (facts.device_details.thumbprint.as_deref(), KIND_THUMBPRINT),
         (facts.diagnostics.user_identity.as_deref(), KIND_UPN),
     ] {
         if let Some(value) = value {
-            literals.push(value, kind);
+            literals.push_identifier(value, kind);
         }
     }
 }
@@ -858,10 +1080,13 @@ fn collect_active_evidence_into(
 ) {
     if let Some(scp) = &evidence.scp_query {
         if let Some(domain) = scp.tenant_domain.as_deref() {
-            literals.push(domain, KIND_TENANT);
+            literals.push_identifier(domain, KIND_TENANT);
         }
         if let Some(azuread_id) = scp.azuread_id.as_deref() {
-            literals.push(azuread_id, KIND_TENANT);
+            literals.push_identifier(azuread_id, KIND_TENANT);
+        }
+        if let Some(controller) = scp.domain_controller.as_deref() {
+            literals.push_identifier(controller, KIND_HOST);
         }
     }
 }
@@ -869,7 +1094,7 @@ fn collect_active_evidence_into(
 fn collect_event_log_into(analysis: &EventLogAnalysis, literals: &mut IdentityLiterals) {
     for entry in &analysis.entries {
         if let Some(computer) = entry.computer.as_deref() {
-            literals.push(computer, KIND_HOST);
+            literals.push_identifier(computer, KIND_HOST);
         }
     }
 }
@@ -886,7 +1111,7 @@ mod tests {
     use crate::intune::apps::windows::ime::models::{
         EventLogAnalysis, EventLogAnalysisSource, EventLogChannel, EventLogEntry, EventLogSeverity,
     };
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     /// A capture carrying one identifier of every class this projection masks.
     const IDENTITY_CAPTURE: &str = r#"
@@ -931,9 +1156,10 @@ mod tests {
     #[test]
     fn the_unprojected_analysis_carries_every_identity_the_projection_masks() {
         let local = json(
-            &analyze_text_preserving_local_values(IDENTITY_CAPTURE, Utc::now()).expect("parses"),
+            &analyze_text_preserving_local_values(IDENTITY_CAPTURE, Timestamp::now())
+                .expect("parses"),
         );
-        let published = json(&analyze_text(IDENTITY_CAPTURE, Utc::now()).expect("parses"));
+        let published = json(&analyze_text(IDENTITY_CAPTURE, Timestamp::now()).expect("parses"));
 
         for (label, marker) in PLANTED_IDENTIFIERS {
             assert!(
@@ -952,8 +1178,9 @@ mod tests {
     /// produced. This is why the assembly lives here instead of in a caller.
     #[test]
     fn a_sid_user_identity_is_masked_without_losing_the_diagnosis_it_produced() {
-        let local = analyze_text_preserving_local_values(SID_CAPTURE, Utc::now()).expect("parses");
-        let published = analyze_text(SID_CAPTURE, Utc::now()).expect("parses");
+        let local =
+            analyze_text_preserving_local_values(SID_CAPTURE, Timestamp::now()).expect("parses");
+        let published = analyze_text(SID_CAPTURE, Timestamp::now()).expect("parses");
 
         assert!(
             local
@@ -977,9 +1204,9 @@ mod tests {
 
     #[test]
     fn projecting_does_not_drop_or_rename_a_diagnostic() {
-        let local =
-            analyze_text_preserving_local_values(IDENTITY_CAPTURE, Utc::now()).expect("parses");
-        let published = analyze_text(IDENTITY_CAPTURE, Utc::now()).expect("parses");
+        let local = analyze_text_preserving_local_values(IDENTITY_CAPTURE, Timestamp::now())
+            .expect("parses");
+        let published = analyze_text(IDENTITY_CAPTURE, Timestamp::now()).expect("parses");
 
         let local_ids = diagnostic_ids(&local);
         let published_ids = diagnostic_ids(&published);
@@ -1040,7 +1267,7 @@ mod tests {
         let capture = " TenantName : ÉLODIE.Example\n \
                        DomainName : élodie.example\n \
                        Server Message : retry against ÉLODIE.Example failed\n";
-        let published = json(&analyze_text(capture, Utc::now()).expect("parses"));
+        let published = json(&analyze_text(capture, Timestamp::now()).expect("parses"));
 
         let tokens = tokens_of_kind(&published, "tenant");
         assert_eq!(
@@ -1063,8 +1290,11 @@ mod tests {
     /// never presented.
     #[test]
     fn a_missing_value_is_evidence_of_absence_not_a_masked_identity() {
-        let published = analyze_text(" AzureAdJoined : NO\n DomainJoined : NO\n", Utc::now())
-            .expect("a capture with no tenant or device id analyzes");
+        let published = analyze_text(
+            " AzureAdJoined : NO\n DomainJoined : NO\n",
+            Timestamp::now(),
+        )
+        .expect("a capture with no tenant or device id analyzes");
 
         let missing_tenant = published
             .diagnostics
@@ -1083,6 +1313,141 @@ mod tests {
     /// One text reaches one token even when two fields classify it under two
     /// kinds.
     ///
+    /// A four-byte domain is still a domain.
+    ///
+    /// The field said so. Before this, `corp` was masked in its typed field while
+    /// a sentence naming it kept the value verbatim, so one export carried two
+    /// contradictory statements about the same identity.
+    #[test]
+    fn an_identifier_below_the_display_floor_is_scrubbed() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_identifier("corp", KIND_TENANT);
+
+        let token = literals
+            .token_for("corp")
+            .expect("the domain was classified");
+        assert!(token.starts_with("[tenant:"), "the field names it: {token}");
+        assert_eq!(
+            literals.scrub("The device is joined to corp."),
+            format!("The device is joined to {token}."),
+        );
+    }
+
+    /// Two characters are still too few, whatever the field says.
+    ///
+    /// The floor that protects prose from `ad` is the reason the display-name
+    /// rule exists at all, and an identifier field does not lift it far enough to
+    /// lose that: every occurrence of those two characters in a capture would be
+    /// rewritten otherwise.
+    #[test]
+    fn a_short_identifier_below_the_identifier_floor_keeps_the_floor() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_identifier("ad", KIND_TENANT);
+
+        assert_eq!(literals.values.len(), 0, "nothing was classified");
+        assert_eq!(literals.token_for("ad"), None);
+    }
+
+    /// Token-shaped input is source, including uppercase hash spellings.
+    #[test]
+    fn a_span_with_uppercase_hex_is_not_a_token() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_identifier("deadbeef", KIND_HOST);
+
+        let scrubbed = literals.scrub("seen at [host:DEADBEEFDEADBEEF] here");
+
+        // A case-sensitive `contains("dead")` passed on "DEADBEEF" without the
+        // span ever being scrubbed: the assertion has to look for what would
+        // survive, in the spelling it would survive in.
+        assert!(
+            !scrubbed.to_ascii_lowercase().contains("deadbeefdeadbeef"),
+            "a span the grammar would not mint must not shield its contents: {scrubbed}"
+        );
+    }
+
+    /// Malformed token-shaped source has no exemption either.
+    #[test]
+    fn a_span_the_grammar_would_not_mint_is_scrubbed() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_identifier("deadbeef", KIND_HOST);
+
+        let scrubbed = literals.scrub("seen at [_:deadbeefdeadbeef] here");
+
+        assert!(
+            !scrubbed.contains("deadbeef"),
+            "a spelling the grammar would not mint is not a token: {scrubbed}"
+        );
+    }
+
+    #[test]
+    fn raw_token_spelling_never_grants_an_exemption() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_identifier("deadbeef", KIND_HOST);
+        let token = literals.token_for("deadbeef").unwrap();
+        for kind in ["host", "unknown", "", "_", "HOST"] {
+            for body in ["deadbeefdeadbeef", "DEADBEEFDEADBEEF"] {
+                assert_eq!(
+                    literals.scrub(&format!("é [{kind}:{body}] deadbeef τέλος")),
+                    format!("é [{kind}:{token}{token}] {token} τέλος"),
+                );
+            }
+        }
+    }
+
+    /// A token-kind word is scrubbed in raw source, while an actual emission
+    /// from the shared grammar survives the same invocation.
+    #[test]
+    fn a_short_identifier_does_not_rewrite_a_replacement_token() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_identifier("host", KIND_HOST);
+        let token = literals.token_for("host").unwrap().to_owned();
+        let generated = super::redact_text("DeviceName=fixture-device");
+        let raw = generated.strip_prefix("DeviceName=").unwrap();
+        let text = format!(
+            "{}host {raw}; DeviceName=fixture-device; host",
+            "[".repeat(64)
+        );
+        let expected = format!(
+            "{}{token} {}; {generated}; {token}",
+            "[".repeat(64),
+            raw.replacen("host", &token, 1),
+        );
+        assert_eq!(super::Projection { literals }.text(&text), expected);
+    }
+
+    #[test]
+    fn raw_token_lookalike_reaches_the_parser_before_projection() {
+        let capture = format!(
+            "{}\n Server Message : seen at [host:deadbeefdeadbeef] here\n",
+            IDENTITY_CAPTURE.replace("corp.contoso.com", "deadbeef"),
+        );
+        let evaluated_at = "2025-01-01T00:00:00Z".parse().expect("valid fixture time");
+        let raw =
+            analyze_text_preserving_local_values(&capture, evaluated_at).expect("capture parses");
+        assert_eq!(
+            raw.facts.tenant_details.domain_name.as_deref(),
+            Some("deadbeef")
+        );
+        assert_eq!(
+            raw.facts.registration.server_message.as_deref(),
+            Some("seen at [host:deadbeefdeadbeef] here")
+        );
+    }
+
+    /// A display name shorter than the floor is still left alone in prose.
+    ///
+    /// `Acme` is as likely to be an ordinary word as a tenant name, so the floor
+    /// stays: the field is masked because the classification is sound, and the
+    /// narrative is not mangled for a value the floor cannot tell from prose.
+    #[test]
+    fn a_display_name_shorter_than_the_floor_keeps_the_floor() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_display_name("Acme", KIND_TENANT);
+
+        assert_eq!(literals.values.len(), 0, "nothing was classified");
+        assert_eq!(literals.token_for("Acme"), None);
+    }
+
     /// The kind is a property of the *field*; the token is a property of the
     /// *value*, and a narrative mention carries no field at all. Keying the table
     /// by kind would leave a mention of `contoso.example` in prose choosing
@@ -1093,8 +1458,8 @@ mod tests {
     #[test]
     fn one_text_reaches_one_token_when_two_kinds_classify_it() {
         let mut literals = IdentityLiterals::default();
-        literals.push("contoso.example", KIND_TENANT);
-        literals.push("contoso.example", KIND_HOST);
+        literals.push_identifier("contoso.example", KIND_TENANT);
+        literals.push_identifier("contoso.example", KIND_HOST);
 
         let token = literals
             .token_for("contoso.example")
@@ -1192,7 +1557,7 @@ mod tests {
             ..DsregcmdBundleEvidence::default()
         };
         let published = {
-            let analysis = analyze_text_with_evidence(IDENTITY_CAPTURE, evidence, Utc::now())
+            let analysis = analyze_text_with_evidence(IDENTITY_CAPTURE, evidence, Timestamp::now())
                 .expect("the dsregcmd capture analyzes");
             serde_json::to_string(&analysis).expect("a dsregcmd analysis serializes")
         };

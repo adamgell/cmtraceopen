@@ -18,7 +18,7 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
 use crate::intune::enrollment::windows::esp::{
-    process_start_instant, EspTimestamp, EspTimestampKind,
+    normalized_process_start, EspTimestamp, EspTimestampKind,
 };
 use crate::models::log_entry::{LogEntry, Severity};
 
@@ -466,9 +466,10 @@ fn validated_process_start(value: Option<&str>) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    let kind = if raw.len() == 25 && raw.as_bytes().get(14) == Some(&b'.') {
+    let is_wmi = raw.len() == 25 && raw.as_bytes().get(14) == Some(&b'.');
+    let kind = if is_wmi {
         EspTimestampKind::Offset
-    } else if chrono::DateTime::parse_from_rfc3339(raw).is_ok() {
+    } else if crate::timestamp::parse_rfc3339(raw).is_ok() {
         if raw.ends_with('Z') || raw.ends_with('z') || raw.ends_with("+00:00") {
             EspTimestampKind::Utc
         } else if !raw.ends_with("-00:00") {
@@ -485,8 +486,7 @@ fn validated_process_start(value: Option<&str>) -> Option<String> {
         normalized_utc: None,
         kind,
     };
-    process_start_instant(&timestamp)
-        .map(|instant| instant.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+    normalized_process_start(&timestamp)
 }
 
 fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObservation {
@@ -1189,16 +1189,16 @@ fn is_collector_bundle_id(segment: &str) -> bool {
         return false;
     };
     let valid_date = date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()) && {
-        let year = date[..4].parse::<i32>().expect("validated year digits");
-        let month = date[4..6].parse::<u32>().expect("validated month digits");
-        let day = date[6..8].parse::<u32>().expect("validated day digits");
-        year >= 1 && chrono::NaiveDate::from_ymd_opt(year, month, day).is_some()
+        let year = date[..4].parse::<i16>().expect("validated year digits");
+        let month = date[4..6].parse::<i8>().expect("validated month digits");
+        let day = date[6..8].parse::<i8>().expect("validated day digits");
+        year >= 1 && jiff::civil::Date::new(year, month, day).is_ok()
     };
     let valid_time = time.len() == 6 && time.bytes().all(|byte| byte.is_ascii_digit()) && {
-        let hour = time[..2].parse::<u32>().expect("validated hour digits");
-        let minute = time[2..4].parse::<u32>().expect("validated minute digits");
-        let second = time[4..6].parse::<u32>().expect("validated second digits");
-        chrono::NaiveTime::from_hms_opt(hour, minute, second).is_some()
+        let hour = time[..2].parse::<i8>().expect("validated hour digits");
+        let minute = time[2..4].parse::<i8>().expect("validated minute digits");
+        let second = time[4..6].parse::<i8>().expect("validated second digits");
+        jiff::civil::Time::new(hour, minute, second, 0).is_ok()
     };
     valid_date
         && valid_time
