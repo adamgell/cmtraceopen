@@ -525,7 +525,7 @@ function mergeTailStopCoverage(
   return mergeTailCoverageDelivery(
     existing.filter((gap) => !isInferredTailGap(gap, outcome)),
     [...reported, ...missing],
-  );
+  ).filter((gap) => gap.kind !== "tailPollingFallback" || !matchesLiveCoverageSource(gap, source));
 }
 
 // Each request and channel owns at most one warning. Multiple watches can
@@ -573,7 +573,8 @@ function retiredBatchGaps(payload: EvtxTailBatch, owner: TailCoverageOwner): Evt
     (gap) => gap.source === owner.source.source || isSiblingChannelStatus(gap, owner.source.remoteMachine),
   );
   if (payload.coverageGaps.length > 0 && gaps.length === 0) return null;
-  const delivery = tagLiveCoverageGaps(gaps, owner.source, owner.tailWatchGeneration);
+  const delivery = tagLiveCoverageGaps(gaps, owner.source, owner.tailWatchGeneration)
+    .filter((gap) => gap.kind !== "tailPollingFallback");
   if (payload.records.length > 0) {
     delivery.push({
       ...owner.source,

@@ -1742,6 +1742,77 @@ describe("event-log live operations", () => {
     await sourceQuery;
   });
 
+  it("fills a late first receipt without restoring the active polling notice", async () => {
+    const channel = "Application";
+    useEvtxStore.setState({ loadedChannels: new Set([channel]) });
+    const fallback: EvtxCoverageGap = {
+      source: channel,
+      kind: "tailPollingFallback",
+      reason: "EvtSubscribe unavailable; polling fallback is active (EvtSubscribe: Windows error 0x80070032)",
+    };
+    const bridge = requiredInvoke();
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      const reply = await bridge(name, args);
+      return { ...reply, mode: "polling", coverageGaps: name === "evtx_start_tail" ? [fallback] : [] };
+    });
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = requiredTailId();
+    await useEvtxStore.getState().stopLiveTail();
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual([missingReceipt(requestId, 0)]);
+
+    requiredListener("evtx-tail-batch")({ payload: {
+      requestId, channel, mode: "polling", sequence: 0, records: [], coverageGaps: [fallback],
+    } });
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual([]);
+  });
+
+  it("removes the active polling notice after a successful Stop retry", async () => {
+    const channel = "Application";
+    useEvtxStore.setState({ loadedChannels: new Set([channel]) });
+    const fallback: EvtxCoverageGap = {
+      source: channel,
+      kind: "tailPollingFallback",
+      reason: "EvtSubscribe unavailable; polling fallback is active (EvtSubscribe: Windows error 0x80070032)",
+    };
+    const denial: EvtxCoverageGap = {
+      source: "Security",
+      kind: "accessDenied",
+      reason: "the Event Log service refused the channel query (Windows error 5: Access is denied)",
+    };
+    const loss: EvtxCoverageGap = {
+      source: channel,
+      kind: "tailDelivery",
+      tailSequence: 0,
+      reason: "live tail batch 0 was not delivered (test emit failure)",
+    };
+    let attempts = 0;
+    const bridge = requiredInvoke();
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      const watch = { requestId: args.requestId, channel, mode: "polling" };
+      if (name === "evtx_start_tail") {
+        return { ...watch, active: true, nextSequence: 0, coverageGaps: [fallback] };
+      }
+      if (name !== "evtx_stop_tail") return bridge(name, args);
+      if (++attempts === 1) throw new Error("Stop failed before native dispatch");
+      // The first poll failed to emit, so Stop returns its pending diagnostics.
+      return { ...watch, active: false, nextSequence: 1, coverageGaps: [denial, fallback, loss] };
+    });
+
+    const { startLiveTail, stopLiveTail } = useEvtxStore.getState();
+    await startLiveTail();
+    const requestId = requiredTailId();
+    await stopLiveTail();
+    expect(useEvtxStore.getState().tailRequestId).toBe(requestId);
+    const banner = render(<EvtxCoverageBanner />);
+    expect(banner.getByText(`${channel}: ${fallback.reason}`)).toBeInTheDocument();
+
+    await act(async () => { await stopLiveTail(); });
+    expect(useEvtxStore.getState().tailRequestId).toBeNull();
+    expect(banner.getByText(`Security: ${denial.reason}`)).toBeInTheDocument();
+    expect(banner.getByText(`${channel}: ${loss.reason}`)).toBeInTheDocument();
+    expect(banner.queryByText(`${channel}: ${fallback.reason}`)).not.toBeInTheDocument();
+  });
+
   it("retains a failed channel stop for retry", async () => {
     useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
     let failStop = true;
