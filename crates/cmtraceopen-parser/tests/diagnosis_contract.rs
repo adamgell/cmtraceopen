@@ -701,6 +701,83 @@ fn diagnosis_boundary_context_free_rendered_values_carry_no_equality() {
 }
 
 #[test]
+fn diagnosis_boundary_nested_credential_masks_payload_but_keeps_independent_status() {
+    let message = "MDM enrollment event received";
+    let password = "Password=CredentialData:";
+    let anonymous = "Data1=Enrollment completed 0xDEADBEEF";
+    let payload = "Payload=Enrollment completed 0xDEADBEEF";
+    let anonymous_xml =
+        "<Event><EventData><Data>Enrollment completed 0xDEADBEEF</Data></EventData></Event>";
+    let payload_xml = r#"<Event><EventData><Data Name="Payload">Enrollment completed 0xDEADBEEF</Data></EventData></Event>"#;
+    for (text, fields, xml, confirmed) in [
+        (
+            message,
+            vec!["CredentialData="],
+            r#"<Event><EventData><Data Name="Status">Failed</Data></EventData></Event>"#,
+            false,
+        ),
+        ("CredentialData:", vec![anonymous], anonymous_xml, true),
+        ("CredentialData:", vec![payload], payload_xml, true),
+        (message, vec![password], "", true),
+        (
+            message,
+            vec!["Password=Enrollment completed 0xDEADBEEF CredentialData:"],
+            "",
+            true,
+        ),
+        (message, vec![password, anonymous], "", true),
+        (message, vec![password, anonymous], anonymous_xml, true),
+        (message, vec![password, payload], "", true),
+        (message, vec![password, payload], payload_xml, true),
+        (message, vec![password, "Status=", anonymous], "", true),
+        (
+            message,
+            vec![password, "Status=", anonymous],
+            anonymous_xml,
+            true,
+        ),
+        (
+            message,
+            vec![password, "Status=Payload:", payload],
+            payload_xml,
+            true,
+        ),
+    ] {
+        let mut entry = event_entry(text);
+        entry.severity = EventLogSeverity::Information;
+        let first = format!("{fields:?}, XML present {}", !xml.is_empty());
+        let mut data: Vec<String> = fields.into_iter().map(str::to_owned).collect();
+        data.push("Status=Failed".into());
+        let event = adapt_event_entry_with_data_and_raw_xml(entry, &data, xml);
+        assert!(event.error_tokens.is_empty(), "{first}");
+        assert!(
+            event
+                .findings
+                .iter()
+                .all(|finding| finding.class != FindingClass::ContradictoryEvidence),
+            "{first}"
+        );
+        assert_eq!(
+            event
+                .findings
+                .iter()
+                .any(|finding| finding.class == FindingClass::ConfirmedFailure),
+            confirmed,
+            "{first}"
+        );
+        let summary = redacted_display_projection(summarize_cross_source(
+            vec![event],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let wire = serde_json::to_string(&summary).unwrap();
+        assert_eq!(wire.contains("Status=Failed"), confirmed, "{first}");
+        assert!(!wire.contains("Enrollment completed"), "{first}");
+        assert!(!wire.contains("0xDEADBEEF"), "{first}");
+    }
+}
+
+#[test]
 fn diagnosis_boundary_hidden_status_cannot_confirm_failure() {
     for (message, fields, xml) in [
         ("CredentialData:", vec!["Status=Failed".into()], ""),

@@ -2637,7 +2637,7 @@ fn adapt_event_entry_for_family(
     let mut hidden_xml = HiddenEventFields::default();
     let mut pending_credential = EMPTY_CREDENTIAL.is_match(&entry.message);
     mask_clipped_event_values(&mut entry.message, event_data);
-    for field in event_data {
+    for (index, field) in event_data.iter().enumerate() {
         let hidden = pending_credential;
         let assignment = split_event_data_field(field);
         let sensitive = assignment
@@ -2650,6 +2650,20 @@ fn adapt_event_entry_for_family(
             }
         } else {
             pending_credential = EMPTY_CREDENTIAL.is_match(field);
+            // A label inside a sensitive value can precede an independent status.
+            // Keep ambiguous payloads on the credential masking path.
+            if pending_credential
+                && sensitive
+                && assignment.is_some_and(|(_, value)| !value.trim().is_empty())
+                && event_data
+                    .get(index + 1)
+                    .and_then(|next| split_event_data_field(next))
+                    .is_some_and(|(name, value)| {
+                        status_field(name.trim()) && !unfinished_event_part(value)
+                    })
+            {
+                pending_credential = false;
+            }
             if !sensitive {
                 visible_fields.push(field.as_str());
             }
