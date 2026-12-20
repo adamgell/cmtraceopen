@@ -358,6 +358,13 @@ fn rotation_dispatch_accepts_win32_exception_codes() {
 }
 
 #[test]
+fn rotation_dispatch_keeps_exception_context_after_a_trailing_cause() {
+    assert_rotation_dispatch(
+        "Could not roll the inventory log over, access denied.\nSystem.IO.IOException: File in use\n   at Synthetic.Inventory.Rotate()",
+    );
+}
+
+#[test]
 fn rotation_dispatch_preserves_an_inventory_inner_exception() {
     assert_rotation_dispatch(
         "Could not roll the inventory log over.\n---> System.IO.IOException: File in use",

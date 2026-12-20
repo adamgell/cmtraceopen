@@ -502,6 +502,13 @@ fn has_rotation_failure_signature(content: &str) -> bool {
         )
         .expect("Device Inventory rotation context regex must compile")
     });
+    // A comma can introduce the cause of an unsuccessful rollover. Keep
+    // that context for exception matching without declaring failure here.
+    static COULD_NOT_ROLL: OnceLock<Regex> = OnceLock::new();
+    let could_not_roll = COULD_NOT_ROLL.get_or_init(|| {
+        Regex::new(r"(?i)\bcould\s+not\s+roll\s+(?:the\s+)?(?:device\s+)?inventory\s+logs?\s+over$")
+            .expect("Device Inventory rollover context regex must compile")
+    });
     let mut relevant_header = false;
     // Blank stack continuations are retained by the parser but carry no
     // evidence for or against a method frame during dialect detection.
@@ -517,6 +524,9 @@ fn has_rotation_failure_signature(content: &str) -> bool {
             let message = message.trim_end();
             let last_clause = message
                 .rmatch_indices(['.', ';', ',', '!', '?'])
+                .filter(|(index, mark)| {
+                    *mark != "," || !could_not_roll.is_match(&message[..*index])
+                })
                 .map(|(index, mark)| &message[index + mark.len()..])
                 .find(|suffix| suffix.starts_with([' ', '\t']))
                 .unwrap_or(message);
