@@ -54,11 +54,7 @@ pub struct RegistrySnapshotSummary {
 type RegistryKeyMap = HashMap<String, HashMap<String, RegistryValue>>;
 
 pub fn inspect_registry_snapshot_file(path: &Path) -> Option<RegistrySnapshotSummary> {
-    let content = fs::read_to_string(path).ok().or_else(|| {
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| decode_reg_content(&bytes))
-    })?;
+    let content = decode_reg_content(&fs::read(path).ok()?, false)?;
     let registry = parse_reg_snapshot(&content);
 
     Some(build_registry_snapshot_summary(&registry))
@@ -348,11 +344,7 @@ fn load_registry_map(path: &Path) -> Option<RegistryKeyMap> {
         return None;
     }
 
-    let content = fs::read_to_string(path).ok().or_else(|| {
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| decode_reg_content(&bytes))
-    })?;
+    let content = decode_reg_content(&fs::read(path).ok()?, false)?;
 
     has_key_header(&content).then(|| parse_reg_snapshot(&content))
 }
@@ -384,25 +376,17 @@ fn load_registry_map_or_empty(path: &Path, artifact_paths: &mut Vec<String>) -> 
 /// because that is what `reg.exe` writes, so anything reading a bundle artifact
 /// as UTF-8 alone rejects the artefact rather than decoding it. BOM-marked
 /// UTF-16 comes first, then UTF-8, then Windows-1252.
-pub(crate) fn decode_reg_content(bytes: &[u8]) -> Option<String> {
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        let units = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| u16::from_le_bytes(*chunk))
-            .collect::<Vec<u16>>();
-        return Some(String::from_utf16_lossy(&units));
-    }
-
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        let units = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| u16::from_be_bytes(*chunk))
-            .collect::<Vec<u16>>();
-        return Some(String::from_utf16_lossy(&units));
+pub(crate) fn decode_reg_content(bytes: &[u8], strict_utf16: bool) -> Option<String> {
+    for (bom, encoding) in [
+        ([0xFF, 0xFE], encoding_rs::UTF_16LE),
+        ([0xFE, 0xFF], encoding_rs::UTF_16BE),
+    ] {
+        if let Some(payload) = bytes.strip_prefix(&bom) {
+            // Only enrollment treats a missing key as negative evidence. Preserve
+            // unrelated preview and policy values in a partially damaged export.
+            let (content, damaged) = encoding.decode_without_bom_handling(payload);
+            return (!strict_utf16 || !damaged).then(|| content.into_owned());
+        }
     }
 
     match String::from_utf8(bytes.to_vec()) {
@@ -843,13 +827,14 @@ mod tests {
             0xFF, 0xFE, 0x57, 0x00, 0x69, 0x00, 0x6E, 0x00, 0x64, 0x00, 0x6F, 0x00, 0x77, 0x00,
             0x73, 0x00,
         ];
-        let decoded = decode_reg_content(&utf16).expect("decode utf16 reg export");
+        let decoded = decode_reg_content(&utf16, false).expect("decode utf16 reg export");
         assert_eq!(decoded, "Windows");
     }
 
     #[test]
     fn decodes_windows_1252_reg_exports() {
-        let decoded = decode_reg_content(b"Windows\x80").expect("decode Windows-1252 reg export");
+        let decoded =
+            decode_reg_content(b"Windows\x80", false).expect("decode Windows-1252 reg export");
         assert_eq!(decoded, "Windows€");
     }
 

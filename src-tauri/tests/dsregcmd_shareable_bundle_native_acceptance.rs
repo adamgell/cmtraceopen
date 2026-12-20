@@ -63,13 +63,17 @@ mod joininfo_controls {
     const REGISTRY: &str = "evidence/registry/other.REG";
 
     fn project(headers: &str) -> Option<String> {
+        project_registry(REGISTRY, headers.as_bytes())
+    }
+
+    fn project_registry(relative_path: &str, bytes: &[u8]) -> Option<String> {
         let bundle = tempfile::tempdir().expect("synthetic bundle");
         let destination = tempfile::tempdir().expect("synthetic destination");
         let root = bundle.path();
         fs::write(root.join("manifest.json"), "{}").expect("manifest");
         fs::write(root.join("dsregcmd-status.txt"), "AzureAdJoined : NO\n").expect("status");
         fs::create_dir_all(root.join("evidence/registry")).expect("registry folder");
-        fs::write(root.join(REGISTRY), headers).expect("registry export");
+        fs::write(root.join(relative_path), bytes).expect("registry export");
         let result = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
             root.to_string_lossy().into_owned(),
             destination.path().to_string_lossy().into_owned(),
@@ -81,7 +85,29 @@ mod joininfo_controls {
                 .is_none());
             return None;
         };
-        Some(fs::read_to_string(Path::new(&exported.bundle_path).join(REGISTRY)).expect("JoinInfo"))
+        Some(
+            fs::read_to_string(Path::new(&exported.bundle_path).join(relative_path))
+                .expect("registry evidence"),
+        )
+    }
+
+    #[test]
+    fn refuses_truncated_utf16_enrollments_before_publication() {
+        const ENROLLMENTS: &str = "evidence/registry/enrollments.reg";
+        let header = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\r\n";
+        let mut complete = vec![0xff, 0xfe];
+        complete.extend(header.encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(
+            project_registry(ENROLLMENTS, &complete).as_deref(),
+            Some(header)
+        );
+
+        let tails: [&[u8]; 2] = [b"[", &[b'[', 0, 0, 0xd8]];
+        let refused = tails.map(|tail| {
+            let truncated = [complete.as_slice(), tail].concat();
+            project_registry(ENROLLMENTS, &truncated).is_none()
+        });
+        assert_eq!(refused, [true, true], "odd byte and unpaired surrogate");
     }
 
     #[test]

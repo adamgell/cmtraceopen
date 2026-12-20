@@ -359,11 +359,9 @@ fn read_bundle_text_artifacts(
 
 /// Decode one bundle artifact's bytes into text.
 ///
-/// Content that is still not text once decoded is an error rather than an
-/// artifact shipped as mojibake. Every decoder this lane uses succeeds on any
-/// byte sequence, so a NUL surviving the decode is the signal that the file was
-/// never a text artifact — and publishing it would corrupt evidence silently
-/// where failing says so.
+/// A damaged UTF-16 sequence can conceal an identifier from classification.
+/// Refuse it before publishing any files. A surviving NUL also indicates that
+/// the decoded artifact cannot be shared as text.
 fn read_bundle_artifact_text(path: &Path) -> Result<String, crate::error::AppError> {
     let bytes = fs::read(path).map_err(|error| {
         crate::error::AppError::Internal(format!(
@@ -373,7 +371,7 @@ fn read_bundle_artifact_text(path: &Path) -> Result<String, crate::error::AppErr
         ))
     })?;
 
-    let text = crate::dsregcmd::registry::decode_reg_content(&bytes).ok_or_else(|| {
+    let text = crate::dsregcmd::registry::decode_reg_content(&bytes, true).ok_or_else(|| {
         crate::error::AppError::Internal(format!(
             "Failed to decode the capture bundle artifact '{}'.",
             path.display()
