@@ -11,17 +11,21 @@ pub(crate) fn is_code_token_char(c: char) -> bool {
 
 /// Find a whole error-code token in text. Both inputs must already be ASCII-lowercased.
 /// ASCII letters, digits, and underscores continue a token.
-/// Decimal codes include any leading sign and exclude dotted components and URL authority ports.
+/// Decimal and 0x-prefixed hexadecimal codes exclude dotted components and URL authority ports.
+/// A leading sign must be part of the requested numeric code.
 pub fn contains_code_token(text_lower: &str, code_lower: &str) -> bool {
     if code_lower.is_empty() {
         return false;
     }
     let digits = code_lower.strip_prefix(['+', '-']).unwrap_or(code_lower);
     let decimal = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+    let hex = code_lower
+        .strip_prefix("0x")
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()));
     let mut matches = code_token_matcher(text_lower);
     text_lower
         .match_indices(code_lower)
-        .any(|(start, code)| matches(start, start + code.len(), decimal))
+        .any(|(start, code)| matches(start, start + code.len(), decimal || hex))
 }
 
 /// Check candidates in ascending byte order so a message needs only one URL scan.

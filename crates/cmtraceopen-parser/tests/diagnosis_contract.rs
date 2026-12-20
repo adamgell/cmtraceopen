@@ -2513,6 +2513,17 @@ fn diagnosis_masks_rendered_compound_credential_repeats() {
         ("FooPassword:0xDEADBEEF FooPwd:pwdsecret", ""),
         ("foopassword:0xDEADBEEF FOOPWD:pwdsecret", ""),
         ("FooPassword = 0xDEADBEEF FooPwd:pwdsecret", ""),
+        ("FooPassword:'0xDEADBEEF' FooPwd='pwdsecret' ErrorCode=0x80070005", ""),
+        (r#"FooPassword="0xDEADBEEF" FooPwd:"pwdsecret" ErrorCode=0x80070005"#, ""),
+        ("FooPassword:0xDEADBEEF,FooPwd:pwdsecret,ErrorCode=0x80070005", ""),
+        (
+            "Enrollment failed",
+            r#"<Event><Message>FooPassword:'0xDEADBEEF',FooPwd="pwdsecret",ErrorCode=0x80070005</Message></Event>"#,
+        ),
+        (
+            "Enrollment failed",
+            "<Event><Message>FooPassword:0xDEADBEEF,FooPwd:pwdsecret,ErrorCode=0x80070005</Message></Event>",
+        ),
         (
             "Enrollment failed",
             "<Event><Message>FooPassword:0xDEADBEEF</Message></Event>",
@@ -2552,16 +2563,15 @@ fn diagnosis_masks_rendered_compound_credential_repeats() {
     ].into_iter().flat_map(|(message, xml)| {
         std::iter::once((message, xml)).chain((!xml.is_empty()).then_some((xml, "")))
     }) {
-        let event = adapt_event_entry_with_data_and_raw_xml(
-            event_entry(message),
-            &[
-                "Status=Failed".into(),
-                "FooPassword=0xDEADBEEF".into(),
-                "FooPwd=pwdsecret".into(),
-                "ErrorCode=0x80070005".into(),
-            ],
-            xml,
-        );
+        let mut fields = vec![
+            "Status=Failed".into(),
+            "FooPassword=0xDEADBEEF".into(),
+            "FooPwd=pwdsecret".into(),
+        ];
+        if !message.contains("0x80070005") && !xml.contains("0x80070005") {
+            fields.push("ErrorCode=0x80070005".into());
+        }
+        let event = adapt_event_entry_with_data_and_raw_xml(event_entry(message), &fields, xml);
         let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
         assert_eq!(codes, ["0x80070005"], "{message} {xml}");
         let summary = redacted_display_projection(summarize_cross_source(

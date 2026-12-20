@@ -1407,10 +1407,14 @@ fn blank_rendered_identity_fields<'a>(
         if index < start {
             continue;
         }
-        // Credential repeats can follow another assignment with only a space
-        // between them. Ordinary identity labels still require a field boundary.
+        // Credential repeats can follow a space or comma. Ordinary identity
+        // labels still require a field boundary.
+        let credential_boundary = |ch| horizontal(ch) || ch == ',';
         let prefix = message[start..index].trim_end_matches(horizontal);
-        let label = prefix.rsplit(horizontal).next().unwrap_or_default();
+        let label = prefix
+            .rsplit(credential_boundary)
+            .next()
+            .unwrap_or_default();
         let (from, values, credential) =
             if let Some(values) = credentials.get(&label.to_ascii_lowercase()) {
                 (start + prefix.len() - label.len(), values, true)
@@ -1425,12 +1429,18 @@ fn blank_rendered_identity_fields<'a>(
             .iter()
             .filter_map(|known| {
                 let known = known.trim_matches(horizontal);
-                let tail = value.strip_prefix(known)?;
+                let tail = value.strip_prefix(known).or_else(|| {
+                    let quote = value.chars().next()?;
+                    if !credential || !matches!(quote, '\'' | '"') {
+                        return None;
+                    }
+                    value[1..].strip_prefix(known)?.strip_prefix(quote)
+                })?;
                 let rest = tail.trim_start_matches(horizontal);
                 (rest.is_empty()
                     || rest.starts_with([';', '\r', '\n'])
-                    || (credential && !known.is_empty() && tail.starts_with(horizontal)))
-                .then_some(message.len() - value.len() + known.len())
+                    || (credential && !known.is_empty() && tail.starts_with(credential_boundary)))
+                .then_some(message.len() - tail.len())
             })
             .max();
         if let Some(end) = end {

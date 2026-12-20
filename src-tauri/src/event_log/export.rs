@@ -714,46 +714,44 @@ fn redact_xml_value(label: &str, value: &str) -> String {
     )
 }
 
-fn redact_cdata_value(label: &str, value: &str) -> String {
-    if let Some(sensitive) = sensitive_xml_label(label) {
-        return redact_sensitive_xml_text(value, sensitive);
+struct XmlScope {
+    data_label: Option<String>,
+    sensitive: Option<&'static str>,
+}
+
+fn xml_field_label(tag: &str) -> Option<String> {
+    use quick_xml::{events::Event, Reader, XmlVersion};
+
+    let mut reader = Reader::from_str(tag);
+    let Ok(Event::Start(element) | Event::Empty(element)) = reader.read_event() else {
+        return None;
+    };
+    let mut name = None;
+    // A benign Name must not hide another sensitive label on the same element.
+    for attribute in element.attributes().with_checks(false) {
+        let Ok(attribute) = attribute else {
+            return Some("SensitiveXmlValue".to_owned());
+        };
+        let key = attribute.key.local_name();
+        if attribute.key.as_ref().starts_with("xmlns:")
+            || !["name", "key", "id"]
+                .iter()
+                .any(|candidate| key.as_ref().eq_ignore_ascii_case(candidate))
+        {
+            continue;
+        }
+        let Ok(value) = attribute.normalized_value(XmlVersion::Implicit1_0) else {
+            return Some("SensitiveXmlValue".to_owned());
+        };
+        let label = value.trim();
+        if named_xml_redaction_label(label).is_some() {
+            return Some(label.to_owned());
+        }
+        if key.as_ref().eq_ignore_ascii_case("name") && !label.is_empty() {
+            name = Some(label.to_owned());
+        }
     }
-    redact_labeled_value(label, value)
-}
-
-fn event_data_pattern() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Regex::new(
-            r#"(?is)(?P<open><(?:[\w.-]+:)?Data\b[^>]*\bName\s*=\s*["'](?P<label>[^"']+)["'][^>]*>)(?P<value>[^<]*)(?P<close></(?:[\w.-]+:)?Data\s*>)"#,
-        )
-        .expect("event data redaction pattern must compile")
-    })
-}
-
-fn cdata_event_data_pattern() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Regex::new(
-            r#"(?is)(?P<open><(?:[\w.-]+:)?Data\b[^>]*\bName\s*=\s*["'](?P<label>[^"']+)["'][^>]*>)(?P<leading>\s*)<!\[CDATA\[(?P<value>.*?)\]\]>(?P<trailing>\s*)(?P<close></(?:[\w.-]+:)?Data\s*>)"#,
-        )
-        .expect("CDATA event data redaction pattern must compile")
-    })
-}
-
-fn xml_name_attribute(tag: &str) -> Option<String> {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    let value = CELL
-        .get_or_init(|| {
-            Regex::new(r#"(?i)\bName\s*=\s*["']([^"']+)["']"#)
-                .expect("XML Name attribute pattern must compile")
-        })
-        .captures(tag)
-        .map(|captures| captures[1].to_owned())?;
-    quick_xml::escape::unescape(&value)
-        .map(|value| value.into_owned())
-        .ok()
-        .or(Some(value))
+    name
 }
 
 fn xml_local_name(name: &str) -> &str {
@@ -825,33 +823,23 @@ fn named_xml_redaction_label(name: &str) -> Option<&'static str> {
     sensitive_xml_label(name)
 }
 
-fn xml_element_redaction_label(name: &str, inherited_label: Option<&str>) -> Option<String> {
+fn xml_element_redaction_label(name: &str, inherited_label: Option<&str>) -> Option<&'static str> {
     if safe_xml_element(name) {
         return None;
     }
-    sensitive_xml_label(name)
-        .map(str::to_owned)
-        .or_else(|| inherited_label.is_none().then(|| "XmlData".to_owned()))
+    sensitive_xml_label(name).or(inherited_label.is_none().then_some("XmlData"))
 }
 
-fn redact_xml_tag(tag: &str, inherited_label: Option<&str>) -> String {
+fn redact_xml_tag(
+    tag: &str,
+    inherited_label: Option<&str>,
+    own_label: Option<&str>,
+    context_label: Option<&str>,
+) -> String {
     let mut output = String::with_capacity(tag.len());
     let mut cursor = 0;
-    let context_label = xml_name_attribute(tag).map(|label| {
-        sensitive_xml_label(&label)
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                if label.eq_ignore_ascii_case("Computer") {
-                    "ComputerName".to_owned()
-                } else {
-                    label
-                }
-            })
-    });
-    let own_label =
-        xml_tag_name(tag).and_then(|name| xml_element_redaction_label(&name, inherited_label));
-    let context_sensitive_label = context_label.as_deref().and_then(sensitive_xml_label);
-    let mut pending_label: Option<String> = None;
+    let context_sensitive_label =
+        context_label.filter(|label| named_xml_redaction_label(label).is_some());
     while cursor < tag.len() {
         let Some(relative) = tag[cursor..].find(['"', '\'']) else {
             output.push_str(&tag[cursor..]);
@@ -873,53 +861,31 @@ fn redact_xml_tag(tag: &str, inherited_label: Option<&str>) -> String {
             .trim_start_matches(['<', '/']);
         let attr_local_name = xml_local_name(attr_name);
         let value = &tag[opening + 1..end];
-        let decoded_name = if attr_local_name.eq_ignore_ascii_case("name") {
-            quick_xml::escape::unescape(value)
-                .map(|value| value.into_owned())
-                .unwrap_or_else(|_| value.to_owned())
-        } else {
-            String::new()
-        };
-        let pending_label_for_value = pending_label.clone();
         let label = if attr_local_name.eq_ignore_ascii_case("value") {
             context_sensitive_label
-                .or(own_label
-                    .as_deref()
-                    .filter(|label| !label.eq_ignore_ascii_case("XmlData")))
+                .or(own_label.filter(|label| !label.eq_ignore_ascii_case("XmlData")))
                 .or(inherited_label)
-                .or(pending_label_for_value.as_deref())
-                .or(context_label.as_deref())
-                .or(own_label.as_deref())
+                .or(context_label)
+                .or(own_label)
                 .unwrap_or(attr_local_name)
         } else if attr_local_name.eq_ignore_ascii_case("name") {
             own_label
-                .as_deref()
                 .filter(|label| !label.eq_ignore_ascii_case("XmlData"))
                 .or(inherited_label)
                 .unwrap_or("Name")
         } else if attr_local_name.eq_ignore_ascii_case("computer") {
             "ComputerName"
-        } else {
-            sensitive_xml_label(attr_local_name)
-                .or(own_label.as_deref())
-                .or(inherited_label)
-                .unwrap_or(attr_local_name)
-        };
-        if attr_local_name.eq_ignore_ascii_case("name") {
-            pending_label = Some(decoded_name);
-            output.push_str(&redact_xml_value(label, value));
         } else if attr_name.eq_ignore_ascii_case("xmlns")
             || attr_name.to_ascii_lowercase().starts_with("xmlns:")
         {
-            // Namespace declarations are structural, but their values are still untrusted text.
-            // Preserve ordinary URIs while masking credential-like assignments embedded in one.
-            output.push_str(&redact_xml_value(attr_name, value));
+            attr_name
         } else {
-            output.push_str(&redact_xml_value(label, value));
-            if attr_local_name.eq_ignore_ascii_case("value") {
-                pending_label = None;
-            }
-        }
+            sensitive_xml_label(attr_local_name)
+                .or(own_label)
+                .or(inherited_label)
+                .unwrap_or(attr_local_name)
+        };
+        output.push_str(&redact_xml_value(label, value));
         output.push(quote as char);
         cursor = end + 1;
     }
@@ -982,57 +948,33 @@ fn redact_raw_xml(xml: &str) -> String {
     let Some(projected) = redact_split_xml_security_fields(&embedded) else {
         return OVERSIZED_RAW_XML_MARKER.to_owned();
     };
-    let xml = projected.as_ref();
-    let labeled = event_data_pattern().replace_all(xml, |captures: &regex::Captures<'_>| {
-        let label = if captures["label"].eq_ignore_ascii_case("Computer") {
-            "ComputerName"
-        } else {
-            &captures["label"]
-        };
-        format!(
-            "{}{}{}",
-            &captures["open"],
-            redact_xml_value(label, &captures["value"]),
-            &captures["close"],
-        )
-    });
-    let labeled =
-        cdata_event_data_pattern().replace_all(&labeled, |captures: &regex::Captures<'_>| {
-            format!(
-                "{}{}<![CDATA[{}]]>{}{}",
-                &captures["open"],
-                &captures["leading"],
-                redact_cdata_value(&captures["label"], &captures["value"]),
-                &captures["trailing"],
-                &captures["close"],
-            )
-        });
-    let source = labeled.as_ref();
+    let source = projected.as_ref();
     let mut output = String::with_capacity(source.len());
-    let mut stack: Vec<(String, Option<String>)> = Vec::new();
+    let mut stack = Vec::<XmlScope>::new();
     let mut cursor = 0;
     while cursor < source.len() {
-        let Some(relative_open) = source[cursor..].find('<') else {
-            let text = &source[cursor..];
-            if let Some((_, Some(label))) = stack.iter().rev().find(|(_, label)| label.is_some()) {
+        let inherited = stack.last().and_then(|scope| scope.sensitive);
+        let data_label = stack.last().and_then(|scope| scope.data_label.as_deref());
+        let opening = source[cursor..]
+            .find('<')
+            .map_or(source.len(), |offset| cursor + offset);
+        let text = &source[cursor..opening];
+        if !text.is_empty() {
+            if let Some(label) = inherited {
                 output.push_str(&redact_sensitive_xml_text(text, label));
+            } else if let Some(label) = data_label {
+                output.push_str(&redact_xml_text(&redact_xml_value(label, text)));
             } else {
                 output.push_str(&redact_xml_text(text));
             }
+        }
+        if opening == source.len() {
             break;
-        };
-        let opening = cursor + relative_open;
-        let text = &source[cursor..opening];
-        if let Some((_, Some(label))) = stack.iter().rev().find(|(_, label)| label.is_some()) {
-            output.push_str(&redact_sensitive_xml_text(text, label));
-        } else {
-            output.push_str(&redact_xml_text(text));
         }
         let tail = &source[opening..];
         if let Some(content) = tail.strip_prefix("<?") {
             if let Some(end) = content.find("?>") {
                 output.push_str("<?");
-                let inherited = stack.iter().rev().find_map(|(_, label)| label.as_deref());
                 output.push_str(&redact_xml_processing_instruction(
                     &content[..end],
                     inherited,
@@ -1048,9 +990,7 @@ fn redact_raw_xml(xml: &str) -> String {
         if let Some(content) = tail.strip_prefix("<!--") {
             if let Some(end) = content.find("-->") {
                 output.push_str("<!--");
-                if let Some((_, Some(label))) =
-                    stack.iter().rev().find(|(_, label)| label.is_some())
-                {
+                if let Some(label) = inherited {
                     output.push_str(&redact_sensitive_xml_text(&content[..end], label));
                 } else {
                     output.push_str(&redact_xml_text(&content[..end]));
@@ -1067,10 +1007,10 @@ fn redact_raw_xml(xml: &str) -> String {
             if let Some(end) = content.find("]]>") {
                 output.push_str("<![CDATA[");
                 let text = &content[..end];
-                if let Some((_, Some(label))) =
-                    stack.iter().rev().find(|(_, label)| label.is_some())
-                {
+                if let Some(label) = inherited {
                     output.push_str(&redact_sensitive_xml_text(text, label));
+                } else if let Some(label) = data_label {
+                    output.push_str(&redact_export_text(&redact_labeled_value(label, text)));
                 } else {
                     output.push_str(&redact_export_text(text));
                 }
@@ -1099,19 +1039,23 @@ fn redact_raw_xml(xml: &str) -> String {
             end += 1;
         }
         let tag = &source[opening..end];
-        let closing = tag.starts_with("</");
-        let self_closing = tag.trim_end().ends_with("/>");
-        let inherited = stack.iter().rev().find_map(|(_, label)| label.as_deref());
-        output.push_str(&redact_xml_tag(tag, inherited));
-        if closing {
+        if tag.starts_with("</") {
+            output.push_str(tag);
             stack.pop();
-        } else if !self_closing {
+        } else {
             let name = xml_tag_name(tag).unwrap_or_default();
-            let own_label = xml_element_redaction_label(&name, inherited).or_else(|| {
-                xml_name_attribute(tag)
-                    .and_then(|label| named_xml_redaction_label(&label).map(str::to_owned))
-            });
-            stack.push((name, own_label));
+            let field = xml_field_label(tag);
+            let own = xml_element_redaction_label(&name, inherited);
+            output.push_str(&redact_xml_tag(tag, inherited, own, field.as_deref()));
+            if !tag.trim_end().ends_with("/>") {
+                let sensitive = own
+                    .or_else(|| field.as_deref().and_then(named_xml_redaction_label))
+                    .or(inherited);
+                stack.push(XmlScope {
+                    data_label: field.filter(|_| name.eq_ignore_ascii_case("Data")),
+                    sensitive,
+                });
+            }
         }
         cursor = end;
     }

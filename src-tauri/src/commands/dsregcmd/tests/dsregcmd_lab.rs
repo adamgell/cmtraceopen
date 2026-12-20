@@ -316,6 +316,26 @@ fn synthetic_entry(severity: EventLogSeverity, message: &str) -> EventLogEntry {
 }
 
 #[test]
+fn prefixed_hex_code_requires_a_whole_token() {
+    use cmtraceopen_parser::error_db::lookup::contains_code_token;
+
+    let code = "0x801c03f2";
+    for text in [
+        "-0x801c03f2",
+        "+0x801c03f2",
+        "example.0x801c03f2",
+        "0x801c03f2.example.test",
+    ] {
+        assert!(!contains_code_token(text, code), "{text}");
+    }
+    assert!(contains_code_token("status: 0x801c03f2.", code));
+    assert!(contains_code_token(
+        "0x801c03f2.example.test; status [0x801c03f2].",
+        code
+    ));
+}
+
+#[test]
 fn synthetic_bundle_report_classifies_only_code_forms() {
     use EventLogSeverity::{Critical, Error, Information, Warning};
 
@@ -334,7 +354,7 @@ fn synthetic_bundle_report_classifies_only_code_forms() {
                 "Join pending, status 0x801c03f21; x0x801c03f2; 0x801c03f2_ext; \
                  S-1-5-2149319666; AccountId: 2971234567; ErrorCode: 4294967296; \
                  RegistrationInstanceKey: 0x89ABCDEF; RegistrationInstanceKey: 2149319666; \
-                 Status: 0x89ABCDEF.example.test; Status: 2149319666.1.",
+                 Status: 0x801c03f2.example.test; Status: 2149319666.1.",
             ),
             synthetic_entry(Information, "Join pending, status 0x80070002."),
             synthetic_entry(Critical, "Join pending, status 0x80070003."),

@@ -540,6 +540,31 @@ fn xml_account_boundaries_hide_the_account_and_keep_the_adjacent_error_code() {
 }
 
 #[test]
+fn xml_data_redaction_uses_actual_label_attributes() {
+    let mut event = record("MDM enrollment event received");
+    event.raw_xml = concat!(
+        "<Event><EventData>",
+        r#"<Data Alternate-Name="Message" Name="Account Name"><!--provider-->fixture-private</Data>"#,
+        r#"<Data Note="Name='Message'" Name="Password"><!--provider-->fixture-private</Data>"#,
+        r#"<Data Key="MyTokenBlob">0xDEADBEEF</Data>"#,
+        r#"<Data Id="CredentialCustom">0xDEADBEEF</Data>"#,
+        r#"<Data Alternate-Name="Password" Name="ErrorCode">0x80070490</Data>"#,
+        r#"<Data Name="ErrorCode" Note="Name='Password'"><![CDATA[0x80070490]]></Data>"#,
+        r#"<Data Name="ErrorCode">0x80070005</Data>"#,
+        "</EventData></Event>",
+    )
+    .into();
+    let xml = export_records(&[event], ExportFormat::RawXml).unwrap();
+    assert!(!xml.contains("fixture-private"), "{xml}");
+    assert!(!xml.contains("0xDEADBEEF"), "{xml}");
+    assert_eq!(xml.matches("0x80070490").count(), 2, "{xml}");
+    assert!(
+        xml.contains(r#"<Data Name="ErrorCode">0x80070005</Data>"#),
+        "{xml}"
+    );
+}
+
+#[test]
 fn cdata_credentials_stay_private_in_all_xml_exports() {
     let error = r#"<Data Name="ErrorCode">0x80070005</Data>"#;
     let mut leaks = Vec::new();
