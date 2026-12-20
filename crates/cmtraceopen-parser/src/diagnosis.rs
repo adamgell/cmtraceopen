@@ -1407,35 +1407,53 @@ fn blank_rendered_identity_fields<'a>(
         if index < start {
             continue;
         }
-        // Credential repeats can also appear as quoted JSON members. Ordinary
-        // identity labels still require a field boundary.
-        let credential_boundary = |ch| horizontal(ch) || matches!(ch, ',' | '{' | '}');
-        let prefix = message[start..index].trim_end_matches(horizontal);
-        let label = prefix
-            .rsplit(credential_boundary)
-            .next()
-            .unwrap_or_default();
-        let key = match label.as_bytes() {
-            [b'"', .., b'"'] | [b'\'', .., b'\''] => &label[1..label.len() - 1],
-            _ => label,
-        };
-        let (from, values, credential) =
+        // JSON member names can contain spaces, and the colon may be on
+        // another line. Only cross a line at an object member boundary.
+        let json_space = [' ', '\t', '\r', '\n'];
+        let member = message[copied_until..index]
+            .trim_end_matches(json_space)
+            .strip_suffix('"')
+            .and_then(|text| text.rsplit_once('"'))
+            .filter(|(before, _)| {
+                delimiter == ":" && before.trim_end_matches(json_space).ends_with(['{', ','])
+            });
+        let boundary = |ch| horizontal(ch) || matches!(ch, ',' | '{' | '}');
+        let (from, values, allow_quotes) = if let Some((before, key)) = member {
+            let Some(values) = identities
+                .get(key)
+                .or_else(|| credentials.get(&key.to_ascii_lowercase()))
+            else {
+                continue;
+            };
+            (copied_until + before.len(), values, true)
+        } else {
+            let prefix = message[start..index].trim_end_matches(horizontal);
+            let label = prefix.rsplit(boundary).next().unwrap_or_default();
+            let key = match label.as_bytes() {
+                [b'"', .., b'"'] | [b'\'', .., b'\''] => &label[1..label.len() - 1],
+                _ => label,
+            };
             if let Some(values) = credentials.get(&key.to_ascii_lowercase()) {
                 (start + prefix.len() - label.len(), values, true)
             } else if let Some(values) = identities.get(prefix.trim()).filter(|_| initial) {
                 (start, values, false)
             } else {
                 continue;
-            };
+            }
+        };
         // The native fallback can render separators inside a structured value.
-        let value = message[segment..].trim_start_matches(horizontal);
+        let value = if member.is_some() {
+            message[segment..].trim_start_matches(json_space)
+        } else {
+            message[segment..].trim_start_matches(horizontal)
+        };
         let end = values
             .iter()
             .filter_map(|known| {
                 let known = known.trim_matches(horizontal);
                 let tail = value.strip_prefix(known).or_else(|| {
                     let quote = value.chars().next()?;
-                    if !credential || !matches!(quote, '\'' | '"') {
+                    if !allow_quotes || !matches!(quote, '\'' | '"') {
                         return None;
                     }
                     value[1..].strip_prefix(known)?.strip_prefix(quote)
@@ -1443,7 +1461,7 @@ fn blank_rendered_identity_fields<'a>(
                 let rest = tail.trim_start_matches(horizontal);
                 (rest.is_empty()
                     || rest.starts_with([';', '\r', '\n'])
-                    || (credential && !known.is_empty() && tail.starts_with(credential_boundary)))
+                    || (allow_quotes && !known.is_empty() && tail.starts_with(boundary)))
                 .then_some(message.len() - tail.len())
             })
             .max();

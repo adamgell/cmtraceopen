@@ -2099,6 +2099,36 @@ fn structured_account_name_does_not_contradict_mdm_success() {
 }
 
 #[test]
+fn structured_account_name_in_json_preserves_only_the_adjacent_error() {
+    let diagnose = |message: &str| {
+        let mut entry = event_entry(message);
+        entry.severity = EventLogSeverity::Information;
+        adapt_event_entry_with_data(
+            entry,
+            &["Status=Success".into(), "Account Name=0x80070490".into()],
+        )
+    };
+    let success = diagnose(r#"{"Account Name":"0x80070490"}"#);
+    assert!(
+        success.error_tokens.is_empty(),
+        "{:?}",
+        success.error_tokens
+    );
+    assert!(success.findings.iter().all(|finding| !matches!(
+        finding.class,
+        FindingClass::ContradictoryEvidence | FindingClass::ConfirmedFailure
+    )));
+
+    let event = diagnose(r#"{"Account Name":"0x80070490","ErrorCode":"0x80070005"}"#);
+    let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+    assert_eq!(codes, ["0x80070005"]);
+    assert!(event
+        .findings
+        .iter()
+        .any(|finding| finding.class == FindingClass::ContradictoryEvidence));
+}
+
+#[test]
 fn structured_account_name_is_masked_without_hiding_the_adjacent_error() {
     let mut entry = event_entry("MDM enrollment event received");
     entry.severity = EventLogSeverity::Information;
@@ -2508,6 +2538,21 @@ fn diagnosis_masks_compound_credentials_in_normalized_event_data() {
 }
 
 #[test]
+fn malformed_secret_in_quoted_credential_preserves_json_status() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    let input = r#"{"Auth.API_KEY":"[secret:fixture","Status":"0x80070005"}"#;
+    let redacted = redact_text(input);
+    assert!(!redacted.contains("fixture"), "{redacted}");
+    assert!(redacted.contains(r#""Status":"0x80070005""#), "{redacted}");
+    assert_eq!(redact_text(&redacted), redacted);
+
+    let unquoted = redact_text(r#"[secret:fixture" trailing-secret"#);
+    assert!(!unquoted.contains("fixture"));
+    assert!(!unquoted.contains("trailing-secret"));
+}
+
+#[test]
 fn diagnosis_masks_rendered_compound_credential_repeats() {
     for (message, xml) in [
         ("FooPassword:0xDEADBEEF FooPwd:pwdsecret", ""),
@@ -2517,6 +2562,7 @@ fn diagnosis_masks_rendered_compound_credential_repeats() {
         (r#"FooPassword="0xDEADBEEF" FooPwd:"pwdsecret" ErrorCode=0x80070005"#, ""),
         ("FooPassword:0xDEADBEEF,FooPwd:pwdsecret,ErrorCode=0x80070005", ""),
         (r#"{"FooPassword":"0xDEADBEEF","ErrorCode":"0x80070005"}"#, ""),
+        ("{\"FooPassword\":\n\"0xDEADBEEF\",\"ErrorCode\":\"0x80070005\"}", ""),
         (r#"  { "ErrorCode" : "0x80070005", "FooPwd" : "pwdsecret","FooPassword" : "0xDEADBEEF"}"#, ""),
         (
             "Enrollment failed",

@@ -293,6 +293,50 @@ fn tenant_lookup_cites_the_field_containing_the_complete_phrase() {
 }
 
 #[test]
+fn registration_ignores_password_only_error_phrases() {
+    let mut spurious = Vec::new();
+    for (field, phrase, rule) in [
+        (
+            "Server Error Description",
+            "Directory sync pending",
+            "entra-sync-pending",
+        ),
+        (
+            "Server Error Description",
+            "Tenant UUID not found",
+            "tenant-uuid-not-found",
+        ),
+        ("Server ErrorCode", "DirectoryError", "entra-sync-pending"),
+    ] {
+        let analyze = |suffix: &str| {
+            let capture =
+                format!("{SID_CAPTURE} {field} : <Password>{phrase}</Password>{suffix}\n");
+            analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses")
+        };
+        let visible = analyze(&format!(" {phrase}"));
+        let diagnostic = visible
+            .diagnostics
+            .iter()
+            .find(|item| item.id == rule)
+            .expect("the adjacent visible phrase supports a finding");
+        assert!(
+            diagnostic
+                .evidence
+                .iter()
+                .any(|line| line.starts_with(field) && line.ends_with(phrase)),
+            "missing visible citation for {phrase}"
+        );
+        if analyze("").diagnostics.iter().any(|item| item.id == rule) {
+            spurious.push(phrase);
+        }
+    }
+    assert!(
+        spurious.is_empty(),
+        "password-only phrases triggered findings: {spurious:?}"
+    );
+}
+
+#[test]
 fn registration_does_not_diagnose_identity_values_as_error_codes() {
     for (field, code, rule) in [
         ("Server Error Description", "AADSTS50155", "aadsts50155"),

@@ -9,7 +9,7 @@ use super::derive::{
     error_code_evidence, error_fields, field_cites_code, is_failure, is_failure_text, is_missing,
     issue, push_test_failure, render_bool, render_optional, render_phase_code_evidence,
 };
-use super::derive::{coded, matched_has_code, matched_in};
+use super::derive::{cites_visible_phrase, coded, matched_has_code, matched_in};
 
 // Re-export public items that external callers depend on.
 pub use super::extended::{
@@ -111,7 +111,13 @@ fn build_diagnostics(
 
     let codes = matched_in(&[(&facts.registration.client_error_code, "0x801c03f2")]);
     let mut evidence = Vec::new();
-    if !codes.is_empty() || contains_text(&facts.registration.server_error_code, "directoryerror") {
+    if !codes.is_empty()
+        || facts
+            .registration
+            .server_error_code
+            .as_deref()
+            .is_some_and(|value| cites_visible_phrase(value, "directoryerror"))
+    {
         evidence.push(render_optional(
             "Client ErrorCode",
             &facts.registration.client_error_code,

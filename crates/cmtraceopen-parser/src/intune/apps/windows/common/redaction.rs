@@ -490,8 +490,12 @@ fn nested_msi_property_re() -> &'static Regex {
 fn secret_token_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"(?i)\[secret:[^\]\r\n]+\]?")
-            .expect("secret token lookalike regex must compile")
+        // An unescaped closing quote and member delimiter bound an
+        // unterminated token in JSON. Leave unquoted values fail-closed.
+        Regex::new(
+            r#"(?i)"[ \t\r\n]*:[ \t\r\n]*(?P<quoted>"\[secret:(?:\\[^\r\n]|[^"\\\]\r\n])*")[ \t\r\n]*[,}]|\[secret:[^\]\r\n]+\]?"#,
+        )
+        .expect("secret token lookalike regex must compile")
     })
 }
 
@@ -1626,6 +1630,11 @@ fn append_xml_security_fields(masked: &mut RedactedText, value: &RedactedText) {
 
 fn redact_secret_and_upn_tokens(source: RedactedText) -> RedactedText {
     let masked = source.replace_all(secret_token_re(), |source, caps| {
+        if caps.name("quoted").is_some() {
+            return source.replace_value(caps, "quoted", |value| {
+                project_quoted(&value, "secret", false)
+            });
+        }
         let matched = caps
             .get(0)
             .expect("secret token capture includes the full match");

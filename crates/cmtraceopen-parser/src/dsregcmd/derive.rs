@@ -423,6 +423,13 @@ pub(super) fn error_fields(facts: &DsregcmdFacts) -> [(&'static str, Option<&str
     ]
 }
 
+pub(super) fn cites_visible_phrase(value: &str, phrase_lower: &str) -> bool {
+    value.to_ascii_lowercase().contains(phrase_lower)
+        && crate::diagnosis::redact_event_message(value)
+            .to_ascii_lowercase()
+            .contains(phrase_lower)
+}
+
 pub(super) fn add_error_phrase_evidence(
     facts: &DsregcmdFacts,
     phrase_lower: &str,
@@ -430,7 +437,7 @@ pub(super) fn add_error_phrase_evidence(
 ) {
     for (label, value) in error_fields(facts) {
         let Some(value) = value else { continue };
-        if value.to_ascii_lowercase().contains(phrase_lower) {
+        if cites_visible_phrase(value, phrase_lower) {
             let citation = format!("{label}: {value}");
             if !evidence.contains(&citation) {
                 evidence.push(citation);
