@@ -831,6 +831,9 @@ fn parse_fallback_lines(content: &str, max_entries: usize) -> ParsedImeChunk {
         } else if let Some(caps) = simple_ts_re().captures(trimmed) {
             let timestamp = caps.name("ts").map(|value| value.as_str().to_string());
             let timestamp_utc = timestamp.as_deref().and_then(parse_fallback_timestamp_utc);
+            let timestamp_millis = timestamp_utc
+                .as_deref()
+                .and_then(|utc| crate::timestamp::rfc3339_millis(utc).ok());
             let message = caps
                 .name("msg")
                 .map(|value| value.as_str().to_string())
@@ -845,7 +848,7 @@ fn parse_fallback_lines(content: &str, max_entries: usize) -> ParsedImeChunk {
                     thread: None,
                     timezone_offset: None,
                 },
-                timestamp_millis: None,
+                timestamp_millis,
                 severity: detect_severity_from_text(&message),
                 thread_display: None,
                 source_file: None,

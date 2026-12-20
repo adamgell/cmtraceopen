@@ -498,15 +498,21 @@ fn unframed_policy_gap_uses_transition_epoch() {
         "unframed_policy_gap_uses_transition_epoch",
         "Europe/London",
         || {
-            let content = unframed_policy("2026-03-29 01:30:00.000");
-            let events = ime_observations(&content, "IntuneManagementExtension.log");
-            let timeline = build_timeline(events);
-            assert_eq!(timeline.len(), 1);
-            let transition = "2026-03-29T01:00:00.000Z".parse::<Timestamp>().unwrap();
-            assert_eq!(
-                timeline[0].start_time_epoch,
-                Some(transition.as_millisecond())
-            );
+            let source = "IntuneManagementExtension.log";
+            for (wall, utc) in [
+                ("2026-03-29 01:30:00.000", Some("2026-03-29T01:00:00.000Z")),
+                ("2026-07-15 12:34:56.789", Some("2026-07-15T11:34:56.789Z")),
+                ("2026-10-25 01:30:00.000", None),
+            ] {
+                let content = unframed_policy(wall);
+                let expected = utc.map(|s| s.parse::<Timestamp>().unwrap().as_millisecond());
+                let timeline = build_timeline(ime_observations(&content, source));
+                let (entries, errors) = parse_ime_entries(&content, source);
+                assert_eq!((timeline.len(), entries.len(), errors), (1, 1, 0));
+                assert_eq!(timeline[0].start_time_epoch, expected, "{wall}");
+                assert_eq!(entries[0].timestamp, expected, "{wall}");
+                assert_eq!(entries[0].timestamp_display.as_deref(), Some(wall));
+            }
         },
     );
 }

@@ -1307,9 +1307,24 @@ fn synthesize_downloads_from_events(events: &[IntuneEvent]) -> Vec<DownloadStat>
 
     let mut downloads = Vec::new();
     for (content_id, group) in &by_guid {
-        // Use the last event's status as the outcome
-        let last = group.iter().max_by_key(|e| e.id).unwrap();
-        let success = last.status == IntuneStatus::Success;
+        // A start has no binary outcome. File-local event IDs cannot order rotations.
+        let Some((last, state)) = group
+            .iter()
+            .filter_map(|event| {
+                let state = download_signal_state_for_event(event)?;
+                (state != DownloadSignalState::InProgress).then_some((*event, state))
+            })
+            .max_by_key(|(event, state)| {
+                (
+                    download_signal_priority(*state, event.outcome_time()),
+                    event.source_file.as_str(),
+                    event.line_number,
+                )
+            })
+        else {
+            continue;
+        };
+        let success = state == DownloadSignalState::Success;
         let name = last.name.clone();
         let timestamp = last.outcome_time().map(str::to_owned);
 
@@ -1471,17 +1486,25 @@ fn should_replace_download_signal(
     candidate_state: DownloadSignalState,
     candidate_timestamp: Option<&str>,
 ) -> bool {
+    download_signal_priority(candidate_state, candidate_timestamp)
+        > download_signal_priority(existing.state, existing.timestamp.as_deref())
+}
+
+fn download_signal_priority(
+    state: DownloadSignalState,
+    timestamp: Option<&str>,
+) -> (
+    bool,
+    Option<cmtraceopen_parser::timestamp::EvidenceTimestamp>,
+    u8,
+) {
     // A later success can establish recovery only if the failure can be placed in time.
-    let priority = |state, timestamp: Option<&str>| {
-        let instant = timestamp.and_then(timeline::parse_timestamp);
-        (
-            state == DownloadSignalState::Failed && instant.is_none(),
-            instant,
-            download_signal_rank(state),
-        )
-    };
-    priority(candidate_state, candidate_timestamp)
-        > priority(existing.state, existing.timestamp.as_deref())
+    let instant = timestamp.and_then(timeline::parse_timestamp);
+    (
+        state == DownloadSignalState::Failed && instant.is_none(),
+        instant,
+        download_signal_rank(state),
+    )
 }
 
 fn download_signal_rank(state: DownloadSignalState) -> u8 {

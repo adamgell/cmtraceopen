@@ -33,6 +33,47 @@ fn fold_download_failure_reaches_summary() {
             .replace("10:00:00.000+000", time)
     };
     let registry = GuidRegistry::new();
+    let ok = record(
+        "Content retrieval completed successfully for app id: a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        "00:30:00.000-240",
+    );
+    let start = record(
+        "Starting content download for app id: a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        "01:30:00.000",
+    );
+    let timeout = record(
+        "AppWorkload download hung for app id: a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        "01:30:00.000",
+    );
+    let mixed = format!("{ok}\n{start}");
+    let current = (&ok, "AppWorkload.log");
+    let earlier = (&timeout, "AppWorkload-1.log");
+    for (files, success) in [
+        (vec![(&mixed, "AppWorkload.log")], true),
+        (vec![current, earlier], false),
+        (vec![earlier, current], false),
+    ] {
+        let mut events = Vec::new();
+        let mut stats = Vec::new();
+        for (content, source) in files {
+            let lines = logical::parse_ime_content(content);
+            events.extend(event_tracker::extract_events(&lines, source, &registry));
+            stats.extend(download_stats::extract_downloads(&lines, source, &registry));
+        }
+        assert_eq!((events.len(), stats.len()), (2, 0));
+        assert_eq!(super::merge_synthesized_downloads(&mut stats, &events), 1);
+        let summary = build_summary(&timeline::build_timeline(events), &stats);
+        assert_eq!(
+            (
+                stats[0].success,
+                stats[0].timestamp_epoch.is_some(),
+                summary.successful_downloads,
+                summary.failed_downloads
+            ),
+            (success, success, u32::from(success), u32::from(!success)),
+            "{stats:?}"
+        );
+    }
     for (success, failure, unresolved) in [
         ("00:30:00.000-240", "01:30:00.000", true),
         ("00:30:00.000-240", "", true),
