@@ -682,6 +682,9 @@ fn redact_labeled_value(label: &str, value: &str) -> String {
 }
 
 fn redact_xml_value(label: &str, value: &str) -> String {
+    if label == "SecurityIdentity" {
+        return redact_sensitive_xml_text(value, label);
+    }
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return value.to_owned();
@@ -838,8 +841,7 @@ fn redact_xml_tag(
 ) -> String {
     let mut output = String::with_capacity(tag.len());
     let mut cursor = 0;
-    let context_sensitive_label =
-        context_label.filter(|label| named_xml_redaction_label(label).is_some());
+    let context_sensitive_label = context_label.and_then(named_xml_redaction_label);
     while cursor < tag.len() {
         let Some(relative) = tag[cursor..].find(['"', '\'']) else {
             output.push_str(&tag[cursor..]);

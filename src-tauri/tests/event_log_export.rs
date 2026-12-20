@@ -565,6 +565,31 @@ fn xml_data_redaction_uses_actual_label_attributes() {
 }
 
 #[test]
+fn xml_security_identity_masks_nested_attributes() {
+    let mut event = record("MDM enrollment event received");
+    event.raw_xml = concat!(
+        "<Event><EventData>",
+        r#"<Data Name="Account Name" Value="fixture-private"/>"#,
+        r#"<Data Value="fixture&#45;private" Name="Account Name"/>"#,
+        r#"<Data Name="Account Name"><Message Value="fixture-private"/></Data>"#,
+        r#"<Data Key="Workstation Name"><Message Name="fixture-private"/></Data>"#,
+        r#"<Data Id="Source Network Address"><Message Note="fixture&#45;private"/></Data>"#,
+        r#"<Data Name="Account Name">fixture&#45;private</Data>"#,
+        r#"<Data Name="Message">hello &amp; provider</Data>"#,
+        r#"<Data Name="ErrorCode">0x80070005</Data>"#,
+        "</EventData></Event>",
+    )
+    .into();
+    let xml = export_records(&[event], ExportFormat::RawXml).unwrap();
+    assert!(!xml.contains("fixture") && !xml.contains("private"), "{xml}");
+    assert!(xml.contains("hello &amp; provider"), "{xml}");
+    assert!(
+        xml.contains(r#"<Data Name="ErrorCode">0x80070005</Data>"#),
+        "{xml}"
+    );
+}
+
+#[test]
 fn cdata_credentials_stay_private_in_all_xml_exports() {
     let error = r#"<Data Name="ErrorCode">0x80070005</Data>"#;
     let mut leaks = Vec::new();

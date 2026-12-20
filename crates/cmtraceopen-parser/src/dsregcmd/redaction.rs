@@ -937,7 +937,10 @@ impl Projection {
             severity: entry.severity,
             timestamp: self.text(&entry.timestamp),
             computer: self.identity(&entry.computer, KIND_HOST),
-            message: self.text(&entry.message),
+            message: crate::diagnosis::map_event_source_gaps(
+                &entry.message,
+                |source, before, after, _| self.literals.scrub_gap(source, before, after),
+            ),
             // A correlation activity id is an event-log correlation key.
             correlation_activity_id: self.text_opt(&entry.correlation_activity_id),
             source_file: self.text(&entry.source_file),

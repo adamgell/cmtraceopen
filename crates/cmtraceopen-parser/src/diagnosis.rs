@@ -3247,11 +3247,15 @@ impl<'a> MachineReplacements<'a> {
     }
 }
 
-fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
+/// Apply workload-specific literal masking only to source text between generated spans.
+pub(crate) fn map_event_source_gaps(
+    value: &str,
+    mut scrub: impl FnMut(&str, Option<char>, Option<char>, bool) -> String,
+) -> String {
     use crate::intune::apps::windows::common::{redact_rendered_text_with_spans, redact_xml_text};
 
-    if machines.ordered.is_empty() || value.len() > MAX_REDACTION_TEXT_BYTES {
-        return redact_event_message(value);
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
     }
     let xml = contains_xml_markup(value);
     let tracked = if xml {
@@ -3259,9 +3263,16 @@ fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String 
     } else {
         redact_rendered_text_with_spans(value)
     };
+    tracked.map_source_gaps(|source, before, after| scrub(source, before, after, xml))
+}
+
+fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
+    if machines.ordered.is_empty() {
+        return redact_event_message(value);
+    }
     // The ordered table matches longest first. Scan each source segment once so
     // neither generated redactions nor machine substitutions are scanned again.
-    tracked.map_source_gaps(|source, _, _| {
+    map_event_source_gaps(value, |source, _, _, xml| {
         let mut out = String::with_capacity(source.len());
         let mut cursor = 0;
         for (at, _) in source.char_indices() {

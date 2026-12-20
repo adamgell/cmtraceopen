@@ -537,6 +537,85 @@ fn scp_controller_below_the_floor_is_still_masked_in_its_typed_field() {
     assert_eq!(scp["error"], "RPC unavailable");
 }
 
+fn attached_events(message: String) -> EventLogAnalysis {
+    EventLogAnalysis {
+        source_kind: EventLogAnalysisSource::Live,
+        entries: vec![EventLogEntry {
+            id: 1,
+            channel: EventLogChannel::AadOperational,
+            channel_display: "AAD Operational".to_string(),
+            provider: "Microsoft-Windows-AAD".to_string(),
+            event_id: 1103,
+            severity: EventLogSeverity::Error,
+            timestamp: "2026-08-11T09:15:00Z".to_string(),
+            computer: Some(COMPUTER_NAME.to_string()),
+            message,
+            correlation_activity_id: None,
+            source_file: r"C:\Users\adele.vance\AppData\Local\AAD\AAD.evtx".to_string(),
+        }],
+        ..EventLogAnalysis::default()
+    }
+}
+
+fn assert_private_event_export(message: &str, status: &str) {
+    let evidence = DsregcmdBundleEvidence {
+        event_log_analysis: Some(attached_events(format!("{message}\r\n{COMPUTER_NAME}"))),
+        ..Default::default()
+    };
+    let result =
+        analyze_text_with_evidence(STATUS_CAPTURE, evidence, Timestamp::UNIX_EPOCH).unwrap();
+    let published = serde_json::to_value(result).unwrap();
+    let entry = &published["eventLogAnalysis"]["entries"][0];
+    let text = entry["message"].as_str().expect("exported event message");
+    assert!(text.contains(status), "event status was lost");
+    let host = redact_field_value("host", &COMPUTER_NAME.to_ascii_lowercase());
+    assert_eq!(entry["computer"], host);
+    assert!(text.contains(&host), "typed host token was lost");
+    let json = published.to_string();
+    assert!(!json.contains(COMPUTER_NAME));
+    assert!(!json.contains("fixture-private"), "event value leaked");
+}
+
+#[test]
+fn event_export_masks_rendered_account_name() {
+    assert_private_event_export(
+        "Account Name: fixture-private\r\nErrorCode=0x801c03f2",
+        "ErrorCode=0x801c03f2",
+    );
+}
+
+#[test]
+fn event_export_masks_tagged_password() {
+    assert_private_event_export(
+        "<Message><Password>fixture-private</Password></Message><ErrorCode>0x801c03f2</ErrorCode>",
+        "<ErrorCode>0x801c03f2</ErrorCode>",
+    );
+}
+
+#[test]
+fn event_export_masks_only_the_raw_token_lookalike() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    let generated = redact_text("ComputerName=fixture-device");
+    let token = generated.strip_prefix("ComputerName=").unwrap();
+    let domain = redact_field_value("tenant", "host");
+    let raw = token.replacen("host", &domain, 1);
+    let capture = STATUS_CAPTURE.replace(ON_PREM_DOMAIN, "host");
+    for (open, close) in [("", ""), ("<Message>", "</Message>")] {
+        let message = format!("{open}é {token}; ComputerName=fixture-device; host τέλος{close}");
+        let evidence = DsregcmdBundleEvidence {
+            event_log_analysis: Some(attached_events(message)),
+            ..Default::default()
+        };
+        let result = analyze_text_with_evidence(&capture, evidence, Timestamp::UNIX_EPOCH).unwrap();
+        let published = serde_json::to_value(result).unwrap();
+        assert_eq!(
+            published["eventLogAnalysis"]["entries"][0]["message"],
+            format!("{open}é {raw}; {generated}; {domain} τέλος{close}")
+        );
+    }
+}
+
 /// Evidence a native collector attaches to the analysis carries the same
 /// identifiers, and it is attached inside the crate so the published value is
 /// projected either way. This is the path the desktop command takes.
@@ -562,25 +641,9 @@ fn evidence_attached_from_a_bundle_is_projected_too() {
             error: None,
         }),
     };
-    let events = EventLogAnalysis {
-        source_kind: EventLogAnalysisSource::Live,
-        entries: vec![EventLogEntry {
-            id: 1,
-            channel: EventLogChannel::AadOperational,
-            channel_display: "AAD Operational".to_string(),
-            provider: "Microsoft-Windows-AAD".to_string(),
-            event_id: 1103,
-            severity: EventLogSeverity::Error,
-            timestamp: "2026-08-11T09:15:00Z".to_string(),
-            computer: Some(COMPUTER_NAME.to_string()),
-            message: format!(
-                "PRT acquisition failed for {UPN} ({USER_SID}) on {COMPUTER_NAME}.{ON_PREM_DOMAIN}"
-            ),
-            correlation_activity_id: None,
-            source_file: r"C:\Users\adele.vance\AppData\Local\AAD\AAD.evtx".to_string(),
-        }],
-        ..EventLogAnalysis::default()
-    };
+    let events = attached_events(format!(
+        "PRT acquisition failed for {UPN} ({USER_SID}) on {COMPUTER_NAME}.{ON_PREM_DOMAIN}"
+    ));
 
     // Canary: the evidence really is attached, so the assertions below mean it
     // was projected rather than never carried.
