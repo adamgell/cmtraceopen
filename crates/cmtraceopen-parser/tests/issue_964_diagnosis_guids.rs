@@ -131,6 +131,53 @@ fn identity_values_from_quoted_keys_do_not_supply_error_tokens() {
 }
 
 #[test]
+fn multiline_json_identity_values_leave_the_neighboring_error_only() {
+    for message in [
+        "{\"Session_ID\":\n  \"0x80070490\",\"ErrorCode\":\"0x80070005\"}",
+        "{\"Session_ID\"\n  : \"0x80070490\",\"ErrorCode\":\"0x80070005\"}",
+        "{\"Session_ID\"\r\n  :\r\n  -2147024891,\r\n  \"ErrorCode\": \"0x80070005\"}",
+    ] {
+        assert_access_denied_only(&enrich_error_tokens(message));
+    }
+}
+
+#[test]
+fn multiline_json_identity_requires_a_member_start() {
+    let tokens = enrich_error_tokens("Previous field \"Session_ID\":\n-2147024891, retry failed");
+    assert_eq!(
+        tokens
+            .iter()
+            .map(|token| token.raw.as_str())
+            .collect::<Vec<_>>(),
+        ["-2147024891"]
+    );
+}
+
+#[test]
+fn multiline_json_second_member_accepts_an_escaped_quote() {
+    let message = r#"{"Message":"attempt",
+        "Session_ID":
+            "trace\" 0x80070490", "ErrorCode":"0x80070005"}"#;
+    let record: serde_json::Value = serde_json::from_str(message).expect("valid JSON event");
+    assert_eq!(record["Session_ID"], "trace\" 0x80070490");
+    assert_access_denied_only(&enrich_error_tokens(message));
+}
+
+#[test]
+fn multiline_json_incomplete_identity_preserves_the_following_error() {
+    for message in [
+        "{\"Session_ID\":\n  \"\",\"ErrorCode\":\"0x80070005\"}",
+        "{\"Session_ID\":\n  ,\"ErrorCode\":\"0x80070005\"}",
+        "{\"Session_ID\":\n  \"ErrorCode\":\"0x80070005\"}",
+        "{\"Session_ID\":\r\n  ErrorCode=0x80070005",
+        "{\"Session_ID\":\n  0x80070005",
+        "{\"Session_ID\":\n  \"0x80070005\"",
+    ] {
+        assert_access_denied_only(&enrich_error_tokens(message));
+    }
+}
+
+#[test]
 fn identity_values_in_cdata_do_not_supply_error_tokens() {
     assert_access_denied_only(&enrich_error_tokens(
         r#"<Event><EventData><Data Name="SessionId"><![CDATA[-2147024891]]></Data><Data Name="ErrorCode">0x80070005</Data></EventData></Event>"#,

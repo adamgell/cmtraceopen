@@ -490,6 +490,31 @@ fn identity_value_len(input: &str) -> Option<usize> {
     Some(value.end())
 }
 
+fn multiline_correlation_value_len(before_key: &str, value: &str) -> Option<usize> {
+    const JSON_SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+    if !before_key
+        .trim_end_matches(JSON_SPACE)
+        .ends_with(['{', ','])
+    {
+        return None;
+    }
+    let first = value.trim_start_matches(JSON_SPACE).bytes().next()?;
+    if !matches!(first, b'"' | b'-' | b'0'..=b'9') {
+        return None;
+    }
+    let mut scalar = serde_json::Deserializer::from_str(value).into_iter::<serde::de::IgnoredAny>();
+    scalar.next()?.ok()?;
+    let end = scalar.byte_offset();
+    // Numeric IDs are integers. Keep the original spelling and byte offsets.
+    if first != b'"' && value[..end].contains(['.', 'e', 'E']) {
+        return None;
+    }
+    value[end..]
+        .trim_start_matches(JSON_SPACE)
+        .starts_with([',', '}'])
+        .then_some(end)
+}
+
 fn collect_identity_assignment(
     text: &str,
     captures: &regex::Captures<'_>,
@@ -514,7 +539,7 @@ fn collect_identity_assignment(
     let name = assignment.as_str();
     let normalized = normalized_id_name(name);
     let value = &text[field.end()..];
-    let length = if is_timestamp_name(name) {
+    let length = if is_timestamp_name(name) && !field.as_str().contains(['\r', '\n']) {
         // Consume the entire unquoted ISO value, including fractional seconds and offsets.
         static TIMESTAMP: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?i)\A[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?")
@@ -531,25 +556,28 @@ fn collect_identity_assignment(
                     identity_value_len(value)
                 }
             })
-    } else if matches!(normalized.as_str(), "eventrecordid" | "eventrecordidtext") {
+    } else if CORRELATION_ID_NAMES.contains(&normalized.as_str()) {
+        let record_id = matches!(normalized.as_str(), "eventrecordid" | "eventrecordidtext");
         let inline = value.trim_start_matches([' ', '\t', '\u{a0}']);
         if captures.name("quoted").is_some()
             && field.as_str().ends_with(':')
-            && inline.starts_with(['\r', '\n'])
+            && (field.as_str().contains(['\r', '\n']) || inline.starts_with(['\r', '\n']))
         {
-            // Only a complete JSON record number can extend onto the next line.
-            static RECORD_ID: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r#"\A\s*("[0-9]+"|[0-9]+)\s*[,}]"#).expect("JSON event record ID")
-            });
-            RECORD_ID
-                .captures(value)
-                .and_then(|c| c.get(1))
-                .map(|m| m.end())
+            if record_id {
+                static RECORD_ID: LazyLock<Regex> = LazyLock::new(|| {
+                    Regex::new(r#"\A\s*("[0-9]+"|[0-9]+)\s*[,}]"#).expect("JSON event record ID")
+                });
+                RECORD_ID
+                    .captures(value)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.end())
+            } else {
+                multiline_correlation_value_len(&text[..field.start()], value)
+            }
         } else {
-            identity_value_len(inline).map(|end| value.len() - inline.len() + end)
+            let input = if record_id { inline } else { value };
+            identity_value_len(input).map(|end| value.len() - input.len() + end)
         }
-    } else if CORRELATION_ID_NAMES.contains(&normalized.as_str()) {
-        identity_value_len(value)
     } else {
         None
     };
@@ -578,7 +606,8 @@ fn correlation_id_ranges(message: &str) -> Vec<Range<usize>> {
                 | <(?P<element>(?:[a-z_][a-z0-9_.-]*:)?(?P<tag>[a-z_][a-z0-9_.-]*))
                     (?P<attributes>\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>
                 | (?:^|[;\r\n])[\t\x20\xA0]*(?P<delimited>{spaced_names})[\t\x20\xA0]*[:=]
-                | (?:"(?P<quoted>[^"\r\n]+)"|\b(?P<assignment>[a-z_][a-z0-9_.-]*))[\t\x20\xA0]*[:=]
+                | "(?P<quoted>[^"\r\n]+)"(?:[\t\x20\xA0]*[:=]|[\t\x20\r\n]*:)
+                | \b(?P<assignment>[a-z_][a-z0-9_.-]*)[\t\x20\xA0]*[:=]
             "#,
         ))
         .expect("diagnosis field boundary regex")
