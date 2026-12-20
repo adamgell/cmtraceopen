@@ -1168,11 +1168,13 @@ fn correlate_observations_inner<'a>(
         };
         for key in observation.exact_keys {
             let kind = correlation_kind(&key.kind);
-            if kind == TimelineCorrelationKeyKind::ProviderChannelEventRecord {
-                continue;
-            }
             let group_key = (machine.clone(), kind, key.value);
             if let Some((group, members)) = exact_groups.get_key_value(&group_key) {
+                if group.1 == TimelineCorrelationKeyKind::ProviderChannelEventRecord {
+                    // A distinct omitted observation can expose reuse but cannot form a pair.
+                    records.found |= !projected && !members.contains(&observation.origin_id);
+                    continue;
+                }
                 if groups_with_omitted_peers.insert((group, projected)) {
                     for member in members {
                         let reason = origins_with_omitted_peers
@@ -1734,7 +1736,7 @@ pub fn event_copy_key(origin: &TimelineOrigin) -> Option<impl Eq + std::hash::Ha
             identity_conflicts
                 .iter()
                 .filter(|name| *name != REUSED_EVENT_RECORD_ID)
-                .collect::<Vec<_>>(),
+                .collect::<std::collections::BTreeSet<_>>(),
         ),
     ))
 }

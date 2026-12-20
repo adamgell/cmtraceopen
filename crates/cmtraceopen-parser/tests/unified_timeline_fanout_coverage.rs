@@ -364,6 +364,54 @@ fn omitted_reused_id_disproves_a_unique_partner_but_a_replay_does_not() {
 }
 
 #[test]
+fn omitted_restored_copy_with_conflicting_activity_preserves_record_reuse() {
+    use cmtraceopen_parser::unified_timeline::{
+        correlate_origins, correlate_origins_with_omissions, event_record_reuse_gap, TimelineOrigin,
+    };
+
+    let copy = |id: &str, activity: &str| -> TimelineOrigin {
+        serde_json::from_value(serde_json::json!({
+            "kind": "event", "stableId": id, "duplicateOf": "activity-a",
+            "source": "Live", "machine": "TESTHOST",
+            "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+            "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+            "eventId": 76, "recordId": 7, "activityId": activity
+        }))
+        .expect("restored event copy")
+    };
+    let a = copy("activity-a-1", "shared-activity");
+    let b = copy("activity-a-2", "other-activity");
+    let expected = (Vec::new(), vec![event_record_reuse_gap()]);
+    assert_eq!(correlate_origins([&a, &b]), expected);
+    assert_eq!(correlate_origins_with_omissions([&a], [&b]), expected);
+}
+
+#[test]
+fn restored_copies_with_reordered_conflicts_do_not_report_record_reuse() {
+    use cmtraceopen_parser::unified_timeline::{
+        correlate_origins, correlate_origins_with_omissions, event_record_reuse_gap, TimelineOrigin,
+    };
+
+    let copy = |id: &str, conflicts: [&str; 2]| -> TimelineOrigin {
+        serde_json::from_value(serde_json::json!({
+            "kind": "event", "stableId": id, "duplicateOf": "activity-a",
+            "source": "Live", "machine": "TESTHOST",
+            "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+            "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+            "eventId": 76, "recordId": 7, "activityId": "shared-activity",
+            "identityConflicts": conflicts
+        }))
+        .expect("restored event copy")
+    };
+    let a = copy("activity-a-1", ["userId", "deviceId"]);
+    let b = copy("activity-a-2", ["deviceId", "userId"]);
+    let expected = correlate_origins([&a]);
+    assert!(!expected.1.contains(&event_record_reuse_gap()));
+    assert_eq!(correlate_origins([&a, &b]), expected);
+    assert_eq!(correlate_origins_with_omissions([&a], [&b]), expected);
+}
+
+#[test]
 fn record_reuse_requires_distinct_known_native_digests_for_the_same_public_identity() {
     use cmtraceopen_parser::unified_timeline::{
         correlate_origins, correlate_origins_with_omissions, event_record_reuse_gap,
