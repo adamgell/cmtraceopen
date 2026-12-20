@@ -1017,6 +1017,9 @@ fn read_session_file_blocking(path: &str) -> Result<String, crate::error::AppErr
         )));
     }
 
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
     Ok(text)
 }
 
