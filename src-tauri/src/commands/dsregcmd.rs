@@ -217,6 +217,15 @@ fn export_dsregcmd_shareable_bundle_blocking(
 
     let artifacts = read_bundle_text_artifacts(&bundle_root)?;
     let evidence = load_export_bundle_evidence(&bundle_root, &artifacts)?;
+    // Identity fields may be masked. Enrollment keys and their state must survive reopening.
+    let enrollment_states = |evidence: &crate::dsregcmd::DsregcmdEnrollmentEvidence| {
+        evidence
+            .enrollments
+            .iter()
+            .map(|entry| (entry.guid.clone(), entry.enrollment_state))
+            .collect::<Vec<_>>()
+    };
+    let original = evidence.enrollment_evidence.as_ref().map(enrollment_states);
 
     let evaluated_at = jiff::Timestamp::now();
     let projected = crate::dsregcmd::redacted_bundle_artifacts(
@@ -226,6 +235,20 @@ fn export_dsregcmd_shareable_bundle_blocking(
         evaluated_at,
     )
     .map_err(crate::error::AppError::InvalidInput)?;
+
+    let mut exports = projected.iter().filter(|artifact| {
+        artifact
+            .relative_path
+            .eq_ignore_ascii_case(registry::ENROLLMENTS_PATH)
+    });
+    let reopened = exports
+        .next()
+        .and_then(|artifact| registry::parse_enrollment_evidence(&artifact.text));
+    if exports.next().is_some() || reopened.as_ref().map(enrollment_states) != original {
+        return Err(crate::error::AppError::InvalidInput(
+            "Cannot export bundle without preserving enrollment evidence.".into(),
+        ));
+    }
 
     let destination_root = Path::new(destination_root);
     let canonical_destination = shareable_destination(&bundle_root, destination_root)?;

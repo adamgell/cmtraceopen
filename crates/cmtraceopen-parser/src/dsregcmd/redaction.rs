@@ -705,6 +705,15 @@ pub fn redacted_bundle_artifacts(
         .into_iter()
         .map(|artifact| {
             projection.check_export_name(&artifact.relative_path)?;
+            // A file extension can hide a short identifier at the end of the stem.
+            if let Some((stem, _)) = artifact
+                .relative_path
+                .rsplit(['/', '\\'])
+                .next()
+                .and_then(|name| name.rsplit_once('.'))
+            {
+                projection.check_export_name(stem)?;
+            }
             let text = if is_json_artifact(&artifact.relative_path) {
                 project_json_artifact(&projection, &artifact.relative_path, &artifact.text)?
             } else if is_status_artifact(&artifact.relative_path) {

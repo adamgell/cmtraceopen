@@ -19,7 +19,7 @@ const HKCU_MICROSOFT_POLICIES_FILE: &str = "hkcu-microsoft-policies.reg";
 const HKLM_MICROSOFT_POLICIES_FILE: &str = "hklm-microsoft-policies.reg";
 const OS_VERSION_FILE: &str = "os-version.reg";
 const PROXY_INTERNET_SETTINGS_FILE: &str = "proxy-internet-settings.reg";
-const ENROLLMENTS_FILE: &str = "enrollments.reg";
+pub(crate) const ENROLLMENTS_PATH: &str = "evidence/registry/enrollments.reg";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RegistryValue {
@@ -241,14 +241,17 @@ pub fn load_proxy_evidence(bundle_path: &Path) -> Option<DsregcmdProxyEvidence> 
 /// still counts. Over-counting only makes the negative rarer; an undercount
 /// would read as "no enrollment" by mistake (#883).
 pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollmentEvidence> {
-    let path = registry_file_path(bundle_path, ENROLLMENTS_FILE)?;
+    let path = super::bundle_file(bundle_path, ENROLLMENTS_PATH)?;
     let content = read_registry_export(&path, true)?;
+    parse_enrollment_evidence(&content)
+}
+
+pub(crate) fn parse_enrollment_evidence(content: &str) -> Option<DsregcmdEnrollmentEvidence> {
     static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"^"(?:\\.|[^"\\])*"$"#).expect("valid registry string")
     });
     let mut continuing_hex = false;
-    if !reg_key_headers(&content)
-        .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
+    if !reg_key_headers(content).any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
         || content.lines().any(|line| {
             let line = line.trim();
             if line.contains('\0') {
@@ -322,7 +325,7 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
     // Each distinct GUID in file order, with its name as first written.
     let mut seen = HashSet::new();
     let mut guids = Vec::new();
-    for key_path in reg_key_headers(&content) {
+    for key_path in reg_key_headers(content) {
         if let Some((_, segment, guid)) = enrollment_key_of(key_path) {
             let canonical = guid.to_ascii_lowercase();
             if seen.insert(canonical.clone()) {
@@ -359,7 +362,7 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
 
     // Preserve repeated values before the generic snapshot parser overwrites them.
     let mut values_by_guid = HashMap::<String, EnrollmentValues>::new();
-    for (key_path, raw_name, value) in reg_named_values(&content) {
+    for (key_path, raw_name, value) in reg_named_values(content) {
         let Some((first_level_key, _, guid)) = enrollment_key_of(key_path) else {
             continue;
         };

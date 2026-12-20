@@ -67,11 +67,15 @@ mod joininfo_controls {
     }
 
     fn project_registry(relative_path: &str, bytes: &[u8]) -> Option<String> {
+        project_artifact("AzureAdJoined : NO\n", relative_path, bytes)
+    }
+
+    fn project_artifact(status: &str, relative_path: &str, bytes: &[u8]) -> Option<String> {
         let bundle = tempfile::tempdir().expect("synthetic bundle");
         let destination = tempfile::tempdir().expect("synthetic destination");
         let root = bundle.path();
         fs::write(root.join("manifest.json"), "{}").expect("manifest");
-        fs::write(root.join("dsregcmd-status.txt"), "AzureAdJoined : NO\n").expect("status");
+        fs::write(root.join("dsregcmd-status.txt"), status).expect("status");
         let artifact = root.join(relative_path);
         fs::create_dir_all(artifact.parent().expect("artifact parent")).expect("artifact folder");
         fs::write(artifact, bytes).expect("synthetic artifact");
@@ -133,6 +137,19 @@ mod joininfo_controls {
                 }
             }
         }
+    }
+
+    #[test]
+    fn refuses_a_short_domain_as_the_exact_filename_stem() {
+        let status = "AzureAdJoined : NO\nDomainName : ACME\n";
+        assert_eq!(
+            project_artifact(status, "evidence/ACMECORP.txt", b"ok").as_deref(),
+            Some("ok")
+        );
+        assert!(
+            project_artifact(status, "evidence/ACME.txt", b"ok").is_none(),
+            "the exact domain was published as a filename stem"
+        );
     }
 
     #[test]
@@ -245,18 +262,24 @@ mod joininfo_controls {
                 1
             );
         };
-        for id in [OTHER, GUID] {
+        let mut structural_collisions = Vec::new();
+        for (id, tenant) in [
+            (OTHER, None),
+            (GUID, None),
+            (OTHER, Some("Microsoft")),
+            (OTHER, Some("EnrollmentState")),
+        ] {
             let bundle = tempfile::tempdir().unwrap();
             let destination = tempfile::tempdir().unwrap();
             let root = bundle.path();
             fs::create_dir_all(root.join("evidence/registry")).unwrap();
             fs::create_dir_all(root.join("evidence/scheduled-tasks")).unwrap();
             fs::write(root.join("manifest.json"), "{}").unwrap();
-            fs::write(
-                root.join("dsregcmd-status.txt"),
-                "AzureAdJoined : YES\nDomainJoined : YES\n",
-            )
-            .unwrap();
+            let mut status = String::from("AzureAdJoined : YES\nDomainJoined : YES\n");
+            if let Some(name) = tenant {
+                status.push_str(&format!("TenantName : {name}\n"));
+            }
+            fs::write(root.join("dsregcmd-status.txt"), status).unwrap();
             fs::write(
                 root.join(REGISTRY),
                 format!("Windows Registry Editor Version 5.00\n\n[{ROOT}\\{GUID}]\n"),
@@ -276,6 +299,15 @@ mod joininfo_controls {
                 root.to_string_lossy().into_owned(),
                 destination.path().to_string_lossy().into_owned(),
             ));
+            if let Some(name) = tenant {
+                structural_collisions.push((
+                    name,
+                    export.is_err(),
+                    fs::read_dir(destination.path()).unwrap().next().is_none(),
+                ));
+                check(root, "raw after export attempt", id);
+                continue;
+            }
             let Ok(exported) = export else {
                 assert_eq!(id, GUID, "an unrelated enrollment must remain exportable");
                 assert!(fs::read_dir(destination.path()).unwrap().next().is_none());
@@ -288,6 +320,11 @@ mod joininfo_controls {
             }
             check(published, "reopened", id);
         }
+        assert_eq!(
+            structural_collisions,
+            [("Microsoft", true, true), ("EnrollmentState", true, true)],
+            "a masked registry path or state name must stop export before publication"
+        );
     }
 
     #[test]
