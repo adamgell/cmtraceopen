@@ -69,6 +69,36 @@ impl TimelineSeverity {
     }
 }
 
+/// Native identity fields whose displayed text is a bounded preview.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactedIdentities {
+    pub machine: bool,
+    pub activity_id: bool,
+    pub related_activity_id: bool,
+    pub session_id: bool,
+    pub device_id: bool,
+    pub user_id: bool,
+}
+
+impl CompactedIdentities {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn group(self, kind: &TimelineCorrelationKeyKind) -> u8 {
+        let shortened = match kind {
+            TimelineCorrelationKeyKind::ActivityId => self.activity_id,
+            TimelineCorrelationKeyKind::RelatedActivityId => self.related_activity_id,
+            TimelineCorrelationKeyKind::SessionId => self.session_id,
+            TimelineCorrelationKeyKind::DeviceId => self.device_id,
+            TimelineCorrelationKeyKind::UserId => self.user_id,
+            _ => false,
+        };
+        (u8::from(self.machine) << 1) | u8::from(shortened)
+    }
+}
+
 /// Where a timeline item came from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 // Growable: a third kind of source, such as a registry export or an ETW trace read directly, is a
@@ -144,6 +174,9 @@ pub enum TimelineOrigin {
         /// Identity fields that conflict or cannot identify this occurrence uniquely.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         identity_conflicts: Vec<String>,
+        /// Distinguishes shortened native identities from literal preview-shaped values.
+        #[serde(default, skip_serializing_if = "CompactedIdentities::is_empty")]
+        compacted_identities: CompactedIdentities,
         /// Event ID, which identifies the event only in combination with the provider.
         event_id: u32,
         record_id: u64,
@@ -1076,6 +1109,7 @@ pub fn correlate_observations(
         false,
         EventRecordReuse::default(),
         &HashSet::new(),
+        &HashMap::new(),
         std::iter::empty(),
         &[],
     );
@@ -1087,6 +1121,7 @@ fn correlate_observations_inner<'a>(
     quarantine_reused_record_keys: bool,
     mut records: EventRecordReuse<'a>,
     conflicting_ids: &HashSet<&str>,
+    compacted: &HashMap<&str, CompactedIdentities>,
     omitted_origins: impl IntoIterator<Item = (&'a TimelineOrigin, bool)>,
     prior_gaps: &[&TimelineCoverageGap],
 ) -> (
@@ -1100,8 +1135,7 @@ fn correlate_observations_inner<'a>(
     let mut ordered: Vec<_> = disambiguated.iter().collect();
     ordered.sort_by(|left, right| left.origin_id.cmp(&right.origin_id));
 
-    let mut exact_groups: BTreeMap<(String, TimelineCorrelationKeyKind, String), BTreeSet<String>> =
-        BTreeMap::new();
+    let mut exact_groups = BTreeMap::<_, BTreeSet<String>>::new();
     let mut secondary_groups: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let by_id: BTreeMap<_, _> = ordered
         .iter()
@@ -1118,6 +1152,9 @@ fn correlate_observations_inner<'a>(
                     machine.clone(),
                     correlation_kind(&key.kind),
                     key.value.clone(),
+                    compacted
+                        .get(observation.origin_id.as_str())
+                        .map_or(0, |fields| fields.group(&key.kind)),
                 ))
                 .or_default()
                 .insert(observation.origin_id.clone());
@@ -1170,8 +1207,21 @@ fn correlate_observations_inner<'a>(
             if kind == TimelineCorrelationKeyKind::ProviderChannelEventRecord {
                 continue;
             }
-            let group_key = (machine.clone(), kind, key.value);
-            if let Some((group, members)) = exact_groups.get_key_value(&group_key) {
+            let class = match origin {
+                TimelineOrigin::Event {
+                    compacted_identities,
+                    ..
+                } => compacted_identities.group(&key.kind),
+                _ => 0,
+            };
+            // Transport can hide whether either the machine or the key was shortened.
+            let classes = if projected { 0..=3 } else { class..=class };
+            let mut group_key = (machine.clone(), kind, key.value, class);
+            for candidate in classes {
+                group_key.3 = candidate;
+                let Some((group, members)) = exact_groups.get_key_value(&group_key) else {
+                    continue;
+                };
                 if groups_with_omitted_peers.insert((group, projected)) {
                     for member in members {
                         let reason = origins_with_omitted_peers
@@ -1195,7 +1245,7 @@ fn correlate_observations_inner<'a>(
     let mut fanout_gaps = BTreeSet::new();
     let mut skipped_exact_peers: BTreeMap<&str, Vec<(&str, String)>> = BTreeMap::new();
     let mut relation_budget = MAX_CORRELATION_RELATIONS;
-    for ((_, kind, value), ids) in &exact_groups {
+    for ((_, kind, value, _), ids) in &exact_groups {
         if ids.len() < 2 {
             continue;
         }
@@ -1738,13 +1788,14 @@ pub fn event_record_fields(origin: &TimelineOrigin) -> Option<impl Eq + std::has
         user_id,
         process_start_time,
         identity_conflicts,
+        compacted_identities,
         ..
     } = origin
     else {
         return None;
     };
     Some((
-        (bundle, provider, event_id),
+        (bundle, provider, event_id, compacted_identities),
         (
             process_id,
             activity_id,
@@ -1940,6 +1991,20 @@ pub fn correlate_origins_with_prior_gaps<'a>(
         .map(|origin| (origin, is_omitted_peer(origin)));
     records.found |= !reused_originals.is_empty();
     let conflicting_ids = conflicting_event_ids(&origins);
+    let compacted = origins
+        .iter()
+        .copied()
+        .filter_map(|origin| match origin {
+            TimelineOrigin::Event {
+                stable_id,
+                compacted_identities,
+                ..
+            } if !compacted_identities.is_empty() && !is_transport_projected(origin) => {
+                Some((stable_id.as_str(), *compacted_identities))
+            }
+            _ => None,
+        })
+        .collect();
     let observations = origins
         .iter()
         .copied()
@@ -1966,6 +2031,7 @@ pub fn correlate_origins_with_prior_gaps<'a>(
         true,
         records,
         &conflicting_ids,
+        &compacted,
         projected.chain(omitted_origins),
         prior_gaps,
     )
@@ -2450,6 +2516,7 @@ mod tests {
                 event_id: 76,
                 record_id: 1,
                 record_id_text: Some("1".to_string()),
+                compacted_identities: CompactedIdentities::default(),
                 observation_digest: None,
                 duplicate_of: None,
             },
@@ -2637,6 +2704,7 @@ mod tests {
             event_id: 326,
             record_id: 42,
             record_id_text: Some("42".into()),
+            compacted_identities: CompactedIdentities::default(),
             observation_digest: None,
             duplicate_of: None,
         };

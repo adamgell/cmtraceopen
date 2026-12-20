@@ -145,6 +145,7 @@ fn compact_timeline_origin(origin: &mut TimelineOrigin) -> bool {
             user_id,
             process_start_time,
             identity_conflicts,
+            compacted_identities,
             record_id_text,
             ..
         } => {
@@ -159,15 +160,25 @@ fn compact_timeline_origin(origin: &mut TimelineOrigin) -> bool {
             for value in [channel, provider] {
                 changed |= compact_correlation_identity(value);
             }
-            for value in [
-                machine,
-                activity_id,
-                related_activity_id,
-                session_id,
-                device_id,
-                user_id,
+            for (value, shortened) in [
+                (machine, &mut compacted_identities.machine),
+                (activity_id, &mut compacted_identities.activity_id),
+                (
+                    related_activity_id,
+                    &mut compacted_identities.related_activity_id,
+                ),
+                (session_id, &mut compacted_identities.session_id),
+                (device_id, &mut compacted_identities.device_id),
+                (user_id, &mut compacted_identities.user_id),
             ] {
-                changed |= value.as_mut().is_some_and(compact_correlation_identity);
+                let Some(value) = value else {
+                    continue;
+                };
+                if value.len() > MAX_TIMELINE_IDENTITY_TEXT_BYTES {
+                    *shortened =
+                        value.trim().trim_end_matches('.').len() > MAX_TIMELINE_IDENTITY_TEXT_BYTES;
+                    changed |= compact_correlation_identity(value);
+                }
             }
             for value in [bundle, process_start_time, record_id_text] {
                 changed |= value.as_mut().is_some_and(compact_timeline_identity);
@@ -472,6 +483,7 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         event_id: record.event_id,
         record_id: record.event_record_id,
         record_id_text: record_id_text(record),
+        compacted_identities: Default::default(),
         observation_digest,
         duplicate_of: None,
     }
@@ -538,23 +550,26 @@ struct EventOccurrence {
 }
 
 fn event_occurrences<'a>(
-    origins: impl Iterator<Item = &'a TimelineOrigin> + Clone,
+    origins: impl Iterator<Item = (&'a TimelineOrigin, Option<&'a i64>)> + Clone,
     retained_len: usize,
 ) -> Vec<EventOccurrence> {
     // Borrow the IDs during planning so large input retains no second owned copy of every ID.
     let mut by_id = HashMap::new();
-    for origin in origins.clone() {
+    for (origin, timestamp) in origins.clone() {
         if let TimelineOrigin::Event {
             stable_id,
             observation_digest,
             ..
         } = origin
         {
-            let (first, first_origin, reused, _) = by_id
+            let (first, first_origin, first_time, reused, _) = by_id
                 .entry(event_origin_base_id(stable_id))
-                .or_insert((None, None, false, 0));
+                .or_insert((None, None, None, false, 0));
             if is_transport_projected(origin) {
                 continue;
+            }
+            if let Some(time) = timestamp {
+                *reused |= *first_time.get_or_insert(time) != time;
             }
             // Compare public evidence before overlap projection hides a restored row.
             if let Some(previous) = *first_origin {
@@ -572,7 +587,7 @@ fn event_occurrences<'a>(
     let mut occupied = std::collections::HashSet::new();
     origins
         .enumerate()
-        .map(|(position, origin)| {
+        .map(|(position, (origin, _))| {
             let TimelineOrigin::Event {
                 stable_id,
                 observation_digest,
@@ -582,7 +597,7 @@ fn event_occurrences<'a>(
                 return EventOccurrence::default();
             };
             let base = event_origin_base_id(stable_id);
-            let (first, _, reused, next) =
+            let (first, _, _, reused, next) =
                 by_id.get_mut(base).expect("event occurrence was counted");
             if position < retained_len {
                 // The row count covers dense suffixes. A selection can leave holes.
@@ -1061,18 +1076,26 @@ impl TimelineBuilder {
         let mut unplaced = self.log_unplaced;
         let rows = placed
             .iter()
-            .map(|item| (&item.origin, item.omission))
-            .chain(unplaced.iter().map(|item| (&item.origin, item.omission)))
-            .filter(|(origin, _)| matches!(origin, TimelineOrigin::Event { .. }));
-        let omissions = retained_omissions(rows.clone(), prior, prior_edges);
-        let retained = rows.map(|(origin, _)| origin);
+            .map(|item| (&item.origin, item.omission, Some(&item.timestamp_ms)))
+            .chain(
+                unplaced
+                    .iter()
+                    .map(|item| (&item.origin, item.omission, None)),
+            )
+            .filter(|(origin, _, _)| matches!(origin, TimelineOrigin::Event { .. }));
+        let omissions = retained_omissions(
+            rows.clone().map(|(origin, omission, _)| (origin, omission)),
+            prior,
+            prior_edges,
+        );
+        let retained = rows.map(|(origin, _, time)| (origin, time));
         let prior_gaps: Vec<_> = omissions.iter().collect();
         let retained_len = retained.clone().count();
-        let mut occurrences = event_occurrences(
-            retained.chain(self.events.iter().map(PendingEvent::origin)),
-            retained_len,
-        )
-        .into_iter();
+        let pending = self.events.iter().map(|event| match &event.item {
+            PendingEventItem::Placed(item) => (&item.origin, Some(&item.timestamp_ms)),
+            PendingEventItem::Unplaced(item) => (&item.origin, None),
+        });
+        let mut occurrences = event_occurrences(retained.chain(pending), retained_len).into_iter();
         // Display sorting can put a new copy ahead of the retained original.
         // Reserve originals first, then surviving copies, then new observations.
         let mut seen = HashMap::new();

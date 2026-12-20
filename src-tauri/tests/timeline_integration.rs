@@ -165,6 +165,7 @@ fn projected_long_session_disproves_an_exact_pair() {
             "{}…[truncated:{digest}]",
             unit.to_ascii_lowercase().repeat(count)
         ));
+        let literal = build(&[], &[first.clone(), peer.clone()]);
         let pair = build(&[], &[first, second]);
         assert_eq!(pair.edges.len(), 1);
         assert_eq!(pair.edges[0].strength, TimelineCorrelationStrength::Exact);
@@ -192,6 +193,8 @@ fn projected_long_session_disproves_an_exact_pair() {
             .unwrap()
             .reason
             .contains("transport projection"));
+        assert_eq!(literal.items.len(), 2);
+        assert!(literal.edges.is_empty(), "{unit}: {:?}", literal.edges);
     }
 }
 
@@ -523,6 +526,24 @@ mod native_observation_identity {
                 reused,
                 "event {event_id}, activity {activity}"
             );
+        }
+    }
+
+    #[test]
+    fn restored_append_detects_reuse_across_known_timestamps() {
+        let mut first = activity_event();
+        first.activity_id = None;
+        let wire = serde_json::to_string(&build(&[], std::slice::from_ref(&first))).unwrap();
+        let gap = event_record_reuse_gap();
+        for (timestamp, reused) in [(1_000, false), (2_000, true)] {
+            let mut other = first.clone();
+            other.timestamp_epoch = timestamp;
+            let together = build(&[], &[first.clone(), other.clone()]);
+            assert_eq!(together.coverage_gaps.contains(&gap), reused);
+            let mut restored: UnifiedTimeline = serde_json::from_str(&wire).unwrap();
+            append(&mut restored, &[], &[other]);
+            assert_eq!(restored.items.len(), 2);
+            assert_eq!(restored.coverage_gaps.contains(&gap), reused, "{timestamp}");
         }
     }
 
