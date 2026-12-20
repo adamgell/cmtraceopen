@@ -5094,6 +5094,7 @@ dependencies = [
  "phf",
  "plist",
  "proc-macro2",
+ "quick-xml 0.42.0",
  "quote",
  "regex",
  "schemars",

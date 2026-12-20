@@ -251,10 +251,12 @@ fn is_cargo_output_directory(path: &std::path::Path) -> bool {
 /// ## Platform-specific
 ///
 /// - **Windows:** Resolves to the directory that contains the main executable.
-/// - **Linux:** When running in an AppImage, the `APPDIR` variable will be set to
-///   the mounted location of the app, and the resource dir will be `${APPDIR}/usr/lib/${exe_name}`.
-///   If not running in an AppImage, the path is `/usr/lib/${exe_name}`.
-///   When running the app from `src-tauri/target/(debug|release)/`, the path is `${exe_dir}/../lib/${exe_name}`.
+/// - **Linux, macOS and iOS Cargo builds:** Uses the executable directory when
+///   it contains a `.cargo-lock` file and matches `target/<profile>` or
+///   `target/<triple>/<profile>`. Otherwise the platform rules below apply.
+/// - **Linux:** Uses `${exe_dir}/../lib/${package_name}` if it resolves, then
+///   `${APPDIR}/usr/lib/${package_name}` for an AppImage, or
+///   `/usr/lib/${package_name}` otherwise.
 /// - **macOS:** Resolves to `${exe_dir}/../Resources` (inside .app).
 /// - **iOS:** Resolves to `${exe_dir}/assets`.
 /// - **Android:** Currently the resources are stored in the APK as assets so it's not a normal file system path,
@@ -314,11 +316,7 @@ fn resource_dir_from<P: AsRef<std::path::Path>>(
       Ok(bundle_dir)
     } else if let Some(appdir) = &env.appdir {
       let appdir: &std::path::Path = appdir.as_ref();
-      Ok(PathBuf::from(format!(
-        "{}/usr/lib/{}",
-        appdir.display(),
-        package_info.name
-      )))
+      Ok(appdir.join("usr/lib").join(&package_info.name))
     } else {
       // running bundle
       Ok(PathBuf::from(format!("/usr/lib/{}", package_info.name)))
@@ -407,7 +405,13 @@ mod tests {
       description: "",
       crate_name: "my-app",
     };
-    let env = Env::default();
+    let env = Env {
+      #[cfg(target_os = "linux")]
+      appimage: None,
+      #[cfg(target_os = "linux")]
+      appdir: None,
+      args_os: Vec::new(),
+    };
 
     let path = PathBuf::from("/path/to/target/aarch64-apple-darwin/debug/app");
     let resource_dir = super::resource_dir_from(&path, &package_info, &env).unwrap();

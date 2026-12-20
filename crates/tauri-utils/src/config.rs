@@ -1744,6 +1744,9 @@ impl FromStr for Color {
   type Err = String;
   fn from_str(mut color: &str) -> Result<Self, Self::Err> {
     color = color.trim().strip_prefix('#').unwrap_or(color);
+    if !color.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+      return Err("Invalid hex color digits".into());
+    }
     let color = match color.len() {
       // TODO: use repeat_n once our MSRV is bumped to 1.82
       3 => color.chars()
@@ -2684,9 +2687,9 @@ impl HeaderAddition for Builder {
         self = self.header("Cross-Origin-Resource-Policy", value.to_string());
       };
 
-      // Add the header Permission-Policy, if we find a value for it
+      // Add the header Permissions-Policy, if we find a value for it
       if let Some(value) = &headers.permissions_policy {
-        self = self.header("Permission-Policy", value.to_string());
+        self = self.header("Permissions-Policy", value.to_string());
       };
 
       if let Some(value) = &headers.service_worker_allowed {
@@ -2940,13 +2943,15 @@ pub struct SecurityConfig {
   /// ```json
   /// {
   ///   "app": {
-  ///     "capabilities": [
-  ///       "main-window",
-  ///       {
-  ///         "identifier": "drag-window",
-  ///         "permissions": ["core:window:allow-start-dragging"]
-  ///       }
-  ///     ]
+  ///     "security": {
+  ///       "capabilities": [
+  ///         "main-window",
+  ///         {
+  ///           "identifier": "drag-window",
+  ///           "permissions": ["core:window:allow-start-dragging"]
+  ///         }
+  ///       ]
+  ///     }
   ///   }
   /// }
   /// ```
@@ -3175,7 +3180,7 @@ pub struct IosConfig {
   /// Translates to the bundle's CFBundleVersion property.
   #[serde(alias = "bundle-version")]
   pub bundle_version: Option<String>,
-  /// A version string indicating the minimum iOS version that the bundled application supports. Defaults to `13.0`.
+  /// A version string indicating the minimum iOS version that the bundled application supports. Defaults to `14.0`.
   ///
   /// Maps to the IPHONEOS_DEPLOYMENT_TARGET value.
   #[serde(
@@ -3662,6 +3667,24 @@ mod build {
   use crate::{literal_struct, tokens::*};
   use proc_macro2::TokenStream;
   use quote::{quote, ToTokens, TokenStreamExt};
+
+  #[test]
+  fn data_store_identifier_tokens_use_an_array() {
+    let window = WindowConfig {
+      data_store_identifier: Some([7; 16]),
+      ..Default::default()
+    };
+    let tokens = window.into_token_stream().to_string();
+    let (_, field) = tokens.split_once("data_store_identifier :").unwrap();
+    let bytes = [7u8; 16];
+    assert!(field.trim_start().starts_with(
+      &quote! {
+        ::core::option::Option::Some([#(#bytes),*])
+      }
+      .to_string()
+    ));
+  }
+
   use std::convert::identity;
 
   impl ToTokens for WebviewUrl {
@@ -3894,7 +3917,11 @@ mod build {
       let allow_link_preview = self.allow_link_preview;
       let disable_input_accessory_view = self.disable_input_accessory_view;
       let data_directory = opt_lit(self.data_directory.as_ref().map(path_buf_lit).as_ref());
-      let data_store_identifier = opt_vec_lit(self.data_store_identifier, identity);
+      let data_store_identifier = opt_lit_owned(
+        self
+          .data_store_identifier
+          .map(|bytes| quote! { [#(#bytes),*] }),
+      );
       let scroll_bar_style = &self.scroll_bar_style;
       let activity_name = opt_lit(self.activity_name.as_ref());
       let created_by_activity_name = opt_lit(self.created_by_activity_name.as_ref());
@@ -4742,4 +4769,25 @@ mod test {
 
     assert_eq!(config_from_deserialization, config_from_default);
   }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_utf8_channel_boundary_is_rejected_as_a_color_error() {
+  assert!("#aé000".parse::<Color>().is_err());
+  assert_eq!("#abc".parse::<Color>().unwrap(), Color(170, 187, 204, 255));
+}
+
+#[test]
+#[cfg(test)]
+fn permissions_policy_uses_the_standard_header_name() {
+  let headers = HeaderConfig {
+    permissions_policy: Some(HeaderSource::Inline("geolocation=()".into())),
+    ..Default::default()
+  };
+  let response = http::Response::builder()
+    .add_configured_headers(Some(&headers))
+    .body(())
+    .unwrap();
+  assert_eq!(response.headers()["permissions-policy"], "geolocation=()");
 }
