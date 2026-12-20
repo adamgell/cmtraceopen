@@ -1645,6 +1645,8 @@ pub fn evtx_close_analysis_session(
 
 #[cfg(test)]
 mod tests {
+    mod ownership;
+
     use super::*;
     use crate::event_log::models::{EvtxField, EvtxLevel, EvtxOriginKind};
 

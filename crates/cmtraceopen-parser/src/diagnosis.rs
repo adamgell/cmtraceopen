@@ -310,6 +310,10 @@ pub struct DiagnosisFinding {
     pub recommended_checks: Vec<String>,
 }
 
+fn coverage_id(source: &str, state: CoverageState, detail: &str) -> String {
+    format!("coverage:{source}:{state:?}:{detail}")
+}
+
 /// Builds a non-assertive finding for an unavailable source.
 pub fn finding_for_coverage(
     source: impl Into<String>,
@@ -317,7 +321,7 @@ pub fn finding_for_coverage(
     detail: String,
 ) -> DiagnosisFinding {
     let source = source.into();
-    let gap_id = format!("coverage:{source}:{state:?}:{detail}");
+    let gap_id = coverage_id(&source, state, &detail);
     let gap = CoverageGap {
         id: gap_id.clone(),
         source: source.clone(),
@@ -3481,24 +3485,96 @@ fn collect_machines_from_finding(
     }
 }
 
+// Native event origins can repeat the machine in the source and machine fields.
+// Hash the whole identity, including any occurrence suffix, even when clipped.
+fn timeline_origin_label(origin: &str) -> Option<String> {
+    let (len, _) = origin.strip_prefix("source")?.split_once(':')?;
+    if len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    use std::fmt::Write;
+    let mut label = String::from("event:");
+    for byte in Sha256::digest(origin.as_bytes()) {
+        write!(label, "{byte:02x}").expect("writing to a string");
+    }
+
+    // Delimiters can be literal source data. Only expose a record number after
+    // walking all three byte-counted fields of the original event ID.
+    let mut tail = origin;
+    for field in ["source", "|machine", "|channel"] {
+        let Some(rest) = tail
+            .strip_prefix(field)
+            .and_then(|value| value.split_once(':'))
+            .and_then(|(size, value)| value.get(size.parse::<usize>().ok()?..))
+        else {
+            return Some(label);
+        };
+        tail = rest;
+    }
+    if let Some(record) = tail.strip_prefix("|record") {
+        if !record.is_empty() && record.bytes().all(|b| b.is_ascii_digit()) {
+            label.push_str(tail);
+        }
+    }
+    Some(label)
+}
+
+fn timeline_coverage_source(gap: &CoverageGap) -> Option<String> {
+    let origin = gap.source.strip_prefix("timeline:")?;
+    // SCCM artifacts can resemble timeline sources. Verify that the coverage
+    // constructor derived this gap's ID from its original source and detail.
+    if gap.id != coverage_id(&gap.source, gap.state, &gap.detail) {
+        return None;
+    }
+    timeline_origin_label(origin).map(|label| format!("timeline:{label}"))
+}
+
 fn redact_coverage_gap(gap: &mut CoverageGap, machines: &MachineReplacements<'_>) {
-    gap.id = redact_identifier(&gap.id, machines);
-    gap.source = redact_identifier(&gap.source, machines);
+    let source = timeline_coverage_source(gap);
     gap.detail = redact_identifier(&gap.detail, machines);
+    if let Some(label) = source {
+        gap.id = coverage_id(&label, gap.state, &gap.detail);
+        gap.source = label;
+    } else {
+        gap.id = redact_identifier(&gap.id, machines);
+        gap.source = redact_identifier(&gap.source, machines);
+    }
     for evidence in &mut gap.evidence {
         redact_evidence(evidence, machines);
     }
 }
 
 fn redact_finding(finding: &mut DiagnosisFinding, machines: &MachineReplacements<'_>) {
-    finding.finding_id = redact_identifier(&finding.finding_id, machines);
-    finding.title = redact_identifier(&finding.title, machines);
-    finding.summary = redact_identifier(&finding.summary, machines);
-    finding.recommended_checks = finding
-        .recommended_checks
-        .iter()
-        .map(|check| redact_identifier(check, machines))
-        .collect();
+    let timeline = match finding.coverage_gaps.as_slice() {
+        [gap] if finding.class == FindingClass::CoverageGap => {
+            timeline_coverage_source(gap).map(|label| (gap.source.as_str(), label))
+        }
+        _ => None,
+    };
+    let project = |text: &str| {
+        let Some((source, label)) = &timeline else {
+            return redact_identifier(text, machines);
+        };
+        if text.len() > MAX_REDACTION_TEXT_BYTES {
+            return REDACTION_OVERSIZE_MARKER.to_owned();
+        }
+        let mut parts = text.split(*source);
+        let mut display = redact_identifier(parts.next().unwrap_or_default(), machines);
+        for part in parts {
+            display.push_str(label);
+            display.push_str(&redact_identifier(part, machines));
+            if display.len() > MAX_REDACTION_TEXT_BYTES {
+                return REDACTION_OVERSIZE_MARKER.to_owned();
+            }
+        }
+        display
+    };
+    finding.finding_id = project(&finding.finding_id);
+    finding.title = project(&finding.title);
+    finding.summary = project(&finding.summary);
+    for check in &mut finding.recommended_checks {
+        *check = project(check);
+    }
     for evidence in &mut finding.evidence {
         redact_evidence(evidence, machines);
     }
@@ -3535,18 +3611,15 @@ fn redact_error_token(token: &mut ErrorToken, machines: &MachineReplacements<'_>
 }
 
 fn redact_correlation(edge: &mut CorrelationEdge, machines: &MachineReplacements<'_>) {
-    edge.left = redact_identifier(&edge.left, machines);
-    edge.right = edge
-        .right
-        .as_deref()
-        .map(|value| redact_identifier(value, machines));
-    edge.candidate_ids = edge
-        .candidate_ids
-        .iter()
-        .map(|candidate| redact_identifier(candidate, machines))
-        .collect();
+    let project =
+        |id: &str| timeline_origin_label(id).unwrap_or_else(|| redact_identifier(id, machines));
+    edge.left = project(&edge.left);
+    edge.right = edge.right.as_deref().map(project);
+    for candidate in &mut edge.candidate_ids {
+        *candidate = project(candidate);
+    }
     for evidence in &mut edge.evidence {
-        evidence.origin_id = redact_identifier(&evidence.origin_id, machines);
+        evidence.origin_id = project(&evidence.origin_id);
         let field_label = match evidence.field.to_ascii_lowercase().as_str() {
             "deviceid" => Some("DeviceId"),
             "userid" => Some("UserId"),

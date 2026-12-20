@@ -158,6 +158,49 @@ fn event_identity_is_unambiguous_when_fields_contain_delimiters() {
 }
 
 #[test]
+fn timeline_coverage_preserves_sccm_artifact_and_custom_finding() {
+    let artifact = "timeline:source1:x";
+    let mut finding = finding_for_coverage(
+        artifact,
+        CoverageState::Absent,
+        "SCCM source coverage is incomplete.".into(),
+    );
+    // The SCCM adapter uses the artifact ID for both the gap ID and its source.
+    finding.coverage_gaps[0].id = artifact.into();
+    finding.finding_id = "sccm-policy-coverage".into();
+    finding.title = "Policy evidence is incomplete".into();
+    finding.summary = "PolicyAgent.log was absent.".into();
+    finding.recommended_checks = vec!["Collect PolicyAgent.log.".into()];
+    let summary = summarize_cross_source(Vec::new(), vec![finding], Vec::new());
+    let projected = redacted_display_projection(summary.clone());
+    assert_eq!(projected.coverage_gaps, summary.coverage_gaps);
+    assert_eq!(projected.findings, summary.findings);
+}
+
+#[test]
+fn timeline_coverage_preserves_independent_parent_fields() {
+    let mut finding = finding_for_coverage(
+        "timeline:source4:Live|machine8:WIN-TEST|channel11:Application|record12",
+        CoverageState::Unknown,
+        "process start identity requires a nonzero process id".into(),
+    );
+    finding.finding_id = "policy-inspection".into();
+    finding.summary = "Inspect the process evidence.".into();
+    let summary = redacted_display_projection(summarize_cross_source(
+        Vec::new(),
+        vec![finding],
+        Vec::new(),
+    ));
+    let parent = &summary.findings[0];
+    assert_eq!(parent.finding_id, "policy-inspection");
+    assert_eq!(parent.summary, "Inspect the process evidence.");
+    assert_eq!(parent.coverage_gaps, summary.coverage_gaps);
+    assert!(!serde_json::to_string(&summary)
+        .unwrap()
+        .contains("WIN-TEST"));
+}
+
+#[test]
 fn coverage_states_are_non_assertive_findings() {
     for state in [
         CoverageState::Unknown,

@@ -1,0 +1,122 @@
+use super::*;
+
+#[test]
+fn neutral_timeline_correlations_do_not_disclose_the_machine() {
+    let summary = finalized_session(correlated_records(3))
+        .diagnosis_snapshot()
+        .unwrap()
+        .summarize(Vec::new());
+    assert!(!summary.correlations.is_empty());
+    assert!(!serde_json::to_string(&summary)
+        .unwrap()
+        .contains("TESTHOST"));
+}
+
+#[test]
+fn neutral_timeline_coverage_does_not_disclose_the_machine() {
+    let mut event = record(17, 17, "ordinary informational event");
+    event.source_label = format!("Remote: {}", event.computer);
+    event.process_start_time = Some(event.timestamp.clone());
+    let summary = finalized_session(vec![event])
+        .diagnosis_snapshot()
+        .unwrap()
+        .summarize(Vec::new());
+    assert!(summary.coverage_gaps.iter().any(|gap| {
+        gap.detail
+            .contains("process start identity requires a nonzero process id")
+    }));
+    assert!(!serde_json::to_string(&summary)
+        .unwrap()
+        .contains("TESTHOST"));
+}
+
+#[test]
+fn neutral_timeline_labels_preserve_occurrences_candidates_and_gap_ownership() {
+    use cmtraceopen_parser::diagnosis::CorrelationStatus;
+    use std::collections::BTreeSet;
+
+    let mut first = correlated_records(3).pop().unwrap();
+    let mut peer = first.clone();
+    peer.source_label = format!("Remote: {}{}", peer.computer, "山".repeat(300));
+    peer.process_start_time = Some(peer.timestamp.clone());
+    first.id = 1;
+    first.event_record_id = 0;
+    first.event_record_id_text = None;
+    first.source_label = format!("Remote: {}|machine1:x|record17", first.computer);
+    let mut second = first.clone();
+    second.id = 2;
+    second.thread_id = Some(4321);
+
+    let session = finalized_session(vec![first, second, peer]);
+    let raw = session.finalized_timeline().unwrap();
+    let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+    assert_eq!(raw.edges.len(), 3);
+    assert_eq!(summary.correlations.len(), raw.edges.len());
+    let mut labels = BTreeMap::new();
+    for (native, display) in raw.edges.iter().zip(&summary.correlations) {
+        assert_eq!(display.status, CorrelationStatus::Ambiguous);
+        assert_eq!(display.candidate_ids.len(), 2);
+        assert_eq!(display.evidence.len(), 2);
+        let endpoints = [
+            (&native.from_id, &display.left),
+            (
+                native.to_id.as_ref().unwrap(),
+                display.right.as_ref().unwrap(),
+            ),
+        ];
+        let candidates = native.candidate_ids.iter().zip(&display.candidate_ids);
+        let citations = native
+            .evidence
+            .iter()
+            .zip(&display.evidence)
+            .map(|(a, b)| (&a.origin_id, &b.origin_id));
+        for (origin, label) in endpoints.into_iter().chain(candidates).chain(citations) {
+            assert_eq!(*labels.entry(origin).or_insert(label), label);
+        }
+    }
+    assert_eq!(labels.len(), 3);
+    assert_eq!(labels.values().collect::<BTreeSet<_>>().len(), 3);
+    assert!(labels.keys().any(|id| id.ends_with("-0")));
+    assert!(labels.keys().any(|id| id.ends_with("-1")));
+    let (compacted, label) = labels
+        .iter()
+        .find(|(id, _)| id.contains("digest="))
+        .unwrap();
+    assert!(!compacted.contains("|machine"));
+    assert!(summary
+        .coverage_gaps
+        .iter()
+        .any(|gap| gap.source == format!("timeline:{label}")));
+    assert!(!serde_json::to_string(&summary)
+        .unwrap()
+        .contains("TESTHOST"));
+}
+
+#[test]
+fn neutral_timeline_labels_survive_an_unrelated_numeric_machine() {
+    let mut rows = correlated_records(3);
+    rows[1].event_record_id = 1234;
+    rows[1].event_record_id_text = Some("1234".into());
+    let before = finalized_session(rows.clone())
+        .diagnosis_snapshot()
+        .unwrap()
+        .summarize(Vec::new());
+    assert_eq!(before.correlations.len(), 1);
+    assert!(before
+        .correlations
+        .iter()
+        .any(|edge| edge.left.ends_with("|record1234")
+            || edge
+                .right
+                .as_deref()
+                .is_some_and(|id| id.ends_with("|record1234"))));
+    let mut unrelated = mdm_success_record(9);
+    unrelated.computer = "123".into();
+    rows.push(unrelated);
+    let after = finalized_session(rows)
+        .diagnosis_snapshot()
+        .unwrap()
+        .summarize(Vec::new());
+    assert_eq!(after.events.len(), 1);
+    assert_eq!(before.correlations, after.correlations);
+}
