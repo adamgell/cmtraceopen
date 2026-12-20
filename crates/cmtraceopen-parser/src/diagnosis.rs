@@ -3376,12 +3376,29 @@ pub(crate) fn map_event_source_gaps(
 }
 
 fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
-    if machines.ordered.is_empty() {
+    redact_identifier_with_origin(value, machines, None)
+}
+
+fn redact_identifier_with_origin(
+    value: &str,
+    machines: &MachineReplacements<'_>,
+    origin: Option<(&str, &str)>,
+) -> String {
+    use crate::intune::apps::windows::common::redact_text_with_field_spans;
+
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
+    }
+    let origin = origin.filter(|(source, _)| value.contains(*source));
+    if origin.is_none() && machines.ordered.is_empty() {
         return redact_event_message(value);
     }
-    // The ordered table matches longest first. Scan each source segment once so
-    // neither generated redactions nor machine substitutions are scanned again.
-    map_event_source_gaps(value, |source, _, _, xml| {
+    // Only original text participates in machine substitution. Generated labels
+    // and the digests of credentials that contain them must remain intact.
+    let scrub = |source: &str, xml: bool| {
+        if machines.ordered.is_empty() {
+            return source.to_owned();
+        }
         let mut out = String::with_capacity(source.len());
         let mut cursor = 0;
         for (at, _) in source.char_indices() {
@@ -3413,7 +3430,36 @@ fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String 
         }
         out.push_str(&source[cursor..]);
         out
-    })
+    };
+    let Some((source, label)) = origin else {
+        return map_event_source_gaps(value, |text, _, _, xml| scrub(text, xml));
+    };
+    // Match whole origins before broad identity masking. Leave the surrounding
+    // field intact so a quoted credential can consume the entire replacement.
+    let occurrences = value.matches(source).count();
+    let tracked = redact_text_with_field_spans(value, |prepared| {
+        if prepared.matches(source).count() != occurrences {
+            // XML or Security field masking has already split an origin.
+            return vec![(0..prepared.len(), "[redacted]".to_owned())];
+        }
+        let growth = label
+            .len()
+            .saturating_sub(source.len())
+            .saturating_mul(occurrences);
+        if prepared.len().saturating_add(growth) > MAX_REDACTION_TEXT_BYTES {
+            return vec![(0..prepared.len(), REDACTION_OVERSIZE_MARKER.to_owned())];
+        }
+        prepared
+            .match_indices(source)
+            .map(|(at, _)| (at..at + source.len(), label.to_owned()))
+            .collect()
+    });
+    let xml = contains_xml_markup(value);
+    let projected = tracked.map_source_gaps(|text, _, _| scrub(text, xml));
+    if projected.len() > MAX_REDACTION_TEXT_BYTES {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
+    }
+    projected
 }
 
 fn redact_evidence(reference: &mut EvidenceRef, machines: &MachineReplacements<'_>) {
@@ -3560,7 +3606,11 @@ fn timeline_coverage_source(gap: &CoverageGap) -> Option<String> {
 
 fn redact_coverage_gap(gap: &mut CoverageGap, machines: &MachineReplacements<'_>) {
     let source = timeline_coverage_source(gap);
-    gap.detail = redact_identifier(&gap.detail, machines);
+    gap.detail = redact_identifier_with_origin(
+        &gap.detail,
+        machines,
+        source.as_deref().map(|label| (gap.source.as_str(), label)),
+    );
     if let Some(label) = source {
         gap.id = coverage_id(&label, gap.state, &gap.detail);
         gap.source = label;
@@ -3580,24 +3630,10 @@ fn redact_finding(finding: &mut DiagnosisFinding, machines: &MachineReplacements
         }
         _ => None,
     };
-    let project = |text: &str| {
-        let Some((source, label)) = &timeline else {
-            return redact_identifier(text, machines);
-        };
-        if text.len() > MAX_REDACTION_TEXT_BYTES {
-            return REDACTION_OVERSIZE_MARKER.to_owned();
-        }
-        let mut parts = text.split(*source);
-        let mut display = redact_identifier(parts.next().unwrap_or_default(), machines);
-        for part in parts {
-            display.push_str(label);
-            display.push_str(&redact_identifier(part, machines));
-            if display.len() > MAX_REDACTION_TEXT_BYTES {
-                return REDACTION_OVERSIZE_MARKER.to_owned();
-            }
-        }
-        display
-    };
+    let origin = timeline
+        .as_ref()
+        .map(|(source, label)| (*source, label.as_str()));
+    let project = |text: &str| redact_identifier_with_origin(text, machines, origin);
     finding.finding_id = project(&finding.finding_id);
     finding.title = project(&finding.title);
     finding.summary = project(&finding.summary);

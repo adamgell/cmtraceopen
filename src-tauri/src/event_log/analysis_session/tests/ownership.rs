@@ -31,6 +31,51 @@ fn neutral_timeline_coverage_does_not_disclose_the_machine() {
 }
 
 #[test]
+fn supplied_coverage_keeps_the_gap_without_disclosing_a_quoted_secret_or_timeline_source() {
+    use crate::event_log::models::EvtxCoverageGapKind;
+
+    let mut unrelated = mdm_success_record(9);
+    unrelated.computer = "123".into();
+    let upn = "jane.doe@example.invalid";
+    for (label, records) in [("Live", vec![]), (upn, vec![unrelated])] {
+        let source = format!(
+            "timeline:source{}:{label}|machine8:WIN-TEST|channel11:Application|record1234",
+            label.len()
+        );
+        let gap = EvtxCoverageGap::new(
+            source.as_str(),
+            EvtxCoverageGapKind::File,
+            format!(r#"Password="prefix{source}PRIVATE_TAIL""#),
+        );
+        let summary = finalized_session(records)
+            .diagnosis_snapshot()
+            .unwrap()
+            .summarize(vec![gap]);
+        let retained = summary
+            .coverage_gaps
+            .iter()
+            .find(|gap| gap.state == CoverageState::ParseFailed)
+            .expect("the supplied file failure must remain visible");
+        assert!(retained.source.ends_with("|record1234") && !retained.detail.is_empty());
+        assert!(summary
+            .findings
+            .iter()
+            .any(|finding| finding.title.contains(&retained.source)
+                && finding
+                    .coverage_gaps
+                    .iter()
+                    .any(|gap| gap.id == retained.id)));
+        let serialized = serde_json::to_string(&summary).unwrap();
+        for private in ["PRIVATE_TAIL", "WIN-TEST", source.as_str(), upn] {
+            assert!(
+                !serialized.contains(private),
+                "coverage disclosed {private}"
+            );
+        }
+    }
+}
+
+#[test]
 fn neutral_timeline_labels_preserve_occurrences_candidates_and_gap_ownership() {
     use cmtraceopen_parser::diagnosis::CorrelationStatus;
     use std::collections::BTreeSet;

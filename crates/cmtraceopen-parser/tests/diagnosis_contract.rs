@@ -35,6 +35,46 @@ fn event_entry(message: &str) -> EventLogEntry {
 }
 
 #[test]
+fn timeline_coverage_source_inside_a_password_does_not_expose_its_tail() {
+    let source = "timeline:source4:Live|machine8:WIN-TEST|channel11:Application|record12";
+    let detail = format!("Password=\"prefix{source}PRIVATE_TAIL\"; ErrorCode=0x80070005");
+    let finding = finding_for_coverage(source, CoverageState::Unknown, detail);
+    let projected = redacted_display_projection(summarize_cross_source(
+        Vec::new(),
+        vec![finding],
+        Vec::new(),
+    ));
+    let label = &projected.coverage_gaps[0].source;
+    assert!(label.starts_with("timeline:event:"));
+    assert!(label.ends_with("|record12"));
+    assert_eq!(
+        projected.findings[0].title,
+        format!("{label} evidence coverage is incomplete")
+    );
+    let wire = serde_json::to_string(&projected).expect("serialize projected coverage");
+    assert!(!wire.contains("PRIVATE_TAIL"));
+    assert!(projected.findings[0].summary.contains("0x80070005"));
+    assert!(!wire.contains("WIN-TEST"));
+}
+
+#[test]
+fn timeline_coverage_source_in_a_detail_is_projected_everywhere() {
+    let source =
+        "timeline:source16:user@example.org|machine8:WIN-TEST|channel11:Application|record12";
+    let finding = finding_for_coverage(source, CoverageState::Unknown, format!("Inspect {source}"));
+    let projected = redacted_display_projection(summarize_cross_source(
+        Vec::new(),
+        vec![finding],
+        Vec::new(),
+    ));
+    let gap = &projected.coverage_gaps[0];
+    assert_eq!(gap.detail, format!("Inspect {}", gap.source));
+    assert_eq!(&projected.findings[0].coverage_gaps[0], gap);
+    let wire = serde_json::to_string(&projected).expect("serialize projected coverage");
+    assert!(!wire.contains("WIN-TEST"));
+}
+
+#[test]
 fn dsregcmd_links_hresult_once_and_ignores_session_id_before_bare_cr() {
     use cmtraceopen_parser::dsregcmd::{analyze_text_with_evidence, DsregcmdBundleEvidence};
     use cmtraceopen_parser::intune::apps::windows::ime::models::EventLogAnalysis;
