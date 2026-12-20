@@ -20,15 +20,20 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **DsRegCmd separates MDM URL presence from confirmed enrollment (#869)**. `DsregcmdDerived` gains two public fields. When no evidence was collected, add `mdm_urls_present: None` and `confirmed_enrollment_count: None` to struct literals. See the [migration notes](crates/cmtraceopen-parser/README.md#versioning).
+  - `mdm_enrolled` is `Some(true)` when a registry entry has a reconciled `EnrollmentState` of 1 and a matching EnterpriseMgmt task GUID. `Some(false)` requires a readable Enrollments export with no entries and an empty EnterpriseMgmt task list with `querySucceeded` set to `true`. Missing task evidence or a nonempty query with no usable GUIDs leaves enrollment unknown (`None`).
+  - The verdict summary uses `mdmEnrolled`. The MDM Signals card uses `mdmUrlsPresent` for URL presence. It shows “Not enrolled” for a negative verdict and “Registry only” for confirmed enrollment without URLs. Only a negative verdict on an Entra-joined device raises `enrollment-missing-on-joined`.
 - **Find match contrast (#890)** now uses an outline so the severity text keeps its original background and contrast.
 
 ### Fixed
 
 - **DsRegCmd short-identity exports (#646)**: Scrub classified identifiers from four bytes in exported narrative, including raw text that resembles a replacement token, while preserving tokens generated during that export. Tenant display names retain the six-byte floor.
 - **DsRegCmd blank fields (#646).** A blank `TenantId` or `DeviceId` stays blank when the next line starts with a recognized label. The next field keeps its own redaction rules.
+- **DsRegCmd enrollment evidence (#869, #883)**: Recognize braced and unbraced registry GUIDs and collect matching task GUIDs from the Windows Task Scheduler. Failed collections remain missing evidence. DsRegCmd leaves enrollment unknown when an Enrollments export with a UTF-16 byte order mark contains malformed or incomplete text. The Facts panel shows distinct registry GUIDs and confirmed enrollments separately. The multiple-enrollments finding requires two distinct registry entries with reconciled state 1 and matching task GUIDs.
 - **Windows nightly builds** (#1024). Nightly builds now use the signing process shipped in 1.6.4 so the timestamp server check no longer blocks MSI packaging.
 - **Opening logs from Finder** (#1067, #1080). On macOS, CMTrace Open now receives local `.log` files from Finder at launch and forwards later requests to the running window.
 - **DNS logging restoration (#731)**: Disable restores the five diagnostic settings saved before CMTrace Open enabled logging, including settings that were already enabled. Recovery survives restart, remains available after opening logs, and refuses automatic changes when the saved state is invalid or the server configuration conflicts. Logging configured outside the app has no Disable action.
+- Corrected bundled Tauri utility behavior for configuration, Android manifest updates, and resource paths used in Windows and AppImage builds.
 
 ## [1.6.4] - 2026-12-16
 

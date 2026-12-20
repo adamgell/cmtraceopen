@@ -6,6 +6,7 @@ import {
   authorizeSccmAdvancedCapture,
   cancelSccmAdvancedCapture,
   captureSccmAdvancedDiagnostics,
+  analyzeDsregcmd,
   analyzeIntuneLogs,
   discoverSccmEnvironment,
   getSafeErrorMessage,
@@ -47,6 +48,7 @@ import type {
   EvtxCoverageGap,
   EvtxRecord,
 } from "../workspaces/event-log/types";
+import { analysisResult } from "../workspaces/dsregcmd/dsregcmd-test-fixtures";
 import type { LogEntry } from "../types/log";
 
 import { readAccessDenied } from "./source-error";
@@ -404,6 +406,28 @@ function validIntuneAnalysis() {
     guidRegistry: {},
   };
 }
+
+describe("DSRegCmd maskedTaskMatches IPC response validation", () => {
+  it("accepts omitted matches and zero-based registry rows", async () => {
+    const result = analysisResult();
+    for (const response of [result, { ...result, maskedTaskMatches: [[0]] }]) {
+      vi.mocked(invoke).mockResolvedValueOnce(response);
+      await expect(analyzeDsregcmd("")).resolves.toEqual(response);
+    }
+  });
+
+  it.each([
+    { maskedTaskMatches: null },
+    { maskedTaskMatches: [0] },
+    { maskedTaskMatches: [["0"]] },
+    { maskedTaskMatches: [[0, -1]] },
+    { maskedTaskMatches: [[0.5]] },
+    { maskedTaskMatches: [[999]] },
+  ])("rejects malformed matches %#", async (patch) => {
+    vi.mocked(invoke).mockResolvedValueOnce({ ...analysisResult(), ...patch });
+    await expect(analyzeDsregcmd("")).rejects.toThrow("invalid response");
+  });
+});
 
 describe("Intune IPC response validation", () => {
   it("accepts structured diagnostics metadata", async () => {

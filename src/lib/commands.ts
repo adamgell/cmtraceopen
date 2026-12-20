@@ -3492,6 +3492,20 @@ const COMMAND_DECODERS = {
       enrollmentEvidence: isNullableCommandRecord,
       activeEvidence: isNullableCommandRecord,
       scheduledTaskEvidence: isNullableCommandRecord,
+      maskedTaskMatches: (matches) => {
+        if (matches === undefined) return true;
+        if (!Array.isArray(matches) || !isCommandRecord(value)) return false;
+        const evidence = value.enrollmentEvidence;
+        const rows = isCommandRecord(evidence) ? evidence.enrollments : null;
+        const rowCount = Array.isArray(rows) ? rows.length : 0;
+        return matches.every(
+          (row) =>
+            Array.isArray(row) &&
+            row.every(
+              (index) => isNonNegativeCommandCount(index) && index < rowCount,
+            ),
+        );
+      },
       eventLogAnalysis: isNullableCommandRecord,
     }),
   capture_dsregcmd: (value, commandName) =>
