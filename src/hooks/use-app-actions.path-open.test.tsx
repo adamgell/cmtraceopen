@@ -48,6 +48,13 @@ describe("openPathForActiveWorkspace dsregcmd", () => {
     });
   });
 
+  it("skips Recent when the dropped path was superseded", async () => {
+    analyzeDsregcmdPath.mockResolvedValueOnce(null);
+    const { result } = renderHook(() => useAppActions());
+    await result.current.openPathForActiveWorkspace("C:/Evidence/old");
+    expect(recordRecentPath).not.toHaveBeenCalled();
+  });
+
   it("retries an uninspectable drop as a folder and records Recent", async () => {
     const { result } = renderHook(() => useAppActions());
     await result.current.openPathForActiveWorkspace("C:/Evidence/dsregcmd");
