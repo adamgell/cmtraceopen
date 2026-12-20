@@ -1419,10 +1419,8 @@ fn blank_rendered_identity_fields<'a>(
             });
         let boundary = |ch| horizontal(ch) || matches!(ch, ',' | '{' | '}');
         let (from, values, allow_quotes) = if let Some((before, key)) = member {
-            let Some(values) = identities
-                .get(key)
-                .or_else(|| credentials.get(&key.to_ascii_lowercase()))
-            else {
+            let key = key.to_ascii_lowercase();
+            let Some(values) = identities.get(&key).or_else(|| credentials.get(&key)) else {
                 continue;
             };
             (copied_until + before.len(), values, true)
@@ -1435,7 +1433,10 @@ fn blank_rendered_identity_fields<'a>(
             };
             if let Some(values) = credentials.get(&key.to_ascii_lowercase()) {
                 (start + prefix.len() - label.len(), values, true)
-            } else if let Some(values) = identities.get(prefix.trim()).filter(|_| initial) {
+            } else if let Some(values) = identities
+                .get(&prefix.trim().to_ascii_lowercase())
+                .filter(|_| initial)
+            {
                 (start, values, false)
             } else {
                 continue;
@@ -2684,7 +2685,9 @@ fn adapt_event_entry_for_family(
                     .entry(name.trim().to_ascii_lowercase())
                     .or_default()
             } else {
-                identity_fields.entry(name.trim().to_owned()).or_default()
+                identity_fields
+                    .entry(name.trim().to_ascii_lowercase())
+                    .or_default()
             };
             values.push(Cow::Borrowed(value));
             if let Cow::Owned(short) = event_data_summary_value(value) {
@@ -2694,40 +2697,76 @@ fn adapt_event_entry_for_family(
             token_fields.push((Some(visible_fields.len() - 1), field.as_str()));
         }
     }
-    if let Cow::Owned(message) =
-        blank_rendered_identity_fields(&entry.message, &identity_fields, &hidden_xml.credentials)
-    {
-        entry.message = message;
-    }
+    let has_repeats = !identity_fields.is_empty() || !hidden_xml.credentials.is_empty();
     let blank_repeats = |text: &str| match blank_rendered_identity_fields(
         text,
-        &RenderedFields::new(),
+        &identity_fields,
         &hidden_xml.credentials,
     ) {
         Cow::Owned(masked) => Some(masked),
         Cow::Borrowed(_) => None,
     };
-    // Keep oversized markup intact for the existing continuation guard. For
-    // eligible messages mask embedded tags before projecting joined XML text.
-    if !hidden_xml.credentials.is_empty()
-        && entry.message.len() <= MAX_REDACTION_TEXT_BYTES
-        && contains_xml_markup(&entry.message)
-    {
-        let embedded = mask_event_part_markup(&entry.message);
-        match crate::intune::apps::windows::common::project_xml_fields(
-            &embedded,
-            Some(&blank_repeats),
-        ) {
-            Some(Cow::Owned(masked)) => entry.message = masked,
-            Some(Cow::Borrowed(_)) => {}
-            None => {
-                // Re-encoding expanded the XML past its cap, so later fields
-                // might be continuations of a credential in the omitted text.
+    // Token extraction and finding details must see the same protected values.
+    let mut replacements = Vec::new();
+    let mut projection_cut = None;
+    if has_repeats {
+        let project = |text: &str| -> Result<Option<String>, ()> {
+            // The existing size guard needs the original markup for continuations.
+            if text.len() > MAX_REDACTION_TEXT_BYTES {
+                return Ok(None);
+            }
+            let masked = blank_repeats(text);
+            let part = masked.as_deref().unwrap_or(text);
+            if contains_xml_markup(part) {
+                let embedded = mask_event_part_markup(part);
+                match crate::intune::apps::windows::common::project_xml_fields(
+                    &embedded,
+                    Some(&blank_repeats),
+                ) {
+                    Some(Cow::Owned(projected)) => return Ok(Some(projected)),
+                    Some(Cow::Borrowed(_)) => {}
+                    None => return Err(()),
+                }
+            }
+            Ok(masked)
+        };
+        match project(&entry.message) {
+            Ok(Some(message)) => entry.message = message,
+            Ok(None) => {}
+            Err(()) => {
                 entry.message = REDACTION_OVERSIZE_MARKER.to_owned();
                 token_fields.clear();
                 visible_fields.clear();
             }
         }
+        for (index, &(slot, field)) in token_fields.iter().enumerate() {
+            let Some(slot) = slot else { continue };
+            if field.len() > MAX_REDACTION_TEXT_BYTES {
+                continue;
+            }
+            // Keep the outer assignment intact. Only its payload can be a repeat.
+            let value = split_event_data_field(field).map_or(field, |(_, value)| value);
+            match project(value) {
+                Ok(Some(mut masked)) => {
+                    masked.insert_str(0, &field[..field.len() - value.len()]);
+                    replacements.push((index, slot, masked));
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    // Later fields may continue a credential in the omitted XML.
+                    projection_cut = Some((index, slot));
+                    break;
+                }
+            }
+        }
+    }
+    if let Some((index, slot)) = projection_cut {
+        token_fields.truncate(index);
+        visible_fields.truncate(slot);
+    }
+    for (index, slot, masked) in &replacements {
+        token_fields[*index].1 = masked;
+        visible_fields[*slot] = masked;
     }
     let visible_xml = if raw_xml.len() > MAX_REDACTION_TEXT_BYTES {
         REDACTION_OVERSIZE_MARKER.to_owned()
@@ -2737,10 +2776,10 @@ fn adapt_event_entry_for_family(
         let xml = mask_xml_layer(raw_xml, None, &hidden_xml, XmlMask::Complete);
         crate::intune::apps::windows::common::redact_xml_text(
             &xml,
-            if hidden_xml.credentials.is_empty() {
-                None
-            } else {
+            if has_repeats {
                 Some(&blank_repeats)
+            } else {
+                None
             },
         )
         .into_text()
@@ -2765,7 +2804,8 @@ fn adapt_event_entry_for_family(
             }
         }
     });
-    let capped = !omitted.is_empty() || visible_xml == REDACTION_OVERSIZE_MARKER;
+    let capped =
+        projection_cut.is_some() || !omitted.is_empty() || visible_xml == REDACTION_OVERSIZE_MARKER;
     for range in omitted {
         if range.start == 0 {
             entry.message = REDACTION_OVERSIZE_MARKER.to_owned();

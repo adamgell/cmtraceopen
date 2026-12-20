@@ -1711,23 +1711,55 @@ fn redact_security_event_fields(value: RedactedText) -> RedactedText {
 fn mask_rendered_labels(value: RedactedText) -> RedactedText {
     value.replace_all(security_event_field_re(), |source, caps| {
         source.replace_value(caps, "value", |field| {
-            let inner = field.text.trim_end();
-            let absent_address = caps.name("address").is_some()
-                && matches!(inner, "(missing)" | "(unknown)" | "(none)");
-            if inner.is_empty() || inner == "-" || absent_address || already_masked(inner) {
-                return field;
-            }
-            // Keep the original generated spans of a complete UPN. An unscoped
-            // Security field must not introduce a new cross-capture identifier.
-            let masked = redact_secret_and_upn_tokens(field.slice(0..inner.len()));
-            let mut token = if already_masked(&masked.text) {
-                masked
-            } else {
-                RedactedText::generated("restricted", inner)
-            };
-            token.copy_from(&field, inner.len()..field.text.len());
-            token
+            mask_security_value(field, caps.name("address").is_some())
         })
+    })
+}
+
+fn mask_security_value(field: RedactedText, address: bool) -> RedactedText {
+    let inner = field.text.trim_end();
+    let absent_address = address && matches!(inner, "(missing)" | "(unknown)" | "(none)");
+    if inner.is_empty() || inner == "-" || absent_address || already_masked(inner) {
+        return field;
+    }
+    // Keep the original generated spans of a complete UPN. An unscoped
+    // Security field must not introduce a new cross-capture identifier.
+    let masked = redact_secret_and_upn_tokens(field.slice(0..inner.len()));
+    let mut token = if already_masked(&masked.text) {
+        masked
+    } else {
+        RedactedText::generated("restricted", inner)
+    };
+    token.copy_from(&field, inner.len()..field.text.len());
+    token
+}
+
+fn mask_quoted_provider_fields(value: RedactedText) -> RedactedText {
+    if !value.text.contains('"') {
+        return value;
+    }
+    static FIELD: OnceLock<Regex> = OnceLock::new();
+    let pattern = FIELD.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?P<key>"(?:\\[^\r\n]|[^"\\\r\n])+")\s*:\s*"#,
+            r#"(?P<value>"(?P<body>(?:\\[^\r\n]|[^"\\\r\n])*)")"#,
+        ))
+        .expect("quoted provider field regex")
+    });
+    value.replace_all(pattern, |source, caps| {
+        let key = serde_json::from_str::<String>(&caps["key"]).unwrap_or_default();
+        let label = key.trim();
+        if let Some(security) = security_event_field_re().captures(&format!("{label}:")) {
+            return source.replace_value(caps, "body", |field| {
+                mask_security_value(field, security.name("address").is_some())
+            });
+        }
+        if crate::diagnosis::canonical_sensitive_label(label).is_some() {
+            return source.replace_value(caps, "value", |field| {
+                project_quoted(&field, "sensitive", true)
+            });
+        }
+        source.slice(caps.get(0).expect("whole quoted field").range())
     })
 }
 
@@ -1915,6 +1947,7 @@ fn redact_tracked(source: RedactedText, value: &str) -> RedactedText {
             &caps[0],
         )
     });
+    let masked = mask_quoted_provider_fields(masked);
     let masked = redact_encoded_fields(
         &masked,
         escaped_json_field_re(),

@@ -2119,13 +2119,36 @@ fn structured_account_name_in_json_preserves_only_the_adjacent_error() {
         FindingClass::ContradictoryEvidence | FindingClass::ConfirmedFailure
     )));
 
-    let event = diagnose(r#"{"Account Name":"0x80070490","ErrorCode":"0x80070005"}"#);
-    let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
-    assert_eq!(codes, ["0x80070005"]);
-    assert!(event
-        .findings
-        .iter()
-        .any(|finding| finding.class == FindingClass::ContradictoryEvidence));
+    let json = r#"{"Account Name":"0x80070490","ErrorCode":"0x80070005"}"#;
+    let xml = format!("<Event><Message>{json}</Message></Event>");
+    let mut entry = event_entry(json);
+    entry.severity = EventLogSeverity::Information;
+    let fields = [
+        "Status=Success".into(),
+        "Account Name=0x80070490".into(),
+        format!("Message={json}"),
+    ];
+    for event in [
+        diagnose(json),
+        adapt_event_entry_with_data(entry.clone(), &fields),
+        adapt_event_entry_with_data_and_raw_xml(entry, &fields[..2], &xml),
+        diagnose(r#"{"account name":"0x80070490","ErrorCode":"0x80070005"}"#),
+    ] {
+        let codes: Vec<_> = event.error_tokens.iter().map(|t| t.raw.as_str()).collect();
+        assert_eq!(codes, ["0x80070005"]);
+        assert!(event
+            .findings
+            .iter()
+            .any(|finding| finding.class == FindingClass::ContradictoryEvidence));
+        let summary = redacted_display_projection(summarize_cross_source(
+            vec![event],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let wire = serde_json::to_string(&summary).unwrap();
+        assert!(!wire.contains("0x80070490"), "{wire}");
+        assert!(wire.contains("0x80070005"));
+    }
 }
 
 #[test]
@@ -2624,6 +2647,9 @@ fn diagnosis_masks_rendered_compound_credential_repeats() {
             "FooPassword=0xDEADBEEF".into(),
             "FooPwd=pwdsecret".into(),
         ];
+        if message.starts_with('{') {
+            fields.push(format!("Message={message}"));
+        }
         if !message.contains("0x80070005") && !xml.contains("0x80070005") {
             fields.push("ErrorCode=0x80070005".into());
         }
