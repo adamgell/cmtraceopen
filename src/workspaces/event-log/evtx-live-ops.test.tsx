@@ -1623,6 +1623,50 @@ describe("event-log live operations", () => {
       stopGap("stale tail registry failure")
     );
   });
+  it("keeps a late Stop warning through a same-machine replacement until its own retry succeeds", async () => {
+    const channel = "Application";
+    useEvtxStore.setState({ loadedChannels: new Set([channel]) });
+    const { startLiveTail, stopLiveTail } = useEvtxStore.getState();
+    await startLiveTail();
+    const requestId = requiredTailId();
+    const stop = deferred<never>();
+    const retry = deferred<unknown>();
+    const bridge = requireBridge();
+    let attempts = 0;
+    invoke.mockImplementation((name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_stop_tail" && args.requestId === requestId && args.channel === channel) {
+        return ++attempts === 1 ? stop.promise : retry.promise;
+      }
+      return bridge(name, args);
+    });
+    const stopping = stopLiveTail();
+    await waitFor(() => expect(attempts).toBe(1));
+    await startLiveTail();
+    const replacement = requiredTailId();
+    expect(replacement).not.toBe(requestId);
+    requiredListener("evtx-tail-batch")({ payload: {
+      requestId: replacement, channel, sequence: 0, mode: "subscription",
+      records: [tailRecord(11)], coverageGaps: [],
+    } });
+    const warning = stopGap("Command 'evtx_stop_tail' failed.");
+    stop.reject(new Error("tail registry is unavailable"));
+    await stopping;
+    expect(useEvtxStore.getState()).toMatchObject({
+      tailRequestId: replacement, tailMode: "subscription", tailChannels: new Set([channel]),
+      records: [{ eventRecordId: 11 }],
+    });
+    expect.soft(useEvtxStore.getState().tailCoverageGaps).toEqual([warning]);
+    await stopLiveTail();
+    expect.soft(useEvtxStore.getState().tailCoverageGaps).toEqual([warning]);
+    await startLiveTail();
+    const current = requiredTailId();
+    expect(attempts).toBe(2);
+    expect.soft(useEvtxStore.getState().tailCoverageGaps).toEqual([warning]);
+    retry.resolve({ requestId, channel, mode: "subscription", active: false, nextSequence: 0, coverageGaps: [] });
+    await waitFor(() => expect(useEvtxStore.getState().tailCoverageGaps).toEqual([]));
+    expect(requiredTailId()).toBe(current);
+  });
+
   it("does not let stale stop recovery clear a current same-message failure", async () => {
     useEvtxStore.setState({
       loadedChannels: new Set(["Application"]),

@@ -562,9 +562,7 @@ function canUpdateStaleTailGap(outcome: TailStopOutcome): boolean {
   return (
     (state.sourceMode === "live" ||
       (state.sourceMode === null && state.isLoading && automaticLoad?.requestId === activeRequestId)) &&
-    clearMachineKey(outcome.source.remoteMachine ?? null) === clearMachineKey(state.remoteMachine) &&
-    (state.tailRequestId === null || state.tailRequestId === outcome.requestId) &&
-    (activeTailRequestId === null || activeTailRequestId === outcome.requestId)
+    clearMachineKey(outcome.source.remoteMachine ?? null) === clearMachineKey(state.remoteMachine)
   );
 }
 
@@ -2289,7 +2287,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const sourceRequestId = activeRequestId;
     const generation = tailGeneration;
     const remoteMachine = state.remoteMachine;
-    tailStopGapOwners.clear();
     set(carryLoadedTailCoverage(state));
     // Store subscribers can synchronously clear this source or start a newer request.
     if (!isCurrentRequest(sourceRequestId) || generation !== tailGeneration || isEventLogSourceClearing(get())) {
