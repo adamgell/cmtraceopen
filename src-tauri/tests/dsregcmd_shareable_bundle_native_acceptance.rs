@@ -495,7 +495,9 @@ mod windows {
     fn tokenized_pairs(raw: &str, mut projected: &str, domains: &[&str]) -> Option<usize> {
         let mut matched = 0;
         for part in raw.split_inclusive(account_separator) {
-            let word = part.trim_end_matches(account_separator);
+            let word = part
+                .trim_end_matches(account_separator)
+                .trim_end_matches('.');
             let separator = &part[word.len()..];
             if let Some(account) = qualified_account(word, domains) {
                 projected = if let Some(rest) = strip_token(projected, "[account:") {
@@ -505,12 +507,17 @@ mod windows {
                     strip_token(tail, "[account:").or_else(|| tail.strip_prefix(account))?
                 };
                 matched += 1;
+            } else if let Some(rest) = projected.strip_prefix(word) {
+                projected = rest;
             } else if domains.iter().any(|known| word.eq_ignore_ascii_case(known)) {
-                // A separate domain can also be masked, but earns no account credit.
-                projected =
-                    strip_token(projected, "[tenant:").or_else(|| projected.strip_prefix(word))?;
+                projected = strip_token(projected, "[tenant:")?;
+            } else if word
+                .split_once('@')
+                .is_some_and(|(name, realm)| !name.is_empty() && !realm.is_empty())
+            {
+                projected = strip_token(projected, "[upn:")?;
             } else {
-                projected = projected.strip_prefix(word)?;
+                return None;
             }
             projected = projected.strip_prefix(separator)?;
         }
@@ -782,6 +789,33 @@ mod windows {
         assert!(first.starts_with("[tenant:"));
         assert_eq!(account_replacement_count(first), 1);
         assert_eq!(count(prose, &exported), 1);
+
+        let dotted = format!("{prose}.");
+        let dotted_export = export_event("ACME", &dotted);
+        assert!(dotted_export.ends_with("]."));
+        assert!(!dotted_export.contains("ACME"));
+        let upn = "jane.doe@example.invalid";
+        let alias = format!("{prose} (aka {upn})");
+        let alias_export = export_event("ACME", &alias);
+        assert!(alias_export.contains(" (aka ["));
+        assert!(alias_export.ends_with("])"));
+        assert!(!alias_export.contains(upn));
+
+        assert_eq!(
+            [
+                count(&dotted, &dotted_export),
+                count(&alias, &alias_export),
+                count(
+                    &dotted,
+                    &dotted_export.replace("sign-in for", "Other Field:")
+                ),
+                count(
+                    &alias,
+                    &format!("{alias_export} [account:1234567890abcdef]")
+                ),
+            ],
+            [1, 1, 0, 0],
+        );
         assert_eq!(
             count(
                 raw,
