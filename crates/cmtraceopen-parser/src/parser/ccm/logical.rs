@@ -1,4 +1,3 @@
-use jiff::tz::{AmbiguousOffset, TimeZone};
 use regex::Regex;
 
 use crate::models::log_entry::{LogEntry, LogFormat, Severity};
@@ -580,23 +579,12 @@ fn parse_timestamp_fields(date: Option<&str>, time: Option<&str>) -> ImeClock {
     }
 }
 
-fn local_earlier(naive: jiff::civil::DateTime) -> Option<jiff::Timestamp> {
-    let zone = TimeZone::system();
-    match crate::timestamp::local_clock_offset(&zone, naive) {
-        AmbiguousOffset::Unambiguous { offset } => offset.to_timestamp(naive).ok(),
-        AmbiguousOffset::Fold { before, .. } => before.to_timestamp(naive).ok(),
-        AmbiguousOffset::Gap { after, .. } if crate::parser::BROWSER_LOCAL_CLOCK => {
-            after.to_timestamp(naive).ok()
-        }
-        AmbiguousOffset::Gap { .. } => None,
-    }
-}
-
 fn parse_fallback_timestamp_utc(value: &str) -> Option<String> {
     let parsing_text = crate::timestamp::truncate_fraction_to_nanoseconds(value);
     let naive =
         jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S%.f", parsing_text.as_ref()).ok()?;
-    let instant = local_earlier(naive)?;
+    let millis = crate::parser::local_wall_clock_millis(naive)?;
+    let instant = jiff::Timestamp::from_millisecond(millis).ok()?;
     if crate::parser::has_leap_second(value) {
         return Some(format!(
             "{}60.{:03}Z",

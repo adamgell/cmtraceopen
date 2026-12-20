@@ -452,6 +452,65 @@ fn different_gap_clocks_preserve_distinct_observations() {
     );
 }
 
+fn unframed_policy(wall: &str) -> String {
+    let record = fold_record();
+    let (message, _) = record.split_once("]LOG]!>").unwrap();
+    let message = message.strip_prefix("<![LOG[").unwrap();
+    format!("{wall} {message}")
+}
+
+#[test]
+fn unframed_policy_fold_keeps_only_display_time() {
+    use cmtraceopen_parser::intune::apps::windows::ime::{
+        event_tracker::extract_events, guid_registry::GuidRegistry, timeline::build_timeline,
+    };
+    in_timezone(
+        "unframed_policy_fold_keeps_only_display_time",
+        "Europe/London",
+        || {
+            let wall = "2026-10-25 01:30:00.000";
+            let lines = parse_ime_content(&unframed_policy(wall));
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].timestamp.as_deref(), Some(wall));
+            assert_eq!(lines[0].timezone_offset, None);
+            let timeline = build_timeline(extract_events(
+                &lines,
+                "IntuneManagementExtension.log",
+                &GuidRegistry::new(),
+            ));
+            assert_eq!(timeline.len(), 1);
+            assert_eq!(
+                (
+                    lines[0].timestamp_utc.as_deref(),
+                    timeline[0].start_time_epoch,
+                    timeline[0].duration_secs,
+                ),
+                (None, None, None)
+            );
+        },
+    );
+}
+
+#[test]
+fn unframed_policy_gap_uses_transition_epoch() {
+    use cmtraceopen_parser::intune::apps::windows::ime::timeline::build_timeline;
+    in_timezone(
+        "unframed_policy_gap_uses_transition_epoch",
+        "Europe/London",
+        || {
+            let content = unframed_policy("2026-03-29 01:30:00.000");
+            let events = ime_observations(&content, "IntuneManagementExtension.log");
+            let timeline = build_timeline(events);
+            assert_eq!(timeline.len(), 1);
+            let transition = "2026-03-29T01:00:00.000Z".parse::<Timestamp>().unwrap();
+            assert_eq!(
+                timeline[0].start_time_epoch,
+                Some(transition.as_millisecond())
+            );
+        },
+    );
+}
+
 #[test]
 fn explicit_source_offsets_remain_authoritative() {
     for zone in ["Europe/London", "America/New_York", "UTC"] {
