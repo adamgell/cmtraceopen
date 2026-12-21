@@ -247,6 +247,7 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
         regex::Regex::new(r#"^"(?:\\.|[^"\\])*"$"#).expect("valid registry string")
     });
     let mut continuing_hex = false;
+    let mut enrollment_key = false;
     if !reg_key_headers(&content)
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
         || content.lines().any(|line| {
@@ -267,6 +268,7 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 return !HEX_ROW.is_match(line);
             }
             if let Some(path) = reg_key_header(line) {
+                enrollment_key = enrollment_key_of(path).is_some_and(|(key, _, _)| key == path);
                 // A lost line break can make two key headers look like one path.
                 static JOINED_HEADER: std::sync::LazyLock<regex::Regex> =
                     std::sync::LazyLock::new(|| {
@@ -296,11 +298,18 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 return false;
             }
             let (name, value) = reg_field_or_damaged_name(line);
+            // Only a tracked field directly under a GUID can cast an unknown vote.
+            let tracked = enrollment_key
+                && ["EnrollmentState", "UPN", "ProviderID"]
+                    .iter()
+                    .any(|known| name.trim_matches('"').eq_ignore_ascii_case(known));
             if let Some(value) = value {
-                // A lost newline can join the next key header to this value.
-                // Brackets are data only within a complete quoted string.
-                if value.contains(['[', ']']) && !QUOTED.is_match(value) {
-                    return true;
+                if value.is_empty() {
+                    return !tracked;
+                }
+                // Brackets outside a complete string can hide a joined key header.
+                if value.contains(['"', '[', ']']) && !QUOTED.is_match(value) {
+                    return !tracked || value.contains(['[', ']']);
                 }
                 continuing_hex = value.ends_with('\\')
                     && value
@@ -308,12 +317,7 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                         .is_some_and(|s| s.eq_ignore_ascii_case("hex"));
                 return false;
             }
-            // A damaged tracked name can cast an unknown vote only if it has
-            // not swallowed the next key header after its closing quote.
-            line.contains(['[', ']'])
-                || !["EnrollmentState", "UPN", "ProviderID"]
-                    .iter()
-                    .any(|known| name.eq_ignore_ascii_case(known))
+            !tracked || line.contains(['[', ']'])
         })
         || continuing_hex
     {
