@@ -1,11 +1,11 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "86cc9e91cb982e938b310de1c5576c7a48267c12",
+    "engineCommit": "21931cd9de6dc974fa978186204df35eeb410054",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
     "inputSha256": "772a7cf87e68dace166c1bb040bf33f8112693dd160d24f9cf2cd5206dd7dc72",
-    "engineSourceSha256": "b7e604242dfa2a4a223ab32d4f293b1173b50c498282ce46a683c1302aefe273"
+    "engineSourceSha256": "4d008df55616c8cb8ff79c69a4ee7907f3faca67cb850969fbf9a3fc5a1d8cf3"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
@@ -18308,7 +18308,15 @@
             "reason": "conflicting explicit identity aliases for activityId"
           }
         ],
-        "serializedBytes": 519146
+        "coverageGapSources": {
+          "sources": [
+            {
+              "source": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008"
+            }
+          ],
+          "totalSources": 1
+        },
+        "serializedBytes": 519390
       }
     },
     {
@@ -24300,7 +24308,8 @@
         "unplacedPreview": [],
         "edgesPreview": [],
         "coverageGapsPreview": [],
-        "serializedBytes": 170972
+        "coverageGapSources": null,
+        "serializedBytes": 170998
       }
     }
   ],
@@ -24327,6 +24336,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88300:mdm-enrollment-status",
@@ -24374,6 +24384,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88315:mdm-enrollment-status",
@@ -24421,6 +24432,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88363:mdm-enrollment-status",
@@ -24468,6 +24480,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88378:mdm-enrollment-status",
@@ -24515,6 +24528,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88510:mdm-enrollment-status",
@@ -24562,6 +24576,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88519:mdm-enrollment-status",
@@ -24609,6 +24624,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88543:mdm-enrollment-status",
@@ -24656,6 +24672,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:88726:mdm-enrollment-status",
@@ -24703,6 +24720,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88732:mdm-enrollment-status",
@@ -24750,6 +24768,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88855:mdm-enrollment-status",
@@ -24797,6 +24816,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88882:mdm-enrollment-status",
@@ -24844,6 +24864,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88942:mdm-enrollment-status",
@@ -24891,6 +24912,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88996:mdm-enrollment-status",
@@ -24938,6 +24960,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89035:mdm-enrollment-status",
@@ -24985,6 +25008,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89080:mdm-enrollment-status",
@@ -25032,6 +25056,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -25059,6 +25084,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:89167:mdm-enrollment-status",
@@ -25106,6 +25132,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89236:mdm-enrollment-status",
@@ -25153,6 +25180,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89320:mdm-enrollment-status",
@@ -25200,6 +25228,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89323:mdm-enrollment-status",
@@ -25247,6 +25276,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89326:mdm-enrollment-status",
@@ -25294,6 +25324,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89332:mdm-enrollment-status",
@@ -25341,6 +25372,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89356:mdm-enrollment-status",
@@ -25388,6 +25420,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89407:mdm-enrollment-status",
@@ -25435,6 +25468,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89425:mdm-enrollment-status",
@@ -25482,6 +25516,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89530:mdm-enrollment-status",
@@ -25529,6 +25564,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89554:mdm-enrollment-status",
@@ -25576,6 +25612,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89617:mdm-enrollment-status",
@@ -25624,6 +25661,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89623:mdm-enrollment-status",
@@ -25673,6 +25711,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:89638:mdm-enrollment-status",
@@ -25722,6 +25761,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -25749,6 +25789,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -25776,6 +25817,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89788:mdm-enrollment-status",
@@ -25823,6 +25865,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89905:mdm-enrollment-status",
@@ -25870,6 +25913,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89941:mdm-enrollment-status",
@@ -25917,6 +25961,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90076:mdm-enrollment-status",
@@ -25964,6 +26009,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90238:mdm-enrollment-status",
@@ -26011,6 +26057,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:90256:mdm-enrollment-status",
@@ -26058,6 +26105,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -26085,6 +26133,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90268:mdm-enrollment-status",
@@ -26132,6 +26181,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90283:mdm-enrollment-status",
@@ -26179,6 +26229,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90292:mdm-enrollment-status",
@@ -26226,6 +26277,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -26253,6 +26305,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90304:mdm-enrollment-status",
@@ -26300,6 +26353,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90502:mdm-enrollment-status",
@@ -26347,6 +26401,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90649:mdm-enrollment-status",
@@ -26394,6 +26449,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:90763:mdm-enrollment-status",
@@ -26441,6 +26497,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -26468,6 +26525,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90796:mdm-enrollment-status",
@@ -26515,6 +26573,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91123:mdm-enrollment-status",
@@ -26562,6 +26621,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91180:mdm-enrollment-status",
@@ -26609,6 +26669,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91189:mdm-enrollment-status",
@@ -26656,6 +26717,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91231:mdm-enrollment-status",
@@ -26703,6 +26765,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91267:mdm-enrollment-status",
@@ -26750,6 +26813,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -26777,6 +26841,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91276:mdm-enrollment-status",
@@ -26824,6 +26889,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91291:mdm-enrollment-status",
@@ -26871,6 +26937,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91453:mdm-enrollment-status",
@@ -26918,6 +26985,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91465:mdm-enrollment-status",
@@ -26965,6 +27033,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -26992,6 +27061,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91639:mdm-enrollment-status",
@@ -27039,6 +27109,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -27066,6 +27137,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91702:mdm-enrollment-status",
@@ -27113,6 +27185,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91747:mdm-enrollment-status",
@@ -27160,6 +27233,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91771:mdm-enrollment-status",
@@ -27207,6 +27281,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -27234,6 +27309,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91777:mdm-enrollment-status",
@@ -27281,6 +27357,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91780:mdm-enrollment-status",
@@ -27329,6 +27406,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91912:mdm-enrollment-status",
@@ -27378,6 +27456,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -27406,6 +27485,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91921:mdm-enrollment-status",
@@ -27455,6 +27535,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -27482,6 +27563,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91927:mdm-enrollment-status",
@@ -27530,6 +27612,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91945:mdm-enrollment-status",
@@ -27579,6 +27662,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -27607,6 +27691,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:92008:mdm-enrollment-status",
@@ -27655,6 +27740,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -27669,6 +27755,7 @@
         "title": "C:\\Fixture\\EventLogs\\Security.evtx evidence coverage is incomplete",
         "summary": "source metadata access was denied",
         "evidence": [],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "coverage:C:\\Fixture\\EventLogs\\Security.evtx:AccessDenied:source metadata access was denied",
@@ -27683,24 +27770,25 @@
         ]
       },
       {
-        "findingId": "coverage-gap:timeline:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008:conflicting explicit identity aliases for activityId",
+        "findingId": "coverage-gap:timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008:conflicting explicit identity aliases for activityId",
         "class": "coverageGap",
         "severity": "info",
         "confidence": "unknown",
-        "title": "timeline:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008 evidence coverage is incomplete",
+        "title": "timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008 evidence coverage is incomplete",
         "summary": "conflicting explicit identity aliases for activityId",
         "evidence": [],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
-            "id": "coverage:timeline:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008:Skipped:conflicting explicit identity aliases for activityId",
-            "source": "timeline:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008",
+            "id": "coverage:timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008:Skipped:conflicting explicit identity aliases for activityId",
+            "source": "timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008",
             "state": "skipped",
             "detail": "conflicting explicit identity aliases for activityId",
             "evidence": []
           }
         ],
         "recommendedChecks": [
-          "Collect or grant access to the timeline:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008 evidence source."
+          "Collect or grant access to the timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008 evidence source."
         ]
       }
     ],
@@ -28649,8 +28737,8 @@
         "evidence": []
       },
       {
-        "id": "coverage:timeline:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008:Skipped:conflicting explicit identity aliases for activityId",
-        "source": "timeline:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008",
+        "id": "coverage:timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008:Skipped:conflicting explicit identity aliases for activityId",
+        "source": "timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008",
         "state": "skipped",
         "detail": "conflicting explicit identity aliases for activityId",
         "evidence": []
@@ -29924,142 +30012,142 @@
     ],
     "correlations": [
       {
-        "left": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623",
-        "right": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
+        "left": "event:58c4ea2a497385609744f431ea36703615dcd264375a641121dc50e9610f4ce0|record89623",
+        "right": "event:bacee0eaf933b8ba5d1f868df6e05fa0bc273f0695e291e35433f9f8a85d4b1d|record89638",
         "basis": "exactIdentifier",
-        "status": "coverageBlocked",
+        "status": "ambiguous",
         "candidateIds": [
-          "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
-          "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641"
+          "event:bacee0eaf933b8ba5d1f868df6e05fa0bc273f0695e291e35433f9f8a85d4b1d|record89638",
+          "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641"
         ],
         "evidence": [
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623",
+            "originId": "event:58c4ea2a497385609744f431ea36703615dcd264375a641121dc50e9610f4ce0|record89623",
             "field": "activityId",
             "value": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}"
           },
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
+            "originId": "event:bacee0eaf933b8ba5d1f868df6e05fa0bc273f0695e291e35433f9f8a85d4b1d|record89638",
             "field": "activityId",
             "value": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}"
           }
         ]
       },
       {
-        "left": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623",
-        "right": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641",
+        "left": "event:58c4ea2a497385609744f431ea36703615dcd264375a641121dc50e9610f4ce0|record89623",
+        "right": "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641",
         "basis": "exactIdentifier",
-        "status": "coverageBlocked",
+        "status": "ambiguous",
         "candidateIds": [
-          "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
-          "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641"
+          "event:bacee0eaf933b8ba5d1f868df6e05fa0bc273f0695e291e35433f9f8a85d4b1d|record89638",
+          "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641"
         ],
         "evidence": [
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623",
+            "originId": "event:58c4ea2a497385609744f431ea36703615dcd264375a641121dc50e9610f4ce0|record89623",
             "field": "activityId",
             "value": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}"
           },
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641",
+            "originId": "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641",
             "field": "activityId",
             "value": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}"
           }
         ]
       },
       {
-        "left": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
-        "right": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641",
+        "left": "event:bacee0eaf933b8ba5d1f868df6e05fa0bc273f0695e291e35433f9f8a85d4b1d|record89638",
+        "right": "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641",
         "basis": "exactIdentifier",
-        "status": "coverageBlocked",
+        "status": "ambiguous",
         "candidateIds": [
-          "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623",
-          "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641"
+          "event:58c4ea2a497385609744f431ea36703615dcd264375a641121dc50e9610f4ce0|record89623",
+          "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641"
         ],
         "evidence": [
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
+            "originId": "event:bacee0eaf933b8ba5d1f868df6e05fa0bc273f0695e291e35433f9f8a85d4b1d|record89638",
             "field": "activityId",
             "value": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}"
           },
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641",
+            "originId": "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641",
             "field": "activityId",
             "value": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}"
           }
         ]
       },
       {
-        "left": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91912",
-        "right": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91915",
+        "left": "event:3f9ef6f53b09d6b16dea59b1c7479dc2cf987ddca87b9f12f8455589630f65d1|record91912",
+        "right": "event:508713904d28fdde15a4a3201c6fa555242e509ff736a42d53e30266c8ed4e94|record91915",
         "basis": "exactIdentifier",
         "status": "exact",
         "candidateIds": [],
         "evidence": [
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91912",
+            "originId": "event:3f9ef6f53b09d6b16dea59b1c7479dc2cf987ddca87b9f12f8455589630f65d1|record91912",
             "field": "activityId",
             "value": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}"
           },
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91915",
+            "originId": "event:508713904d28fdde15a4a3201c6fa555242e509ff736a42d53e30266c8ed4e94|record91915",
             "field": "activityId",
             "value": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}"
           }
         ]
       },
       {
-        "left": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91921",
-        "right": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91924",
+        "left": "event:57a93842b4e6d4d409d06cbc251412037f85a8da0a825fdd59a390ef0f448e80|record91921",
+        "right": "event:c0b8b5cb718e2ff5120e7300a8000d0d8572bd3bacf64b8c9a2f14ec547d205d|record91924",
         "basis": "exactIdentifier",
         "status": "exact",
         "candidateIds": [],
         "evidence": [
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91921",
+            "originId": "event:57a93842b4e6d4d409d06cbc251412037f85a8da0a825fdd59a390ef0f448e80|record91921",
             "field": "activityId",
             "value": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c02}"
           },
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91924",
+            "originId": "event:c0b8b5cb718e2ff5120e7300a8000d0d8572bd3bacf64b8c9a2f14ec547d205d|record91924",
             "field": "activityId",
             "value": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c02}"
           }
         ]
       },
       {
-        "left": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91945",
-        "right": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91948",
+        "left": "event:b9e8efb45d1393c6b49e0c3e29413384b963c2f7e7fe217fcdc216d7658c38d6|record91945",
+        "right": "event:6bace7485e2bda8af90d700f1b40e1328f44b77881f04324b17b13a3f3b863e1|record91948",
         "basis": "exactIdentifier",
         "status": "exact",
         "candidateIds": [],
         "evidence": [
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91945",
+            "originId": "event:b9e8efb45d1393c6b49e0c3e29413384b963c2f7e7fe217fcdc216d7658c38d6|record91945",
             "field": "activityId",
             "value": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c03}"
           },
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91948",
+            "originId": "event:6bace7485e2bda8af90d700f1b40e1328f44b77881f04324b17b13a3f3b863e1|record91948",
             "field": "activityId",
             "value": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c03}"
           }
         ]
       },
       {
-        "left": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008",
-        "right": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92011",
+        "left": "event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008",
+        "right": "event:fc73c48f54e35df6c199d9de4ae22f360354a78046c7da07fa6b51b1442c3b05|record92011",
         "basis": "exactIdentifier",
         "status": "coverageBlocked",
         "candidateIds": [],
         "evidence": [
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008",
+            "originId": "event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008",
             "field": "sessionId",
             "value": "fixture-session-alpha"
           },
           {
-            "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:[host:610d3f569955ca35]|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92011",
+            "originId": "event:fc73c48f54e35df6c199d9de4ae22f360354a78046c7da07fa6b51b1442c3b05|record92011",
             "field": "sessionId",
             "value": "fixture-session-alpha"
           }
@@ -30105,6 +30193,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88300:mdm-enrollment-status",
@@ -30172,6 +30261,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88315:mdm-enrollment-status",
@@ -30239,6 +30329,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88363:mdm-enrollment-status",
@@ -30306,6 +30397,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88378:mdm-enrollment-status",
@@ -30373,6 +30465,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88510:mdm-enrollment-status",
@@ -30440,6 +30533,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88519:mdm-enrollment-status",
@@ -30507,6 +30601,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88543:mdm-enrollment-status",
@@ -30574,6 +30669,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:88726:mdm-enrollment-status",
@@ -30641,6 +30737,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88732:mdm-enrollment-status",
@@ -30708,6 +30805,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88855:mdm-enrollment-status",
@@ -30775,6 +30873,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88882:mdm-enrollment-status",
@@ -30842,6 +30941,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88942:mdm-enrollment-status",
@@ -30909,6 +31009,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:88996:mdm-enrollment-status",
@@ -30976,6 +31077,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89035:mdm-enrollment-status",
@@ -31043,6 +31145,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89080:mdm-enrollment-status",
@@ -31110,6 +31213,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -31157,6 +31261,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:89167:mdm-enrollment-status",
@@ -31224,6 +31329,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89236:mdm-enrollment-status",
@@ -31291,6 +31397,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89320:mdm-enrollment-status",
@@ -31358,6 +31465,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89323:mdm-enrollment-status",
@@ -31425,6 +31533,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89326:mdm-enrollment-status",
@@ -31492,6 +31601,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89332:mdm-enrollment-status",
@@ -31559,6 +31669,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89356:mdm-enrollment-status",
@@ -31626,6 +31737,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89407:mdm-enrollment-status",
@@ -31693,6 +31805,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89425:mdm-enrollment-status",
@@ -31760,6 +31873,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89530:mdm-enrollment-status",
@@ -31827,6 +31941,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89554:mdm-enrollment-status",
@@ -31894,6 +32009,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89617:mdm-enrollment-status",
@@ -31963,6 +32079,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89623:mdm-enrollment-status",
@@ -32033,6 +32150,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:89638:mdm-enrollment-status",
@@ -32103,6 +32221,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -32110,35 +32229,7 @@
             ]
           }
         ],
-        "errorTokens": [
-          {
-            "raw": "89641",
-            "decimal": 89641,
-            "hex": "0x00015E29",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "2026",
-            "decimal": 2026,
-            "hex": "0x000007EA",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "5ee0a1d2",
-            "decimal": 1591779794,
-            "hex": "0x5EE0A1D2",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          }
-        ]
+        "errorTokens": []
       },
       {
         "evidence": [
@@ -32178,6 +32269,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -32225,6 +32317,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89788:mdm-enrollment-status",
@@ -32292,6 +32385,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89905:mdm-enrollment-status",
@@ -32359,6 +32453,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:89941:mdm-enrollment-status",
@@ -32426,6 +32521,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90076:mdm-enrollment-status",
@@ -32493,6 +32589,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90238:mdm-enrollment-status",
@@ -32560,6 +32657,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:90256:mdm-enrollment-status",
@@ -32627,6 +32725,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -32634,26 +32733,7 @@
             ]
           }
         ],
-        "errorTokens": [
-          {
-            "raw": "90259",
-            "decimal": 90259,
-            "hex": "0x00016093",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "2026",
-            "decimal": 2026,
-            "hex": "0x000007EA",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          }
-        ]
+        "errorTokens": []
       },
       {
         "evidence": [
@@ -32693,6 +32773,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90268:mdm-enrollment-status",
@@ -32760,6 +32841,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90283:mdm-enrollment-status",
@@ -32827,6 +32909,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90292:mdm-enrollment-status",
@@ -32894,6 +32977,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -32941,6 +33025,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90304:mdm-enrollment-status",
@@ -33008,6 +33093,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90502:mdm-enrollment-status",
@@ -33075,6 +33161,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90649:mdm-enrollment-status",
@@ -33142,6 +33229,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:90763:mdm-enrollment-status",
@@ -33209,6 +33297,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -33216,26 +33305,7 @@
             ]
           }
         ],
-        "errorTokens": [
-          {
-            "raw": "90766",
-            "decimal": 90766,
-            "hex": "0x0001628E",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "2026",
-            "decimal": 2026,
-            "hex": "0x000007EA",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          }
-        ]
+        "errorTokens": []
       },
       {
         "evidence": [
@@ -33275,6 +33345,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:90796:mdm-enrollment-status",
@@ -33342,6 +33413,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91123:mdm-enrollment-status",
@@ -33409,6 +33481,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91180:mdm-enrollment-status",
@@ -33476,6 +33549,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91189:mdm-enrollment-status",
@@ -33543,6 +33617,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91231:mdm-enrollment-status",
@@ -33610,6 +33685,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91267:mdm-enrollment-status",
@@ -33677,6 +33753,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -33684,26 +33761,7 @@
             ]
           }
         ],
-        "errorTokens": [
-          {
-            "raw": "91273",
-            "decimal": 91273,
-            "hex": "0x00016489",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "2026",
-            "decimal": 2026,
-            "hex": "0x000007EA",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          }
-        ]
+        "errorTokens": []
       },
       {
         "evidence": [
@@ -33743,6 +33801,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91276:mdm-enrollment-status",
@@ -33810,6 +33869,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91291:mdm-enrollment-status",
@@ -33877,6 +33937,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91453:mdm-enrollment-status",
@@ -33944,6 +34005,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91465:mdm-enrollment-status",
@@ -34011,6 +34073,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -34018,26 +34081,7 @@
             ]
           }
         ],
-        "errorTokens": [
-          {
-            "raw": "91468",
-            "decimal": 91468,
-            "hex": "0x0001654C",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "2026",
-            "decimal": 2026,
-            "hex": "0x000007EA",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          }
-        ]
+        "errorTokens": []
       },
       {
         "evidence": [
@@ -34077,6 +34121,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91639:mdm-enrollment-status",
@@ -34144,6 +34189,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -34151,26 +34197,7 @@
             ]
           }
         ],
-        "errorTokens": [
-          {
-            "raw": "91642",
-            "decimal": 91642,
-            "hex": "0x000165FA",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "2026",
-            "decimal": 2026,
-            "hex": "0x000007EA",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          }
-        ]
+        "errorTokens": []
       },
       {
         "evidence": [
@@ -34210,6 +34237,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91702:mdm-enrollment-status",
@@ -34277,6 +34305,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91747:mdm-enrollment-status",
@@ -34344,6 +34373,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91771:mdm-enrollment-status",
@@ -34411,6 +34441,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -34418,26 +34449,7 @@
             ]
           }
         ],
-        "errorTokens": [
-          {
-            "raw": "91774",
-            "decimal": 91774,
-            "hex": "0x0001667E",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "2026",
-            "decimal": 2026,
-            "hex": "0x000007EA",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          }
-        ]
+        "errorTokens": []
       },
       {
         "evidence": [
@@ -34477,6 +34489,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91777:mdm-enrollment-status",
@@ -34544,6 +34557,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91780:mdm-enrollment-status",
@@ -34613,6 +34627,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91912:mdm-enrollment-status",
@@ -34683,6 +34698,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -34690,35 +34706,7 @@
             ]
           }
         ],
-        "errorTokens": [
-          {
-            "raw": "91915",
-            "decimal": 91915,
-            "hex": "0x0001670B",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "2026",
-            "decimal": 2026,
-            "hex": "0x000007EA",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "5ee0a1d1",
-            "decimal": 1591779793,
-            "hex": "0x5EE0A1D1",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          }
-        ]
+        "errorTokens": []
       },
       {
         "evidence": [
@@ -34760,6 +34748,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91921:mdm-enrollment-status",
@@ -34830,6 +34819,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -34837,35 +34827,7 @@
             ]
           }
         ],
-        "errorTokens": [
-          {
-            "raw": "91924",
-            "decimal": 91924,
-            "hex": "0x00016714",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "2026",
-            "decimal": 2026,
-            "hex": "0x000007EA",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "5ee0a1d1",
-            "decimal": 1591779793,
-            "hex": "0x5EE0A1D1",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          }
-        ]
+        "errorTokens": []
       },
       {
         "evidence": [
@@ -34905,6 +34867,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider3:8135:91927:mdm-enrollment-status",
@@ -34974,6 +34937,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:91945:mdm-enrollment-status",
@@ -35044,6 +35008,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -35051,35 +35016,7 @@
             ]
           }
         ],
-        "errorTokens": [
-          {
-            "raw": "91948",
-            "decimal": 91948,
-            "hex": "0x0001672C",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "2026",
-            "decimal": 2026,
-            "hex": "0x000007EA",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "5ee0a1d1",
-            "decimal": 1591779793,
-            "hex": "0x5EE0A1D1",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          }
-        ]
+        "errorTokens": []
       },
       {
         "evidence": [
@@ -35121,6 +35058,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [
               {
                 "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:92008:mdm-enrollment-status",
@@ -35189,6 +35127,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",
@@ -35196,26 +35135,7 @@
             ]
           }
         ],
-        "errorTokens": [
-          {
-            "raw": "92011",
-            "decimal": 92011,
-            "hex": "0x0001676B",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          },
-          {
-            "raw": "2026",
-            "decimal": 2026,
-            "hex": "0x000007EA",
-            "malformed": false,
-            "found": false,
-            "description": null,
-            "category": null
-          }
-        ]
+        "errorTokens": []
       }
     ],
     "overview": {
@@ -35226,7 +35146,7 @@
       "coverageGapCount": 65,
       "evidenceCount": 77,
       "correlationCount": 7,
-      "errorTokenEventCount": 11
+      "errorTokenEventCount": 0
     }
   }
 }
