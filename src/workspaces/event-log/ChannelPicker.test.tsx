@@ -798,6 +798,36 @@ describe("the Also correlating section", () => {
       },
     );
 
+    it("distinguishes a selected merge from all open text logs as tabs change", () => {
+      const { openTabs, activeTabIndex, currentPlatform } = useUiStore.getState();
+      const tab = (fileName: string, fileKind: "log" | "registry" = "log") => ({
+        id: fileName,
+        filePath: `c:/LOGS/${fileName}`,
+        fileName,
+        fileKind,
+        scrollPosition: 0,
+        selectedLineId: null,
+        sourceContext: null,
+      });
+      const tabs = [tab("a.log"), tab("b.log"), tab("policy.reg", "registry"), tab("c.log")];
+      try {
+        useUiStore.setState({ currentPlatform: "windows", openTabs: tabs, activeTabIndex: 0 });
+        useLogStore.setState({
+          sourceOpenMode: "merged",
+          entries: [textLog(FILE, 1), textLog("C:\\logs\\b.log", 2)],
+        });
+        render(<ChannelPicker />);
+        const note = () => screen.getByText(/^Correlating:/).textContent;
+        expect(note()).toBe("Correlating: selected logs only");
+        act(() => useUiStore.getState().switchTab(3));
+        expect(note()).toBe("Correlating: selected logs only");
+        act(() => useUiStore.setState({ openTabs: tabs.slice(0, 3), activeTabIndex: 0 }));
+        expect(note()).toBe("Correlating: all open logs");
+      } finally {
+        act(() => useUiStore.setState({ openTabs, activeTabIndex, currentPlatform }));
+      }
+    });
+
     it("says every open log is correlated in merged mode", () => {
       useLogStore.setState({ sourceOpenMode: "merged", entries: [textLog(FILE, 1)] });
       render(<ChannelPicker />);
