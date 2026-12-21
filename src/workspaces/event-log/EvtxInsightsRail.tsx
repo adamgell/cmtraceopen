@@ -1,19 +1,15 @@
 /**
  * The right-hand rail of the Event Logs workbench (spec sections 5.2 and 8.13).
  *
- * Tabs: Insights, Chains and Details, the layout store's `EVTX_RAIL_TAB_IDS` in its order. Details
- * reads "Event {id}" while a record is selected, and Chains reads "Chains {n}" when the number is
- * known, current and complete for edges (`chainsTabCount`), else "Chains".
+ * The Details tab shows the selected Windows event ID or “Log entry” for archived text. The Chains tab
+ * id already exists in the layout store (Phase 10c builds it); `RAIL_TABS` is the one list to add
+ * it to, and a persisted `chains` selection shows Insights until then.
  *
- * The Insights panel stays mounted (hidden) while another tab is active, so a row click does not
- * reset its disclosures or its scroll position, and a finding card can be focused from the Details
- * callout. The Details and Chains bodies mount on demand. Details scrolls itself under its fixed
- * header; the Chains body is loaded lazily and scrolls in its panel, and is not mounted at all while
- * the rail is hidden (the same rule that decides whether the workspace reads the entries it lists).
+ * The Insights panel stays mounted (hidden) while Details is active, so a row click does not reset
+ * its disclosures or its scroll position, and a finding card can be focused from the Details
+ * callout. The Details body mounts on demand and scrolls itself under its fixed header.
  */
 import {
-  Suspense,
-  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -29,19 +25,15 @@ import { parseEventIdSelectors, type EvtxQuickFilter } from "./evtx-filter";
 import type { FindingScope } from "./evtx-insights-data";
 import { EvtxDetailPane } from "./EvtxDetailPane";
 import {
-  EVTX_RAIL_TAB_IDS,
-  chainsTabShown,
   evtxRailPanelId,
   evtxRailTabId,
   useEvtxLayoutStore,
   type EvtxRailTabId,
 } from "./evtx-layout-store";
-import { chainsTabCount } from "./evtx-correlation-chains";
-import { useEvtxCorrelationData } from "./useEvtxCorrelation";
-import { findRecordById, formatCount } from "./evtx-insights-data";
+import { findRecordById, formatCount, recordDetailsLabel } from "./evtx-insights-data";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
-import { DERIVATION_THROTTLE_MS, useThrottledValue } from "./evtx-throttle";
+import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import { showArchiveRecord } from "./evtx-select-record";
@@ -64,9 +56,8 @@ interface EvtxInsightsRailProps {
   scope?: ScopeDisclosureInput | null;
 }
 
-// The Chains body is loaded when the tab is first shown: the model, the copy and the cards stay out of
-// the entry chunk until then. Nothing is announced meanwhile (no fallback, no live region).
-const EvtxRailChains = lazy(() => import("./EvtxRailChains"));
+/** Tabs the rail can show today, in order. Phase 10c adds "chains" between the two. */
+const RAIL_TABS: readonly EvtxRailTabId[] = ["insights", "details"];
 
 /**
  * The one event ID a quick filter is showing, or null: the applied filter is in Event IDs mode, shows
@@ -114,29 +105,6 @@ function Count({ value, size, color }: { value: number; size: number; color: str
   );
 }
 
-/**
- * The Chains tab's label. It reads the shared correlation data itself, so a scan's progress, which
- * replaces that data many times, re-renders this label and not the rail around it. The number is the
- * NEWEST counts' (never the model on show, which can be an earlier session's), and is left out when it
- * is not known, not current or not complete for edges.
- */
-function ChainsTabLabel({ size, color }: { size: number; color: string }) {
-  const { counts } = useEvtxCorrelationData();
-  const count = chainsTabCount(counts);
-  return (
-    <>
-      Chains
-      {count !== null && (
-        // The space keeps the accessible name "Chains 3" rather than "Chains3".
-        <>
-          {" "}
-          <Count value={count} size={size} color={color} />
-        </>
-      )}
-    </>
-  );
-}
-
 export function EvtxInsightsRail({
   summary,
   records,
@@ -150,8 +118,8 @@ export function EvtxInsightsRail({
   const railVisible = useEvtxLayoutStore((s) => s.panels.insights);
   const storeRecords = useEvtxStore((s) => s.records);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
-  const selectedEventId = useMemo(
-    () => findRecordById(storeRecords, selectedRecordId)?.eventId ?? null,
+  const selectedRecord = useMemo(
+    () => findRecordById(storeRecords, selectedRecordId),
     [storeRecords, selectedRecordId],
   );
   const activeEventId = useEvtxStore((s) => soleQuickFilterEventId(s.quickFilter));
@@ -174,8 +142,7 @@ export function EvtxInsightsRail({
     }
   }, [railTab, setRailTab]);
 
-  const activeTab: EvtxRailTabId = railTab;
-  const chainsShown = useEvtxLayoutStore(chainsTabShown);
+  const activeTab: EvtxRailTabId = RAIL_TABS.includes(railTab) ? railTab : "insights";
 
   // The diagnosis is cleared while it rebuilds. Keep showing the previous build, marked as
   // updating, so the reader's place survives a live-tail batch; drop it on failure or no input.
@@ -185,17 +152,13 @@ export function EvtxInsightsRail({
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
     archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord> | undefined;
-    scopeCount: number | null;
-    textLogCount: number;
-    loadedCount: number | undefined;
+    scope: ScopeDisclosureInput | null;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
     lastBuildRef.current = {
       summary,
       archiveEvidenceRecords,
-      scopeCount: scope?.visibleCount ?? null,
-      textLogCount: scope?.textLogsTimeScoped ? 0 : (scope?.textLogCount ?? 0),
-      loadedCount: scope?.loadedCount,
+      scope,
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
@@ -203,10 +166,9 @@ export function EvtxInsightsRail({
   const shownSummary = shown?.summary ?? null;
   const shownArchiveEvidenceRecords = shown?.archiveEvidenceRecords;
 
-  // Record-derived cards are skipped while the rail cannot be seen. Everything derived from the
-  // records (cards, Details order, Same ID series) follows the debounced set (spec section 11).
+  // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
-  const debouncedRecords = useThrottledValue(records, DERIVATION_THROTTLE_MS);
+  const debouncedRecords = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
   const cardRecords = insightsActive ? debouncedRecords : NO_RECORDS;
   const hasArchiveEvidence = useMemo(() => shownSummary?.findings.some((finding) =>
     finding.evidence.some((item) => item.kind === "textLog" && item.value.archiveRecordId !== undefined)
@@ -275,8 +237,8 @@ export function EvtxInsightsRail({
         )}
       </>
     ),
-    chains: <ChainsTabLabel size={countSize} color={railText.secondary} />,
-    details: selectedEventId !== null ? `Event ${selectedEventId}` : "Details",
+    chains: "Chains",
+    details: selectedRecord ? recordDetailsLabel(selectedRecord) : "Details",
   };
 
   return (
@@ -292,7 +254,7 @@ export function EvtxInsightsRail({
           flexShrink: 0,
         }}
       >
-        {EVTX_RAIL_TAB_IDS.map((tab) => (
+        {RAIL_TABS.map((tab) => (
           <Tab
             key={tab}
             id={evtxRailTabId(tab)}
@@ -328,32 +290,15 @@ export function EvtxInsightsRail({
           archiveNavigation={archiveNavigation}
           updating={pending}
           error={error}
-          scopeCount={shown?.scopeCount ?? null}
-          textLogCount={shown?.textLogCount ?? 0}
-          loadedCount={shown?.loadedCount}
+          scopeCount={shown?.scope?.visibleCount ?? null}
+          scopeTextCount={shown?.scope?.visibleTextCount ?? 0}
+          scopeLogCount={shown?.scope?.textLogCount ?? 0}
+          loadedCount={shown?.scope?.textLogsTimeScoped ? undefined : shown?.scope?.loadedCount}
           onFilterToFinding={filterToFinding}
           onFilterToEventId={filterToEventId}
           activeEventId={activeEventId}
         />
       </div>
-      {chainsShown && (
-        <div
-          role="tabpanel"
-          id={evtxRailPanelId("chains")}
-          aria-labelledby={evtxRailTabId("chains")}
-          style={{
-            flex: 1,
-            minHeight: 0,
-            overflowX: "hidden",
-            overflowY: "auto",
-            padding: "12px",
-          }}
-        >
-          <Suspense fallback={null}>
-            <EvtxRailChains />
-          </Suspense>
-        </div>
-      )}
       {activeTab === "details" && (
         <div
           role="tabpanel"
@@ -361,7 +306,11 @@ export function EvtxInsightsRail({
           aria-labelledby={evtxRailTabId("details")}
           style={{ flex: 1, minHeight: 0, overflow: "hidden" }}
         >
-          <EvtxDetailPane visibleRecords={debouncedRecords} findings={findings} />
+          <EvtxDetailPane
+            visibleRecords={debouncedRecords}
+            navigationRecords={records}
+            findings={findings}
+          />
         </div>
       )}
     </div>

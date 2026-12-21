@@ -13,7 +13,7 @@
  *   announces a selection; a failed read is an alert, and nothing else speaks.
  * - Activating a marker selects its record only when exactly one loaded record matches
  *   (`resolveMarkerClick`); otherwise it does nothing, and the marker's accessible name then says why.
- * - Open in Correlation view opens the row through `openChainInCorrelationView`, which counts as an open
+ * - Open in Correlation view opens the row through `openCorrelationView`, which counts as an open
  *   (the view drops a loss it held), and moves focus to the Correlation tab, like Phase 10's
  *   "Filter table to chain" moves it to the Table tab. It is aria-disabled, with its reason visible
  *   beside it, when there is no row to open.
@@ -52,6 +52,7 @@ import {
   buildDockModel,
   dockCenterMs,
   dockMarkerName,
+  dockSelectionLabel,
   resolveMarkerClick,
   type DockCounts,
   type DockModel,
@@ -59,12 +60,14 @@ import {
   type MarkerSelectability,
 } from "./evtx-correlation-dock-model";
 import { analysisSessionState, useEvtxAnalysisSession, type EvtxAnalysisSession } from "./evtx-analysis-session";
-import { openChainInCorrelationView } from "./evtx-correlation-actions";
+import { visibleCorrelationWindow } from "./evtx-correlation-window";
 import { itemsByOriginId } from "./evtx-correlation-origin-index";
+import { openCorrelationView } from "./evtx-correlation-store";
 import type { CorrelationWindowDeps, LoadedCorrelationWindow } from "./evtx-correlation-window";
 import {
   EVTX_DOCK_WINDOW_OPTIONS_MS,
   evtxPanelToggleId,
+  evtxViewTabId,
   useEvtxLayoutStore,
 } from "./evtx-layout-store";
 import { findRecordById } from "./evtx-insights-data";
@@ -120,7 +123,7 @@ export default function EvtxCorrelationDock({
   const unreadSources = useUnreadSources();
 
   const centerMs = dockCenterMs(record);
-  const { window, reading, retry } = useEvtxCorrelationWindow({
+  const { window: read, reading, retry } = useEvtxCorrelationWindow({
     status,
     centerMs,
     halfWidthMs,
@@ -138,6 +141,7 @@ export default function EvtxCorrelationDock({
   const countsGaps = counts?.gaps;
   const countsScope = counts?.scope;
   const countsUnplaced = counts?.unplacedList;
+  const countsUnplacedComplete = counts?.unplacedListComplete;
   const countsUpdating = counts?.updating;
   const dockCounts = useMemo<DockCounts | null>(
     () =>
@@ -147,6 +151,7 @@ export default function EvtxCorrelationDock({
       countsGaps === undefined ||
       countsScope === undefined ||
       countsUnplaced === undefined ||
+      countsUnplacedComplete === undefined ||
       countsUpdating === undefined
         ? null
         : {
@@ -156,10 +161,14 @@ export default function EvtxCorrelationDock({
             gaps: countsGaps,
             scope: countsScope,
             unplacedList: countsUnplaced,
+            unplacedListComplete: countsUnplacedComplete,
             updating: countsUpdating,
           },
-    [countsModel, countsBuiltFor, countsPartners, countsGaps, countsScope, countsUnplaced, countsUpdating],
+    [countsModel, countsBuiltFor, countsPartners, countsGaps, countsScope, countsUnplaced, countsUnplacedComplete, countsUpdating],
   );
+  const window = read !== null && read.centerMs === centerMs && read.halfWidthMs === halfWidthMs
+    ? visibleCorrelationWindow(read, status, dockCounts, analysisSessionState(status, stage)) : null;
+
   // Nothing is built while collapsed: no read was made, and the body is not shown.
   const model = useMemo(
     () => (collapsed ? null : buildDockModel({ record, window, counts: dockCounts, unreadSources })),
@@ -204,7 +213,8 @@ export default function EvtxCorrelationDock({
   const openRow = () => {
     if (ready === null || !("rowId" in ready.open)) return;
     // The view's own loss record is dropped by an open (evtx-correlation-store's `openChain`).
-    openChainInCorrelationView(ready.open.rowId);
+    openCorrelationView(ready.open.rowId);
+    document.getElementById(evtxViewTabId("correlation"))?.focus();
   };
   const close = () => {
     useEvtxLayoutStore.getState().setPanel("dock", false);
@@ -215,7 +225,7 @@ export default function EvtxCorrelationDock({
     record === null || centerMs === null
       ? null
       : dockSubtitle({
-          eventId: record.eventId,
+          selectionLabel: ready?.selectionLabel ?? dockSelectionLabel(record),
           timeText: formatClock(centerMs, timeZoneMode, true),
           halfWidthMs: ready?.halfWidthMs ?? halfWidthMs,
           sources: ready?.sources ?? null,
@@ -319,7 +329,7 @@ export default function EvtxCorrelationDock({
               disabledFocusable={!canOpen}
               aria-describedby={openDisabled !== null ? reasonId : undefined}
               title={
-                ready !== null && ready.row !== null
+                ready !== null && !ready.updating && ready.row !== null
                   ? `Open this event's chain, ${ready.row.title}, in the Correlation view`
                   : undefined
               }
@@ -471,9 +481,9 @@ function ReadyBody({
         plot={plot}
         timeZoneMode={timeZoneMode}
         sizes={sizes}
-        label={`Lane plot of the entries around Event ${ready.eventId}: ${plot.lanes.length.toLocaleString()} sources shown`}
+        label={`Lane plot of the entries around ${ready.selectionLabel}: ${plot.lanes.length.toLocaleString()} sources shown`}
         markerName={markerName}
-        onActivate={onActivate}
+        onActivate={ready.updating ? undefined : onActivate}
         onEscape={onEscape}
       />
       {plot.nearby.length > 0 && <CorrelationLegend plot={plot} sizes={sizes} />}
