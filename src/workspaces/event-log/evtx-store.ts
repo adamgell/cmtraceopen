@@ -1,9 +1,11 @@
 import { create } from "zustand";
+import { remoteHostKey } from "../../lib/event-log-machine";
 import {
   assertParseResultShape,
   formatCoverageGap,
   mergeCoverageGaps,
   mergeStructuredCoverageGaps,
+  mergeTailCoverageDelivery,
   sourceCoverageMessages,
 } from "./evtx-coverage";
 import { compareEventTimes, type EvtxTimeZoneMode } from "./evtx-time";
@@ -27,7 +29,8 @@ import type {
 import { EVTX_TIME_WINDOW_MS } from "./types";
 import {
   clearEventLogChannel,
-  InvalidCommandResponseError,
+  isEventLogTailBatch,
+  isInvalidEventLogTailResponse,
   startEventLogTail,
   stopEventLogTail,
   type EvtxClearStatusResult,
@@ -38,7 +41,6 @@ export { selectVisibleRecords } from "./evtx-filter";
 import {
   DEFAULT_QUICK_FILTER,
   parseEventIdSelectors,
-  selectVisibleRecords,
   type EvtxBeforeLoadCriteria,
   type EvtxEventIdSelector,
   type EvtxGroupField,
@@ -52,29 +54,6 @@ import {
   type EvtxColumnConfig,
   type EvtxColumnId,
 } from "./evtx-columns";
-import {
-  beginLiveComparison,
-  cancelComparison,
-  channelStartGap,
-  comparedChannelsOfComparison,
-  comparisonProjection,
-  getComparisonState,
-  computePriorWindow,
-  isComparisonRequestId,
-  isTailAppended,
-  isUnplaced,
-  markTailAppended,
-  messageTextCriterionActive,
-  observeComparisonBatch,
-  observeComparisonComplete,
-  observeComparisonProgress,
-  publishComparisonUnavailable,
-  publishFilesComparison,
-  type ChannelRead,
-  type ComparisonBatch,
-  type ComparisonProjection,
-  type ComparisonVisibility,
-} from "./evtx-comparison";
 
 type ServerFilter = EventQueryFilterSubset & {
   eventIds?: EvtxEventIdSelector[];
@@ -284,18 +263,101 @@ function appendRecords(target: EvtxRecord[], incoming: readonly EvtxRecord[]): v
 }
 let preservedSelectedRecordKey: string | null = null;
 
-const tailSequences = new Map<string, {
-  received: Set<number>;
-  highest: number;
-  inheritedGaps: ReadonlySet<string>;
-}>();
-const tailSequenceSnapshots = new Map<string, Set<number>>();
-// Each restarted native watch begins at sequence zero. Keep its identity separate
-// from the UI group until Stop succeeds, including retries after a source change.
-const restoredWatchIds = new Map<string, string>();
+type TailReceipts = { received: Set<number>; nextSequence: number };
+const tailSequences = new Map<string, TailReceipts>();
+const tailWatches = new Map<string, { machine: string | null; generation: number }>();
 
 function tailSequenceKey(requestId: string, channel: string): string {
   return `${requestId}\u0000${channel}`;
+}
+
+function tailSequenceReceipts(key: string): TailReceipts {
+  let receipts = tailSequences.get(key);
+  if (!receipts) {
+    receipts = { received: new Set(), nextSequence: 0 };
+    tailSequences.set(key, receipts);
+  }
+  return receipts;
+}
+
+type LiveCoverageSource = Pick<EvtxCoverageGap, "source" | "remoteMachine">;
+
+export function normalizeRemoteEventLogMachine(machine: string): string | null {
+  const unprefixed = machine.trim().replace(/^[/\\]+/, "");
+  if (/[/\\\u0000-\u001f\u007f-\u009f]/.test(unprefixed)) return null;
+  return unprefixed.trim() || null;
+}
+
+function liveCoverageSource(machine: string | null | undefined, channel: string): LiveCoverageSource {
+  return machine ? { source: `${machine}/${channel}`, remoteMachine: machine } : { source: channel };
+}
+
+function liveQueryFailure(machine: string | null, channel: string, message: string): EvtxCoverageGap {
+  return { ...liveCoverageSource(machine, channel), kind: "record", reason: `not read (${message})` };
+}
+
+type TailCoverageOwner = {
+  source: LiveCoverageSource;
+  tailWatchGeneration?: number;
+};
+
+function tailCoverageOwner(requestId: string, channel: string): TailCoverageOwner {
+  const watch = tailWatches.get(requestId);
+  return {
+    source: liveCoverageSource(watch?.machine, channel),
+    tailWatchGeneration: watch?.generation,
+  };
+}
+
+function matchesLiveGapSource(
+  gap: EvtxCoverageGap,
+  remoteMachine: string | undefined,
+  ownerSource?: string,
+): boolean {
+  if (gap.remoteMachine !== undefined && gap.remoteMachine !== remoteMachine) return false;
+  if (gap.unreadChannel !== undefined &&
+      gap.source !== liveCoverageSource(remoteMachine, gap.unreadChannel).source) return false;
+  if (gap.source === ownerSource) return true;
+  if (gap.kind !== "accessDenied" && gap.kind !== "record") return false;
+  if (gap.unreadChannel !== undefined) return true;
+  if (remoteMachine !== undefined) return gap.source.startsWith(`${remoteMachine}/`);
+  // A bare local channel can fail before enumeration. A path needs local evidence.
+  return !/[\\/:]|\.evtx$/i.test(gap.source) || useEvtxStore.getState().channels.some(
+    (channel) => channel.sourceType === "live" && channel.name === gap.source,
+  );
+}
+
+function tagLiveCoverageGaps(
+  gaps: EvtxCoverageGap[],
+  owner: LiveCoverageSource,
+  tailWatchGeneration?: number,
+): EvtxCoverageGap[] {
+  if (owner.remoteMachine === undefined && tailWatchGeneration === undefined) return gaps;
+  return gaps.flatMap((gap): EvtxCoverageGap[] => {
+    if (!matchesLiveGapSource(gap, owner.remoteMachine, owner.source)) {
+      if (tailWatchGeneration !== undefined &&
+          (gap.kind === "accessDenied" || gap.unreadChannel !== undefined || gap.remoteMachine !== undefined)) {
+        return [];
+      }
+      return [gap];
+    }
+    if (gap.source === owner.source && tailWatchGeneration !== undefined && isTailDeliveryLoss(gap)) {
+      return [{ ...gap, ...owner, tailWatchGeneration }];
+    }
+    return owner.remoteMachine === undefined ? [gap] : [{ ...gap, remoteMachine: owner.remoteMachine }];
+  });
+}
+
+function matchesLiveCoverageSource(gap: LiveCoverageSource, owner: LiveCoverageSource): boolean {
+  return gap.source === owner.source && gap.remoteMachine === owner.remoteMachine;
+}
+
+function tailStopGap(outcome: TailStopOutcome, error: string): EvtxCoverageGap {
+  return { ...outcome.source, kind: "tailStop", reason: `live tail stop failed (${error})` };
+}
+
+function tailStopGapKey(gap: EvtxCoverageGap): string {
+  return JSON.stringify([gap.source, gap.remoteMachine, gap.kind, gap.reason]);
 }
 
 function aggregateTailMode(modes: EvtxLiveMode[]): EvtxLiveMode | null {
@@ -305,85 +367,314 @@ function aggregateTailMode(modes: EvtxLiveMode[]): EvtxLiveMode | null {
   return modes[0];
 }
 
-type TailStopOutcome = {
+type TailStopOutcome = TailCoverageOwner & {
   requestId: string;
   channel: string;
   attempt: number;
   status?: EvtxTailStatus;
+  received?: ReadonlySet<number>;
   error?: string;
 };
 
-// A stale cleanup failure stays visible until that exact request/channel stop succeeds. The key is
-// intentionally request-scoped so a retry cannot remove a current tail's unrelated gap.
-const staleTailStopFailures = new Map<string, string>();
-const tailStopGapOwners = new Map<string, Set<string>>();
+const appliedTailStops = new WeakSet<TailStopOutcome>();
+const retiringTailCoverage = new Map<string, TailCoverageOwner & {
+  channel: string;
+  received: Set<number>;
+  delivery: EvtxCoverageGap[];
+}>();
 
-function rememberTailStopGapOwner(gap: string, owner: string): void {
-  let owners = tailStopGapOwners.get(gap);
-  if (!owners) {
-    owners = new Set<string>();
-    tailStopGapOwners.set(gap, owners);
-  }
-  owners.add(owner);
-}
-
-function forgetTailStopGapOwner(gap: string, owner: string): boolean {
-  const owners = tailStopGapOwners.get(gap);
-  if (!owners?.delete(owner)) return false;
-  if (owners.size === 0) tailStopGapOwners.delete(gap);
-  return owners.size === 0;
-}
-
-// A retired native watch can still be stopping after a source change. Only
-// the most recent watch can publish warnings, but every Stop must settle
-// before that same machine and channel can be cleared.
-const tailMachines = new Map<string, string | null>();
-let latestTailId: string | null = null;
-
-function releaseRetiredWatch(requestId: string): void {
-  if (requestId !== latestTailId && !pendingTailStarts.has(requestId) && !pendingTailStops.has(requestId)) {
-    tailMachines.delete(requestId);
+function discardRetiringTailCoverage(channels: ReadonlySet<string>): void {
+  for (const [key, watch] of retiringTailCoverage) {
+    if (channels.has(watch.channel)) retiringTailCoverage.delete(key);
   }
 }
 
-function canUpdateStaleTailGap(requestId: string): boolean {
-  const state = useEvtxStore.getState();
-  return (
-    (state.sourceMode === "live" || (automaticLoad?.requestId === activeRequestId && state.isLoading)) &&
-    latestTailId === requestId &&
-    tailMachines.get(requestId) === clearMachineKey(state.remoteMachine) &&
-    (state.tailRequestId === null || state.tailRequestId === requestId) &&
-    (activeTailRequestId === null || activeTailRequestId === requestId)
+type TailSequenceRange = { first: number; last: number };
+
+function missingTailRange(owner: TailCoverageOwner, first: number, last: number): EvtxCoverageGap {
+  const sequence = first === last
+    ? { reason: `live tail batch ${first} was not received` }
+    : { reason: `live tail batches ${first}–${last} were not received`, tailLastSequence: last };
+  return {
+    ...owner.source,
+    kind: "tailReceiptMissing",
+    tailWatchGeneration: owner.tailWatchGeneration,
+    tailSequence: first,
+    ...sequence,
+  };
+}
+
+function matchesTailCoverageOwner(gap: EvtxCoverageGap, owner: TailCoverageOwner): boolean {
+  return matchesLiveCoverageSource(gap, owner.source) &&
+    gap.tailWatchGeneration === owner.tailWatchGeneration;
+}
+
+function isInferredTailGap(gap: EvtxCoverageGap, owner: TailCoverageOwner): boolean {
+  return gap.kind === "tailReceiptMissing" && matchesTailCoverageOwner(gap, owner);
+}
+
+function isTailDeliveryLoss(gap: EvtxCoverageGap): boolean {
+  return gap.kind === "tailReceiptMissing" || gap.kind === "tailDelivery";
+}
+
+function isRetainedTailCoverage(gap: EvtxCoverageGap): boolean {
+  return !isTailDeliveryLoss(gap) && gap.kind !== "tailStart" &&
+    gap.kind !== "tailStop" && gap.kind !== "tailPollingFallback";
+}
+
+// A refused reread permits retry while earlier rows and their evidence remain visible.
+function retainedTailChannels(state: Pick<EvtxState, "loadedChannels" | "records">): Set<string> {
+  const channels = new Set(state.loadedChannels);
+  for (const record of state.records) channels.add(record.channel);
+  return channels;
+}
+
+/** Retire the sequence space while keeping evidence for rows that are still loaded. */
+function carryLoadedTailCoverage(
+  state: Pick<EvtxState, "remoteMachine" | "loadedChannels" | "records" | "coverageDetails" | "tailCoverageGaps">,
+  channels = retainedTailChannels(state),
+): Pick<EvtxState, "coverageDetails" | "tailCoverageGaps"> {
+  const remoteMachine = state.remoteMachine;
+  const loadedSources = new Set(
+    [...channels].map((channel) => liveCoverageSource(remoteMachine, channel).source),
+  );
+  const retained = state.tailCoverageGaps.filter((gap) =>
+    channels.size > 0 && gap.remoteMachine === (remoteMachine ?? undefined) &&
+    matchesLiveGapSource(gap, gap.remoteMachine, loadedSources.has(gap.source) ? gap.source : undefined),
+  );
+  // A failed Stop still owns its warning until that specific watch recovers.
+  const pendingStops = new Set(tailStopGapOwners.values());
+  const warnings = state.tailCoverageGaps.filter((gap) =>
+    gap.kind === "tailStop" && pendingStops.has(tailStopGapKey(gap)) &&
+    clearMachineKey(gap.remoteMachine ?? null) === clearMachineKey(remoteMachine),
+  );
+  return {
+    coverageDetails: mergeStructuredCoverageGaps(state.coverageDetails, retained.filter(isTailDeliveryLoss)),
+    tailCoverageGaps: [...retained.filter(isRetainedTailCoverage), ...warnings],
+  };
+}
+
+function reportedTailRanges(
+  coverage: readonly EvtxCoverageGap[],
+  owner: TailCoverageOwner,
+): TailSequenceRange[] {
+  return coverage.flatMap((gap) =>
+    matchesTailCoverageOwner(gap, owner) && gap.kind === "tailDelivery" && gap.tailSequence !== undefined
+      ? [{ first: gap.tailSequence, last: gap.tailLastSequence ?? gap.tailSequence }]
+      : [],
   );
 }
 
-function updateStopWarning(key: string, gap?: string): string | undefined {
-  const previous = staleTailStopFailures.get(key);
-  if (previous === gap) return;
-  const removed = previous && forgetTailStopGapOwner(previous, key) ? previous : undefined;
-  if (gap === undefined) {
-    staleTailStopFailures.delete(key);
-  } else {
-    staleTailStopFailures.set(key, gap);
-    rememberTailStopGapOwner(gap, key);
+/** Subtract sorted receipt and native-report ranges without enumerating missing sequences. */
+function inferTailHoles(
+  owner: TailCoverageOwner,
+  first: number,
+  last: number,
+  accounted: readonly TailSequenceRange[],
+): EvtxCoverageGap[] {
+  const gaps: EvtxCoverageGap[] = [];
+  let cursor = first;
+  for (const range of accounted) {
+    if (range.last < cursor) continue;
+    if (range.first > last) break;
+    if (range.first > cursor) gaps.push(missingTailRange(owner, cursor, range.first - 1));
+    if (range.last >= last) return gaps;
+    cursor = range.last + 1;
   }
-  return removed;
+  if (cursor <= last) gaps.push(missingTailRange(owner, cursor, last));
+  return gaps;
 }
 
-function reportStaleTailStopOutcome(outcome: TailStopOutcome): void {
-  if (!isLatestTailStop(outcome)) return;
+function repairTailReceipt(
+  coverage: readonly EvtxCoverageGap[],
+  batchCoverage: readonly EvtxCoverageGap[],
+  owner: TailCoverageOwner,
+  previousNextSequence: number,
+  sequence: number,
+): EvtxCoverageGap[] {
+  const reported = reportedTailRanges(batchCoverage, owner);
+  if (reported.length === 0 && previousNextSequence === sequence) {
+    return mergeTailCoverageDelivery(coverage, batchCoverage);
+  }
+  const accounted = [...reported, { first: sequence, last: sequence }]
+    .sort((left, right) => left.first - right.first);
+  const retained = coverage.flatMap((gap) =>
+    isInferredTailGap(gap, owner) && gap.tailSequence !== undefined
+      ? inferTailHoles(owner, gap.tailSequence, gap.tailLastSequence ?? gap.tailSequence, accounted)
+      : [gap],
+  );
+  // Existing native reports can arrive before a later sequence opens an inferred interval.
+  // They affect only this newly inferred interval and are never discarded by a late receipt.
+  const newHole = previousNextSequence < sequence
+    ? inferTailHoles(owner, previousNextSequence, sequence - 1, [
+      ...reportedTailRanges(coverage, owner), ...accounted,
+    ].sort((left, right) => left.first - right.first))
+    : [];
+  return mergeTailCoverageDelivery(retained, [...newHole, ...batchCoverage]);
+}
+
+function mergeTailStopCoverage(
+  existing: EvtxCoverageGap[],
+  outcome: TailStopOutcome,
+): EvtxCoverageGap[] {
+  if (!outcome.status || appliedTailStops.has(outcome)) return existing;
+  appliedTailStops.add(outcome);
+  const { source, status, received, tailWatchGeneration } = outcome;
+  const reported = tagLiveCoverageGaps(status.coverageGaps, source, tailWatchGeneration);
+  const accounted = [
+    ...reportedTailRanges(existing, outcome),
+    ...reportedTailRanges(reported, outcome),
+    ...Array.from(received ?? [], (sequence) => ({ first: sequence, last: sequence })),
+  ].sort((left, right) => left.first - right.first);
+  const missing = inferTailHoles(outcome, 0, status.nextSequence - 1, accounted);
+  return mergeTailCoverageDelivery(
+    existing.filter((gap) => !isInferredTailGap(gap, outcome)),
+    [...reported, ...missing],
+  ).filter((gap) => gap.kind !== "tailPollingFallback" || !matchesLiveCoverageSource(gap, source));
+}
+
+// Each request and channel owns at most one warning. Multiple watches can
+// share the same visible warning until the last of them recovers.
+const tailStopGapOwners = new Map<string, string>();
+
+function reconcileTailStopFailures(
+  existing: EvtxCoverageGap[],
+  outcomes: readonly TailStopOutcome[],
+): EvtxCoverageGap[] {
+  const released = new Set<string>();
+  const failures: EvtxCoverageGap[] = [];
+  for (const outcome of outcomes) {
+    const owner = tailSequenceKey(outcome.requestId, outcome.channel);
+    const previous = tailStopGapOwners.get(owner);
+    if (previous !== undefined) released.add(previous);
+    if (outcome.error !== undefined) {
+      const gap = tailStopGap(outcome, outcome.error);
+      tailStopGapOwners.set(owner, tailStopGapKey(gap));
+      failures.push(gap);
+    } else {
+      tailStopGapOwners.delete(owner);
+    }
+  }
+  for (const key of tailStopGapOwners.values()) released.delete(key);
+  const retained = released.size === 0 ? existing : existing.filter(
+    (gap) => gap.kind !== "tailStop" || !released.has(tailStopGapKey(gap)),
+  );
+  return failures.length > 0 ? mergeStructuredCoverageGaps(retained, failures) : retained;
+}
+
+function canUpdateStaleTailGap(outcome: TailStopOutcome): boolean {
+  const state = useEvtxStore.getState();
+  return (
+    (state.sourceMode === "live" ||
+      (state.sourceMode === null && state.isLoading && automaticLoad?.requestId === activeRequestId)) &&
+    clearMachineKey(outcome.source.remoteMachine ?? null) === clearMachineKey(state.remoteMachine)
+  );
+}
+
+function retiredBatchGaps(payload: EvtxTailBatch, owner: TailCoverageOwner): EvtxCoverageGap[] | null {
+  const gaps = payload.coverageGaps.filter((gap) =>
+    matchesLiveGapSource(gap, owner.source.remoteMachine, owner.source.source),
+  );
+  if (payload.records.length === 0 && payload.coverageGaps.length > 0 && gaps.length === 0) return null;
+  const delivery = tagLiveCoverageGaps(gaps, owner.source, owner.tailWatchGeneration)
+    .filter((gap) => gap.kind !== "tailPollingFallback");
+  if (payload.records.length > 0) {
+    delivery.push({
+      ...owner.source,
+      kind: "tailDelivery",
+      tailWatchGeneration: owner.tailWatchGeneration,
+      tailSequence: payload.sequence,
+      tailExcludedRecords: payload.records.length,
+      reason: `live tail batch ${payload.sequence} arrived after retirement (${payload.records.length} records excluded)`,
+    });
+  }
+  return delivery;
+}
+
+function receiveRetiredTailBatch(payload: EvtxTailBatch, key: string): void {
+  const watch = retiringTailCoverage.get(key);
+  if (watch) {
+    if (watch.received.has(payload.sequence)) return;
+    const delivery = retiredBatchGaps(payload, watch);
+    if (!delivery) return;
+    watch.received.add(payload.sequence);
+    watch.delivery = mergeTailCoverageDelivery(watch.delivery, delivery);
+    return;
+  }
+
+  // Stop can reach JavaScript before the final flush. Only the watch's unfilled
+  // intervals below nextSequence permit late delivery. Each receipt consumes its slot.
+  const state = useEvtxStore.getState();
+  const source = liveCoverageSource(state.remoteMachine, payload.channel);
+  const missing = (gap: EvtxCoverageGap) =>
+    gap.kind === "tailReceiptMissing" && matchesLiveCoverageSource(gap, source) &&
+    gap.tailWatchGeneration !== undefined && payload.requestId === tailWatchId(gap.tailWatchGeneration) &&
+    gap.tailSequence !== undefined && gap.tailSequence <= payload.sequence &&
+    payload.sequence <= (gap.tailLastSequence ?? gap.tailSequence);
+  const archived = state.coverageDetails.find(missing);
+  const hole = archived ?? state.tailCoverageGaps.find(missing);
+  if (!hole) return;
+  const owner = { source, tailWatchGeneration: hole.tailWatchGeneration };
+  const delivery = retiredBatchGaps(payload, owner);
+  if (!delivery) return;
+  const next = payload.sequence + 1;
+  if (archived) {
+    useEvtxStore.setState({
+      coverageDetails: repairTailReceipt(
+        state.coverageDetails, delivery.filter(isTailDeliveryLoss), owner, next, payload.sequence,
+      ),
+      tailCoverageGaps: mergeTailCoverageDelivery(state.tailCoverageGaps, delivery.filter(isRetainedTailCoverage)),
+    });
+  } else {
+    useEvtxStore.setState({
+      tailCoverageGaps: repairTailReceipt(state.tailCoverageGaps, delivery, owner, next, payload.sequence),
+    });
+  }
+}
+
+function archiveRetiredTailStop(outcome: TailStopOutcome, key: string): void {
+  const watch = retiringTailCoverage.get(key);
+  if (!watch || !outcome.status) return;
+  retiringTailCoverage.delete(key);
+  if (outcome.status.active || appliedTailStops.has(outcome)) return;
+
+  useEvtxStore.setState((state) => {
+    const source = liveCoverageSource(state.remoteMachine, outcome.channel);
+    const retained = state.loadedChannels.has(outcome.channel) ||
+      state.records.some((record) => record.channel === outcome.channel);
+    if (!retained || !matchesLiveCoverageSource(outcome.source, source)) {
+      return state;
+    }
+    const terminal = mergeTailStopCoverage(watch.delivery, outcome)
+      .filter((gap) => matchesLiveGapSource(gap, source.remoteMachine, source.source));
+    return {
+      // Only replace inferred holes carried from this watch. A previous watch
+      // can have an independent loss with the same channel and sequence.
+      coverageDetails: mergeStructuredCoverageGaps(
+        state.coverageDetails.filter((gap) => !isInferredTailGap(gap, outcome)),
+        terminal.filter(isTailDeliveryLoss),
+      ),
+      tailCoverageGaps: mergeTailCoverageDelivery(
+        state.tailCoverageGaps.filter((gap) => !(isTailDeliveryLoss(gap) && matchesTailCoverageOwner(gap, outcome))),
+        terminal.filter(isRetainedTailCoverage),
+      ),
+    };
+  });
+}
+
+function reportStaleTailStopOutcome(reply: TailStopOutcome): void {
+  if (!isLatestTailStop(reply)) return;
+  const outcome = consumeTailStop(reply);
   const key = tailSequenceKey(outcome.requestId, outcome.channel);
-  const visible = canUpdateStaleTailGap(outcome.requestId);
-  const gap = visible && outcome.error !== undefined
-    ? `${outcome.channel}: live tail stop failed (${outcome.error})`
-    : undefined;
-  const removed = updateStopWarning(key, gap);
-  if (!visible || (!removed && !gap)) return;
+  if (outcome.status) {
+    tailStopOperations.delete(key);
+    archiveRetiredTailStop(outcome, key);
+    pruneTailWatch(outcome.requestId);
+    if (!tailStopGapOwners.has(key)) return;
+  }
+  if (!canUpdateStaleTailGap(outcome)) return;
   useEvtxStore.setState((state) => ({
-    tailCoverageGaps: mergeCoverageGaps(
-      state.tailCoverageGaps.filter((current) => current !== removed),
-      gap ? [gap] : []
-    ),
+    tailCoverageGaps: reconcileTailStopFailures(state.tailCoverageGaps, [outcome]),
   }));
 }
 
@@ -396,7 +687,9 @@ function observeStaleTailStop(requestId: string, channel: string): void {
 // view prevents stale cleanup from contaminating a newer session while ensuring it is not lost.
 const pendingTailStops = new Map<string, Set<string>>();
 const tailStopLatestAttempts = new Map<string, number>();
-const tailStopInFlight = new Map<string, Promise<TailStopOutcome>>();
+// An active owner's Stop can settle before its siblings. Keep that promise
+// available until the collective Stop, Clear, or a newer load consumes it.
+const tailStopOperations = new Map<string, Promise<TailStopOutcome>>();
 let tailStopGeneration = 0;
 
 function rememberTailStop(requestId: string, channel: string): void {
@@ -412,53 +705,71 @@ function forgetTailStop(requestId: string, channel: string): void {
   const channels = pendingTailStops.get(requestId);
   channels?.delete(channel);
   if (channels?.size === 0) pendingTailStops.delete(requestId);
-  releaseRetiredWatch(requestId);
 }
 
 function stopTailRequest(requestId: string, channel: string): Promise<TailStopOutcome> {
-  rememberTailStop(requestId, channel);
   const key = tailSequenceKey(requestId, channel);
-  const existing = tailStopInFlight.get(key);
+  const existing = tailStopOperations.get(key);
   if (existing) return existing;
 
-  const nativeId = restoredWatchIds.get(key) ?? requestId;
+  rememberTailStop(requestId, channel);
   const attempt = ++tailStopGeneration;
   tailStopLatestAttempts.set(key, attempt);
+  const owner = tailCoverageOwner(requestId, channel);
   const operation = Promise.resolve()
-    .then(() => stopEventLogTail(nativeId, channel))
+    .then(() => stopEventLogTail(requestId, channel, owner.source.source))
     .then(
-      (status) => {
-        if (tailStopLatestAttempts.get(key) === attempt) {
-          tailStopInFlight.delete(key);
-          forgetTailStop(requestId, channel);
-          restoredWatchIds.delete(key);
-          if (activeTailRequestId === requestId) activeTailChannels.delete(channel);
-          tailSequences.delete(key);
-          tailSequenceSnapshots.delete(key);
-        }
-        return { requestId, channel, attempt, status };
-      },
+      (status) => ({ requestId, channel, attempt, ...owner, status }),
       (error: unknown) => {
         if (tailStopLatestAttempts.get(key) === attempt) {
-          tailStopInFlight.delete(key);
+          tailStopOperations.delete(key);
           rememberTailStop(requestId, channel);
         }
         return {
           requestId,
           channel,
           attempt,
+          ...owner,
           error: (error instanceof Error ? error.message : String(error)) || "no error details",
         };
       }
     );
-  tailStopInFlight.set(key, operation);
+  tailStopOperations.set(key, operation);
   return operation;
+}
+
+// A sibling can still be stopping when this reply arrives. Check the final
+// receipt set at consumption, before releasing ownership or authorizing Clear.
+function consumeTailStop(outcome: TailStopOutcome): TailStopOutcome {
+  const { requestId, channel, status } = outcome;
+  if (!status || !isLatestTailStop(outcome)) return outcome;
+  const key = tailSequenceKey(requestId, channel);
+  const live = tailSequences.get(key);
+  const retired = retiringTailCoverage.get(key);
+  const received = live?.received ?? retired?.received ?? outcome.received;
+  let nextSequence = live?.nextSequence ?? 0;
+  if (retired) {
+    for (const sequence of retired.received) nextSequence = Math.max(nextSequence, sequence + 1);
+  }
+  if (status.nextSequence < nextSequence) {
+    tailStopOperations.delete(key);
+    delete outcome.status;
+    outcome.error = `Stop reported next sequence ${status.nextSequence} after batch ${nextSequence - 1}`;
+    return outcome;
+  }
+  outcome.received = received;
+  forgetTailStop(requestId, channel);
+  if (activeTailOwners.get(channel) !== requestId) tailSequences.delete(key);
+  pruneTailWatch(requestId);
+  return outcome;
 }
 
 function isLatestTailStop(outcome: TailStopOutcome): boolean {
   return tailStopLatestAttempts.get(tailSequenceKey(outcome.requestId, outcome.channel)) === outcome.attempt;
 }
 
+// Native streams can outlive a webview reload and deliver to its replacement.
+const requestNamespace = crypto.randomUUID();
 let requestGeneration = 0;
 let activeRequestId = "initial";
 let waitingForClearRequestId: string | null = null;
@@ -472,45 +783,35 @@ function discardQueuedRefresh(): void {
   sourceOpenErrorGeneration = null;
 }
 
-/**
- * When each loaded channel's current-period read was issued (taken immediately before its query is
- * invoked) and when it replied (taken as the invoke resolves). The service evaluates the window
- * after the invoke, at a time this side does not observe, so the reply bounds it from above and the
- * issue time from below. A stamp is written only when a current request merges the channel's
- * result, so a superseded load, which is never merged, cannot rewrite it, and comparison reads,
- * which never reach a merge, leave it alone.
- */
-type LoadedChannelRead = ChannelRead & { filter: ServerFilter; limited: boolean };
-const channelReadEpochs = new Map<string, LoadedChannelRead>();
-
-function beginChannelRead(): () => ChannelRead {
-  const issuedEpoch = Date.now();
-  const started = performance.now();
-  return () => ({
-    issuedEpoch,
-    // A clock correction must not hide time spent evaluating the live query.
-    repliedEpoch: Math.max(Date.now(), issuedEpoch + Math.ceil(performance.now() - started)),
-  });
-}
-
 let tailGeneration = 0;
 let activeTailRequestId: string | null = null;
 let activeTailSourceRequestId: string | null = null;
-let activeTailChannels = new Set<string>();
+const activeTailOwners = new Map<string, string>();
 const activeTailModes = new Map<string, EvtxLiveMode>();
 const pendingTailStarts = new Map<string, Set<string>>();
-// A callback resumes Stop after startup publishes its channels. Null means Stop is in flight.
-const pendingTailStopsByRequest = new Map<string, (() => void) | null>();
+const pendingTailStopsByRequest = new Set<string>();
 
-function finishTailStart(requestId: string): void {
-  pendingTailStarts.delete(requestId);
-  releaseRetiredWatch(requestId);
-  pendingTailStopsByRequest.get(requestId)?.();
+function tailWatchId(generation: number): string {
+  return `event-log-tail-${requestNamespace}-${generation}`;
 }
 
-function captureTailSequenceSnapshot(requestId: string, channel: string): void {
-  const key = tailSequenceKey(requestId, channel);
-  tailSequenceSnapshots.set(key, new Set(tailSequences.get(key)?.received ?? []));
+function allocateTailWatch(machine: string | null): string {
+  const generation = ++tailGeneration;
+  const requestId = tailWatchId(generation);
+  tailWatches.set(requestId, { machine, generation });
+  return requestId;
+}
+
+function pruneTailWatch(requestId: string): void {
+  if (![...activeTailOwners.values()].includes(requestId) && !pendingTailStarts.has(requestId) && !pendingTailStops.has(requestId)) {
+    tailWatches.delete(requestId);
+  }
+}
+
+function resolveTailStart(requestId: string, channel: string): void {
+  const channels = pendingTailStarts.get(requestId);
+  channels?.delete(channel);
+  if (channels?.size === 0) pendingTailStarts.delete(requestId);
 }
 
 function isCurrentTailStart(requestId: string, sourceRequestId: string): boolean {
@@ -521,50 +822,59 @@ function isCurrentTailStart(requestId: string, sourceRequestId: string): boolean
   );
 }
 
-/**
- * Stops a backend tail whose start completed after its request was superseded. This deliberately
- * does not touch Zustand state: only the current start owns the visible tail identity.
- */
-function cleanupStaleTailStart(
-  requestId: string,
-  sourceRequestId: string,
-  channels: Iterable<string>
-): void {
-  if (isCurrentTailStart(requestId, sourceRequestId)) return;
-  for (const channel of channels) {
-    captureTailSequenceSnapshot(requestId, channel);
-    observeStaleTailStop(requestId, channel);
+function retireLoadedTailWatches(state: EvtxState, retained: ReadonlySet<string>): void {
+  for (const [channel, owner] of activeTailOwners) {
+    if (!retained.has(channel)) continue;
+    const key = tailSequenceKey(owner, channel);
+    const watch = tailCoverageOwner(owner, channel);
+    const delivery = state.tailCoverageGaps.filter(
+      (gap) => isTailDeliveryLoss(gap) && matchesTailCoverageOwner(gap, watch),
+    );
+    retiringTailCoverage.set(key, {
+      ...watch,
+      channel,
+      // Stop and a retiring batch must see the same set until Stop settles.
+      received: tailSequences.get(key)?.received ?? new Set(),
+      delivery,
+    });
   }
 }
 
+function cleanupFailedTailStart(requestId: string, channel: string, error: unknown): void {
+  if (!isInvalidEventLogTailResponse(error)) {
+    retiringTailCoverage.delete(tailSequenceKey(requestId, channel));
+    return;
+  }
+  // A batch can arrive before Start replies. Keep its receipts until cleanup Stop
+  // confirms the final counter. A superseded watch already has its own snapshot.
+  if (activeTailOwners.get(channel) === requestId) {
+    retireLoadedTailWatches(useEvtxStore.getState(), new Set([channel]));
+  }
+  observeStaleTailStop(requestId, channel);
+}
+
 /** Detaches an existing start before assigning a newer tail request. */
-function supersedeActiveTailStart(): void {
-  const staleRequestId = activeTailRequestId;
-  const staleChannels = new Set(activeTailChannels);
+function supersedeActiveTailStart(state: EvtxState): void {
+  const staleWatches = [...activeTailOwners];
+  if (staleWatches.length > 0) retireLoadedTailWatches(state, retainedTailChannels(state));
   activeTailRequestId = null;
   activeTailSourceRequestId = null;
-  activeTailChannels = new Set<string>();
+  activeTailOwners.clear();
   activeTailModes.clear();
-  if (!staleRequestId) return;
 
-  for (const channel of staleChannels) {
-    // A start still pending must be stopped after it resolves; stopping before it resolves can
-    // race the backend registration and leave the newly-created worker orphaned.
-    if (pendingTailStarts.get(staleRequestId)?.has(channel)) continue;
-    captureTailSequenceSnapshot(staleRequestId, channel);
-    observeStaleTailStop(staleRequestId, channel);
+  for (const [channel, owner] of staleWatches) {
+    // Let a pending Start clean up after its native registration settles.
+    if (pendingTailStarts.get(owner)?.has(channel)) continue;
+    observeStaleTailStop(owner, channel);
+    pruneTailWatch(owner);
   }
 }
 
 function retryPendingTailStops(): void {
   for (const [requestId, channels] of pendingTailStops) {
-    if (
-      activeTailRequestId === requestId &&
-      activeTailSourceRequestId === activeRequestId
-    ) {
-      continue;
+    for (const channel of channels) {
+      if (activeTailOwners.get(channel) !== requestId) observeStaleTailStop(requestId, channel);
     }
-    for (const channel of channels) observeStaleTailStop(requestId, channel);
   }
 }
 
@@ -573,47 +883,39 @@ function beginRequest(
   onSourceOpen?: (generation: number) => void,
 ): string | null {
   const generation = useEvtxStore.getState().loadGeneration;
-  const staleTailRequestId = activeTailRequestId;
-  const staleTailChannels = new Set(activeTailChannels);
+  const state = useEvtxStore.getState();
+  const retained = kind === "liveQuery" ? retainedTailChannels(state) : null;
+  const carried = retained ? carryLoadedTailCoverage(state, retained) : { tailCoverageGaps: [] };
+  if (retained) {
+    for (const [key, watch] of retiringTailCoverage) {
+      if (!retained.has(watch.channel)) retiringTailCoverage.delete(key);
+    }
+    retireLoadedTailWatches(state, retained);
+  } else {
+    retiringTailCoverage.clear();
+  }
   const cleanupRequests = new Map<string, Set<string>>();
   for (const [requestId, channels] of pendingTailStops) {
     cleanupRequests.set(requestId, new Set(channels));
   }
-  if (staleTailRequestId) {
-    let channels = cleanupRequests.get(staleTailRequestId);
-    if (!channels) {
-      channels = new Set<string>();
-      cleanupRequests.set(staleTailRequestId, channels);
-    }
-    for (const channel of staleTailChannels) {
-      captureTailSequenceSnapshot(staleTailRequestId, channel);
-      // A start still pending must be stopped after it resolves; stopping before it resolves can
-      // race the backend registration and leave the newly-created worker orphaned.
-      if (pendingTailStarts.get(staleTailRequestId)?.has(channel)) continue;
-      channels.add(channel);
-    }
+  for (const [channel, owner] of activeTailOwners) {
+    if (pendingTailStarts.get(owner)?.has(channel)) continue;
+    const channels = cleanupRequests.get(owner) ?? new Set<string>();
+    channels.add(channel);
+    cleanupRequests.set(owner, channels);
   }
   activeTailRequestId = null;
   activeTailSourceRequestId = null;
-  activeTailChannels = new Set<string>();
+  activeTailOwners.clear();
   activeTailModes.clear();
-  const requestId = `event-log-${++requestGeneration}`;
+  const requestId = `event-log-${requestNamespace}-${++requestGeneration}`;
   activeRequestId = requestId;
   waitingForClearRequestId = null;
   activeLiveQueryRequestId = null;
   liveQueryStop = null;
-  // A new request supersedes every stale tail cleanup represented above. Remove its old failure
-  // records before clearing the gap-owner index, otherwise a later stop completion can retain
-  // request-scoped state that no longer has a visible owner.
-  for (const requestId of cleanupRequests.keys()) {
-    const prefix = `${requestId}\u0000`;
-    for (const failureKey of staleTailStopFailures.keys()) {
-      if (failureKey.startsWith(prefix)) staleTailStopFailures.delete(failureKey);
-    }
-  }
   // Drop the visible tail identity before any asynchronous stale-stop completion can observe it.
   // Some load paths (notably channel enumeration) do not otherwise rewrite these fields.
-  tailStopGapOwners.clear();
+  if (!retained) tailStopGapOwners.clear();
   cancelAllPendingStreams();
   tailSequences.clear();
   // Register pending Stops before subscribers see the detached watch.
@@ -625,7 +927,7 @@ function beginRequest(
     ...(kind !== "liveQuery" ? { deferredClearError: null } : {}),
     tailRequestId: null,
     tailChannels: new Set<string>(),
-    tailCoverageGaps: [],
+    ...carried,
   });
   // A reset subscriber can start another request or advance only the source generation.
   if (!isCurrentRequest(requestId)) return null;
@@ -670,54 +972,48 @@ function automaticLoadScope(): string {
   ].join("\u0000");
 }
 
+type StreamTerminal = {
+  channel: string;
+  requestId: string;
+  sequenceCount: number;
+  totalRecords: number;
+};
+
+type EventQueryResult = EvtxParseResult & { undeliveredTerminals?: StreamTerminal[] };
+
 async function invokeEventQuery(
   requestId: string,
   remoteMachine: string | null,
   channel: string,
   maxEvents: number | null,
-  filter: ServerFilter
-): Promise<{ result: EvtxParseResult; read: LoadedChannelRead | null }> {
+  filter: EventQueryFilterSubset
+): Promise<EvtxParseResult> {
   // A worker freed after Stop must not open a fresh native query. A failed
   // Stop leaves the queue runnable. Recheck ownership after awaiting IPC.
   const stop = isCurrentRequest(requestId) ? liveQueryStop : null;
   if ((stop && await stop) || !isCurrentRequest(requestId)) {
     acknowledgeStreamedRecords(channel, requestId);
     return {
-      read: null,
-      result: {
-        records: [], channels: [], totalRecords: 0, parseErrors: 0, errorMessages: [],
-        coverageGaps: [{
-          source: remoteMachine ? `${remoteMachine}/${channel}` : channel,
-          kind: "cancelled",
-          reason: "operator stopped the load before this channel was read",
-        }],
-      },
+      records: [], channels: [], totalRecords: 0, parseErrors: 0, errorMessages: [],
+      coverageGaps: [{
+        source: remoteMachine ? `${remoteMachine}/${channel}` : channel,
+        kind: "cancelled",
+        reason: "operator stopped the load before this channel was read",
+      }],
     };
   }
-  const finishRead = beginChannelRead();
-  const result = await invokeChannelQuery(requestId, remoteMachine, channel, maxEvents, filter);
-  const limited = maxEvents !== null && (maxEvents === 0 || result.totalRecords >= maxEvents);
-  return { result, read: { ...finishRead(), filter, limited } };
-}
-
-function invokeChannelQuery(
-  requestId: string,
-  remoteMachine: string | null,
-  channel: string,
-  maxEvents: number | null,
-  filter: EventQueryFilterSubset,
-  projection?: ComparisonProjection
-): Promise<EvtxParseResult> {
-  const args = {
-    channels: [channel],
-    maxEvents,
-    filter,
-    requestId,
-    ...(projection === undefined ? {} : { comparisonProjection: projection }),
-  };
-  return remoteMachine
-    ? invoke<EvtxParseResult>("evtx_query_remote_channels", { ...args, machine: remoteMachine })
-    : invoke<EvtxParseResult>("evtx_query_channels", args);
+  const args = { channels: [channel], maxEvents, filter, requestId };
+  const result = await (remoteMachine
+    ? invoke<EventQueryResult>("evtx_query_remote_channels", { ...args, machine: remoteMachine })
+    : invoke<EventQueryResult>("evtx_query_channels", args));
+  // A failed terminal notification travels with its reply. Ordinary replies still
+  // wait for the event, since batches can arrive after the invoke resolves.
+  for (const terminal of result.undeliveredTerminals ?? []) {
+    if (terminal.channel === channel && terminal.requestId === requestId) {
+      observeStreamTerminal(terminal);
+    }
+  }
+  return result;
 }
 function mergeRecordsPreservingSelection(
   existing: EvtxRecord[],
@@ -904,7 +1200,7 @@ loadGeneration: number;
   tailChannels: Set<string>;
   clearingMachines: Map<string | null, Promise<void>>;
   deferredClearError: { channel: string; message: string } | null;
-  tailCoverageGaps: string[];
+  tailCoverageGaps: EvtxCoverageGap[];
   beginSourceOpen: () => EventLogSourceOpenOperation;
   parseFiles: (paths: string[]) => Promise<void>;
   parseManifest: (manifest: EventLogSourceManifest) => Promise<void>;
@@ -982,6 +1278,17 @@ function coverageBelongsToChannel(
   return hasStructuredEvtxBasename(value, channel);
 }
 
+function coverageDetailBelongsToChannel(
+  detail: EvtxCoverageGap,
+  channel: string,
+  remoteMachine: string | null,
+): boolean {
+  if (remoteMachine !== null || detail.remoteMachine !== undefined || isTailDeliveryLoss(detail)) {
+    return matchesLiveCoverageSource(detail, liveCoverageSource(remoteMachine, channel));
+  }
+  return coverageBelongsToChannel(detail.source, channel, null);
+}
+
 function applyParseResult(
   result: EvtxParseResult,
   sourceMode: EvtxSourceMode,
@@ -1016,32 +1323,8 @@ function applyParseResult(
   };
 }
 
-function missingTailRange(channel: string, first: number, last: number): string {
-  return first === last
-    ? `${channel}: live tail batch ${first} was not received`
-    : `${channel}: live tail batches ${first} through ${last} were not received`;
-}
-
-function missingTailBatches(status: EvtxTailStatus, received: ReadonlySet<number>): string[] {
-  // The native high-water mark is a u64. Walk only delivered batches, including
-  // when the last batch arrives before an earlier one or a large range is lost.
-  const sequences = Array.from(received)
-    .filter((sequence) => sequence >= 0 && sequence < status.nextSequence)
-    .sort((a, b) => a - b);
-  sequences.push(status.nextSequence);
-  const gaps: string[] = [];
-  let next = 0;
-  for (const sequence of sequences) {
-    if (sequence > next) {
-      gaps.push(missingTailRange(status.channel, next, sequence - 1));
-    }
-    next = sequence + 1;
-  }
-  return gaps;
-}
-
 function clearMachineKey(machine: string | null): string | null {
-  return machine?.toLowerCase() ?? null;
+  return machine === null ? null : remoteHostKey(machine).toLowerCase();
 }
 
 export function isEventLogSourceClearing(state: EvtxState): boolean {
@@ -1344,10 +1627,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         });
         let updatedChannels = channels;
         let loadError: string | null = null;
-        const emptyRemoteGaps =
-          remoteMachine && channels.length === 0
-            ? [`${remoteMachine}: remote source is empty (no channels available)`]
-            : [];
+        const emptyRemoteGaps: EvtxCoverageGap[] = remoteMachine && channels.length === 0
+          ? [{ source: remoteMachine, remoteMachine, kind: "empty", reason: "remote source is empty (no channels available)" }]
+          : [];
 
         // Show channels immediately, then load events in parallel
         const selectedNames = new Set(availableCore);
@@ -1361,9 +1643,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           sourceManifest: null,
           isLoading: true,
           loadError: null,
-          coverageGaps: emptyRemoteGaps,
+          coverageGaps: emptyRemoteGaps.map(formatCoverageGap),
           loadStartTime: startTime,
-          coverageDetails: [],
+          coverageDetails: emptyRemoteGaps,
           archiveMembers: [],
           loadElapsedMs: null,
           selectedChannels: selectedNames,
@@ -1375,11 +1657,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         activeLiveQueryRequestId = requestId;
         // Live query records arrive through the batch event. This path invokes the backend directly
         // rather than through queryChannels, so it must drain the same stream before merging.
-        const mergeResult = (
-          ch: string,
-          reconciliation: StreamReconciliation,
-          read: LoadedChannelRead | null
-        ) => {
+        const mergeResult = (ch: string, reconciliation: StreamReconciliation) => {
           if (!isCurrentRequest(requestId)) return;
           const state = get();
           const { checked, result, records, gaps } = reconciliation;
@@ -1402,12 +1680,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             reconciliation.missingSequences.length > 0 || reconciliation.recordShortfall,
             checked.coverageGaps.some((gap) => gap.kind === "cancelled")
           );
-          if (channelHasUsableData && read !== null) {
-            newLoaded.add(ch);
-            channelReadEpochs.set(ch, read);
-          } else {
-            newLoaded.delete(ch);
-          }
+          if (channelHasUsableData) newLoaded.add(ch);
+          else newLoaded.delete(ch);
 
           set({
             ...merged,
@@ -1435,7 +1709,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             const context = remoteMachine ? `${remoteMachine}/${ch}` : ch;
             resetStreamedRecords([ch], requestId);
             try {
-              const { result, read } = await invokeEventQuery(
+              const result = await invokeEventQuery(
                 requestId,
                 remoteMachine,
                 ch,
@@ -1454,11 +1728,11 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
                 ch,
                 requestId,
                 result,
-                context,
+                liveCoverageSource(remoteMachine, ch),
                 AUTO_LOAD_MAX_EVENTS
               );
               if (!isCurrentRequest(requestId)) return;
-              mergeResult(ch, reconciliation, read);
+              mergeResult(ch, reconciliation);
               acknowledgeStreamedRecords(ch, requestId);
             } catch (e) {
               if (!isCurrentRequest(requestId)) return;
@@ -1470,10 +1744,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
               if (!loadError) loadError = `${context}: ${msg}`;
               drainStreamedRecords(ch, requestId);
               acknowledgeStreamedRecords(ch, requestId);
+              const gap = liveQueryFailure(remoteMachine, ch, msg);
               set((s) => ({
-                coverageGaps: mergeCoverageGaps(s.coverageGaps, [
-                  `${context}: not read (${msg})`,
-                ]),
+                coverageGaps: mergeCoverageGaps(s.coverageGaps, [formatCoverageGap(gap)]),
+                coverageDetails: mergeStructuredCoverageGaps(s.coverageDetails, [gap]),
               }));
             }
           }
@@ -1504,23 +1778,27 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         if (!isCurrentRequest(requestId)) return;
         if (activeLiveQueryRequestId !== requestId && get().loadGeneration !== generation) return;
         activeLiveQueryRequestId = null;
-        const message = error instanceof Error ? error.message : String(error);
-        const remoteMachine = get().remoteMachine;
-        const remoteGap = remoteMachine
-          ? message.startsWith(`${remoteMachine}:`)
-            ? message
-            : message.includes("access denied") || message.includes("credentials rejected")
-              ? `${remoteMachine}: remote source access denied (${message})`
-              : message.includes("unavailable")
-                ? `${remoteMachine}: remote source unavailable (${message})`
-                : `${remoteMachine}: remote source query failed (${message})`
-          : null;
+        let kind: EvtxCoverageGap["kind"] = "record";
+        let message: string;
+        if (
+          remoteMachine &&
+          typeof error === "object" && error !== null &&
+          "kind" in error && (error.kind === "accessDenied" || error.kind === "record") &&
+          "reason" in error && typeof error.reason === "string"
+        ) {
+          kind = error.kind;
+          message = error.reason;
+        } else {
+          message = error instanceof Error ? error.message : String(error);
+        }
+        const remoteGaps: EvtxCoverageGap[] = remoteMachine
+          ? [{ source: remoteMachine, remoteMachine, kind, reason: message }]
+          : [];
         set((state) => ({
           isLoading: false,
           loadError: state.loadError ?? message,
-          coverageGaps: remoteGap
-            ? mergeCoverageGaps(state.coverageGaps, [remoteGap])
-            : state.coverageGaps,
+          coverageGaps: mergeCoverageGaps(state.coverageGaps, remoteGaps.map(formatCoverageGap)),
+          coverageDetails: mergeStructuredCoverageGaps(state.coverageDetails, remoteGaps),
         }));
       }
     })();
@@ -1576,8 +1854,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadError: null,
     });
     if (get().loadGeneration !== generation || !isCurrentRequest(requestId)) return;
-    const normalized = machine.trim().replace(/^[/\\]+/, "").trim();
-    if (!normalized || /[/\\\u0000-\u001f\u007f]/.test(normalized)) {
+    const normalized = normalizeRemoteEventLogMachine(machine);
+    if (normalized === null) {
       set({
         isLoading: false,
         loadError: "Enter a valid remote computer name.",
@@ -1621,13 +1899,16 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       tailMode: null,
       tailRequestId: null,
       tailChannels: new Set<string>(),
-      tailCoverageGaps: [],
     });
     if (pendingClear) {
       await pendingClear;
       if (waitingForClearRequestId === requestId) waitingForClearRequestId = null;
       if (!isCurrentRequest(requestId)) return;
     }
+    // Streamed rows may appear before this query commits. Keep the previous
+    // watch's delivery history for channels that already have retained rows.
+    const channelsWithPriorRows = new Set<string>();
+    for (const { channel } of get().records) channelsWithPriorRows.add(channel);
     const filterSnapshot = snapshotFilterInputs(
       get().timeWindow,
       get().filterEventIds,
@@ -1651,7 +1932,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       MAX_CONCURRENT_CHANNEL_QUERIES,
       async (ch) => {
         try {
-          const { result, read } = await invokeEventQuery(
+          const result = await invokeEventQuery(
             requestId,
             remoteMachine,
             ch,
@@ -1663,14 +1944,14 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             )
           );
           observeStreamReply(ch, requestId, { kind: "success" });
-          return { channel: ch, result, error: null as string | null, read };
+          return { channel: ch, result, error: null as string | null };
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e);
           observeStreamReply(ch, requestId, { kind: "error", message });
           const context = remoteMachine ? `${remoteMachine}/${ch}` : ch;
           console.warn(`[evtx] Failed to query ${context}: ${message}`);
           if (!loadError) loadError = `${context}: ${message}`;
-          return { channel: ch, result: null, error: message, read: null };
+          return { channel: ch, result: null, error: message };
         }
       }
     );
@@ -1679,24 +1960,24 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const eventCounts = new Map<string, number>();
     const processedChannels = new Set<string>();
     const channelUsability = new Map<string, boolean>();
-    const channelReads = new Map<string, LoadedChannelRead>();
     const reportedGaps: string[] = [];
     const reportedDetails: EvtxCoverageGap[] = [];
-    for (const { channel, result, error, read } of results) {
+    for (const { channel, result, error } of results) {
       if (!isCurrentRequest(requestId)) return;
-      const context = remoteMachine ? `${remoteMachine}/${channel}` : channel;
       try {
         if (!result) {
           await waitForStreamReconciliation(channel, requestId);
           if (!isCurrentRequest(requestId)) return;
           appendRecords(recordsToMerge, drainStreamedRecords(channel, requestId).records);
           acknowledgeStreamedRecords(channel, requestId);
-          reportedGaps.push(`${context}: not read (${error ?? "unknown error"})`);
+          const gap = liveQueryFailure(remoteMachine, channel, error ?? "unknown error");
+          reportedGaps.push(formatCoverageGap(gap));
+          reportedDetails.push(gap);
           continue;
         }
         await waitForStreamReconciliation(channel, requestId);
         if (!isCurrentRequest(requestId)) return;
-        const reconciliation = reconcileStreamedResult(channel, requestId, result, context);
+        const reconciliation = reconcileStreamedResult(channel, requestId, result, liveCoverageSource(remoteMachine, channel));
         if (!isCurrentRequest(requestId)) return;
         const { checked, records } = reconciliation;
         appendRecords(recordsToMerge, records);
@@ -1715,7 +1996,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           checked.coverageGaps.some((gap) => gap.kind === "cancelled")
         );
         channelUsability.set(channel, channelHasUsableData);
-        if (channelHasUsableData && read !== null) channelReads.set(channel, read);
         acknowledgeStreamedRecords(channel, requestId);
       } catch (processingError) {
         if (!isCurrentRequest(requestId)) return;
@@ -1723,9 +2003,12 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         acknowledgeStreamedRecords(channel, requestId);
         const message =
           processingError instanceof Error ? processingError.message : String(processingError);
+        const context = remoteMachine ? `${remoteMachine}/${channel}` : channel;
         console.warn(`[evtx] Failed to process ${context}: ${message}`);
         if (!loadError) loadError = `${context}: ${message}`;
-        reportedGaps.push(`${context}: not read (${message})`);
+        const gap = liveQueryFailure(remoteMachine, channel, message);
+        reportedGaps.push(formatCoverageGap(gap));
+        reportedDetails.push(gap);
       }
     }
 
@@ -1736,10 +2019,19 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const stopped = liveQueryStop && await liveQueryStop;
     if (!isCurrentRequest(requestId)) return;
     if (!stopped && reportedDetails.some((gap) => gap.kind === "cancelled")) discardQueuedRefresh();
+    if ([...channelUsability.values()].includes(false)) {
+      for (const { channel } of get().records) {
+        if (channelUsability.get(channel) === false) processedChannels.delete(channel);
+      }
+    }
     const processedChannelNames = [...processedChannels];
+    const retiredTailChannels = new Set(processedChannelNames.filter((channel) => !channelsWithPriorRows.has(channel)));
+    const retiredTailSources = [...retiredTailChannels].map((channel) => liveCoverageSource(remoteMachine, channel));
+    const keepTailCoverage = (gap: EvtxCoverageGap) =>
+      gap.kind === "tailStop" || !retiredTailSources.some((source) => matchesLiveCoverageSource(gap, source));
+    discardRetiringTailCoverage(retiredTailChannels);
     clearVisibleRequestPublication(requestId);
     activeLiveQueryRequestId = null;
-    for (const [channel, read] of channelReads) channelReadEpochs.set(channel, read);
     set((state) => {
       const merged = mergeRecordsPreservingSelection(
         state.records,
@@ -1769,13 +2061,15 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         ),
         coverageDetails: mergeStructuredCoverageGaps(
           state.coverageDetails.filter(
-            (detail) =>
-              !processedChannelNames.some((channel) =>
-                coverageBelongsToChannel(detail.source, channel, remoteMachine)
-              )
+            (detail) => isTailDeliveryLoss(detail)
+              ? keepTailCoverage(detail)
+              : !processedChannelNames.some((channel) =>
+                  coverageDetailBelongsToChannel(detail, channel, remoteMachine)
+                )
           ),
           reportedDetails
         ),
+        tailCoverageGaps: state.tailCoverageGaps.filter(keepTailCoverage),
         isLoading: false,
         loadError: state.loadError ?? loadError,
       };
@@ -1803,7 +2097,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         coverageDetails: s.coverageDetails.filter(
           (detail) =>
             !refreshChannels.some((channel) =>
-              coverageBelongsToChannel(detail.source, channel, s.remoteMachine)
+              coverageDetailBelongsToChannel(detail, channel, s.remoteMachine)
             )
         ),
       }));
@@ -1851,6 +2145,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const startTime = performance.now();
     captureSelectedRecord(get().records, get().selectedRecordId);
     invalidateAllStreamedRecords(requestId);
+    // Only a committed full refresh replaces the rows and retires their coverage.
+    retiringTailCoverage.clear();
     set({
       records: [],
       loadedChannels: new Set<string>(),
@@ -1863,6 +2159,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadElapsedMs: null,
       coverageGaps: [],
       coverageDetails: [],
+      tailCoverageGaps: current.tailCoverageGaps.filter((gap) => gap.kind === "tailStop"),
       archiveMembers: [],
     });
     const filterSnapshot = snapshotFilterInputs(
@@ -1880,10 +2177,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       MAX_CONCURRENT_CHANNEL_QUERIES,
       async (channel) => {
         if (!isCurrentRequest(requestId)) {
-          return { channel, result: null, error: null, stale: true, read: null };
+          return { channel, result: null, error: null, stale: true };
         }
         try {
-          const { result, read } = await invokeEventQuery(
+          const result = await invokeEventQuery(
             requestId,
             remoteMachine,
             channel,
@@ -1895,11 +2192,11 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             )
           );
           observeStreamReply(channel, requestId, { kind: "success" });
-          return { channel, result, error: null, stale: false, read };
+          return { channel, result, error: null, stale: false };
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           observeStreamReply(channel, requestId, { kind: "error", message });
-          return { channel, result: null, error: message, stale: false, read: null };
+          return { channel, result: null, error: message, stale: false };
         }
       }
     );
@@ -1907,12 +2204,11 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const recordsToMerge: EvtxRecord[] = [];
     const eventCounts = new Map<string, number>();
     const channelUsability = new Map<string, boolean>();
-    const channelReads = new Map<string, LoadedChannelRead>();
     const reportedGaps: string[] = [];
     const reportedDetails: EvtxCoverageGap[] = [];
     let loadError: string | null = null;
 
-    for (const { channel, result, error, stale, read } of results) {
+    for (const { channel, result, error, stale } of results) {
       if (stale || !isCurrentRequest(requestId)) return;
       const context = remoteMachine ? `${remoteMachine}/${channel}` : channel;
       try {
@@ -1924,7 +2220,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           const message = error ?? "unknown error";
           console.warn(`[evtx] Refresh failed for ${context}: ${message}`);
           loadError ??= `${context}: ${message}`;
-          reportedGaps.push(`${context}: not read (${message})`);
+          const gap = liveQueryFailure(remoteMachine, channel, message);
+          reportedGaps.push(formatCoverageGap(gap));
+          reportedDetails.push(gap);
           channelUsability.set(channel, false);
           continue;
         }
@@ -1935,7 +2233,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           channel,
           requestId,
           result,
-          context,
+          liveCoverageSource(remoteMachine, channel),
           AUTO_LOAD_MAX_EVENTS
         );
         if (!isCurrentRequest(requestId)) return;
@@ -1946,15 +2244,16 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         }
         reportedGaps.push(...reconciliation.gaps);
         reportedDetails.push(...checked.coverageGaps);
-        const usable = hasUsableChannelData(
-          records.length,
-          result.channels.find((candidate) => candidate.name === channel)?.eventCount ?? 0,
-          reconciliation.gaps.length,
-          reconciliation.missingSequences.length > 0 || reconciliation.recordShortfall,
-          checked.coverageGaps.some((gap) => gap.kind === "cancelled")
+        channelUsability.set(
+          channel,
+          hasUsableChannelData(
+            records.length,
+            result.channels.find((candidate) => candidate.name === channel)?.eventCount ?? 0,
+            reconciliation.gaps.length,
+            reconciliation.missingSequences.length > 0 || reconciliation.recordShortfall,
+            checked.coverageGaps.some((gap) => gap.kind === "cancelled")
+          )
         );
-        channelUsability.set(channel, usable);
-        if (usable && read !== null) channelReads.set(channel, read);
         acknowledgeStreamedRecords(channel, requestId);
       } catch (processingError) {
         if (!isCurrentRequest(requestId)) return;
@@ -1964,7 +2263,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           processingError instanceof Error ? processingError.message : String(processingError);
         console.warn(`[evtx] Failed to process refreshed ${context}: ${message}`);
         loadError ??= `${context}: ${message}`;
-        reportedGaps.push(`${context}: not read (${message})`);
+        const gap = liveQueryFailure(remoteMachine, channel, message);
+        reportedGaps.push(formatCoverageGap(gap));
+        reportedDetails.push(gap);
         channelUsability.set(channel, false);
       }
     }
@@ -1982,7 +2283,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const loadedChannels = new Set(
       [...channelUsability].filter(([, usable]) => usable).map(([channel]) => channel)
     );
-    for (const [channel, read] of channelReads) channelReadEpochs.set(channel, read);
     const nextCoverageGaps = mergeCoverageGaps(finalState.coverageGaps, reportedGaps);
     const remoteRefreshFailed =
       remoteMachine !== null &&
@@ -2020,8 +2320,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (channels.length === 0) return [];
     const sourceRequestId = activeRequestId;
     const generation = tailGeneration;
-    tailStopGapOwners.clear();
-    set({ tailCoverageGaps: [] });
+    const remoteMachine = state.remoteMachine;
+    set(carryLoadedTailCoverage(state));
     // Store subscribers can synchronously clear this source or start a newer request.
     if (!isCurrentRequest(sourceRequestId) || generation !== tailGeneration || isEventLogSourceClearing(get())) {
       return [];
@@ -2032,20 +2332,14 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       state.filterEventIds,
       state.filterLevels
     );
-    supersedeActiveTailStart();
+    supersedeActiveTailStart(state);
     retryPendingTailStops();
 
-    const requestId = `event-log-tail-${++tailGeneration}`;
-    const remoteMachine = state.remoteMachine;
-    const previous = latestTailId;
-    latestTailId = requestId;
-    tailMachines.set(requestId, clearMachineKey(remoteMachine));
-    if (previous) releaseRetiredWatch(previous);
+    const requestId = allocateTailWatch(remoteMachine);
     activeTailRequestId = requestId;
     activeTailSourceRequestId = sourceRequestId;
-    activeTailChannels = new Set(channels);
-    const startingChannels = new Set(channels);
-    pendingTailStarts.set(requestId, startingChannels);
+    for (const channel of channels) activeTailOwners.set(channel, requestId);
+    pendingTailStarts.set(requestId, new Set(channels));
     const statuses = await Promise.all(
       channels.map(async (channel) => {
         try {
@@ -2059,19 +2353,31 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             ),
             remoteMachine,
           });
-          startingChannels.delete(channel);
-          if (isCurrentTailStart(requestId, sourceRequestId)) {
-            if (!status.active) activeTailChannels.delete(channel);
-          } else if (status.active) {
-            cleanupStaleTailStart(requestId, sourceRequestId, [channel]);
+          resolveTailStart(requestId, channel);
+          if (status.active) {
+            if (!isCurrentTailStart(requestId, sourceRequestId)) {
+              observeStaleTailStop(requestId, channel);
+            }
+          } else {
+            // A refused Start has no watcher to stop, even while sibling Starts are pending.
+            retiringTailCoverage.delete(tailSequenceKey(requestId, channel));
+            if (activeTailOwners.get(channel) === requestId) {
+              activeTailOwners.delete(channel);
+              activeTailModes.delete(channel);
+            }
           }
-          return status;
+          const owner = tailCoverageOwner(requestId, channel);
+          return {
+            ...status,
+            coverageGaps: tagLiveCoverageGaps(status.coverageGaps, owner.source, owner.tailWatchGeneration),
+          };
         } catch (error) {
-          startingChannels.delete(channel);
-          if (isCurrentTailStart(requestId, sourceRequestId)) {
-            activeTailChannels.delete(channel);
+          resolveTailStart(requestId, channel);
+          cleanupFailedTailStart(requestId, channel, error);
+          if (activeTailOwners.get(channel) === requestId) {
+            activeTailOwners.delete(channel);
+            activeTailModes.delete(channel);
           }
-          if (error instanceof InvalidCommandResponseError) observeStaleTailStop(requestId, channel);
           const message = error instanceof Error ? error.message : String(error);
           return {
             requestId,
@@ -2079,28 +2385,51 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             mode: "unsupported" as const,
             active: false,
             nextSequence: 0,
-            coverageGaps: [`${channel}: live tail unavailable (${message})`],
+            coverageGaps: [{
+              ...liveCoverageSource(remoteMachine, channel),
+              kind: "tailStart" as const,
+              reason: `live tail unavailable (${message})`,
+            }],
           };
         }
       })
     );
-    finishTailStart(requestId);
-    if (!isCurrentTailStart(requestId, sourceRequestId)) return [];
-    const gaps = statuses.flatMap((status) => status.coverageGaps);
-    const activeStatuses = statuses.filter((status) => status.active);
-    const currentTailChannels = new Set(activeStatuses.map((status) => status.channel));
-    activeTailModes.clear();
-    for (const status of activeStatuses) activeTailModes.set(status.channel, status.mode);
-    activeTailChannels = currentTailChannels;
-    if (currentTailChannels.size === 0) {
+    if (!isCurrentTailStart(requestId, sourceRequestId)) {
+      pendingTailStarts.delete(requestId);
+      pruneTailWatch(requestId);
+      return [];
+    }
+    // Stop or Clear can retire or replace a watch while a sibling Start is pending.
+    const loadedChannels = get().loadedChannels;
+    const gaps: EvtxCoverageGap[] = [];
+    for (const status of statuses) {
+      const owner = activeTailOwners.get(status.channel);
+      if (!loadedChannels.has(status.channel)) continue;
+      if (status.active) {
+        if (owner !== requestId) continue;
+        if (!activeTailModes.has(status.channel)) activeTailModes.set(status.channel, status.mode);
+      } else if (owner !== undefined) {
+        continue;
+      }
+      gaps.push(...status.coverageGaps);
+    }
+    const currentTailChannels = new Set<string>();
+    for (const channel of activeTailOwners.keys()) {
+      const mode = activeTailModes.get(channel);
+      if (mode === undefined) continue;
+      currentTailChannels.add(channel);
+    }
+    pendingTailStarts.delete(requestId);
+    if (activeTailOwners.size === 0) {
       activeTailRequestId = null;
       activeTailSourceRequestId = null;
     }
+    pruneTailWatch(requestId);
     set((current) => ({
       tailMode: aggregateTailMode([...activeTailModes.values()]),
       tailRequestId: activeTailRequestId,
       tailChannels: new Set(currentTailChannels),
-      tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, gaps),
+      tailCoverageGaps: mergeTailCoverageDelivery(current.tailCoverageGaps, gaps),
     }));
     return statuses;
   },
@@ -2109,28 +2438,15 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const requestId = state.tailRequestId;
     const sourceRequestId = activeRequestId;
     if (!requestId || isEventLogSourceClearing(state) || pendingTailStopsByRequest.has(requestId)) return;
-    if (pendingTailStarts.has(requestId)) {
-      await new Promise<void>((resolve) => { pendingTailStopsByRequest.set(requestId, resolve); });
-      if (!isCurrentTailStart(requestId, sourceRequestId)) {
-        pendingTailStopsByRequest.delete(requestId);
-        return;
-      }
-    }
-    const channels = [...get().tailChannels];
-    const sequenceSnapshots = new Map(
-      channels.map((channel) => {
-        const key = tailSequenceKey(requestId, channel);
-        const received = new Set(
-          tailSequenceSnapshots.get(key) ?? tailSequences.get(key)?.received ?? []
-        );
-        tailSequenceSnapshots.set(key, received);
-        return [channel, received] as const;
-      })
-    );
-    pendingTailStopsByRequest.set(requestId, null);
+    const watches = [...activeTailOwners].filter(([channel]) => state.tailChannels.has(channel));
+    // Keep one live receipt set through Stop so concurrently accepted batches stay visible.
+    for (const [channel, owner] of watches) tailSequenceReceipts(tailSequenceKey(owner, channel));
+    pendingTailStopsByRequest.add(requestId);
     let outcomes: TailStopOutcome[];
     try {
-      outcomes = await Promise.all(channels.map((channel) => stopTailRequest(requestId, channel)));
+      outcomes = await Promise.all(
+        watches.map(([channel, owner]) => stopTailRequest(owner, channel))
+      );
     } finally {
       pendingTailStopsByRequest.delete(requestId);
     }
@@ -2140,82 +2456,49 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       activeRequestId !== sourceRequestId ||
       (activeTailRequestId !== null && activeTailRequestId !== requestId)
     ) {
-      for (const channel of channels) {
-        tailSequences.delete(tailSequenceKey(requestId, channel));
+      for (const [channel, owner] of watches) {
+        tailSequences.delete(tailSequenceKey(owner, channel));
       }
       return;
     }
 
-    const successfulChannels = new Set<string>();
-    const clearedGaps: string[] = [];
-    const finalGaps: string[] = [];
-    for (const outcome of outcomes) {
-      if (!isLatestTailStop(outcome)) continue;
-      const failureKey = tailSequenceKey(requestId, outcome.channel);
-      const gap = outcome.error !== undefined
-        ? `${outcome.channel}: live tail stop failed (${outcome.error})`
-        : undefined;
-      const removed = updateStopWarning(failureKey, gap);
-      if (removed) clearedGaps.push(removed);
-      if (gap) {
-        finalGaps.push(gap);
-        continue;
+    const latestStops = outcomes.filter(isLatestTailStop).map(consumeTailStop);
+    const completedStops = latestStops.filter((outcome) => outcome.status !== undefined);
+    for (const outcome of completedStops) {
+      const key = tailSequenceKey(outcome.requestId, outcome.channel);
+      tailStopOperations.delete(key);
+      tailSequences.delete(key);
+    }
+    const ownsStart = isCurrentTailStart(requestId, sourceRequestId);
+    if (ownsStart) {
+      for (const outcome of completedStops) {
+        if (activeTailOwners.get(outcome.channel) === outcome.requestId) {
+          activeTailOwners.delete(outcome.channel);
+          activeTailModes.delete(outcome.channel);
+        }
       }
-      successfulChannels.add(outcome.channel);
-      tailSequenceSnapshots.delete(failureKey);
-      if (!outcome.status) continue;
-      const received = sequenceSnapshots.get(outcome.channel) ?? new Set<number>();
-      const missingSequences = missingTailBatches(outcome.status, received);
-      finalGaps.push(...outcome.status.coverageGaps, ...missingSequences);
     }
-    for (const channel of successfulChannels) {
-      tailSequences.delete(tailSequenceKey(requestId, channel));
-    }
-    const failedChannels = new Set(
-      outcomes
-        .filter((outcome) => isLatestTailStop(outcome) && outcome.error !== undefined)
-        .map((outcome) => outcome.channel)
-    );
-    const clearedGapSet = new Set(clearedGaps);
     const remainingChannels = new Set(
-      channels.filter((channel) => !successfulChannels.has(channel) || failedChannels.has(channel))
+      [...current.tailChannels].filter((channel) => activeTailOwners.has(channel)),
     );
-    if (
-      activeTailRequestId === requestId &&
-      activeTailSourceRequestId === sourceRequestId
-    ) {
-      for (const channel of successfulChannels) {
-        if (!remainingChannels.has(channel)) activeTailModes.delete(channel);
-      }
-      if (remainingChannels.size > 0) {
-        activeTailChannels = new Set(remainingChannels);
-      } else {
-        activeTailRequestId = null;
-        activeTailSourceRequestId = null;
-        activeTailChannels = new Set<string>();
-      }
+    // A sibling first published during Stop still belongs to the interrupted Start.
+    const keepStart = [...remainingChannels].some((channel) =>
+      state.tailChannels.has(channel) || activeTailOwners.get(channel) !== requestId,
+    );
+    if (ownsStart && !keepStart) {
+      supersedeActiveTailStart(current);
+      remainingChannels.clear();
     }
-    if (remainingChannels.size > 0) {
-      set((current) => ({
-        tailMode: aggregateTailMode([...activeTailModes.values()]),
-        tailRequestId: requestId,
-        tailChannels: remainingChannels,
-        tailCoverageGaps: mergeCoverageGaps(
-          current.tailCoverageGaps.filter((gap) => !clearedGapSet.has(gap)),
-          finalGaps
-        ),
-      }));
-    } else {
-      set((current) => ({
-        tailMode: null,
-        tailRequestId: null,
-        tailChannels: new Set<string>(),
-        tailCoverageGaps: mergeCoverageGaps(
-          current.tailCoverageGaps.filter((gap) => !clearedGapSet.has(gap)),
-          finalGaps
-        ),
-      }));
-    }
+    for (const outcome of completedStops) pruneTailWatch(outcome.requestId);
+    set((current) => ({
+      tailMode: remainingChannels.size > 0 ? aggregateTailMode([...activeTailModes.values()]) : null,
+      tailRequestId: remainingChannels.size > 0 ? requestId : null,
+      tailChannels: remainingChannels,
+      tailCoverageGaps: completedStops.reduce(
+        mergeTailStopCoverage,
+        reconcileTailStopFailures(current.tailCoverageGaps, latestStops),
+      ).filter((gap) => remainingChannels.size > 0 || gap.kind !== "tailPollingFallback"),
+    }));
   },
 
   clearChannel: async (channel, confirmed) => {
@@ -2224,7 +2507,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const machineKey = clearMachineKey(machine);
     const requestId = state.tailRequestId;
     const sourceRequestId = activeRequestId;
-    const wasTailing = requestId !== null && state.tailChannels.has(channel);
+    const watchRequestId = activeTailOwners.get(channel);
+    const wasTailing = requestId !== null && watchRequestId !== undefined;
+    const stoppedGeneration = watchRequestId ? tailWatches.get(watchRequestId)?.generation : undefined;
     if (state.isLoading) {
       return { status: "unavailable", detail: "Wait for Event Logs to finish loading before clearing a channel." };
     }
@@ -2234,8 +2519,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (requestId !== null && pendingTailStopsByRequest.has(requestId)) {
       return { status: "unavailable", detail: "Wait for Live Tail to finish stopping before clearing a channel." };
     }
-    for (const [id, source] of tailMachines) {
-      if (source !== machineKey || (id === requestId && wasTailing)) continue;
+    for (const [id, watch] of tailWatches) {
+      if (clearMachineKey(watch.machine) !== machineKey || (id === watchRequestId && wasTailing)) continue;
       if (pendingTailStarts.get(id)?.has(channel) || pendingTailStops.get(id)?.has(channel)) {
         return { status: "unavailable", detail: "Wait for the previous live tail to stop before clearing this channel." };
       }
@@ -2255,58 +2540,40 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       clearingMachines: new Map(current.clearingMachines).set(machineKey, clearDone),
       deferredClearError: current.deferredClearError?.channel === channel ? null : current.deferredClearError,
     }));
-    let completion: { result: EvtxClearStatusResult } | { error: unknown };
     let clearFailure: string | undefined;
     try {
       if (wasTailing) {
-        const key = tailSequenceKey(requestId, channel);
-        const received = new Set(
-          tailSequenceSnapshots.get(key) ?? tailSequences.get(key)?.received ?? []
-        );
-        tailSequenceSnapshots.set(key, received);
-        const outcome = await stopTailRequest(requestId, channel);
+        const key = tailSequenceKey(watchRequestId, channel);
+        const outcome = consumeTailStop(await stopTailRequest(watchRequestId, channel));
+        const latest = isLatestTailStop(outcome);
+        if (latest && outcome.status) tailStopOperations.delete(key);
+        const stopped = latest && outcome.status !== undefined && activeTailOwners.get(channel) === watchRequestId;
+        if (stopped) {
+          activeTailOwners.delete(channel);
+          activeTailModes.delete(channel);
+        }
+        if (latest && get().tailRequestId === requestId && isCurrentTailStart(requestId, sourceRequestId)) {
+          // Retire the stopped watch with its final receipts. Clear still owns the request.
+          set((current) => ({
+            ...(stopped ? {
+              tailChannels: new Set([...current.tailChannels].filter((name) => name !== channel)),
+              tailMode: aggregateTailMode([...activeTailModes.values()]),
+            } : {}),
+            tailCoverageGaps: mergeTailStopCoverage(
+              reconcileTailStopFailures(current.tailCoverageGaps, [outcome]),
+              outcome,
+            ),
+          }));
+        }
         if (outcome.error !== undefined) {
-          const gap = `${channel}: live tail stop failed (${outcome.error})`;
-          if (isLatestTailStop(outcome) && ownsClearTail()) {
-            clearFailure = gap;
-            const removed = updateStopWarning(key, gap);
-            set((current) => ({
-              tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps.filter((g) => g !== removed), [gap]),
-            }));
-          }
+          clearFailure = `${channel}: live tail stop failed (${outcome.error})`;
           return {
             status: "unavailable",
-            detail: ownsClearTail()
-              ? gap
-              : `${channel}: clear cancelled because the event-log source or live tail changed`,
+            detail: clearFailure,
           };
         }
-        if (isLatestTailStop(outcome) && ownsClearTail()) {
-          const removed = updateStopWarning(key);
-          if (removed) {
-            set((current) => ({ tailCoverageGaps: current.tailCoverageGaps.filter((g) => g !== removed) }));
-          }
-        }
-        const status = outcome.status;
-        if (status && isLatestTailStop(outcome)) {
-          const missingSequences = missingTailBatches(status, received);
-          if (
-            isCurrentRequest(sourceRequestId) &&
-            get().tailRequestId === requestId &&
-            activeTailRequestId === requestId &&
-            activeTailSourceRequestId === sourceRequestId &&
-            (status.coverageGaps.length > 0 || missingSequences.length > 0)
-          ) {
-            set((current) => ({
-              tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, [
-                ...status.coverageGaps,
-                ...missingSequences,
-              ]),
-            }));
-          }
-        }
         tailSequences.delete(key);
-        tailSequenceSnapshots.delete(key);
+        pruneTailWatch(watchRequestId);
       }
       if (!ownsClearTail()) {
         return {
@@ -2314,10 +2581,14 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           detail: `${channel}: clear cancelled because the event-log source or live tail changed`,
         };
       }
-      completion = await clearEventLogChannel(channel, confirmed, machine).then(
+      const completion = await clearEventLogChannel(channel, confirmed, machine).then(
         ({ result }) => ({ result }),
         (error: unknown) => ({ error }),
       );
+      const finishCommand = () => {
+        if ("error" in completion) throw completion.error;
+        return completion.result;
+      };
       if ("error" in completion) {
         clearFailure = completion.error instanceof Error ? completion.error.message : String(completion.error);
       } else if ("detail" in completion.result) {
@@ -2331,6 +2602,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         clearMachineKey(currentAfterClear.remoteMachine) === machineKey &&
         (isCurrentRequest(sourceRequestId) || currentAfterClear.sourceMode === "live")
       ) {
+        discardRetiringTailCoverage(new Set([channel]));
         const remainingTailChannels = new Set(
           [...currentAfterClear.tailChannels].filter((name) => name !== channel)
         );
@@ -2344,12 +2616,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         ) {
           activeTailRequestId = null;
           activeTailSourceRequestId = null;
-          activeTailChannels = new Set<string>();
         }
-        const comparison = getComparisonState();
-        const records = currentAfterClear.records.filter((record) => record.channel !== channel);
         set((current) => ({
-          records,
+          records: current.records.filter((record) => record.channel !== channel),
           loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
           channels: current.channels.map((info) =>
             info.name === channel ? { ...info, eventCount: 0 } : info
@@ -2359,10 +2628,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             (gap) => !coverageBelongsToChannel(gap, channel, current.remoteMachine)
           ),
           coverageDetails: current.coverageDetails.filter(
-            (detail) => !coverageBelongsToChannel(detail.source, channel, current.remoteMachine)
+            (detail) => !coverageDetailBelongsToChannel(detail, channel, current.remoteMachine)
           ),
           tailCoverageGaps: current.tailCoverageGaps.filter(
-            (gap) => !gap.startsWith(`${channel}:`)
+            (gap) => !matchesLiveCoverageSource(gap, liveCoverageSource(current.remoteMachine, channel))
           ),
           ...(canMutateCurrentTail ? {
             tailMode: remainingTailChannels.size > 0 ? aggregateTailMode([...activeTailModes.values()]) : null,
@@ -2370,74 +2639,76 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             tailChannels: remainingTailChannels,
           } : {}),
         }));
-        // Files have no loadedChannels. Selected text captures contribute to totals too.
-        if (
-          currentAfterClear.sourceMode === "files" &&
-          comparison.phase === "settled" &&
-          currentAfterClear.selectedChannels.has(channel) &&
-          records.length < currentAfterClear.records.length &&
-          getComparisonState() === comparison
-        ) {
-          cancelComparison();
-        }
       } else if (wasTailing && canMutateCurrentTail) {
-        const key = tailSequenceKey(requestId, channel);
-        const restoredId = `event-log-tail-${++tailGeneration}`;
-        restoredWatchIds.set(key, restoredId);
-        pendingTailStarts.set(requestId, new Set([channel]));
-        activeTailChannels.add(channel);
+        const source = liveCoverageSource(state.remoteMachine, channel);
+        const historical = (gap: EvtxCoverageGap) => matchesLiveCoverageSource(gap, source) && isTailDeliveryLoss(gap);
+        // A replacement subscription reads future events only. Its sequence numbers cannot
+        // account for the interval between stopping the old watch and restarting it.
+        const interruption: EvtxCoverageGap = {
+          ...source,
+          kind: "tailDelivery",
+          tailWatchGeneration: stoppedGeneration,
+          reason: "Clear interrupted live tail. Events written while it was stopped may be missing.",
+        };
+        set((current) => ({
+          coverageDetails: mergeStructuredCoverageGaps(current.coverageDetails, [
+            ...current.tailCoverageGaps.filter(historical), interruption,
+          ]),
+          tailCoverageGaps: current.tailCoverageGaps.filter((gap) => !historical(gap)),
+        }));
+        if (!isCurrentTailStart(requestId, sourceRequestId)) return finishCommand();
+
+        const replacementId = allocateTailWatch(state.remoteMachine);
+        const replacementKey = tailSequenceKey(replacementId, channel);
+        pendingTailStarts.set(replacementId, new Set([channel]));
+        activeTailOwners.set(channel, replacementId);
         let status: EvtxTailStatus | undefined;
-        let gaps: string[];
+        let gaps: EvtxCoverageGap[];
         try {
           status = await startEventLogTail({
             channel,
-            requestId: restoredId,
-            filter: buildServerFilter(state.timeWindow, state.filterEventIds, state.filterLevels),
+            requestId: replacementId,
             remoteMachine: state.remoteMachine,
+            filter: buildServerFilter(state.timeWindow, state.filterEventIds, state.filterLevels),
           });
-          gaps = status.coverageGaps;
+          const owner = tailCoverageOwner(replacementId, channel);
+          gaps = tagLiveCoverageGaps(status.coverageGaps, owner.source, owner.tailWatchGeneration);
         } catch (error) {
-          if (error instanceof InvalidCommandResponseError) observeStaleTailStop(requestId, channel);
+          cleanupFailedTailStart(replacementId, channel, error);
           const message = error instanceof Error ? error.message : String(error);
-          gaps = [`${channel}: live tail unavailable (${message})`];
+          gaps = [{ ...source, kind: "tailStart", reason: `live tail unavailable (${message})` }];
         } finally {
-          if (status?.active) {
-            // Register stale cleanup before finishing can release the watch's machine.
-            cleanupStaleTailStart(requestId, sourceRequestId, [channel]);
-          } else if (!pendingTailStops.get(requestId)?.has(channel)) {
-            restoredWatchIds.delete(key);
-          }
-          finishTailStart(requestId);
+          resolveTailStart(replacementId, channel);
         }
-        const stillOwnsTail = ownsClearTail();
-        if (stillOwnsTail && status?.active) {
-          const comparison = getComparisonState();
+        if (status && !status.active) retiringTailCoverage.delete(replacementKey);
+        if (!isCurrentTailStart(requestId, sourceRequestId) || activeTailOwners.get(channel) !== replacementId) {
+          if (status?.active) observeStaleTailStop(replacementId, channel);
+          tailSequences.delete(replacementKey);
+          pruneTailWatch(replacementId);
+          return finishCommand();
+        }
+
+        if (status?.active) {
           activeTailModes.set(channel, status.mode);
-          set((current) => ({
-            tailMode: aggregateTailMode([...activeTailModes.values()]),
-            tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, gaps),
-          }));
-          // The restored native watch keeps the logical tail ID and channel set.
-          if (getComparisonState() === comparison && comparedChannelsOfComparison().includes(channel)) {
-            cancelComparison();
-          }
-        } else if (stillOwnsTail) {
-          activeTailChannels.delete(channel);
+        } else {
+          activeTailOwners.delete(channel);
           activeTailModes.delete(channel);
-          tailSequences.delete(tailSequenceKey(requestId, channel));
-          const remaining = new Set([...get().tailChannels].filter((name) => name !== channel));
-          if (remaining.size === 0) {
-            activeTailRequestId = null;
-            activeTailSourceRequestId = null;
-          }
-          set((current) => ({
-            tailChannels: remaining,
-            tailRequestId: remaining.size > 0 ? requestId : null,
-            tailMode: remaining.size > 0 ? aggregateTailMode([...activeTailModes.values()]) : null,
-            tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, gaps),
-          }));
+          tailSequences.delete(tailSequenceKey(replacementId, channel));
         }
+        const tailChannels = new Set(activeTailOwners.keys());
+        if (tailChannels.size === 0) {
+          activeTailRequestId = null;
+          activeTailSourceRequestId = null;
+        }
+        pruneTailWatch(replacementId);
+        set((current) => ({
+          tailChannels,
+          tailRequestId: tailChannels.size > 0 ? requestId : null,
+          tailMode: tailChannels.size > 0 ? aggregateTailMode([...activeTailModes.values()]) : null,
+          tailCoverageGaps: mergeTailCoverageDelivery(current.tailCoverageGaps, gaps),
+        }));
       }
+      return finishCommand();
     } finally {
       set((current) => {
         const clearingMachines = new Map(current.clearingMachines);
@@ -2455,8 +2726,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         refreshBeforeLoad();
       }
     }
-    if ("error" in completion) throw completion.error;
-    return completion.result;
   },
   setLoadError: (error) => set({ loadError: error }),
 
@@ -2555,7 +2824,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     discardQueuedRefresh();
     pendingSourceOpenGeneration = null;
     const loadGeneration = get().loadGeneration + 1;
-    staleTailStopFailures.clear();
     preservedSelectedRecordKey = null;
     const requestId = beginRequest();
     if (requestId === null) return;
@@ -2610,10 +2878,6 @@ listen<{ requestId: string; channel: string; fetched: number }>(
   "evtx-query-progress",
   (event) => {
     const { requestId, channel, fetched } = event.payload;
-    if (isComparisonRequestId(requestId)) {
-      observeComparisonProgress(event.payload);
-      return;
-    }
     if (!isCurrentRequest(requestId) || activeRequestIds.get(channel) !== requestId) return;
     useEvtxStore.setState({
       loadingChannel: channel,
@@ -2621,81 +2885,6 @@ listen<{ requestId: string; channel: string; fetched: number }>(
     });
   }
 );
-
-/**
- * What a previous-period comparison is a statement about: the source, the channels read, the window,
- * the criteria the view applies, and the load whose records the current period was counted from. A
- * change to any of them makes the comparison describe something no longer on screen, so it is
- * cancelled and its result cleared. Streaming appends, selection and sorting change none of them.
- *
- * A load, refresh, source switch or reset begins a request and bumps loadGeneration.
- * Clear handles file rows directly. The subscription catches removal from live loadedChannels.
- * Stopping the tail keeps all rows. New tail rows are excluded from the count by identity.
- */
-const COMPARISON_INPUTS: ReadonlyArray<keyof EvtxState> = [
-  "sourceMode",
-  "sourcePaths",
-  "remoteMachine",
-  "selectedChannels",
-  "timeWindow",
-  "filterLevels",
-  "filterEventIds",
-  "filterSearch",
-  "quickFilter",
-  "loadGeneration",
-];
-/** Only a quick filter reads the clock a timestamp is printed in or the columns it scans. */
-const QUICK_FILTER_INPUTS: ReadonlyArray<keyof EvtxState> = ["timeZoneMode", "columnConfig"];
-useEvtxStore.subscribe((state, previous) => {
-  const changed = (keys: ReadonlyArray<keyof EvtxState>) =>
-    keys.some((key) => state[key] !== previous[key]);
-  if (changed(COMPARISON_INPUTS) || (state.quickFilter.query.trim() !== "" && changed(QUICK_FILTER_INPUTS))) {
-    cancelComparison();
-    return;
-  }
-  // Starting a live tail changes what is on screen for the compared channels, and a result made
-  // before it has no note for rows that are about to arrive. The cancel is keyed on `tailRequestId`
-  // becoming a new non-null value, not on `tailChannels` alone, which the tail listener rewrites as
-  // a new Set on every append and `tailRequestId` rewrites with the same string: an append under a
-  // tail that is already running changes neither the request nor what the result says. Clear
-  // handles a restored native watch directly because the logical request ID stays the same.
-  if (state.tailRequestId !== null && state.tailRequestId !== previous.tailRequestId) {
-    cancelComparison();
-    return;
-  }
-  // The request id alone misses a start whose first batch arrives early. A batch from one channel
-  // sets `tailRequestId` before the start has landed for the others, so the landing then leaves the
-  // request as it was and only adds channels to `tailChannels`. A comparison made in between has no
-  // note for the channels that are about to be tailed, so it is cancelled when a channel it depends
-  // on enters `tailChannels`. Once a start has landed, an append adds no channel to the set and a
-  // stop removes them, so neither reaches this.
-  if (
-    comparedChannelsOfComparison().some(
-      (channel) => state.tailChannels.has(channel) && !previous.tailChannels.has(channel)
-    )
-  ) {
-    cancelComparison();
-    return;
-  }
-  // A Clear takes a channel out of what is loaded without a load. A comparison depends on the
-  // channels it compared, so it is cancelled when one of them was loaded and no longer is; it is
-  // left alone when any other channel is cleared, and a load cancels it through `loadGeneration`.
-  // The test is stated on the two sets and not on a set's identity, so it is false for files, which
-  // never fill `loadedChannels`. An outcome that could not be made holds no result and names
-  // channels it refused (a capped one, an unstamped one), so it depends on every channel and goes
-  // with any change to what is loaded.
-  const comparison = getComparisonState();
-  const unavailable = comparison.phase === "settled" && comparison.outcome.status === "unavailable";
-  if (
-    (unavailable && state.loadedChannels !== previous.loadedChannels) ||
-    comparedChannelsOfComparison().some(
-      (channel) => previous.loadedChannels.has(channel) && !state.loadedChannels.has(channel)
-    )
-  ) {
-    cancelComparison();
-  }
-});
-
 type StreamReply =
   | { kind: "success" }
   | { kind: "error"; message: string };
@@ -2977,10 +3166,14 @@ function reconcileStreamedResult(
   channel: string,
   requestId: string,
   result: EvtxParseResult,
-  context: string,
+  source: LiveCoverageSource,
   cappedAt?: number
 ): StreamReconciliation {
   const checked = assertParseResultShape(result);
+  checked.coverageGaps = tagLiveCoverageGaps(checked.coverageGaps, source);
+  const addReadLimit = (reason: string) => {
+    checked.coverageGaps.push({ ...source, kind: "limitReached", reason });
+  };
   const streamed = drainStreamedRecords(channel, requestId);
   const appended =
     result.records.length === 0
@@ -2989,11 +3182,8 @@ function reconcileStreamedResult(
           deduplicateProducerless: true,
         });
   const records = appended.records;
-  const gaps = [...checked.errorMessages, ...checked.coverageGaps.map(formatCoverageGap)];
   if (streamed.missingSequences.length > 0) {
-    gaps.push(
-      `${context}: ${streamed.missingSequences.length} batches of events were not received`
-    );
+    addReadLimit(`${streamed.missingSequences.length} batches of events were not received`);
   }
   const pending = pendingFor(channel, requestId);
   const expectedRaw =
@@ -3011,13 +3201,13 @@ function reconcileStreamedResult(
       : Math.max(records.length, expectedRaw - duplicateRecordCount);
   const recordShortfall = expected !== null && records.length < expected;
   if (recordShortfall) {
-    gaps.push(`${context}: ${expected - records.length} of ${expected} events did not reach the view`);
+    addReadLimit(`${expected - records.length} of ${expected} events did not reach the view`);
   }
   if (cappedAt !== undefined && records.length >= cappedAt) {
     // A channel that came back at the bound may hold more, and this side cannot tell: the read
     // stopped at the bound rather than counting the channel. Saying what was not read is the
     // difference between a partial view and a view that claims to be whole.
-    gaps.push(`${context}: newest ${cappedAt} ${CAPPED_GAP_SUFFIX}`);
+    addReadLimit(`newest ${cappedAt} events shown (the channel may hold more)`);
   }
   return {
     checked,
@@ -3025,12 +3215,9 @@ function reconcileStreamedResult(
     records,
     missingSequences: streamed.missingSequences,
     recordShortfall,
-    gaps,
+    gaps: [...checked.errorMessages, ...checked.coverageGaps.map(formatCoverageGap)],
   };
 }
-
-/** What a channel's coverage note ends with when a bounded read stopped at its bound. */
-const CAPPED_GAP_SUFFIX = "events shown (the channel may hold more)";
 
 function invalidateAllStreamedRecords(requestId: string): void {
   const channels = new Set([
@@ -3066,83 +3253,54 @@ listen<{ channel: string; requestId: string; sequence: number; records: EvtxReco
   }
 );
 
-listen<ComparisonBatch>("evtx-comparison-record-batch", (event) => {
-  observeComparisonBatch(event.payload);
-});
+function observeStreamTerminal({ channel, requestId, sequenceCount, totalRecords }: StreamTerminal): void {
+  if (!isCurrentRequest(requestId) || activeRequestIds.get(channel) !== requestId) return;
+  if (!Number.isSafeInteger(sequenceCount) || sequenceCount < 0 ||
+      !Number.isSafeInteger(totalRecords) || totalRecords < 0) return;
+  const pending = pendingFor(channel, requestId) ?? createPendingStream(channel, requestId);
+  if (pending.consumerAcknowledged) return;
+  pending.terminal = { sequenceCount, totalRecords };
+  pending.terminalSynthetic = false;
+  settlePendingStream(pending);
+}
 
-listen<{ channel: string; requestId: string; sequenceCount: number; totalRecords: number }>(
-  "evtx-record-stream-complete",
-  (event) => {
-    const { channel, requestId, sequenceCount, totalRecords } = event.payload;
-    if (isComparisonRequestId(requestId)) {
-      observeComparisonComplete({ channel, requestId, sequenceCount, totalRecords });
-      return;
-    }
-    if (!isCurrentRequest(requestId) || activeRequestIds.get(channel) !== requestId) return;
-    const pending = pendingFor(channel, requestId) ?? createPendingStream(channel, requestId);
-    if (pending.consumerAcknowledged) return;
-    pending.terminal = { sequenceCount, totalRecords };
-    pending.terminalSynthetic = false;
-    settlePendingStream(pending);
-  }
-);
+listen<StreamTerminal>("evtx-record-stream-complete", (event) => observeStreamTerminal(event.payload));
 
-listen<EvtxTailBatch>("evtx-tail-batch", (event) => {
+function tailBatchSource(requestId: string, channel: string): string {
+  const watch = tailWatches.get(requestId);
+  if (watch) return liveCoverageSource(watch.machine, channel).source;
+  // After Stop, the final flush can still fill a hole in the retained source.
+  return retiringTailCoverage.get(tailSequenceKey(requestId, channel))?.source.source ??
+    liveCoverageSource(useEvtxStore.getState().remoteMachine, channel).source;
+}
+
+listen<unknown>("evtx-tail-batch", (event) => {
   const payload = event.payload;
-  const requestId = activeTailRequestId;
+  if (!isEventLogTailBatch(payload, tailBatchSource)) return;
+  const key = tailSequenceKey(payload.requestId, payload.channel);
   if (
-    requestId === null ||
     activeTailSourceRequestId === null ||
     !isCurrentRequest(activeTailSourceRequestId) ||
-    !activeTailChannels.has(payload.channel)
+    activeTailRequestId === null ||
+    activeTailOwners.get(payload.channel) !== payload.requestId
   ) {
+    receiveRetiredTailBatch(payload, key);
     return;
   }
-  const key = tailSequenceKey(requestId, payload.channel);
-  if (payload.requestId !== (restoredWatchIds.get(key) ?? requestId)) return;
-  let watch = tailSequences.get(key);
-  if (!watch) {
-    // A restored watch can reconcile only its own provisional gaps.
-    watch = {
-      received: new Set<number>(),
-      highest: -1,
-      inheritedGaps: new Set(useEvtxStore.getState().tailCoverageGaps.filter(
-        (gap) => gap.startsWith(`${payload.channel}: live tail batch`)
-      )),
-    };
-    tailSequences.set(key, watch);
-  }
-  const { received: sequences, inheritedGaps } = watch;
-  if (sequences.has(payload.sequence)) return;
-  markTailAppended(payload.records);
+  const receipts = tailSequenceReceipts(key);
+  if (receipts.received.has(payload.sequence)) return;
 
-  // Only late deliveries need a search for both neighbors of a missing range.
-  let previous = -1;
-  let next = Infinity;
-  if (payload.sequence > watch.highest) {
-    previous = watch.highest;
-    watch.highest = payload.sequence;
-  } else {
-    for (const sequence of sequences) {
-      if (sequence < payload.sequence) previous = Math.max(previous, sequence);
-      else next = Math.min(next, sequence);
-    }
-  }
-  const replaced = Number.isFinite(next)
-    ? missingTailRange(payload.channel, previous + 1, next - 1)
-    : null;
-  const missing: string[] = [];
-  if (payload.sequence > previous + 1) {
-    missing.push(missingTailRange(payload.channel, previous + 1, payload.sequence - 1));
-  }
-  if (Number.isFinite(next) && payload.sequence + 1 < next) {
-    missing.push(missingTailRange(payload.channel, payload.sequence + 1, next - 1));
-  }
-  sequences.add(payload.sequence);
-  // Native Stop can flush one last batch before returning its final sequence.
-  tailSequenceSnapshots.get(key)?.add(payload.sequence);
-  activeTailModes.set(payload.channel, payload.mode);
-  if (payload.coverageGaps.length > 0) missing.push(...payload.coverageGaps);
+  const owner = tailCoverageOwner(payload.requestId, payload.channel);
+  const delivery = tagLiveCoverageGaps(payload.coverageGaps, owner.source, owner.tailWatchGeneration);
+  if (payload.records.length === 0 && payload.coverageGaps.length > 0 && delivery.length === 0) return;
+
+  // A replacement may deliver before Start confirms it. Keep the rows and receipts.
+  const pendingReplacement = payload.requestId !== activeTailRequestId &&
+    pendingTailStarts.get(payload.requestId)?.has(payload.channel) === true;
+  if (!pendingReplacement) activeTailModes.set(payload.channel, payload.mode);
+  const previousNextSequence = receipts.nextSequence;
+  receipts.received.add(payload.sequence);
+  receipts.nextSequence = Math.max(previousNextSequence, payload.sequence + 1);
 
   useEvtxStore.setState((state) => {
     const merged = mergeRecordsPreservingSelection(
@@ -3152,14 +3310,17 @@ listen<EvtxTailBatch>("evtx-tail-batch", (event) => {
     );
     return {
       ...merged,
-      tailMode: aggregateTailMode([...activeTailModes.values()]),
-      tailRequestId: requestId,
-      tailChannels: new Set([...state.tailChannels, payload.channel]),
-      tailCoverageGaps: mergeCoverageGaps(
-        replaced && !inheritedGaps.has(replaced)
-          ? state.tailCoverageGaps.filter((gap) => gap !== replaced)
-          : state.tailCoverageGaps,
-        missing
+      ...(pendingReplacement ? {} : {
+        tailMode: aggregateTailMode([...activeTailModes.values()]),
+        tailRequestId: activeTailRequestId,
+        tailChannels: new Set([...state.tailChannels, payload.channel]),
+      }),
+      tailCoverageGaps: repairTailReceipt(
+        state.tailCoverageGaps,
+        delivery,
+        owner,
+        previousNextSequence,
+        payload.sequence,
       ),
     };
   });
@@ -3261,352 +3422,4 @@ async function requestLiveQueryStop(requestId: string): Promise<boolean> {
     console.warn("[evtx] Failed to cancel active load:", error);
     return false;
   }
-}
-
-// Stop can retire a queued refresh while leaving successful reads under older filters.
-// Narrowing those reads is safe only when they cover the entire comparison.
-function readCoversCriteria(
-  read: LoadedChannelRead,
-  requested: ServerFilter,
-  anchorEpoch: number,
-  lengthMs: number
-): boolean {
-  const { time, levels, eventIds } = read.filter;
-  if (read.limited || time?.kind === "between") return false;
-  if (time && time.milliseconds !== lengthMs) {
-    if (time.milliseconds < lengthMs || read.repliedEpoch - time.milliseconds > anchorEpoch - lengthMs) {
-      return false;
-    }
-  }
-  if (levels && !requested.levels?.every((level) => levels.includes(level))) return false;
-  if (!eventIds) return true;
-  if (!requested.eventIds) return false;
-
-  // Check adjacent inclusive ranges without expanding them into individual IDs.
-  const interval = (selector: EvtxEventIdSelector) =>
-    selector.kind === "single" ? { low: selector.id, high: selector.id } : selector;
-  const sorted = eventIds.map(interval).sort((a, b) => a.low - b.low);
-  return requested.eventIds.every((selector) => {
-    const { low, high } = interval(selector);
-    let next = low;
-    for (const loaded of sorted) {
-      if (loaded.low > next) return false;
-      next = Math.max(next, loaded.high + 1);
-      if (next > high) return true;
-    }
-    return false;
-  });
-}
-
-/**
- * Why a comparison cannot be made, in words that name only actions that exist: Load reads a channel
- * a stopped load left partly read, in full; deselecting leaves a channel out. No control reads a
- * capped channel in full. When nothing would remain to compare, it says so rather than promising a
- * result that does not exist.
- *
- * "Remain" means channels that would be compared: the loaded selected channels that are not listed,
- * and the listed ones that Load would bring in. A selected channel that was never loaded is not
- * compared, so deselecting around it leaves nothing.
- */
-function incompleteCurrentPeriodDetail(
-  capped: readonly string[],
-  notReadInFull: readonly string[],
-  compared: readonly string[]
-): string {
-  const listed = new Set([...capped, ...notReadInFull]);
-  const othersRemain = notReadInFull.length > 0 || compared.some((channel) => !listed.has(channel));
-  const causes = [
-    ...(capped.length > 0
-      ? [
-          `${capped.join(", ")} reached the automatic load's cap of ${AUTO_LOAD_MAX_EVENTS.toLocaleString("en-US")} events`,
-        ]
-      : []),
-    ...(notReadInFull.length > 0
-      ? [
-          `${notReadInFull.join(", ")} ${notReadInFull.length === 1 ? "was" : "were"} not read in full`,
-        ]
-      : []),
-  ];
-  const advice: string[] = [];
-  if (notReadInFull.length > 0) {
-    advice.push(
-      `Load ${notReadInFull.join(", ")} to read ${notReadInFull.length === 1 ? "it" : "them"} in full.`
-    );
-  }
-  if (capped.length > 0) {
-    advice.push(
-      othersRemain
-        ? `Deselect ${capped.join(", ")} to compare the other channels.`
-        : "No channel can be compared while every loaded selected channel is at the cap."
-    );
-  }
-  return `${causes.join("; ")}, so the current period is only partly loaded. ${advice.join(" ")}`;
-}
-
-/**
- * Compares the current time window with the period of the same length immediately before it.
- *
- * Files are compared from the records already loaded, when they cover the previous period.
- * `nowEpoch` is the workspace's clock, the instant `isWithinTimeWindow` measures the window from,
- * and is used only for files. A live source's current period ends at the anchor, the earliest
- * instant a compared channel's current read was issued. A channel read later covers a window that
- * starts later, and the service evaluates a window at an instant after the invoke that is not
- * observed, so what each channel may lack from the start of the period is bounded from both sides
- * and stated. The workspace clock keeps moving after a load, and a criterion change hours later
- * must not move the comparison with it; neither does a load of a channel the comparison does not
- * include, nor a live tail, which reads only events that have not happened yet. The tail's events
- * stay on the grid, are never counted, and are named in a note as left out.
- *
- * A live source is queried again, once per loaded selected channel, with the view's own pushed-down
- * criteria and an explicit `between` window, under a request ID of its own: the events stream into
- * the comparison's aggregator and are discarded, never entering `records`. The outcome, including
- * why a comparison is unavailable or only partial, is published to `useComparisonStore`; it is
- * cleared when the source, channels, window or criteria change. The returned promise resolves when
- * the comparison settles, or is cancelled or superseded; a cancelled comparison does not hold it
- * for a read that has not replied.
- */
-export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
-  const state = useEvtxStore.getState();
-  const notReady = state.isLoading
-    ? "Events are still loading."
-    : state.sourceMode === null
-      ? "No source is open."
-      : hasInvalidEventIdFilter(state.filterEventIds)
-        ? "The event ID filter is not valid."
-        : null;
-  if (notReady !== null) {
-    publishComparisonUnavailable("notReady", notReady);
-    return;
-  }
-
-  const visibility: ComparisonVisibility = {
-    selectedChannels: state.selectedChannels,
-    filterLevels: state.filterLevels,
-    filterEventIds: state.filterEventIds,
-    filterSearch: state.filterSearch,
-    quickFilter: state.quickFilter,
-    visibleColumns: state.columnConfig.order,
-    timeZoneMode: state.timeZoneMode,
-  };
-  if (state.sourceMode === "files") {
-    publishFilesComparison({
-      records: state.records,
-      window: state.timeWindow,
-      anchorEpoch: nowEpoch,
-      visibility,
-      coverageDetails: state.coverageDetails,
-      sourceCoverage: state.sourceManifest?.coverage ?? [],
-    });
-    return;
-  }
-
-  // Only channels the current view was counted from: a selected channel that was never loaded has
-  // no current events, and counting its previous period would compare unlike sets.
-  const channels = [...state.selectedChannels].filter((channel) =>
-    state.loadedChannels.has(channel)
-  );
-
-  // Where the current period ends: the earliest instant a compared channel's current read was
-  // issued. The service evaluates a window after the invoke, at an instant this side does not
-  // observe, so each channel's window ends at or after its own issue time, and the part of the
-  // comparison's current period a later channel lacks is bounded below and above (see
-  // `channelStartGap`). The workspace clock keeps moving after a load and is not used, and neither
-  // is the tail: it reads only events that have not happened yet, so what lies between a read and
-  // the tail's start is in neither the records nor a gap.
-  const readEpochs = new Map<string, LoadedChannelRead>();
-  for (const channel of channels) {
-    const read = channelReadEpochs.get(channel);
-    if (read !== undefined && Number.isFinite(read.issuedEpoch) && Number.isFinite(read.repliedEpoch)) {
-      readEpochs.set(channel, read);
-    }
-  }
-  // Until every compared channel is stamped this only tells a window that has no previous period
-  // from one that has; it is never the anchor of a published result.
-  const anchorEpoch =
-    readEpochs.size > 0
-      ? Math.min(...[...readEpochs.values()].map((read) => read.issuedEpoch))
-      : nowEpoch;
-  // Before anything about completeness: a window with no previous period cannot be fixed by loading.
-  const windowResult = computePriorWindow(state.timeWindow, anchorEpoch);
-  if (windowResult.status === "unavailable") {
-    publishComparisonUnavailable(windowResult.reason, windowResult.detail);
-    return;
-  }
-  const unstamped = channels.filter((channel) => !readEpochs.has(channel));
-  if (unstamped.length > 0) {
-    publishComparisonUnavailable(
-      "notReady",
-      `When ${unstamped.join(", ")} was read is not recorded, so the current period cannot be compared.`
-    );
-    return;
-  }
-
-  // The grid counts every selected channel that has records, wholly read or not. A channel left
-  // partly on screen by a stopped load, or cut off at the automatic load's bound, is a slice of its
-  // period; comparing a slice with a whole previous period would be a ratio of unlike sets.
-  const channelsWithRecords = new Set(state.records.map((record) => record.channel));
-  const notReadInFull = [...state.selectedChannels].filter(
-    (channel) => channelsWithRecords.has(channel) && !state.loadedChannels.has(channel)
-  );
-  const capped = [...state.selectedChannels].filter((channel) =>
-    state.coverageGaps.some(
-      (gap) =>
-        gap.endsWith(CAPPED_GAP_SUFFIX) &&
-        coverageBelongsToChannel(gap, channel, state.remoteMachine)
-    )
-  );
-  if (notReadInFull.length > 0 || capped.length > 0) {
-    publishComparisonUnavailable(
-      "currentPeriodIncomplete",
-      incompleteCurrentPeriodDetail(capped, notReadInFull, channels)
-    );
-    return;
-  }
-
-  const requested = buildServerFilter("all", state.filterEventIds, state.filterLevels);
-  const stale = [...readEpochs]
-    .filter(([, read]) => !readCoversCriteria(read, requested, anchorEpoch, windowResult.prior.lengthMs))
-    .map(([channel]) => channel);
-  if (stale.length > 0) {
-    publishComparisonUnavailable(
-      "currentPeriodIncomplete",
-      `Refresh ${stale.join(", ")} before comparing. The loaded events do not cover the current filters and time window.`
-    );
-    return;
-  }
-
-  // What is short in the current period of the channels compared. These do not stop a comparison,
-  // but a ratio against a clean previous period would otherwise read as complete.
-  // One list per cause, so the comparison limits each on its own.
-  const missingStarts = new Set<string>();
-  const possibleStarts = new Set<string>();
-  const reportedGaps = new Set<string>();
-  const currentPeriodHoleChannels = new Set<string>();
-  for (const [channel, read] of readEpochs) {
-    if (read.filter.time?.kind !== "last" || read.filter.time.milliseconds !== windowResult.prior.lengthMs) continue;
-    const startGap = channelStartGap(channel, read, anchorEpoch, windowResult.prior.lengthMs);
-    if (startGap !== null) {
-      (startGap.definite ? missingStarts : possibleStarts).add(startGap.text);
-      currentPeriodHoleChannels.add(channel);
-    }
-  }
-  const textCriterion = messageTextCriterionActive(visibility);
-  for (const detail of state.coverageDetails) {
-    if (detail.kind === "provider" && !textCriterion) continue;
-    const concerned = channels.filter((channel) =>
-      coverageBelongsToChannel(detail.source, channel, state.remoteMachine)
-    );
-    if (concerned.length > 0) {
-      reportedGaps.add(formatCoverageGap(detail));
-      for (const channel of concerned) currentPeriodHoleChannels.add(channel);
-    }
-  }
-  // Tail gaps are not among these: the comparison never counts the tail's events, so what the tail
-  // did or did not deliver does not bear on its completeness. The note below covers it.
-
-  // What the tail appends to the compared channels is on the grid and never counted, whatever its
-  // timestamp. The note says so without a number: the tail keeps appending after the result is on
-  // show, and a count taken here would drift from the rows then on the grid (a consumer states the
-  // number from `countCurrentPeriod`, over the same records as its counts). It is given when a
-  // compared channel already holds the tail's rows, which a later load keeps for the channels it
-  // does not read, or is being tailed now, so the rows that are about to arrive are announced too.
-  const comparedChannels = new Set(channels);
-  let tailTouchesCompared = state.tailRequestId !== null &&
-    channels.some((channel) => state.tailChannels.has(channel));
-  const unplaced: EvtxRecord[] = [];
-  for (const record of state.records) {
-    if (!comparedChannels.has(record.channel)) continue;
-    if (isTailAppended(record)) tailTouchesCompared = true;
-    else if (isUnplaced(record)) unplaced.push(record);
-  }
-  if (unplaced.length > 0) {
-    for (const { channel } of selectVisibleRecords({ ...visibility, records: unplaced })) {
-      currentPeriodHoleChannels.add(channel);
-      reportedGaps.add(`${channel}: a visible event has no usable timestamp or level and could not be counted.`);
-    }
-  }
-  const notes = tailTouchesCompared
-    ? ["Events the live tail appends to the compared channels are not counted in the current period."]
-    : [];
-  // A collector's forwarded events arrive through subscriptions, in batches, after they were
-  // written. The current period was read once; the previous period is read later and includes its
-  // own late arrivals, so the current side can be low against it.
-  if (channels.some((channel) => channel.toLowerCase() === "forwardedevents")) {
-    notes.push(
-      "ForwardedEvents is delivered by subscriptions; events written to it after the read are not counted, so the current period can be low against the previous period."
-    );
-  }
-
-  let scansStarted = false;
-  const session = beginLiveComparison({
-    window: state.timeWindow,
-    anchorEpoch,
-    remote: state.remoteMachine !== null,
-    notes,
-    currentPeriodGaps: [[...missingStarts], [...possibleStarts], [...reportedGaps]],
-    currentPeriodHoleChannels: [...currentPeriodHoleChannels],
-    channels,
-    visibility,
-    cancelQuery: (requestId) => {
-      if (!scansStarted) return;
-      invoke("evtx_cancel_channel_query", { requestId }).catch((error: unknown) => {
-        console.warn("[evtx] Failed to cancel the previous-period comparison:", error);
-      });
-    },
-  });
-  if (!session) return;
-
-  const remoteMachine = state.remoteMachine;
-  const filter: ServerFilter = {
-    ...requested,
-    time: { kind: "between", from: session.prior.from, to: session.prior.to },
-  };
-  const request = { requestId: session.requestId };
-  const projection = comparisonProjection(visibility);
-  const pool = (async () => {
-    try {
-      await invoke("evtx_register_channel_query", request);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      for (const channel of channels) session.failed(channel, reason);
-      return;
-    }
-    if (!session.isActive()) return;
-
-    scansStarted = true;
-    await mapWithConcurrency(channels, MAX_CONCURRENT_CHANNEL_QUERIES, async (channel) => {
-      if (!session.isActive()) return;
-      let result: EvtxParseResult;
-      try {
-        // A cap would make the previous period a different sample from the one
-        // it is compared with. The comparison discards batches after counting.
-        result = await invokeChannelQuery(
-          session.requestId,
-          remoteMachine,
-          channel,
-          null,
-          filter,
-          projection
-        );
-      } catch (error) {
-        session.failed(channel, error instanceof Error ? error.message : String(error));
-        return;
-      }
-      session.replied(channel, result);
-    });
-  })().finally(async () => {
-    // Keep the shared flag until all issued workers have settled, even when the UI returns early.
-    try {
-      await invoke("evtx_release_channel_query", request);
-    } catch (error) {
-      console.warn("[evtx] Failed to release the previous-period query:", error);
-    }
-  });
-  // The UI returns on cancel or supersession while the pool drains and releases the group.
-  // The session drops late replies.
-  pool.catch((error: unknown) => {
-    console.debug("[evtx] A previous-period comparison read ended in an error:", error);
-  });
-  await Promise.race([pool, session.done]);
-  await session.done;
 }
