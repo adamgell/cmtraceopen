@@ -968,6 +968,77 @@ fn an_unreadable_device_record_is_not_evidence_of_the_workload_owner() {
 }
 
 #[test]
+fn client_template_versions_preserve_supported_install_events() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 19);
+    assert_eq!(bundle.events.len(), 1);
+    for version in [None, Some(0), Some(1)] {
+        bundle.events[0].event_version = version;
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(snapshot.update_chain.state, UpdateChainState::Installed);
+        assert_eq!(snapshot.input_coverage.unmapped_event_ids, 0);
+    }
+}
+
+#[test]
+fn client_template_versions_limit_adapter_hints_to_supported_inputs() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 19);
+    assert_eq!(bundle.events.len(), 1);
+    let event = &mut bundle.events[0];
+    let evidence_id = event.context.evidence_ref.evidence_id.clone();
+    event.named_data.push(IntuneNamedValue {
+        name: "cmtraceUpdatePhase".to_owned(),
+        value: "install".to_owned(),
+    });
+    event.named_data.push(IntuneNamedValue {
+        name: "cmtraceUpdateOutcome".to_owned(),
+        value: "succeeded".to_owned(),
+    });
+    event.event_id = 9999;
+    assert_eq!(
+        analyze_update_bundle(&bundle).update_chain.state,
+        UpdateChainState::Installed
+    );
+
+    for id in [16, 17, 18, 19, 20, 21, 22, 25, 26, 31, 41, 43, 44] {
+        bundle.events[0].event_id = id;
+        bundle.events[0].event_version = Some(0);
+        assert_eq!(
+            analyze_update_bundle(&bundle)
+                .input_coverage
+                .unmapped_event_ids,
+            0
+        );
+        bundle.events[0].event_version = Some(1);
+        let snapshot = analyze_update_bundle(&bundle);
+        if matches!(id, 19 | 20 | 25 | 26 | 31 | 41 | 43 | 44) {
+            assert_eq!(snapshot.input_coverage.unmapped_event_ids, 0);
+        } else {
+            assert_eq!(snapshot.update_chain.state, UpdateChainState::NotObserved);
+            assert_eq!(
+                cited_evidence(&snapshot, "intune/windows/updates/evidence/unknown-schema"),
+                vec![evidence_id.clone()]
+            );
+        }
+    }
+    for id in [19, 9999] {
+        bundle.events[0].event_id = id;
+        bundle.events[0].event_version = Some(255);
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(snapshot.update_chain.state, UpdateChainState::NotObserved);
+        assert_eq!(
+            cited_evidence(&snapshot, "intune/windows/updates/evidence/unknown-schema"),
+            vec![evidence_id.clone()]
+        );
+    }
+}
+
+#[test]
 fn an_unknown_client_event_version_cannot_establish_installation() {
     let scenario = "policy-applied-update-installed-no-observed-restart";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
