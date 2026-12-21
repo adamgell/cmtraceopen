@@ -19,7 +19,7 @@ fn evidence_omissions_belong_to_each_finding_and_its_event_copy() {
         .collect();
     summary.findings = findings.clone();
     summary.events[0].findings = findings.clone();
-    let bounded = bound_diagnosis_response(summary);
+    let bounded = bound_diagnosis_response(summary, &HashMap::new());
     let gap = bounded
         .coverage_gaps
         .iter()
