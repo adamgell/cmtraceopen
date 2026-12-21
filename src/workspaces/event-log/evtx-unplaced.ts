@@ -16,8 +16,7 @@
  *   preview's length.
  * - The spec's row caption names text-log lines. Events with no parseable timestamp are on the same
  *   list, so that sentence is used only when the list is complete and every item is a log line.
- * - The engine's item carries an origin and a reason and nothing else. There is no message
- *   column because there is no message to show (recorded deviation from 8.11a).
+ * - The pane displays the engine's bounded message. Clipboard rows contain origin metadata only.
  */
 import { getBaseName } from "../../lib/file-paths";
 import type { SourceOpenMode } from "../../lib/tab-snapshot-cache";
@@ -51,6 +50,8 @@ export interface UnplacedRow {
   label: string;
   /** `originContext`: machine and source. */
   context: string;
+  /** The engine's bounded preview, shown only in the pane. */
+  message: string;
   /** `originDetail`, for a tooltip. */
   detail: string;
   /** `line 7` for a log line, `record 88456` (or `no record ID`) for an event. Never a time. */
@@ -83,6 +84,7 @@ function toRow(item: UnplacedItem, index: number): UnplacedRow {
     originId,
     label: originLabel(origin),
     context: originContext(origin),
+    message: item.message,
     detail: originDetail(origin),
   };
   if (isEventOrigin(origin)) {
@@ -187,8 +189,7 @@ function unplacedRowText(row: UnplacedRow): string {
 }
 
 /**
- * "Copy as text": the header, the caption, one line per row, and the omitted line. The same words
- * as the pane, so a pasted copy cannot read as more complete than the list.
+ * Copy the header, caption, source metadata and omission count. Leave message previews in the pane.
  */
 export function unplacedCopyText(view: UnplacedView): string {
   const lines = [unplacedHeader(view), notPlacedCaption(view), ""];

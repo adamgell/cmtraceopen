@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { deferred } from "../../test-utils/deferred";
@@ -84,6 +84,7 @@ const timeline: UnifiedTimeline = {
         recordId: 1234,
       },
       reason: "missingTimestamp",
+      message: "Paged event 0",
     },
   ],
   edges: [],
@@ -158,6 +159,7 @@ describe("UnifiedTimelineView", () => {
       screen.getByText("1 timeline item could not be placed: no timestamp"),
     ).toBeInTheDocument();
     expect(screen.getByText("Enrollment failed")).toBeInTheDocument();
+    expect(screen.getByText("Paged event 0")).toBeInTheDocument();
   });
   it("renders actionable details when every entry is unplaced", () => {
     render(
@@ -169,6 +171,7 @@ describe("UnifiedTimelineView", () => {
     expect(screen.getByText("Security (4624)")).toBeInTheDocument();
     expect(screen.getByText("machine unknown · capture.evtx")).toBeInTheDocument();
     expect(screen.getByText("No timestamp")).toBeInTheDocument();
+    expect(within(screen.getByRole("listitem")).getByText("Paged event 0")).toBeInTheDocument();
   });
 
   it("shows exact, candidate, ambiguous, and coverage states", () => {

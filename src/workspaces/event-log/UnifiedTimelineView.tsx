@@ -35,6 +35,13 @@ import { timelineStripLayout } from "./evtx-timeline-strip";
  * are equal today.
  */
 const EDGE_EVIDENCE_ROWS_SHOWN = 100;
+const unplacedMessageStyle = {
+  width: "100%",
+  minWidth: 0,
+  whiteSpace: "pre-wrap",
+  overflowWrap: "anywhere",
+  color: tokens.colorNeutralForeground1,
+} as const;
 
 /**
  * The total a page reports for a preview IT carries, or null when it cannot be trusted: missing,
@@ -818,6 +825,7 @@ export function UnifiedTimelineView({
                     title={originDetail(entry.origin)}
                     style={{
                       display: "flex",
+                      flexWrap: "wrap",
                       alignItems: "center",
                       gap: "10px",
                       padding: "6px 8px",
@@ -861,6 +869,7 @@ export function UnifiedTimelineView({
                       {originContext(entry.origin)}
                     </span>
                     <span style={{ color: tokens.colorNeutralForeground3 }}>No timestamp</span>
+                    {entry.message && <div style={unplacedMessageStyle}>{entry.message}</div>}
                   </div>
                 ))}
               </div>
@@ -1043,6 +1052,7 @@ export function UnifiedTimelineView({
                 >
                   {isEventOrigin(unplaced.origin) ? "Unplaced event" : "Unplaced log"}: no timestamp ·{" "}
                   {originContext(unplaced.origin)}
+                  {unplaced.message && <div style={unplacedMessageStyle}>{unplaced.message}</div>}
                 </div>
               ))}
               {unplacedCount === null && (

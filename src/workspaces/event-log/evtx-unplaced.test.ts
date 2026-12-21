@@ -24,6 +24,7 @@ import type { UnplacedItem } from "./unified-timeline";
 function logItem(n: number, file = `C:\\Logs\\ccm${n % 3}.log`): UnplacedItem {
   return {
     reason: "missingTimestamp",
+    message: `message ${n}`,
     origin: {
       kind: "log",
       file,
@@ -40,6 +41,7 @@ function logItem(n: number, file = `C:\\Logs\\ccm${n % 3}.log`): UnplacedItem {
 function eventItem(n: number, recordIdText: string | null = String(88_000 + n)): UnplacedItem {
   return {
     reason: "missingTimestamp",
+    message: `message ${n}`,
     origin: {
       kind: "event",
       stableId: `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`,

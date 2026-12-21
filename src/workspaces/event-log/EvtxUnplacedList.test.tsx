@@ -27,6 +27,7 @@ const FILE = "C:\\Logs\\IntuneManagementExtension.log";
 function logItem(n: number, file = FILE): UnplacedItem {
   return {
     reason: "missingTimestamp",
+    message: `message ${n}`,
     origin: {
       kind: "log",
       file,
@@ -43,6 +44,7 @@ function logItem(n: number, file = FILE): UnplacedItem {
 function eventItem(n: number): UnplacedItem {
   return {
     reason: "missingTimestamp",
+    message: `message ${n}`,
     origin: {
       kind: "event",
       stableId: `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`,
@@ -130,6 +132,28 @@ describe("what it shows", () => {
     expect(rows[0]).toHaveTextContent("line 7");
     expect(rows[2]).toHaveTextContent("EVT");
     expect(rows[2]).toHaveTextContent("record 88001");
+  });
+
+  it("shows projected messages with their origins while keeping copies and navigation scoped", async () => {
+    singleFileViewer();
+    const items = [
+      { ...logItem(7), message: "line 7 in writer.cpp" },
+      { ...eventItem(1), message: "Paged event 1" },
+    ];
+    mount({ list: { items, total: 5 } });
+    const rows = within(screen.getByRole("list", { name: "Unplaced entries" })).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    expect(within(rows[0]).getByText(items[0].message)).toBeInTheDocument();
+    expect(within(rows[1]).getByText(items[1].message)).toBeInTheDocument();
+    expect(rows[1]).toHaveTextContent("record 88001");
+    expect(screen.getByTestId("unplaced-omitted")).toHaveTextContent("3 omitted");
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await waitFor(() => expect(onReply).toHaveBeenCalled());
+    for (const item of items) expect(writeText).not.toHaveBeenCalledWith(expect.stringContaining(item.message));
+    expect(openButtons()).toHaveLength(1);
+    fireEvent.click(within(rows[0]).getByRole("button", { name: /^Open in Log Viewer: / }));
+    expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 7 });
+    expect(useUiStore.getState().activeView).toBe("log");
   });
 
   it("uses the spec's sentence for a complete list of log lines", () => {
