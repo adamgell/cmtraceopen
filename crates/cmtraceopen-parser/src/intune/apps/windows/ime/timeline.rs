@@ -1,13 +1,17 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use chrono::NaiveDateTime;
+use jiff::{civil::DateTime, tz::Offset};
 
 use super::models::{IntuneEvent, IntuneEventType, IntuneStatus, IntuneTimestampBounds};
+use crate::timestamp::{
+    clock_has_leap_second, parse_rfc3339_with_leap, truncate_fraction_to_nanoseconds,
+    EvidenceTimestamp,
+};
 
 struct TimelineEvent {
     event: IntuneEvent,
-    parsed_time: Option<NaiveDateTime>,
+    parsed_time: Option<EvidenceTimestamp>,
     source_identity: String,
 }
 
@@ -56,13 +60,13 @@ pub fn build_timeline(events: Vec<IntuneEvent>) -> Vec<IntuneEvent> {
             .start_time
             .as_deref()
             .and_then(parse_timestamp)
-            .map(|dt| dt.and_utc().timestamp_millis());
+            .map(EvidenceTimestamp::epoch_millis);
         entry.event.end_time_epoch = entry
             .event
             .end_time
             .as_deref()
             .and_then(parse_timestamp)
-            .map(|dt| dt.and_utc().timestamp_millis());
+            .map(EvidenceTimestamp::epoch_millis);
     }
 
     timeline.into_iter().map(|entry| entry.event).collect()
@@ -172,7 +176,7 @@ fn is_rotation_suffix(value: &str) -> bool {
     normalized.len() == 8 && normalized.chars().all(|ch| ch.is_ascii_digit())
 }
 
-fn parsed_event_time(event: &IntuneEvent) -> Option<NaiveDateTime> {
+fn parsed_event_time(event: &IntuneEvent) -> Option<EvidenceTimestamp> {
     event
         .start_time
         .as_deref()
@@ -180,29 +184,31 @@ fn parsed_event_time(event: &IntuneEvent) -> Option<NaiveDateTime> {
         .or_else(|| event.end_time.as_deref().and_then(parse_timestamp))
 }
 
-pub fn parse_timestamp(value: &str) -> Option<NaiveDateTime> {
+/// Interpret IME display clocks on the UTC calculation axis and preserve explicit offsets.
+pub fn parse_timestamp(value: &str) -> Option<EvidenceTimestamp> {
     const FORMATS: &[&str] = &[
         "%m-%d-%Y %H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S%.f",
         "%Y/%m/%d %H:%M:%S%.f",
     ];
 
+    let parsing_text = truncate_fraction_to_nanoseconds(value);
     for format in FORMATS {
-        if let Ok(parsed) = NaiveDateTime::parse_from_str(value, format) {
-            return Some(parsed);
+        if let Ok(parsed) = DateTime::strptime(format, parsing_text.as_ref()) {
+            let instant = Offset::UTC.to_timestamp(parsed).ok()?;
+            return EvidenceTimestamp::new(instant, clock_has_leap_second(value));
         }
     }
 
     // RFC 3339 / ISO 8601 with timezone (e.g. "2024-01-15T10:30:00.000Z")
-    // IME parser produces timestamp_utc in this format via to_rfc3339_opts().
-    chrono::DateTime::parse_from_rfc3339(value)
-        .map(|dt| dt.naive_utc())
-        .ok()
+    // IME parser produces timestamp_utc in this format as UTC.
+    let (instant, leap) = parse_rfc3339_with_leap(value).ok()?;
+    EvidenceTimestamp::new(instant, leap)
 }
 
 pub fn calculate_timestamp_bounds(events: &[IntuneEvent]) -> Option<IntuneTimestampBounds> {
-    let mut earliest: Option<(NaiveDateTime, String)> = None;
-    let mut latest: Option<(NaiveDateTime, String)> = None;
+    let mut earliest = None;
+    let mut latest = None;
 
     for event in events {
         if let Some(timestamp) = event.start_time.as_deref() {
@@ -224,8 +230,8 @@ pub fn calculate_timestamp_bounds(events: &[IntuneEvent]) -> Option<IntuneTimest
 }
 
 fn update_timestamp_bounds(
-    earliest: &mut Option<(NaiveDateTime, String)>,
-    latest: &mut Option<(NaiveDateTime, String)>,
+    earliest: &mut Option<(EvidenceTimestamp, String)>,
+    latest: &mut Option<(EvidenceTimestamp, String)>,
     value: &str,
 ) {
     let Some(parsed) = parse_timestamp(value) else {
@@ -251,7 +257,7 @@ pub fn calculate_time_span(events: &[IntuneEvent]) -> Option<String> {
     let bounds = calculate_timestamp_bounds(events)?;
     let start = parse_timestamp(bounds.first_timestamp.as_deref()?)?;
     let end = parse_timestamp(bounds.last_timestamp.as_deref()?)?;
-    let duration = end.signed_duration_since(start).num_milliseconds() as f64 / 1000.0;
+    let duration = end.duration_since(start).as_millis() as f64 / 1000.0;
 
     if duration < 0.0 {
         None
@@ -306,7 +312,6 @@ fn format_duration(total_secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Timelike;
 
     #[test]
     fn test_format_duration() {
@@ -587,7 +592,7 @@ mod tests {
     fn parse_timestamp_handles_rfc3339() {
         let result = parse_timestamp("2024-01-15T10:30:00.000Z");
         assert!(result.is_some());
-        let dt = result.unwrap();
+        let dt = Offset::UTC.to_datetime(result.unwrap().instant());
         assert_eq!(dt.hour(), 10);
         assert_eq!(dt.minute(), 30);
     }
@@ -596,7 +601,7 @@ mod tests {
     fn parse_timestamp_handles_rfc3339_with_offset() {
         let result = parse_timestamp("2024-01-15T10:30:00.000+05:00");
         assert!(result.is_some());
-        let dt = result.unwrap();
+        let dt = Offset::UTC.to_datetime(result.unwrap().instant());
         // naive_utc converts to UTC: 10:30 +05:00 = 05:30 UTC
         assert_eq!(dt.hour(), 5);
         assert_eq!(dt.minute(), 30);

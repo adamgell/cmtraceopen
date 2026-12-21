@@ -776,7 +776,7 @@ struct ProcessedIntuneFile {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TimestampCandidate {
-    pub(crate) parsed: chrono::NaiveDateTime,
+    pub(crate) parsed: cmtraceopen_parser::timestamp::EvidenceTimestamp,
     pub(crate) raw: String,
 }
 
@@ -1316,7 +1316,7 @@ fn synthesize_downloads_from_events(events: &[IntuneEvent]) -> Vec<DownloadStat>
         let timestamp_epoch = timestamp
             .as_deref()
             .and_then(timeline::parse_timestamp)
-            .map(|dt| dt.and_utc().timestamp_millis());
+            .map(|timestamp| timestamp.epoch_millis());
 
         downloads.push(DownloadStat {
             content_id: content_id.clone(),
@@ -1904,15 +1904,16 @@ mod tests {
     }
 
     #[test]
-    fn merge_synthesized_downloads_still_covers_the_no_extraction_case() {
+    fn merge_synthesized_downloads_preserves_the_leap_epoch_without_extracted_stats() {
         let mut downloads: Vec<DownloadStat> = Vec::new();
+        let timestamp = "2016-12-31T23:59:60.100Z";
         let events = vec![IntuneEvent {
             id: 1,
             event_type: IntuneEventType::ContentDownload,
             name: "Download (aaaa)".to_string(),
             guid: Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string()),
             status: IntuneStatus::Failed,
-            start_time: Some("01-15-2024 10:00:05.000".to_string()),
+            start_time: Some(timestamp.to_string()),
             end_time: None,
             duration_secs: None,
             error_code: None,
@@ -1929,6 +1930,21 @@ mod tests {
         assert_eq!(added, 1);
         assert_eq!(downloads.len(), 1);
         assert!(!downloads[0].success);
+        assert_eq!(downloads[0].timestamp.as_deref(), Some(timestamp));
+        assert_eq!(downloads[0].timestamp_epoch, Some(1_483_228_800_100));
+    }
+
+    #[test]
+    fn report_timestamp_bounds_preserve_the_order_of_recorded_leap_seconds() {
+        let regular = "12-31-2016 23:59:59.900";
+        let leap = "12-31-2016 23:59:60.100";
+        let mut earliest = None;
+        let mut latest = None;
+        super::update_timestamp_candidate(&mut earliest, &mut latest, leap);
+        super::update_timestamp_candidate(&mut earliest, &mut latest, regular);
+
+        assert_eq!(earliest.unwrap().raw, regular);
+        assert_eq!(latest.unwrap().raw, leap);
     }
 
     #[test]
@@ -2257,6 +2273,50 @@ mod tests {
                 .map(|item| item.file_path.as_str()),
             Some("C:/Logs/AppWorkload.log")
         );
+    }
+
+    #[test]
+    fn oversized_message_coverage_is_visible_with_or_without_ime_events() {
+        use crate::intune::apps::windows::ime::models::EventLogAnalysis;
+        use cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES;
+        use serde_json::{from_value, json};
+
+        let mut summary = build_summary(&[], &[]);
+        let coverage = finalize_coverage(Vec::new(), &[], &[]);
+        let entry = |size| {
+            from_value(json!({
+                "id": 0, "channel": "DeviceManagementAdmin", "channelDisplay": "",
+                "provider": "", "eventId": 0, "severity": "Error", "timestamp": "",
+                "message": "x".repeat(size), "sourceFile": ""
+            }))
+            .unwrap()
+        };
+        let limit = MAX_REDACTION_TEXT_BYTES;
+        for count in [0, 1] {
+            summary.total_events = count;
+            let evaluate = |size| {
+                let analysis = EventLogAnalysis {
+                    entries: vec![entry(limit), entry(size), entry(size)],
+                    ..Default::default()
+                };
+                build_diagnostics_confidence(&summary, &coverage, &[], &[], &Some(analysis))
+            };
+            let control = evaluate(limit);
+            let actual = evaluate(limit + 1);
+            assert_eq!(actual.level, control.level);
+            assert_eq!(actual.score, control.score);
+            let notice =
+                "Error-code matching skipped 2 Windows Event Log messages larger than 256 KiB.";
+            assert!(!control.reasons.iter().any(|reason| reason == notice));
+            assert_eq!(
+                actual
+                    .reasons
+                    .iter()
+                    .filter(|reason| *reason == notice)
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]

@@ -37,6 +37,32 @@ describe("EvtxCoverageBanner archive provenance", () => {
     ).toHaveLength(2);
   });
 
+  it("counts omitted archive members without counting the marker as a member", () => {
+    const marker = {
+      path: "<metadata summary>",
+      kind: "binary",
+      outcome: "limit",
+      omittedCount: 2,
+    } as const;
+    useEvtxStore.setState({
+      archiveMembers: [
+        ...Array.from({ length: 4_095 }, (_, index) => ({
+          path: `bundle.zip::dir-${index}`,
+          kind: "directory" as const,
+          outcome: "inventoryOnly" as const,
+        })),
+        marker,
+      ],
+    });
+
+    render(<EvtxCoverageBanner />);
+
+    expect(screen.getByText("4097 archive members in this view")).toBeVisible();
+    expect(screen.getByText("Archive member provenance (4097)")).toBeInTheDocument();
+    expect(screen.getByText("2 member details omitted")).toBeVisible();
+    expect(screen.queryByText(/\bgaps? in this view/)).not.toBeInTheDocument();
+  });
+
   it("reports the full archive count when member messages reach the display limit", () => {
     useEvtxStore.setState({
       archiveMembers: Array.from({ length: 4_098 }, (_, index) => ({

@@ -752,11 +752,11 @@ mod tests {
     #[test]
     fn stage_stall_warning_at_3() {
         use crate::secureboot::models::{LogSession, LogSource};
-        use chrono::Utc;
+        use jiff::Timestamp;
 
         let make_session = |stage| LogSession {
             source: LogSource::Detect,
-            started_at: Utc::now(),
+            started_at: Timestamp::now().into(),
             ended_at: None,
             result_stage: Some(stage),
             result_outcome: None,
@@ -776,11 +776,11 @@ mod tests {
     #[test]
     fn stage_stall_error_at_7() {
         use crate::secureboot::models::{LogSession, LogSource};
-        use chrono::Utc;
+        use jiff::Timestamp;
 
         let make_session = |stage| LogSession {
             source: LogSource::Detect,
-            started_at: Utc::now(),
+            started_at: Timestamp::now().into(),
             ended_at: None,
             result_stage: Some(stage),
             result_outcome: None,

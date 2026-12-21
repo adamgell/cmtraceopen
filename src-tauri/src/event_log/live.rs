@@ -1521,13 +1521,67 @@ impl Drop for ActiveTail {
         self.session.take();
     }
 }
-#[cfg(target_os = "windows")]
-static ACTIVE_TAILS: LazyLock<Mutex<HashMap<String, ActiveTail>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(all(test, target_os = "windows"))]
+#[path = "tests/stop_retry.rs"]
+mod stop_retry;
 
 #[cfg(target_os = "windows")]
-fn active_tails() -> &'static Mutex<HashMap<String, ActiveTail>> {
-    &ACTIVE_TAILS
+#[derive(Default)]
+struct TailRegistry {
+    active: HashMap<String, ActiveTail>,
+    // Only completed stops can be replayed. A retry consumes its receipt.
+    stopped: VecDeque<(String, HashMap<String, EvtxTailStatus>)>,
+}
+
+#[cfg(target_os = "windows")]
+impl TailRegistry {
+    fn take_receipt(&mut self, key: &str) -> Option<EvtxTailStatus> {
+        let index = self
+            .stopped
+            .iter()
+            .position(|(_, replies)| replies.contains_key(key))?;
+        let replies = &mut self.stopped[index].1;
+        let status = replies.remove(key);
+        if replies.is_empty() {
+            self.stopped.remove(index);
+        }
+        status
+    }
+
+    fn insert(&mut self, key: String, tail: ActiveTail) {
+        self.take_receipt(&key);
+        self.active.insert(key, tail);
+    }
+
+    fn remember_stop(&mut self, key: String, status: &EvtxTailStatus) {
+        // One frontend request stops every loaded channel in parallel. Even a
+        // large channel list must not evict the first reply of that same Stop.
+        const MAX_STOP_REQUESTS: usize = 128;
+        if self.active.contains_key(&key) {
+            return;
+        }
+        if let Some((_, replies)) = self
+            .stopped
+            .iter_mut()
+            .find(|(id, _)| id == &status.request_id)
+        {
+            replies.entry(key).or_insert_with(|| status.clone());
+            return;
+        }
+        if self.stopped.len() == MAX_STOP_REQUESTS {
+            self.stopped.pop_front();
+        }
+        self.stopped.push_back((
+            status.request_id.clone(),
+            HashMap::from([(key, status.clone())]),
+        ));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn active_tails() -> &'static Mutex<TailRegistry> {
+    static REGISTRY: LazyLock<Mutex<TailRegistry>> = LazyLock::new(Mutex::default);
+    &REGISTRY
 }
 #[cfg(target_os = "windows")]
 fn merge_tail_coverage_gaps(stored: &Mutex<Vec<String>>, gaps: &mut Vec<String>) {
@@ -2089,11 +2143,17 @@ pub fn start_channel_tail(
 #[cfg(target_os = "windows")]
 pub fn stop_channel_tail(request_id: &str, channel: &str) -> Result<EvtxTailStatus, String> {
     let key = tail_key(request_id, channel);
-    let tail = active_tails()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&key)
-        .ok_or_else(|| format!("live tail {channel} for request {request_id} was not found"))?;
+    let tail = {
+        let mut registry = active_tails()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(tail) = registry.active.remove(&key) else {
+            return registry.take_receipt(&key).ok_or_else(|| {
+                format!("live tail {channel} for request {request_id} was not found")
+            });
+        };
+        tail
+    };
     let status_request_id = tail.request_id.clone();
     let status_channel = tail.channel.clone();
     let status_mode = tail.mode;
@@ -2105,14 +2165,20 @@ pub fn stop_channel_tail(request_id: &str, channel: &str) -> Result<EvtxTailStat
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    Ok(EvtxTailStatus {
+    let status = EvtxTailStatus {
         request_id: status_request_id,
         channel: status_channel,
         mode: status_mode,
         active: false,
         next_sequence,
         coverage_gaps,
-    })
+    };
+    // Record the final counters only after the subscription or worker is gone.
+    active_tails()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remember_stop(key, &status);
+    Ok(status)
 }
 #[cfg(target_os = "windows")]
 fn tail_key(request_id: &str, channel: &str) -> String {

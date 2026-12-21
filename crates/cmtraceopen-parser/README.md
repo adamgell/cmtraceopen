@@ -23,7 +23,7 @@ The crate is deliberately narrow, which is what makes it reusable:
 - **No platform lock-in.** No `windows`/`winreg` crates, no Tauri, no `rayon`. Windows *log formats* are parsed anywhere — you can analyze ConfigMgr logs on Linux or macOS.
 - **Compiles to `wasm32-unknown-unknown`** as well as native targets.
 
-Dependencies are limited to `serde`, `serde_json`, `regex`, `chrono`, `encoding_rs`, `log`, `thiserror`, and `base64`.
+Dependencies are limited to `serde`, `serde_json`, `regex`, `jiff`, `encoding_rs`, `log`, `thiserror`, `base64`, and `sha2`.
 
 ## Install
 
@@ -145,13 +145,26 @@ The crate also carries the pure-analysis layers the app builds on top of parsing
 
 ### 0.4.0 API migration (unreleased)
 
-Windows Firewall support (#814) and DsRegCmd event-log linking (#870) add public Rust fields and enum variants. Downstream source changes may be required even though older JSON payloads remain readable:
+Pass `jiff::Timestamp` to APIs that take an evaluation clock. DsRegCmd evidence fields use `cmtraceopen_parser::timestamp::EvidenceTimestamp` to retain a recorded leap second. Call `.instant()` for the underlying Jiff timestamp. Jiff supports a narrower range of calendar years than Chrono.
+
+Windows Firewall support (#814), DsRegCmd event-log linking (#870) and the DsRegCmd MDM split (#869) add public Rust fields and enum variants. Downstream callers may need to update their code and serialized evidence.
+
+The parser rejects a `scheduledTaskEvidence` object with an empty `enterpriseMgmtGuids` list unless it includes `"querySucceeded": true`. Missing, null or false status cannot establish an empty task query. Native bundle imports discard invalid task evidence and leave the enrollment verdict unknown. Only the status file selected by a capture can inherit that capture’s evidence. Opening another file in the same folder analyzes it independently.
 
 - `LogEntry` struct literals need `firewall: None` for other formats, or a `..Default::default()` update. Serialized entries omit absent firewall metadata; deserialization defaults a missing field to `None`.
 - `ParseResult` and `ParsedChunk` struct literals need `firewall_coverage: None` when no firewall coverage exists. Exhaustive destructuring must include the field or use `..`.
 - Exhaustive matches on `ParserKind` and `ParserImplementation` must handle `WindowsFirewall`. `LogFormat` has no new variant; use parser selection to distinguish Windows Firewall records.
 - A firewall wall-clock value without a confirmed UTC basis has no absolute `timestamp`. Preserve its display value and time-basis metadata instead of assigning the viewer's timezone.
 - `DsregcmdDiagnosticInsight` struct literals need `related_error_codes: Vec::new()`. The field lists the `0x` error codes a DsRegCmd rule matched on token boundaries in the fields it reads, and the analyzer uses it to link event-log entries to diagnostics. JSON without the field still deserializes to an empty list, and `DsregcmdAnalysisResult` now fills `correlation_links` on its event-log analysis, replacing any links the bundle carried. Exhaustive destructuring of the struct must include the field or use `..`.
+- `DsregcmdDerived` struct literals need `mdm_urls_present` and `confirmed_enrollment_count`. Use `None` for fields without captured evidence. `mdm_urls_present` is `Some(true)` when the capture shows `MdmUrl` or `MdmComplianceUrl`. Empty values, `-`, and `n/a` provide no URL evidence.
+- `DsregcmdDerived::mdm_enrolled` changed meaning. It no longer follows URL presence:
+  - `Some(true)` when an enrollment with reconciled `EnrollmentState` 1 matches an EnterpriseMgmt scheduled task GUID.
+  - `Some(false)` only when a readable Enrollments export contains no enrollments and a successful EnterpriseMgmt query found no tasks.
+  - `None` when either source is missing or unreadable, the export lacks its root key, or the two sources disagree. Bundles without a task evidence file leave enrollment unknown.
+
+  Callers that read `mdm_enrolled` as "an MDM URL is present" must read `mdm_urls_present`. `analyze_text` without bundle evidence now returns `mdm_enrolled: None`. The `enrollment-missing-on-joined` rule fires exactly when `mdm_enrolled` is `Some(false)` on an Entra-joined device, so it can fire when MDM URLs are present and never fires on missing, unreadable or conflicting evidence.
+- `dsregcmd::extended::unbraced_guid` validates an enrollment GUID and returns its unbraced spelling with the original letter case.
+- `DsregcmdEnrollmentEvidence::enrollment_count` counts enrollment registry keys. `confirmed_enrollment_count` counts distinct registry GUIDs with reconciled state 1 and a matching task GUID. It is `None` when either source was uncollected. The `multiple-enrollments` rule fires when more than one enrollment is confirmed in the capture.
 
 These source API changes require the parser version to advance to `0.4.0`. Crate publication remains a separate step.
 
