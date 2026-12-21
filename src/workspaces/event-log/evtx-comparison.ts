@@ -17,7 +17,7 @@
 
 import { create } from "zustand";
 import { EVTX_COLUMNS, mappedColumnProperty, type EvtxFixedColumnId } from "./evtx-columns";
-import { assertParseResultShape, formatCoverageGap } from "./evtx-coverage";
+import { assertParseResultShape, formatCoverageGap, mergeCoverageGaps } from "./evtx-coverage";
 import { isEventRecord, selectVisibleRecords, type VisibleRecordsInput } from "./evtx-filter";
 import {
   EVTX_TIME_WINDOW_MS,
@@ -1319,13 +1319,18 @@ export function beginLiveComparison(input: LiveComparisonInput): LiveComparisonS
       if (!stream || stream.settled) return;
       try {
         const checked = assertParseResultShape(result);
+        // Remove display copies before filtering provider gaps so an irrelevant provider
+        // diagnostic cannot come back through errorMessages and hide a genuine zero.
+        const unmatched = new Set(checked.errorMessages);
+        const gaps: string[] = [];
+        for (const gap of checked.coverageGaps) {
+          const message = formatCoverageGap(gap);
+          unmatched.delete(message);
+          if (gap.kind !== "provider" || session.providerGapsMatter) gaps.push(message);
+        }
         stream.reply = {
           expected: checked.totalRecords,
-          // A provider-description failure leaves every count intact unless a criterion reads the
-          // message text, in which case an event can drop out of the count for text it never had.
-          gaps: checked.coverageGaps
-            .filter((coverageGap) => coverageGap.kind !== "provider" || session.providerGapsMatter)
-            .map(formatCoverageGap),
+          gaps: mergeCoverageGaps(gaps, [...unmatched]),
           replyRecords: checked.records.length,
         };
       } catch (error) {
