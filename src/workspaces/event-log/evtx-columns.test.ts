@@ -172,6 +172,31 @@ describe("columnValue", () => {
 });
 
 describe("the timestamp column", () => {
+  it("leaves an unparsed Windows timestamp blank in both zones", () => {
+    for (const originKind of ["event", undefined] as const) {
+      const event = record({ originKind, timestamp: "raw-timestamp-only", timestampEpoch: null });
+      for (const zone of ["utc", "local"] as const) {
+        expect(columnValue(event, "timestamp", zone)).toBe("");
+      }
+    }
+  });
+
+  it("keeps a yearless archive stamp and still formats genuine epoch zero", () => {
+    const source = "logs.zip::mixed.log";
+    const yearless = record({
+      originKind: "log", sourceLabel: source, channel: source, eventRecordId: 3,
+      timestamp: "Jul 29 09:15:32", timestampEpoch: null,
+    });
+    const epoch = record({
+      originKind: "log", sourceLabel: source, channel: source, eventRecordId: 1,
+      timestamp: "1970-01-01 01:00:00.000", timestampEpoch: 0,
+    });
+    for (const zone of ["utc", "local"] as const) {
+      expect(columnValue(yearless, "timestamp", zone)).toBe("Jul 29 09:15:32");
+      expect(columnValue(epoch, "timestamp", zone)).toBe(formatEventTime(0, zone));
+    }
+  });
+
   it("agrees with the day the same record groups under", () => {
     // The bug this replaced: the column printed the raw UTC string Windows wrote while grouping
     // bucketed by local date, so an evening event could show a UTC time from the following day

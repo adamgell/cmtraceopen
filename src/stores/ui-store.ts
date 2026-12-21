@@ -5,6 +5,8 @@ import {
   clampLogListFontSize,
   DEFAULT_LOG_DETAILS_FONT_SIZE,
   DEFAULT_LOG_LIST_FONT_SIZE,
+  DEFAULT_LOG_TEXT_LINE_LIMIT,
+  normalizeLogTextLineLimit,
 } from "../lib/log-accessibility";
 import type { ThemeId } from "../lib/themes/types";
 import { DEFAULT_THEME_ID, getAllThemes } from "../lib/themes";
@@ -175,6 +177,7 @@ export interface UiState {
    */
   elevationPrompt: ElevationPrompt | null;
   logListFontSize: number;
+  logTextLineLimit: number;
   logDetailsFontSize: number;
   fontFamily: string | null;
   themeId: ThemeId;
@@ -235,6 +238,7 @@ export interface UiState {
   setFileAssociationPromptBusy: (busy: boolean) => void;
   setElevationPrompt: (prompt: ElevationPrompt | null) => void;
   setLogListFontSize: (fontSize: number) => void;
+  setLogTextLineLimit: (limit: number) => void;
   increaseLogListFontSize: () => void;
   decreaseLogListFontSize: () => void;
   resetLogListFontSize: () => void;
@@ -381,6 +385,10 @@ const sanitizePersistedUiState = (
     sanitized.logListFontSize = clampLogListFontSize(base);
   }
 
+  if (sanitized.logTextLineLimit !== undefined) {
+    sanitized.logTextLineLimit = normalizeLogTextLineLimit(sanitized.logTextLineLimit);
+  }
+
   if (sanitized.logDetailsFontSize !== undefined) {
     const raw = Number(sanitized.logDetailsFontSize);
     const base = Number.isFinite(raw) ? raw : DEFAULT_LOG_DETAILS_FONT_SIZE;
@@ -427,6 +435,7 @@ export const useUiStore = create<UiState>()(
       fileAssociationPromptBusy: false,
       elevationPrompt: null,
       logListFontSize: DEFAULT_LOG_LIST_FONT_SIZE,
+      logTextLineLimit: DEFAULT_LOG_TEXT_LINE_LIMIT,
       logDetailsFontSize: DEFAULT_LOG_DETAILS_FONT_SIZE,
       fontFamily: null,
       themeId: DEFAULT_THEME_ID,
@@ -608,6 +617,8 @@ export const useUiStore = create<UiState>()(
         })),
       setLogListFontSize: (fontSize) =>
         set({ logListFontSize: clampLogListFontSize(fontSize) }),
+      setLogTextLineLimit: (limit) =>
+        set({ logTextLineLimit: normalizeLogTextLineLimit(limit) }),
       increaseLogListFontSize: () =>
         set((state) => ({
           logListFontSize: clampLogListFontSize(state.logListFontSize + 1),
@@ -627,6 +638,7 @@ export const useUiStore = create<UiState>()(
       resetLogAccessibilityPreferences: () =>
         set({
           logListFontSize: DEFAULT_LOG_LIST_FONT_SIZE,
+          logTextLineLimit: DEFAULT_LOG_TEXT_LINE_LIMIT,
           logDetailsFontSize: DEFAULT_LOG_DETAILS_FONT_SIZE,
           fontFamily: null,
           themeId: DEFAULT_THEME_ID,
@@ -867,6 +879,7 @@ export const useUiStore = create<UiState>()(
       name: "cmtraceopen-ui-preferences",
       partialize: (state) => ({
         logListFontSize: state.logListFontSize,
+        logTextLineLimit: state.logTextLineLimit,
         logDetailsFontSize: state.logDetailsFontSize,
         fontFamily: state.fontFamily,
         themeId: state.themeId,

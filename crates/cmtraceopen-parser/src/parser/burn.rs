@@ -69,9 +69,7 @@ pub fn parse_lines(lines: &[&str], file_path: &str) -> (Vec<LogEntry>, u32) {
             let severity = severity_from_letter(sev_letter);
 
             // Parse ISO timestamp: YYYY-MM-DDTHH:MM:SS
-            let timestamp = chrono::NaiveDateTime::parse_from_str(ts_str, "%Y-%m-%dT%H:%M:%S")
-                .ok()
-                .map(|dt| dt.and_utc().timestamp_millis());
+            let timestamp = crate::parser::parse_utc_millis("%Y-%m-%dT%H:%M:%S", ts_str);
 
             let timestamp_display = ts_str
                 .replace('T', " ")
