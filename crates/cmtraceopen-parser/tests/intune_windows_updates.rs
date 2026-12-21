@@ -967,6 +967,37 @@ fn an_unreadable_device_record_is_not_evidence_of_the_workload_owner() {
     );
 }
 
+#[test]
+fn an_unknown_client_event_version_cannot_establish_installation() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    assert_eq!(
+        analyze_update_bundle(&bundle).update_chain.state,
+        UpdateChainState::Installed
+    );
+
+    let install = bundle
+        .events
+        .iter_mut()
+        .find(|event| event.event_id == 19)
+        .expect("the successful install fixture carries event 19");
+    let evidence_id = install.context.evidence_ref.evidence_id.clone();
+    install.event_version = Some(255);
+
+    let snapshot = analyze_update_bundle(&bundle);
+    assert_ne!(snapshot.update_chain.state, UpdateChainState::Installed);
+    assert!(snapshot
+        .update_chain
+        .transactions
+        .iter()
+        .all(|tx| tx.state != UpdateTransactionState::Installed));
+    assert_eq!(
+        cited_evidence(&snapshot, "intune/windows/updates/evidence/unknown-schema"),
+        vec![evidence_id]
+    );
+}
+
 /// The two evidence findings cite their own records: one is about records that
 /// were read and did not map, the other about records that could not be read.
 #[test]
