@@ -106,13 +106,15 @@ describe("restoreSession filter restore (issue #193)", () => {
     expect(useUiStore.getState().recentSessions[0]).toBe(path);
   });
 
-  it.each(["native refusal", "invalid JSON", "invalid session shape"])(
+  it.each(["native refusal", "non-string IPC result", "invalid JSON", "invalid session shape"])(
     "leaves existing state intact after %s",
     async (failure) => {
       useLogStore.setState({ highlightText: "keep highlight", findQuery: "keep query" });
       useUiStore.setState({ recentSessions: ["/tmp/previous.cmtrace"] });
       if (failure === "native refusal") {
         vi.mocked(invoke).mockRejectedValue(new Error("linked session entry"));
+      } else if (failure === "non-string IPC result") {
+        vi.mocked(invoke).mockResolvedValueOnce([sessionJson([])]);
       } else {
         mockRestoreContent(failure === "invalid JSON" ? "ordinary non-JSON text" : "{}");
       }

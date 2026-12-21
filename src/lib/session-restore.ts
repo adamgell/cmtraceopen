@@ -29,7 +29,9 @@ export async function restoreSession(sessionPath: string): Promise<string | null
     // current menu uses openSessionDialog; persisted recent-session paths do
     // not yet have a UI consumer. Rust bounds the file read and rejects linked
     // session entries; JSON parsing and session-shape validation remain here.
-    content = await invoke<string>("read_session_file", { path: sessionPath });
+    const result = await invoke<unknown>("read_session_file", { path: sessionPath });
+    if (typeof result !== "string") return null;
+    content = result;
   } catch (error) {
     console.error("[session] failed to read session file", { sessionPath, error });
     return null;

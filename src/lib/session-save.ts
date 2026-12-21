@@ -90,12 +90,19 @@ export async function saveSession(): Promise<string | null> {
     workspaceState,
   };
 
-  const filePath = await save({
+  const options = {
     title: "Save Session",
     filters: [{ name: "CMTrace Session", extensions: ["cmtrace"] }],
     defaultPath: "session.cmtrace",
-  });
-
+  };
+  let filePath = await save(options);
+  // Only the picker can grant access and confirm overwriting a different path.
+  while (filePath && !/[^/\\]\.cmtrace$/i.test(filePath)) {
+    filePath = await save({
+      ...options,
+      title: "Save Session — enter a filename ending in .cmtrace",
+    });
+  }
   if (!filePath) return null;
 
   await writeTextFile(filePath, JSON.stringify(session, null, 2));
