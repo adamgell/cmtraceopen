@@ -43,7 +43,7 @@ export const EVTX_LEVELS: readonly EvtxLevel[] = [
 ];
 
 /**
- * How many of `records` sit at each level, in one pass.
+ * Count loaded events by level in one pass. Archived text rows have their own log-entry count.
  *
  * The level toggles show these as the loaded totals, so callers pass the loaded records and not the
  * visible ones: a toggle's count is what turning it on can show, not what the other filters leave.
@@ -58,7 +58,9 @@ export function countByLevel(records: readonly EvtxRecord[]): Record<EvtxLevel, 
     Information: 0,
     Verbose: 0,
   };
-  for (const record of records) counts[record.level] += 1;
+  for (const record of records) {
+    if (record.originKind !== "log") counts[record.level] += 1;
+  }
   return counts;
 }
 

@@ -326,6 +326,7 @@ describe("cancelling an in-flight channel load", () => {
     const load = operation === "refresh" ? state.refreshLoadedChannels() : state.loadSelectedChannels();
     await vi.waitFor(() => expect(queries).toHaveLength(1));
     state.setFilterEventIds("1000");
+    state.setTimeWindow("7d");
     await cancelActiveLoad();
     if (beforeReply) state.setFilterEventIds("1001");
     if (stopAgain) await cancelActiveLoad();
@@ -345,8 +346,12 @@ describe("cancelling an in-flight channel load", () => {
     expect(queries).toHaveLength(2);
     expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({
       requestId: queries[1],
-      filter: expect.objectContaining({ eventIds: [{ kind: "single", id: freshId }] }),
+      filter: expect.objectContaining({
+        time: { kind: "last", milliseconds: 24 * 60 * 60 * 1000 },
+        eventIds: [{ kind: "single", id: freshId }],
+      }),
     }));
+    expect(useEvtxStore.getState().timeWindow).toBe("24h");
     expect(invoke.mock.calls.filter(([name]) => name === "evtx_cancel_channel_query")).toEqual([
       ["evtx_cancel_channel_query", { requestId: queries[0] }],
     ]);

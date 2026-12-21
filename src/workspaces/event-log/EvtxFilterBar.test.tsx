@@ -6,12 +6,16 @@ import { deferred } from "../../test-utils/deferred";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn().mockResolvedValue(() => undefined),
+  listen: vi.fn((name: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.set(name, handler);
+    return Promise.resolve(() => undefined);
+  }),
 }));
 
 import { EvtxFilterBar, eventLogTimeWindowSnapshotLabel } from "./EvtxFilterBar";
-import { buildFilterChips, type EvtxFilterChipInput } from "./EvtxFilterChips";
+import { buildFilterChips, EvtxFilterChips, type EvtxFilterChipInput } from "./EvtxFilterChips";
 import { moreFiltersActiveCount } from "./EvtxMoreFilters";
 import { EVTX_LEVELS } from "./evtx-filter";
 import { useSavedFilterStore } from "./evtx-filter-store";
@@ -105,6 +109,80 @@ describe("eventLogTimeWindowSnapshotLabel", () => {
 });
 
 describe("EvtxFilterBar row", () => {
+  it("restores a hidden partial live channel without selecting an unread channel", () => {
+    seed({
+      sourceMode: "live",
+      records: [record()],
+      channels: [
+        { name: "Application", eventCount: 1, sourceType: "live" },
+        { name: "Setup", eventCount: 0, sourceType: "live" },
+      ],
+      loadedChannels: new Set<string>(),
+    });
+    render(<><EvtxFilterBar nowEpoch={0} /><EvtxFilterChips visibleCount={0} loadedCount={1} /></>);
+    act(() => useEvtxStore.getState().toggleChannel("Application"));
+    expect(screen.getByRole("button", { name: "More filters · 1" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Remove Channels: 0 of 1" }));
+    expect([...useEvtxStore.getState().selectedChannels]).toEqual(["Application"]);
+    expect(screen.getByRole("button", { name: "More filters · 0" })).toBeInTheDocument();
+  });
+
+  it("warns when a level change re-reads a partial live channel", () => {
+    seed({ sourceMode: "live", records: [record()], loadedChannels: new Set<string>() });
+    render(<EvtxFilterBar nowEpoch={0} />);
+    expect(toggle("Information")).toHaveAccessibleDescription(/reloads/);
+    expect(toggle("Verbose")).not.toHaveAccessibleDescription(/reloads/);
+  });
+
+  it.each(["failed live read", "text only"] as const)("withholds event counts for %s", (source) => {
+    seed({
+      records: [],
+      loadedChannels: new Set<string>(),
+      filterSearch: "Example",
+      ...(source === "text only"
+        ? { sourceMode: null, channels: [], selectedChannels: new Set<string>() }
+        : { sourceMode: "live" as const, coverageGaps: ["Application: not read"] }),
+    });
+    render(<><EvtxFilterBar nowEpoch={0} /><EvtxFilterChips visibleCount={0} loadedCount={0} /></>);
+    for (const level of EVTX_LEVELS) {
+      expect(visibleCount(toggle(level))).toBe(UNKNOWN);
+      expect(toggle(level)).toHaveAccessibleDescription(/^Count not available/);
+    }
+    expect(screen.queryByText("Showing 0 of 0")).toBeNull();
+  });
+
+  it("counts only events by level when an archive also contains text logs", () => {
+    seed({
+      sourceMode: "files",
+      records: [record({ originKind: "log", level: "Error" }), record({ originKind: "event", level: "Warning" })],
+    });
+    render(<EvtxFilterBar nowEpoch={0} />);
+    expect(visibleCount(toggle("Error"))).toBe("0");
+    expect(toggle("Error")).toHaveAccessibleDescription("0 events loaded");
+    expect(visibleCount(toggle("Warning"))).toBe("1");
+    expect(toggle("Warning")).toHaveAccessibleDescription("1 event loaded");
+  });
+
+  it("labels archived text rows as log entries and withholds event counts", () => {
+    seed({
+      sourceMode: "files",
+      records: [record({ originKind: "log", level: "Error" }), record({ originKind: "log" })],
+      filterSearch: "Example",
+    });
+    render(<><EvtxFilterBar nowEpoch={0} /><EvtxFilterChips visibleCount={2} loadedCount={2} /></>);
+    for (const level of EVTX_LEVELS) {
+      expect(visibleCount(toggle(level))).toBe(UNKNOWN);
+      expect(toggle(level)).toHaveAccessibleDescription(/^Count not available/);
+    }
+    expect(screen.getByText("Showing 2 of 2 log entries")).toBeVisible();
+  });
+
+  it("reports zero after a completed live read with no records", () => {
+    seed({ sourceMode: "live", records: [] });
+    render(<EvtxFilterBar nowEpoch={0} />);
+    expect(visibleCount(toggle("Error"))).toBe("0");
+    expect(toggle("Error")).toHaveAccessibleDescription("0 events loaded");
+  });
   it("renders search, the Level group in spec order, and More filters with no active criteria", () => {
     seed();
     render(<EvtxFilterBar nowEpoch={0} />);
@@ -239,10 +317,22 @@ describe("level toggles", () => {
       });
 
     it("re-queries every loaded channel when a toggle changes what is sent, and shows the loading state", async () => {
-      const reply = deferred<unknown>();
-      invoke.mockImplementation(async (name: string) =>
-        name === "evtx_query_channels" ? reply.promise : undefined,
-      );
+      const reply = deferred<void>();
+      invoke.mockImplementation(async (name: string, args: { requestId: string; channels: string[] }) => {
+        if (name !== "evtx_query_channels") return undefined;
+        await reply.promise;
+        const channel = args.channels[0];
+        listeners.get("evtx-record-stream-complete")?.({
+          payload: { requestId: args.requestId, channel, sequenceCount: 0, totalRecords: 0 },
+        });
+        return {
+          records: [],
+          channels: [{ name: channel, eventCount: 0, sourceType: "live" }],
+          totalRecords: 0,
+          parseErrors: 0,
+          errorMessages: [],
+        };
+      });
       seed({ sourceMode: "live" });
       render(<EvtxFilterBar nowEpoch={0} />);
 
@@ -267,6 +357,16 @@ describe("level toggles", () => {
       // And an emptied record list is not available, never zero.
       expect(EVTX_LEVELS.map((level) => visibleCount(toggle(level)))).toEqual(Array(5).fill(UNKNOWN));
       expect(toggle("Error")).toHaveAccessibleDescription(/^Count not available/);
+      expect(useEvtxStore.getState().loadedChannels.size).toBe(0);
+      expect(toggle("Warning")).toHaveAccessibleDescription(/reloads the loaded channels/);
+      expect(toggle("Warning").title).toMatch(/reloads the loaded channels/);
+      fireEvent.click(toggle("Warning"));
+      await settle();
+      expect(queryCalls()).toHaveLength(1);
+      reply.resolve();
+      await waitFor(() => expect(queryCalls()).toHaveLength(2));
+      expect(queryCalls()[1][1]).toMatchObject({ channels: ["Application"], filter: { levels: [1, 2, 5] } });
+      await waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
     });
 
     it("does not re-query when the toggle leaves the server filter alone, and does not claim it will", async () => {
