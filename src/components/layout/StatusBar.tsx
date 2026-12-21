@@ -317,6 +317,17 @@ export function StatusBar() {
   const selectedId = useLogStore((s) => s.selectedId);
   const isLoading = useLogStore((s) => s.isLoading);
   const isPaused = useLogStore((s) => s.isPaused);
+  const firewallTailStopped = useLogStore((s) => {
+    const isStopped = (path: string) => {
+      const owner = s.firewallSources[path];
+      return owner !== undefined && !owner.active && (owner.watchEpoch > 0 || owner.displaced === true);
+    };
+    return s.sourceOpenMode === "aggregate-folder"
+      ? s.aggregateFiles.some((file) => file.firewallSessionId != null &&
+          file.firewallSessionId === s.firewallSources[file.filePath]?.sessionId && isStopped(file.filePath))
+      : s.sourceOpenMode === "single-file" && s.openFilePath !== null &&
+          s.ordinaryTailSeed === undefined && isStopped(s.openFilePath);
+  });
   const sourceStatus = useLogStore((s) => s.sourceStatus);
   const folderLoadProgress = useLogStore((s) => s.folderLoadProgress);
   const folderLoadCurrentFile = useLogStore((s) => s.folderLoadCurrentFile);
@@ -535,7 +546,9 @@ export function StatusBar() {
     ].filter(Boolean).join(" | ");
   } else if (activeView === "log") {
     leftParts = [
-      streamStatus.label,
+      firewallTailStopped && streamStatus.mode !== "loading"
+        ? "Firewall live updates stopped"
+        : streamStatus.label,
       uiChromeStatus.viewLabel,
       uiChromeStatus.detailsLabel,
       uiChromeStatus.infoLabel,

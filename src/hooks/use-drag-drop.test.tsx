@@ -49,7 +49,7 @@ describe("useDragDrop", () => {
     vi.clearAllMocks();
     onDragDropEventMock.mockResolvedValue(() => undefined);
     openPathForActiveWorkspaceMock.mockResolvedValue(undefined);
-    loadFilesAsLogSourceMock.mockResolvedValue(true);
+    loadFilesAsLogSourceMock.mockResolvedValue({ source: { kind: "folder", path: "/logs" }, files: [] });
     useUiStore.setState({
       activeWorkspace: "log",
       activeView: "log",

@@ -4,6 +4,8 @@ export interface FirewallSourceState {
   sessionId: string;
   watchEpoch: number;
   active: boolean;
+  /** A reread retired this native session, even if its first watch was pending. */
+  displaced?: boolean;
   coverage: FirewallCoverage;
   decoding: FirewallDecodingStatus;
   parseErrors: number;

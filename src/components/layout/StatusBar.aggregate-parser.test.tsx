@@ -98,6 +98,43 @@ describe("StatusBar aggregate parser reporting", () => {
     cleanup();
   });
 
+  it("shows the merged stream status after the previous Firewall watch ends", () => {
+    const previous = "/logs/pfirewall.log";
+    const paths = useLogStore.getState().aggregateFiles.map((file) => file.filePath);
+    const state = useLogStore.getState();
+    try {
+      for (const filePath of paths) {
+        setCachedTabSnapshot(filePath, {
+          entries: [{ ...entry(0), filePath }], totalLines: 1, byteOffset: 1,
+          formatDetected: "Timestamped", parserSelection: DEDICATED_SEMI_STRUCTURED,
+          sourceOpenMode: "single-file", selectedSourceFilePath: filePath,
+          activeColumns: ["message"], ordinaryTailSeed: filePath,
+        });
+      }
+      useLogStore.setState({
+        sourceOpenMode: "single-file", openFilePath: previous, aggregateFiles: [],
+        ordinaryTailSeed: undefined, isPaused: false, isLoading: false,
+      });
+      state.registerFirewallSource({
+        filePath: previous, firewallSessionId: "previous", entries: [], totalLines: 0,
+        parseErrors: 0, fileSize: 0, modifiedUnixMs: null, byteOffset: 0,
+        formatDetected: "Timestamped", parserSelection: DEDICATED_SEMI_STRUCTURED,
+      });
+      const control = state.beginFirewallWatch(previous, 1);
+      if (!control) throw new Error("Expected a Firewall watch");
+      state.createMergedTab(paths);
+      state.endFirewallWatch(previous, control);
+      expect(useLogStore.getState().sourceOpenMode).toBe("merged");
+      const { container } = render(<StatusBar />);
+      expect(container.textContent).toContain("Live");
+      expect(container.textContent).not.toContain("Firewall live updates stopped");
+      act(() => state.togglePause());
+      expect(container.textContent).toContain("Paused");
+    } finally {
+      clearAllTabSnapshots();
+    }
+  });
+
   it("reports comparison position and elapsed time despite colliding live IDs", () => {
     const a = { filePath: entry(0).filePath, label: "CBS.log" };
     const b = { filePath: "/Windows/Logs/DISM/dism.log", label: "dism.log" };

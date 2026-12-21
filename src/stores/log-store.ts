@@ -857,7 +857,7 @@ interface LogState {
   endOrdinaryWatches: (watches: ReadonlyMap<string, number>) => void;
   registerFirewallSource: (snapshot: ParseResult) => void;
   beginFirewallWatch: (filePath: string, epoch: number) => FirewallControlToken | undefined;
-  endFirewallWatch: (filePath: string, token: FirewallControlToken) => void;
+  endFirewallWatch: (filePath: string, token: FirewallControlToken, reason?: "reread") => void;
   applyFirewallTail: (payload: TailPayload) => void;
 
   hasActiveSource: () => boolean;
@@ -1115,16 +1115,17 @@ export const useLogStore = create<LogState>((set, get) => ({
     let token: FirewallControlToken | undefined;
     set(state => {
       const source = state.firewallSources[filePath];
-      if (!source || !Number.isSafeInteger(epoch) || epoch <= source.watchEpoch) return state;
+      if (!source || source.displaced || !Number.isSafeInteger(epoch) || epoch <= source.watchEpoch) return state;
       token = { sourceSessionId: source.sessionId, watchEpoch: epoch };
       return { firewallSources: { ...state.firewallSources, [filePath]: { ...source, watchEpoch: token.watchEpoch, active: true } } };
     });
     return token;
   },
-  endFirewallWatch: (filePath, token) => set(state => {
+  endFirewallWatch: (filePath, token, reason) => set(state => {
     const source = state.firewallSources[filePath];
     if (!sameFirewallControl(source, token)) return state;
-    return { firewallSources: { ...state.firewallSources, [filePath]: { ...source, active: false } } };
+    const ended = { ...source, active: false, ...(reason === "reread" && { displaced: true }) };
+    return { firewallSources: { ...state.firewallSources, [filePath]: ended } };
   }),
   applyFirewallTail: (payload) => {
     let applied = false;
