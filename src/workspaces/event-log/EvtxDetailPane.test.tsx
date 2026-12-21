@@ -348,6 +348,37 @@ describe("EvtxDetailPane rail layout", () => {
     expect(screen.getByText("Installation failed.")).toBeInTheDocument();
   });
 
+  it("keeps XML and expanded EventData when a live merge renumbers the selected event", () => {
+    const selected = { ...FULL, id: 0 };
+    useEvtxStore.setState({ records: [selected], selectedRecordId: selected.id });
+    render(<EvtxDetailPane />);
+    fireEvent.click(screen.getByRole("button", { name: "Show all 8" }));
+    fireEvent.click(screen.getByRole("tab", { name: "XML" }));
+
+    const older = { ...RECORD, id: 0, timestampEpoch: selected.timestampEpoch! - 1000 };
+    act(() => {
+      selected.id = 1;
+      useEvtxStore.setState({ records: [older, selected], selectedRecordId: selected.id });
+    });
+
+    expect.soft(screen.queryByLabelText("Raw event XML")).toHaveTextContent(FULL.rawXml);
+    fireEvent.click(screen.getByRole("tab", { name: "Details" }));
+    expect(screen.getByText("Field8")).toBeInTheDocument();
+  });
+
+  it("resets XML and expanded EventData when another observation takes the same grid ID", () => {
+    render(<EvtxDetailPane />);
+    fireEvent.click(screen.getByRole("button", { name: "Show all 8" }));
+    fireEvent.click(screen.getByRole("tab", { name: "XML" }));
+
+    const replacement = { ...FULL, message: RECORD.message, rawXml: RECORD.rawXml };
+    act(() => useEvtxStore.setState({ records: [replacement] }));
+
+    expect.soft(screen.queryByLabelText("Raw event XML")).toBeNull();
+    expect.soft(screen.queryByText(replacement.message)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show all 8" })).toHaveAttribute("aria-expanded", "false");
+  });
+
   it("closes: clears the selection and returns the rail to Insights", () => {
     render(<EvtxDetailPane />);
 
@@ -402,6 +433,33 @@ describe("EvtxDetailPane rail extras", () => {
       "aria-disabled",
       "true",
     );
+  });
+
+  it.each([
+    ["Previous event", 2],
+    ["Next event", 3],
+  ] as const)("uses the renumbered neighbor for %s with unchanged visible membership", (name, expectedId) => {
+    const selected = rec(0, { eventId: 200 });
+    const previous = rec(1, { eventId: 100 });
+    const next = rec(2, { eventId: 300 });
+    const visible = [selected, previous, next];
+    useEvtxStore.setState({ records: visible, selectedRecordId: selected.id, sortField: "eventId" });
+    render(<EvtxDetailPane visibleRecords={visible} />);
+
+    // A filtered-out tail event sorts after the selection in storage, before both neighbors.
+    const hidden = rec(1, {
+      eventRecordId: 900,
+      timestampEpoch: selected.timestampEpoch! + 1000,
+      eventId: 150,
+    });
+    act(() => {
+      previous.id = 2;
+      next.id = 3;
+      useEvtxStore.setState({ records: [selected, hidden, previous, next] });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name }));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(expectedId);
   });
 
   it("follows the grid's sort direction", () => {
@@ -479,8 +537,17 @@ describe("EvtxDetailPane rail extras", () => {
     });
   });
 
+  it("does not show epoch zero for an undated selection", () => {
+    const undated = [rec(1, { timestamp: "", timestampEpoch: null })];
+    useEvtxStore.setState({ records: undated });
+    render(<EvtxDetailPane visibleRecords={undated} />);
+    expect(screen.getByRole("region", { name: "Event log details" })).not.toHaveTextContent(
+      "1970-01-01 00:00:00.000",
+    );
+  });
+
   it("counts same ID and provider occurrences, never binning a record without a timestamp", () => {
-    const withBad = [...records, rec(3, { timestampEpoch: 0 }), rec(4, { provider: "Other" })];
+    const withBad = [...records, rec(3, { timestampEpoch: null }), rec(4, { provider: "Other" })];
     useEvtxStore.setState({ records: withBad });
     render(<EvtxDetailPane visibleRecords={withBad} />);
 
@@ -533,6 +600,7 @@ describe("EvtxDetailPane rail extras", () => {
 
   const finding: DiagnosisFinding = {
     findingId: "f-9",
+    evidenceOmitted: 0,
     class: "confirmedFailure",
     severity: "error",
     confidence: "high",

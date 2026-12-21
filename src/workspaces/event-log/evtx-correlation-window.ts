@@ -211,6 +211,9 @@ async function readCorrelationWindow(
       ? "The event-log analysis returned another window."
       : null);
   if (mismatch !== null) return dropped(mismatch, calls);
+  if (first.items.length > limit) {
+    return dropped("The event-log analysis returned more rows than were asked for.", calls);
+  }
 
   const items: TimelineItem[] = [];
   let retainedBytes = 0;
@@ -270,6 +273,9 @@ async function readCorrelationWindow(
     }
     const problem = replyProblem(page, status, at);
     if (problem !== null) return dropped(problem, calls);
+    if (page.totalItems !== first.totalItems) {
+      return dropped("The event-log analysis session changed while paging.", calls);
+    }
     if (page.items.length > clip) {
       return dropped("The event-log analysis returned more rows than were asked for.", calls);
     }

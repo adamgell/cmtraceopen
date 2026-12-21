@@ -489,6 +489,7 @@ export function EvtxCorrelationLanes({
                           data-pinned={marker.placement.pinned ?? undefined}
                           tabIndex={marker.id === tabStopId ? 0 : -1}
                           aria-label={markerName(marker)}
+                          aria-disabled={variant === "dock" && !onActivate ? true : undefined}
                           title={markerName(marker)}
                           style={{
                             left: `calc(${pct(marker.placement.x)} - ${CORRELATION_MARKER_HIT_PX / 2}px)`,

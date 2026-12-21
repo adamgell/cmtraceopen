@@ -33,6 +33,7 @@ import {
   formatDayClock,
   TIME_RANGE_SEPARATOR,
   timeRangeNeedsYear,
+  timeZoneLabel,
   type EvtxTimeZoneMode,
 } from "./evtx-time";
 import type { EvtxLevel } from "./types";
@@ -196,9 +197,15 @@ export function spanText(
   startMs: number | null,
   endMs: number | null,
   mode: EvtxTimeZoneMode,
+  includeZone = false,
 ): string | null {
   if (startMs === null || endMs === null) return null;
-  return `${formatClock(startMs, mode, true)}${TIME_RANGE_SEPARATOR}${formatClock(endMs, mode, true)}`;
+  const from = formatClock(startMs, mode, true);
+  const to = formatClock(endMs, mode, true);
+  const first = timeZoneLabel(mode, startMs);
+  const last = timeZoneLabel(mode, endMs);
+  if (first !== last) return `${from} (${first})${TIME_RANGE_SEPARATOR}${to} (${last})`;
+  return `${from}${TIME_RANGE_SEPARATOR}${to}${includeZone ? ` (${last})` : ""}`;
 }
 
 // ---- lanes --------------------------------------------------------------------------------------
@@ -492,6 +499,8 @@ export interface ChainPlotInput {
    * loaded link" are facts about the entry itself and are unchanged. Defaults to true.
    */
   selectionIdentified?: boolean;
+  /** Keep this placed member visible when the marker cap would omit it. */
+  selectedMemberId?: string | null;
   markerCap?: number;
   connectorCap?: number;
 }
@@ -583,7 +592,14 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
   const context = [...(input.nearby ?? [])]
     .filter((item) => !memberIds.has(timelineOriginId(item.origin)))
     .sort((a, b) => a.timestampMs - b.timestampMs || compareStrings(timelineOriginId(a.origin), timelineOriginId(b.origin)));
-  const drawnMembers = placed.slice(0, markerCap);
+  const drawnMembers = placed.slice(0, markerCap).map((entry, sequenceIndex) => ({ ...entry, sequenceIndex }));
+  if (input.selectedMemberId != null && drawnMembers.length > 0 && placed.length > drawnMembers.length) {
+    const sequenceIndex = placed.findIndex((entry) => entry.id === input.selectedMemberId);
+    const selected = placed[sequenceIndex];
+    if (selected !== undefined && sequenceIndex >= drawnMembers.length) {
+      drawnMembers[drawnMembers.length - 1] = { ...selected, sequenceIndex };
+    }
+  }
   const drawnContext = context.slice(0, markerCap);
 
   const laneInfos = describeLanes([
@@ -622,7 +638,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
     };
   };
 
-  const members = drawnMembers.map((entry, index) => marker(entry.id, entry.item, "member", index));
+  const members = drawnMembers.map(({ id, item, sequenceIndex }) => marker(id, item, "member", sequenceIndex));
   const nearby = drawnContext.map((item) =>
     marker(timelineOriginId(item.origin), item, "nearby", null),
   );

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
-import { countByLevel, EVTX_LEVELS } from "./evtx-filter";
+import { countByLevel, countScopeReferences, EVTX_LEVELS } from "./evtx-filter";
 import { displayReference } from "./evtx-engine-compaction-test-fixtures";
 import {
   buildEvidenceIndex,
@@ -87,7 +87,7 @@ describe("buildSameIdSeries", () => {
     const window = [
       selected,
       record(2, { timestampEpoch: 5000 }),
-      record(3, { timestampEpoch: 0 }),
+      record(3, { timestampEpoch: null }),
       record(4, { timestampEpoch: Number.NaN }),
       record(5, { timestampEpoch: 9000, eventId: 999 }),
     ];
@@ -104,8 +104,18 @@ describe("buildSameIdSeries", () => {
     expect(series.occurrences).toBe(1);
   });
 
+  it("bins epoch zero and counts undated matches without binning them", () => {
+    const epoch = record(1, { timestampEpoch: 0 });
+    const missing = record(2, { timestampEpoch: null });
+    expect(buildSameIdSeries([missing, epoch], epoch, 2)).toEqual({
+      occurrences: 2,
+      bins: [1, 0],
+      firstEpoch: 0,
+    });
+  });
+
   it("returns no bins and no first time when no match has a usable timestamp", () => {
-    const selected = record(1, { timestampEpoch: 0 });
+    const selected = record(1, { timestampEpoch: null });
     expect(buildSameIdSeries([selected], selected)).toEqual({
       occurrences: 1,
       bins: [],
@@ -154,6 +164,7 @@ function findingWith(...refs: ReturnType<typeof evidence>[]): DiagnosisFinding {
     title: "t",
     summary: "s",
     evidence: refs,
+    evidenceOmitted: 0,
     coverageGaps: [],
     recommendedChecks: [],
   };
@@ -276,15 +287,23 @@ describe("findingForRecord", () => {
   it("matches when the provider and channel were digest-bounded in transit", () => {
     const longProvider = `Microsoft-Windows-${"Very".repeat(80)}-Provider`;
     const longChannel = `${longProvider}/Admin`;
-    const rec = record(1, { provider: longProvider, channel: longChannel });
+    const computer = `HOST-${"SERVER".repeat(60)}`;
+    const sourceLabel = `D:/Cases/${"Folder".repeat(60)}/System.evtx`;
+    const rec = record(1, { provider: longProvider, channel: longChannel, computer, sourceLabel });
     const bound = (value: string) =>
-      boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
-    const finding = findingWith(
-      evidence({ provider: bound(longProvider), channel: bound(longChannel) }),
-    );
+      boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, true);
+    const projected = {
+      provider: bound(longProvider),
+      channel: bound(longChannel),
+      machine: bound(computer),
+      source: boundUtf8WithDigest(sourceLabel, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT),
+    };
+    const finding = findingWith(evidence(projected));
     expect(findingForRecord([finding], rec, [rec])).toBe(finding);
+    const unrelated = findingWith(evidence({ ...projected, source: bound(sourceLabel) }));
+    expect(findingForRecord([unrelated], rec, [rec])).toBeNull();
     // Another record whose long provider differs does not match, though the prefix is shared.
-    const other = record(1, { provider: `${longProvider}-b`, channel: longChannel });
+    const other = record(1, { ...rec, provider: `${longProvider}-b` });
     expect(findingForRecord([finding], other, [other])).toBeNull();
   });
   it("matches evidence the diagnosis compacted at 4096 bytes (compact_display_text), and only the record it was compacted from", () => {
@@ -601,6 +620,22 @@ describe("scopeForFinding", () => {
       const loadedTwice = find(findingWith(evidence({ recordId: 1001 }), evidence({ recordId: 1001 })), loaded);
       expect(loadedTwice.references).toEqual([[loaded[0]]]);
       expect(loadedTwice.records).toEqual(loaded);
+    });
+
+    it("counts equivalent event identities once before and after pruning", () => {
+      const loaded = record(1);
+      const scope = find(findingWith(
+        evidence({ recordId: 1001 }),
+        evidence({ recordId: 1001, recordIdText: "0" }),
+        evidence({ recordId: 7, recordIdText: "1001" }),
+        evidence({ recordId: 9999 }),
+        evidence({ recordId: 9999, recordIdText: "" }),
+      ), [loaded]);
+      expect.soft(scope.records).toEqual([loaded]);
+      expect.soft(scope.references).toEqual([[loaded], []]);
+      expect.soft(scope.counts.notLoaded).toBe(1);
+      const pruned = scope.references.map((refs) => refs.filter((candidate) => candidate !== loaded));
+      expect(countScopeReferences(pruned, 0, false).notLoaded).toBe(2);
     });
 
     it("counts a reference with no usable identity once however often it is cited", () => {

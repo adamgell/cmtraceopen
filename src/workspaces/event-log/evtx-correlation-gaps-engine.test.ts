@@ -12,10 +12,8 @@
  * a TypeScript module) and scanned for the three ways a gap gets its `source`: a `*_SOURCE: &str`
  * constant, a string literal, or an expression naming an origin id. Two paths are scanned:
  * - every `TimelineCoverageGap { source ... }` construction in the three files;
- * - the first element of every `.insert((source, reason))` into the reducer's two gap sets,
- *   `fanout_gaps` and `gap_set` (unified_timeline/mod.rs), which the reducer turns into gaps at
- *   :1128-1131. That path carries fixed sources too (the truncation source), so it is not only
- *   per-origin.
+ * - tuple inserts into `fanout_gaps` and `gap_set`, including the record reuse helper.
+ *   The two extend paths and the final pair conversion are pinned separately.
  * Only the code above each file's `#[cfg(test)] mod` is read, so test fixtures never count.
  *
  * What the scan does not prove, as text-scan limits:
@@ -29,9 +27,8 @@
  *   a tuple fails the lookup; one used some other way is not seen;
  * - the gap sets are followed by name. What the last test checks is that every `insert` into them
  *   is one of the scanned `insert((` tuples (a tuple built first and inserted whole fails), that
- *   the only `extend` is the one pinned form, that no other method is called, and that exactly one
- *   shorthand `{ source, reason }` construction turns the pairs into gaps. It does not see an
- *   iterator chain built from `into_iter()` into a new set.
+ *   the two extends match their pinned forms, and that one cloned pair conversion emits gaps.
+ *   This scan cannot follow arbitrary aliases or a new set built from an iterator.
  */
 import { describe, expect, it } from "vitest";
 import analysisSessionRaw from "../../../src-tauri/src/event_log/analysis_session.rs?raw";
@@ -67,37 +64,19 @@ const DIAGNOSIS_ONLY_CONSTANTS = [
   "TEXT_DIAGNOSIS_PROJECTION_SOURCE",
 ];
 
-/**
- * `TimelineCoverageGap { source ... }` expressions that evaluate to an ORIGIN ID, so the gap is
- * about one origin. Each is the variable the engine builds the gap with:
- * - `stable_id.clone()`: unified_timeline/mod.rs:521 (identity alias conflicts), :597 and :605
- *   (process-start identity);
- * - `origin_id`: mod.rs:717 (duplicate origin coalesced);
- * - `left.clone()`: mod.rs:1020 and :1029 (candidate budget, ambiguous candidates), where `left`
- *   is the edge's left endpoint origin id;
- * - `source`: mod.rs:1131, the shorthand that turns every `(source, reason)` pair of `gap_set`
- *   into a gap. It is a MIXED stream, not an origin id: the pairs come from the tuple inserts
- *   below (per-origin ids and the fixed truncation source) and from the observations' own gaps
- *   (the constructions above). Its contents are checked at their inserts, not here.
- */
-const PER_ORIGIN_EXPRESSIONS = ["stable_id.clone()", "origin_id", "left.clone()", "source"];
-
-/**
- * First elements of the reducer's `.insert((source, reason))` calls that are ORIGIN IDS. Each is
- * pinned by name; the fixed ones are named constants and are classified instead.
- * - `id.clone()` and `id`: unified_timeline/mod.rs:797, :805, :814, :856, :872, :880, :918, where
- *   `id` iterates the member origin ids of an identity group that hit the member limit or the
- *   relation budget;
- * - `observation.origin_id.clone()`: mod.rs:1106 (machine identity unavailable) and :1114
- *   (secondary identity only).
- * The fixed source the tuples carry is CORRELATION_GAP_TRUNCATION_SOURCE, at :996 and :1072.
- */
+/** Origin, surviving copy, omitted or skipped endpoint, and the opposite endpoint. */
+const PER_ORIGIN_EXPRESSIONS = [
+  "stable_id.clone()", "origin_id", "origin_id(best)", "left.clone()",
+  "source.to_owned()", "source.to_string()", "other.clone()",
+  // Mixed stream checked at the writes and pinned to one conversion below.
+  "source.clone()",
+];
 const PER_ORIGIN_TUPLE_SOURCES = ["id.clone()", "id", "observation.origin_id.clone()"];
-
-/** The one way an observation's own gaps enter `gap_set` (mod.rs:1094-1100); see the extend pin. */
 const PINNED_EXTEND = /gap_set\s*\.extend\(\s*observation\s*\.coverage_gaps\s*\.iter\(\)\s*\.cloned\(\)\s*\.map\(\|gap\|\s*\(gap\.source,\s*gap\.reason\)\)\s*,?\s*\)/g;
-/** What the reducer may do with its two gap sets: feed them, count them, and read them out. */
-const GAP_SET_METHODS = ["insert", "extend", "len", "into_iter"];
+const OMITTED_EXTEND = /gap_set\s*\.extend\(\s*origins_with_omitted_peers\s*\.into_iter\(\)\s*\.map\(\|\(id,\s*reason\)\|\s*\(id\.to_string\(\),\s*reason\.reason\(\)\.to_owned\(\)\)\)\s*,?\s*\)/g;
+const REUSE_HELPER = /fn\s+event_record_reuse_gap\(\)\s*->\s*TimelineCoverageGap\s*\{\s*TimelineCoverageGap\s*\{\s*source:\s*([^,}]+),/;
+const REUSE_INSERT = /let\s+gap\s*=\s*event_record_reuse_gap\(\);\s*gap_set\.insert\(\(gap\.source,\s*gap\.reason\)\);/g;
+const GAP_SET_METHODS = ["insert", "extend", "len", "iter"];
 
 /** The code above the first `#[cfg(test)] mod`: test fixtures are not engine behaviour. */
 function productionCode(text: string): string {
@@ -150,7 +129,10 @@ const GAP_SET_CALL = /\b(?:fanout_gaps|gap_set)\s*\.(\w+)\(/g;
 /** The first element of every `.insert((source, reason))` into the reducer's two gap sets. */
 function tupleInserts(): TupleInsert[] {
   const pattern = /\b(?:fanout_gaps|gap_set)\s*\.insert\(\s*\(\s*([^,]+?)\s*,/g;
-  return [...productionCode(reducerSource).matchAll(pattern)].map((match) => ({
+  const code = productionCode(reducerSource);
+  const reuseSource = REUSE_HELPER.exec(code)?.[1]?.trim();
+  const resolved = reuseSource === undefined ? code : code.replace(REUSE_INSERT, () => `gap_set.insert((${reuseSource}, gap.reason));`);
+  return [...resolved.matchAll(pattern)].map((match) => ({
     file: REDUCER_FILE,
     expression: (match[1] ?? "").trim(),
   }));
@@ -188,12 +170,13 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
       "TIMELINE_MESSAGE_PROJECTION_SOURCE",
       "TIMELINE_TRANSPORT_PROJECTION_SOURCE",
     ]);
-    expect(constructions.length).toBeGreaterThanOrEqual(13);
+    expect(constructions.length).toBeGreaterThanOrEqual(18);
     expect(constructions.map((entry) => entry.file)).toEqual(
       expect.arrayContaining(Object.keys(ENGINE_FILES)),
     );
-    // Seven group-member inserts, two truncation inserts, two per-observation inserts.
-    expect(tuples.length).toBeGreaterThanOrEqual(11);
+    // Four member, two truncation, one record reuse and two observation inserts.
+    expect(tuples.length).toBeGreaterThanOrEqual(9);
+    expect([...productionCode(reducerSource).matchAll(REUSE_INSERT)]).toHaveLength(1);
     expect(tuples.map((entry) => entry.expression)).toEqual(
       expect.arrayContaining(["id.clone()", "CORRELATION_GAP_TRUNCATION_SOURCE.to_string()", "observation.origin_id.clone()"]),
     );
@@ -234,6 +217,7 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
       "timeline-correlation-projection",
       "timeline-item-projection",
       "timeline-message-projection",
+      "timeline-record-id-collision",
       "timeline-transport-projection",
     ]);
   });
@@ -302,10 +286,10 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
       ).toBe(0);
       expect(classified.global || DISPLAY_GAP_SOURCES.has(source), `"${source}" is neither global nor display`).toBe(true);
     }
-    expect([...new Set(fixed)]).toEqual(["correlation"]);
+    expect([...new Set(fixed)].sort()).toEqual(["correlation", "timeline-record-id-collision"]);
   });
 
-  it("feeds the reducer's gap sets only by tuple insert and the one pinned extend", () => {
+  it("feeds the reducer's gap sets only by tuple insert and the two pinned extends", () => {
     // Without this, a third way in (another extend, a merge) would add sources the scans above
     // never see.
     const code = productionCode(reducerSource);
@@ -313,30 +297,29 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
     expect(methods.filter((method) => !GAP_SET_METHODS.includes(method))).toEqual([]);
     const extended = methods.filter((method) => method === "extend").length;
     expect([...code.matchAll(PINNED_EXTEND)].length, "the observations' gaps no longer enter gap_set by the pinned extend").toBe(1);
-    expect(extended, "gap_set or fanout_gaps is extended some other way").toBe(1);
+    expect([...code.matchAll(OMITTED_EXTEND)]).toHaveLength(1);
+    expect(extended, "gap_set or fanout_gaps is extended some other way").toBe(2);
     // Every insert is a tuple whose first element was classified above: one built first and
     // inserted whole (`insert(pair)`) is a source nothing has classified.
     expect(
       methods.filter((method) => method === "insert").length,
       "an insert into a gap set is not a scanned `insert((source, reason))` tuple",
     ).toBe(tuples.length);
-    // The shorthand `{ source, reason }` turns the set's pairs into gaps. A second one would turn
-    // another stream of pairs into gaps with sources nothing here has seen.
-    expect(
-      constructions.filter((entry) => entry.expression === "source").length,
-      "the pairs of gap_set are no longer turned into gaps by exactly one shorthand construction",
-    ).toBe(1);
+    const pairOutput = /\.map\(\|\(source,\s*reason\)\|\s*TimelineCoverageGap\s*\{\s*source:\s*source\.clone\(\),\s*reason:\s*reason\.clone\(\),?\s*\}\)/g;
+    expect([...code.matchAll(pairOutput)]).toHaveLength(1);
+    expect(constructions.filter((entry) => entry.expression === "source.clone()")).toHaveLength(1);
   });
 
-  it("pins the global and display sets against the engine's constants and its one literal", () => {
+  it("pins the global and display sets against the engine's constants and literals", () => {
     const byName = new Map(constants.map((entry) => [entry.name, entry.value]));
     expect([...GLOBAL_CORRELATION_GAP_SOURCES].sort()).toEqual(
       [
         byName.get("CORRELATION_GAP_TRUNCATION_SOURCE"),
         byName.get("TIMELINE_CORRELATION_PROJECTION_SOURCE"),
         byName.get("TIMELINE_TRANSPORT_PROJECTION_SOURCE"),
-        // Not a constant: the literal at analysis_session.rs:448.
+        // Literals in analysis_session.rs and unified_timeline/mod.rs.
         "event-record-identity",
+        "timeline-record-id-collision",
       ].sort(),
     );
     expect([...DISPLAY_GAP_SOURCES].sort()).toEqual(

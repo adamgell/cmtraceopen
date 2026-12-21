@@ -17,9 +17,10 @@ import {
   discoverMappedProperties,
   type EvtxColumnId,
 } from "./evtx-columns";
-import { eventDateKey, type EvtxTimeZoneMode } from "./evtx-time";
+import { compareEventTimes, eventDateKey, type EvtxTimeZoneMode } from "./evtx-time";
 import {
   parseFieldQuery,
+  type EvtxFieldQuery,
   type EvtxQueryError,
   type EvtxQueryField,
 } from "./evtx-query-grammar";
@@ -40,9 +41,7 @@ export const EVTX_LEVELS: readonly EvtxLevel[] = [
 ];
 
 /**
- * The Windows raw level number of each level, as the Event Log service filters on it. Stated
- * outright rather than read from a level's position in `EVTX_LEVELS`: a reorder of that list for
- * display would otherwise change the XPath the service is sent.
+ * Windows raw levels determine the XPath sent to the service independently of display order.
  */
 export const EVTX_RAW_LEVEL: Readonly<Record<EvtxLevel, number>> = {
   Critical: 1,
@@ -58,7 +57,7 @@ export const EVTX_LEVEL_RANK = Object.fromEntries(
 ) as Readonly<Record<EvtxLevel, number>>;
 
 /**
- * How many of `records` sit at each level, in one pass.
+ * Count loaded events by level in one pass. Archived text rows have their own log-entry count.
  *
  * The level toggles show these as the loaded totals, so callers pass the loaded records and not the
  * visible ones: a toggle's count is what turning it on can show, not what the other filters leave.
@@ -73,7 +72,9 @@ export function countByLevel(records: readonly EvtxRecord[]): Record<EvtxLevel, 
     Information: 0,
     Verbose: 0,
   };
-  for (const record of records) counts[record.level] += 1;
+  for (const record of records) {
+    if (record.originKind !== "log") counts[record.level] += 1;
+  }
   return counts;
 }
 
@@ -116,7 +117,7 @@ export function sortRecords(
     let comparison = 0;
     switch (field) {
       case "time":
-        comparison = a.timestampEpoch - b.timestampEpoch;
+        comparison = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
         break;
       case "eventId":
         comparison = a.eventId - b.eventId;
@@ -303,9 +304,11 @@ export interface EvtxTransientCriteria {
   recordScope: EvtxRecordScope | null;
 }
 
-/** A timestamp a time range can place: finite and after the epoch origin. */
-export function hasUsableTimestamp(record: EvtxRecord): boolean {
-  return Number.isFinite(record.timestampEpoch) && record.timestampEpoch > 0;
+/** Epoch zero and finite pre-epoch values are valid instants. */
+export function hasUsableTimestamp(
+  record: EvtxRecord,
+): record is EvtxRecord & { timestampEpoch: number } {
+  return record.timestampEpoch !== null && Number.isFinite(record.timestampEpoch);
 }
 
 /**
@@ -330,12 +333,12 @@ export const DEFAULT_QUICK_FILTER: EvtxQuickFilter = {
 };
 /** Tests the same inclusive lower boundary used by the server's `timediff <=` XPath predicate. */
 export function isWithinTimeWindow(
-  timestampEpoch: number,
+  timestampEpoch: number | null,
   window: EvtxTimeWindow,
   nowEpoch = Date.now()
 ): boolean {
   if (window === "all") return true;
-  return timestampEpoch >= nowEpoch - EVTX_TIME_WINDOW_MS[window];
+  return timestampEpoch !== null && timestampEpoch >= nowEpoch - EVTX_TIME_WINDOW_MS[window];
 }
 
 /** One parsed Event ID or inclusive range from the filter grammar. */
@@ -391,7 +394,9 @@ export function parseEventIdSelectors(raw: string): EvtxEventIdSelectorParseResu
   }
   return { selectors, invalid };
 }
-function eventIdMatchesSelectors(eventId: number, parsed: EvtxEventIdSelectorParseResult): boolean {
+function eventIdMatchesSelectors(record: EvtxRecord, parsed: EvtxEventIdSelectorParseResult): boolean {
+  if (record.originKind === "log") return false;
+  const { eventId } = record;
   return !parsed.invalid && parsed.selectors.some((selector) =>
     selector.kind === "single"
       ? selector.id === eventId
@@ -487,17 +492,17 @@ function queryFieldText(record: EvtxRecord, field: EvtxQueryTextField): string {
   }
 }
 
-/**
- * One field-query term with its value checked. A free-text needle is normalized for the Case
- * setting; a field value's needle is always lower case, because field values ignore Case.
- */
+export function literalSearchPattern(value: string, caseSensitive: boolean, global = false): RegExp {
+  const literal = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(literal, `${global ? "g" : ""}${caseSensitive ? "" : "i"}`);
+}
+
 type EvtxCompiledTerm = { negated: boolean } & (
-  | { kind: "text"; needle: string }
+  | { kind: "text"; pattern: RegExp }
   | { kind: "id"; selectors: EvtxEventIdSelectorParseResult }
   | { kind: "level"; levels: ReadonlySet<EvtxLevel> }
-  | { kind: "textField"; field: EvtxQueryTextField; needle: string }
-  /** `name` is lower case: EventData names match case-insensitively, like the field names. */
-  | { kind: "data"; name: string; needle: string }
+  | { kind: "textField"; field: EvtxQueryTextField; pattern: RegExp }
+  | { kind: "data"; name: string; pattern: RegExp }
 );
 
 /** A field query ready to test records with: every clause must match, any one term in a clause. */
@@ -505,17 +510,8 @@ export interface EvtxCompiledFieldQuery {
   clauses: EvtxCompiledTerm[][];
 }
 
-/**
- * A field value or the record text it is tested against, in the one case rule field terms use:
- * insensitive, whatever the Case setting (spec 8.3 says provider:, channel: and computer: match a
- * case-insensitive substring; source: and data.<Name>: follow the same rule).
- */
-function fieldValueText(value: string): string {
-  return value.toLocaleLowerCase();
-}
-
 export type EvtxFieldQueryResult =
-  | { ok: true; query: EvtxCompiledFieldQuery }
+  | { ok: true; query: EvtxCompiledFieldQuery; parsed: EvtxFieldQuery }
   | { ok: false; error: EvtxQueryError };
 
 /** Each level by name, case-insensitively, and "info", the label the filter row's toggle shows. */
@@ -548,13 +544,13 @@ export function compileFieldQuery(text: string, caseSensitive: boolean): EvtxFie
     for (const term of clause) {
       const { negated, value } = term;
       if (term.kind === "text") {
-        compiled.push({ kind: "text", negated, needle: normalizeText(value, caseSensitive) });
+        compiled.push({ kind: "text", negated, pattern: literalSearchPattern(value, caseSensitive) });
       } else if (term.kind === "data") {
         compiled.push({
           kind: "data",
           negated,
           name: term.name.toLowerCase(),
-          needle: fieldValueText(value),
+          pattern: literalSearchPattern(value, false),
         });
       } else if (term.field === "id") {
         const selectors = parseEventIdSelectors(value);
@@ -597,13 +593,13 @@ export function compileFieldQuery(text: string, caseSensitive: boolean): EvtxFie
           kind: "textField",
           negated,
           field: term.field,
-          needle: fieldValueText(value),
+          pattern: literalSearchPattern(value, false),
         });
       }
     }
     clauses.push(compiled);
   }
-  return { ok: true, query: { clauses } };
+  return { ok: true, query: { clauses }, parsed: parsed.query };
 }
 
 /** The first problem in a field query for the operator to read, or null when there is none. */
@@ -624,23 +620,21 @@ export function quickFilterApplies(filter: EvtxQuickFilter): boolean {
 function termMatches(
   record: EvtxRecord,
   term: EvtxCompiledTerm,
-  matchesText: (needle: string) => boolean
+  matchesText: (pattern: RegExp) => boolean
 ): boolean {
   switch (term.kind) {
     case "text":
-      return matchesText(term.needle);
+      return matchesText(term.pattern);
     case "id":
-      return eventIdMatchesSelectors(record.eventId, term.selectors);
+      return eventIdMatchesSelectors(record, term.selectors);
     case "level":
       return term.levels.has(record.level);
     case "textField":
-      return fieldValueText(queryFieldText(record, term.field)).includes(term.needle);
+      return term.pattern.test(queryFieldText(record, term.field));
     case "data":
       // A record without the field does not match, so a negated term keeps it.
       return record.eventData.some(
-        (field) =>
-          field.name.toLowerCase() === term.name &&
-          fieldValueText(field.value).includes(term.needle)
+        (field) => field.name.toLowerCase() === term.name && term.pattern.test(field.value)
       );
   }
 }
@@ -649,7 +643,7 @@ function termMatches(
 function matchesFieldQuery(
   record: EvtxRecord,
   query: EvtxCompiledFieldQuery,
-  matchesText: (needle: string) => boolean
+  matchesText: (pattern: RegExp) => boolean
 ): boolean {
   return query.clauses.every((clause) =>
     clause.some((term) => {
@@ -659,16 +653,8 @@ function matchesFieldQuery(
   );
 }
 
-/**
- * The search box's free text: a case-insensitive substring of the message or the provider, the
- * rule the box had before it spoke the field grammar. Lowered once per record, on first use.
- */
-function searchBoxText(record: EvtxRecord): (needle: string) => boolean {
-  let message: string | undefined;
-  let provider: string | undefined;
-  return (needle) =>
-    (message ??= record.message.toLocaleLowerCase()).includes(needle) ||
-    (provider ??= record.provider.toLocaleLowerCase()).includes(needle);
+function searchBoxText(record: EvtxRecord): (pattern: RegExp) => boolean {
+  return (pattern) => pattern.test(record.message) || pattern.test(record.provider);
 }
 
 /** True when a record's quick-filter grammar matches at least one searched value. */
@@ -686,7 +672,7 @@ export function matchesQuickFilter(
 
   if (quickFilter.mode === "eventIds") {
     return eventIdMatchesSelectors(
-      record.eventId,
+      record,
       parsedEventIdSelectors ?? parseEventIdSelectors(query)
     );
   }
@@ -697,16 +683,16 @@ export function matchesQuickFilter(
     // Free text searches what the other text modes search: the scoped columns, plus EventData
     // for all columns. A field term names its field, so the scope does not apply to it.
     let values: string[] | undefined;
-    return matchesFieldQuery(record, compiled.query, (needle) => {
+    return matchesFieldQuery(record, compiled.query, (pattern) => {
       values ??= searchableValues(
         record,
         quickFilter.scope,
         visibleColumns,
-        quickFilter.caseSensitive,
+        true, // Preserve the original text. The compiled pattern carries the Case setting.
         timeZoneMode,
         discoveredColumns
       );
-      return values.some((value) => value.includes(needle));
+      return values.some((value) => pattern.test(value));
     });
   }
 
@@ -789,10 +775,10 @@ export function recordMatchesVisibleFilter(
   }
   if (!input.filterLevels.has(record.level)) return false;
   if (input.eventIdSelectors) {
-    if (!eventIdMatchesSelectors(record.eventId, input.eventIdSelectors)) return false;
+    if (!eventIdMatchesSelectors(record, input.eventIdSelectors)) return false;
   } else if (
     input.filterEventIds.trim() &&
-    !eventIdMatchesSelectors(record.eventId, parseEventIdSelectors(input.filterEventIds))
+    !eventIdMatchesSelectors(record, parseEventIdSelectors(input.filterEventIds))
   ) {
     return false;
   }
@@ -871,8 +857,8 @@ export function selectVisibleRecords(input: VisibleRecordsInput): EvtxRecord[] {
 }
 
 /**
- * How many events a time range hides only because they have no usable timestamp: the events every
- * other criterion shows, which the range cannot place. Zero without a range.
+ * Count grid rows that pass every other criterion but have no usable timestamp for the range.
+ * Zero without a range.
  */
 export function countHiddenForWantOfTimestamp(input: VisibleRecordsInput): number {
   if (input.timeRange === null) return 0;
@@ -935,7 +921,9 @@ function groupValue(
     case "day":
       // The same zone the timestamps are displayed in, so an event never appears under a day that
       // disagrees with the time printed beside it.
-      return eventDateKey(record.timestampEpoch, timeZone);
+      return record.timestampEpoch === null
+        ? "(no absolute date)"
+        : eventDateKey(record.timestampEpoch, timeZone);
   }
 }
 

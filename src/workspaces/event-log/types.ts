@@ -4,7 +4,8 @@ export interface EvtxRecord {
   /** Lossless decimal EventRecordID emitted alongside the legacy numeric field. */
   eventRecordIdText?: string | null;
   timestamp: string;
-  timestampEpoch: number;
+  /** Null when the source cannot establish an absolute instant. Zero is a valid instant. */
+  timestampEpoch: number | null;
   provider: string;
   channel: string;
   eventId: number;
@@ -82,8 +83,17 @@ export type EvtxCoverageGapKind =
   | "unsupported"
   | "accessDenied"
   | "missing"
+  | "unmatchedWildcard"
+  | "wildcardUnsupported"
+  | "wildcardAccessDenied"
   | "invalidPattern"
   | "limitReached"
+  | "tailDelivery"
+  | "tailReceiptMissing"
+  | "tailStart"
+  | "tailStop"
+  | "tailPollingFallback"
+  | "tailDiagnosticsCoalesced"
   | "empty"
   | "file"
   | "chunk"
@@ -105,6 +115,20 @@ export interface EvtxCoverageGap {
   source: string;
   kind: EvtxCoverageGapKind;
   reason: string;
+  /** Remote machine proved by the owning live request, only for that request's source. */
+  remoteMachine?: string;
+  /** Exact requested channel whose native scan could not read it. */
+  unreadChannel?: string;
+  /** Positive canonical decimal u128, present only on a coalesced tail diagnostic. */
+  coalescedCount?: string;
+  /** Watch lifetime, assigned by the frontend after checking ownership. */
+  tailWatchGeneration?: number;
+  /** Tail delivery sequence or first missing receipt. */
+  tailSequence?: number;
+  /** Last missing sequence, inclusive, on a multi-batch range. */
+  tailLastSequence?: number;
+  /** Records excluded when a batch arrived after the frontend retired the watch. */
+  tailExcludedRecords?: number;
   chunkId?: number;
   eventRecordId?: number;
   /** Exact decimal u64 identity when the JSON number is outside JavaScript's safe range. */
@@ -126,6 +150,7 @@ export interface EvtxArchiveMember {
   kind: EvtxArchiveMemberKind;
   sha256?: string;
   outcome: EvtxArchiveMemberOutcome;
+  omittedCount?: number;
 }
 export interface EvtxParseResult {
   records: EvtxRecord[];
@@ -155,6 +180,9 @@ export type EventLogSourceCoverage =
   | { kind: "accessDenied"; path: string; reason: string }
   | { kind: "missing"; path: string; reason: string }
   | { kind: "empty"; path: string; reason: string }
+  | { kind: "unmatchedWildcard"; path: string; reason: string }
+  | { kind: "wildcardUnsupported"; path: string; reason: string }
+  | { kind: "wildcardAccessDenied"; path: string; reason: string }
   | { kind: "invalidPattern"; path: string; reason: string }
   | { kind: "limitReached"; path: string; reason: string };
 
@@ -170,7 +198,7 @@ export interface EvtxTailStatus {
   mode: EvtxLiveMode;
   active: boolean;
   nextSequence: number;
-  coverageGaps: string[];
+  coverageGaps: EvtxCoverageGap[];
 }
 
 export interface EvtxTailBatch {
@@ -179,7 +207,7 @@ export interface EvtxTailBatch {
   sequence: number;
   mode: EvtxLiveMode;
   records: EvtxRecord[];
-  coverageGaps: string[];
+  coverageGaps: EvtxCoverageGap[];
 }
 
 export type EvtxClearResult =
@@ -307,6 +335,7 @@ export interface DiagnosisFinding {
   title: string;
   summary: string;
   evidence: DiagnosisEvidence[];
+  evidenceOmitted: number;
   coverageGaps: DiagnosisCoverageGap[];
   recommendedChecks: string[];
 }

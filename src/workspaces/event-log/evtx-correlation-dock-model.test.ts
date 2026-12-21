@@ -27,7 +27,7 @@ import {
   type DockReady,
 } from "./evtx-correlation-dock-model";
 import vectorDocument from "./__fixtures__/engine-compaction-vectors.json";
-import { timelineReference } from "./evtx-engine-compaction-test-fixtures";
+import { identityReference, sourceReference } from "./evtx-engine-compaction-test-fixtures";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
 import {
   T0,
@@ -64,12 +64,14 @@ function windowAround(
   items: TimelineItem[],
   overrides: Partial<LoadedCorrelationWindow> = {},
 ): LoadedCorrelationWindow {
+  const centerMs = record.timestampEpoch;
+  if (centerMs === null) throw new Error("A window fixture needs a timed record");
   return {
     sessionKey: SESSION_KEY,
-    centerMs: record.timestampEpoch,
+    centerMs,
     halfWidthMs: HALF,
-    startMs: record.timestampEpoch - HALF,
-    endMs: record.timestampEpoch + HALF,
+    startMs: centerMs - HALF,
+    endMs: centerMs + HALF,
     items,
     windowItems: items.length,
     omittedItems: 0,
@@ -125,9 +127,17 @@ describe("which state the dock is in", () => {
     });
   });
 
+  it.each([0, -5])("centers on signed epoch %i and waits for its own window", (timestampEpoch) => {
+    const record = { ...recordFor(1), timestampEpoch };
+    expect(dockCenterMs(record)).toBe(timestampEpoch);
+    expect(buildDockModel({ ...pairScene().input, record })).toEqual({ kind: "unread" });
+    const window = windowAround(record, [eventItem(1, timestampEpoch)]);
+    expect(ready({ ...pairScene().input, record, window }).selected.status).toBe("found");
+  });
+
   it.each([
-    ["an epoch of 0", 0],
-    ["a negative epoch", -5],
+    ["a missing timestamp", null],
+    ["an unsafe millisecond value", Number.MAX_SAFE_INTEGER + 1],
     ["an epoch that is not finite", Number.NaN],
     ["an epoch that is not a whole number of milliseconds", T0 + 0.5],
   ])("is untimed for %s, whatever window it is given", (_why, epoch) => {
@@ -172,7 +182,7 @@ describe("the selected event, found in the window", () => {
   it("finds the origin the record names, with the origin join's own matchers", () => {
     const model = ready(pairScene().input);
     expect(model.selected).toEqual({ status: "found", originId: rid(1) });
-    expect(model.eventId).toBe(101);
+    expect(model.selectionLabel).toBe("Event 101");
     expect(model.plot.members.find((m) => m.id === rid(1))).toBeDefined();
   });
 
@@ -252,7 +262,7 @@ describe("which entry is the selected event: the statuses (#842, review A1)", ()
     origin: { kind: "log", file, component: "CcmExec", line, source: file, machine: null, bundle: null, recordId: line },
   });
   /** A record the join can never name: an event the provider never numbered. */
-  const unnumbered = (epoch: number): EvtxRecord => ({ ...recordFor(1), eventRecordId: 0, eventRecordIdText: null, timestampEpoch: epoch });
+  const unnumbered = (epoch: number) => ({ ...recordFor(1), eventRecordId: 0, eventRecordIdText: null, timestampEpoch: epoch });
   const stopsEarly = (record: EvtxRecord, items: TimelineItem[]) =>
     windowAround(record, items, { complete: false, windowItems: 2_500, omittedItems: 2_500 - items.length, stoppedBy: "error", error: "timeline down" });
 
@@ -463,9 +473,9 @@ describe("a record whose identity text the engine compacted is found, never 'not
       ...item,
       origin: {
         ...item.origin,
-        source: timelineReference(record.sourceLabel),
-        channel: timelineReference(record.channel),
-        provider: timelineReference(record.provider),
+        source: sourceReference(record.sourceLabel),
+        channel: identityReference(record.channel, true),
+        provider: identityReference(record.provider, true),
       },
     };
   }
@@ -511,10 +521,10 @@ describe("a record whose identity text the engine compacted is found, never 'not
       message: "log line 7",
       origin: {
         kind: "log",
-        file: timelineReference(label),
+        file: identityReference(label, false),
         component: "CcmExec",
         line: 7,
-        source: timelineReference(label),
+        source: identityReference(label, false),
         machine: null,
         bundle,
         recordId: 7,
@@ -1064,6 +1074,26 @@ describe("the lanes: five at most, the event's first", () => {
     expect(model.moreNearby).toBe(24);
   });
 
+  it("keeps the selected 151st member and its lane at the marker cap", () => {
+    const earlier = Array.from({ length: 150 }, (_, i) => onChannel(i + 2, t - 150 + i, "Alpha"));
+    const edges = earlier.map((_, i) => synthetic(`e${i}`, rid(1), rid(i + 2)));
+    const model = ready({
+      record, window: windowAround(record, [...earlier, onChannel(1, t, "Zulu")]),
+      counts: counts(edges), unreadSources: false,
+    });
+    const { plot } = model;
+    expect(model.selected).toEqual({ status: "found", originId: rid(1) });
+    expect(plot.members).toHaveLength(150);
+    expect(plot.omittedMarkers).toBe(1);
+    expect.soft(plot.lanes.map((lane) => lane.label)).toContain("Zulu");
+    expect.soft(plot.members.at(-1)).toMatchObject({ id: rid(1), timestampMs: t, sequenceIndex: 150 });
+    expect.soft(model.facts.get(rid(1))?.role).toBe("selected");
+    const times = plot.members.map((marker) => marker.timestampMs);
+    expect(times).toEqual([...times].sort((a, b) => a - b));
+    expect(plot.connectors).toHaveLength(149);
+    expect(plot.undrawnEdges.map((edge) => edge.reason)).toEqual(["beyondMarkerCap"]);
+  });
+
   it("keeps the event's own lane when it is the quietest of all", () => {
     const { own, partner, others } = scene();
     const model = ready({
@@ -1535,7 +1565,7 @@ describe("what a click on a marker does (#842, A1 ruling 6)", () => {
 
     it("compares a label the engine compacted through the same matcher as the selected record's identification", () => {
       const long = `C:\\Logs\\${"x".repeat(300)}.log`;
-      const compacted = timelineReference(long);
+      const compacted = identityReference(long, false);
       expect(compacted).not.toBe(long);
       const row = archiveRow(5, { sourceLabel: long, channel: long });
       expect(resolveMarkerClick(logOrigin(5, compacted), [row])).toEqual({ kind: "select", recordId: row.id });
@@ -1575,13 +1605,13 @@ describe("the instant the dock centers on", () => {
     const record = recordFor(1);
     expect(dockCenterMs(record)).toBe(record.timestampEpoch);
     expect(dockCenterMs(null)).toBeNull();
-    for (const epoch of [0, -5, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+    for (const epoch of [null, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
       expect(dockCenterMs({ ...record, timestampEpoch: epoch }), String(epoch)).toBeNull();
     }
   });
 
   it("is what makes an event untimed in the model, so the reader and the model cannot disagree", () => {
-    const untimed = { ...recordFor(1), timestampEpoch: 0 };
+    const untimed = { ...recordFor(1), timestampEpoch: null };
     expect(buildDockModel({ record: untimed, window: null, counts: null, unreadSources: false })).toEqual({ kind: "untimed" });
     expect(buildDockModel({ record: null, window: null, counts: null, unreadSources: false })).toEqual({ kind: "noSelection" });
   });

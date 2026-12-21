@@ -1,11 +1,55 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { Button, tokens } from "@fluentui/react-components";
 import { useEvtxStore } from "./evtx-store";
 import { useUiStore } from "../../stores/ui-store";
 import { LOG_UI_FONT_FAMILY, getLogListMetrics } from "../../lib/log-accessibility";
-import { formatCoverageGap, summarizeCoverageGaps } from "./evtx-coverage";
+import { formatCoverageGap, isTailOmissionSummary, summarizeCoverageGaps } from "./evtx-coverage";
 const MAX_DISPLAYED_ARCHIVE_MEMBERS = 4_096;
 const MAX_DISPLAYED_COVERAGE_GAPS = 100;
+const TAIL_TOTALS_PAGE_SIZE = 100;
+
+function TailOmissionTotals({ totals }: { totals: readonly string[] }) {
+  const labelId = useId();
+  const [selectedPage, setSelectedPage] = useState(0);
+  const pageCount = Math.ceil(totals.length / TAIL_TOTALS_PAGE_SIZE);
+  const page = Math.min(selectedPage, pageCount - 1);
+  const first = page * TAIL_TOTALS_PAGE_SIZE;
+
+  return (
+    <>
+      <div id={labelId}>Live Tail omission totals</div>
+      {pageCount > 1 && (
+        <nav aria-label="Live Tail totals pages" style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <Button
+            size="small"
+            appearance="transparent"
+            aria-label="Previous Live Tail totals page"
+            disabledFocusable={page === 0}
+            onClick={() => setSelectedPage(Math.max(0, page - 1))}
+          >
+            Previous
+          </Button>
+          <span>{`Page ${page + 1} of ${pageCount}`}</span>
+          <Button
+            size="small"
+            appearance="transparent"
+            aria-label="Next Live Tail totals page"
+            disabledFocusable={page + 1 === pageCount}
+            onClick={() => setSelectedPage(Math.min(pageCount - 1, page + 1))}
+          >
+            Next
+          </Button>
+        </nav>
+      )}
+      <ul aria-labelledby={labelId} style={{ margin: 0, paddingInlineStart: "20px" }}>
+        {totals.slice(first, first + TAIL_TOTALS_PAGE_SIZE).map((total) => (
+          <li key={total} style={{ wordBreak: "break-word" }}>{total}</li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
 /**
  * Shows what is missing from the loaded events.
  *
@@ -25,20 +69,37 @@ export function EvtxCoverageBanner() {
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const [collapsed, setCollapsed] = useState(false);
 
-  const gaps = useMemo(
-    () => [...new Set([...legacyGaps, ...tailGaps, ...structuredGaps.map(formatCoverageGap)])],
-    [legacyGaps, tailGaps, structuredGaps]
-  );
+  const { gaps, tailTotals, polling } = useMemo(() => {
+    const tailDetails = tailGaps.filter(
+      (gap) => !isTailOmissionSummary(gap) && gap.kind !== "tailPollingFallback",
+    );
+    return {
+      gaps: [...new Set([
+        ...tailDetails.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
+        ...structuredGaps.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
+        ...legacyGaps,
+        ...tailDetails.map(formatCoverageGap),
+        ...structuredGaps.map(formatCoverageGap),
+      ])],
+      tailTotals: tailGaps.filter(isTailOmissionSummary).map(formatCoverageGap).sort(),
+      polling: [...new Set(tailGaps.filter((gap) => gap.kind === "tailPollingFallback").map(formatCoverageGap))],
+    };
+  }, [legacyGaps, tailGaps, structuredGaps]);
   const displayedGaps = useMemo(
     () => gaps.slice(0, MAX_DISPLAYED_COVERAGE_GAPS),
     [gaps],
   );
   const omittedGaps = gaps.length - displayedGaps.length;
-  const displayedArchiveMembers = useMemo(
-    () => archiveMembers.slice(0, MAX_DISPLAYED_ARCHIVE_MEMBERS),
-    [archiveMembers]
-  );
-  const omittedArchiveMembers = archiveMembers.length - displayedArchiveMembers.length;
+  const { displayedArchiveMembers, omittedArchiveMembers, memberCount } = useMemo(() => {
+    const members = archiveMembers.filter((member) => member.omittedCount === undefined);
+    const memberCount = archiveMembers.reduce((count, member) => count + (member.omittedCount ?? 1), 0);
+    return {
+      displayedArchiveMembers: members.slice(0, MAX_DISPLAYED_ARCHIVE_MEMBERS),
+      omittedArchiveMembers: Math.max(0, members.length - MAX_DISPLAYED_ARCHIVE_MEMBERS),
+      memberCount,
+    };
+  }, [archiveMembers]);
+  const omittedDetails = memberCount - displayedArchiveMembers.length;
   const archiveMemberMessages = useMemo(
     () => [
       ...displayedArchiveMembers.map(
@@ -54,14 +115,16 @@ export function EvtxCoverageBanner() {
     [displayedArchiveMembers, omittedArchiveMembers]
   );
   const { fontSize, rowLineHeight } = getLogListMetrics(logListFontSize);
-  const hasGaps = gaps.length > 0;
+  const hasGaps = gaps.length + tailTotals.length > 0;
   const summary = hasGaps
-    ? summarizeCoverageGaps(gaps)
-    : `${archiveMembers.length} archive member${archiveMembers.length === 1 ? "" : "s"} in this view`;
+    ? summarizeCoverageGaps([...gaps, ...tailTotals])
+    : memberCount > 0
+      ? `${memberCount} archive member${memberCount === 1 ? "" : "s"} in this view`
+      : "Live Tail polling";
 
   // The live region remains mounted so screen readers announce newly loaded gaps and member
   // provenance. An empty region stays unstyled and carries no children.
-  const empty = !hasGaps && archiveMemberMessages.length === 0;
+  const empty = !hasGaps && memberCount === 0 && polling.length === 0;
 
   return (
     <div
@@ -89,6 +152,9 @@ export function EvtxCoverageBanner() {
         <>
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
             <span style={{ fontWeight: tokens.fontWeightSemibold }}>{summary}</span>
+            {omittedDetails > 0 && (
+              <span>{omittedDetails} member {omittedDetails === 1 ? "detail" : "details"} omitted</span>
+            )}
             <Button
               size="small"
               appearance="transparent"
@@ -101,19 +167,32 @@ export function EvtxCoverageBanner() {
           {!collapsed && (
             <>
               <div style={{ maxHeight: "200px", overflowY: "auto" }}>
-                <ul style={{ margin: 0, paddingInlineStart: "20px" }}>
-                  {displayedGaps.map((gap, index) => (
-                    <li key={`${index}:${gap}`} style={{ wordBreak: "break-word" }}>
-                      {gap}
-                    </li>
-                  ))}
-                </ul>
+                {tailTotals.length > 0 && <TailOmissionTotals totals={tailTotals} />}
+                {displayedGaps.length > 0 && (
+                  <ul style={{ margin: 0, paddingInlineStart: "20px" }}>
+                    {displayedGaps.map((gap) => (
+                      <li key={gap} style={{ wordBreak: "break-word" }}>
+                        {gap}
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 {omittedGaps > 0 && (
                   <div>{`<coverage gaps: ${omittedGaps} omitted by display limit>`}</div>
                 )}
+                {polling.length > 0 && (
+                  <ul aria-label="Live Tail polling details" style={{ margin: 0, paddingInlineStart: "20px" }}>
+                    {polling.slice(0, MAX_DISPLAYED_COVERAGE_GAPS).map((detail) => (
+                      <li key={detail} style={{ wordBreak: "break-word" }}>{detail}</li>
+                    ))}
+                    {polling.length > MAX_DISPLAYED_COVERAGE_GAPS && (
+                      <li>{polling.length - MAX_DISPLAYED_COVERAGE_GAPS} polling details omitted by display limit</li>
+                    )}
+                  </ul>
+                )}
                 {archiveMemberMessages.length > 0 && (
                   <details>
-                    <summary>Archive member provenance ({archiveMembers.length})</summary>
+                    <summary>Archive member provenance ({memberCount})</summary>
                     <ul style={{ margin: 0, paddingInlineStart: "20px" }}>
                       {archiveMemberMessages.map((member, index) => (
                         <li

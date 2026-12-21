@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 from subprocess import CompletedProcess
 
-SCRIPT = Path(__file__).with_name('stable-release-guard.py')
+SCRIPT = Path(__file__).with_name('stable_release_guard.py')
 
 class StableReleaseTests(unittest.TestCase):
     def setUp(self):
@@ -20,7 +20,7 @@ class StableReleaseTests(unittest.TestCase):
         self.guard.validate_release('1.6.3', self.release | {'tag_name': '1.6.3'})
 
     def test_rejects_nightly_and_malformed_tags(self):
-        for tag in ['nightly', 'v1.6.3-nightly', 'v01.6.3', '../main', 'v1.6.3\n']:
+        for tag in ['nightly', 'v1.6.3-nightly', 'v01.6.3', 'V1.6.3', '../main', 'v1.6.3\n']:
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 self.guard.validate_release(tag, self.release)
 
@@ -44,7 +44,7 @@ class StableReleaseTests(unittest.TestCase):
 
     def test_workflow_guards_before_tool_download(self):
         workflow = (SCRIPT.parents[1] / 'workflows/winget-publish.yml').read_text()
-        self.assertLess(workflow.index('stable-release-guard.py'), workflow.index('- name: Install komac'))
+        self.assertLess(workflow.index('stable_release_guard.py'), workflow.index('- name: Check existing winget version'))
 
 if __name__ == '__main__':
     unittest.main()

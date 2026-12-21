@@ -27,7 +27,7 @@ import {
   formatDayClock,
   formatTimeRange,
   timeRangeNeedsYear,
-  timeZoneLabel,
+  timeRangeZoneSuffix,
   type EvtxTimeZoneMode,
 } from "./evtx-time";
 import type { EvtxLevel, EvtxRecord } from "./types";
@@ -458,8 +458,8 @@ export function describeFigure(histogram: EvtxHistogram, mode: EvtxTimeZoneMode)
   if (domain === null) return "Events per interval, stacked by level";
   return (
     `Events per ${describeInterval(histogram.intervalMs)} over ` +
-    `${formatTimeRange(domain.startMs, domain.endMs, mode, histogram.showYear)} ` +
-    `(${timeZoneLabel(mode, domain.startMs)}), stacked by level`
+    formatTimeRange(domain.startMs, domain.endMs, mode, histogram.showYear) +
+    `${timeRangeZoneSuffix(domain.startMs, domain.endMs, mode)}, stacked by level`
   );
 }
 
@@ -492,8 +492,8 @@ export function describeBucket(
   withYear = false,
 ): string {
   return (
-    `${formatTimeRange(bucket.startMs, bucket.endMs, mode, withYear)} · ${describeCounts(bucket)} ` +
-    `(${timeZoneLabel(mode, bucket.startMs)})`
+    `${formatTimeRange(bucket.startMs, bucket.endMs, mode, withYear)} · ${describeCounts(bucket)}` +
+    timeRangeZoneSuffix(bucket.startMs, bucket.endMs, mode)
   );
 }
 

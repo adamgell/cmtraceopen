@@ -489,12 +489,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   // default. It reaches the plot as `undefined` for that default (null would mean no window at all)
   // and is never the time-range criterion.
   const [zoom, setZoom] = useState<ZoomState | null>(null);
-  const zoomWindow = zoomWindowFor(zoom, chain?.id ?? null);
   const defaultWindow = chain === null ? null : defaultLaneWindow(chain.startMs, chain.endMs);
+  const zoomChainId = chain !== null && defaultWindow !== null ? chain.id : null;
+  const zoomWindow = zoomWindowFor(zoom, zoomChainId);
   const defaultStartMs = defaultWindow?.startMs;
   const defaultEndMs = defaultWindow?.endMs;
   const bandWindow: TimeWindow | null = zoomWindow ?? defaultWindow;
-  const zoomChainId = chain?.id ?? null;
   const onBandChange = useCallback(
     (next: TimeWindow | null) => {
       if (zoomChainId === null) return;
@@ -547,11 +547,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     setShowAllWhy(false);
     setActionMessage(null);
   }, [chain?.id, showPane]);
-  // The band belongs to its chain: choosing another starts from that chain's default window, and so
-  // does coming back. (A live rebuild keeps the chain's id, so it keeps the band.)
+  // Keep the band only while the same chain retains a loaded position.
   useEffect(() => {
     setZoom(null);
-  }, [chain?.id]);
+  }, [zoomChainId]);
   const pickChain = useCallback(
     (chainId: string | null) => {
       setLoss(null);
@@ -627,6 +626,11 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     }
   };
 
+  const instantLabel = useCallback((ms: number) => {
+    const time = formatEventTime(ms, timeZoneMode);
+    return timeZoneMode === "local" ? `${time} (${timeZoneLabel(timeZoneMode, ms)})` : time;
+  }, [timeZoneMode]);
+
   const markerName = useCallback(
     (marker: PlotMarker) => {
       if (chain === null) return marker.entry;
@@ -639,7 +643,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         lane?.label ?? "",
         marker.entry,
         marker.level,
-        formatEventTime(marker.timestampMs, timeZoneMode),
+        instantLabel(marker.timestampMs),
         head(marker.message),
         marker.placement.pinned === null ? null : (marker.pinLabel ?? null),
         phrase,
@@ -647,11 +651,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         .filter((part): part is string => part !== null && part !== "")
         .join(", ");
     },
-    [chain, plot, linkSummary, timeZoneMode],
+    [chain, plot, linkSummary, instantLabel],
   );
 
   const activateMarker = useCallback(
     (marker: PlotMarker) => {
+      if (data.updating || !hasItems) return;
       const item = itemsById.get(marker.id);
       if (item === undefined) return;
       if (item.origin.kind === "log") {
@@ -678,7 +683,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         reply(`${resolution.records.length.toLocaleString()} loaded events match this entry, so none is selected.`);
       }
     },
-    [itemsById, reply],
+    [data.updating, hasItems, itemsById, reply],
   );
 
   const filterToChain = () => {
@@ -711,6 +716,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       timeZoneMode,
       scope,
       edgeInput: { edgeInputComplete: model.edgeInputComplete, unloadedEdgeCount: model.unloadedEdgeCount },
+      gaps,
+      scan,
       unplaced,
     });
     try {
@@ -884,14 +891,14 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
       <div data-testid="correlation-detail" style={DETAIL_COLUMN_STYLE}>
         {(data.updating || reading) && (
-          // Not a live region: the scan reports a page at a time, which would queue an announcement
+          // Not a live region: the lookup reports each reply, which would queue an announcement
           // per page. The announcer says "Updating" once, throttled.
           <div data-testid="correlation-updating" style={{ fontSize: `${sizes.lane}px`, color: palette.caption }}>
             {data.updating ? `${UPDATING_CORRELATION_TEXT} ` : ""}
             {reading
               ? progress === null
-                ? "Reading the timeline..."
-                : `Reading ${progress.scannedItems.toLocaleString()} of ${progress.totalItems.toLocaleString()} timeline items...`
+                ? "Looking up timeline origins..."
+                : `Looking up ${progress.checkedIds.toLocaleString()} of ${progress.totalIds.toLocaleString()} timeline origins...`
               : ""}
           </div>
         )}
@@ -958,7 +965,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                 {spanText(chain.startMs, chain.endMs, timeZoneMode) !== null && (
                   <span style={{ fontFamily: tokens.fontFamilyNumeric, fontVariantNumeric: "tabular-nums" }}>
                     {header !== null ? "· " : ""}
-                    {spanText(chain.startMs, chain.endMs, timeZoneMode)} ({timeZoneLabel(timeZoneMode, chain.startMs ?? undefined)})
+                    {spanText(chain.startMs, chain.endMs, timeZoneMode, true)}
                   </span>
                 )}
               </div>
@@ -1085,7 +1092,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                       >
                         <span style={{ fontFamily: tokens.fontFamilyNumeric, fontVariantNumeric: "tabular-nums" }}>
                           {entry.index === 0
-                            ? formatEventTime(entry.timestampMs, timeZoneMode)
+                            ? instantLabel(entry.timestampMs)
                             : `+${formatDelta(entry.offsetMs)}`}
                         </span>{" "}
                         <span style={{ color: level.textColor }}>
