@@ -577,6 +577,7 @@ function beginRequest(
   }
   useEvtxStore.setState({
     tailMode: null,
+    tailStartFailed: false,
     ...(kind !== "liveQuery" ? { deferredClearError: null } : {}),
     tailRequestId: null,
     tailChannels: new Set<string>(),
@@ -830,6 +831,8 @@ interface EvtxState {
   selectedRecordId: number | null;
 loadGeneration: number;
   tailMode: EvtxLiveMode | null;
+  /** The current source's latest tail start completed without an active channel. */
+  tailStartFailed: boolean;
   tailRequestId: string | null;
   tailChannels: Set<string>;
   clearingMachines: Map<string | null, Promise<void>>;
@@ -940,6 +943,7 @@ function applyParseResult(
     selectedChannels: channelNames,
     selectedRecordId: null,
     tailMode: null,
+    tailStartFailed: false,
     tailRequestId: null,
     tailChannels: new Set<string>(),
     tailCoverageGaps: [],
@@ -1068,6 +1072,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   sortDirection: "asc",
   selectedRecordId: null,
   tailMode: null,
+  tailStartFailed: false,
   tailRequestId: null,
   tailChannels: new Set<string>(),
   tailCoverageGaps: [],
@@ -1928,7 +1933,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const sourceRequestId = activeRequestId;
     const generation = tailGeneration;
     tailStopGapOwners.clear();
-    set({ tailCoverageGaps: [] });
+    set({ tailCoverageGaps: [], tailStartFailed: false });
     // Store subscribers can synchronously clear this source or start a newer request.
     if (!isCurrentRequest(sourceRequestId) || generation !== tailGeneration || isEventLogSourceClearing(get())) {
       return [];
@@ -2005,6 +2010,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     }
     set((current) => ({
       tailMode: aggregateTailMode([...activeTailModes.values()]),
+      tailStartFailed: currentTailChannels.size === 0,
       tailRequestId: activeTailRequestId,
       tailChannels: new Set(currentTailChannels),
       tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, gaps),
@@ -2106,6 +2112,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       set((current) => ({
         tailMode: aggregateTailMode([...activeTailModes.values()]),
         tailRequestId: requestId,
+        tailStartFailed: false,
         tailChannels: remainingChannels,
         tailCoverageGaps: mergeCoverageGaps(
           current.tailCoverageGaps.filter((gap) => !clearedGapSet.has(gap)),
@@ -2115,6 +2122,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     } else {
       set((current) => ({
         tailMode: null,
+        tailStartFailed: false,
         tailRequestId: null,
         tailChannels: new Set<string>(),
         tailCoverageGaps: mergeCoverageGaps(
@@ -2256,6 +2264,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         set((current) => ({
           records: current.records.filter((record) => record.channel !== channel),
           loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
+          tailStartFailed: current.tailStartFailed && [...current.loadedChannels].some((name) => name !== channel),
           channels: current.channels.map((info) =>
             info.name === channel ? { ...info, eventCount: 0 } : info
           ),
@@ -2324,6 +2333,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             tailChannels: remaining,
             tailRequestId: remaining.size > 0 ? requestId : null,
             tailMode: remaining.size > 0 ? aggregateTailMode([...activeTailModes.values()]) : null,
+            tailStartFailed: remaining.size === 0,
             tailCoverageGaps: mergeCoverageGaps(current.tailCoverageGaps, gaps),
           }));
         }
@@ -2484,6 +2494,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       sortDirection: "asc",
       selectedRecordId: null,
       tailMode: null,
+      tailStartFailed: false,
       tailRequestId: null,
       tailChannels: new Set<string>(),
       tailCoverageGaps: [],

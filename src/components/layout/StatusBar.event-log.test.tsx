@@ -771,6 +771,28 @@ describe("StatusBar Event Logs content", () => {
         expect(right()).toHaveTextContent("Table view · Updated 14:32:05 UTC");
       });
 
+      it("keeps Updated when a cancelled retry only removes a loaded channel", async () => {
+        showSystemReadAtFirstLoad();
+        act(() => {
+          useEvtxStore.setState({ loadedChannels: new Set(["System", "Application"]) });
+        });
+        const before = [...useEvtxStore.getState().records];
+        publishRows(before);
+        expect(right()).toHaveTextContent("Table view · Updated 14:32:05 UTC");
+
+        await runLoad(queryChannels("System"), () =>
+          channelReply("System", [], [{
+            source: "System",
+            kind: "cancelled",
+            reason: "operator stopped the load after 0 events were fetched (the channel may hold more)",
+          }]),
+        );
+
+        expect(useEvtxStore.getState().loadedChannels).toEqual(new Set(["Application"]));
+        expect(useEvtxStore.getState().records).toEqual(before);
+        expect(right()).toHaveTextContent("Table view · Updated 14:32:05 UTC");
+      });
+
       it("stamps Updated when the load reads a channel that was not loaded", async () => {
         showSystemReadAtFirstLoad();
 

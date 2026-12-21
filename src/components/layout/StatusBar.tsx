@@ -224,16 +224,13 @@ interface LoadedSnapshot {
   channels: ReadonlySet<string>;
 }
 
-/**
- * Whether what is loaded now differs from `start`. The channels are compared by membership, not by
- * reference: a load writes its channel set back as a new Set whether or not it changed anything.
- */
-function loadedStateDiffers(
+/** A cancelled retry can remove a loaded flag without reading anything new. */
+function loadAddedData(
   start: LoadedSnapshot,
   recordCount: number,
   channels: ReadonlySet<string>,
 ): boolean {
-  if (recordCount !== start.recordCount || channels.size !== start.channels.size) return true;
+  if (recordCount > start.recordCount) return true;
   for (const channel of channels) {
     if (!start.channels.has(channel)) return true;
   }
@@ -433,17 +430,10 @@ export function StatusBar() {
     return null;
   }, [entries, filteredIds, selectedId]);
 
-  // "Updated" is the last load or tail append the status bar observed. The store keeps no
-  // wall-clock stamp. AppShell renders the bar unconditionally, so it stays mounted across
-  // workspace switches and sees every settled change to the loaded records. A load counts when it
-  // left something different loaded than it found: the bar notes the record count and the loaded
-  // channels when the load starts, and stamps only if the load's end differs from that. A retry
-  // whose channels were all refused or cancelled before anything came in changes neither, so it is
-  // not an update, even while other channels' events are on screen. A reload clears both in the
-  // write that starts it, so the same events read back again still count. A shrinking record set
-  // (clearing a channel) is not a load, and a tail append counts when the records grew. Records
-  // that were already loaded when the bar mounted get no stamp: that time was not observed, so it
-  // is left out rather than guessed. (A remount would restart the stamp the same way.)
+  // The bar observes loads across workspace switches. Stamp a completed load when it added
+  // records or a newly read channel, even if that channel had no events in the window.
+  // Refresh clears both at load start, so reading the same events back still counts.
+  // Tail appends count as records arrive. Leave preexisting records unstamped on mount.
   const [evtxUpdatedAt, setEvtxUpdatedAt] = useState<number | null>(null);
   const observedRecordCountRef = useRef(evtxRecords.length);
   const wasLoadingRef = useRef(evtxIsLoading);
@@ -461,10 +451,9 @@ export function StatusBar() {
       loadStartRef.current = { recordCount: evtxRecords.length, channels: evtxLoadedChannels };
     }
     if (evtxIsLoading) return;
-    const loadChangedWhatIsLoaded =
-      loadFinished &&
-      loadedStateDiffers(loadStartRef.current, evtxRecords.length, evtxLoadedChannels);
-    if (!grew && !loadChangedWhatIsLoaded) return;
+    const completedRead =
+      loadFinished && loadAddedData(loadStartRef.current, evtxRecords.length, evtxLoadedChannels);
+    if (!grew && !completedRead) return;
     // Files whose records are all text logs did read something: the load finished and produced
     // them, even though no event record was read. Only a read of nothing is not an update.
     if (

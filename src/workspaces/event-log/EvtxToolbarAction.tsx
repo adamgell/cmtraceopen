@@ -55,16 +55,9 @@ export function resolveMachineName(
   return mostFrequentComputer(records) ?? LOCAL_MACHINE_LABEL;
 }
 
-/**
- * The tail as the pill reports it: the store's aggregate mode, and which loaded channels the tail
- * actually follows. The aggregate alone cannot be trusted for the copy. `evtx-store` reports
- * "mixed" for any two distinct per-channel modes, and a channel whose tail failed to start is
- * recorded as "unsupported", so "mixed" also covers subscriptions beside a channel that is not
- * followed at all. `tailChannels` holds the channels whose tail is active; comparing it with
- * `loadedChannels` says what is really being followed.
- */
+/** The store aggregates active channels only. A failed start is a separate display state. */
 export interface LiveTailState {
-  mode: EvtxLiveMode | null;
+  mode: EvtxLiveMode | "failed" | null;
   /** Loaded channels the tail follows. */
   followed: number;
   /** Channels whose load completed. */
@@ -74,7 +67,7 @@ export interface LiveTailState {
 }
 
 export function liveTailStateFor(input: {
-  tailMode: EvtxLiveMode | null;
+  tailMode: LiveTailState["mode"];
   tailChannels: ReadonlySet<string>;
   loadedChannels: ReadonlySet<string>;
 }): LiveTailState {
@@ -131,7 +124,7 @@ function partlyFollowed(tail: LiveTailState): boolean {
  */
 export function liveLabel(machine: string, tail: LiveTailState): string {
   if (tail.mode === null) return `Live · ${machine}`;
-  if (tail.mode === "unsupported" || notTailing(tail)) {
+  if (tail.mode === "failed" || tail.mode === "unsupported" || notTailing(tail)) {
     return `Live · ${machine} · not tailing`;
   }
   if (partlyFollowed(tail)) {
@@ -143,6 +136,7 @@ export function liveLabel(machine: string, tail: LiveTailState): string {
 export function liveDescription(machine: string, tail: LiveTailState): string {
   const head = `Live event logs from ${machine}.`;
   if (tail.mode === null) return `${head} Live tail is not running.`;
+  if (tail.mode === "failed") return `${head} Live tail could not start. New events are not being followed.`;
   if (tail.mode === "unsupported") {
     return `${head} Live tail is not supported for these channels, so new events are not followed.`;
   }
@@ -193,7 +187,9 @@ const PILL_RADIUS_PX = 8;
 
 export function EvtxToolbarAction() {
   const sourceMode = useEvtxStore((s) => s.sourceMode);
-  const tailMode = useEvtxStore((s) => s.tailMode);
+  const tailMode = useEvtxStore((s): LiveTailState["mode"] =>
+    s.tailMode ?? (s.tailStartFailed ? "failed" : null),
+  );
   const tailChannels = useEvtxStore((s) => s.tailChannels);
   const loadedChannels = useEvtxStore((s) => s.loadedChannels);
   const remoteMachine = useEvtxStore((s) => s.remoteMachine);
