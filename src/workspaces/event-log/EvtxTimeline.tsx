@@ -10,42 +10,63 @@ import { useMarkerStore } from "../../stores/marker-store";
 import {
   evtxMarkerKey,
   getEvtxMarker,
-  isEvtxMarkerAddressable,
   loadEvtxMarkers,
   toggleEvtxBookmark,
   toggleEvtxTag,
 } from "./evtx-marker-adapter";
-import { useEvtxStore } from "./evtx-store";
+import { useEvtxStore, type EvtxSortField } from "./evtx-store";
 import {
   selectVisibleRecords,
   buildGroupedRows,
   matchesQuickFilter,
   type EvtxRow,
 } from "./evtx-filter";
-import type { EvtxRecord } from "./types";
+import type { EvtxRecord, EvtxLevel } from "./types";
+import { compareEventTimes } from "./evtx-time";
 import { visibleColumns } from "./evtx-columns";
 import { EvtxTimelineRow } from "./EvtxTimelineRow";
-import { selectRecordAndShowDetails } from "./evtx-select-record";
-import { sortForGrid } from "./evtx-row-order";
 
-const evtxRecordRowKeyCache = new WeakMap<EvtxRecord, string>();
+const LEVEL_ORDER: Record<EvtxLevel, number> = {
+  Critical: 0,
+  Error: 1,
+  Warning: 2,
+  Information: 3,
+  Verbose: 4,
+};
 
-function cachedEventRowKey(record: EvtxRecord): string {
-  const cached = evtxRecordRowKeyCache.get(record);
-  if (cached) return cached;
-
-  const key = `event:${evtxMarkerKey(record)}`;
-  evtxRecordRowKeyCache.set(record, key);
-  return key;
+function compareRecords(
+  a: EvtxRecord,
+  b: EvtxRecord,
+  field: EvtxSortField,
+  direction: "asc" | "desc"
+): number {
+  let cmp = 0;
+  switch (field) {
+    case "time":
+      cmp = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
+      break;
+    case "eventId":
+      cmp = a.eventId - b.eventId;
+      break;
+    case "level":
+      cmp = LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level];
+      break;
+    case "provider":
+      cmp = a.provider.localeCompare(b.provider);
+      break;
+    case "channel":
+      cmp = a.channel.localeCompare(b.channel);
+      break;
+  }
+  return direction === "asc" ? cmp : -cmp;
 }
 
 function evtxRowKeys(rows: readonly EvtxRow[]): string[] {
   const occurrencesByFingerprint = new Map<string, number>();
   return rows.map((row) => {
     if (row.kind === "group") return `group:${row.key}`;
-    const key = cachedEventRowKey(row.record);
-    if (isEvtxMarkerAddressable(row.record)) return key;
-
+    const key = `event:${evtxMarkerKey(row.record)}`;
+    // Identical copies share a bookmark but each needs its own keyboard stop.
     const occurrence = occurrencesByFingerprint.get(key) ?? 0;
     occurrencesByFingerprint.set(key, occurrence + 1);
     return `${key}:occurrence:${occurrence}`;
@@ -116,7 +137,9 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
   );
 
   const sortedRecords = useMemo(() => {
-    return sortForGrid(filteredRecords, sortField, sortDirection);
+    return [...filteredRecords].sort((a, b) =>
+      compareRecords(a, b, sortField, sortDirection)
+    );
   }, [filteredRecords, sortField, sortDirection]);
 
   const parentRef = useRef<HTMLDivElement>(null);
@@ -261,23 +284,6 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
     previousUiRowKeysRef.current = uiRowKeys;
   }, [measureConnectedRow, uiRowKeys]);
 
-  // A selection made outside the grid (Details previous and next, spec section 9) keeps its row in
-  // view. `align: "auto"` leaves a row that is already visible where it is. The effect is keyed on
-  // the record's identity, not its id: a merge renumbers every id, and a live-tail batch must not
-  // scroll the grid when only the numbering changed.
-  const lastScrolledRowKeyRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (selectedRecordId === null) return;
-    const selectedRowIndex = rowIndexByRecordId.get(selectedRecordId);
-    if (selectedRowIndex === undefined) return;
-    const row = rows[selectedRowIndex];
-    if (row?.kind !== "record") return;
-    const key = cachedEventRowKey(row.record);
-    if (lastScrolledRowKeyRef.current === key) return;
-    lastScrolledRowKeyRef.current = key;
-    virtualizer.scrollToIndex(selectedRowIndex, { align: "auto" });
-  }, [rowIndexByRecordId, rows, selectedRecordId, virtualizer]);
-
   const virtualRows = virtualizer.getVirtualItems();
 
   const fontSize = metrics.fontSize;
@@ -346,8 +352,6 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
 
       setActiveRowIndex(nextIndex);
       const row = rows[nextIndex];
-      // A selection move, not a row click: Details follows if it is the active tab, but the rail
-      // is neither switched nor reopened (spec section 9).
       if (row?.kind === "record") setSelectedRecordId(row.record.id);
       focusRow(nextIndex);
     },
@@ -506,7 +510,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
                 columnConfig={columnConfig}
                 columns={columns}
                 timeZoneMode={timeZoneMode}
-                onSelect={selectRecordAndShowDetails}
+                onSelect={setSelectedRecordId}
                 marker={marker}
                 quickFilter={quickFilter}
                 quickFilterMatch={quickFilterMatch}
