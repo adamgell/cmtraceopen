@@ -600,21 +600,31 @@ pub async fn evtx_query_remote_channels(
 #[tauri::command]
 pub fn evtx_cancel_channel_query(
     request_id: String,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     validate_request_id(&request_id)?;
+    let window = webview.window();
     let registry = state
         .event_log_query_cancels
         .lock()
         .map_err(|_| "event log cancel registry lock was poisoned".to_string())?;
-    cancel_registered_query(&registry, &request_id);
-    Ok(())
+    cancel_registered_query(&registry, &request_id, window.label(), webview.label())
 }
 
-fn cancel_registered_query(registry: &HashMap<String, Arc<EventLogQueryCancel>>, request_id: &str) {
+fn cancel_registered_query(
+    registry: &HashMap<String, Arc<EventLogQueryCancel>>,
+    request_id: &str,
+    window: &str,
+    webview: &str,
+) -> Result<(), String> {
     if let Some(entry) = registry.get(request_id) {
+        if entry.owner.is_some() && !query_owner_matches(entry, window, Some(webview)) {
+            return Err("event log query belongs to another caller".to_string());
+        }
         entry.flag.store(true, Ordering::Relaxed);
     }
+    Ok(())
 }
 
 /// Keep a cancellation flag for a group before dispatching its first channel query.
@@ -735,6 +745,11 @@ fn acquire_query_worker(
         if !registered {
             return Err("event log comparison is not registered for this webview".to_string());
         }
+    } else if registry
+        .get(request_id)
+        .is_some_and(|entry| entry.owner.is_some())
+    {
+        return Err("event log query belongs to a comparison".to_string());
     }
     Ok(acquire_query_cancel(registry, request_id))
 }
@@ -1985,7 +2000,7 @@ mod tests {
     #[test]
     fn cancel_for_an_unknown_request_does_not_create_state() {
         let registry = std::collections::HashMap::new();
-        super::cancel_registered_query(&registry, "nobody");
+        super::cancel_registered_query(&registry, "nobody", "main", "events").unwrap();
         assert!(registry.is_empty());
     }
 
@@ -1996,7 +2011,7 @@ mod tests {
         let mut registry = std::collections::HashMap::new();
         super::register_owned_query(&mut registry, "req", "main", "events");
         super::register_owned_query(&mut registry, "req", "main", "events");
-        super::cancel_registered_query(&registry, "req");
+        super::cancel_registered_query(&registry, "req", "main", "events").unwrap();
 
         let worker = super::acquire_query_cancel(&mut registry, "req");
         assert!(worker.flag.load(Ordering::Relaxed));
@@ -2017,7 +2032,7 @@ mod tests {
         let first = super::acquire_query_cancel(&mut registry, "req");
         assert!(!super::release_query_cancel(&mut registry, "req"));
 
-        super::cancel_registered_query(&registry, "req");
+        super::cancel_registered_query(&registry, "req", "main", "events").unwrap();
         let second = super::acquire_query_cancel(&mut registry, "req");
         assert!(Arc::ptr_eq(&first, &second));
         assert!(second.flag.load(Ordering::Relaxed));
