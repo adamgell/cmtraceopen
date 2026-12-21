@@ -99,7 +99,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("diagnostic_only:\n", workflow)
         self.assertIn("if: ${{ (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && !inputs.diagnostic_only) }}", workflow)
         publisher = workflow.split("  winget:\n")[1].split("  diagnose-access:\n")[0]
-        self.assertLess(publisher.index("stable-release-guard.py"), publisher.index("- name: Install komac"))
+        self.assertLess(publisher.index("stable_release_guard.py"), publisher.index("- name: Install komac"))
         self.assertIn("if: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostic_only }}", workflow)
         diagnostic = workflow.split("  diagnose-access:\n")[1]
         self.assertIn("environment: release", diagnostic)
