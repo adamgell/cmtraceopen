@@ -1,10 +1,12 @@
-use chrono::{DateTime, Local, LocalResult, NaiveDateTime, TimeZone, Utc};
+use crate::timestamp::{earlier_local_offset, EvidenceTimestamp};
+use jiff::{civil::DateTime, tz::TimeZone, Timestamp};
 use regex::Regex;
 
 use crate::dsregcmd::models::{
     DsregcmdCaptureConfidence, DsregcmdDerived, DsregcmdDiagnosticInsight, DsregcmdDiagnosticPhase,
     DsregcmdFacts, DsregcmdJoinType,
 };
+use crate::error_db::lookup::{code_token_matcher, contains_code_token};
 use crate::intune::apps::windows::ime::models::IntuneDiagnosticSeverity;
 use std::sync::OnceLock;
 
@@ -28,11 +30,14 @@ fn certificate_timestamp_re() -> &'static Regex {
 pub(super) fn derive_facts(
     facts: &DsregcmdFacts,
     raw_input: &str,
-    evaluated_at: DateTime<Utc>,
+    evaluated_at: Timestamp,
 ) -> DsregcmdDerived {
     let join_type = derive_join_type(facts);
     let join_type_label = join_type_label(join_type).to_string();
-    let mdm_enrolled = if facts.management_details.mdm_url.is_some()
+    // URL presence only. Microsoft Learn: the URLs do not prove the device is
+    // managed, so `mdm_enrolled` is left unknown here and is set only by
+    // `apply_enrollment_cross_reference` from the enrollments registry.
+    let mdm_urls_present = if facts.management_details.mdm_url.is_some()
         || facts.management_details.mdm_compliance_url.is_some()
     {
         Some(true)
@@ -75,10 +80,7 @@ pub(super) fn derive_facts(
         .and_then(parse_dsregcmd_timestamp);
     let prt_age_hours = match (prt_reference_time, prt_last_update) {
         (Some(reference_time), Some(last_update)) => {
-            let age_hours = reference_time
-                .signed_duration_since(last_update)
-                .num_minutes() as f64
-                / 60.0;
+            let age_hours = reference_time.duration_since(last_update).as_mins() as f64 / 60.0;
             Some(age_hours.max(0.0))
         }
         _ => None,
@@ -93,7 +95,7 @@ pub(super) fn derive_facts(
         .unwrap_or((None, None));
     let certificate_days_remaining = match (prt_reference_time, certificate_valid_to) {
         (Some(reference_time), Some(valid_to)) => {
-            Some(valid_to.signed_duration_since(reference_time).num_days())
+            Some(valid_to.duration_since(reference_time).as_hours() / 24)
         }
         _ => None,
     };
@@ -126,7 +128,9 @@ pub(super) fn derive_facts(
         phase_summary,
         capture_confidence,
         capture_confidence_reason,
-        mdm_enrolled,
+        mdm_enrolled: None,
+        confirmed_enrollment_count: None,
+        mdm_urls_present,
         missing_mdm,
         compliance_url_present,
         missing_compliance_url,
@@ -261,9 +265,9 @@ fn phase_summary(phase: DsregcmdDiagnosticPhase) -> &'static str {
 
 fn derive_capture_confidence(
     facts: &DsregcmdFacts,
-    reference_time: Option<DateTime<Utc>>,
+    reference_time: Option<EvidenceTimestamp>,
     remote_session_system: Option<bool>,
-    evaluated_at: DateTime<Utc>,
+    evaluated_at: Timestamp,
 ) -> (DsregcmdCaptureConfidence, String) {
     if remote_session_system == Some(true) {
         return (
@@ -278,9 +282,9 @@ fn derive_capture_confidence(
         .as_deref()
         .and_then(parse_dsregcmd_timestamp)
     {
-        let age_minutes = evaluated_at
-            .signed_duration_since(client_time)
-            .num_minutes()
+        let age_minutes = EvidenceTimestamp::from(evaluated_at)
+            .duration_since(client_time)
+            .as_mins()
             .abs();
         if age_minutes <= 15
             && facts.user_state.session_is_not_remote == Some(true)
@@ -329,43 +333,50 @@ fn parse_phase(value: &str) -> Option<DsregcmdDiagnosticPhase> {
     }
 }
 
-pub(super) fn parse_dsregcmd_timestamp(value: &str) -> Option<DateTime<Utc>> {
+pub(super) fn parse_dsregcmd_timestamp(value: &str) -> Option<EvidenceTimestamp> {
     let trimmed = value.trim();
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(parsed.with_timezone(&Utc));
+    if let Ok((instant, leap)) = crate::timestamp::parse_rfc3339_with_leap(trimmed) {
+        return EvidenceTimestamp::new(instant, leap);
     }
 
-    for format in [
-        "%Y-%m-%d %H:%M:%S%.f UTC",
-        "%Y-%m-%d %H:%M:%S UTC",
-        "%m/%d/%Y %H:%M:%S%.f UTC",
-        "%m/%d/%Y %H:%M:%S UTC",
-    ] {
-        if let Ok(parsed) = NaiveDateTime::parse_from_str(trimmed, format) {
-            return Some(DateTime::<Utc>::from_naive_utc_and_offset(parsed, Utc));
+    let utc_value = trimmed.strip_suffix(" UTC");
+    let text = utc_value.unwrap_or(trimmed);
+    // Windows captures can carry more fractional digits than an instant stores.
+    let text = match text.split_once('.') {
+        Some((seconds, fraction))
+            if fraction.len() > 9 && fraction.bytes().all(|c| c.is_ascii_digit()) =>
+        {
+            &text[..seconds.len() + 10]
         }
+        _ => text,
+    };
+    let (whole, _) = text.split_once('.').unwrap_or((text, ""));
+    let leap = whole.ends_with(":60");
+    let mut civil_text = std::borrow::Cow::Borrowed(text);
+    if leap {
+        civil_text
+            .to_mut()
+            .replace_range(whole.len() - 2..whole.len(), "59");
     }
-
-    for format in [
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
-        "%m/%d/%Y %H:%M:%S%.f",
-        "%m/%d/%Y %H:%M:%S",
-    ] {
-        if let Ok(parsed) = NaiveDateTime::parse_from_str(trimmed, format) {
-            return match Local.from_local_datetime(&parsed) {
-                LocalResult::Single(local_time) => Some(local_time.with_timezone(&Utc)),
-                LocalResult::Ambiguous(local_time, _) => Some(local_time.with_timezone(&Utc)),
-                LocalResult::None => None,
-            };
-        }
-    }
-
-    None
+    let civil = ["%Y-%m-%d %H:%M:%S%.f", "%m/%d/%Y %H:%M:%S%.f"]
+        .iter()
+        .find_map(|format| DateTime::strptime(*format, civil_text.as_bytes()).ok())?;
+    let zone = if utc_value.is_some() {
+        TimeZone::UTC
+    } else {
+        TimeZone::system()
+    };
+    EvidenceTimestamp::new(local_timestamp(civil, &zone)?, leap)
 }
 
-fn parse_certificate_validity(value: &str) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
-    let timestamps: Vec<DateTime<Utc>> = certificate_timestamp_re()
+fn local_timestamp(civil: DateTime, zone: &TimeZone) -> Option<Timestamp> {
+    earlier_local_offset(zone, civil)?.to_timestamp(civil).ok()
+}
+
+fn parse_certificate_validity(
+    value: &str,
+) -> (Option<EvidenceTimestamp>, Option<EvidenceTimestamp>) {
+    let timestamps: Vec<EvidenceTimestamp> = certificate_timestamp_re()
         .find_iter(value)
         .filter_map(|capture| parse_dsregcmd_timestamp(capture.as_str()))
         .collect();
@@ -386,26 +397,74 @@ fn detect_network_error(raw_input: &str) -> Option<String> {
 
 // ── Utility helpers shared across rule modules ──────────────────────────────
 
-pub(super) fn aggregated_error_text(facts: &DsregcmdFacts) -> String {
+pub(super) fn error_fields(facts: &DsregcmdFacts) -> [(&'static str, Option<&str>); 6] {
     [
-        facts.registration.client_error_code.as_deref(),
-        facts.registration.server_error_code.as_deref(),
-        facts.registration.server_message.as_deref(),
-        facts.registration.server_error_description.as_deref(),
-        facts.diagnostics.attempt_status.as_deref(),
-        facts.diagnostics.http_error.as_deref(),
+        (
+            "Client ErrorCode",
+            facts.registration.client_error_code.as_deref(),
+        ),
+        (
+            "Server ErrorCode",
+            facts.registration.server_error_code.as_deref(),
+        ),
+        (
+            "Server Message",
+            facts.registration.server_message.as_deref(),
+        ),
+        (
+            "Server Error Description",
+            facts.registration.server_error_description.as_deref(),
+        ),
+        (
+            "Attempt Status",
+            facts.diagnostics.attempt_status.as_deref(),
+        ),
+        ("HTTP Error", facts.diagnostics.http_error.as_deref()),
     ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" ")
-    .to_ascii_lowercase()
+}
+
+pub(super) fn cites_visible_phrase(value: &str, phrase_lower: &str) -> bool {
+    value.to_ascii_lowercase().contains(phrase_lower)
+        && crate::diagnosis::redact_event_message(value)
+            .to_ascii_lowercase()
+            .contains(phrase_lower)
+}
+
+pub(super) fn add_error_phrase_evidence(
+    facts: &DsregcmdFacts,
+    phrase_lower: &str,
+    evidence: &mut Vec<String>,
+) {
+    for (label, value) in error_fields(facts) {
+        let Some(value) = value else { continue };
+        if cites_visible_phrase(value, phrase_lower) {
+            let citation = format!("{label}: {value}");
+            if !evidence.contains(&citation) {
+                evidence.push(citation);
+            }
+        }
+    }
+}
+
+fn cites_visible_code(value: &str, code_lower: &str) -> bool {
+    contains_code_token(&value.to_ascii_lowercase(), code_lower)
+        && contains_code_token(&crate::diagnosis::error_code_search_text(value), code_lower)
+}
+
+pub(super) fn error_code_evidence(facts: &DsregcmdFacts, code_lower: &str) -> Vec<String> {
+    error_fields(facts)
+        .into_iter()
+        .filter_map(|(label, value)| {
+            let value = value?;
+            cites_visible_code(value, code_lower).then(|| format!("{label}: {value}"))
+        })
+        .collect()
 }
 
 pub(super) fn has_code(facts: &DsregcmdFacts, code: &str) -> bool {
     has_code_fields(facts)
         .iter()
-        .any(|field| contains_text(field, code))
+        .any(|field| field_cites_code(field, code))
 }
 
 /// The one list of fields [`has_code`] and [`matched_has_code`] both read.
@@ -425,53 +484,11 @@ fn has_code_fields(facts: &DsregcmdFacts) -> [&Option<String>; 11] {
     ]
 }
 
-/// True when `text_lower` contains `code` as a whole token: the characters on
-/// either side, if any, are not ASCII alphanumeric or `_`. Both inputs must
-/// already be lowercase. The one token-boundary matcher for error codes, used
-/// both to decide which codes a rule records and to link event-log entries.
-pub(super) fn contains_code_token(text_lower: &str, code: &str) -> bool {
-    if code.is_empty() {
-        return false;
-    }
-    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    text_lower.match_indices(code).any(|(start, _)| {
-        let before_ok = text_lower[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_word(c));
-        let after_ok = text_lower[start + code.len()..]
-            .chars()
-            .next()
-            .is_none_or(|c| !is_word(c));
-        before_ok && after_ok
-    })
-}
-
 /// True when `field` holds `code` on token boundaries (case-insensitive).
-fn field_cites_code(field: &Option<String>, code: &str) -> bool {
-    field.as_deref().is_some_and(|value| {
-        contains_code_token(&value.to_ascii_lowercase(), &code.to_ascii_lowercase())
-    })
-}
-
-/// The result of matching a rule's code list against the fields it reads.
-///
-/// Firing and recording are deliberately separate. A rule fires exactly when
-/// [`CodeMatch::is_empty`] is false, which is the substring test the rules have
-/// always used (`contains_text`), so firing is unchanged. The codes the
-/// diagnostic records as `related_error_codes` are only those that also occur
-/// in a field on token boundaries: a rule that fires on a substring hit such as
-/// `0x801c03f21` records nothing and links nothing, rather than claiming a code
-/// the capture never printed.
-pub(super) struct CodeMatch {
-    pub(super) fired: Vec<String>,
-    pub(super) recorded: Vec<String>,
-}
-
-impl CodeMatch {
-    pub(super) fn is_empty(&self) -> bool {
-        self.fired.is_empty()
-    }
+pub(super) fn field_cites_code(field: &Option<String>, code: &str) -> bool {
+    field
+        .as_deref()
+        .is_some_and(|value| cites_visible_code(value, &code.to_ascii_lowercase()))
 }
 
 fn push_unique(list: &mut Vec<String>, code: &str) {
@@ -481,69 +498,51 @@ fn push_unique(list: &mut Vec<String>, code: &str) {
 }
 
 /// Match `codes` against the fields [`has_code`] reads.
-pub(super) fn matched_has_code(facts: &DsregcmdFacts, codes: &[&str]) -> CodeMatch {
+pub(super) fn matched_has_code(facts: &DsregcmdFacts, codes: &[&str]) -> Vec<String> {
     let fields = has_code_fields(facts);
-    let mut result = CodeMatch {
-        fired: Vec::new(),
-        recorded: Vec::new(),
-    };
+    let mut matched = Vec::new();
     for code in codes {
-        if fields.iter().any(|field| contains_text(field, code)) {
-            push_unique(&mut result.fired, code);
-        }
         if fields.iter().any(|field| field_cites_code(field, code)) {
-            push_unique(&mut result.recorded, code);
+            push_unique(&mut matched, code);
         }
     }
-    result
+    matched
 }
 
 /// Match `(field, code)` pairs, for rules that read specific fields only.
-pub(super) fn matched_in(pairs: &[(&Option<String>, &str)]) -> CodeMatch {
-    let mut result = CodeMatch {
-        fired: Vec::new(),
-        recorded: Vec::new(),
-    };
+pub(super) fn matched_in(pairs: &[(&Option<String>, &str)]) -> Vec<String> {
+    let mut matched = Vec::new();
     for (field, code) in pairs {
-        if contains_text(field, code) {
-            push_unique(&mut result.fired, code);
-        }
         if field_cites_code(field, code) {
-            push_unique(&mut result.recorded, code);
+            push_unique(&mut matched, code);
         }
     }
-    result
+    matched
 }
 
 /// Attach the token-bounded codes a rule matched to the diagnostic it built.
 pub(super) fn coded(
     mut insight: DsregcmdDiagnosticInsight,
-    codes: CodeMatch,
+    codes: Vec<String>,
 ) -> DsregcmdDiagnosticInsight {
-    insight.related_error_codes = codes.recorded;
+    insight.related_error_codes = codes;
     insight
 }
 
 pub(super) fn has_any_code(facts: &DsregcmdFacts, codes: &[&str]) -> bool {
     codes.iter().any(|code| has_code(facts, code))
 }
-/// Match a Win32 error by decimal value or lowercase hex form (`1312` or
-/// `0x520`) as a whole token, so codes embedded in larger numbers, hex
-/// HRESULTs, or names like `ERROR_1312` do not false-positive. Comma- and
-/// slash-delimited code lists (e.g. `0x801c0021/0x80072ee2`) are evaluated
-/// per code, and surrounding punctuation such as brackets is ignored.
+/// Match a standalone decimal or lowercase hex Win32 code, including padded hex.
 pub(super) fn contains_win32_code(aggregated: &str, decimal: u32) -> bool {
-    let decimal_text = decimal.to_string();
-    aggregated.split_whitespace().any(|token| {
-        token.split(['/', ',']).any(|part| {
-            let part = part.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            part == decimal_text
-                || part
-                    .strip_prefix("0x")
-                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                    .is_some_and(|value| value == decimal)
+    let mut matches_code = code_token_matcher(aggregated);
+    contains_code_token(aggregated, &decimal.to_string())
+        || aggregated.match_indices("0x").any(|(start, prefix)| {
+            let digits_start = start + prefix.len();
+            let remaining = &aggregated[digits_start..];
+            let length = remaining.bytes().take_while(u8::is_ascii_hexdigit).count();
+            u32::from_str_radix(&remaining[..length], 16) == Ok(decimal)
+                && matches_code(start, digits_start + length, true)
         })
-    })
 }
 
 pub(super) fn is_failure(field: &Option<String>) -> bool {
@@ -566,15 +565,6 @@ pub(super) fn is_failure_text(field: &Option<String>) -> bool {
 pub(super) fn render_phase_code_evidence(facts: &DsregcmdFacts, code: &str) -> String {
     let sources = [
         (
-            "Client ErrorCode",
-            facts.registration.client_error_code.as_deref(),
-        ),
-        (
-            "Attempt Status",
-            facts.diagnostics.attempt_status.as_deref(),
-        ),
-        ("HTTP Error", facts.diagnostics.http_error.as_deref()),
-        (
             "Token Acquisition Test",
             facts.pre_join_tests.token_acquisition_test.as_deref(),
         ),
@@ -596,12 +586,10 @@ pub(super) fn render_phase_code_evidence(facts: &DsregcmdFacts, code: &str) -> S
         ),
     ];
 
-    for (label, value) in sources {
+    let code_lower = code.to_ascii_lowercase();
+    for (label, value) in error_fields(facts).into_iter().chain(sources) {
         if let Some(value) = value {
-            if value
-                .to_ascii_lowercase()
-                .contains(&code.to_ascii_lowercase())
-            {
+            if cites_visible_code(value, &code_lower) {
                 return format!("{label}: {value}");
             }
         }
@@ -702,40 +690,6 @@ pub(super) fn contains_text(field: &Option<String>, needle: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Match an `AADSTS…` code as a whole token, the way [`contains_win32_code`]
-/// matches a Win32 error.
-///
-/// [`contains_text`] is a substring test, which is what a free-text search wants
-/// and what a status code does not: `AADSTS50126` is a prefix of
-/// `AADSTS501260`, which is a different failure, so a substring test diagnoses
-/// the longer code as invalid credentials.
-///
-/// Unlike [`contains_win32_code`], the code is not split out of the text: these
-/// fields carry it inside prose, as in `Error(AADSTS50126): invalid username or
-/// password`, so the occurrence is found and then required to be bounded on both
-/// sides by anything that is not an ASCII alphanumeric — punctuation, brackets
-/// and whitespace all qualify, and so does the edge of the field.
-pub(super) fn contains_aadsts_code(field: &Option<String>, code: &str) -> bool {
-    let Some(value) = field.as_deref() else {
-        return false;
-    };
-
-    let haystack = value.to_ascii_lowercase();
-    let code = code.to_ascii_lowercase();
-    if code.is_empty() {
-        return false;
-    }
-
-    let ends_code = |character: Option<char>| {
-        character.is_none_or(|character| !character.is_ascii_alphanumeric())
-    };
-
-    haystack.match_indices(&code).any(|(start, _)| {
-        ends_code(haystack[..start].chars().next_back())
-            && ends_code(haystack[start + code.len()..].chars().next())
-    })
-}
-
 pub(super) fn equals_text(field: &Option<String>, expected: &str) -> bool {
     field
         .as_deref()
@@ -745,4 +699,52 @@ pub(super) fn equals_text(field: &Option<String>, expected: &str) -> bool {
 
 pub(super) fn is_missing(field: &Option<String>) -> bool {
     field.is_none()
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn parses_windows_utc_and_rfc3339_inputs_as_the_same_instant() {
+        let instant: Timestamp = "2025-03-09T12:00:00.123Z".parse().unwrap();
+        for value in [
+            "3/9/2025 12:00:00.123 UTC",
+            "3/9/2025 12:00:00.12300000087 UTC",
+            "2025-03-09 12:00:00.123 UTC",
+            "2025-03-09T07:00:00.123-05:00",
+        ] {
+            assert_eq!(
+                parse_dsregcmd_timestamp(value),
+                Some(instant.into()),
+                "{value}"
+            );
+        }
+    }
+    #[test]
+    fn local_capture_time_selects_earlier_fold_and_rejects_gap() {
+        let zone = TimeZone::get("America/New_York").expect("fixture zone");
+        let fold = "2025-11-02T01:30:00".parse().unwrap();
+        assert_eq!(
+            local_timestamp(fold, &zone),
+            Some("2025-11-02T05:30:00Z".parse().unwrap())
+        );
+        let gap = "2025-03-09T02:30:00".parse().unwrap();
+        assert_eq!(local_timestamp(gap, &zone), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_timestamp_retains_transition_endpoints() {
+        let zone = TimeZone::get("America/New_York").unwrap();
+        for (wall, utc) in [
+            ("2026-03-08T02:00:00", "2026-03-08T07:00:00Z"),
+            ("2026-11-01T02:00:00", "2026-11-01T06:00:00Z"),
+        ] {
+            assert_eq!(
+                local_timestamp(wall.parse().unwrap(), &zone),
+                Some(utc.parse().unwrap())
+            );
+        }
+    }
 }

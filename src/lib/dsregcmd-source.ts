@@ -13,7 +13,8 @@ function buildSourceContext(
   rawInput: string,
   resolvedPath: string | null,
   evidenceFilePath: string | null,
-  bundlePath: string | null
+  bundlePath: string | null,
+  capturedAt: string | null = null
 ): DsregcmdSourceContext {
   const displayLabel =
     source.kind === "clipboard"
@@ -33,6 +34,7 @@ function buildSourceContext(
     displayLabel,
     rawLineCount: rawInput.length === 0 ? 0 : rawInput.split(/\r?\n/).length,
     rawCharCount: rawInput.length,
+    capturedAt: source.kind === "capture" ? capturedAt : null,
   };
 }
 
@@ -41,6 +43,7 @@ async function readDsregcmdSource(source: DsregcmdSourceDescriptor): Promise<{
   resolvedPath: string | null;
   evidenceFilePath: string | null;
   bundleRootPath: string | null;
+  capturedAt: string | null;
 }> {
   switch (source.kind) {
     case "file": {
@@ -50,6 +53,7 @@ async function readDsregcmdSource(source: DsregcmdSourceDescriptor): Promise<{
         resolvedPath: loadedSource.resolvedPath,
         evidenceFilePath: loadedSource.evidenceFilePath,
         bundleRootPath: loadedSource.bundlePath,
+        capturedAt: null,
       };
     }
     case "folder": {
@@ -59,6 +63,7 @@ async function readDsregcmdSource(source: DsregcmdSourceDescriptor): Promise<{
         resolvedPath: loadedSource.resolvedPath,
         evidenceFilePath: loadedSource.evidenceFilePath,
         bundleRootPath: loadedSource.bundlePath,
+        capturedAt: null,
       };
     }
     case "clipboard": {
@@ -68,15 +73,20 @@ async function readDsregcmdSource(source: DsregcmdSourceDescriptor): Promise<{
         resolvedPath: null,
         evidenceFilePath: null,
         bundleRootPath: null,
+        capturedAt: null,
       };
     }
     case "capture": {
       const captureResult = await captureDsregcmd();
+      // The only source whose capture moment we witnessed: client clock, taken
+      // as the capture completes.
+      const capturedAt = new Date().toISOString();
       return {
         rawInput: captureResult.input,
         resolvedPath: captureResult.evidenceFilePath,
         evidenceFilePath: captureResult.evidenceFilePath,
         bundleRootPath: captureResult.bundlePath,
+        capturedAt,
       };
     }
     case "text": {
@@ -88,10 +98,11 @@ async function readDsregcmdSource(source: DsregcmdSourceDescriptor): Promise<{
 export async function analyzeDsregcmdText(
   input: string,
   label = "Manual dsregcmd text"
-): Promise<DsregcmdAnalysisResult> {
+): Promise<DsregcmdAnalysisResult | null> {
   const source: DsregcmdSourceDescriptor = { kind: "text", label };
   const store = useDsregcmdStore.getState();
   store.beginAnalysis(source, label);
+  const request = useDsregcmdStore.getState().analysisState;
 
   try {
     if (!input.trim()) {
@@ -100,22 +111,29 @@ export async function analyzeDsregcmdText(
 
     const result = await analyzeDsregcmd(input, null);
     const context = buildSourceContext(source, input, null, null, null);
-    useDsregcmdStore.getState().setResults(input, result, context);
+    if (useDsregcmdStore.getState().analysisState !== request) return null;
+    store.setResults(input, result, context);
     return result;
   } catch (error) {
-    useDsregcmdStore.getState().failAnalysis(error);
+    if (useDsregcmdStore.getState().analysisState === request) {
+      store.failAnalysis(error);
+    }
     throw error;
   }
 }
 
 export async function analyzeDsregcmdSource(
-  source: DsregcmdSourceDescriptor
-): Promise<DsregcmdAnalysisResult> {
+  source: DsregcmdSourceDescriptor,
+  fallbackToFolder = false
+): Promise<DsregcmdAnalysisResult | null> {
   const store = useDsregcmdStore.getState();
   store.beginAnalysis(source, "path" in source ? source.path : null);
+  // Each beginAnalysis creates a distinct state, even for the same path.
+  // A new request or a workspace clear retires that state.
+  const request = useDsregcmdStore.getState().analysisState;
 
   try {
-    const { rawInput, resolvedPath, evidenceFilePath, bundleRootPath } =
+    const { rawInput, resolvedPath, evidenceFilePath, bundleRootPath, capturedAt } =
       await readDsregcmdSource(source);
 
     if (!rawInput.trim()) {
@@ -131,12 +149,18 @@ export async function analyzeDsregcmdSource(
       rawInput,
       resolvedPath,
       evidenceFilePath,
-      bundleRootPath
+      bundleRootPath,
+      capturedAt
     );
-    useDsregcmdStore.getState().setResults(rawInput, result, context);
+    if (useDsregcmdStore.getState().analysisState !== request) return null;
+    store.setResults(rawInput, result, context);
     return result;
   } catch (error) {
-    useDsregcmdStore.getState().failAnalysis(error);
+    if (useDsregcmdStore.getState().analysisState !== request) throw error;
+    if (fallbackToFolder && source.kind === "file") {
+      return analyzeDsregcmdSource({ kind: "folder", path: source.path });
+    }
+    store.failAnalysis(error);
     throw error;
   }
 }
@@ -144,20 +168,8 @@ export async function analyzeDsregcmdSource(
 export async function analyzeDsregcmdPath(
   path: string,
   options: { fallbackToFolder?: boolean } = {}
-): Promise<DsregcmdAnalysisResult> {
-  try {
-    return await analyzeDsregcmdSource({ kind: "file", path });
-  } catch (error) {
-    if (options.fallbackToFolder === false) {
-      throw error;
-    }
-
-    console.info("[dsregcmd-source] retrying dropped path as folder source", {
-      path,
-      error,
-    });
-    return await analyzeDsregcmdSource({ kind: "folder", path });
-  }
+): Promise<DsregcmdAnalysisResult | null> {
+  return analyzeDsregcmdSource({ kind: "file", path }, options.fallbackToFolder !== false);
 }
 
 export function canRefreshDsregcmdSource(source: DsregcmdSourceDescriptor | null): boolean {
@@ -174,10 +186,8 @@ export async function refreshCurrentDsregcmdSource(): Promise<boolean> {
   }
 
   if (source.kind === "text") {
-    await analyzeDsregcmdText(rawInput, source.label);
-    return true;
+    return (await analyzeDsregcmdText(rawInput, source.label)) !== null;
   }
 
-  await analyzeDsregcmdSource(source);
-  return true;
+  return (await analyzeDsregcmdSource(source)) !== null;
 }
