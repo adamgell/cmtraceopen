@@ -25,7 +25,7 @@ import type {
   CorrelationEvidenceRow,
 } from "./evtx-correlation-chains";
 import { gapsClearCompleteness, type CorrelationGaps } from "./evtx-correlation-gaps";
-import { formatClock, TIME_RANGE_SEPARATOR, type EvtxTimeZoneMode } from "./evtx-time";
+import { formatClock, timeZoneLabel, TIME_RANGE_SEPARATOR, type EvtxTimeZoneMode } from "./evtx-time";
 import type { EvtxLevel } from "./types";
 import {
   originContext,
@@ -155,9 +155,15 @@ export function spanText(
   startMs: number | null,
   endMs: number | null,
   mode: EvtxTimeZoneMode,
+  includeZone = false,
 ): string | null {
   if (startMs === null || endMs === null) return null;
-  return `${formatClock(startMs, mode, true)}${TIME_RANGE_SEPARATOR}${formatClock(endMs, mode, true)}`;
+  const from = formatClock(startMs, mode, true);
+  const to = formatClock(endMs, mode, true);
+  const first = timeZoneLabel(mode, startMs);
+  const last = timeZoneLabel(mode, endMs);
+  if (first !== last) return `${from} (${first})${TIME_RANGE_SEPARATOR}${to} (${last})`;
+  return `${from}${TIME_RANGE_SEPARATOR}${to}${includeZone ? ` (${last})` : ""}`;
 }
 
 // ---- lanes --------------------------------------------------------------------------------------

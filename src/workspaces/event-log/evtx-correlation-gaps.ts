@@ -42,6 +42,7 @@ export const GLOBAL_CORRELATION_GAP_SOURCES: ReadonlySet<string> = new Set([
   "timeline-correlation-projection",
   "timeline-transport-projection",
   "event-record-identity",
+  "timeline-record-id-collision",
 ]);
 
 /** Sources of gaps about list-view compaction. They say nothing about correlation. */

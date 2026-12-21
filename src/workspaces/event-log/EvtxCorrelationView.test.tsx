@@ -704,6 +704,19 @@ describe("Copy as text", () => {
     expect(text).toContain("Correlation details are paged and bounded");
   });
 
+  it.each<[Partial<DataOptions>, string]>([
+    [{ gaps: classifyCoverageGaps([{ source: "correlation", reason: "limit" }], 1) }, "The engine limited correlation"],
+    [{ gaps: classifyCoverageGaps([], 40) }, "More coverage gaps may exist"],
+    [{ scan: { state: "incomplete", stoppedBy: "budget" } }, "Reading the timeline stopped at its memory limit"],
+  ])("keeps the displayed warning in copied evidence (%s)", async (input, warning) => {
+    vi.mocked(writeText).mockResolvedValue(undefined);
+    show(pairData(input));
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(warning);
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(writeText).mock.calls[0]?.[0]).toContain(warning);
+  });
+
   it("reports a failed copy visibly", async () => {
     vi.mocked(writeText).mockRejectedValue(new Error("clipboard denied"));
     show(pairData());
@@ -748,6 +761,31 @@ describe("the evidence index (P8)", () => {
 });
 
 describe("selecting an entry's record from the plot", () => {
+  it("names both marker offsets when the local hour repeats", () => {
+    const start = Date.UTC(2026, 10, 1, 5, 30);
+    const end = start + 3_600_000;
+    const offset = vi.spyOn(Date.prototype, "getTimezoneOffset").mockImplementation(function (this: Date) {
+      return this.getTime() < end ? 240 : 300;
+    });
+    const hour = vi.spyOn(Date.prototype, "getHours").mockReturnValue(1);
+    const minute = vi.spyOn(Date.prototype, "getMinutes").mockReturnValue(30);
+    try {
+      useEvtxStore.setState({ timeZoneMode: "local" });
+      show(pairData({ items: [eventItem(1, start), eventItem(2, end)] }));
+      for (const [id, zone] of [[1, "UTC-04:00"], [2, "UTC-05:00"]] as const) {
+        const marker = document.querySelector(`[data-marker="${rid(id)}"]`);
+        if (!marker) throw new Error("Missing clock-change marker");
+        const clock = `01:30:00.000 (${zone})`;
+        expect.soft(marker.getAttribute("aria-label")).toContain(clock);
+        expect.soft(marker.getAttribute("title")).toContain(clock);
+      }
+    } finally {
+      minute.mockRestore();
+      hour.mockRestore();
+      offset.mockRestore();
+    }
+  });
+
   it("selects the one loaded record the marker names, and opens Details", () => {
     seedStore([recordFor(1), recordFor(2)]);
     useEvtxLayoutStore.setState({ railTab: "insights" });
@@ -755,6 +793,17 @@ describe("selecting an entry's record from the plot", () => {
     fireEvent.click(document.querySelector(`[data-marker="${rid(2)}"]`)!);
     expect(useEvtxStore.getState().selectedRecordId).toBe(2);
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+  });
+
+  it("does not open replacement records through a stale marker while updating", () => {
+    seedStore([{ ...recordFor(2), id: 77, message: "replacement export", timestampEpoch: T0 + 90_000 }]);
+    useEvtxLayoutStore.setState({ railTab: "insights" });
+    show(pairData({ builtFor: "old:1", updating: true }));
+    const marker = document.querySelector(`[data-marker="${rid(2)}"]`);
+    if (!marker) throw new Error("Missing retained marker");
+    fireEvent.click(marker);
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
   });
 
   it("selects nothing and says why when no loaded record matches, or several do", () => {

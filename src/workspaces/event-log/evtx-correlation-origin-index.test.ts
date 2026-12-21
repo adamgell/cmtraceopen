@@ -11,7 +11,7 @@ import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
 import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import vectorDocument from "./__fixtures__/engine-compaction-vectors.json";
-import { timelineReference } from "./evtx-engine-compaction-test-fixtures";
+import { identityReference, sourceReference, timelineReference } from "./evtx-engine-compaction-test-fixtures";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import {
   originLookup,
@@ -103,10 +103,10 @@ function originOf(source: EvtxRecord, overrides: Partial<EventOrigin> = {}): Eve
     // Opaque on purpose: nothing may be parsed out of it.
     stableId: `opaque-${source.sourceLabel}-${source.eventRecordId}`,
     source: bounded(source.sourceLabel),
-    machine: normalizedMachine(bounded(source.computer)),
+    machine: normalizedMachine(boundUtf8WithDigest(source.computer, 256, true)),
     bundle: null,
-    channel: bounded(source.channel),
-    provider: bounded(source.provider),
+    channel: boundUtf8WithDigest(source.channel, 256, true),
+    provider: boundUtf8WithDigest(source.provider, 256, true),
     processId: null,
     eventId: source.eventId,
     recordId: source.eventRecordId,
@@ -133,6 +133,13 @@ describe("resolveOriginRecords: the strict field join", () => {
       indexOf([record(41), wanted, record(43)]),
     );
     expect(resolution).toEqual({ kind: "matches", records: [wanted] });
+  });
+
+  it("cannot link a Windows event to an archived text row with matching identifiers", () => {
+    const wanted = record(42);
+    const mimic = { ...wanted, id: 999, originKind: "log" as const };
+    expect(soleRecordForOrigin(originOf(wanted), indexOf([mimic]))).toBeNull();
+    expect(soleRecordForOrigin(originOf(wanted), indexOf([mimic, wanted]))).toBe(wanted);
   });
 
   it.each([
@@ -325,6 +332,16 @@ describe("resolveOriginRecords: the strict field join", () => {
       expect(origin.machine).toBe("DESKTOP-01");
       expect(soleRecordForOrigin(origin, indexOf([wanted]))).toBe(wanted);
     });
+  });
+
+  it.each([
+    ["\u0085HOST\u0085", "HOST"],
+    ["\uFEFFHOST", "\uFEFFHOST"],
+    ["\u0085unknown", null],
+    ["\uFEFFunknown", "\uFEFFunknown"],
+  ])("matches the native origin's whitespace rules for %s", (computer, machine) => {
+    const wanted = record(42, { computer: computer as string });
+    expect(soleRecordForOrigin(originOf(wanted, { machine }), indexOf([wanted]))).toBe(wanted);
   });
 
   it("holds records by object, so a renumbered id changes nothing", () => {
@@ -1127,19 +1144,14 @@ describe("linkCountsByRecord", () => {
   });
 });
 
-/**
- * The origin the ENGINE builds from a record that reached it whole (`origin_of`, then
- * `compact_timeline_origin`): source label, channel and provider over 256 bytes in the engine's own
- * `...[{len} bytes; digest={hex}]` form, and the machine trimmed BEFORE it is compacted. The format
- * is `timelineReference`, checked against the Rust vectors in evtx-engine-compaction.test.ts.
- */
+/** Native origins normalize machine provenance before bounding the identity. */
 function engineOriginOf(source: EvtxRecord, overrides: Partial<EventOrigin> = {}): EventOrigin {
   const machine = normalizedMachine(source.computer);
   return originOf(source, {
-    source: timelineReference(source.sourceLabel),
-    channel: timelineReference(source.channel),
-    provider: timelineReference(source.provider),
-    machine: machine === null ? null : timelineReference(machine),
+    source: sourceReference(source.sourceLabel),
+    channel: identityReference(source.channel, true),
+    provider: identityReference(source.provider, true),
+    machine: machine === null ? null : identityReference(machine, true),
     ...overrides,
   });
 }
@@ -1164,6 +1176,32 @@ const LONG_LABELS: readonly (readonly [string, string])[] = [
 ];
 
 describe("an origin the engine compacted (a record that reached the engine whole)", () => {
+  it.each(vectorDocument.origins.filter((c) => c.originKind === "event"))(
+    "joins only the record named by native origin $name",
+    (c) => {
+      const { sourceLabel, channel, provider, computer } = c;
+      const wanted = record(42, { sourceLabel, channel, provider, computer });
+      const origin = originOf(wanted, {
+        source: c.origin.source,
+        machine: c.origin.machine,
+        provider: c.origin.provider!,
+        channel: c.origin.channel!,
+      });
+      const peers = [record(42, { ...wanted, sourceLabel: sourceLabel + "X" }),
+        record(42, { ...wanted, channel: channel + "X" }),
+        record(42, { ...wanted, provider: provider + "X" }),
+        record(42, { ...wanted, computer: computer + "X" })];
+      expect(resolveOriginRecords(origin, indexOf([...peers, wanted]))).toEqual({
+        kind: "matches", records: [wanted],
+      });
+    },
+  );
+
+  it("rejects message compaction as evidence of an event's source identity", () => {
+    const wanted = record(42, { sourceLabel: vectorText("ascii-300-backslashes") });
+    const origin = originOf(wanted, { source: timelineReference(wanted.sourceLabel) });
+    expect(resolveOriginRecords(origin, indexOf([wanted]))).toEqual({ kind: "matches", records: [] });
+  });
   it.each(LONG_LABELS)("names the record whose source label is %s", (_why, label) => {
     const wanted = record(42, { sourceLabel: label });
     const resolution = resolveOriginRecords(
@@ -1207,12 +1245,12 @@ describe("an origin the engine compacted (a record that reached the engine whole
     },
   );
 
-  it("does not name a record when the origin's suffix names another length, with its digest and prefix untouched", () => {
+  it("rejects a malformed identity suffix even with the same digest and prefix", () => {
     const label = vectorText("ascii-300-backslashes");
     const wanted = record(42, { sourceLabel: label });
     const compacted = engineOriginOf(wanted).source;
-    expect(compacted).toContain("[300 bytes;");
-    const forged = engineOriginOf(wanted, { source: compacted.replace("[300 bytes;", "[301 bytes;") });
+    expect(compacted).toContain("[truncated:");
+    const forged = engineOriginOf(wanted, { source: compacted.replace("[truncated:", "[other:") });
     expect(resolveOriginRecords(forged, indexOf([wanted]))).toEqual({ kind: "matches", records: [] });
   });
 
@@ -1233,7 +1271,7 @@ describe("an origin the engine compacted (a record that reached the engine whole
     const wanted = record(42, { computer });
     const origin = engineOriginOf(wanted);
     expect(origin.machine).toBe(
-      computer.trim().length > 256 ? timelineReference(computer.trim()) : computer.trim(),
+      identityReference(computer.trim(), true),
     );
     expect(resolveOriginRecords(origin, indexOf([wanted]))).toEqual({
       kind: "matches",

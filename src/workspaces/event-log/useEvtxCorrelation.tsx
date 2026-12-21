@@ -406,7 +406,9 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     // From this run's own page and status, so the evidence belongs to the model it is stored with.
     const unplacedEvidence = (scanComplete: boolean): UnplacedEvidence => ({
       scanComplete,
-      unplacedListComplete: initialPage.unplacedPreview.length === status.totalUnplaced,
+      unplacedListComplete:
+        initialPage.unplacedPreview.length === initialPage.totalUnplaced &&
+        initialPage.totalUnplaced === status.totalUnplaced,
       unplacedIds: new Set(initialPage.unplacedPreview.map((entry) => timelineOriginId(entry.origin))),
     });
 

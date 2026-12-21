@@ -12,7 +12,7 @@
  *
  * The origin is what the ENGINE made of the record, and the engine changes three things on the way
  * (event_log/timeline.rs, analysis_session.rs): it compacts every identity text over 256 UTF-8 bytes
- * into its own `...[{len} bytes; digest={hex}]` form, it trims machine and component and drops
+ * into a bounded prefix and digest, trims machine and component and drops
  * placeholder words BEFORE it compacts them, and it rewrites a record identity it refuses before it
  * builds the origin. The join reproduces each (`timelineTextMatches`, `provenanceAgrees`,
  * `engineTimelineRecordIdentity`) and does not compare text any other way.
@@ -29,7 +29,7 @@
  * - Nothing here holds a record id: `EvtxRecord.id` is renumbered on every merge, so a result is
  *   held by record OBJECT and resolved at use time.
  */
-import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
+import { boundUtf8WithDigest, trimUnicodeWhitespace } from "../../lib/bounded-utf8";
 import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import { countScopeReferences, type EvtxRecordScopeCounts } from "./evtx-filter";
@@ -100,7 +100,7 @@ const NO_PROVENANCE = new Set([
  * for empty or a placeholder word. It runs BEFORE the 256-byte compaction.
  */
 export function normalizedProvenance(value: string): string | null {
-  const trimmed = value.trim();
+  const trimmed = trimUnicodeWhitespace(value);
   if (trimmed === "") return null;
   const lowered = trimmed.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
   return NO_PROVENANCE.has(lowered) ? null : trimmed;
@@ -116,14 +116,17 @@ export function normalizedProvenance(value: string): string | null {
  * A record the transport projected (over 8 MiB) reached the engine already bounded to the identity
  * limit, so the engine normalized the BOUNDED text; that order is accepted too.
  */
-export function provenanceAgrees(origin: string | null, record: string): boolean {
+export function provenanceAgrees(
+  origin: string | null,
+  record: string,
+  field: "machine" | "component" = "machine",
+): boolean {
   const normalized = normalizedProvenance(record);
-  if (origin === null) return normalized === null;
-  if (normalized !== null && timelineTextMatches(origin, normalized)) return true;
-  const seen = normalizedProvenance(
-    boundUtf8WithDigest(record, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT),
-  );
-  return seen !== null && seen === origin;
+  if (origin === normalized) return true;
+  const limit = EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT;
+  const fold = field === "machine";
+  if (normalized !== null && origin === boundUtf8WithDigest(normalized, limit, fold)) return true;
+  return origin === normalizedProvenance(boundUtf8WithDigest(record, limit, fold));
 }
 
 /**
@@ -145,8 +148,8 @@ export function originIdentityText(origin: EventOrigin): string | null {
  */
 function fieldsAgree(origin: EventOrigin, record: EvtxRecord): boolean {
   if (origin.eventId !== record.eventId) return false;
-  if (!timelineTextMatches(origin.provider, record.provider)) return false;
-  if (!timelineTextMatches(origin.channel, record.channel)) return false;
+  if (!timelineTextMatches(origin.provider, record.provider, "provider")) return false;
+  if (!timelineTextMatches(origin.channel, record.channel, "channel")) return false;
   if (!timelineTextMatches(origin.source, record.sourceLabel)) return false;
   return provenanceAgrees(origin.machine, record.computer);
 }
@@ -403,7 +406,7 @@ export function linkCountsByRecord(
       for (const origin of unknownLanes.values()) {
         if (
           timelineTextMatches(origin.source, record.sourceLabel) &&
-          timelineTextMatches(origin.channel, record.channel)
+          timelineTextMatches(origin.channel, record.channel, "channel")
         ) {
           unknownRecords.add(record);
           break;

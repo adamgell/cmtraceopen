@@ -110,6 +110,16 @@ function replaceLoneSurrogates(value: string): string {
   return `${result}${value.slice(segmentStart)}`;
 }
 
+/** Rust str::trim follows Unicode White_Space, including U+0085 and excluding U+FEFF. */
+export function trimUnicodeWhitespace(value: string): string {
+  const whitespace = /\p{White_Space}/u;
+  let start = 0;
+  let end = value.length;
+  while (start < end && whitespace.test(value[start])) start++;
+  while (end > start && whitespace.test(value[end - 1])) end--;
+  return value.slice(start, end);
+}
+
 /** Preserve the original UTF-8 prefix. Only the digest can fold ASCII for identity matching. */
 export function boundUtf8WithDigest(
   value: string,
@@ -121,15 +131,11 @@ export function boundUtf8WithDigest(
   if (scan.byteLength <= byteLimit) return value;
   if (foldAscii) {
     // Match the parser's trim().trim_end_matches('.') before hashing an identity.
-    // JS trim() treats U+0085 and U+FEFF differently from Rust.
-    const whitespace = /\p{White_Space}/u;
-    let start = 0;
-    let end = value.length;
-    while (start < end && whitespace.test(value[start])) start++;
-    while (end > start && whitespace.test(value[end - 1])) end--;
-    while (end > start && value[end - 1] === ".") end--;
-    if (start !== 0 || end !== value.length) {
-      value = value.slice(start, end);
+    const trimmed = trimUnicodeWhitespace(value);
+    let end = trimmed.length;
+    while (end > 0 && trimmed[end - 1] === ".") end--;
+    if (end !== value.length) {
+      value = trimmed.slice(0, end);
       scan = scanUtf8(value, prefixByteLimit, foldAscii);
       if (scan.byteLength <= byteLimit) return value;
     }
@@ -165,7 +171,7 @@ export interface Utf8Fingerprint {
  * counts as U+FFFD and is replaced by it in the prefix, as in `boundUtf8WithDigest`.
  */
 export function utf8Fingerprint(value: string, prefixByteLimit: number): Utf8Fingerprint {
-  const scan = scanUtf8(value, Math.max(0, prefixByteLimit));
+  const scan = scanUtf8(value, Math.max(0, prefixByteLimit), false);
   const prefix = value.slice(0, scan.prefixEnd);
   return {
     byteLength: scan.byteLength,

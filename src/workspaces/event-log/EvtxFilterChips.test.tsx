@@ -866,7 +866,7 @@ describe("EvtxFilterChips with the transient criteria", () => {
       <EvtxFilterChips
         visibleCount={3}
         loadedCount={9}
-        untimedHiddenCount={{ events: 2, textLogLines: 0 }}
+        untimedHiddenCount={2}
       />,
     );
     expect(screen.getByText(`Time: brushed 09:00${SEP}09:45`)).toHaveAttribute(
@@ -889,7 +889,7 @@ describe("EvtxFilterChips with the transient criteria", () => {
     expect(screen.getByText("3 open log entries without a timestamp are hidden by this range.")).toBeVisible();
     expect(screen.getByText(`Time: brushed 09:00${SEP}09:45`)).toHaveAttribute(
       "title",
-      `Time: brushed 09:00${SEP}09:45 (UTC)\n2 rows without a timestamp are hidden by this range`,
+      `Time: brushed 09:00${SEP}09:45 (UTC)\n2 rows without a timestamp are hidden by this range\n3 text log lines without a timestamp are excluded by this range`,
     );
     rerender(<EvtxFilterChips visibleCount={0} loadedCount={2} untimedLogCount={0} />);
     expect(screen.queryByText(/open log entr.*without a timestamp/)).toBeNull();

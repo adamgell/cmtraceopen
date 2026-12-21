@@ -64,8 +64,10 @@ function events(value: number): string {
 // ---- scope and completeness ---------------------------------------------------------------------
 
 export interface ScopeDisclosureInput {
-  /** Events the analysis session was built from (the visible events). */
-  visibleCount: number;
+  /** Visible Windows events, or null when no event count is available. */
+  visibleCount: number | null;
+  /** Archived text rows in the record grid, separate from open log entries. */
+  visibleTextCount?: number;
   /** Events loaded. */
   loadedCount: number;
   /** Text-log entries in the session. */
@@ -96,7 +98,7 @@ export const SCOPE_NOT_KNOWN_NOTICE =
  * known (`input` null) the disclosure says so: an unknown scope is never read as no narrowing.
  */
 export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclosure | null {
-  if (input === null) return { strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: null };
+  if (input === null || input.visibleCount === null) return { strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: null };
   if (!(input.visibleCount < input.loadedCount)) return null;
   return {
     strengthNote: `Links and strengths are computed over the ${events(input.visibleCount)} visible. Events outside the view can make an Exact link ambiguous.`,
@@ -257,6 +259,8 @@ export interface ChainCopyInput {
   timeZoneMode: EvtxTimeZoneMode;
   scope: ScopeDisclosure | null;
   edgeInput: EdgeInputState;
+  gaps: CorrelationGaps;
+  scan: ScanNoticeInput;
   unplaced: UnplacedEvidence;
 }
 
@@ -278,11 +282,16 @@ export function chainCopyText(input: ChainCopyInput): string {
   if (chain.keys.length > 0) {
     lines.push(`Key: ${chain.keys.map((key) => `${key.kind} ${key.value}`).join("; ")}`);
   }
-  lines.push(`Time zone: ${timeZoneLabel(timeZoneMode, chain.startMs ?? Date.now())}`);
+  const startZone = timeZoneLabel(timeZoneMode, chain.startMs ?? Date.now());
+  const endZone = timeZoneLabel(timeZoneMode, chain.endMs ?? chain.startMs ?? Date.now());
+  const changesZone = startZone !== endZone;
+  const instant = (ms: number) => formatEventTime(ms, timeZoneMode) +
+    (changesZone ? ` (${timeZoneLabel(timeZoneMode, ms)})` : "");
+  lines.push(`Time zone: ${changesZone ? `${startZone} to ${endZone}` : startZone}`);
   lines.push(
     chain.startMs === null || chain.endMs === null
       ? "Span: not known, no entry of this chain has a loaded timeline position"
-      : `Span: ${formatEventTime(chain.startMs, timeZoneMode)} to ${formatEventTime(chain.endMs, timeZoneMode)}`,
+      : `Span: ${instant(chain.startMs)} to ${instant(chain.endMs)}`,
   );
   const sequence = chainSequence(chain, itemsById);
   const parts = partitionUnplaced(sequence.itemlessIds, input.unplaced);
@@ -299,6 +308,9 @@ export function chainCopyText(input: ChainCopyInput): string {
     input.scope?.strengthNote ?? null,
     input.scope?.textLogNote ?? null,
     edgeInputNotice(input.edgeInput),
+    coverageGapNotice(input.gaps),
+    // The warning belongs in the copy. Native error details can include local paths.
+    scanNotice({ ...input.scan, error: null }),
     unresolvedNotice(chain, input.unplaced),
   ]) {
     if (note !== null) lines.push(note);
@@ -309,7 +321,7 @@ export function chainCopyText(input: ChainCopyInput): string {
   for (const entry of sequence.entries) {
     const when =
       entry.index === 0
-        ? formatEventTime(entry.timestampMs, timeZoneMode)
+        ? instant(entry.timestampMs)
         : `+${formatDelta(entry.offsetMs)}`;
     lines.push(
       `  ${entry.index + 1}. ${when}  ${entry.level}  ${entry.entry}  [${entry.laneLabel}]  ${indented(entry.message)}`,

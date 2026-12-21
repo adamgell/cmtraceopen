@@ -871,6 +871,15 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.origins.has("item-1")).toBe(true);
   });
 
+  it.each([2, Number.NaN])("cannot prove the unplaced list complete with page total %s", async (totalUnplaced) => {
+    const session = new FakeSession({ itemCount: 10, pairs: [[1, 2]], unplacedCount: 1 });
+    const props = session.props({ needItems: true, initialPage: { ...session.page(), totalUnplaced } });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.unplaced.scanComplete).toBe(true);
+    expect(result.current.unplaced.unplacedListComplete).toBe(false);
+  });
+
   it("proves an unplaced list complete only when the preview holds every unplaced item", async () => {
     const complete = new FakeSession({ itemCount: 10, pairs: [[1, 2]], unplacedCount: 2 });
     const completeProps = complete.props({ needItems: true });
