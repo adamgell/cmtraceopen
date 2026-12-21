@@ -350,6 +350,15 @@ fn rotation_dispatch_rejects_unrelated_phrases_and_stale_exception_context() {
     let mut mismatches = Vec::new();
     for body in [
         "KeyRotation failed.",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[]()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[T()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[T,]()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[T]",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[T](String path",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[retry pending]()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Rotate[T]()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n2026-07-30T13:05:02.1234567-04:00 Other task.\n   at Synthetic.Inventory.Rotate[T]()",
+        "Completed an unrelated service operation.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[T]()",
         "Key rotation failed.",
         "Failed to rotate Device Inventory API key.",
         "Failed to rotate Device Inventory log signing key.",
@@ -417,6 +426,18 @@ fn rotation_dispatch_accepts_win32_exception_codes() {
 #[test]
 fn rotation_dispatch_accepts_a_windows_code_after_the_log_target() {
     assert_rotation_dispatch("Failed to rotate Device Inventory log (0x80070005).");
+}
+
+#[test]
+fn rotation_dispatch_accepts_generic_method_frames_after_a_short_exception() {
+    let exception = "Could not roll the inventory log over.\nIOException: Access denied.";
+    for frame in [
+        "   at Synthetic.Inventory.Rotate[T]()",
+        "   at Synthetic.Inventory.Rotate[TKey,TValue](String path)",
+        "   at Synthetic.Inventory.Rotate[System.String, System.Int32](String path)",
+    ] {
+        assert_rotation_dispatch(&format!("{exception}\n{frame}"));
+    }
 }
 
 #[test]

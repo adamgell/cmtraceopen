@@ -489,8 +489,11 @@ fn is_dotnet_method_frame(line: &str) -> bool {
     static FRAME: OnceLock<Regex> = OnceLock::new();
     FRAME
         .get_or_init(|| {
-            Regex::new(r"^[ \t]+at[ \t]+(?:\w+\.)+(?:\w+|\.c?ctor)\([^)]*\)")
-                .expect("Device Inventory .NET method frame regex must compile")
+            const TYPE: &str = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*";
+            Regex::new(&format!(
+                r"^[ \t]+at[ \t]+(?:\w+\.)+(?:\w+(?:\[{TYPE}(?:,[ \t]*{TYPE})*\])?|\.c?ctor)\([^)]*\)"
+            ))
+            .expect("Device Inventory .NET method frame regex must compile")
         })
         .is_match(line)
 }
