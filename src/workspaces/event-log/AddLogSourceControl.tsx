@@ -5,18 +5,13 @@
  * The link opens a two-item menu, a file or a folder, because the text-log open flow takes either.
  * `addLogSource` does the work; this only runs it once at a time and says what it reported.
  *
- * The report is two live regions, `role="status"` for a notice about files that were not covered and
- * `role="alert"` for an add that did not take. Both are mounted from the start and empty, and the
- * text arrives in a later render: an element inserted already holding its text is announced
- * unreliably by some screen readers, and Dismiss stays outside them so it is not read as part of the
- * message. A report says what happened to the add; how many text logs are correlated is appended from
- * the pane's own count, so it stays true if the correlated set changes under a report that is still
- * on screen.
+ * Both live regions start empty so screen readers can detect the report when it arrives.
+ * Only the failure message interrupts. The polite status region carries any coverage notice
+ * and the current count, including after a failed add. Dismiss stays outside both regions.
  *
- * That sentence is its own node in a region that is not atomic, so a real change of the count
- * announces the changed sentence and not the whole report again. While the log store loads the count
- * is held at its last settled value: a folder load moves the active source before it parses, and the
- * values in between are not facts anyone should hear.
+ * The count has its own node so later changes can be announced without repeating the message.
+ * While the store loads, keep the last settled count because a folder load moves the active
+ * source before parsing finishes.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, Menu, MenuItem, MenuList, MenuPopover, MenuTrigger } from "@fluentui/react-components";
@@ -102,13 +97,6 @@ export function AddLogSourceControl({
     color: primaryText,
     overflowWrap: "anywhere" as const,
   });
-  // The message and the sentence are separate nodes: the sentence changes without the message.
-  const reportText = (kind: Report["kind"]) =>
-    report?.kind === kind ? (
-      <>
-        <span>{report.message}</span> <span>{describeCorrelatedState(shownCount)}</span>
-      </>
-    ) : null;
 
   const itemStyle = { fontSize: `${groupFontSize}px` };
   return (
@@ -136,11 +124,12 @@ export function AddLogSourceControl({
           </MenuList>
         </MenuPopover>
       </Menu>
-      <div role="status" aria-atomic="false" style={regionStyle(report?.kind === "notice")}>
-        {reportText("notice")}
-      </div>
       <div role="alert" aria-atomic="false" style={regionStyle(report?.kind === "failure")}>
-        {reportText("failure")}
+        {report?.kind === "failure" && <span>{report.message}</span>}
+      </div>
+      <div role="status" aria-atomic="false" style={regionStyle(report?.kind === "notice")}>
+        {report?.kind === "notice" && <><span>{report.message}</span>{" "}</>}
+        {report !== null && <span>{describeCorrelatedState(shownCount)}</span>}
       </div>
       {report !== null && (
         <Link
