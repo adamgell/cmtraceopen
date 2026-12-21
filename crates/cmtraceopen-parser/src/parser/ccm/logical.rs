@@ -1,8 +1,7 @@
-use jiff::tz::{AmbiguousOffset, TimeZone};
 use regex::Regex;
 
 use crate::models::log_entry::{LogEntry, LogFormat, Severity};
-use crate::parser::ccm::{build_timestamp, format_thread_display, severity_from_type_field};
+use crate::parser::ccm::{format_thread_display, severity_from_type_field};
 use crate::parser::severity::detect_severity_from_text;
 use std::sync::OnceLock;
 
@@ -95,7 +94,10 @@ fn record_boundary(text: &str, record_start: usize) -> RecordBoundary {
             if let Some(end) = valid_attributes_end(bounded, attrs) {
                 let values = &bounded[attrs..end - 1];
                 let parsed = parse_attributes(values);
-                if parse_timestamp_fields(parsed.date, parsed.time).0.is_some() {
+                if parse_timestamp_fields(parsed.date, parsed.time)
+                    .wall
+                    .is_some()
+                {
                     return RecordBoundary::Interrupted(next);
                 }
             }
@@ -154,21 +156,29 @@ pub struct ImeLine {
     /// CCM `thread=` attribute. Consumers that correlate a sequence of records
     /// belonging to one operation need this to avoid joining interleaved work.
     pub thread: Option<u32>,
-    /// Timezone offset in minutes, present only when the record embedded one.
-    ///
-    /// `None` means the log carried no offset. `timestamp_utc` is still filled
-    /// in for display, but it is derived from the *parsing machine's* local
-    /// offset in that case, so consumers that need trustworthy ordering must
-    /// check this field rather than assume `timestamp_utc` is source-accurate.
-    ///
-    /// This field reports provenance; it does not change `timestamp_utc`.
-    /// Existing consumers such as `download_stats` and `event_tracker` still
-    /// take `timestamp_utc` unconditionally and therefore remain
-    /// machine-timezone dependent for offset-less records. That is pre-existing
-    /// behaviour and is deliberately left alone here: changing how the Intune
-    /// workspace orders records is a behavioural change that belongs in its own
-    /// commit with its own regression coverage, not in a field addition.
+    /// Source offset in minutes, present only when the record embedded one.
+    /// Otherwise, dated IME records use the parsing machine's local clock
+    /// rules. An unplaceable clock keeps its display without a UTC instant.
     pub timezone_offset: Option<i32>,
+}
+
+impl ImeLine {
+    /// A repeated civil time has display text but no instant. Never let a
+    /// downstream timeline silently interpret that display as a UTC clock.
+    pub(crate) fn evidence_timestamp(&self) -> Option<&str> {
+        if let Some(utc) = self.timestamp_utc.as_deref() {
+            return Some(utc);
+        }
+        let display = self.timestamp.as_deref()?;
+        let text = crate::timestamp::truncate_fraction_to_nanoseconds(display);
+        for format in ["%m-%d-%Y %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+            if let Ok(wall) = jiff::civil::DateTime::strptime(format, text.as_ref()) {
+                crate::parser::local_wall_clock_millis(wall)?;
+                break;
+            }
+        }
+        Some(display)
+    }
 }
 
 fn ime_record_re() -> &'static Regex {
@@ -193,7 +203,6 @@ fn simple_ts_re() -> &'static Regex {
 struct ParsedImeRecord {
     line: ImeLine,
     timestamp_millis: Option<i64>,
-    timestamp_display: Option<String>,
     severity: Severity,
     thread_display: Option<String>,
     source_file: Option<String>,
@@ -252,7 +261,12 @@ pub fn parse_ime_entries(content: &str, file_path: &str) -> (Vec<LogEntry>, u32)
             message: entry.line.message,
             component: entry.line.component,
             timestamp: entry.timestamp_millis,
-            timestamp_display: entry.timestamp_display,
+            timestamp_display: entry.line.timestamp.map(|mut text| {
+                if let (LogFormat::Ccm, Some(dot)) = (&entry.format, text.find('.')) {
+                    text.truncate(dot + 4);
+                }
+                text
+            }),
             severity: entry.severity,
             thread: entry.line.thread,
             thread_display: entry.thread_display,
@@ -469,21 +483,26 @@ fn parse_record(
     let thread = attrs.thread;
     let thread_display = thread.map(format_thread_display);
     let severity = severity_from_type_field(attrs.type_value, &message);
-    let (timestamp_millis, timestamp_display, timezone_offset, line_timestamp, line_timestamp_utc) =
-        parse_timestamp_fields(attrs.date, attrs.time);
+    let clock = parse_timestamp_fields(attrs.date, attrs.time);
+    let timestamp_millis = clock.wall.and_then(|wall| match clock.offset {
+        Some(minutes) => Some(super::naive_to_utc_millis(wall, Some(minutes))),
+        None => crate::parser::local_wall_clock_millis(wall),
+    });
+    let timestamp_utc = timestamp_millis
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map(|instant| format!("{instant:.3}"));
 
     Some(ParsedImeRecord {
         line: ImeLine {
             line_number: line_number_for_offset(line_starts, offset),
-            timestamp: line_timestamp,
-            timestamp_utc: line_timestamp_utc,
+            timestamp: clock.display,
+            timestamp_utc,
             message,
             component,
             thread,
-            timezone_offset,
+            timezone_offset: clock.offset,
         },
         timestamp_millis,
-        timestamp_display,
         severity,
         thread_display,
         source_file,
@@ -540,106 +559,33 @@ fn parse_attributes(attrs: &str) -> ParsedImeAttrs<'_> {
     parsed
 }
 
-// The tuple return avoids an extra struct for internal parsing.
-#[allow(clippy::type_complexity)]
-fn parse_timestamp_fields(
-    date: Option<&str>,
-    time: Option<&str>,
-) -> (
-    Option<i64>,
-    Option<String>,
-    Option<i32>,
-    Option<String>,
-    Option<String>,
-) {
-    let Some(date) = date else {
-        return (None, None, None, None, None);
-    };
-    let Some(time) = time else {
-        return (None, None, None, None, None);
-    };
-
-    let Some((month, day, year)) = parse_date(date) else {
-        return (None, None, None, None, None);
-    };
-    let Some((hour, minute, second, millis, timezone_offset)) = parse_time(time) else {
-        return (None, None, None, None, None);
-    };
-
-    // When no timezone offset is embedded in the log (the norm for IME logs),
-    // use the local offset at the record's date on native targets. A gap,
-    // repeated clock, or browser backend keeps the existing current-offset
-    // fallback; explicit source offsets win.
-    let effective_tz = timezone_offset.or_else(|| {
-        crate::parser::civil_date(year, month, day)
-            .and_then(|date| crate::parser::civil_time(date, hour, minute, second, millis))
-            .and_then(crate::parser::local_minus_utc_minutes_at)
-            .or_else(|| {
-                let offset_secs = jiff::Zoned::now().offset().seconds();
-                offset_secs.checked_div(60)
-            })
-    });
-
-    let (timestamp_millis, timestamp_display) =
-        build_timestamp(month, day, year, hour, minute, second, millis, effective_tz);
-    let line_timestamp = timestamp_display.clone();
-    let line_timestamp_utc = build_utc_timestamp(
-        month,
-        day,
-        year,
-        hour,
-        minute,
-        second,
-        millis,
-        timezone_offset,
-    );
-
-    (
-        timestamp_millis,
-        timestamp_display,
-        timezone_offset,
-        line_timestamp,
-        line_timestamp_utc,
-    )
+#[derive(Default)]
+struct ImeClock {
+    wall: Option<jiff::civil::DateTime>,
+    display: Option<String>,
+    offset: Option<i32>,
 }
 
-// Timestamp construction keeps calendar fields explicit.
-#[allow(clippy::too_many_arguments)]
-fn build_utc_timestamp(
-    month: u32,
-    day: u32,
-    year: i32,
-    hour: u32,
-    minute: u32,
-    second: u32,
-    millis: u32,
-    timezone_offset: Option<i32>,
-) -> Option<String> {
-    let naive = crate::parser::civil_time(
-        crate::parser::civil_date(year, month, day)?,
-        hour,
-        minute,
-        second,
-        millis,
-    )?;
-
-    let timestamp = if let Some(minutes) = timezone_offset {
-        jiff::Timestamp::from_millisecond(super::naive_to_utc_millis(naive, Some(minutes))).ok()?
-    } else {
-        local_earlier(naive).or_else(|| jiff::tz::Offset::UTC.to_timestamp(naive).ok())?
+fn parse_timestamp_fields(date: Option<&str>, time: Option<&str>) -> ImeClock {
+    let Some((month, day, year)) = date.and_then(parse_date) else {
+        return ImeClock::default();
     };
-    Some(format!("{timestamp:.3}"))
-}
-
-fn local_earlier(naive: jiff::civil::DateTime) -> Option<jiff::Timestamp> {
-    let zone = TimeZone::system();
-    match crate::timestamp::local_clock_offset(&zone, naive) {
-        AmbiguousOffset::Unambiguous { offset } => offset.to_timestamp(naive).ok(),
-        AmbiguousOffset::Fold { before, .. } => before.to_timestamp(naive).ok(),
-        AmbiguousOffset::Gap { after, .. } if crate::parser::BROWSER_LOCAL_CLOCK => {
-            after.to_timestamp(naive).ok()
-        }
-        AmbiguousOffset::Gap { .. } => None,
+    let Some((hour, minute, second, fraction, offset)) = time.and_then(parse_time) else {
+        return ImeClock::default();
+    };
+    let Some(millis) = truncate_fraction_to_millis(fraction) else {
+        return ImeClock::default();
+    };
+    // Rotated-record identity uses the source clock, including sub-millisecond digits.
+    let remainder = fraction.get(3..).unwrap_or_default().trim_end_matches('0');
+    let wall = crate::parser::civil_date(year, month, day)
+        .and_then(|date| crate::parser::civil_time(date, hour, minute, second, millis));
+    ImeClock {
+        wall,
+        display: Some(format!(
+            "{month:02}-{day:02}-{year:04} {hour:02}:{minute:02}:{second:02}.{millis:03}{remainder}"
+        )),
+        offset,
     }
 }
 
@@ -647,7 +593,8 @@ fn parse_fallback_timestamp_utc(value: &str) -> Option<String> {
     let parsing_text = crate::timestamp::truncate_fraction_to_nanoseconds(value);
     let naive =
         jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S%.f", parsing_text.as_ref()).ok()?;
-    let instant = local_earlier(naive)?;
+    let millis = crate::parser::local_wall_clock_millis(naive)?;
+    let instant = jiff::Timestamp::from_millisecond(millis).ok()?;
     if crate::parser::has_leap_second(value) {
         return Some(format!(
             "{}60.{:03}Z",
@@ -668,7 +615,7 @@ fn parse_date(date: &str) -> Option<(u32, u32, i32)> {
     ))
 }
 
-fn parse_time(time: &str) -> Option<(u32, u32, u32, u32, Option<i32>)> {
+fn parse_time(time: &str) -> Option<(u32, u32, u32, &str, Option<i32>)> {
     let timezone_start = find_timezone_start(time);
     let (time_value, timezone_value) = match timezone_start {
         Some(index) => (&time[..index], Some(&time[index..])),
@@ -681,18 +628,15 @@ fn parse_time(time: &str) -> Option<(u32, u32, u32, u32, Option<i32>)> {
         .map_or((second_and_fraction, ""), |(seconds, fraction)| {
             (seconds, fraction)
         });
-    let millis = if fraction.is_empty() {
-        0
-    } else {
-        truncate_fraction_to_millis(fraction)?
-    };
-
     Some((
         parse_ascii_u32(hour)?,
         parse_ascii_u32(minute)?,
         parse_ascii_u32(second)?,
-        millis,
-        timezone_value.and_then(parse_timezone_offset),
+        fraction,
+        match timezone_value {
+            Some(value) => Some(parse_timezone_offset(value)?),
+            None => None,
+        },
     ))
 }
 
@@ -707,7 +651,10 @@ fn parse_timezone_offset(value: &str) -> Option<i32> {
         let (hours, minutes) = trimmed.split_once(':')?;
         let hours = parse_ascii_i32(hours)?;
         let minutes = parse_ascii_i32(minutes)?;
-        return Some(sign * ((hours * 60) + minutes));
+        if !(0..24).contains(&hours) || !(0..60).contains(&minutes) {
+            return None;
+        }
+        return Some(sign * (hours * 60 + minutes));
     }
 
     parse_ascii_i32(value)
@@ -853,7 +800,6 @@ fn push_unmatched_segment(
                     timezone_offset: None,
                 },
                 timestamp_millis: None,
-                timestamp_display: None,
                 severity: Severity::Info,
                 thread_display: None,
                 source_file: None,
@@ -889,6 +835,9 @@ fn parse_fallback_lines(content: &str, max_entries: usize) -> ParsedImeChunk {
         } else if let Some(caps) = simple_ts_re().captures(trimmed) {
             let timestamp = caps.name("ts").map(|value| value.as_str().to_string());
             let timestamp_utc = timestamp.as_deref().and_then(parse_fallback_timestamp_utc);
+            let timestamp_millis = timestamp_utc
+                .as_deref()
+                .and_then(|utc| crate::timestamp::rfc3339_millis(utc).ok());
             let message = caps
                 .name("msg")
                 .map(|value| value.as_str().to_string())
@@ -896,15 +845,14 @@ fn parse_fallback_lines(content: &str, max_entries: usize) -> ParsedImeChunk {
             entries.push(ParsedImeRecord {
                 line: ImeLine {
                     line_number: (index + 1) as u32,
-                    timestamp: timestamp.clone(),
+                    timestamp,
                     timestamp_utc,
                     message: message.clone(),
                     component: None,
                     thread: None,
                     timezone_offset: None,
                 },
-                timestamp_millis: None,
-                timestamp_display: timestamp,
+                timestamp_millis,
                 severity: detect_severity_from_text(&message),
                 thread_display: None,
                 source_file: None,
@@ -923,7 +871,6 @@ fn parse_fallback_lines(content: &str, max_entries: usize) -> ParsedImeChunk {
                     timezone_offset: None,
                 },
                 timestamp_millis: None,
-                timestamp_display: None,
                 severity: Severity::Info,
                 thread_display: None,
                 source_file: None,
@@ -1293,22 +1240,17 @@ mod tests {
     }
 
     #[test]
-    fn test_build_utc_timestamp_extreme_offset_falls_back() {
-        // Extreme offset should fall back to UTC-as-local, not return None
-        let result = super::build_utc_timestamp(1, 1, 2024, 10, 0, 0, 0, Some(99999));
-        assert!(
-            result.is_some(),
-            "extreme offset should fall back, not return None"
+    fn extreme_source_offset_uses_utc() {
+        let content = r#"<![LOG[EMS Agent Started]LOG]!><time="10:00:00.000+99999" date="1-1-2024" component="IntuneManagementExtension" context="" type="1" thread="1" file="">"#;
+        let lines = parse_ime_content(content);
+        assert_eq!(
+            lines[0].timestamp_utc.as_deref(),
+            Some("2024-01-01T10:00:00.000Z")
         );
-        assert_eq!(result.unwrap(), "2024-01-01T10:00:00.000Z");
     }
 
-    #[cfg(all(
-        target_arch = "wasm32",
-        not(any(target_os = "emscripten", target_os = "wasi", target_os = "linux"))
-    ))]
     #[test]
-    fn test_browser_zoneless_epochs_keep_current_offset() {
+    fn dated_ime_records_share_the_wall_clock_epoch() {
         for (month, day, hour, minute) in [
             (1, 15, 12, 34),
             (7, 15, 12, 34),
@@ -1316,8 +1258,9 @@ mod tests {
             (3, 29, 1, 45),
             (10, 25, 1, 30),
         ] {
-            let date = format!("{month}-{day}-2026");
-            let time = format!("{hour:02}:{minute:02}:00.123");
+            let record = format!(
+                r#"<![LOG[EMS Agent Started]LOG]!><time="{hour:02}:{minute:02}:00.123" date="{month}-{day}-2026" component="IntuneManagementExtension" context="" type="1" thread="1" file="">"#
+            );
             let wall = crate::parser::civil_time(
                 crate::parser::civil_date(2026, month, day).unwrap(),
                 hour,
@@ -1326,71 +1269,16 @@ mod tests {
                 123,
             )
             .unwrap();
-            let before = jiff::Zoned::now().offset().seconds() / 60;
-            let (epoch, _, source_offset, _, _) = parse_timestamp_fields(Some(&date), Some(&time));
-            let after = jiff::Zoned::now().offset().seconds() / 60;
-            assert!([before, after].into_iter().any(|offset| {
-                epoch == Some(crate::parser::utc_millis(wall) - i64::from(offset) * 60_000)
-            }));
-            assert_eq!(source_offset, None);
-        }
-    }
-
-    /// IME logs typically omit the timezone offset from the time field.
-    /// Verify that the local-time fallback is applied so the stored UTC millis
-    /// differ from a naive UTC interpretation by the offset at the record date.
-    #[cfg(not(all(
-        target_arch = "wasm32",
-        not(any(target_os = "emscripten", target_os = "wasi", target_os = "linux"))
-    )))]
-    #[test]
-    fn test_no_timezone_in_time_field_uses_local_fallback() {
-        // A record whose time= field has no +/- suffix (typical IME format)
-        let content = "<![LOG[EMS Agent Started]LOG]!><time=\"00:22:30.000\" date=\"3-27-2026\" component=\"IntuneManagementExtension\" context=\"\" type=\"1\" thread=\"1\" file=\"\">";
-
-        let (entries, _) = parse_ime_entries(content, "IntuneManagementExtension.log");
-        assert_eq!(entries.len(), 1);
-
-        let ts = entries[0].timestamp.expect("timestamp should be set");
-
-        // Compute what the timestamp would be if naive time were treated as UTC (the old bug).
-        let naive_utc = "2026-03-27T00:22:30.000Z"
-            .parse::<jiff::Timestamp>()
-            .unwrap()
-            .as_millisecond();
-
-        // Unresolvable local clocks retain the existing current-offset fallback.
-        let local_offset_mins = crate::parser::local_minus_utc_minutes_at(
-            crate::parser::civil_time(
-                crate::parser::civil_date(2026, 3, 27).unwrap(),
-                0,
-                22,
-                30,
-                0,
-            )
-            .unwrap(),
-        )
-        .unwrap_or_else(|| jiff::Zoned::now().offset().seconds() / 60);
-        let expected = crate::parser::ccm::naive_to_utc_millis(
-            crate::parser::civil_time(
-                crate::parser::civil_date(2026, 3, 27).unwrap(),
-                0,
-                22,
-                30,
-                0,
-            )
-            .unwrap(),
-            Some(local_offset_mins),
-        );
-
-        assert_eq!(ts, expected, "timestamp should use local-timezone fallback");
-
-        // If the machine is not UTC, the stored value must differ from the naive-UTC value.
-        if local_offset_mins != 0 {
-            assert_ne!(
-                ts, naive_utc,
-                "timestamp must not treat naive local time as UTC when offset is non-zero"
-            );
+            let epoch = crate::parser::local_wall_clock_millis(wall);
+            let utc =
+                epoch.map(|ms| format!("{:.3}", jiff::Timestamp::from_millisecond(ms).unwrap()));
+            let (entries, errors) = parse_ime_entries(&record, "IntuneManagementExtension.log");
+            let lines = parse_ime_content(&record);
+            assert_eq!(errors, 0);
+            assert_eq!(entries[0].timestamp, epoch);
+            assert_eq!(lines[0].timestamp_utc, utc);
+            assert_eq!(entries[0].timezone_offset, None);
+            assert_eq!(lines[0].timezone_offset, None);
         }
     }
 }

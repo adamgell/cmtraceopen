@@ -120,17 +120,7 @@ fn matches_clause(entry: &LogEntry, compiled: &CompiledClause) -> bool {
             let thread_str = entry.thread.map(|t| t.to_string()).unwrap_or_default();
             match_string(&thread_str, &clause.op, needle_lower)
         }
-        FilterField::Timestamp => {
-            // Unplaced firewall rows match no absolute-time comparison, including NotEquals.
-            if entry.firewall.is_some()
-                && entry.timestamp.is_none()
-                && !matches!(clause.op, FilterOp::Contains | FilterOp::NotContains)
-            {
-                return false;
-            }
-            let ts = entry.timestamp.unwrap_or(0);
-            match_timestamp(ts, &clause.op, *timestamp_target)
-        }
+        FilterField::Timestamp => match_timestamp(entry.timestamp, &clause.op, *timestamp_target),
         FilterField::Severity => {
             let sev_str = match &entry.severity {
                 crate::models::log_entry::Severity::Error => "Error",
@@ -161,7 +151,10 @@ fn match_string(haystack: &str, op: &FilterOp, needle_lower: &str) -> bool {
 /// `target` is the pre-parsed timestamp clause value (set by
 /// `compile_clauses` for ops that need it). For the substring ops we
 /// match every row, mirroring `match_string`'s no-op for Before/After.
-fn match_timestamp(ts: i64, op: &FilterOp, target: Option<i64>) -> bool {
+fn match_timestamp(ts: Option<i64>, op: &FilterOp, target: Option<i64>) -> bool {
+    let Some(ts) = ts else {
+        return matches!(op, FilterOp::Contains | FilterOp::NotContains);
+    };
     match op {
         FilterOp::Contains | FilterOp::NotContains => true,
         FilterOp::Before => target.is_some_and(|t| ts < t),
@@ -380,8 +373,16 @@ mod tests {
     fn timestamp_before_uses_parsed_date() {
         let target = parse_filter_timestamp_millis("2026-04-01").expect("date should parse");
 
-        assert!(match_timestamp(target - 1, &FilterOp::Before, Some(target)));
-        assert!(!match_timestamp(target, &FilterOp::Before, Some(target)));
+        assert!(match_timestamp(
+            Some(target - 1),
+            &FilterOp::Before,
+            Some(target)
+        ));
+        assert!(!match_timestamp(
+            Some(target),
+            &FilterOp::Before,
+            Some(target)
+        ));
     }
 
     #[test]

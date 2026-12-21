@@ -122,6 +122,16 @@ describe("quick filter modes", () => {
 });
 
 describe("quick filter semantics", () => {
+  it("excludes an unparsed Windows timestamp from quick filters and keeps the log stamp searchable", () => {
+    const event = record({ originKind: "event", timestamp: "raw-timestamp-only", timestampEpoch: null });
+    const log = record({
+      id: 2, eventRecordId: 3, originKind: "log",
+      timestamp: "Jul 29 09:15:32", timestampEpoch: null,
+    });
+    expect(visible(quick({ query: log.timestamp }), [event, log])).toEqual([log]);
+    expect(visible(quick({ query: event.timestamp }), [event, log])).toEqual([]);
+  });
+
   it("honours case sensitivity", () => {
     expect(visible(quick({ query: "boot" }))).toHaveLength(1);
     expect(visible(quick({ query: "boot", caseSensitive: true }))).toHaveLength(0);
@@ -268,6 +278,9 @@ describe("time-window boundaries", () => {
     expect(isWithinTimeWindow(now - 60 * 60 * 1000, "1h", now)).toBe(true);
     expect(isWithinTimeWindow(now - 60 * 60 * 1000 - 1, "1h", now)).toBe(false);
     expect(isWithinTimeWindow(now - 1, "all", now)).toBe(true);
+    expect(isWithinTimeWindow(null, "all", now)).toBe(true);
+    expect(isWithinTimeWindow(null, "1h", now)).toBe(false);
+    expect(isWithinTimeWindow(0, "1h", now)).toBe(true);
   });
   it("applies the before-load window in the production visible predicate", () => {
     const now = Date.parse("2026-08-18T12:00:00.000Z");
