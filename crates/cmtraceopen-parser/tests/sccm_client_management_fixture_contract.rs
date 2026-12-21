@@ -1,4 +1,3 @@
-use chrono::{DateTime, SecondsFormat, Utc};
 use cmtraceopen_parser::sccm::{
     normalize_ccm_artifact, SccmArtifact, SccmCoverageState, SccmRole, SccmRotation,
     SccmTimeOrderingState,
@@ -188,13 +187,12 @@ fn require_exact_object_fields(
 
 fn captured_utc_millis(artifact: &Value, context: &str) -> Result<i64, String> {
     let raw = required_string(artifact, "capturedUtc", context)?;
-    let parsed = DateTime::parse_from_rfc3339(raw)
-        .map_err(|error| format!("{context} capturedUtc is invalid: {error}"))?
-        .with_timezone(&Utc);
-    if parsed.to_rfc3339_opts(SecondsFormat::Secs, true) != raw {
+    let canonical = cmtraceopen_parser::timestamp::rfc3339_utc_string(raw)
+        .map_err(|error| format!("{context} capturedUtc is invalid: {error}"))?;
+    if canonical != raw || raw.contains('.') {
         return Err(format!("{context} capturedUtc is not canonical UTC"));
     }
-    Ok(parsed.timestamp_millis())
+    cmtraceopen_parser::timestamp::rfc3339_millis(raw).map_err(str::to_owned)
 }
 
 fn expected_profile(workflow: &str) -> Result<&'static str, String> {

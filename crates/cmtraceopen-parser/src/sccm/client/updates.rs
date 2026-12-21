@@ -6,7 +6,6 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -768,8 +767,7 @@ fn counterpart_ready_fact(fact: &UpdateFact) -> Option<SccmClientUpdateCounterpa
     }
     let utc_millis = fact.timestamp.utc_millis?;
     let offset_minutes = fact.timestamp.offset_minutes?;
-    let normalized_utc = DateTime::<Utc>::from_timestamp_millis(utc_millis)?
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let normalized_utc = format!("{:.3}", jiff::Timestamp::from_millisecond(utc_millis).ok()?);
     Some(SccmClientUpdateCounterpartReadyFact {
         update_id: fact.key.update_id.clone(),
         ci_id: fact.key.ci_id.clone(),

@@ -254,7 +254,6 @@ where
     let mut total_bytes = 0u64;
     let mut total_compressed_bytes = 0u64;
     let mut total_records = 0usize;
-    let mut emitted_members = 0usize;
     let member_count = archive.len();
 
     'members: for index in bounded_member_indices(member_count) {
@@ -288,11 +287,23 @@ where
             format!("{source}::{raw_name}")
         };
 
-        let Some(member_name) = validate_member_name(&raw_name) else {
+        let is_directory = entry.is_dir();
+        let relative_name = if is_directory {
+            raw_name.strip_suffix(['/', '\\']).unwrap_or(&raw_name)
+        } else {
+            &raw_name
+        };
+        let member_name = validate_member_name(relative_name);
+        let member_kind = if is_directory {
+            EvtxArchiveMemberKind::Directory
+        } else {
+            archive_member_kind(member_name.as_deref().unwrap_or(&raw_name))
+        };
+        let Some(member_name) = member_name else {
             push_metadata(
                 &mut result,
                 member_label.clone(),
-                archive_member_kind(&raw_name),
+                member_kind,
                 None,
                 EvtxArchiveMemberOutcome::Unsupported,
             );
@@ -306,13 +317,19 @@ where
         };
         let normalized_label = format!("{source}::{member_name}");
 
-        if crate::zip_entry::stored_unix_mode(&entry)
-            .is_some_and(|mode| (mode & 0o170000) == 0o120000)
-        {
+        let stored_type = crate::zip_entry::stored_unix_mode(&entry).map(|mode| mode & 0o170000);
+        let unsupported = match stored_type {
+            None | Some(0) => None,
+            Some(0o040000) if is_directory => None,
+            Some(0o100000) if !is_directory => None,
+            Some(0o120000) => Some("symbolic-link archive members are not followed"),
+            _ => Some("special or inconsistent archive member type"),
+        };
+        if let Some(reason) = unsupported {
             push_metadata(
                 &mut result,
                 normalized_label.clone(),
-                archive_member_kind(&member_name),
+                member_kind,
                 None,
                 EvtxArchiveMemberOutcome::Unsupported,
             );
@@ -320,7 +337,7 @@ where
                 &mut result,
                 &normalized_label,
                 EvtxCoverageGapKind::Unsupported,
-                "symbolic-link archive members are not followed",
+                reason,
             );
             continue;
         }
@@ -328,7 +345,7 @@ where
             push_metadata(
                 &mut result,
                 normalized_label.clone(),
-                archive_member_kind(&member_name),
+                member_kind,
                 None,
                 EvtxArchiveMemberOutcome::Duplicate,
             );
@@ -340,29 +357,15 @@ where
             );
             continue;
         }
-        if entry.is_dir() {
-            push_metadata(
-                &mut result,
-                normalized_label.clone(),
-                archive_member_kind(&member_name),
-                None,
-                EvtxArchiveMemberOutcome::Unsupported,
-            );
-            push_gap(
-                &mut result,
-                &normalized_label,
-                EvtxCoverageGapKind::Unsupported,
-                "directory archive member was skipped",
-            );
-            continue;
-        }
         let compressed_size = entry.compressed_size();
         let declared_size = entry.size();
-        if is_evtx_name(&member_name) && !archive_record_budget_allows(total_records, max_records) {
+        if member_kind == EvtxArchiveMemberKind::Evtx
+            && !archive_record_budget_allows(total_records, max_records)
+        {
             push_metadata(
                 &mut result,
                 normalized_label.clone(),
-                archive_member_kind(&member_name),
+                member_kind,
                 None,
                 EvtxArchiveMemberOutcome::Limit,
             );
@@ -378,7 +381,7 @@ where
             push_metadata(
                 &mut result,
                 normalized_label.clone(),
-                archive_member_kind(&member_name),
+                member_kind,
                 None,
                 EvtxArchiveMemberOutcome::Limit,
             );
@@ -394,7 +397,7 @@ where
             push_metadata(
                 &mut result,
                 normalized_label.clone(),
-                archive_member_kind(&member_name),
+                member_kind,
                 None,
                 EvtxArchiveMemberOutcome::Limit,
             );
@@ -406,7 +409,7 @@ where
             );
             continue;
         }
-        if is_text_name(&member_name)
+        if member_kind == EvtxArchiveMemberKind::Text
             && !archive_text_parser_admission_allows(declared_size, total_records, max_records)
         {
             push_metadata(
@@ -435,7 +438,7 @@ where
             push_metadata(
                 &mut result,
                 normalized_label.clone(),
-                archive_member_kind(&member_name),
+                member_kind,
                 None,
                 EvtxArchiveMemberOutcome::Limit,
             );
@@ -455,7 +458,7 @@ where
             push_metadata(
                 &mut result,
                 normalized_label.clone(),
-                archive_member_kind(&member_name),
+                member_kind,
                 None,
                 EvtxArchiveMemberOutcome::Limit,
             );
@@ -467,11 +470,11 @@ where
             );
             continue;
         };
-        if declared_size > remaining_bytes || remaining_bytes == 0 {
+        if declared_size > remaining_bytes || (remaining_bytes == 0 && !is_directory) {
             push_metadata(
                 &mut result,
                 normalized_label.clone(),
-                archive_member_kind(&member_name),
+                member_kind,
                 None,
                 EvtxArchiveMemberOutcome::Limit,
             );
@@ -483,10 +486,48 @@ where
             );
             continue;
         }
+        if is_directory {
+            let failure = if declared_size != 0 {
+                Some("directory archive member declares file contents".to_string())
+            } else {
+                // The directory label and size describe the member. One bounded read
+                // verifies that its stream reaches EOF and passes the ZIP reader's checks.
+                match entry.read(&mut [0]) {
+                    Ok(0) => None,
+                    Ok(bytes_read) => {
+                        total_bytes = account_archive_bytes(total_bytes, bytes_read as u64);
+                        Some("directory archive member contains file data".to_string())
+                    }
+                    Err(error) => Some(format!(
+                        "directory archive member could not be read: {error}"
+                    )),
+                }
+            };
+            push_metadata(
+                &mut result,
+                normalized_label.clone(),
+                member_kind,
+                None,
+                if failure.is_some() {
+                    EvtxArchiveMemberOutcome::Malformed
+                } else {
+                    EvtxArchiveMemberOutcome::InventoryOnly
+                },
+            );
+            if let Some(reason) = failure {
+                push_gap(
+                    &mut result,
+                    &normalized_label,
+                    EvtxCoverageGapKind::File,
+                    reason,
+                );
+            }
+            continue;
+        }
         let member_limit = MAX_ARCHIVE_MEMBER_BYTES.min(remaining_bytes);
-        if !is_evtx_name(&member_name) {
+        if member_kind != EvtxArchiveMemberKind::Evtx {
             let category = inventory_category(&member_name);
-            if is_text_name(&member_name) {
+            if member_kind == EvtxArchiveMemberKind::Text {
                 match read_member_bytes(&mut entry, member_limit.min(MAX_ARCHIVE_TEXT_PARSE_BYTES))
                 {
                     Ok(bytes) => {
@@ -513,7 +554,6 @@ where
                                     Some(digest),
                                     outcome,
                                 );
-                                emitted_members = emitted_members.saturating_add(1);
                                 if !emit(ArchiveMember {
                                     source_label: normalized_label,
                                     parsed,
@@ -580,17 +620,9 @@ where
                         push_metadata(
                             &mut result,
                             normalized_label.clone(),
-                            archive_member_kind(&member_name),
-                            Some(digest.clone()),
-                            EvtxArchiveMemberOutcome::Unsupported,
-                        );
-                        push_gap(
-                            &mut result,
-                            &normalized_label,
-                            EvtxCoverageGapKind::Unsupported,
-                            format!(
-                                "unsupported {category} member retained as inventory (sha256:{digest})"
-                            ),
+                            member_kind,
+                            Some(digest),
+                            EvtxArchiveMemberOutcome::InventoryOnly,
                         );
                     }
                     Err(error) => {
@@ -599,7 +631,7 @@ where
                         push_metadata(
                             &mut result,
                             normalized_label.clone(),
-                            archive_member_kind(&member_name),
+                            member_kind,
                             None,
                             if limited {
                                 EvtxArchiveMemberOutcome::Limit
@@ -672,7 +704,6 @@ where
                     Some(digest.clone()),
                     parsed_member_outcome(&parsed),
                 );
-                emitted_members = emitted_members.saturating_add(1);
                 if !emit(ArchiveMember {
                     source_label: normalized_label,
                     parsed,
@@ -713,18 +744,11 @@ where
         );
     }
 
-    if emitted_members == 0 && result.coverage.is_empty() {
-        push_gap(
+    if member_count == 0 {
+        push_existing_gap(
             &mut result,
-            &source,
-            EvtxCoverageGapKind::Empty,
-            "archive contains no supported EVTX or inventory members",
+            EvtxCoverageGap::new(&source, EvtxCoverageGapKind::Empty, "archive is empty"),
         );
-    }
-    if emitted_members == 0 {
-        result.messages.push(format!(
-            "{source}: no readable EVTX members were found; archive coverage is reported below"
-        ));
     }
     Ok(result)
 }
@@ -743,10 +767,6 @@ fn is_evtx_name(name: &str) -> bool {
             && rotation.bytes().all(|byte| byte.is_ascii_digit())
     })
 }
-fn is_text_name(name: &str) -> bool {
-    inventory_category(name) == "text"
-}
-
 fn bounded_text_content(content: &str, max_lines: usize) -> (&str, bool) {
     if content.is_empty() {
         return (content, false);
@@ -941,6 +961,7 @@ fn push_metadata(
         kind,
         sha256,
         outcome,
+        omitted_count: None,
     });
 }
 
@@ -1042,6 +1063,7 @@ fn read_member_digest<R: Read>(
     entry: &mut zip::read::ZipFile<'_, R>,
     max_bytes: u64,
 ) -> Result<(String, u64), MemberReadError> {
+    let expected_bytes = entry.size();
     let mut hasher = Sha256::new();
     let mut reader = entry.take(max_bytes.saturating_add(1));
     let mut buffer = [0u8; 32 * 1024];
@@ -1064,6 +1086,15 @@ fn read_member_digest<R: Read>(
             return Err(MemberReadError::Limit { bytes_read: total });
         }
         hasher.update(&buffer[..read]);
+    }
+    if total != expected_bytes {
+        return Err(MemberReadError::Io {
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("member declared {expected_bytes} bytes but yielded {total} bytes"),
+            ),
+            bytes_read: total,
+        });
     }
     Ok((
         hasher
@@ -1659,6 +1690,7 @@ mod tests {
             kind: EvtxArchiveMemberKind::Text,
             sha256: Some("abc123".into()),
             outcome: EvtxArchiveMemberOutcome::Unsupported,
+            omitted_count: None,
         };
 
         assert_eq!(metadata.path, "logs/app.log");

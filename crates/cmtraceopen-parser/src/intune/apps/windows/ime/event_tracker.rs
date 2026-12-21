@@ -1685,7 +1685,7 @@ fn estimate_duration(start: &str, end: &str) -> Option<f64> {
     if let (Some(start_dt), Some(end_dt)) =
         (parse_event_timestamp(start), parse_event_timestamp(end))
     {
-        return Some((end_dt - start_dt).num_milliseconds().abs() as f64 / 1000.0);
+        return Some(end_dt.duration_since(start_dt).as_millis().abs() as f64 / 1000.0);
     }
 
     let parse_seconds = |ts: &str| -> Option<f64> {
@@ -1711,16 +1711,22 @@ fn estimate_duration(start: &str, end: &str) -> Option<f64> {
     }
 }
 
-fn parse_event_timestamp(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(value) {
-        return Some(parsed.with_timezone(&chrono::Utc));
-    }
+fn parse_event_timestamp(value: &str) -> Option<crate::timestamp::EvidenceTimestamp> {
+    use crate::timestamp::{
+        clock_has_leap_second, parse_rfc3339_with_leap, truncate_fraction_to_nanoseconds,
+        EvidenceTimestamp,
+    };
 
-    let naive = chrono::NaiveDateTime::parse_from_str(value, "%m-%d-%Y %H:%M:%S%.f").ok()?;
-    Some(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
-        naive,
-        chrono::Utc,
-    ))
+    if let Ok((instant, leap)) = parse_rfc3339_with_leap(value) {
+        return EvidenceTimestamp::new(instant, leap);
+    }
+    let parsing_text = truncate_fraction_to_nanoseconds(value);
+    let wall =
+        jiff::civil::DateTime::strptime("%m-%d-%Y %H:%M:%S%.f", parsing_text.as_ref()).ok()?;
+    let time = value.split_whitespace().last()?;
+    let clock = time.split_once('.').map_or(time, |(clock, _)| clock);
+    let instant = jiff::tz::Offset::UTC.to_timestamp(wall).ok()?;
+    EvidenceTimestamp::new(instant, clock_has_leap_second(clock))
 }
 
 #[cfg(test)]
@@ -1771,6 +1777,17 @@ mod tests {
         assert_eq!(
             estimate_duration("2026-03-12T11:16:42.332Z", "2026-03-12T11:16:47.332Z"),
             Some(5.0)
+        );
+    }
+
+    #[test]
+    fn audit_review_ime_duration_keeps_dates_with_long_display_fractions() {
+        assert_eq!(
+            estimate_duration(
+                "01-01-2024 23:59:59.1234567890",
+                "01-03-2024 00:00:00.1234567890",
+            ),
+            Some(86401.0),
         );
     }
 

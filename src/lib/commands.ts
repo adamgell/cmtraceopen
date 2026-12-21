@@ -8,7 +8,6 @@ import type {
   FolderListingResult,
   KnownSourceMetadata,
   LogEntry,
-  LogFormat,
   LogSource,
   ParseResult,
   ParserKind,
@@ -27,11 +26,13 @@ import type {
   EventLogSourceManifest,
   EventLogSourceManifestEntry,
   EventLogSourceSelection,
+  EventQueryFilterSubset,
   DiagnosisOverview,
   EvtxCoverageGap,
   EvtxChannelInfo,
   EvtxParseResult,
   EvtxRecord,
+  EvtxTailStatus,
 } from "../workspaces/event-log/types";
 import { assertParseResultShape } from "../workspaces/event-log/evtx-coverage";
 import {
@@ -642,6 +643,7 @@ function isParseResultResponse(value: unknown): value is ParseResult {
     isFiniteCommandNumber(value.fileSize) &&
     isNullableCommandNumber(value.modifiedUnixMs) &&
     isFiniteCommandNumber(value.byteOffset) &&
+    (value.ordinaryTailSeed === undefined || typeof value.ordinaryTailSeed === "string") &&
     isFirewallSourceMetadata(value)
   );
 }
@@ -833,8 +835,10 @@ function decodeTimelineBundle(
   return value;
 }
 
+export class InvalidCommandResponseError extends Error {}
+
 function invalidCommandResponse(commandName: string): never {
-  throw new Error(`Command '${commandName}' returned an invalid response.`);
+  throw new InvalidCommandResponseError(`Command '${commandName}' returned an invalid response.`);
 }
 
 type CommandFieldValidator = (value: unknown) => boolean;
@@ -1085,6 +1089,7 @@ function decodeAggregateParseResult(
           isFiniteCommandNumber(file.parseErrors) &&
           isFiniteCommandNumber(file.fileSize) &&
           isFiniteCommandNumber(file.byteOffset) &&
+          (file.ordinaryTailSeed === undefined || typeof file.ordinaryTailSeed === "string") &&
           isFirewallSourceMetadata(file),
       ),
   });
@@ -1256,6 +1261,9 @@ const EVENT_LOG_SOURCE_COVERAGE_KINDS: readonly EventLogSourceCoverage["kind"][]
     "accessDenied",
     "missing",
     "empty",
+    "unmatchedWildcard",
+    "wildcardUnsupported",
+    "wildcardAccessDenied",
     "invalidPattern",
     "limitReached",
   ];
@@ -1383,6 +1391,21 @@ function decodeEventLogClearResponse(
   return invalidCommandResponse(commandName);
 }
 
+function decodeEventLogTailStatus(value: unknown, commandName: string): EvtxTailStatus {
+  const status = decodeRecordResponse<EvtxTailStatus>(value, commandName, {
+    requestId: (field) => typeof field === "string",
+    channel: (field) => typeof field === "string",
+    mode: (field) => field === "subscription" || field === "polling" || field === "unsupported",
+    active: (field) => typeof field === "boolean",
+    nextSequence: isNonNegativeCommandCount,
+    coverageGaps: isStringArray,
+  });
+  if (status.mode === "unsupported" && status.active) {
+    return invalidCommandResponse(commandName);
+  }
+  return status;
+}
+
 export async function expandEventLogSources(
   sources: EventLogSourceSelection[],
 ): Promise<EventLogSourceManifest> {
@@ -1411,6 +1434,27 @@ export async function clearEventLogChannel(
     return invalidCommandResponse("evtx_clear_channel");
   }
   return response;
+}
+
+export async function startEventLogTail(args: {
+  channel: string;
+  requestId: string;
+  filter: EventQueryFilterSubset;
+  remoteMachine: string | null;
+}): Promise<EvtxTailStatus> {
+  const response = await invokeCommand("evtx_start_tail", args);
+  if (response.channel !== args.channel || response.requestId !== args.requestId) {
+    return invalidCommandResponse("evtx_start_tail");
+  }
+  return response;
+}
+
+export async function stopEventLogTail(requestId: string, channel: string): Promise<EvtxTailStatus> {
+  const status = await invokeCommand("evtx_stop_tail", { requestId, channel });
+  if (status.active || status.channel !== channel || status.requestId !== requestId) {
+    return invalidCommandResponse("evtx_stop_tail");
+  }
+  return status;
 }
 
 const DIAGNOSIS_COVERAGE_STATES = new Set([
@@ -2471,34 +2515,38 @@ export async function openLogSourceFolderAggregate(
   );
 }
 
+export type TailWatchControl = FirewallControlToken | number;
+export type TailWatchStart =
+  | { firewallControl: FirewallControlToken }
+  | { ordinaryWatchEpoch: number; ordinaryTailSeed: string; replayFromStart?: true };
+
+export async function allocateTailWatchEpoch(): Promise<number> {
+  return invokeCommand("allocate_tail_watch_epoch");
+}
+
+function tailWatchArgs(control: TailWatchControl) {
+  return typeof control === "number"
+    ? { ordinaryWatchEpoch: control }
+    : { firewallControl: control };
+}
+
 export async function startTail(
   path: string,
-  format: LogFormat,
-  byteOffset: number,
-  nextId: number,
-  nextLine: number,
-  firewallControl?: FirewallControlToken,
+  start: TailWatchStart,
 ): Promise<void> {
-  return invokeCommand("start_tail", {
-    path,
-    format,
-    byteOffset,
-    nextId,
-    nextLine,
-    ...(firewallControl ? { firewallControl } : {}),
-  });
+  return invokeCommand("start_tail", { path, ...start });
 }
 
-export async function stopTail(path: string, firewallControl?: FirewallControlToken): Promise<void> {
-  return invokeCommand("stop_tail", { path, ...(firewallControl ? { firewallControl } : {}) });
+export async function stopTail(path: string, control: TailWatchControl): Promise<void> {
+  return invokeCommand("stop_tail", { path, ...tailWatchArgs(control) });
 }
 
-export async function pauseTail(path: string, firewallControl?: FirewallControlToken): Promise<void> {
-  return invokeCommand("pause_tail", { path, ...(firewallControl ? { firewallControl } : {}) });
+export async function pauseTail(path: string, control: TailWatchControl): Promise<void> {
+  return invokeCommand("pause_tail", { path, ...tailWatchArgs(control) });
 }
 
-export async function resumeTail(path: string, firewallControl?: FirewallControlToken): Promise<void> {
-  return invokeCommand("resume_tail", { path, ...(firewallControl ? { firewallControl } : {}) });
+export async function resumeTail(path: string, control: TailWatchControl): Promise<void> {
+  return invokeCommand("resume_tail", { path, ...tailWatchArgs(control) });
 }
 
 export async function analyzeIntuneLogs(
@@ -2674,6 +2722,8 @@ export interface DnsLoggingStatus {
   debugLoggingEnabled: boolean;
   logFilePath: string | null;
   dhcpServerInstalled: boolean;
+  canRestoreLogging: boolean;
+  restoreError: string | null;
 }
 
 export async function checkDnsLoggingStatus(): Promise<DnsLoggingStatus> {
@@ -2682,6 +2732,10 @@ export async function checkDnsLoggingStatus(): Promise<DnsLoggingStatus> {
 
 export async function enableDnsDebugLogging(): Promise<string> {
   return invokeCommand("enable_dns_debug_logging");
+}
+
+export async function disableDnsDebugLogging(): Promise<string> {
+  return invokeCommand("disable_dns_debug_logging");
 }
 
 export interface DnsDhcpCollectionProgress {
@@ -2878,6 +2932,7 @@ export interface GraphAuthStatus {
   userPrincipalName: string | null;
   objectId: string | null;
   tenantId: string | null;
+  appRegistrationClientId: string | null;
   grantedScopes: string[];
   missingScopes: string[];
   expiresAt: number | null;
@@ -2942,6 +2997,7 @@ function isGraphAuthStatus(value: unknown): value is GraphAuthStatus {
     isNullableCommandString(value.userPrincipalName) &&
     isNullableCommandString(value.objectId) &&
     isNullableCommandString(value.tenantId) &&
+    isNullableCommandString(value.appRegistrationClientId) &&
     isStringArray(value.grantedScopes) &&
     isStringArray(value.missingScopes) &&
     (value.expiresAt === null ||
@@ -3085,6 +3141,22 @@ export async function graphAuthenticate(
   return invokeCommand(commandName, { attemptId });
 }
 
+export interface GraphAppRegistrationCredentials {
+  tenantId: string;
+  clientId: string;
+  clientSecret: string;
+}
+
+export async function graphAuthenticateAppRegistration(
+  attemptId: string,
+  credentials: GraphAppRegistrationCredentials,
+): Promise<GraphAuthAttemptResult> {
+  return invokeCommand("graph_authenticate_app_registration", {
+    attemptId,
+    ...credentials,
+  });
+}
+
 export async function graphCancelAuthentication(
   attemptId: string,
 ): Promise<boolean> {
@@ -3104,7 +3176,7 @@ export async function graphGetAuthStatus(): Promise<GraphAuthStatus> {
   return invokeCommand(commandName);
 }
 
-export async function graphSignOut(): Promise<void> {
+export async function graphSignOut(): Promise<GraphAuthStatus> {
   return invokeCommand("graph_sign_out");
 }
 
@@ -3257,6 +3329,8 @@ const COMMAND_DECODERS = {
   evtx_expand_sources: decodeEventLogSourceManifest,
   evtx_parse_manifest: decodeEventLogParseResult,
   evtx_clear_channel: decodeEventLogClearResponse,
+  evtx_start_tail: decodeEventLogTailStatus,
+  evtx_stop_tail: decodeEventLogTailStatus,
   evtx_create_export_session: decodeEventLogExportSessionStatus,
   evtx_append_export_chunk: decodeEventLogExportSessionStatus,
   evtx_finalize_export_session: decodeEventLogExportResult,
@@ -3308,6 +3382,10 @@ const COMMAND_DECODERS = {
       filePatterns: isStringArray,
     }),
   open_log_folder_aggregate: decodeAggregateParseResult,
+  allocate_tail_watch_epoch: (value: unknown, commandName: string) =>
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0
+      ? value
+      : invalidCommandResponse(commandName),
   start_tail: decodeUnitResponse,
   stop_tail: decodeUnitResponse,
   pause_tail: decodeUnitResponse,
@@ -3344,6 +3422,20 @@ const COMMAND_DECODERS = {
       enrollmentEvidence: isNullableCommandRecord,
       activeEvidence: isNullableCommandRecord,
       scheduledTaskEvidence: isNullableCommandRecord,
+      maskedTaskMatches: (matches) => {
+        if (matches === undefined) return true;
+        if (!Array.isArray(matches) || !isCommandRecord(value)) return false;
+        const evidence = value.enrollmentEvidence;
+        const rows = isCommandRecord(evidence) ? evidence.enrollments : null;
+        const rowCount = Array.isArray(rows) ? rows.length : 0;
+        return matches.every(
+          (row) =>
+            Array.isArray(row) &&
+            row.every(
+              (index) => isNonNegativeCommandCount(index) && index < rowCount,
+            ),
+        );
+      },
       eventLogAnalysis: isNullableCommandRecord,
     }),
   capture_dsregcmd: (value, commandName) =>
@@ -3421,8 +3513,11 @@ const COMMAND_DECODERS = {
       debugLoggingEnabled: (field) => typeof field === "boolean",
       logFilePath: isNullableCommandString,
       dhcpServerInstalled: (field) => typeof field === "boolean",
+      canRestoreLogging: (field) => typeof field === "boolean",
+      restoreError: (field) => field === null || (typeof field === "string" && field.length <= 512),
     }),
   enable_dns_debug_logging: decodeStringResponse,
+  disable_dns_debug_logging: decodeStringResponse,
   collect_dns_dhcp_from_domain: (value, commandName) =>
     decodeRecordResponse<DnsDhcpCollectionResult>(value, commandName, {
       bundlePath: (field) => typeof field === "string",
@@ -3520,10 +3615,11 @@ const COMMAND_DECODERS = {
   graph_cancel_esp_diagnostics: decodeUnitResponse,
   graph_reserve_interactive_operation: decodeGraphInteractiveOperationTicket,
   graph_authenticate: decodeGraphAuthAttemptResult,
+  graph_authenticate_app_registration: decodeGraphAuthAttemptResult,
   graph_cancel_authentication: decodeBooleanResponse,
   graph_request_missing_permissions: decodeGraphPermissionUpgradeResult,
   graph_get_auth_status: decodeGraphAuthStatus,
-  graph_sign_out: decodeUnitResponse,
+  graph_sign_out: decodeGraphAuthStatus,
   graph_resolve_guids: (value, commandName) =>
     decodeRecordResponse<GraphResolutionResult>(value, commandName, {
       resolved: isCommandRecord,
