@@ -815,7 +815,10 @@ function discardQueuedRefresh(): void {
  * result, so a superseded load, which is never merged, cannot rewrite it, and comparison reads,
  * which never reach a merge, leave it alone.
  */
-type LoadedChannelRead = ChannelRead & { filter: ServerFilter; limited: boolean };
+type LoadedChannelRead = ChannelRead & {
+  filter: ServerFilter;
+  limit: "zero" | "bounded" | "automaticCap" | null;
+};
 const channelReadEpochs = new Map<string, LoadedChannelRead>();
 
 function beginChannelRead(): () => ChannelRead {
@@ -1052,8 +1055,9 @@ async function invokeEventQuery(
   }
   const finishRead = beginChannelRead();
   const result = await invokeChannelQuery(requestId, remoteMachine, channel, maxEvents, filter);
-  const limited = maxEvents !== null && (maxEvents === 0 || result.totalRecords >= maxEvents);
-  return { result, read: { ...finishRead(), filter, limited } };
+  const limit = maxEvents === 0 ? "zero"
+    : maxEvents !== null && result.totalRecords >= maxEvents ? "bounded" : null;
+  return { result, read: { ...finishRead(), filter, limit } };
 }
 
 async function invokeChannelQuery(
@@ -1816,7 +1820,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
                 requestId,
                 result,
                 liveCoverageSource(remoteMachine, ch),
-                AUTO_LOAD_MAX_EVENTS
+                read
               );
               if (!isCurrentRequest(requestId)) return;
               mergeResult(ch, reconciliation, read);
@@ -2325,7 +2329,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           requestId,
           result,
           liveCoverageSource(remoteMachine, channel),
-          AUTO_LOAD_MAX_EVENTS
+          read
         );
         if (!isCurrentRequest(requestId)) return;
         const { checked, records } = reconciliation;
@@ -3350,7 +3354,7 @@ function reconcileStreamedResult(
   requestId: string,
   result: EvtxParseResult,
   source: LiveCoverageSource,
-  cappedAt?: number
+  automaticRead?: LoadedChannelRead | null
 ): StreamReconciliation {
   const checked = assertParseResultShape(result);
   checked.coverageGaps = tagLiveCoverageGaps(checked.coverageGaps, source);
@@ -3386,11 +3390,11 @@ function reconcileStreamedResult(
   if (recordShortfall) {
     addReadLimit(`${expected - records.length} of ${expected} events did not reach the view`);
   }
-  if (cappedAt !== undefined && records.length >= cappedAt) {
-    // A channel that came back at the bound may hold more, and this side cannot tell: the read
-    // stopped at the bound rather than counting the channel. Saying what was not read is the
-    // difference between a partial view and a view that claims to be whole.
-    addReadLimit(`newest ${cappedAt} ${CAPPED_GAP_SUFFIX}`);
+  if (automaticRead && automaticRead.limit !== "zero" && records.length >= AUTO_LOAD_MAX_EVENTS) {
+    // The reconciled rows prove the bound was reached even if the reply undercounted them.
+    // Only usable reads publish this stamp. A stopped or short stream still needs Load.
+    automaticRead.limit = "automaticCap";
+    addReadLimit(`newest ${AUTO_LOAD_MAX_EVENTS} events shown (the channel may hold more)`);
   }
   return {
     checked,
@@ -3401,9 +3405,6 @@ function reconcileStreamedResult(
     gaps: [...checked.errorMessages, ...checked.coverageGaps.map(formatCoverageGap)],
   };
 }
-
-/** What a channel's coverage note ends with when a bounded read stopped at its bound. */
-const CAPPED_GAP_SUFFIX = "events shown (the channel may hold more)";
 
 function invalidateAllStreamedRecords(requestId: string): void {
   const channels = new Set([
@@ -3629,7 +3630,7 @@ function readCoversCriteria(
   lengthMs: number
 ): boolean {
   const { time, levels, eventIds } = read.filter;
-  if (read.limited || time?.kind === "between") return false;
+  if (read.limit !== null || time?.kind === "between") return false;
   if (time && time.milliseconds !== lengthMs) {
     if (time.milliseconds < lengthMs || read.repliedEpoch - time.milliseconds > anchorEpoch - lengthMs) {
       return false;
@@ -3805,14 +3806,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
   const notReadInFull = [...state.selectedChannels].filter(
     (channel) => channelsWithRecords.has(channel) && !state.loadedChannels.has(channel)
   );
-  const capped = [...state.selectedChannels].filter((channel) =>
-    state.coverageDetails.some(
-      (gap) =>
-        gap.kind === "limitReached" &&
-        gap.reason === `newest ${AUTO_LOAD_MAX_EVENTS} ${CAPPED_GAP_SUFFIX}` &&
-        coverageDetailBelongsToChannel(gap, channel, state.remoteMachine)
-    )
-  );
+  const capped = channels.filter((channel) => readEpochs.get(channel)?.limit === "automaticCap");
   if (notReadInFull.length > 0 || capped.length > 0) {
     publishComparisonUnavailable(
       "currentPeriodIncomplete",
