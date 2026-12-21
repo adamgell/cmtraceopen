@@ -24,7 +24,7 @@
  *
  * Text sizes come from the log list font size (`sizes`), and every color from the visual tokens.
  */
-import { useEffect, useMemo, useRef, type KeyboardEvent, type PointerEvent } from "react";
+import { useLayoutEffect, useMemo, useRef, type KeyboardEvent, type PointerEvent } from "react";
 import { makeStyles, tokens } from "@fluentui/react-components";
 import { getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
@@ -57,8 +57,9 @@ import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 const FORCED_COLORS = "@media (forced-colors: active)";
 /** The drawn band is never narrower than this, so a 10 s band on a day-wide strip can be grabbed. */
 const BAND_MIN_DRAWN_PX = 12;
-/** The pointer-sensitive zone of a handle, centred on the 2 px line. */
+// Each handle covers one third of the minimum band, leaving the middle third for panning.
 const HANDLE_HIT_PX = 12;
+const HANDLE_OUTSET_PX = HANDLE_HIT_PX - BAND_MIN_DRAWN_PX / 3;
 const HANDLE_LINE_PX = 2;
 const BAR_ROW_GAP_PX = 3;
 const BAR_MIN_DRAWN_PX = 3;
@@ -109,7 +110,7 @@ const useStyles = makeStyles({
     boxSizing: "border-box",
     [FORCED_COLORS]: { outlineStyle: "solid", outlineWidth: "1px", outlineColor: "CanvasText" },
   },
-  handles: { position: "absolute", top: 0, bottom: 0, pointerEvents: "none" },
+  handles: { position: "absolute", top: 0, bottom: 0, pointerEvents: "auto", cursor: "grab" },
   handle: {
     position: "absolute",
     top: 0,
@@ -117,8 +118,6 @@ const useStyles = makeStyles({
     width: `${HANDLE_HIT_PX}px`,
     cursor: "ew-resize",
     pointerEvents: "auto",
-    display: "flex",
-    justifyContent: "center",
   },
 });
 
@@ -163,7 +162,7 @@ export function EvtxCorrelationOverview({
   );
   const boxRef = useRef<HTMLDivElement>(null);
   // The gesture in progress, if any. A ref: it changes with every pointer event and nothing is drawn from it.
-  const dragRef = useRef<{ drag: BandDrag } | null>(null);
+  const dragRef = useRef<{ pointerId: number; lastMs: number; drag: BandDrag } | null>(null);
   // What the effect below needs when the domain changes, without re-running when they change.
   const latest = useRef({ bandWindow, onWindowChange });
   latest.current = { bandWindow, onWindowChange };
@@ -173,13 +172,13 @@ export function EvtxCorrelationOverview({
   // clamped), never dropped.
   const domainStart = domain?.startMs;
   const domainEnd = domain?.endMs;
-  useEffect(() => {
+  useLayoutEffect(() => {
     dragRef.current = null;
     const { bandWindow: current, onWindowChange: change } = latest.current;
     if (domainStart === undefined || domainEnd === undefined || current === null) return;
     const legal = clampWindow(current, { startMs: domainStart, endMs: domainEnd });
     if (legal.startMs !== current.startMs || legal.endMs !== current.endMs) change(legal);
-  }, [domainStart, domainEnd]);
+  }, [domainStart, domainEnd, selectedId]);
 
   const captionHeight = sizes.label + 4;
   const axisHeight = sizes.tick + 6;
@@ -237,6 +236,7 @@ export function EvtxCorrelationOverview({
           left: `${fractions.left * 100}%`,
           width: `${(fractions.right - fractions.left) * 100}%`,
           minWidth: `${BAND_MIN_DRAWN_PX}px`,
+          marginLeft: `min(0px, calc(${100 - fractions.left * 100}% - ${BAND_MIN_DRAWN_PX}px))`,
         };
 
   const msAt = (clientX: number): number | null => {
@@ -247,7 +247,7 @@ export function EvtxCorrelationOverview({
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     // Primary button only: a right-click opens the context menu and must not arm a drag.
-    if (event.button !== 0 || !event.isPrimary || bandWindow === null) return;
+    if (dragRef.current !== null || event.button !== 0 || !event.isPrimary || bandWindow === null) return;
     const ms = msAt(event.clientX);
     if (ms === null) return;
     // A press that is not on the band or a handle does nothing (no click-to-recenter, spec 8.11).
@@ -255,28 +255,24 @@ export function EvtxCorrelationOverview({
     if (part === null) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture?.(event.pointerId);
-    dragRef.current = { drag: { part, origin: bandWindow, grabMs: ms } };
+    dragRef.current = { pointerId: event.pointerId, lastMs: ms, drag: { part, origin: bandWindow, grabMs: ms } };
     event.currentTarget.focus({ preventScroll: true });
   };
 
-  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
+  const updateGesture = (event: PointerEvent<HTMLDivElement>) => {
     const current = dragRef.current;
-    if (current === null) return;
-    // The button was released outside the page or the capture was lost: stop rather than follow a
-    // pointer that is no longer dragging.
-    if (event.buttons === 0) {
-      dragRef.current = null;
-      return;
-    }
+    if (current === null || current.pointerId !== event.pointerId) return;
+    const release = event.type === "pointerup";
+    if (release || event.buttons === 0) dragRef.current = null;
+    if (!release && event.buttons === 0) return;
     const ms = msAt(event.clientX);
-    if (ms !== null) onWindowChange(dragBand(current.drag, ms, domain));
+    if (ms === null || ms === current.lastMs) return;
+    current.lastMs = ms;
+    onWindowChange(dragBand(current.drag, ms, domain));
   };
 
-  const endGesture = (event?: PointerEvent<HTMLDivElement>) => {
-    if (event !== undefined && dragRef.current !== null) {
-      event.currentTarget.releasePointerCapture?.(event.pointerId);
-    }
-    dragRef.current = null;
+  const cancelGesture = (event: PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current?.pointerId === event.pointerId) dragRef.current = null;
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -333,17 +329,16 @@ export function EvtxCorrelationOverview({
         style={{ height: `${OVERVIEW_BOX_HEIGHT_PX}px` }}
         {...sliderProps}
         onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={endGesture}
-        onPointerCancel={() => endGesture()}
-        onLostPointerCapture={() => endGesture()}
+        onPointerMove={updateGesture}
+        onPointerUp={updateGesture}
+        onPointerCancel={cancelGesture}
+        onLostPointerCapture={cancelGesture}
         onKeyDown={onKeyDown}
       >
         {bandStyle !== null && (
           <div
             aria-hidden="true"
             data-evtx-layer="wash"
-            data-part="body"
             className={styles.wash}
             style={{
               ...bandStyle,
@@ -388,18 +383,20 @@ export function EvtxCorrelationOverview({
           })}
         </div>
         {bandStyle !== null && (
-          <div aria-hidden="true" className={styles.handles} style={bandStyle}>
+          <div aria-hidden="true" data-part="body" className={styles.handles} style={bandStyle}>
             {(["start", "end"] as const).map((side) => (
               <div
                 key={side}
                 data-part={side}
                 className={styles.handle}
-                style={side === "start" ? { left: `-${HANDLE_HIT_PX / 2}px` } : { right: `-${HANDLE_HIT_PX / 2}px` }}
+                style={side === "start" ? { left: `-${HANDLE_OUTSET_PX}px` } : { right: `-${HANDLE_OUTSET_PX}px` }}
               >
                 <span
                   data-evtx-layer="edge"
                   data-evtx-edge={side}
                   style={{
+                    position: "absolute",
+                    ...(side === "start" ? { left: `${HANDLE_OUTSET_PX}px` } : { right: `${HANDLE_OUTSET_PX}px` }),
                     height: "100%",
                     pointerEvents: "none",
                     borderLeft: `${HANDLE_LINE_PX}px solid ${tokens.colorNeutralStrokeAccessible}`,

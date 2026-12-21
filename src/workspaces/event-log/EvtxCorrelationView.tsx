@@ -499,12 +499,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   // default. It reaches the plot as `undefined` for that default (null would mean no window at all)
   // and is never the time-range criterion.
   const [zoom, setZoom] = useState<ZoomState | null>(null);
-  const zoomWindow = zoomWindowFor(zoom, chain?.id ?? null);
   const defaultWindow = chain === null ? null : defaultLaneWindow(chain.startMs, chain.endMs);
+  const zoomChainId = chain !== null && defaultWindow !== null ? chain.id : null;
+  const zoomWindow = zoomWindowFor(zoom, zoomChainId);
   const defaultStartMs = defaultWindow?.startMs;
   const defaultEndMs = defaultWindow?.endMs;
   const bandWindow: TimeWindow | null = zoomWindow ?? defaultWindow;
-  const zoomChainId = chain?.id ?? null;
   const onBandChange = useCallback(
     (next: TimeWindow | null) => {
       if (zoomChainId === null) return;
@@ -557,11 +557,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     setShowAllWhy(false);
     setActionMessage(null);
   }, [chain?.id, showPane]);
-  // The band belongs to its chain: choosing another starts from that chain's default window, and so
-  // does coming back. (A live rebuild keeps the chain's id, so it keeps the band.)
+  // Keep the band only while the same chain retains a loaded position.
   useEffect(() => {
     setZoom(null);
-  }, [chain?.id]);
+  }, [zoomChainId]);
   const pickChain = useCallback(
     (chainId: string | null) => {
       setLoss(null);

@@ -1298,6 +1298,34 @@ describe("the overview strip in the view (spec 8.11)", () => {
     expect(slider().getAttribute("aria-valuetext")).toBe(moved);
   });
 
+  it("withholds zoom and lane ticks when the same chain loses every position", () => {
+    const edges = [...fixtureEdges("exactPair"), ...fixtureEdges("exactPair", 10)];
+    const other = [eventItem(11, T0 + 20_000), eventItem(12, T0 + 21_000)];
+    const view = show(makeData({ edges, items: [eventItem(1, T0), eventItem(2, T0 + 1_000), ...other] }));
+    const selected = () => screen.getByRole("option", { selected: true }).getAttribute("data-chain-id");
+    const id = selected();
+    const before = axisLabels();
+    fireEvent.keyDown(slider(), { key: "ArrowRight" });
+    expect(axisLabels()).not.toEqual(before);
+
+    view.update(makeData({
+      edges, items: other, builtFor: "session:2",
+      scan: { state: "incomplete" }, unplaced: { scanComplete: false },
+    }));
+    expect(selected()).toBe(id);
+    expect(screen.getByTestId("partial-notice")).toBeInTheDocument();
+    expect(document.querySelectorAll("[data-bar]")).toHaveLength(1);
+    expect.soft(screen.queryByRole("slider")).toBeNull();
+    expect.soft(document.querySelectorAll("[data-axis] > *")).toHaveLength(0);
+    expect(screen.getByRole("img", { name: /selected chain has no loaded timeline position/i })).toBeInTheDocument();
+    view.update(makeData({
+      edges, items: [eventItem(1, T0), eventItem(2, T0 + 1_000), ...other], builtFor: "session:3",
+    }));
+    expect(selected()).toBe(id);
+    expect(slider()).toBeInTheDocument();
+    expect(axisLabels()).toEqual(before);
+  });
+
   it("writes nothing to the time range, whatever is done on the band", () => {
     const original = useEvtxStore.getState().setTimeRange;
     const spy = vi.fn(original);

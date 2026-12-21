@@ -1157,13 +1157,14 @@ describe("the unplaced list (Phase 10b)", () => {
     expect(result.current.counts?.unplacedList.total).toBe(40);
   });
 
-  it("proves the list complete against the page's own count, whatever the status says", async () => {
+  it("displays the page preview but withholds complete membership when counts disagree", async () => {
     const session = new FakeSession({ itemCount: 10, pairs: [[1, 2]], unplacedCount: 2 });
-    // The page counts 2 and holds 2: complete. A status that says 5 must not undo that.
-    const completeProps = withTotals(session, { page: 2, status: 5 }, { needItems: true });
-    const complete = renderHook(() => useEvtxCorrelation(completeProps));
-    await waitFor(() => expect(complete.result.current.stage).toBe("ready"));
-    expect(complete.result.current.unplaced.unplacedListComplete).toBe(true);
+    const props = withTotals(session, { page: 2, status: 5 }, { needItems: true });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.unplacedList?.items).toHaveLength(2);
+    expect(result.current.unplacedList?.total).toBe(2);
+    expect(result.current.unplaced.unplacedListComplete).toBe(false);
     // The page counts 5 and holds 2: not complete. A status that says 2 must not prove it.
     const cutProps = withTotals(session, { page: 5, status: 2 }, { needItems: true });
     const cut = renderHook(() => useEvtxCorrelation(cutProps));
@@ -1207,7 +1208,7 @@ describe("the unplaced list (Phase 10b)", () => {
     const shown = result.current.unplacedList;
     expect(shown?.total).toBe(2);
 
-    two.timelineGate = gate();
+    two.originGate = gate();
     rerender(two.props({ needItems: true }));
     await waitFor(() => expect(result.current.nextScan?.state).toBe("running"));
     expect(result.current.updating).toBe(true);
@@ -1216,7 +1217,7 @@ describe("the unplaced list (Phase 10b)", () => {
     expect(result.current.counts?.unplacedList.total).toBe(70);
     expect(result.current.counts?.unplacedList.items).toHaveLength(5);
 
-    act(() => two.timelineGate?.open());
+    act(() => two.originGate?.open());
     await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:2`));
     expect(result.current.unplacedList?.total).toBe(70);
   });
