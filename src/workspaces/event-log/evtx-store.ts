@@ -924,6 +924,7 @@ function beginRequest(
   }
   useEvtxStore.setState({
     tailMode: null,
+    tailStartFailed: false,
     ...(kind !== "liveQuery" ? { deferredClearError: null } : {}),
     tailRequestId: null,
     tailChannels: new Set<string>(),
@@ -1167,8 +1168,6 @@ interface EvtxState {
   isLoading: boolean;
   loadingChannel: string | null;
   loadingProgress: number | null;
-  loadStartTime: number | null;
-  loadElapsedMs: number | null;
   loadError: string | null;
   coverageGaps: string[];
   sourceManifest: EventLogSourceManifest | null;
@@ -1196,6 +1195,8 @@ interface EvtxState {
   selectedRecordId: number | null;
 loadGeneration: number;
   tailMode: EvtxLiveMode | null;
+  /** The current source's latest tail start completed without an active channel. */
+  tailStartFailed: boolean;
   tailRequestId: string | null;
   tailChannels: Set<string>;
   clearingMachines: Map<string | null, Promise<void>>;
@@ -1317,6 +1318,7 @@ function applyParseResult(
     selectedChannels: channelNames,
     selectedRecordId: null,
     tailMode: null,
+    tailStartFailed: false,
     tailRequestId: null,
     tailChannels: new Set<string>(),
     tailCoverageGaps: [],
@@ -1401,8 +1403,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   loadError: null,
   loadingChannel: null,
   loadingProgress: null,
-  loadStartTime: null,
-  loadElapsedMs: null,
   loadGeneration: 0,
   coverageGaps: [],
   coverageDetails: [],
@@ -1423,6 +1423,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   sortDirection: "asc",
   selectedRecordId: null,
   tailMode: null,
+  tailStartFailed: false,
   tailRequestId: null,
   tailChannels: new Set<string>(),
   tailCoverageGaps: [],
@@ -1633,7 +1634,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
 
         // Show channels immediately, then load events in parallel
         const selectedNames = new Set(availableCore);
-        const startTime = performance.now();
         captureSelectedRecord(get().records, get().selectedRecordId);
         set({
           channels: updatedChannels,
@@ -1644,10 +1644,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           isLoading: true,
           loadError: null,
           coverageGaps: emptyRemoteGaps.map(formatCoverageGap),
-          loadStartTime: startTime,
           coverageDetails: emptyRemoteGaps,
           archiveMembers: [],
-          loadElapsedMs: null,
           selectedChannels: selectedNames,
           loadedChannels: new Set<string>(),
           records: [],
@@ -1687,7 +1685,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             ...merged,
             channels: newChannels,
             loadedChannels: newLoaded,
-            loadElapsedMs: performance.now() - startTime,
             // Channels load one at a time and each may report its own gaps, so they accumulate
             // rather than replace. Deduplicated because re-querying a channel would otherwise
             // repeat the same line.
@@ -1770,7 +1767,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           isLoading: false,
           loadingChannel: null,
           loadingProgress: null,
-          loadElapsedMs: performance.now() - startTime,
           loadError: finalState.loadError ?? loadError,
         });
         if (refreshRequested) refreshBeforeLoad();
@@ -2142,7 +2138,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     }
     const generation = state.loadGeneration + 1;
     const remoteMachine = state.remoteMachine;
-    const startTime = performance.now();
     captureSelectedRecord(get().records, get().selectedRecordId);
     invalidateAllStreamedRecords(requestId);
     // Only a committed full refresh replaces the rows and retires their coverage.
@@ -2155,8 +2150,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadGeneration: generation,
       isLoading: true,
       loadError: mode === preserveSourceOpenError ? state.loadError : null,
-      loadStartTime: startTime,
-      loadElapsedMs: null,
       coverageGaps: [],
       coverageDetails: [],
       tailCoverageGaps: current.tailCoverageGaps.filter((gap) => gap.kind === "tailStop"),
@@ -2309,7 +2302,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadError: finalState.loadError ?? loadError,
       loadingChannel: null,
       loadingProgress: null,
-      loadElapsedMs: performance.now() - startTime,
     });
     if (isCurrentRequest(requestId) && refreshRequested) refreshBeforeLoad();
   },
@@ -2321,7 +2313,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const sourceRequestId = activeRequestId;
     const generation = tailGeneration;
     const remoteMachine = state.remoteMachine;
-    set(carryLoadedTailCoverage(state));
+    set({ ...carryLoadedTailCoverage(state), tailStartFailed: false });
     // Store subscribers can synchronously clear this source or start a newer request.
     if (!isCurrentRequest(sourceRequestId) || generation !== tailGeneration || isEventLogSourceClearing(get())) {
       return [];
@@ -2427,6 +2419,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     pruneTailWatch(requestId);
     set((current) => ({
       tailMode: aggregateTailMode([...activeTailModes.values()]),
+      tailStartFailed: currentTailChannels.size === 0,
       tailRequestId: activeTailRequestId,
       tailChannels: new Set(currentTailChannels),
       tailCoverageGaps: mergeTailCoverageDelivery(current.tailCoverageGaps, gaps),
@@ -2493,6 +2486,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     set((current) => ({
       tailMode: remainingChannels.size > 0 ? aggregateTailMode([...activeTailModes.values()]) : null,
       tailRequestId: remainingChannels.size > 0 ? requestId : null,
+      tailStartFailed: false,
       tailChannels: remainingChannels,
       tailCoverageGaps: completedStops.reduce(
         mergeTailStopCoverage,
@@ -2620,6 +2614,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         set((current) => ({
           records: current.records.filter((record) => record.channel !== channel),
           loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
+          tailStartFailed: current.tailStartFailed && [...current.loadedChannels].some((name) => name !== channel),
           channels: current.channels.map((info) =>
             info.name === channel ? { ...info, eventCount: 0 } : info
           ),
@@ -2704,6 +2699,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         set((current) => ({
           tailChannels,
           tailRequestId: tailChannels.size > 0 ? requestId : null,
+          tailStartFailed: tailChannels.size === 0,
           tailMode: tailChannels.size > 0 ? aggregateTailMode([...activeTailModes.values()]) : null,
           tailCoverageGaps: mergeTailCoverageDelivery(current.tailCoverageGaps, gaps),
         }));
@@ -2841,8 +2837,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadedChannels: new Set<string>(),
       loadingChannel: null,
       loadingProgress: null,
-      loadStartTime: null,
-      loadElapsedMs: null,
       loadGeneration,
       filterLevels: new Set<EvtxLevel>(ALL_LEVELS),
       filterEventIds: "",
@@ -2864,6 +2858,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       sortDirection: "asc",
       selectedRecordId: null,
       tailMode: null,
+      tailStartFailed: false,
       tailRequestId: null,
       tailChannels: new Set<string>(),
       tailCoverageGaps: [],

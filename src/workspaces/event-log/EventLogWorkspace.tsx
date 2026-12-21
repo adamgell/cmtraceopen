@@ -45,6 +45,14 @@ import {
 import { selectVisibleRecords } from "./evtx-filter";
 import { scopeLogEntries } from "./unified-timeline";
 import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import {
+  countTextLogSources,
+  loadedChannelCountFor,
+  readStateFor,
+  summarizeVisibleRecords,
+  useEvtxCorrelationStatusStore,
+  useEvtxVisibleSummaryStore,
+} from "./evtx-status-summary";
 import type {
   DiagnosisSummary,
   EvtxCoverageGap,
@@ -57,7 +65,7 @@ import {
 
 const DEFAULT_DETAIL_HEIGHT = 300;
 const MIN_DETAIL_HEIGHT = 100;
-const MAX_DETAIL_RATIO = 0.7;
+const MAX_DETAIL_RATIO = 0.4;
 const DIAGNOSIS_DEBOUNCE_MS = 75;
 
 const NOT_IMPLEMENTED = "Not implemented in this phase";
@@ -165,6 +173,8 @@ export function EvtxViewHost({
 
 interface EventLogAnalysisSnapshot {
   revision: number;
+  /** The load generation this input was snapshotted under, not the one current when it resolves. */
+  generation: number;
   readyAt: number;
   records: EvtxRecord[];
   entries: LogEntry[];
@@ -265,6 +275,63 @@ export function EventLogWorkspace() {
     ],
   );
   const analysisRecords = useStableRecordMembership(visibleRecords);
+
+  // The global status bar shows the grid's own counts (spec 8.14), so the workspace publishes a
+  // summary of `visibleRecords` above instead of the bar running a second pass. The summary is
+  // keyed by the store's load generation, which every new load, refresh, source change and reset
+  // bumps, so the bar never shows it against another source. Nothing is published while a query
+  // runs (`visibleRecords` is empty then) or when the read produced nothing (a refused or failed
+  // load): "0 events, 0 errors" would read as a clean result, and those counts are unknown. The
+  // summary is cleared on unmount.
+  const loadGeneration = useEvtxStore((s) => s.loadGeneration);
+  const loadedChannels = useEvtxStore((s) => s.loadedChannels);
+  const loadedChannelCount = useMemo(
+    () => loadedChannelCountFor({ sourceMode, loadedChannels, records }),
+    [sourceMode, loadedChannels, records],
+  );
+  const textLogSourceCount = useMemo(
+    () => countTextLogSources(scopedLogEntries, records),
+    [scopedLogEntries, records],
+  );
+  const readState = useMemo(
+    () => readStateFor({ sourceMode, loadedChannelCount: loadedChannels.size, records }),
+    [sourceMode, loadedChannels, records],
+  );
+  useEffect(() => {
+    useEvtxVisibleSummaryStore
+      .getState()
+      .publish(
+        isLoading || readState === "nothing"
+          ? null
+          : summarizeVisibleRecords(
+              visibleRecords,
+              {
+                records: records.length,
+                channels: loadedChannelCount,
+                textLogs: textLogSourceCount,
+                // Files whose records are all text logs read no event: the event counts are
+                // left out of the summary (unknown), and only the text-log count is kept.
+                eventsRead: readState === "events",
+              },
+              loadGeneration,
+            ),
+      );
+  }, [
+    isLoading,
+    readState,
+    visibleRecords,
+    records.length,
+    loadedChannelCount,
+    textLogSourceCount,
+    loadGeneration,
+  ]);
+  useEffect(
+    () => () => {
+      useEvtxVisibleSummaryStore.getState().publish(null);
+      useEvtxCorrelationStatusStore.getState().setAnalysis(null);
+    },
+    [],
+  );
   const channels = useEvtxStore((s) => s.channels);
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const coverageDetails = useEvtxStore((s) => s.coverageDetails);
@@ -324,19 +391,21 @@ export function EventLogWorkspace() {
   const effectiveDockHeight = Math.min(Math.max(dockHeight, MIN_DOCK_HEIGHT), dockMax);
 
   const [detailHeight, setDetailHeight] = useState(DEFAULT_DETAIL_HEIGHT);
+  const detailRef = useRef<HTMLDivElement>(null);
   const resizeRef = useRef<{ startY: number; startHeight: number } | null>(
     null,
   );
 
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
-      if (!resizeRef.current) return;
+      const table = detailRef.current?.parentElement;
+      if (!resizeRef.current || !table) return;
       const delta = resizeRef.current.startY - e.clientY;
       const newHeight = Math.max(
         MIN_DETAIL_HEIGHT,
         Math.min(
           resizeRef.current.startHeight + delta,
-          window.innerHeight * MAX_DETAIL_RATIO,
+          table.clientHeight * MAX_DETAIL_RATIO,
         ),
       );
       setDetailHeight(newHeight);
@@ -397,6 +466,10 @@ export function EventLogWorkspace() {
     setAnalysisStatus(null);
     setInitialTimelinePage(null);
     setTimelineError(null);
+    // Chain counts come from the analysis session just discarded. Phase 10 publishes the next
+    // ones through evtx-status-summary once it has built the chain model; until the new session
+    // is named below, the store holds none.
+    useEvtxCorrelationStatusStore.getState().setAnalysis(null);
 
     if (isLoading) {
       setTimelinePending(true);
@@ -415,6 +488,7 @@ export function EventLogWorkspace() {
     setTimelinePending(true);
     pump.pending = {
       revision,
+      generation: useEvtxStore.getState().loadGeneration,
       readyAt: Date.now() + DIAGNOSIS_DEBOUNCE_MS,
       records: analysisRecords,
       entries: scopedLogEntries,
@@ -455,6 +529,11 @@ export function EventLogWorkspace() {
             return;
           }
           pump.publishedSessionId = result.status.sessionId;
+          useEvtxCorrelationStatusStore.getState().setAnalysis({
+            generation: snapshot.generation,
+            sessionId: result.status.sessionId,
+            revision: result.status.revision,
+          });
           setAnalysisStatus(result.status);
           setInitialTimelinePage(result.initialPage);
           setDiagnosis(result.diagnosis);
@@ -524,10 +603,10 @@ export function EventLogWorkspace() {
     <>
       <div
         style={{
-          height: "320px",
-          minHeight: "240px",
-          maxHeight: "50vh",
-          flexShrink: 0,
+          // Share the space left by the toolbar, notices and details with the record grid.
+          flex: "1 1 0",
+          minHeight: 0,
+          maxHeight: "320px",
           overflowY: "auto",
           overflowX: "hidden",
         }}
@@ -544,7 +623,7 @@ export function EventLogWorkspace() {
           pending={timelinePending}
         />
       </div>
-      <div style={{ flex: 1, overflow: "hidden" }}>
+      <div style={{ flex: "2 1 0", minHeight: 0, overflow: "hidden" }}>
         <EvtxTimeline nowEpoch={nowEpoch} />
       </div>
 
@@ -559,18 +638,21 @@ export function EventLogWorkspace() {
               flexShrink: 0,
             }}
             onMouseDown={(e) => {
+              if (!detailRef.current) return;
               e.preventDefault();
               resizeRef.current = {
                 startY: e.clientY,
-                startHeight: detailHeight,
+                startHeight: detailRef.current.getBoundingClientRect().height,
               };
               document.body.style.cursor = "row-resize";
               document.body.style.userSelect = "none";
             }}
           />
           <div
+            ref={detailRef}
             style={{
               height: `${detailHeight}px`,
+              maxHeight: `${MAX_DETAIL_RATIO * 100}%`,
               flexShrink: 0,
               overflow: "hidden",
             }}
