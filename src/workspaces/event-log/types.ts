@@ -14,6 +14,8 @@ export interface EvtxRecord {
   channel: string;
   /** The event's own `System/Channel`; absent or null when the XML names none. */
   eventChannel?: string | null;
+  /** True when the parser supplied the display placeholder for a missing System/Computer. */
+  computerMissing?: boolean;
   eventId: number;
   level: EvtxLevel;
   computer: string;

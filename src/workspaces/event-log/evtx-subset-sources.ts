@@ -28,7 +28,9 @@ export type EvtxSubsetSkipReason =
   | "textLog"
   | "notEvtx"
   | "noRecordId"
-  | "idTooLarge";
+  | "idTooLarge"
+  | "noComputer"
+  | "noSourceChannel";
 
 const plural = (count: number, one: string, many = `${one}s`) => (count === 1 ? one : many);
 
@@ -46,6 +48,10 @@ export function describeSkippedRecords({ reason, records }: EvtxSubsetSkipped): 
       return `${n} ${plural(records, "event")} not read from an .evtx file`;
     case "noRecordId":
       return `${n} ${plural(records, "event")} without an EventRecordID (they cannot be selected by ID)`;
+    case "noComputer":
+      return `${n} ${plural(records, "event")} without a source computer`;
+    case "noSourceChannel":
+      return `${n} ${plural(records, "event")} without a source channel`;
     case "idTooLarge":
       return `${n} ${plural(records, "event")} with an EventRecordID above ${MAX_EXACT_RECORD_ID} (too large for the query to match exactly)`;
   }
@@ -59,6 +65,8 @@ const SKIP_REASON_ORDER: readonly EvtxSubsetSkipReason[] = [
   "notEvtx",
   "noRecordId",
   "idTooLarge",
+  "noComputer",
+  "noSourceChannel",
 ];
 
 export interface EvtxSubsetSourcePlan extends EvtxSubsetSourceRequest {
@@ -108,16 +116,12 @@ function exceedsExactRange(id: string): boolean {
   return BigInt(id) > BigInt(MAX_EXACT_RECORD_ID);
 }
 
-/** What the file parser writes when an event's System block names no computer. */
-const UNKNOWN_COMPUTER = "Unknown";
-
 /**
  * The machine an event was logged on, or null when it names none. The machine is part of an
  * event's identity: a log that collects events can hold the same EventRecordID from two machines.
  */
 function computerOf(record: EvtxRecord): string | null {
-  const name = record.computer.trim();
-  return name === "" || name === UNKNOWN_COMPUTER ? null : record.computer;
+  return record.computerMissing || !record.computer.trim() ? null : record.computer;
 }
 
 /**
@@ -136,7 +140,7 @@ function sourceChannelOf(record: EvtxRecord): string | null {
  * What identifies an event beside its EventRecordID. The backend's `EventOrigin` is the same
  * definition: it names these two parts in the query and compares them when it reads the file back.
  */
-function originKey(computer: string | null, channel: string | null): string {
+function originKey(computer: string, channel: string): string {
   return JSON.stringify([computer, channel]);
 }
 
@@ -145,8 +149,8 @@ type Classification =
       kind: "export";
       source: EvtxSubsetSourceRequest["kind"];
       path: string;
-      computer: string | null;
-      channel: string | null;
+      computer: string;
+      channel: string;
       id: string;
     }
   | { kind: "skip"; reason: EvtxSubsetSkipReason };
@@ -155,22 +159,26 @@ function classify(record: EvtxRecord): Classification {
   if (record.originKind === "log") return { kind: "skip", reason: "textLog" };
   const label = record.sourceLabel;
   if (label.startsWith(REMOTE_SOURCE_PREFIX)) return { kind: "skip", reason: "remote" };
-  const id = eventRecordIdText(record);
-  const computer = computerOf(record);
-  const channel = sourceChannelOf(record);
-  if (label === LIVE_SOURCE_LABEL) {
-    // The label says "Live", not which channel, so the record's own channel names the source.
-    // The live path stamps the channel that was queried, which is the one to export from.
-    if (record.channel.length === 0) return { kind: "skip", reason: "notEvtx" };
-    if (id === null) return { kind: "skip", reason: "noRecordId" };
-    if (exceedsExactRange(id)) return { kind: "skip", reason: "idTooLarge" };
-    return { kind: "export", source: "channel", path: record.channel, computer, channel, id };
-  }
+  const live = label === LIVE_SOURCE_LABEL;
   if (label.includes(ARCHIVE_MEMBER_SEPARATOR)) return { kind: "skip", reason: "archive" };
-  if (!label.toLowerCase().endsWith(".evtx")) return { kind: "skip", reason: "notEvtx" };
+  if (live ? !record.channel.trim() : !label.toLowerCase().endsWith(".evtx")) {
+    return { kind: "skip", reason: "notEvtx" };
+  }
+  const id = eventRecordIdText(record);
   if (id === null) return { kind: "skip", reason: "noRecordId" };
   if (exceedsExactRange(id)) return { kind: "skip", reason: "idTooLarge" };
-  return { kind: "export", source: "file", path: label, computer, channel, id };
+  const computer = computerOf(record);
+  if (computer === null) return { kind: "skip", reason: "noComputer" };
+  const channel = sourceChannelOf(record);
+  if (channel === null) return { kind: "skip", reason: "noSourceChannel" };
+  return {
+    kind: "export",
+    source: live ? "channel" : "file",
+    path: live ? record.channel : label,
+    computer,
+    channel,
+    id,
+  };
 }
 
 export function planEvtxSubsetSources(records: readonly EvtxRecord[]): EvtxSubsetPlan {
@@ -184,7 +192,7 @@ export function planEvtxSubsetSources(records: readonly EvtxRecord[]): EvtxSubse
       path: string;
       byOrigin: Map<
         string,
-        { computer: string | null; channel: string | null; ids: Set<string> }
+        { computer: string; channel: string; ids: Set<string> }
       >;
     }
   >();

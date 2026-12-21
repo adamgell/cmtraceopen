@@ -122,10 +122,10 @@ export type EvtxSubsetSourceKind = "channel" | "file";
  * channel are part of an event's identity and the export query names them.
  */
 export interface EvtxSubsetRecordGroup {
-  /** `System/Computer` of these events, or null when they carry none. */
-  computer: string | null;
-  /** The events' own `System/Channel`, or null when they carry none. */
-  channel: string | null;
+  /** `System/Computer` of these events. */
+  computer: string;
+  /** The events' own `System/Channel`. */
+  channel: string;
   /** `EventRecordID`s as decimal strings, so a large one is never rounded in transit. */
   recordIds: string[];
 }
@@ -488,6 +488,7 @@ function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
       isFiniteCommandNumber(value.processId)) &&
     (value.eventChannel === undefined ||
       isNullableCommandString(value.eventChannel)) &&
+    (value.computerMissing === undefined || typeof value.computerMissing === "boolean") &&
     (value.activityId === undefined ||
       value.activityId === null ||
       typeof value.activityId === "string") &&

@@ -858,6 +858,7 @@ fn text_entry_to_record(entry: LogEntry, source_label: &str) -> EvtxRecord {
         provider,
         channel,
         event_channel: None,
+        computer_missing: false,
         event_id: 0,
         level: text_level(entry.severity),
         computer: String::new(),

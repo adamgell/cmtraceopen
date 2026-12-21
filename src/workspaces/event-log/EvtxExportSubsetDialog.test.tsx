@@ -416,6 +416,37 @@ describe("EvtxExportSubsetDialog", () => {
     expect(note).toHaveTextContent("Existing files are never overwritten.");
   });
 
+  it("excludes incomplete origins from the export query and explains both omissions", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ folder: "C:\\out", files: [SUCCESS.files[0]] });
+    const row = { channel: "Application", eventRecordId: 3 };
+    renderDialog([
+      record(row),
+      record({ ...row, computer: "Unknown", computerMissing: true }),
+      record({ ...row, eventChannel: null }),
+    ]);
+    const omissions = () => {
+      expect(screen.getByText("1 event without a source computer")).toBeInTheDocument();
+      expect(screen.getByText("1 event without a source channel")).toBeInTheDocument();
+    };
+    await screen.findByRole("alertdialog");
+    omissions();
+    await chooseFolder();
+    await act(async () => {
+      fireEvent.click(exportButton());
+    });
+    expect(invoke).toHaveBeenCalledWith("evtx_export_subset", {
+      folder: "C:\\out",
+      sources: [{
+        kind: "channel",
+        path: "Application",
+        recordGroups: [{ computer: "HOST", channel: "Application", recordIds: ["3"] }],
+      }],
+    });
+    await screen.findByRole("list", { name: "Exported files" });
+    expect(screen.getByRole("status")).toHaveTextContent("Exported 1 EVTX subset file (1 event); 2 not included.");
+    omissions();
+  });
+
   it("sends the same id from two machines as two events, one group each", async () => {
     vi.mocked(invoke).mockResolvedValueOnce({ folder: "C:\\out", files: [] });
     renderDialog([

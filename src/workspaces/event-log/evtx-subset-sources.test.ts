@@ -164,13 +164,37 @@ describe("planEvtxSubsetSources", () => {
     expect(plan.exportableRecords).toBe(2);
   });
 
-  it("sends no computer for events that name none", () => {
-    const plan = planEvtxSubsetSources([
-      record({ computer: "Unknown", eventRecordId: 1 }),
-      record({ computer: "  ", eventRecordId: 2 }),
-    ]);
+  it.each(["Live", "C:\\logs\\Forwarded.evtx"])("keeps the literal host Unknown in %s", (sourceLabel) => {
+    const row = { sourceLabel, computer: "Unknown", eventChannel: "System", eventRecordId: 100, eventRecordIdText: "100" };
+    const plan = planEvtxSubsetSources([record(row), record({ ...row, computerMissing: true })]);
     expect(plan.sources[0].recordGroups).toEqual([
-      { computer: null, channel: "System", recordIds: ["1", "2"] },
+      { computer: "Unknown", channel: "System", recordIds: ["100"] },
+    ]);
+    expect(plan.skipped).toEqual([{ reason: "noComputer", records: 1 }]);
+  });
+
+  it.each(["Live", "C:\\logs\\Forwarded.evtx"])("excludes incomplete origins sharing an ID in %s", (sourceLabel) => {
+    const row = {
+      sourceLabel, channel: "ForwardedEvents", eventChannel: "System", computer: "HOST-A",
+      eventRecordId: 100, eventRecordIdText: "100",
+    };
+    const plan = planEvtxSubsetSources([
+      record(row),
+      record({ ...row, computer: "Unknown", computerMissing: true }),
+      record({ ...row, computer: "  " }),
+      record({ ...row, eventChannel: null }),
+      record({ ...row, eventChannel: "  " }),
+      record({ ...row, eventChannel: undefined }),
+    ]);
+    expect(plan.sources).toHaveLength(1);
+    expect(plan.sources[0].recordGroups).toEqual([
+      { computer: "HOST-A", channel: "System", recordIds: ["100"] },
+    ]);
+    expect(plan.exportableRecords).toBe(1);
+    expect(plan.skippedRecords).toBe(5);
+    expect(plan.skipped).toEqual([
+      { reason: "noComputer", records: 2 },
+      { reason: "noSourceChannel", records: 3 },
     ]);
   });
 
@@ -202,18 +226,14 @@ describe("planEvtxSubsetSources", () => {
     expect(plan.exportableRecords).toBe(1);
   });
 
-  it("keeps the source log of a file's events, and sends none for events that name none", () => {
-    const path = "C:\\logs\\Forwarded.evtx";
+  it("counts each incomplete row once and creates no source for it", () => {
     const plan = planEvtxSubsetSources([
-      record({ sourceLabel: path, channel: "Security", eventChannel: "Security", eventRecordId: 1, eventRecordIdText: "1" }),
-      record({ sourceLabel: path, channel: "Unknown", eventChannel: null, eventRecordId: 2, eventRecordIdText: "2" }),
-      record({ sourceLabel: path, channel: "Unknown", eventChannel: "  ", eventRecordId: 3, eventRecordIdText: "3" }),
-      record({ sourceLabel: path, channel: "Unknown", eventChannel: undefined, eventRecordId: 4, eventRecordIdText: "4" }),
+      record({ computer: "", eventChannel: null }),
+      record({ sourceLabel: "C:\\logs\\Forwarded.evtx", eventRecordIdText: "3", eventChannel: undefined }),
     ]);
-    expect(plan.sources[0].recordGroups).toEqual([
-      { computer: "HOST", channel: "Security", recordIds: ["1"] },
-      { computer: "HOST", channel: null, recordIds: ["2", "3", "4"] },
-    ]);
+    expect(plan.sources).toEqual([]);
+    expect(plan.exportableRecords).toBe(0);
+    expect(plan.skippedRecords).toBe(2);
   });
 
   it("counts, by reason, what cannot be exported instead of dropping it", () => {

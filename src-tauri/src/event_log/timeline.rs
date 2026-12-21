@@ -383,6 +383,7 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
         provider,
         channel,
         event_channel,
+        computer_missing,
         event_id,
         level,
         computer,
@@ -416,6 +417,7 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
             provider,
             channel,
             event_channel,
+            computer_missing,
             event_id,
             level,
             computer,
@@ -1357,6 +1359,7 @@ mod tests {
             channel: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
                 .to_string(),
             event_channel: None,
+            computer_missing: false,
             event_id: 76,
             level,
             computer: "TESTHOST-01".to_string(),

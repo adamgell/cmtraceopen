@@ -1720,6 +1720,19 @@ describe("event-log manifest commands", () => {
     },
   );
 
+  it("rejects a malformed computerMissing flag", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      records: [{ ...validEventRecord, computerMissing: "false" }],
+      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+      totalRecords: 1,
+      parseErrors: 0,
+      errorMessages: [],
+    });
+    await expect(parseEventLogManifest({ entries: [], coverage: [] })).rejects.toThrow(
+      "Command 'evtx_parse_manifest' returned an invalid response.",
+    );
+  });
+
   it.each([[42], [true], [[]], [{ value: "Security" }]])(
     "rejects malformed eventChannel type %s",
     async (eventChannel) => {

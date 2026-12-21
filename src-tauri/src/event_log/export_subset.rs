@@ -53,13 +53,10 @@ pub enum EvtxSubsetSourceKind {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvtxSubsetRecordGroup {
-    /// `System/Computer` of these events. `None` when the events carry none, in which case the
-    /// query does not name a computer and the group selects any machine's events.
+    /// Missing names deserialize so the planner can report a failure for just this source.
     #[serde(default)]
     pub computer: Option<String>,
-    /// The events' own `System/Channel`: the log they were written to, which for a collector such
-    /// as ForwardedEvents is not the log being exported from. `None` when they carry none, in which
-    /// case the query does not name a channel and the group selects events of any channel.
+    /// The events' own `System/Channel`, which may differ from the collector being exported.
     #[serde(default)]
     pub channel: Option<String>,
     /// `EventRecordID`s as decimal strings, so a value outside JavaScript's safe-integer range is
@@ -160,7 +157,7 @@ pub fn export_subset(
 
 #[cfg(any(target_os = "windows", test))]
 mod engine {
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, HashSet};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -247,8 +244,8 @@ mod engine {
 
     /// Where an event was logged, the two parts of its identity beside the `EventRecordID`.
     ///
-    /// A query can only constrain names present in the source. Read-back still requires exact
-    /// identity, including absent names, so a different origin cannot replace a missing event.
+    /// Requests require both names. A read-back record can lack either, in which case
+    /// it cannot stand in for a requested event.
     #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
     pub(super) struct EventOrigin {
         pub(super) computer: Option<String>,
@@ -256,15 +253,6 @@ mod engine {
     }
 
     impl EventOrigin {
-        /// True when one event could be selected by both groups, so the file could not say which
-        /// of the two it was requested for.
-        fn overlaps(&self, other: &EventOrigin) -> bool {
-            let parts_overlap =
-                |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
-            parts_overlap(&self.computer, &other.computer)
-                && parts_overlap(&self.channel, &other.channel)
-        }
-
         /// `EventRecordID 101 on HOST-A in System`: the machine and the log only when named.
         pub(super) fn describe(&self, id: u64) -> String {
             let mut text = format!("EventRecordID {id}");
@@ -291,20 +279,18 @@ mod engine {
             distinct_record_count(&self.ranges)
         }
 
-        fn contains(&self, found: &EventOrigin, id: u64) -> bool {
-            self.origin == *found
-                && self
-                    .ranges
-                    .binary_search_by(|range| {
-                        if id < range.start {
-                            std::cmp::Ordering::Greater
-                        } else if id > range.end {
-                            std::cmp::Ordering::Less
-                        } else {
-                            std::cmp::Ordering::Equal
-                        }
-                    })
-                    .is_ok()
+        fn contains_id(&self, id: u64) -> bool {
+            self.ranges
+                .binary_search_by(|range| {
+                    if id < range.start {
+                        std::cmp::Ordering::Greater
+                    } else if id > range.end {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .is_ok()
         }
     }
 
@@ -487,6 +473,14 @@ mod engine {
             });
         }
 
+        // Only structured queries embed a file path as a URI. Query, fragment or percent
+        // escape delimiters could change which file the Windows event service reads.
+        if kind == EvtxSubsetSourceKind::File && path.contains(['#', '%', '?']) {
+            return Err(format!(
+                "{path}: a structured query cannot safely use a file path containing one of these characters (#, %, ?). \
+                 Open a copy with a simpler path or narrow the selection."
+            ));
+        }
         let path_attribute = escape_xml(&select_path(kind, path), true);
         let mut text = String::from("<QueryList><Query Id=\"0\">");
         for (group, terms) in groups.iter().zip(&terms) {
@@ -834,16 +828,26 @@ mod engine {
             return Err(format!("{}: no events were given", source.path));
         }
         let mut merged: Vec<(EventOrigin, Vec<u64>)> = Vec::new();
+        let mut indices = BTreeMap::new();
         for group in &source.record_groups {
             let origin = EventOrigin {
                 computer: clean_name(&source.path, "computer", group.computer.as_deref())?,
                 channel: clean_name(&source.path, "channel", group.channel.as_deref())?,
             };
             let ids = parse_record_ids(&source.path, &group.record_ids)?;
-            match merged.iter_mut().find(|(existing, _)| *existing == origin) {
-                Some((_, known)) => known.extend(ids),
-                None => merged.push((origin, ids)),
+            // A missing term would also select hidden events with the same record ID.
+            if origin.computer.is_none() || origin.channel.is_none() {
+                return Err(format!(
+                    "{}: some events carry no computer or channel name and cannot be told apart \
+                     from other events with the same ID. Select events with both names.",
+                    source.path
+                ));
             }
+            let index = *indices.entry(origin.clone()).or_insert_with(|| {
+                merged.push((origin, Vec::new()));
+                merged.len() - 1
+            });
+            merged[index].1.extend(ids);
         }
         let groups: Vec<EventGroup> = merged
             .into_iter()
@@ -852,24 +856,6 @@ mod engine {
                 ranges: coalesce_record_ids(&ids),
             })
             .collect();
-        // Only an ID shared by two overlapping origins makes a selection ambiguous.
-        let blurred = groups.iter().enumerate().any(|(index, group)| {
-            groups[index + 1..].iter().any(|other| {
-                group.origin.overlaps(&other.origin)
-                    && group.ranges.iter().any(|range| {
-                        let i = other.ranges.partition_point(|r| r.end < range.start);
-                        other.ranges.get(i).is_some_and(|r| r.start <= range.end)
-                    })
-            })
-        });
-        if blurred {
-            return Err(format!(
-                "{}: some events carry no computer or channel name, so they cannot be told apart \
-                 from other events with the same ID in the same log; export a view that holds one \
-                 machine and one channel",
-                source.path
-            ));
-        }
         let requested = groups.iter().map(EventGroup::distinct_records).sum();
         let query = build_subset_query(source.kind, &source.path, &groups)?;
         Ok(PreparedSource {
@@ -1080,12 +1066,19 @@ mod engine {
         expected: &[EventGroup],
         actual: &[ReadBackRecord],
     ) -> ReadBackComparison {
+        // The planner merges repeated origins and preserves their request order.
+        let by_origin: BTreeMap<_, _> = expected
+            .iter()
+            .enumerate()
+            .map(|(index, group)| (&group.origin, index))
+            .collect();
         let mut present: Vec<HashSet<u64>> = vec![HashSet::new(); expected.len()];
         let mut unrequested: Vec<(&EventOrigin, u64)> = Vec::new();
         for record in actual {
-            match expected
-                .iter()
-                .position(|group| group.contains(&record.origin, record.id))
+            match by_origin
+                .get(&record.origin)
+                .copied()
+                .filter(|&index| expected[index].contains_id(record.id))
             {
                 // A second copy of an event is an event nobody asked for, too.
                 Some(index) => {
@@ -1155,24 +1148,12 @@ mod engine {
         }
     }
 
-    /// The other way the query may have gone wrong for a group that came back empty: it names a
-    /// computer or a channel, and the name it used may not be the one the events carry. `None` for
-    /// a group the query names nothing for, which has no such cause.
     fn unmatched_group_clause(group: &EventGroup) -> Option<String> {
-        let computer = group.origin.computer.as_deref();
-        let channel = group.origin.channel.as_deref();
-        let (who, which) = match (computer, channel) {
-            (None, None) => return None,
-            (Some(computer), None) => (format!("from {computer}"), "computer"),
-            (None, Some(channel)) => (format!("in {channel}"), "channel"),
-            (Some(computer), Some(channel)) => (
-                format!("from {computer} in {channel}"),
-                "computer or channel",
-            ),
-        };
+        let computer = group.origin.computer.as_deref()?;
+        let channel = group.origin.channel.as_deref()?;
         Some(format!(
-            "no event {who} matched, so the {which} name in the query may differ from the one \
-             stored in the events"
+            "no event from {computer} in {channel} matched, so the computer or channel name in \
+             the query may differ from the one stored in the events"
         ))
     }
 
@@ -1624,7 +1605,7 @@ mod tests {
         }
     }
 
-    /// One group with no computer and no channel, which is how an anonymous source is queried.
+    /// A bare predicate for testing the expression budget independently of source planning.
     fn one(ranges: Vec<RecordIdRange>) -> Vec<EventGroup> {
         vec![EventGroup {
             origin: EventOrigin::default(),
@@ -1765,6 +1746,27 @@ mod tests {
         .unwrap();
         assert!(!plain.structured);
         assert!(!plain.text.contains("file://"));
+    }
+
+    #[test]
+    fn structured_file_paths_refuse_ambiguous_uri_characters() {
+        for path in [
+            r"C:\logs\a#b.evtx",
+            r"C:\logs\a%23b.evtx",
+            r"C:\logs\100%.evtx",
+            r"\\?\C:\logs\System.evtx",
+        ] {
+            let build = |n: u64| {
+                let ranges = (1..=n).map(|i| range(2 * i, 2 * i)).collect();
+                build_subset_query(
+                    EvtxSubsetSourceKind::File,
+                    path,
+                    &[in_log("HOST-A", "System", ranges)],
+                )
+            };
+            assert!(!build(18).unwrap().structured);
+            assert!(build(19).is_err(), "{path}");
+        }
     }
 
     #[test]
@@ -2199,7 +2201,7 @@ mod tests {
     }
 
     fn group(computer: Option<&str>, record_ids: &[u64]) -> EvtxSubsetRecordGroup {
-        group_of(computer, None, record_ids)
+        group_of(computer, Some("System"), record_ids)
     }
 
     fn group_in(computer: &str, channel: &str, record_ids: &[u64]) -> EvtxSubsetRecordGroup {
@@ -2210,7 +2212,7 @@ mod tests {
         EvtxSubsetSource {
             kind: EvtxSubsetSourceKind::Channel,
             path: name.to_string(),
-            record_groups: vec![group(None, record_ids)],
+            record_groups: vec![group(Some("HOST"), record_ids)],
         }
     }
 
@@ -2226,7 +2228,7 @@ mod tests {
         EvtxSubsetSource {
             kind: EvtxSubsetSourceKind::File,
             path: path.to_string_lossy().into_owned(),
-            record_groups: vec![group(None, record_ids)],
+            record_groups: vec![group(Some("HOST"), record_ids)],
         }
     }
 
@@ -2523,8 +2525,7 @@ mod tests {
             &[channel_with("System", vec![group(Some("   "), &[1])])],
         )
         .unwrap();
-        assert_eq!(ready(&blank)[0].groups[0].origin.computer, None);
-        assert!(!ready(&blank)[0].query.text.contains("Computer"));
+        assert!(failure(&blank, 0).error.contains("computer or channel"));
     }
 
     #[test]
@@ -2539,8 +2540,7 @@ mod tests {
                     group_in("HOST-A", "Security", &[100]),
                     // Listed again: merged with the first group, 100 is not counted twice.
                     group_in("HOST-A", "System", &[101, 100]),
-                    // No channel to speak of is no channel, not a channel named by blanks.
-                    group_of(Some("HOST-B"), Some("   "), &[7]),
+                    group_in("HOST-B", "Application", &[7]),
                 ],
             )],
         )
@@ -2558,7 +2558,10 @@ mod tests {
             export.groups[1].origin,
             origin(Some("HOST-A"), Some("Security"))
         );
-        assert_eq!(export.groups[2].origin, origin(Some("HOST-B"), None));
+        assert_eq!(
+            export.groups[2].origin,
+            origin(Some("HOST-B"), Some("Application"))
+        );
         let wanted = |channel: &str, id| {
             matches_event(
                 &export.query.text,
@@ -2588,7 +2591,38 @@ mod tests {
     }
 
     #[test]
-    fn events_that_cannot_be_told_apart_refuse_the_source_and_those_that_can_do_not() {
+    fn incomplete_origins_never_reach_export() {
+        let input = tempfile::tempdir().unwrap();
+        let path = input.path().join("events.evtx");
+        std::fs::write(&path, b"evtx").unwrap();
+        for group in [
+            group_of(None, Some("System"), &[7]),
+            group_of(Some("HOST-A"), None, &[7]),
+            group_of(Some(" "), Some("System"), &[7]),
+            group_of(Some("HOST-A"), Some(" "), &[7]),
+            group_of(None, None, &[7]),
+        ] {
+            let out = tempfile::tempdir().unwrap();
+            let mut file = file_source(&path, &[7]);
+            file.record_groups = vec![group.clone()];
+            let live = channel_with(
+                "ForwardedEvents",
+                vec![group_in("HOST-B", "Security", &[8]), group],
+            );
+            let plan = plan_for(&out, &[live, file]);
+            let backend = FakeBackend::default();
+            let result = run_plan(&plan, &backend);
+            assert!(backend.calls.borrow().is_empty());
+            assert_eq!(result.files.len(), 2);
+            assert!(result
+                .files
+                .iter()
+                .all(|f| f.status == EvtxSubsetFileStatus::Failed));
+        }
+    }
+
+    #[test]
+    fn incomplete_origins_are_refused_even_when_visible_ids_do_not_overlap() {
         let out = tempfile::tempdir().unwrap();
         let refused = |groups: Vec<EvtxSubsetRecordGroup>| {
             let plan = plan_subset_export(&folder_str(&out), &[channel_with("Forwarded", groups)])
@@ -2611,16 +2645,16 @@ mod tests {
             group_of(Some("HOST-A"), None, &[1]),
             group_in("HOST-A", "System", &[1]),
         ]));
-        assert!(!refused(vec![
+        assert!(refused(vec![
             group_in("HOST-A", "Security", &[1]),
             group_of(Some("HOST-A"), None, &[2, 3, 4]),
         ]));
-        // Groups that differ where both name a value are told apart by the query.
-        assert!(!refused(vec![
+        // Even distinct visible groups could match hidden events.
+        assert!(refused(vec![
             group_of(None, Some("System"), &[1]),
             group_of(None, Some("Security"), &[1]),
         ]));
-        assert!(!refused(vec![
+        assert!(refused(vec![
             group_of(Some("HOST-A"), None, &[1]),
             group_of(Some("HOST-B"), None, &[1]),
         ]));
@@ -2756,24 +2790,12 @@ mod tests {
         plan_subset_export(&folder_str(out), sources).unwrap()
     }
 
-    /// Events with no computer and no channel, as an anonymous file would hold them.
     fn found(ids: &[u64]) -> Result<Vec<ReadBackRecord>, String> {
-        Ok(ids
-            .iter()
-            .map(|&id| ReadBackRecord {
-                id,
-                origin: EventOrigin::default(),
-            })
-            .collect())
+        Ok(found_on("HOST", ids))
     }
 
     fn found_on(computer: &str, ids: &[u64]) -> Vec<ReadBackRecord> {
-        ids.iter()
-            .map(|&id| ReadBackRecord {
-                id,
-                origin: origin(Some(computer), None),
-            })
-            .collect()
+        found_in(computer, "System", ids)
     }
 
     fn found_in(computer: &str, channel: &str, ids: &[u64]) -> Vec<ReadBackRecord> {
@@ -3140,13 +3162,14 @@ mod tests {
             file.missing,
             Some(EvtxSubsetIdDifference {
                 count: 1,
-                sample: vec!["EventRecordID 2".into()]
+                sample: vec!["EventRecordID 2 on HOST in System".into()]
             })
         );
         assert_eq!(file.unrequested, none_missing());
         let warning = file.warnings.join(" | ");
         assert!(
-            warning.contains("1 requested event not in the file (EventRecordID 2)"),
+            warning
+                .contains("1 requested event not in the file (EventRecordID 2 on HOST in System)"),
             "{warning}"
         );
         assert!(warning.contains("wrapped or been cleared"), "{warning}");
@@ -3170,21 +3193,12 @@ mod tests {
         assert!(warning.contains("wrapped or been cleared"), "{warning}");
         assert!(
             warning.contains(
-                "no event from HOST-A matched, so the computer name in the query may differ from \
+                "no event from HOST-A in System matched, so the computer or channel name in the query may differ from \
                  the one stored in the events"
             ),
             "{warning}"
         );
         assert_eq!(named.missing.as_ref().unwrap().count, 3);
-
-        // Without a computer there is no such cause to name.
-        let unnamed = exported_file(&[channel("System", &[1, 2, 3])], found(&[]));
-        let warning = unnamed.warnings.join(" | ");
-        assert!(
-            warning.contains("the query matched none of the 3"),
-            "{warning}"
-        );
-        assert!(!warning.contains("computer"), "{warning}");
 
         // A file that holds some of them is short, which is a different account.
         let short = exported_file(
@@ -3217,14 +3231,14 @@ mod tests {
         let warning = file.warnings.join(" | ");
         assert!(
             warning.contains(
-                "2 requested events not in the file (EventRecordID 7 on HOST-B, \
-                 EventRecordID 8 on HOST-B)"
+                "2 requested events not in the file (EventRecordID 7 on HOST-B in System, \
+                 EventRecordID 8 on HOST-B in System)"
             ),
             "{warning}"
         );
         assert!(
             warning.contains(
-                "no event from HOST-B matched, so the computer name in the query may differ from \
+                "no event from HOST-B in System matched, so the computer or channel name in the query may differ from \
                  the one stored in the events"
             ),
             "{warning}"
@@ -3275,21 +3289,6 @@ mod tests {
             ),
             "{warning}"
         );
-        let channel_only = exported_file(
-            &[channel_with(
-                "ForwardedEvents",
-                vec![group_of(None, Some("Security"), &[1])],
-            )],
-            found(&[]),
-        );
-        let warning = channel_only.warnings.join(" | ");
-        assert!(
-            warning.contains(
-                "no event in Security matched, so the channel name in the query may differ"
-            ),
-            "{warning}"
-        );
-        assert!(!warning.contains("computer"), "{warning}");
         // The query also names the channel for events from the log itself.
         let own_log = exported_file(
             &[channel_with(
@@ -3344,7 +3343,7 @@ mod tests {
         let file = exported_file(&[channel("System", &[7])], found(&[]));
         let warning = file.warnings.join(" | ");
         assert!(
-            warning.contains("the query matched none of the 1 requested event (EventRecordID 7)"),
+            warning.contains("the query matched none of the 1 requested event (EventRecordID 7 on HOST in System)"),
             "{warning}"
         );
     }
@@ -3358,12 +3357,14 @@ mod tests {
             file.unrequested,
             Some(EvtxSubsetIdDifference {
                 count: 1,
-                sample: vec!["EventRecordID 99".into()]
+                sample: vec!["EventRecordID 99 on HOST in System".into()]
             })
         );
         let warning = file.warnings.join(" | ");
         assert!(
-            warning.contains("also holds 1 event that was not requested (EventRecordID 99)"),
+            warning.contains(
+                "also holds 1 event that was not requested (EventRecordID 99 on HOST in System)"
+            ),
             "{warning}"
         );
         assert!(warning.contains("not redacted"), "{warning}");
@@ -3378,11 +3379,11 @@ mod tests {
         assert_eq!(file.exported_records, Some(file.requested_records));
         assert_eq!(
             file.missing.as_ref().unwrap().sample,
-            vec!["EventRecordID 2".to_string()]
+            vec!["EventRecordID 2 on HOST in System".to_string()]
         );
         assert_eq!(
             file.unrequested.as_ref().unwrap().sample,
-            vec!["EventRecordID 3".to_string()]
+            vec!["EventRecordID 3 on HOST in System".to_string()]
         );
         assert_eq!(file.warnings.len(), 2, "{:?}", file.warnings);
     }
@@ -3408,11 +3409,11 @@ mod tests {
         assert_eq!(file.exported_records, Some(2));
         assert_eq!(
             file.missing.as_ref().unwrap().sample,
-            vec!["EventRecordID 100 on HOST-B".to_string()]
+            vec!["EventRecordID 100 on HOST-B in System".to_string()]
         );
         assert_eq!(
             file.unrequested.as_ref().unwrap().sample,
-            vec!["EventRecordID 100 on HOST-C".to_string()]
+            vec!["EventRecordID 100 on HOST-C in System".to_string()]
         );
     }
 
@@ -3475,18 +3476,16 @@ mod tests {
     }
 
     #[test]
-    fn a_named_origin_cannot_replace_a_missing_origin_during_read_back() {
-        let files = [
-            exported_file(&[channel("System", &[5])], Ok(found_on("ANY-HOST", &[5]))),
-            exported_file(
-                &[channel_with(
-                    "ForwardedEvents",
-                    vec![group_of(Some("A"), None, &[5])],
-                )],
-                Ok(found_in("A", "Security", &[5])),
-            ),
-        ];
-        for file in files {
+    fn a_missing_origin_cannot_replace_a_named_origin_during_read_back() {
+        for origin in [
+            origin(None, Some("System")),
+            origin(Some("HOST"), None),
+            EventOrigin::default(),
+        ] {
+            let file = exported_file(
+                &[channel("System", &[5])],
+                Ok(vec![ReadBackRecord { id: 5, origin }]),
+            );
             assert_eq!(file.missing.unwrap().count, 1);
             assert_eq!(file.unrequested.unwrap().count, 1);
         }
@@ -3508,7 +3507,7 @@ mod tests {
         let missing = file.missing.unwrap();
         assert_eq!(missing.count, 30);
         assert_eq!(missing.sample.len(), ID_SAMPLE_LIMIT);
-        assert_eq!(missing.sample[0], "EventRecordID 1");
+        assert_eq!(missing.sample[0], "EventRecordID 1 on HOST in System");
         let warning = file.warnings.join(" | ");
         assert!(
             warning.contains("30 requested events not in the file"),
@@ -3551,17 +3550,23 @@ mod tests {
 
     #[test]
     fn the_comparison_itself_orders_and_samples_deterministically() {
-        let groups = one(vec![range(1, 3)]);
+        let groups = [in_log("HOST", "System", vec![range(1, 3)])];
         let actual = found(&[9, 2, 7]).unwrap();
         let comparison = compare_read_back(&groups, &actual);
         assert_eq!(comparison.exported, 3);
         assert_eq!(
             comparison.missing.sample,
-            vec!["EventRecordID 1".to_string(), "EventRecordID 3".to_string()]
+            vec![
+                "EventRecordID 1 on HOST in System".to_string(),
+                "EventRecordID 3 on HOST in System".to_string()
+            ]
         );
         assert_eq!(
             comparison.unrequested.sample,
-            vec!["EventRecordID 7".to_string(), "EventRecordID 9".to_string()]
+            vec![
+                "EventRecordID 7 on HOST in System".to_string(),
+                "EventRecordID 9 on HOST in System".to_string()
+            ]
         );
     }
 

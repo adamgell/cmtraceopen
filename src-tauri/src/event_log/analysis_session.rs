@@ -1821,6 +1821,7 @@ mod tests {
             provider: "Ordinary.Application.Provider".to_string(),
             channel: "Application".to_string(),
             event_channel: None,
+            computer_missing: false,
             event_id: 100,
             level: EvtxLevel::Information,
             computer: "TESTHOST".to_string(),

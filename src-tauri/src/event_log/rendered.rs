@@ -85,6 +85,7 @@ pub fn record_from_parts(
     // this is Information in practice; it is written as 0 to keep the two paths textually identical
     // if that mapping ever gains a distinct "unspecified" variant.
     let level = EvtxLevel::from_level_value(system.level.unwrap_or(0));
+    let computer_missing = system.computer.is_none();
     let computer = system.computer.unwrap_or_else(|| UNKNOWN.to_string());
     let timestamp = system.time_created.unwrap_or_default();
     let timestamp_epoch = parse_timestamp_to_epoch_ms(&timestamp);
@@ -145,6 +146,7 @@ pub fn record_from_parts(
         // forwarded event names the channel it came from rather than the one holding it.
         channel: channel.to_string(),
         event_channel: system.channel,
+        computer_missing,
         event_id,
         level,
         computer,
@@ -310,6 +312,17 @@ mod tests {
         assert_eq!(record.channel, "ForwardedEvents");
         // The event's own channel is what tells two events of one machine apart.
         assert_eq!(record.event_channel.as_deref(), Some("Security"));
+    }
+
+    #[test]
+    fn literal_unknown_and_missing_computers_are_distinct_on_the_wire() {
+        for (computer, missing) in [("<Computer>Unknown</Computer>", false), ("", true)] {
+            let xml = FORWARDED.replace("<Computer>HOST-A</Computer>", computer);
+            let record = record_for(&xml, "ForwardedEvents");
+            assert_eq!(record.computer, "Unknown");
+            let json = serde_json::to_value(&record).unwrap();
+            assert_eq!(json["computerMissing"].as_bool().unwrap_or(false), missing);
+        }
     }
 
     #[test]

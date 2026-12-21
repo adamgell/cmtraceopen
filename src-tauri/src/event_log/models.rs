@@ -196,6 +196,9 @@ pub struct EvtxRecord {
     pub event_id: u32,
     pub level: EvtxLevel,
     pub computer: String,
+    /// True when the parser supplied the display placeholder for an absent System/Computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub computer_missing: bool,
     pub message: String,
     #[serde(default)]
     pub event_data: Vec<EvtxField>,

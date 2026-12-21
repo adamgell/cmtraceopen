@@ -447,6 +447,7 @@ const subsetRecord = (partial: Partial<EvtxRecord> = {}): EvtxRecord => ({
   eventData: [],
   rawXml: "<Event />",
   sourceLabel: "Live",
+  eventChannel: partial.channel ?? "System",
   ...partial,
 });
 
@@ -586,7 +587,7 @@ describe("EVTX subset menu entry", () => {
       };
     });
     render(<EvtxViewBar nowEpoch={0} />);
-    const live = document.querySelector<HTMLElement>("[data-evtx-export-announcement]")!;
+    const live = requireSelector("[data-evtx-export-announcement]");
     const heard: string[] = [];
     const observer = new MutationObserver(() => heard.push(live.textContent ?? ""));
     observer.observe(live, { childList: true, characterData: true, subtree: true });
