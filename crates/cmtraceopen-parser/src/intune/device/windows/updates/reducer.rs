@@ -506,15 +506,21 @@ fn sources_agree(expected: &UpdateSource, effective: &UpdateSource) -> bool {
 
 /// Complete a key only when all explicit matches agree. A missing field is
 /// not permission to pick the first of several GUIDs, KBs or revisions.
-fn agreed_key<'a>(key: &UpdateKey, candidates: impl Iterator<Item = &'a UpdateKey>) -> UpdateKey {
+fn agreed_key<'a>(
+    key: &UpdateKey,
+    candidates: impl Iterator<Item = &'a UpdateKey>,
+) -> Option<UpdateKey> {
+    if key.update_id.is_some() && key.kb_article.is_some() && key.revision.is_some() {
+        return Some(key.clone());
+    }
     let mut agreed = key.clone();
     for other in candidates.filter(|other| key.joins(other)) {
         if !agreed.joins(other) {
-            return key.clone();
+            return None;
         }
         agreed.absorb(other);
     }
-    agreed
+    Some(agreed)
 }
 
 fn client_identities(observations: &[UpdateObservation]) -> BTreeMap<UpdateKey, UpdateKey> {
@@ -524,12 +530,15 @@ fn client_identities(observations: &[UpdateObservation]) -> BTreeMap<UpdateKey, 
         .map(|reading| reading.key.clone())
         .collect();
     let paired = |key: &UpdateKey| key.update_id.is_some() && key.kb_article.is_some();
-    // A pair without a revision can borrow one only when both sides agree.
-    // Resolve these bridges first so both partial identities see the same revision.
+    // A revision on a partial reading cannot be given to both GUIDs sharing a KB.
+    let donors: Vec<_> = keys
+        .iter()
+        .filter(|key| key.revision.is_some() && agreed_key(key, keys.iter()).is_some())
+        .collect();
     let mut resolved = BTreeMap::new();
     for key in &keys {
         let identity = if paired(key) && key.revision.is_none() {
-            agreed_key(key, keys.iter())
+            agreed_key(key, donors.iter().copied()).unwrap_or_else(|| key.clone())
         } else {
             key.clone()
         };
@@ -540,7 +549,9 @@ fn client_identities(observations: &[UpdateObservation]) -> BTreeMap<UpdateKey, 
         if paired(key) {
             continue;
         }
-        let agreed = agreed_key(key, candidates.iter());
+        let Some(agreed) = agreed_key(key, candidates.iter()) else {
+            continue;
+        };
         // A pair still lacking a revision cannot bridge readings from two
         // different revisions. Keep their explicit identities intact.
         if paired(&agreed) && agreed.revision.is_some() && !candidates.contains(&agreed) {
@@ -557,24 +568,31 @@ fn build_update_chain(
 ) -> UpdateChain {
     let identities = client_identities(&observations);
     let clients: BTreeSet<_> = identities.values().cloned().collect();
-    // Neither a supplemental line nor a service report can create a client
-    // identity link. Cache the unique target once per distinct external key.
+    // A report for a third GUID must not attach through an unresolved KB
+    // merely because it conflicts with both of the known GUIDs.
+    let eligible: Vec<_> = clients
+        .iter()
+        .filter(|client| agreed_key(client, clients.iter()).is_some())
+        .collect();
     let mut targets = BTreeMap::new();
     let mut target = |key: &UpdateKey| {
         targets
             .entry(key.clone())
             .or_insert_with(|| {
-                let mut matches = clients.iter().filter(|client| client.joins(key));
+                let mut matches = eligible.iter().copied().filter(|client| client.joins(key));
                 let first = matches.next()?;
                 matches.next().is_none().then(|| first.clone())
             })
             .clone()
     };
     let mut reports: BTreeMap<UpdateKey, Vec<&UpdateServiceReport>> = BTreeMap::new();
+    let mut unmatched_reports = Vec::new();
     for report in &bundle.service_reports {
         if record_can_be_read(&report.context) {
             if let Some(key) = target(&report.key) {
                 reports.entry(key).or_default().push(report);
+            } else {
+                unmatched_reports.push(report.context.evidence_ref.clone());
             }
         }
     }
@@ -589,8 +607,13 @@ fn build_update_chain(
         }
         let key = if observation.is_update_client_evidence() {
             identities[&observation.key].clone()
+        } else if let Some(key) = target(&observation.key) {
+            key
+        } else if clients.contains(&observation.key) {
+            unkeyed.push(observation);
+            continue;
         } else {
-            target(&observation.key).unwrap_or_else(|| observation.key.clone())
+            observation.key.clone()
         };
         buckets.entry(key).or_default().push(observation);
     }
@@ -612,6 +635,7 @@ fn build_update_chain(
     let mut evidence: Vec<IntuneEvidenceRef> = transactions
         .iter()
         .flat_map(|transaction| transaction.evidence.iter().cloned())
+        .chain(unmatched_reports)
         .chain(
             unkeyed
                 .iter()
