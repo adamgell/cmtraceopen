@@ -8,14 +8,14 @@ import {
   Suspense,
   type ReactNode,
 } from "react";
-import { ProgressBar, Spinner, tokens } from "@fluentui/react-components";
+import { Button, ProgressBar, Spinner, tokens } from "@fluentui/react-components";
 import {
   closeEventLogAnalysisSession,
   queryEventLogAnalysisTimeline,
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
-import { useEvtxStore } from "./evtx-store";
+import { cancelActiveLoad, useEvtxStore } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import { getLogListMetrics } from "../../lib/log-accessibility";
@@ -43,19 +43,21 @@ import {
   type EvtxRailTabId,
   type EvtxViewId,
 } from "./evtx-layout-store";
-import { filesWindowAnchor } from "./evtx-comparison";
 import { selectVisibleRecords } from "./evtx-filter";
 import { scopeLogEntries } from "./unified-timeline";
 import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
+import { chartWindowLabel } from "./evtx-chart-data";
+import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
+import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import {
-  chartWindowLabel,
   countTextLogSources,
   loadedChannelCountFor,
-} from "./evtx-chart-data";
-import { orderChannelNames } from "./evtx-channel-order";
-import { useEvtxVisualTokens } from "./evtx-visual-tokens";
-import { useEvtxChartComparison } from "./useEvtxChartComparison";
+  readStateFor,
+  summarizeVisibleRecords,
+  useEvtxCorrelationStatusStore,
+  useEvtxVisibleSummaryStore,
+} from "./evtx-status-summary";
 import type {
   DiagnosisSummary,
   EvtxCoverageGap,
@@ -71,7 +73,7 @@ const EvtxChartsView = lazy(() => import("./EvtxChartsView"));
 
 const DEFAULT_DETAIL_HEIGHT = 300;
 const MIN_DETAIL_HEIGHT = 100;
-const MAX_DETAIL_RATIO = 0.7;
+const MAX_DETAIL_RATIO = 0.4;
 const DIAGNOSIS_DEBOUNCE_MS = 75;
 
 const NOT_IMPLEMENTED = "Not implemented in this phase";
@@ -179,6 +181,8 @@ export function EvtxViewHost({
 
 interface EventLogAnalysisSnapshot {
   revision: number;
+  /** The load generation this input was snapshotted under, not the one current when it resolves. */
+  generation: number;
   readyAt: number;
   records: EvtxRecord[];
   entries: LogEntry[];
@@ -223,9 +227,14 @@ export function EventLogWorkspace() {
   const timeWindow = useEvtxStore((s) => s.timeWindow);
   const isLoading = useEvtxStore((s) => s.isLoading);
   const loadError = useEvtxStore((s) => s.loadError);
+  const clearError = useEvtxStore((s) => s.deferredClearError);
   const logEntries = useLogStore((s) => s.entries);
   const activeLogSource = useLogStore((s) => s.activeSource);
   const logSourceOpenMode = useLogStore((s) => s.sourceOpenMode);
+  // A text-log load moves `activeSource` and `entries` in separate steps (a folder load moves the
+  // source before it parses), so scoping the entries mid-load can drop logs that are about to be
+  // replaced. No session is built from that state.
+  const logStoreLoading = useLogStore((s) => s.isLoading);
   const currentPlatform = useUiStore((s) => s.currentPlatform);
   const scopedLogEntries = useMemo(
     () =>
@@ -245,27 +254,8 @@ export function EventLogWorkspace() {
   const quickFilter = useEvtxStore((s) => s.quickFilter);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
-  // The instant every relative window is measured from. A live source is measured from the clock. A
-  // saved capture is a snapshot, so it is measured from its own end: "Last 24 h" is the last 24
-  // hours it holds, not the last 24 hours before this computer's clock, which would show nothing
-  // for an export that is a day old. Everything that applies a window (the grid, the timeline, the
-  // view bar, the "as of" label and the comparison) takes it from here.
-  const nowEpoch = useMemo(
-    () => (sourceMode === "files" ? filesWindowAnchor(records, Date.now()) : Date.now()),
-    [
-      sourceMode,
-      records,
-      selectedChannels,
-      filterLevels,
-      filterEventIds,
-      filterSearch,
-      quickFilter,
-      columnOrder,
-      timeZoneMode,
-      timeWindow,
-      isLoading,
-    ],
-  );
+  // Inspecting the current records does not move their time-window boundary.
+  const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
   const visibleRecords = useMemo(
     () =>
       isLoading
@@ -297,9 +287,67 @@ export function EventLogWorkspace() {
     ],
   );
   const analysisRecords = useStableRecordMembership(visibleRecords);
+
+  // The global status bar shows the grid's own counts (spec 8.14), so the workspace publishes a
+  // summary of `visibleRecords` above instead of the bar running a second pass. The summary is
+  // keyed by the store's load generation, which every new load, refresh, source change and reset
+  // bumps, so the bar never shows it against another source. Nothing is published while a query
+  // runs (`visibleRecords` is empty then) or when the read produced nothing (a refused or failed
+  // load): "0 events, 0 errors" would read as a clean result, and those counts are unknown. The
+  // summary is cleared on unmount.
+  const loadGeneration = useEvtxStore((s) => s.loadGeneration);
+  const loadedChannels = useEvtxStore((s) => s.loadedChannels);
+  const loadedChannelCount = useMemo(
+    () => loadedChannelCountFor({ sourceMode, loadedChannels, records }),
+    [sourceMode, loadedChannels, records],
+  );
+  const textLogSourceCount = useMemo(
+    () => countTextLogSources(scopedLogEntries, records),
+    [scopedLogEntries, records],
+  );
+  const readState = useMemo(
+    () => readStateFor({ sourceMode, loadedChannelCount: loadedChannels.size, records }),
+    [sourceMode, loadedChannels, records],
+  );
+  useEffect(() => {
+    useEvtxVisibleSummaryStore
+      .getState()
+      .publish(
+        isLoading || readState === "nothing"
+          ? null
+          : summarizeVisibleRecords(
+              visibleRecords,
+              {
+                records: records.length,
+                channels: loadedChannelCount,
+                textLogs: textLogSourceCount,
+                // Files whose records are all text logs read no event: the event counts are
+                // left out of the summary (unknown), and only the text-log count is kept.
+                eventsRead: readState === "events",
+              },
+              loadGeneration,
+            ),
+      );
+  }, [
+    isLoading,
+    readState,
+    visibleRecords,
+    records.length,
+    loadedChannelCount,
+    textLogSourceCount,
+    loadGeneration,
+  ]);
+  useEffect(
+    () => () => {
+      useEvtxVisibleSummaryStore.getState().publish(null);
+      useEvtxCorrelationStatusStore.getState().setAnalysis(null);
+    },
+    [],
+  );
   const channels = useEvtxStore((s) => s.channels);
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const coverageDetails = useEvtxStore((s) => s.coverageDetails);
+  const archiveMembers = useEvtxStore((s) => s.archiveMembers);
   const sourceManifest = useEvtxStore((s) => s.sourceManifest);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
@@ -355,19 +403,21 @@ export function EventLogWorkspace() {
   const effectiveDockHeight = Math.min(Math.max(dockHeight, MIN_DOCK_HEIGHT), dockMax);
 
   const [detailHeight, setDetailHeight] = useState(DEFAULT_DETAIL_HEIGHT);
+  const detailRef = useRef<HTMLDivElement>(null);
   const resizeRef = useRef<{ startY: number; startHeight: number } | null>(
     null,
   );
 
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
-      if (!resizeRef.current) return;
+      const table = detailRef.current?.parentElement;
+      if (!resizeRef.current || !table) return;
       const delta = resizeRef.current.startY - e.clientY;
       const newHeight = Math.max(
         MIN_DETAIL_HEIGHT,
         Math.min(
           resizeRef.current.startHeight + delta,
-          window.innerHeight * MAX_DETAIL_RATIO,
+          table.clientHeight * MAX_DETAIL_RATIO,
         ),
       );
       setDetailHeight(newHeight);
@@ -428,8 +478,12 @@ export function EventLogWorkspace() {
     setAnalysisStatus(null);
     setInitialTimelinePage(null);
     setTimelineError(null);
+    // Chain counts come from the analysis session just discarded. Phase 10 publishes the next
+    // ones through evtx-status-summary once it has built the chain model; until the new session
+    // is named below, the store holds none.
+    useEvtxCorrelationStatusStore.getState().setAnalysis(null);
 
-    if (isLoading) {
+    if (isLoading || logStoreLoading) {
       setTimelinePending(true);
       return;
     }
@@ -446,6 +500,7 @@ export function EventLogWorkspace() {
     setTimelinePending(true);
     pump.pending = {
       revision,
+      generation: useEvtxStore.getState().loadGeneration,
       readyAt: Date.now() + DIAGNOSIS_DEBOUNCE_MS,
       records: analysisRecords,
       entries: scopedLogEntries,
@@ -486,6 +541,11 @@ export function EventLogWorkspace() {
             return;
           }
           pump.publishedSessionId = result.status.sessionId;
+          useEvtxCorrelationStatusStore.getState().setAnalysis({
+            generation: snapshot.generation,
+            sessionId: result.status.sessionId,
+            revision: result.status.revision,
+          });
           setAnalysisStatus(result.status);
           setInitialTimelinePage(result.initialPage);
           setDiagnosis(result.diagnosis);
@@ -520,6 +580,7 @@ export function EventLogWorkspace() {
     diagnosisCoverageGaps,
     scopedLogEntries,
     isLoading,
+    logStoreLoading,
   ]);
 
   const loadTimelinePage = useCallback(
@@ -545,6 +606,7 @@ export function EventLogWorkspace() {
     (sourceMode !== null &&
       (records.length > 0 ||
         channels.length > 0 ||
+        archiveMembers.length > 0 ||
         coverageGaps.length > 0 ||
         diagnosisCoverageGaps.length > 0));
 
@@ -554,10 +616,10 @@ export function EventLogWorkspace() {
     <>
       <div
         style={{
-          height: "320px",
-          minHeight: "240px",
-          maxHeight: "50vh",
-          flexShrink: 0,
+          // Share the space left by the toolbar, notices and details with the record grid.
+          flex: "1 1 0",
+          minHeight: 0,
+          maxHeight: "320px",
           overflowY: "auto",
           overflowX: "hidden",
         }}
@@ -574,7 +636,7 @@ export function EventLogWorkspace() {
           pending={timelinePending}
         />
       </div>
-      <div style={{ flex: 1, overflow: "hidden" }}>
+      <div style={{ flex: "2 1 0", minHeight: 0, overflow: "hidden" }}>
         <EvtxTimeline nowEpoch={nowEpoch} />
       </div>
 
@@ -589,18 +651,21 @@ export function EventLogWorkspace() {
               flexShrink: 0,
             }}
             onMouseDown={(e) => {
+              if (!detailRef.current) return;
               e.preventDefault();
               resizeRef.current = {
                 startY: e.clientY,
-                startHeight: detailHeight,
+                startHeight: detailRef.current.getBoundingClientRect().height,
               };
               document.body.style.cursor = "row-resize";
               document.body.style.userSelect = "none";
             }}
           />
           <div
+            ref={detailRef}
             style={{
               height: `${detailHeight}px`,
+              maxHeight: `${MAX_DETAIL_RATIO * 100}%`,
               flexShrink: 0,
               overflow: "hidden",
             }}
@@ -615,55 +680,37 @@ export function EventLogWorkspace() {
   const visualTokens = useEvtxVisualTokens();
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const chartMetrics = useMemo(() => getLogListMetrics(logListFontSize), [logListFontSize]);
-  const chartChannelOrder = useMemo(
-    () => orderChannelNames(channels.map((c) => c.name)),
-    [channels],
-  );
-  const loadedChannels = useEvtxStore((s) => s.loadedChannels);
-  // Counted only while Charts is active, as `chartsViewChains` is, so a live tail does not rescan
-  // the records on every append in the other views.
-  const chartLoadedChannelCount = useMemo(
-    () =>
-      activeView === "charts"
-        ? loadedChannelCountFor({ sourceMode, loadedChannels, records })
-        : 0,
-    [activeView, sourceMode, loadedChannels, records],
-  );
-  const chartTextLogCount = useMemo(
-    () => (activeView === "charts" ? countTextLogSources(scopedLogEntries, records) : 0),
-    [activeView, scopedLogEntries, records],
-  );
+  const chartChannelOrder = useMemo(() => {
+    if (activeView !== "charts") return [];
+    const names = channels.map((channel) => channel.name);
+    const textLogs = textLogChannelNames(records, { channels: names, archiveMembers });
+    return orderChannelNames(names.filter((name) => !textLogs.has(name)));
+  }, [activeView, channels, records, archiveMembers]);
   const chartHideRules = useMemo(() => [quickFilter], [quickFilter]);
-  // The previous-period comparison (spec 8.16). It reads the grid's `nowEpoch`, so what it offers,
-  // the anchor it compares from and the clock it is checked against are the ones the tiles use.
-  const chartComparison = useEvtxChartComparison(activeView === "charts", nowEpoch);
-  // Phase 10c replaces this with the shared chain model. Until then the Charts chains KPI builds
-  // its own from the first timeline page and its bounded edge preview, only while Charts is
-  // active, so `edgeInputComplete` tells the tile when the count is a loaded subset.
-  const chartsViewChains = useMemo(
-    () =>
-      activeView === "charts" && initialTimelinePage
-        ? buildCorrelationChains({
-            items: initialTimelinePage.items,
-            timelineEdges: initialTimelinePage.edgesPreview,
-            totalTimelineEdges: initialTimelinePage.totalEdges,
-            findings: [],
-          })
-        : null,
-    [activeView, initialTimelinePage],
-  );
+  const chartsViewChains = useMemo(() => {
+    if (activeView !== "charts" || isLoading || logStoreLoading || timelinePending || timelineError !== null ||
+        analysisStatus === null || initialTimelinePage === null ||
+        initialTimelinePage.sessionId !== analysisStatus.sessionId ||
+        initialTimelinePage.revision !== analysisStatus.revision) return null;
+    return buildCorrelationChains({
+      items: initialTimelinePage.items,
+      timelineEdges: initialTimelinePage.edgesPreview,
+      totalTimelineEdges: initialTimelinePage.totalEdges,
+      findings: [],
+    });
+  }, [activeView, isLoading, logStoreLoading, timelinePending, timelineError, analysisStatus, initialTimelinePage]);
   const renderChartsView = () => (
     <EvtxChartsView
+      key={loadGeneration}
       records={visibleRecords}
       chains={chartsViewChains}
       hideRules={chartHideRules}
       channelOrder={chartChannelOrder}
       timeZoneMode={timeZoneMode}
-      loadedChannelCount={chartLoadedChannelCount}
-      textLogCount={chartTextLogCount}
+      loadedChannelCount={loadedChannelCount}
+      textLogCount={textLogSourceCount}
       loading={isLoading}
       windowLabel={chartWindowLabel(timeWindow)}
-      comparison={chartComparison}
       metrics={chartMetrics}
       visualTokens={visualTokens}
     />
@@ -681,17 +728,40 @@ export function EventLogWorkspace() {
     return <SourcePicker />;
   }
 
+  const loadErrorAlert = (loadError || clearError) && (
+    <div
+      role="alert"
+      style={{
+        color: tokens.colorPaletteRedForeground1,
+        padding: "4px 12px",
+      }}
+    >
+      {loadError}
+      {clearError && <div>{clearError.channel}: {clearError.message}</div>}
+    </div>
+  );
+
   if (isLoading && records.length === 0) {
     return (
-      <div
-        style={{
-          flex: 1,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-        }}
-      >
-        <Spinner label="Loading event logs..." />
+      <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
+        {loadErrorAlert}
+        <div
+          style={{
+            flex: 1,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: tokens.spacingVerticalS,
+          }}
+        >
+          <Spinner label="Loading event logs..." />
+          {sourceMode === "live" && channels.length > 0 && (
+            <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
+              Stop load
+            </Button>
+          )}
+        </div>
       </div>
     );
   }
@@ -705,17 +775,7 @@ export function EventLogWorkspace() {
         overflow: "hidden",
       }}
     >
-      {loadError && (
-        <div
-          role="alert"
-          style={{
-            color: tokens.colorPaletteRedForeground1,
-            padding: "4px 12px",
-          }}
-        >
-          {loadError}
-        </div>
-      )}
+      {loadErrorAlert}
       {diagnosisError && (
         <div
           role="alert"

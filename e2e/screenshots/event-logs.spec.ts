@@ -1,10 +1,6 @@
 /**
  * Event Logs screenshot captures (`npm run screenshots -- -g event-logs`).
  *
- * Kept apart from capture.spec.ts so the two files can change independently. The `outPath` and
- * `dismissSplash` helpers below are copies of the ones there; consolidate them once both files
- * settle.
- *
  * Data path
  * ---------
  * The workspace is driven the way the source picker opens several files: `openEventLogSources`
@@ -29,27 +25,15 @@
  *
  * These captures are the baseline of the CURRENT Event Logs UI.
  */
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { test, expect } from "../fixtures";
-import { assertNoHostPaths } from "../fixtures/host-path-guard";
+import { captureElementScreenshot, captureScreenshot, dismissSplash, expect, test } from "./helpers";
 import {
+  EVENT_LOG_FIXTURE_NOW_EPOCH_MS,
   buildParseResult,
   buildSourceManifest,
   buildSourceSelections,
   engineInputSha256,
   loadEngineReplies,
 } from "../fixtures/event-log-data";
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const OUT_DIR = path.resolve(HERE, "..", "..", "screenshots");
-const outPath = (name: string) => path.join(OUT_DIR, name);
-
-async function dismissSplash(
-  page: import("@playwright/test").Page,
-): Promise<void> {
-  await page.waitForSelector("#splash", { state: "detached", timeout: 15_000 });
-}
 
 // Timestamps render in local time; pin the zone and locale so the PNGs do not depend on the host.
 test.use({ timezoneId: "UTC", locale: "en-US" });
@@ -68,14 +52,9 @@ test.describe("event-logs screenshots", () => {
     }
     timelineGridName = `Event log timeline - ${parseResult.records.length} records`;
 
-    // Same guard as e2e/fixtures/index.ts: nothing here may talk to a running backend.
-    await page.route("http://127.0.0.1:1422/**", (route) =>
-      route.abort("connectionrefused"),
-    );
-
     await page.addInitScript(
       ({ parseResult, replies, selections, manifest }) => {
-        const overrides = window.__e2e_ipc_overrides__;
+        const overrides = (window.__e2e_ipc_overrides__ ??= {});
         const same = (a: unknown, b: unknown): boolean =>
           JSON.stringify(a) === JSON.stringify(b);
         const stale = (command: string, detail: string): Error =>
@@ -188,6 +167,17 @@ test.describe("event-logs screenshots", () => {
       },
     );
 
+    // The status bar's "Updated {time}" reads the page clock, which would put the capture time
+    // into the PNG. Pin it to the fixture's own instant; timers keep running. The zone is
+    // pinned above, so the printed time and zone label are the same on every host.
+    //
+    // Do not add a LIVE-stream capture to this block. A live query settles through the stream
+    // grace in evtx-store.ts (settlePendingStream and acknowledgeStreamedRecords), which compares
+    // a deadline with Date.now(). Under a fixed clock the time remaining never shrinks, the timer
+    // re-arms itself, and the load never leaves isLoading: the capture times out at 15 s with
+    // nothing pointing at this pin. These captures load files, which do not stream.
+    await page.clock.setFixedTime(EVENT_LOG_FIXTURE_NOW_EPOCH_MS);
+
     await page.goto("/");
     await dismissSplash(page);
 
@@ -201,8 +191,9 @@ test.describe("event-logs screenshots", () => {
     }, buildSourceSelections());
 
     // A guard failure above surfaces in the UI as the diagnosis-error alert. Report its text
-    // instead of letting the waits below time out blind.
-    const alert = page.getByRole("alert");
+    // instead of letting the waits below time out blind. The channel pane keeps an empty alert
+    // region mounted for the Add log source report, so only an alert with text is an error.
+    const alert = page.getByRole("alert").filter({ hasText: /\S/ });
     await expect(
       page.getByLabel("Operational diagnosis").or(alert).first(),
     ).toBeVisible({ timeout: 15_000 });
@@ -212,15 +203,17 @@ test.describe("event-logs screenshots", () => {
       );
     }
 
-    // The grid, the diagnosis card and a loaded unified-timeline row all depend on the full
-    // parse and analysis round trip, so together they mean the workspace has settled.
+    // Both the unified analysis timeline and the record grid are visible in these captures.
     await expect(page.getByRole("grid", { name: timelineGridName })).toBeVisible({
       timeout: 15_000,
     });
     await expect(page.getByLabel("Operational diagnosis")).toBeVisible({
       timeout: 15_000,
     });
-    await expect(page.getByText("Loading timeline row")).toHaveCount(0);
+    await expect(page.getByTitle("Windows event", { exact: true }).first()).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByText("Loading timeline row…", { exact: true })).toHaveCount(0);
 
     // Newest first, through the filter bar's own sort control, so the table opens on the Warning
     // rows instead of the early-morning run of Information rows. The first Error is row 39.
@@ -232,12 +225,27 @@ test.describe("event-logs screenshots", () => {
     ).toBeVisible();
   });
 
+  for (const [width, height] of [[1280, 720], [1366, 768]] as const) {
+    test(`record grid remains usable at ${width}×${height} with the source pill`, async ({ page }) => {
+      await page.setViewportSize({ width, height });
+      await expect(page.getByText("Files · 4 sources", { exact: true })).toBeVisible();
+      const grid = page.getByRole("grid", { name: timelineGridName });
+      const rows = grid.getByRole("row").filter({ has: page.getByRole("gridcell") });
+      const thirdRow = rows.nth(2);
+      await expect(thirdRow).toBeInViewport({ ratio: 1 });
+      await rows.first().click();
+      const details = page.getByRole("region", { name: "Event log details" });
+      await expect(details).toBeInViewport({ ratio: 1 });
+      await expect(details.getByText("Event 1098", { exact: true })).toBeVisible();
+      await expect(thirdRow).toBeInViewport({ ratio: 1 });
+    });
+  }
+
   test("event-logs table", async ({ page }) => {
     await expect(page.getByRole("region", { name: "Event log details" })).toHaveCount(0);
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-table.png"),
-      animations: "disabled",
+    const grid = page.getByRole("grid", { name: timelineGridName });
+    await captureScreenshot(page, "event-logs-table.png", {
+      ready: grid.getByRole("row").filter({ has: page.getByRole("gridcell") }).first(),
     });
   });
 
@@ -253,14 +261,25 @@ test.describe("event-logs screenshots", () => {
       .filter({ hasText: "Installation failed." })
       .first();
     await row.click();
-    await expect(
-      page.getByRole("region", { name: "Event log details" }),
-    ).toContainText("Installation failed.");
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-selected.png"),
-      animations: "disabled",
+    await captureScreenshot(page, "event-logs-selected.png", {
+      ready: page
+        .getByRole("region", { name: "Event log details" })
+        .filter({ hasText: "Installation failed." }),
     });
+  });
+
+  test("event-logs chart labels align with the cells at narrow width", async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.getByRole("tab", { name: "Charts" }).click();
+    const view = page.getByTestId("evtx-charts-view");
+    const heat = view.getByRole("figure", { name: /^Activity by hour/ });
+    await expect(heat.getByRole("table")).toBeVisible();
+    await expect.poll(() => view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    const cell = await heat.locator("[data-cell]").first().boundingBox();
+    const label = await heat.getByText("00", { exact: true }).boundingBox();
+    expect(cell).not.toBeNull();
+    expect(label).not.toBeNull();
+    expect(Math.abs(cell!.x - label!.x)).toBeLessThanOrEqual(1);
   });
 
   test("event-logs charts view", async ({ page }) => {
@@ -271,23 +290,8 @@ test.describe("event-logs screenshots", () => {
     // Chart data is throttled; wait for the settled KPI grid and all four figures.
     await expect(page.getByRole("figure")).toHaveCount(4);
     await expect(page.getByTestId("kpi-value-events")).not.toHaveText("0");
-    // Files open at All time, which has no previous period: Compare is offered, disabled, with the
-    // reason beside it and no delta anywhere on the tiles.
-    await expect(
-      page.getByRole("button", { name: "Compare with previous period" }),
-    ).toHaveAttribute("aria-disabled", "true");
-    await expect(page.getByTestId("comparison-disabled-reason")).toHaveText(
-      "All time has no previous period.",
-    );
-    await expect(page.getByText(/vs prior/)).toHaveCount(0);
-    await assertNoHostPaths(page);
-    // The page capture stays at the harness's 1440x900; the view element is captured on its own
-    // (it scrolls inside the shell) so all four figures can be reviewed.
-    await page.screenshot({
-      path: outPath("event-logs-charts.png"),
-      animations: "disabled",
-    });
     const view = page.getByTestId("evtx-charts-view");
+    await captureScreenshot(page, "event-logs-charts.png", { ready: view });
     // The element scrolls inside the shell; grow it to its content so one capture shows everything.
     await view.evaluate((el) => {
       el.style.overflow = "visible";
@@ -297,59 +301,6 @@ test.describe("event-logs screenshots", () => {
         parent.style.maxHeight = "none";
       }
     });
-    await view.screenshot({
-      path: outPath("event-logs-charts-view.png"),
-      animations: "disabled",
-    });
-  });
-  test("event-logs charts compare unavailable", async ({ page }) => {
-    await page.getByRole("tab", { name: "Charts" }).click();
-    await expect(page.getByRole("figure", { name: /^Events by channel/ })).toBeVisible({
-      timeout: 15_000,
-    });
-    // The filter bar offers the time window for live sources only, so a saved capture's window is
-    // set through the store, as the harness opens the sources. 30 d holds every record of the
-    // 24 hour dataset (a saved capture is measured from its own end), so the visible rows, and the
-    // analysis the replies were captured for, are unchanged.
-    await page.evaluate(async () => {
-      const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
-      useEvtxStore.getState().setTimeWindow("30d");
-    });
-    await expect(page.getByTestId("kpi-value-events")).not.toHaveText("0");
-
-    // The words are the comparison's own, rendered whole: ask it what it says for the loaded
-    // records, from the same instant the grid is measured from.
-    const expected = await page.evaluate(async () => {
-      const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
-      const { filesWindowAnchor, resolveFilesPrior } = await import(
-        "/src/workspaces/event-log/evtx-comparison.ts"
-      );
-      const state = useEvtxStore.getState();
-      const resolved = resolveFilesPrior(
-        state.records,
-        state.selectedChannels,
-        state.timeWindow,
-        filesWindowAnchor(state.records, Date.now()),
-      );
-      return resolved.status === "unavailable"
-        ? { reason: resolved.reason, detail: resolved.detail }
-        : null;
-    });
-    expect(expected?.reason).toBe("priorPeriodNotSpanned");
-    expect(expected?.detail.startsWith("The loaded files do not cover the previous period.")).toBe(
-      true,
-    );
-
-    const reason = page.getByTestId("comparison-disabled-reason");
-    await expect(reason).toHaveText(expected!.detail);
-    await expect(
-      page.getByRole("button", { name: "Compare with previous period" }),
-    ).toHaveAttribute("aria-disabled", "true");
-    await expect(page.getByText(/vs prior/)).toHaveCount(0);
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-charts-compare-unavailable.png"),
-      animations: "disabled",
-    });
+    await captureElementScreenshot(page, "event-logs-charts-view.png", view);
   });
 });

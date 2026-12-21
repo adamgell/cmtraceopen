@@ -25,14 +25,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   beginLiveComparison,
   cancelComparison,
-  compareLoadedFiles,
+  comparisonProjection,
   countCurrentPeriod,
   getComparisonState,
   isComparisonRequestId,
   useComparisonStore,
   type ComparisonOutcome,
 } from "./evtx-comparison";
-import { buildComparisonPresentation } from "./evtx-chart-comparison";
 import { DEFAULT_QUICK_FILTER, selectVisibleRecords } from "./evtx-filter";
 import type { EvtxChannelInfo, EvtxLevel, EvtxRecord } from "./types";
 
@@ -53,7 +52,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-const { comparePreviousPeriod, comparisonVisibility, useEvtxStore } = await import("./evtx-store");
+const { cancelActiveLoad, comparePreviousPeriod, useEvtxStore } = await import("./evtx-store");
 
 const ALL_LEVELS: EvtxLevel[] = ["Critical", "Error", "Warning", "Information", "Verbose"];
 const ANCHOR = Date.parse("2026-08-10T12:00:00.000Z");
@@ -63,7 +62,7 @@ const DAY = 24 * HOUR;
 const PRIOR_FROM = ANCHOR - 2 * DAY;
 const PRIOR_TO = ANCHOR - DAY - 1;
 const PRIOR_WINDOW_JSON =
-  '{"kind":"between","from":"2026-08-08T12:00:00.000Z","to":"2026-08-09T11:59:59.999Z"}';
+  '{"kind":"between","from":"2026-08-08T12:00:00.000Z","to":"2026-08-09T11:59:59.9999999Z"}';
 
 interface QueryArgs {
   channels: string[];
@@ -189,7 +188,8 @@ function priorEvent(channel: string, overrides: Partial<EvtxRecord> = {}): EvtxR
 }
 
 function deliver(channel: string, sequence: number, records: EvtxRecord[], requestId: string) {
-  listeners.get("evtx-record-batch")?.({ payload: { requestId, channel, sequence, records } });
+  const name = isComparisonRequestId(requestId) ? "evtx-comparison-record-batch" : "evtx-record-batch";
+  listeners.get(name)?.({ payload: { requestId, channel, sequence, records } });
 }
 
 function complete(channel: string, sequenceCount: number, totalRecords: number, requestId: string) {
@@ -282,7 +282,14 @@ async function resetStore(overrides: Record<string, unknown> = {}) {
     remoteMachine: null,
     timeWindow: "24h",
   });
-  await loadLive(LIVE_CHANNELS);
+  // Tests that use the real clock still need all fixture channels issued at one instant.
+  const frozen = vi.isFakeTimers();
+  if (!frozen) vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    await loadLive(LIVE_CHANNELS);
+  } finally {
+    if (!frozen) vi.useRealTimers();
+  }
   useEvtxStore.setState({
     records: [],
     channels: [liveInfo("System"), liveInfo("Application")],
@@ -349,6 +356,80 @@ describe("routing comparison batches", () => {
     quickFilter: DEFAULT_QUICK_FILTER,
   };
 
+  it("projects only valid visible insertion positions once alongside fixed and mapped fields", () => {
+    expect(comparisonProjection({
+      ...sharedVisibility,
+      quickFilter: { ...DEFAULT_QUICK_FILTER, query: "target", scope: "visibleColumns" },
+      visibleColumns: ["computer", "string:3", "mapped:RemoteHost", "string:3", "string:10", "string:0", "string:11"],
+    })).toStrictEqual({
+      fields: ["computer"],
+      mappedProperties: ["RemoteHost"],
+      insertionPositions: [3, 10],
+      allMapped: false,
+      eventData: false,
+    });
+  });
+
+  it("projects all insertion positions when visible columns are unspecified", () => {
+    expect(comparisonProjection({
+      ...sharedVisibility,
+      quickFilter: { ...DEFAULT_QUICK_FILTER, query: "target", scope: "visibleColumns" },
+    })).toMatchObject({
+      insertionPositions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+      allMapped: true,
+      eventData: false,
+    });
+  });
+
+  it("omits insertion positions for blank and event ID quick filters", () => {
+    for (const quickFilter of [
+      { ...DEFAULT_QUICK_FILTER, query: "  " },
+      { ...DEFAULT_QUICK_FILTER, query: "42", mode: "eventIds" as const },
+    ]) {
+      expect(comparisonProjection({ ...sharedVisibility, quickFilter, visibleColumns: ["string:3"] }))
+        .toStrictEqual({ fields: [], mappedProperties: [], allMapped: false, eventData: false });
+    }
+  });
+
+  it("rejects a remote comparison batch from before a webview reload", async () => {
+    const originalListeners = new Map(listeners);
+    const input = {
+      window: "24h" as const,
+      anchorEpoch: ANCHOR,
+      channels: ["System"],
+      visibility: sharedVisibility,
+      notes: [],
+      currentPeriodGaps: [],
+      currentPeriodHoleChannels: [],
+      cancelQuery: vi.fn(),
+    };
+    vi.resetModules();
+    const previous = await import("./evtx-comparison");
+    const remote = previous.beginLiveComparison({ ...input, remote: true });
+    vi.resetModules();
+    const current = await import("./evtx-comparison");
+    try {
+      await import("./evtx-store");
+      const local = current.beginLiveComparison({ ...input, remote: false });
+      if (!remote || !local) throw new Error("expected both comparisons to start");
+      expect.soft(local.requestId).not.toBe(remote.requestId);
+      deliver("System", 0, [priorEvent("System", { computer: "REMOTE" })], remote.requestId);
+      deliver("System", 0, [priorEvent("System", { level: "Information" })], local.requestId);
+      complete("System", 1, 1, local.requestId);
+      local.replied("System", reply(1));
+      const state = current.getComparisonState();
+      if (state.phase !== "settled" || state.outcome.status !== "complete") {
+        throw new Error("expected a complete local comparison");
+      }
+      expect(state.outcome.result.counts.levels).toMatchObject({ Error: 0, Information: 1 });
+    } finally {
+      previous.cancelComparison();
+      current.cancelComparison();
+      listeners.clear();
+      for (const [name, handler] of originalListeners) listeners.set(name, handler);
+    }
+  });
+
   /** A load reading System, and a comparison reading the same channel at the same time. */
   async function loadAndCompareSystem() {
     await resetStore({ selectedChannels: new Set(["System"]), loadedChannels: new Set<string>() });
@@ -361,7 +442,6 @@ describe("routing comparison batches", () => {
       anchorEpoch: ANCHOR,
       remote: false,
       notes: [],
-      hasTailForComparedChannels: false,
       currentPeriodGaps: [],
       currentPeriodHoleChannels: [],
       channels: ["System"],
@@ -484,6 +564,12 @@ describe("comparing a live source with its previous period", () => {
     expect(isComparisonRequestId(sent[0].args.requestId)).toBe(true);
     for (const query of sent) {
       expect(query.args.maxEvents).toBeNull();
+      expect(query.args).toHaveProperty("comparisonProjection", {
+        fields: [],
+        mappedProperties: [],
+        allMapped: false,
+        eventData: false,
+      });
       // The exact wire shape Rust's TimeWindow::Between reads, both bounds present and inclusive.
       expect(JSON.stringify(query.args.filter.time)).toBe(PRIOR_WINDOW_JSON);
     }
@@ -493,9 +579,84 @@ describe("comparing a live source with its previous period", () => {
     await resetStore({ loadedChannels: new Set<string>() });
     void useEvtxStore.getState().queryChannels(["System"]);
     await vi.waitFor(() => expect(queries).toHaveLength(1));
+    expect(queries[0].args).not.toHaveProperty("comparisonProjection");
     expect(JSON.stringify(queries[0].args.filter.time)).toBe(
       '{"kind":"last","milliseconds":86400000}'
     );
+  });
+
+  it("projects only the visible quick-filter fields and reads their separate batches", async () => {
+    await resetStore({
+      selectedChannels: new Set(["System"]),
+      quickFilter: { ...DEFAULT_QUICK_FILTER, query: "lab target", scope: "visibleColumns" },
+      columnConfig: { order: ["computer", "mapped:RemoteHost"], widths: {} },
+    });
+    const before = useEvtxStore.getState().records;
+    const run = startComparison();
+    await vi.waitFor(() => expect(comparisonQueries()).toHaveLength(1));
+    const query = comparisonQueries()[0];
+    const { requestId } = query.args;
+    expect(query.args).toHaveProperty("comparisonProjection", {
+      fields: ["computer"],
+      mappedProperties: ["RemoteHost"],
+      allMapped: false,
+      eventData: false,
+    });
+
+    const onBatch = listeners.get("evtx-comparison-record-batch");
+    if (!onBatch) throw new Error("Expected the comparison batch listener");
+    const core = {
+      timestampEpoch: PRIOR_FROM,
+      level: "Error",
+      eventId: 42,
+      provider: "Test Provider",
+      channel: "System",
+      computer: "fixture-computer",
+    };
+    onBatch({
+      payload: {
+        requestId,
+        channel: "System",
+        sequence: 0,
+        records: [
+          { ...core, mapped: [{ property: "RemoteHost", text: "lab target", complete: true }] },
+          { ...core, mapped: [{ property: "RemoteHost", text: "lab target", complete: false }] },
+        ],
+      },
+    });
+    complete("System", 1, 2, requestId);
+    query.resolve(reply(2));
+    await run;
+    expect(settled()).toMatchObject({ status: "complete", result: { counts: { total: 1 } } });
+    expect(useEvtxStore.getState().records).toBe(before);
+  });
+
+  it("requests the description for a message search", async () => {
+    await resetStore({ filterSearch: "timeout" });
+    void startComparison();
+    await vi.waitFor(() => expect(comparisonQueries()).toHaveLength(2));
+    expect(comparisonQueries()[0].args).toHaveProperty("comparisonProjection", {
+      fields: ["message"],
+      mappedProperties: [],
+      allMapped: false,
+      eventData: false,
+    });
+
+  });
+
+  it("requests event values for all-column quick search", async () => {
+    await resetStore({
+      quickFilter: { ...DEFAULT_QUICK_FILTER, query: "timeout", scope: "allColumns" },
+    });
+    void startComparison();
+    await vi.waitFor(() => expect(comparisonQueries()).toHaveLength(2));
+    expect(comparisonQueries()[0].args).toHaveProperty("comparisonProjection", {
+      fields: expect.arrayContaining(["timestamp", "recordId", "computer", "message"]),
+      mappedProperties: [],
+      insertionPositions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+      allMapped: true,
+      eventData: true,
+    });
   });
 
   it("completes from the streamed batches and publishes once, with no store updates and no retained records", async () => {
@@ -740,6 +901,44 @@ async function stoppedLoadOfSecurity(): Promise<void> {
 }
 
 describe("when the current period is not fully loaded", () => {
+  const edits: Array<[string, () => void]> = [
+    ["event IDs", () => useEvtxStore.getState().setFilterEventIds("1001")],
+    ["levels", () => useEvtxStore.getState().setFilterLevels(new Set<EvtxLevel>(["Warning"]))],
+    ["time window", () => useEvtxStore.getState().setTimeWindow("7d")],
+  ];
+
+  it.each(edits)("refuses a stale System read after Stop retires a queued change to %s", async (_name, edit) => {
+    useEvtxStore.setState({
+      channels: LIVE_CHANNELS.map(liveInfo),
+      selectedChannels: new Set(["System", "Security"]),
+      loadedChannels: new Set<string>(),
+      filterEventIds: "1000",
+      filterLevels: new Set<EvtxLevel>(["Error"]),
+    });
+    await loadLive(["System"]);
+    const load = useEvtxStore.getState().loadSelectedChannels();
+    await untilQueries(1);
+    const security = queries[0];
+    expect(security.args.channels).toEqual(["Security"]);
+    edit();
+    await cancelActiveLoad();
+    const rows = Array.from({ length: 3 }, () => record("Security", { eventId: 1000, level: "Error" }));
+    security.resolve(streamedReply(security.args, rows, [STOPPED_GAP]));
+    await load;
+    useEvtxStore.getState().toggleChannel("Security");
+    expect(useEvtxStore.getState().loadedChannels).toEqual(new Set(["System"]));
+    expect(useEvtxStore.getState().isLoading).toBe(false);
+
+    const run = startComparison();
+    await nextTick();
+    expect(comparisonQueries()).toHaveLength(0);
+    expect(getComparisonState()).toMatchObject({
+      phase: "settled",
+      outcome: { status: "unavailable", detail: expect.stringContaining("System") },
+    });
+    await run;
+  });
+
   it("is unavailable for a channel a stopped load left partly on screen, and names Load", async () => {
     await resetStore({
       channels: [liveInfo("Security")],
@@ -759,12 +958,44 @@ describe("when the current period is not fully loaded", () => {
     expect(queryCommandCalls()).toBe(0);
   });
 
-  it("is unavailable for a channel the automatic load cut off, and says to deselect it while others remain", async () => {
+  it("does not infer an automatic cap from the wording of an unrelated read limit", async () => {
+    const reason = "newest 2000 events shown (the channel may hold more)";
+    await resetStore({ coverageDetails: [{ source: "System", kind: "limitReached", reason }] });
+    const run = startComparison();
+    await nextTick();
+    expect(getComparisonState().phase).toBe("running");
+    await settleComparisonQueries(2);
+    await run;
+    expect(settled()).toMatchObject({
+      status: "partial",
+      result: { channelsWithGaps: ["System"], gaps: [`Current period: System: ${reason}`] },
+    });
+  });
+
+  it("requires a fresh read after a zero-limit invalid filter without claiming the automatic cap", async () => {
+    await resetStore({ selectedChannels: new Set(["System"]), filterEventIds: "not-an-id" });
+    await loadLive(["System"]);
+    expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({ maxEvents: 0 }));
+    useEvtxStore.setState({ filterEventIds: "" });
+    await comparePreviousPeriod(ANCHOR);
+    expect(settled()).toMatchObject({
+      status: "unavailable",
+      reason: "currentPeriodIncomplete",
+      detail: expect.stringContaining("Refresh System") as string,
+    });
+  });
+
+  it("names the automatic cap and suggests deselection even when the gap is localized", async () => {
     await autoLoad({ Security: AUTO_LOAD_MAX_EVENTS, System: 5 });
     expect([...useEvtxStore.getState().loadedChannels].sort()).toEqual(["Security", "System"]);
-    expect(
-      useEvtxStore.getState().coverageGaps.some((gap) => gap.includes("may hold more"))
-    ).toBe(true);
+    const details = useEvtxStore.getState().coverageDetails;
+    expect(details).toContainEqual(expect.objectContaining({ source: "Security", kind: "limitReached" }));
+    useEvtxStore.setState({
+      coverageDetails: details.map((gap) => gap.kind === "limitReached"
+        ? { ...gap, reason: "Limite de lecture atteinte" }
+        : gap),
+      coverageGaps: ["Security: Limite de lecture atteinte"],
+    });
 
     await comparePreviousPeriod(ANCHOR);
 
@@ -1085,17 +1316,15 @@ describe("what fixes the anchor of a live comparison", () => {
     ]);
   });
 
-  it("lets a later channel's start pass unremarked below one percent of the window", async () => {
+  it("marks a definite five-minute gap even within one percent of the window", async () => {
     await loadFiveThroughThePool(5 * 60 * 1000);
-
     await compareAll(5);
-
     const outcome = settled();
-    expect(outcome.status).toBe("complete");
-    if (outcome.status === "complete") {
-      expect(outcome.result.gaps).toEqual([]);
-      expect(outcome.result.prior.anchorEpoch).toBe(ANCHOR);
-    }
+    expect(outcome.status).toBe("partial");
+    if (outcome.status !== "partial") return;
+    expect(outcome.result.channelsWithGaps).toContain("Operational");
+    expect(outcome.result.gaps.join(" ")).toContain("the first 5 min");
+    expect(outcome.result.prior.anchorEpoch).toBe(ANCHOR);
   });
 
   /** One channel's load, `readMs` long on the frozen clock: issued at `at`, replied `readMs` later. */
@@ -1127,6 +1356,34 @@ describe("what fixes the anchor of a live comparison", () => {
     ]);
     // The band cannot be ruled out, so a zero for the channel cannot be trusted either.
     expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+  });
+
+  it("keeps a possible start gap when the wall clock steps back after evaluation", async () => {
+    let elapsed = 0;
+    const monotonic = vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+    try {
+      vi.setSystemTime(ANCHOR);
+      invoke.mockImplementation(async (name: string, rawArgs: unknown) => {
+        if (name !== "evtx_query_channels") return undefined;
+        elapsed = 30 * 60 * 1000;
+        vi.setSystemTime(ANCHOR + elapsed);
+        const result = streamedReply(rawArgs as QueryArgs, []);
+        vi.setSystemTime(ANCHOR + 5 * 60 * 1000);
+        return result;
+      });
+      await withClockRunning(useEvtxStore.getState().queryChannels(["System"]));
+    } finally {
+      monotonic.mockRestore();
+      installBridge();
+    }
+    useEvtxStore.setState({ selectedChannels: new Set(["System"]) });
+    await compareAll(1);
+    const outcome = settled();
+    expect(outcome.status).toBe("partial");
+    if (outcome.status !== "partial") return;
+    expect(outcome.result.prior.anchorEpoch).toBe(ANCHOR);
+    expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+    expect(outcome.result.gaps[0]).toContain("System may be missing up to 30 min");
   });
 
   it("bounds the evaluation of a refreshed channel the same way", async () => {
@@ -1186,20 +1443,16 @@ describe("what fixes the anchor of a live comparison", () => {
     if (outcome.status === "complete") expect(outcome.result.gaps).toEqual([]);
   });
 
-  it("bounds a later channel from both sides: possible when only the reply is past the tolerance, certain when the issue is", async () => {
-    // One percent of 24 h is 14.4 minutes. System anchors; Application is issued 10 minutes later
-    // and replies at 30, so its missing start is between 10 and 30 minutes.
+  it("reports the known missing start for a later channel even on a slow read", async () => {
     await loadWithReadOf("System", ANCHOR, 0);
     await loadWithReadOf("Application", ANCHOR + 10 * 60 * 1000, 20 * 60 * 1000);
     vi.setSystemTime(ANCHOR);
     await compareAll(2);
 
-    const possible = settled();
-    expect(possible.status).toBe("partial");
-    if (possible.status === "partial") {
-      expect(possible.result.gaps).toEqual([
-        "Current period: Application may be missing up to 30 min at the start of its current period: the service evaluated its window at some point during a read that took 20 min.",
-      ]);
+    const later = settled();
+    expect(later.status).toBe("partial");
+    if (later.status === "partial") {
+      expect(later.result.gaps[0]).toContain("the first 10 min of its current period is not covered");
     }
 
     // Issued 20 minutes after the anchor: at least that much is missing, whatever the reply.
@@ -1216,14 +1469,13 @@ describe("what fixes the anchor of a live comparison", () => {
     }
   });
 
-  it("does not stamp a channel that a superseded load's pool reads after the current load has", async () => {
-    // Load A has five channels for a pool of four, so its fifth waits. Load B supersedes A and
-    // reads that fifth channel. When A's pool frees, A invokes the channel again, later than B did.
-    // Only a merged result may stamp, and A's is never merged: the stamp is B's.
+  it("keeps the current read stamp when a superseded load frees a worker", async () => {
+    // Load B reads the channel still queued behind load A's first four workers.
+    // Once superseded, A must neither issue its queued read nor change B's stamp.
     const names = ["System", "Application", "Security", "Setup", "Operational"];
     useEvtxStore.setState({ channels: names.map(liveInfo), loadedChannels: new Set<string>() });
     const loadedByB = ANCHOR + HOUR;
-    const invokedByA = ANCHOR + 3 * HOUR;
+    const freedAt = ANCHOR + 3 * HOUR;
     vi.setSystemTime(ANCHOR);
     const loadA = useEvtxStore.getState().queryChannels(names);
     await untilQueries(4);
@@ -1235,12 +1487,10 @@ describe("what fixes the anchor of a live comparison", () => {
     await withClockRunning(loadB);
     expect(useEvtxStore.getState().loadedChannels.has("Operational")).toBe(true);
 
-    // A's first reply frees a slot, and its fifth channel is invoked, long after B read it.
-    vi.setSystemTime(invokedByA);
-    queries[0].resolve(reply(0));
-    await untilQueries(6);
-    for (const query of queries) if (query !== queries[4]) query.resolve(reply(0));
+    vi.setSystemTime(freedAt);
+    for (const query of queries.slice(0, 4)) query.resolve(reply(0));
     await withClockRunning(loadA);
+    expect(queries).toHaveLength(5);
     installBridge();
     vi.setSystemTime(ANCHOR);
     useEvtxStore.setState({ selectedChannels: new Set(["Operational"]) });
@@ -1277,9 +1527,9 @@ describe("what fixes the anchor of a live comparison", () => {
     if (outcome.status !== "partial") return;
     const missing = outcome.result.gaps.filter((gap) => gap.includes("after the comparison anchor"));
     const summaries = outcome.result.gaps.filter((gap) => /^and \d+ more not shown\.$/.test(gap));
-    // Thirty-two channels began late enough to be certain; five are named and the rest counted.
+    // Only the first four of forty reads started at the anchor. Name five of the 36 gaps.
     expect(missing).toHaveLength(5);
-    expect(summaries).toEqual(["and 27 more not shown."]);
+    expect(summaries).toEqual(["and 31 more not shown."]);
     expect(outcome.result.gaps.length).toBeLessThanOrEqual(12);
     // Every one of those channels is still withheld from a zero, however few lines say so.
     expect(outcome.result.channelsWithGaps.length).toBeGreaterThanOrEqual(36);
@@ -1347,6 +1597,45 @@ describe("comparing loaded files with their previous period", () => {
     expect(useEvtxStore.getState().records).toBe(records);
   });
 
+  it.each([false, true])(
+    "clears a settled files comparison when text rows are removed (mixed: %s)",
+    async (mixed) => {
+      const text = "setup.log";
+      const lines = [PRIOR_FROM, ANCHOR].map((timestampEpoch) =>
+        fileRecord({
+          timestampEpoch,
+          sourceLabel: text,
+          channel: text,
+          originKind: "log",
+          eventId: 0,
+          level: "Error",
+        })
+      );
+      const events = mixed
+        ? [fileRecord({ timestampEpoch: PRIOR_FROM }), fileRecord({ timestampEpoch: ANCHOR })]
+        : [];
+      await resetStore({
+        sourceMode: "files",
+        records: [...lines, ...events],
+        loadedChannels: new Set<string>(),
+        selectedChannels: new Set(mixed ? [text, "System"] : [text]),
+      });
+      await comparePreviousPeriod(ANCHOR);
+      const outcome = settled();
+      expect(outcome.status).toBe("complete");
+      if (outcome.status !== "complete") return;
+      expect(outcome.result.counts.total).toBe(mixed ? 2 : 1);
+      expect(outcome.result.counts.levels.Error).toBe(1);
+      expect(outcome.result.comparedChannels).toEqual(mixed ? ["System"] : []);
+      expect([...outcome.result.counts.channels]).toEqual(mixed ? [["System", 1]] : []);
+
+      answerClear();
+      await useEvtxStore.getState().clearChannel(text, true);
+      expect(useEvtxStore.getState().records).toEqual(events);
+      expect(getComparisonState()).toEqual({ phase: "idle" });
+    }
+  );
+
   it("stays on show through updates that touch nothing it compared", async () => {
     // Files mode never fills loadedChannels, so a rule written as "a compared channel is not loaded"
     // would hold for every update and cancel a settled files comparison on a row click.
@@ -1393,12 +1682,52 @@ describe("comparing loaded files with their previous period", () => {
     expect(outcome.status).toBe("partial");
     if (outcome.status === "partial") {
       expect(outcome.result.gaps).toEqual([
-        "System.evtx chunk 12: chunk 12 could not be parsed",
         "C:/logs/Security.evtx: access denied",
+        "System.evtx chunk 12: chunk 12 could not be parsed",
       ]);
     }
     expect(invoke).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    "keeps the parser's Security access denial in a files comparison (Clear Application: %s)",
+    async (clearApplication) => {
+      const system = [fileRecord({ timestampEpoch: PRIOR_FROM }), fileRecord({ timestampEpoch: ANCHOR })];
+      const records = [...system];
+      const channels = [
+        { name: "System", eventCount: 2, sourceType: { file: { path: "System.evtx" } } },
+      ];
+      if (clearApplication) {
+        records.push(record("Application", { sourceLabel: "Application.evtx" }));
+        channels.push({ name: "Application", eventCount: 1, sourceType: { file: { path: "Application.evtx" } } });
+      }
+      const path = "C:/logs/Security.evtx";
+      invoke.mockResolvedValueOnce(reply(records.length, {
+        records,
+        channels,
+        coverage: [{ kind: "accessDenied", path, reason: "access denied" }],
+      }));
+      await useEvtxStore.getState().parseFiles([...channels.map((c) => c.sourceType.file.path), path]);
+      expect(useEvtxStore.getState().loadError).toBeNull();
+      useEvtxStore.setState({ timeWindow: "24h" });
+      if (clearApplication) {
+        answerClear();
+        const result = await useEvtxStore.getState().clearChannel("Application", true);
+        expect(result.status).toBe("cleared");
+        expect(useEvtxStore.getState().records).toEqual(system);
+      }
+
+      await comparePreviousPeriod(ANCHOR);
+      expect(settled()).toMatchObject({
+        status: "partial",
+        result: {
+          comparedChannels: ["System"],
+          counts: { total: 1 },
+          gaps: ["C:/logs/Security.evtx: access denied"],
+        },
+      });
+    }
+  );
 
   it("is partial, stating the span, for an export captured before the anchor", async () => {
     await resetStore({
@@ -1438,69 +1767,58 @@ describe("comparing loaded files with their previous period", () => {
   });
 });
 
-describe("the visibility a comparison counts under", () => {
-  it("is read from the view's own criteria, each from its own key", async () => {
-    await resetStore({
-      selectedChannels: new Set(["System"]),
-      filterLevels: new Set<EvtxLevel>(["Error"]),
-      filterEventIds: "1-10",
-      filterSearch: "needle",
-      quickFilter: { ...DEFAULT_QUICK_FILTER, query: "x", action: "hide" },
-      timeZoneMode: "utc",
-    });
-    const state = useEvtxStore.getState();
-
-    const visibility = comparisonVisibility(state);
-
-    expect(visibility).toEqual({
-      selectedChannels: state.selectedChannels,
-      filterLevels: state.filterLevels,
-      filterEventIds: "1-10",
-      filterSearch: "needle",
-      quickFilter: state.quickFilter,
-      visibleColumns: state.columnConfig.order,
-      timeZoneMode: "utc",
-    });
-    // The Sets are the store's own, so a consumer counts what the grid counts and not a copy that
-    // could drift from it.
-    expect(visibility.selectedChannels).toBe(state.selectedChannels);
-    expect(visibility.filterLevels).toBe(state.filterLevels);
-  });
-
-  it("is what a comparison counts under, so a consumer of the result recounts the same rows", async () => {
-    const records = [
-      record("System", { sourceLabel: "System.evtx", timestampEpoch: PRIOR_FROM, level: "Error" }),
-      record("System", { sourceLabel: "System.evtx", timestampEpoch: PRIOR_FROM + HOUR, level: "Warning" }),
-      record("System", { sourceLabel: "System.evtx", timestampEpoch: PRIOR_TO, level: "Error" }),
-      record("System", { sourceLabel: "System.evtx", timestampEpoch: ANCHOR, level: "Error" }),
-    ];
-    await resetStore({
-      sourceMode: "files",
-      records,
-      loadedChannels: new Set<string>(),
-      selectedChannels: new Set(["System"]),
-      filterLevels: new Set<EvtxLevel>(["Error"]),
-    });
-
-    await comparePreviousPeriod(ANCHOR);
-
-    const state = useEvtxStore.getState();
-    const direct = compareLoadedFiles({
-      records: state.records,
-      window: state.timeWindow,
-      anchorEpoch: ANCHOR,
-      visibility: comparisonVisibility(state),
-      coverageDetails: state.coverageDetails,
-      sourceCoverage: state.sourceManifest?.coverage ?? [],
-    });
-    expect(settled()).toEqual(direct);
-    const outcome = settled();
-    expect(outcome.status).not.toBe("unavailable");
-    if (outcome.status !== "unavailable") expect(outcome.result.counts.total).toBe(2);
-  });
-});
-
 describe("a comparison is invalidated by what it compared", () => {
+  it("skips native scans when invalidated during cancellation registration", async () => {
+    let acknowledgeRegistration!: () => void;
+    const acknowledgement = new Promise<void>((resolve) => {
+      acknowledgeRegistration = resolve;
+    });
+    const bridge = invoke.getMockImplementation();
+    if (!bridge) throw new Error("Expected the Tauri mock bridge before cancellation registration");
+    invoke.mockImplementation((name, args) =>
+      name === "evtx_register_channel_query" ? acknowledgement : bridge(name, args)
+    );
+
+    const run = startComparison();
+    const current = getComparisonState();
+    if (current.phase !== "running") throw new Error("Expected an active comparison");
+    const { requestId } = current;
+    expect(invoke).toHaveBeenCalledWith("evtx_register_channel_query", { requestId });
+    expect(comparisonQueries()).toHaveLength(0);
+
+    cancelComparison();
+    await expectReturned(run);
+    expect(invoke).not.toHaveBeenCalledWith("evtx_release_channel_query", { requestId });
+    acknowledgeRegistration();
+
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("evtx_release_channel_query", { requestId })
+    );
+    expect(comparisonQueries()).toHaveLength(0);
+    expect(cancelCalls()).not.toContain(requestId);
+    expect(getComparisonState()).toEqual({ phase: "idle" });
+  });
+
+  it("keeps the native registration through the last cancelled worker reply", async () => {
+    const run = startComparison();
+    await vi.waitFor(() => expect(comparisonQueries()).toHaveLength(2));
+    const [first, last] = comparisonQueries();
+    const { requestId } = first.args;
+
+    cancelComparison();
+    await expectReturned(run);
+    expect(cancelCalls()).toContain(requestId);
+    first.resolve(reply(0));
+    await nextTick();
+    expect(invoke).not.toHaveBeenCalledWith("evtx_release_channel_query", { requestId });
+
+    last.reject(new Error("query stopped"));
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("evtx_release_channel_query", { requestId })
+    );
+    expect(getComparisonState()).toEqual({ phase: "idle" });
+  });
+
   const changes: Array<[string, () => void | Promise<void>]> = [
     ["the source mode", () => useEvtxStore.setState({ sourceMode: "files" })],
     ["the source paths", () => useEvtxStore.setState({ sourcePaths: ["other.evtx"] })],
@@ -1516,7 +1834,7 @@ describe("a comparison is invalidated by what it compared", () => {
       "the quick filter",
       () => useEvtxStore.getState().setQuickFilter({ ...DEFAULT_QUICK_FILTER, query: "x" }),
     ],
-    ["a new load superseding the current one", () => void useEvtxStore.getState().supersedePendingLoad()],
+    ["a new load superseding the current one", () => useEvtxStore.getState().beginSourceOpen().finish()],
     // The audit of every change that removes, replaces or re-reads a compared channel's records, or
     // changes which channels are loaded: each of these reaches the store through a different path.
     [
@@ -1724,7 +2042,7 @@ describe("the anchor of a live comparison", () => {
     JSON.stringify({
       kind: "between",
       from: iso(anchor - 2 * DAY),
-      to: iso(anchor - DAY - 1),
+      to: iso(anchor - DAY - 1).slice(0, -1) + "9999Z",
     });
 
   async function runAndSettle(nowEpoch: number) {
@@ -1734,8 +2052,11 @@ describe("the anchor of a live comparison", () => {
     return comparisonQueries()[0].args.filter.time;
   }
 
+  const tailNextSequences = new Map<string, number>();
+
   /** Lets a test start and stop a live tail through the real store actions. */
   function installTailBridge(): void {
+    tailNextSequences.clear();
     const base = invoke.getMockImplementation();
     invoke.mockImplementation((name: string, rawArgs: unknown) => {
       const args = rawArgs as { channel: string; requestId: string };
@@ -1745,7 +2066,9 @@ describe("the anchor of a live comparison", () => {
           channel: args.channel,
           mode: "subscription",
           active: name === "evtx_start_tail",
-          nextSequence: 0,
+          nextSequence: name === "evtx_start_tail"
+            ? 0
+            : tailNextSequences.get(`${args.requestId}\u0000${args.channel}`) ?? 0,
           coverageGaps: [],
         });
       }
@@ -1759,6 +2082,8 @@ describe("the anchor of a live comparison", () => {
     sequence = 0,
     requestId: string | null = useEvtxStore.getState().tailRequestId
   ): void {
+    const key = `${requestId}\u0000${channel}`;
+    tailNextSequences.set(key, Math.max(tailNextSequences.get(key) ?? 0, sequence + 1));
     listeners.get("evtx-tail-batch")?.({
       payload: {
         requestId,
@@ -1811,22 +2136,37 @@ describe("the anchor of a live comparison", () => {
   it("does not count its own queries as a read of the current period", async () => {
     await loadLiveAt(["System"], ANCHOR - 3 * HOUR);
     vi.setSystemTime(ANCHOR + HOUR);
-
+    const requests = new Set<string>();
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const run = comparePreviousPeriod(ANCHOR + HOUR);
-      await vi.waitFor(() => expect(comparisonQueries().length).toBeGreaterThanOrEqual(2));
-      const latest = comparisonQueries().slice(-2);
+      const pending = () => comparisonQueries().filter((query) => !requests.has(query.args.requestId));
+      await vi.waitFor(() => expect(pending()).toHaveLength(2));
+      const latest = pending();
+      const requestId = latest[0].args.requestId;
+      requests.add(requestId);
       for (const query of latest) {
-        complete(query.args.channels[0], 0, 0, query.args.requestId);
+        expect(query.args.requestId).toBe(requestId);
+        expect(JSON.stringify(query.args.filter.time)).toBe(windowJson(ANCHOR - 3 * HOUR));
+        complete(query.args.channels[0], 0, 0, requestId);
         query.resolve(reply(0));
       }
       await run;
-      // Application was read three hours after System, however often the previous period is read.
-      expect(settled().status).toBe("partial");
+      const outcome = settled();
+      expect(outcome.status).toBe("partial");
+      if (outcome.status === "partial") {
+        expect(outcome.result.channelsWithGaps).toEqual(["Application"]);
+        expect(outcome.result.gaps).toEqual([
+          `Current period: Application was read at ${iso(ANCHOR)}, 3 h after the comparison anchor ${iso(ANCHOR - 3 * HOUR)}, so the first 3 h of its current period is not covered.`,
+        ]);
+      }
     }
   });
 
   describe("with a live tail", () => {
+    /** The note: it carries no number, which would drift while the tail keeps appending. */
+    const tailNote = () =>
+      "Events the live tail appends to the compared channels are not counted in the current period.";
+
     it("stays at the load when the tail starts after it, and does not claim the span the tail never read", async () => {
       // The tail subscribes to events that have not happened yet. Two hours after the load it
       // starts, so nothing between the load and the tail's start is in the records or in a gap.
@@ -1845,7 +2185,7 @@ describe("the anchor of a live comparison", () => {
       if (outcome.status !== "complete") return;
       expect(outcome.result.prior.anchorEpoch).toBe(ANCHOR);
       expect(outcome.result.anchorBasis).toBe("load");
-      expect(outcome.result.hasTailForComparedChannels).toBe(true);
+      expect(outcome.result.notes).toEqual([tailNote()]);
       // The tail's event is on the grid and in `records`, and outside the period compared.
       expect(useEvtxStore.getState().records).toContain(tailEvent);
       const current = countCurrentPeriod(
@@ -1862,6 +2202,19 @@ describe("the anchor of a live comparison", () => {
       expect(current.counts.total).toBe(0);
       // It is set aside before any period is considered, not found to lie outside one.
       expect(current.outsideWindowRecords).toBe(0);
+    });
+
+    it("keeps an untimed tail row out of current-period coverage", async () => {
+      installTailBridge();
+      await useEvtxStore.getState().startLiveTail();
+      const untimed = record("System", { timestampEpoch: null, timestamp: "" });
+      tailBatch("System", [untimed]);
+      await runAndSettle(ANCHOR);
+      expect(useEvtxStore.getState().records).toContain(untimed);
+      expect(settled()).toMatchObject({
+        status: "complete",
+        result: { channelsWithGaps: [], gaps: [], notes: [tailNote()] },
+      });
     });
 
     it("does not count a tail event stamped before the anchor, as a late-delivered event is", async () => {
@@ -1888,7 +2241,7 @@ describe("the anchor of a live comparison", () => {
         quickFilter: DEFAULT_QUICK_FILTER,
       });
       expect(current.counts.total).toBe(0);
-      expect(outcome.result.hasTailForComparedChannels).toBe(true);
+      expect(outcome.result.notes).toEqual([tailNote()]);
     });
 
     it("keeps saying so after the tail is stopped, since its events remain on the grid", async () => {
@@ -1906,7 +2259,7 @@ describe("the anchor of a live comparison", () => {
       const outcome = settled();
       expect(outcome.status).toBe("complete");
       if (outcome.status === "complete") {
-        expect(outcome.result.hasTailForComparedChannels).toBe(true);
+        expect(outcome.result.notes).toEqual([tailNote()]);
       }
     });
 
@@ -1931,7 +2284,7 @@ describe("the anchor of a live comparison", () => {
 
       const outcome = settled();
       expect(outcome.status).toBe("complete");
-      if (outcome.status === "complete") expect(outcome.result.hasTailForComparedChannels).toBe(true);
+      if (outcome.status === "complete") expect(outcome.result.notes).toEqual([tailNote()]);
     });
 
     it("notes a tail that is running on a compared channel before it has appended anything", async () => {
@@ -1945,7 +2298,7 @@ describe("the anchor of a live comparison", () => {
 
       const outcome = settled();
       expect(outcome.status).toBe("complete");
-      if (outcome.status === "complete") expect(outcome.result.hasTailForComparedChannels).toBe(true);
+      if (outcome.status === "complete") expect(outcome.result.notes).toEqual([tailNote()]);
     });
 
     it("notes the tail for a compared channel that holds its rows or is tailed, and for no other", async () => {
@@ -1978,7 +2331,7 @@ describe("the anchor of a live comparison", () => {
       await held;
       const withRows = settled();
       expect(withRows.status).toBe("complete");
-      if (withRows.status === "complete") expect(withRows.result.hasTailForComparedChannels).toBe(true);
+      if (withRows.status === "complete") expect(withRows.result.notes).toEqual([tailNote()]);
     });
 
     it("does not note a tail that runs only on channels that are not compared", async () => {
@@ -1997,11 +2350,11 @@ describe("the anchor of a live comparison", () => {
 
       const outcome = settled();
       expect(outcome.status).toBe("complete");
-      if (outcome.status === "complete") expect(outcome.result.hasTailForComparedChannels).toBe(false);
+      if (outcome.status === "complete") expect(outcome.result.notes).toEqual([]);
     });
 
     it("counts, from the records it is given, the tail rows it set aside, as the counts do", async () => {
-      // The presenter states the exclusion count from the same rows as the comparison figures.
+      // The note carries no number; the consumer states it from the same records as the counts.
       installTailBridge();
       vi.setSystemTime(ANCHOR + HOUR);
       await useEvtxStore.getState().startLiveTail();
@@ -2017,34 +2370,19 @@ describe("the anchor of a live comparison", () => {
         filterSearch: "",
         quickFilter: DEFAULT_QUICK_FILTER,
       };
-      const presentation = () => buildComparisonPresentation({
-        state: getComparisonState(),
-        availability: { available: true },
-        timeZoneMode: "utc",
-        snapshotEpoch: ANCHOR,
-        cleared: false,
-        countCurrent: () => {
-          const tally = countCurrentPeriod(useEvtxStore.getState().records, outcome.result, visibility);
-          return {
-            errors: tally.counts.levels.Critical + tally.counts.levels.Error,
-            distinctIds: tally.counts.distinctEvents,
-            tailExcluded: tally.tailExcluded,
-            unplacedRecords: tally.unplacedRecords,
-          };
-        },
-      });
-      expect(presentation().notes).toEqual([
-        "Left out of the current period: 1 event appended by the live tail.",
-      ]);
+      expect(
+        countCurrentPeriod(useEvtxStore.getState().records, outcome.result, visibility).tailExcluded
+      ).toBe(1);
 
-      // The same result remains on show while the next chart snapshot counts new exclusions.
+      // The tail keeps appending after the result is on show. The note is unchanged and still true;
+      // a recount over the records now on the grid sets aside every row, from the same snapshot.
       tailBatch("System", [record("System"), record("System"), record("System")], 1);
       expect(getComparisonState()).toMatchObject({ phase: "settled" });
       const after = settled();
-      if (after.status === "complete") expect(after.result.hasTailForComparedChannels).toBe(true);
-      expect(presentation().notes).toEqual([
-        "Left out of the current period: 4 events appended by the live tail.",
-      ]);
+      if (after.status === "complete") expect(after.result.notes).toEqual([tailNote()]);
+      expect(
+        countCurrentPeriod(useEvtxStore.getState().records, outcome.result, visibility).tailExcluded
+      ).toBe(4);
     });
 
     describe("starting a tail", () => {
@@ -2134,9 +2472,9 @@ describe("the anchor of a live comparison", () => {
         const landings = holdTailStarts(new Set(["System", "Application"]));
         const starting = useEvtxStore.getState().startLiveTail();
         await vi.waitFor(() => expect(landings).toHaveLength(2));
-        const tailRequest = (
-          invoke.mock.calls.find((call) => call[0] === "evtx_start_tail")![1] as { requestId: string }
-        ).requestId;
+        const tailStart = invoke.mock.calls.find((call) => call[0] === "evtx_start_tail");
+        const tailRequest = (tailStart?.[1] as { requestId?: string } | undefined)?.requestId;
+        if (!tailRequest) throw new Error("Expected evtx_start_tail with a request ID");
         tailBatch("Security", [record("Security")], 0, tailRequest);
         expect(useEvtxStore.getState().tailRequestId).toBe(tailRequest);
         expect(useEvtxStore.getState().tailChannels).toEqual(new Set(["Security"]));
@@ -2297,6 +2635,31 @@ describe("the current period's own gaps", () => {
     reason: "40 events could not be rendered and are missing from this view",
   };
 
+  it("marks only the current channel with a visible untimed row as partial", async () => {
+    await resetStore({ records: [record("System", { timestampEpoch: null, timestamp: "" })] });
+    const outcome = await compareAndSettle();
+    expect(outcome.status).toBe("partial");
+    if (outcome.status !== "partial") return;
+    expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+    expect(outcome.result.gaps).toEqual([expect.stringMatching(/^Current period:/)]);
+    expect(outcome.result.counts.channels.get("System")).toBe(0);
+    const { records, selectedChannels, filterLevels, filterEventIds, filterSearch, quickFilter } = useEvtxStore.getState();
+    const current = countCurrentPeriod(records, outcome.result, {
+      selectedChannels, filterLevels, filterEventIds, filterSearch, quickFilter,
+    });
+    expect(current.unplacedRecords).toBe(1);
+    expect(current.counts.channels.has("System")).toBe(false);
+    expect(current.counts.channels.get("Application")).toBe(0);
+  });
+
+  it("ignores an untimed current row hidden by the event ID filter", async () => {
+    await resetStore({ records: [record("System", { timestampEpoch: null, timestamp: "", eventId: 1 })], filterEventIds: "2" });
+    expect(await compareAndSettle()).toMatchObject({
+      status: "complete",
+      result: { channelsWithGaps: [], gaps: [] },
+    });
+  });
+
   it("makes the comparison partial, with the gap stated, for a loaded channel that is missing events", async () => {
     await resetStore({ coverageDetails: [renderGap] });
 
@@ -2310,14 +2673,24 @@ describe("the current period's own gaps", () => {
     }
   });
 
-  it("is not made partial by a live-tail gap, since the tail's events are never counted", async () => {
-    await resetStore({ tailCoverageGaps: ["System: live tail batch 3 was not received"] });
+  it.each(["tailDelivery", "tailReceiptMissing"] as const)(
+    "excludes %s from the frozen comparison but retains a scan gap for the same channel",
+    async (kind) => {
+      const loss = { source: "System", kind, tailSequence: 3, reason: "live tail batch 3 was not received" };
+      useEvtxStore.setState({ coverageDetails: [loss] });
+      expect(await compareAndSettle()).toMatchObject({
+        status: "complete",
+        result: { gaps: [], channelsWithGaps: [] },
+      });
 
-    const outcome = await compareAndSettle();
-
-    expect(outcome.status).toBe("complete");
-    if (outcome.status === "complete") expect(outcome.result.gaps).toEqual([]);
-  });
+      installBridge();
+      await resetStore({ coverageDetails: [loss, renderGap] });
+      expect(await compareAndSettle()).toMatchObject({
+        status: "partial",
+        result: { channelsWithGaps: ["System"], gaps: [`Current period: System: ${renderGap.reason}`] },
+      });
+    },
+  );
 
   it("publishes the compared channels, and marks a channel with a reported hole as untrustworthy at zero", async () => {
     await resetStore({ coverageDetails: [renderGap] });
@@ -2336,6 +2709,31 @@ describe("the current period's own gaps", () => {
       selectedChannels: new Set(["System"]),
     });
     expect((await compareAndSettle()).status).toBe("complete");
+  });
+
+  it.each([
+    { evidence: "a mirrored provider diagnostic", interrupted: false },
+    { evidence: "an independent read interruption alongside a provider diagnostic", interrupted: true },
+  ])("reconciles $evidence from the current load before comparing", async ({ interrupted }) => {
+    useEvtxStore.setState({ selectedChannels: new Set(["System"]), loadedChannels: new Set<string>() });
+    const row = record("System");
+    const provider = { source: "System", kind: "provider", reason: "message text unavailable" };
+    const error = "System: Read interrupted.";
+    invoke.mockImplementation(async (_name: string, rawArgs: unknown) => ({
+      ...streamedReply(rawArgs as QueryArgs, [row], [provider]),
+      errorMessages: ["System: message text unavailable", ...(interrupted ? [error, error] : [])],
+    }));
+    await withClockRunning(useEvtxStore.getState().queryChannels(["System"]));
+    installBridge();
+    expect(useEvtxStore.getState().loadedChannels.has("System")).toBe(true);
+    expect(useEvtxStore.getState().records.map((entry) => entry.eventRecordId)).toEqual([row.eventRecordId]);
+
+    const outcome = await compareAndSettle();
+    expect(outcome.status).toBe(interrupted ? "partial" : "complete");
+    if (outcome.status === "complete" || outcome.status === "partial") {
+      expect(outcome.result.channelsWithGaps).toEqual(interrupted ? ["System"] : []);
+      expect(outcome.result.gaps).toEqual(interrupted ? [`Current period: ${error}`] : []);
+    }
   });
 
   it("counts a provider-description gap only while a search reads the message text", async () => {

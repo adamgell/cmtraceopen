@@ -16,12 +16,21 @@
  */
 
 import { create } from "zustand";
-import { assertParseResultShape, formatCoverageGap } from "./evtx-coverage";
+import {
+  availableColumns,
+  isFixedColumnId,
+  mappedColumnProperty,
+  MAX_INSERTION_STRING_COLUMNS,
+  stringColumnPosition,
+  type EvtxFixedColumnId,
+} from "./evtx-columns";
+import { assertParseResultShape, formatCoverageGap, mergeCoverageGaps, unmatchedReadErrors } from "./evtx-coverage";
 import { isEventRecord, selectVisibleRecords, type VisibleRecordsInput } from "./evtx-filter";
 import {
   EVTX_TIME_WINDOW_MS,
   type EventLogSourceCoverage,
   type EvtxCoverageGap,
+  type EvtxFilterRecord,
   type EvtxLevel,
   type EvtxParseResult,
   type EvtxRecord,
@@ -37,8 +46,7 @@ export interface PriorWindow {
   lengthMs: number;
   /**
    * The instant the current window was measured from, and where the current period ends. The
-   * current period is `currentPeriodOf(prior)`, `[anchorEpoch - lengthMs, anchorEpoch]`. For a live
-   * source it is the earliest
+   * current period is `[anchorEpoch - lengthMs, anchorEpoch]`. For a live source it is the earliest
    * instant a compared channel's current read was issued, not the workspace clock, so it does not
    * equal `nowEpoch`; a consumer must count its current side over this period
    * (`countCurrentPeriod`) and not over a window measured from `nowEpoch`, or the two sides stop
@@ -49,7 +57,7 @@ export interface PriorWindow {
   /** Inclusive epoch-millisecond bounds. */
   fromMs: number;
   toMs: number;
-  /** The same bounds as ISO 8601 UTC, ready for `TimeWindow::Between`. */
+  /** ISO 8601 UTC query bounds. The upper bound includes the last 100 ns tick. */
   from: string;
   to: string;
 }
@@ -99,18 +107,11 @@ export function computePriorWindow(window: EvtxTimeWindow, anchorEpoch: number):
     };
   }
   const fromMs = anchorEpoch - 2 * lengthMs;
-  // Whole-millisecond bounds, with a known hole. The service compares @SystemTime at (inferred, not
-  // yet verified on Windows) 100 ns resolution, while the native parser truncates an event's time
-  // to whole milliseconds. An event stamped strictly between this bound and `anchor - length`, for
-  // example 11:59:59.9995 against a bound of 11:59:59.999, is excluded by the inclusive `to` sent
-  // to the service, and its truncated epoch puts it before the current window, so on a live source
-  // it can fall in neither period. The sliver is under one millisecond wide. Closing it means
-  // sending a seven-digit bound (...9999999Z) once the Windows lab has confirmed the service
-  // accepts one; until then a test pins the millisecond form.
   const toMs = anchorEpoch - lengthMs - 1;
   if (
     !Number.isSafeInteger(anchorEpoch) ||
     anchorEpoch <= 0 ||
+    Number.isNaN(new Date(anchorEpoch).getTime()) ||
     Number.isNaN(new Date(fromMs).getTime()) ||
     Number.isNaN(new Date(toMs).getTime())
   ) {
@@ -129,34 +130,16 @@ export function computePriorWindow(window: EvtxTimeWindow, anchorEpoch: number):
       fromMs,
       toMs,
       from: new Date(fromMs).toISOString(),
-      to: new Date(toMs).toISOString(),
+      // Windows accepts seven fractional digits. Include all ticks that the
+      // viewer assigns to the final millisecond, before the current period starts.
+      to: new Date(toMs).toISOString().replace(/Z$/, "9999Z"),
     },
   };
 }
 
-/**
- * Whether a record's timestamp says when it happened.
- *
- * The native parser writes 0 for a timestamp it could not read (`parse_timestamp_to_epoch_ms`
- * falls back to 0, and the timeline treats 0 as "missing"). Such a record is stamped 1970, which
- * would satisfy any "earliest event is before the period starts" test, so it is never evidence of
- * when anything happened.
- */
-function hasUsableTimestamp(epoch: number): boolean {
-  return Number.isFinite(epoch) && epoch > 0;
-}
-
-/**
- * The current period a comparison measured: the window ending at its anchor, `[anchorEpoch -
- * lengthMs, anchorEpoch]`, inclusive. The one definition of it, so the current side is counted
- * over it (`countCurrentPeriod`) and anything that says which period was compared reads the same
- * bounds. The previous period ends one millisecond before it starts.
- */
-export function currentPeriodOf(prior: Pick<PriorWindow, "anchorEpoch" | "lengthMs">): {
-  fromMs: number;
-  toMs: number;
-} {
-  return { fromMs: prior.anchorEpoch - prior.lengthMs, toMs: prior.anchorEpoch };
+/** Null is unknown. Epoch zero and pre-1970 dates are valid. */
+function hasUsableTimestamp(epoch: number | null): epoch is number {
+  return epoch !== null && Number.isFinite(epoch);
 }
 
 /** The key under which a (provider, event id) pair is stored in `ComparisonCounts.distinctEvents`. */
@@ -176,6 +159,20 @@ export type ComparisonVisibility = Pick<
   | "timeZoneMode"
 >;
 
+// A caller can pass a wider store object. Only the frozen periods decide which timestamps count.
+function selectComparisonRecords(records: readonly EvtxFilterRecord[], visibility: ComparisonVisibility) {
+  return selectVisibleRecords({
+    records,
+    selectedChannels: visibility.selectedChannels,
+    filterLevels: visibility.filterLevels,
+    filterEventIds: visibility.filterEventIds,
+    filterSearch: visibility.filterSearch,
+    quickFilter: visibility.quickFilter,
+    visibleColumns: visibility.visibleColumns,
+    timeZoneMode: visibility.timeZoneMode,
+  });
+}
+
 export interface ComparisonCounts {
   /** Events that fall in the previous period and pass the view's criteria. */
   total: number;
@@ -194,15 +191,26 @@ export interface ComparisonTally {
   unplacedChannels: ReadonlySet<string>;
   /** Visible records stamped outside the previous period. Expected from files, a fault from a query. */
   outsideWindowRecords: number;
+  /** A live reader returning an event outside the window cannot establish an empty period. */
+  outsideWindowChannels: ReadonlySet<string>;
 }
 
 export interface ComparisonAggregator {
-  add(records: readonly EvtxRecord[]): void;
+  add(records: readonly EvtxFilterRecord[]): void;
   finish(): ComparisonTally;
 }
 
-function emptyLevels(): Record<EvtxLevel, number> {
-  return { Critical: 0, Error: 0, Warning: 0, Information: 0, Verbose: 0 };
+const ZERO_LEVELS: Readonly<Record<EvtxLevel, number>> = {
+  Critical: 0, Error: 0, Warning: 0, Information: 0, Verbose: 0,
+};
+
+function isPlaced(candidate: EvtxFilterRecord): candidate is EvtxFilterRecord & { timestampEpoch: number } {
+  return hasUsableTimestamp(candidate.timestampEpoch) &&
+    Object.prototype.hasOwnProperty.call(ZERO_LEVELS, candidate.level);
+}
+
+export function isUnplaced(candidate: EvtxFilterRecord): boolean {
+  return !isPlaced(candidate);
 }
 
 /**
@@ -221,21 +229,20 @@ export function createAggregator(
   let unplacedRecords = 0;
   const unplacedChannels = new Set<string>();
   let outsideWindowRecords = 0;
-  const levels = emptyLevels();
+  const outsideWindowChannels = new Set<string>();
+  const levels = { ...ZERO_LEVELS };
   const channels = new Map<string, number>();
   const distinctEvents = new Set<string>();
 
   return {
     add(records) {
-      for (const candidate of selectVisibleRecords({ ...visibility, records: [...records] })) {
-        if (
-          !hasUsableTimestamp(candidate.timestampEpoch) ||
-          !Object.prototype.hasOwnProperty.call(levels, candidate.level)
-        ) {
+      for (const candidate of selectComparisonRecords(records, visibility)) {
+        if (!isPlaced(candidate)) {
           unplacedRecords++;
           unplacedChannels.add(candidate.channel);
         } else if (candidate.timestampEpoch < period.fromMs || candidate.timestampEpoch > period.toMs) {
           outsideWindowRecords++;
+          outsideWindowChannels.add(candidate.channel);
         } else {
           total++;
           levels[candidate.level]++;
@@ -261,6 +268,7 @@ export function createAggregator(
         unplacedRecords,
         unplacedChannels: new Set(unplacedChannels),
         outsideWindowRecords,
+        outsideWindowChannels: new Set(outsideWindowChannels),
       };
     },
   };
@@ -325,15 +333,18 @@ export function countCurrentPeriod(
   visibility: ComparisonVisibility
 ): CurrentPeriodTally {
   const { prior } = basis;
-  const aggregator = createAggregator(currentPeriodOf(prior), visibility);
+  const aggregator = createAggregator(
+    { fromMs: prior.anchorEpoch - prior.lengthMs, toMs: prior.anchorEpoch },
+    visibility
+  );
   const tailRows = records.filter((candidate) => isTailAppended(candidate));
   aggregator.add(records.filter((candidate) => !isTailAppended(candidate)));
   const tally = aggregator.finish();
   const compared = new Set(basis.comparedChannels);
-  const tailExcluded = selectVisibleRecords({
-    ...visibility,
-    records: tailRows.filter((candidate) => compared.has(candidate.channel)),
-  }).length;
+  const tailExcluded = selectComparisonRecords(
+    tailRows.filter((candidate) => compared.has(candidate.channel)),
+    visibility
+  ).length;
   const withGaps = new Set(basis.channelsWithGaps);
   const channels = new Map(tally.counts.channels);
   for (const channel of basis.comparedChannels) {
@@ -368,8 +379,6 @@ export interface ComparisonResult {
   gaps: string[];
   /** Context the reader should see that is not a shortfall, such as whose clock cut the periods. */
   notes: string[];
-  /** The live comparison began with watched channels or retained rows from their tails. */
-  hasTailForComparedChannels: boolean;
   unplacedRecords: number;
   /**
    * Queried channels that could not be read. Absent from `counts.channels`, never counted as 0. A
@@ -510,7 +519,7 @@ function entryNoun(capture: Pick<FilesCapture, "holdsEvents">, number: "one" | "
   return number === "one" ? "log line" : "log lines";
 }
 
-/** The most captures, or channels, one refusal names; the rest are counted. */
+/** Limit the capture summary. Recovery instructions still list every affected channel. */
 const MAX_NAMED_CAPTURES = 5;
 
 /** Character-code order, the same in every locale, so what a refusal names never depends on one. */
@@ -570,7 +579,7 @@ function refusalDetail(
   const remaining = all.some((capture) => !leaving.includes(capture.channel));
   sentences.push(
     remaining
-      ? `Deselect ${nameUpToTheCap(leaving)} to compare the other channels.`
+      ? `Deselect ${leaving.sort(byCharacterCode).join(", ")} to compare the other channels.`
       : "No selected channel has entries that can be compared."
   );
   return sentences.join(" ");
@@ -622,46 +631,8 @@ export function limitGapLines(lines: readonly string[]): string[] {
   ];
 }
 
-/**
- * The share of the window the start of a channel's current period may be uncertain by before it is
- * stated. The anchor is the earliest read among the compared channels, and a read that waited its
- * turn in the pool, or behind a slow session, began later; the service also evaluates a window at
- * some point after the invoke that this side does not observe. Either way the first part of the
- * comparison's current period may not be in what the channel loaded. Under this share that band is
- * a documented tolerance, in the same spirit as the sub-millisecond sliver at the previous period's
- * end: real, small, and not worth a gap on every comparison. Above it the band is stated. Recorded
- * for Adam as a policy choice (1% of the window).
- */
+/** Ignore brief uncertainty in when a read ran. Always report a known missing interval. */
 const MAX_UNREPORTED_START_BAND_SHARE = 0.01;
-
-/** The start band, in milliseconds, that is a documented tolerance for a window of this length. */
-function startBandTolerance(lengthMs: number): number {
-  return lengthMs * MAX_UNREPORTED_START_BAND_SHARE;
-}
-
-/**
- * Whether a comparison no longer describes the period a figure beside it is measured over.
- *
- * `snapshotEpoch` is the instant that figure's window is measured from: the Charts tiles count
- * from the workspace's `nowEpoch`, while the comparison's current period ends at `anchorEpoch`, the
- * earliest instant a compared channel's read was issued. The tiles and the comparison describe the
- * same period only while those two instants are within the tolerance this module already treats as
- * silent for the start of a channel's current period (`channelStartGap`), the same one definition
- * of how far apart two windows over the same data may sit before the difference is worth saying.
- * Past it the comparison is stale: its delta is about a period the tiles no longer show.
- *
- * Either direction counts, and an instant that is not a usable date cannot be shown to be near the
- * anchor, so it is stale too.
- */
-export function isComparisonStale(
-  prior: Pick<PriorWindow, "anchorEpoch" | "lengthMs">,
-  snapshotEpoch: number
-): boolean {
-  return (
-    !Number.isFinite(snapshotEpoch) ||
-    Math.abs(snapshotEpoch - prior.anchorEpoch) > startBandTolerance(prior.lengthMs)
-  );
-}
 
 /**
  * When a channel's current-period read was issued, and when its invoke resolved. The service
@@ -679,19 +650,9 @@ export interface StartGap {
 }
 
 /**
- * What may be missing from the start of one channel's current period, or null when it is within
- * the tolerance above.
- *
- * The comparison's current period is `[anchor - length, anchor]`, anchored at the earliest issue
- * time among the compared channels. A channel's window starts `length` before the instant the
- * service evaluated it, which is somewhere in `[issued, replied]`, so the part of the comparison's
- * period it lacks is at least `issued - anchor` and at most `replied - anchor`; for the anchoring
- * channel the least is nothing and the most is the length of its own read. An unknown instant is
- * stated, never assumed to be the earliest:
- * - the least exceeds the tolerance: the band is certain and stated as missing;
- * - only the most exceeds it: the band is stated as possible;
- * - the most is within it: nothing is stated.
- * Either statement is capped at the whole window.
+ * The earliest issue time anchors the comparison. A later read necessarily misses
+ * at least its issue delay. For a read issued at the anchor, only the reply delay
+ * bounds the possible loss. Apply the one-percent tolerance to that uncertainty.
  */
 export function channelStartGap(
   channel: string,
@@ -699,11 +660,11 @@ export function channelStartGap(
   anchorEpoch: number,
   lengthMs: number
 ): StartGap | null {
-  const tolerance = startBandTolerance(lengthMs);
+  const tolerance = lengthMs * MAX_UNREPORTED_START_BAND_SHARE;
   const least = read.issuedEpoch - anchorEpoch;
   const most = Math.max(read.repliedEpoch - anchorEpoch, least);
-  if (most <= tolerance) return null;
-  if (least > tolerance) {
+  if (least <= 0 && most <= tolerance) return null;
+  if (least > 0) {
     return {
       definite: true,
       text: `${channel} was read at ${isoOrUnknown(read.issuedEpoch)}, ${formatSpan(least)} after the comparison anchor ${isoOrUnknown(anchorEpoch)}, so the first ${formatSpan(Math.min(least, lengthMs))} of its current period is not covered.`,
@@ -733,58 +694,58 @@ export function messageTextCriterionActive(visibility: ComparisonVisibility): bo
   );
 }
 
+type ComparisonField = Exclude<EvtxFixedColumnId, "provider" | "channel" | "eventId" | "level">;
+
+export interface ComparisonProjection {
+  fields: ComparisonField[];
+  mappedProperties: string[];
+  insertionPositions?: number[];
+  allMapped: boolean;
+  eventData: boolean;
+}
+
+/** Count fields always travel. Add only the values the active search can inspect. */
+export function comparisonProjection(visibility: ComparisonVisibility): ComparisonProjection {
+  const quick = visibility.quickFilter;
+  const textQuick =
+    quick && quick.query.trim() !== "" && quick.mode !== "eventIds" ? quick : undefined;
+  const allMapped =
+    textQuick !== undefined &&
+    (textQuick.scope === "allColumns" || visibility.visibleColumns === undefined);
+  const columns = textQuick
+    ? allMapped
+      ? availableColumns([], MAX_INSERTION_STRING_COLUMNS).map((column) => column.id)
+      : visibility.visibleColumns ?? []
+    : [];
+  const fields = new Set<ComparisonField>();
+  const mappedProperties = new Set<string>();
+  const insertionPositions = new Set<number>();
+  if (messageTextCriterionActive(visibility)) fields.add("message");
+  for (const column of columns) {
+    if (column === "provider" || column === "channel" || column === "eventId" || column === "level") {
+      continue;
+    }
+    const position = stringColumnPosition(column);
+    if (position !== null) {
+      insertionPositions.add(position);
+      continue;
+    }
+    const property = mappedColumnProperty(column);
+    if (property !== null) mappedProperties.add(property);
+    else if (isFixedColumnId(column)) fields.add(column);
+  }
+  return {
+    fields: [...fields],
+    mappedProperties: [...mappedProperties],
+    ...(insertionPositions.size > 0 ? { insertionPositions: [...insertionPositions] } : {}),
+    allMapped,
+    eventData: textQuick?.scope === "allColumns",
+  };
+}
+
 /** A coverage gap that can change a count, or that could while a text criterion is active. */
 function gapAffectsCounts(kind: EvtxCoverageGap["kind"], visibility: ComparisonVisibility): boolean {
   return kind !== "provider" || messageTextCriterionActive(visibility);
-}
-
-/**
- * The previous period of loaded files, or why the files cannot speak for it.
- *
- * The first two steps of `compareLoadedFiles`, shared with whatever decides whether a comparison
- * can be offered at all (a disabled control), so the answer to "can it be compared" and the
- * answer the comparison then gives cannot differ. Pure, and cheap: one pass over the records, with
- * nothing counted.
- */
-export type FilesPriorResult =
-  | { status: "available"; prior: PriorWindow; captures: FilesCapture[] }
-  | { status: "unavailable"; reason: ComparisonUnavailableReason; detail: string };
-
-export function resolveFilesPrior(
-  records: readonly EvtxRecord[],
-  selectedChannels: ReadonlySet<string>,
-  window: EvtxTimeWindow,
-  anchorEpoch: number
-): FilesPriorResult {
-  const windowResult = computePriorWindow(window, anchorEpoch);
-  if (windowResult.status === "unavailable") return windowResult;
-  const coverage = checkFilesCoverage(records, selectedChannels, windowResult.prior);
-  if (!coverage.covered) {
-    return { status: "unavailable", reason: coverage.reason, detail: coverage.detail };
-  }
-  return { status: "available", prior: windowResult.prior, captures: coverage.captures };
-}
-
-/**
- * The instant files are measured from: the latest usable timestamp among all the loaded records.
- *
- * A saved export is a snapshot, so "Last 24 h" means the last 24 hours it holds rather than the
- * last 24 hours before this computer's clock, by which a capture older than a day would show
- * nothing. It reads every loaded record whatever the channel selection, so choosing channels never
- * moves the window. With no record that can be placed in time there is no capture end to measure
- * from, and the clock is used. The one place this is defined, for the grid and the comparison alike.
- */
-export function filesWindowAnchor(
-  records: readonly Pick<EvtxRecord, "timestampEpoch">[],
-  clockEpoch: number
-): number {
-  let latest = Number.NEGATIVE_INFINITY;
-  for (const candidate of records) {
-    if (hasUsableTimestamp(candidate.timestampEpoch) && candidate.timestampEpoch > latest) {
-      latest = candidate.timestampEpoch;
-    }
-  }
-  return latest === Number.NEGATIVE_INFINITY ? clockEpoch : latest;
 }
 
 export interface FilesComparisonInput {
@@ -813,23 +774,28 @@ export interface FilesComparisonInput {
  * publishing anything.
  */
 export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutcome {
-  const resolved = resolveFilesPrior(
-    input.records,
-    input.visibility.selectedChannels,
-    input.window,
-    input.anchorEpoch
-  );
-  if (resolved.status === "unavailable") return resolved;
-  const { prior, captures } = resolved;
+  const windowResult = computePriorWindow(input.window, input.anchorEpoch);
+  if (windowResult.status === "unavailable") return windowResult;
+  const { prior } = windowResult;
+
+  const coverage = checkFilesCoverage(input.records, input.visibility.selectedChannels, prior);
+  if (!coverage.covered) {
+    return { status: "unavailable", reason: coverage.reason, detail: coverage.detail };
+  }
 
   const aggregator = createAggregator(prior, input.visibility);
   aggregator.add(input.records);
   const tally = aggregator.finish();
 
   const gaps: string[] = [];
-  const shortCaptures = captures
+  const shortCaptures = coverage.captures
     .filter((capture) => capture.latestMs < prior.anchorEpoch)
-    .sort((a, b) => a.latestMs - b.latestMs);
+    .sort(
+      (a, b) =>
+        a.latestMs - b.latestMs ||
+        byCharacterCode(a.source, b.source) ||
+        byCharacterCode(a.channel, b.channel)
+    );
   gaps.push(
     ...limitGapLines(
       shortCaptures.map(
@@ -839,61 +805,73 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     )
   );
 
-  // Holes the load itself reported. A source the loaded records never mention might hold any of the
-  // selected channels, so its gaps are carried; a source whose records are all in unselected
-  // channels is not what this comparison counts.
+  // Missing EVTX rows can belong to any channel, even in a standalone file.
+  // Archived text lines have a fixed channel per source.
   const knownSources = new Set<string>();
+  const eventSources = new Set<string>();
   const selectedSources = new Set<string>();
   for (const candidate of input.records) {
     knownSources.add(candidate.sourceLabel);
+    if (isEventRecord(candidate)) eventSources.add(candidate.sourceLabel);
     if (input.visibility.selectedChannels.has(candidate.channel)) {
       selectedSources.add(candidate.sourceLabel);
     }
   }
   const carried = new Map<string, string>();
+  let hasUnscopedEventLoss = false;
   for (const gap of input.coverageDetails) {
     if (!gapAffectsCounts(gap.kind, input.visibility)) continue;
-    if (knownSources.has(gap.source) && !selectedSources.has(gap.source)) continue;
+    const mayOmitEvents =
+      gap.kind === "file" ||
+      gap.kind === "unsupported" ||
+      gap.kind === "chunk" ||
+      gap.kind === "record" ||
+      gap.kind === "xml" ||
+      gap.kind === "limit" ||
+      gap.kind === "cancelled";
+    if (mayOmitEvents && eventSources.has(gap.source)) {
+      hasUnscopedEventLoss = true;
+    } else if (knownSources.has(gap.source) && !selectedSources.has(gap.source)) {
+      continue;
+    }
     carried.set(formatCoverageGap(gap), gap.source);
   }
   for (const entry of input.sourceCoverage) carried.set(`${entry.path}: ${entry.reason}`, entry.path);
-  gaps.push(...limitGapLines([...carried.keys()]));
+  gaps.push(...limitGapLines([...carried.keys()].sort(byCharacterCode)));
 
   if (tally.unplacedRecords > 0) gaps.push(unplacedGap(tally.unplacedRecords, "files"));
 
-  // A channel read in full that held no events in the period is a real zero. A channel is read in
-  // full only if none of the sources that hold it reported a hole: a clean capture of System does
-  // not make System zero when another capture of System lost a chunk.
-  // Nor is a channel with an event that could not be placed in time, or any channel while a hole
-  // is in a source no loaded record can place, since that source might hold any of them.
+  // A clean capture cannot establish a zero if another source lost events from that channel
+  // or if the missing events could belong to any compared channel.
   const counted = new Map(tally.counts.channels);
   const gapSources = new Set(carried.values());
-  const captureSources = new Set(captures.map((capture) => capture.source));
-  const holeInAnUnplacedSource = [...gapSources].some((source) => !captureSources.has(source));
+  const captureSources = new Set(coverage.captures.map((capture) => capture.source));
+  const hasUnscopedGap =
+    hasUnscopedEventLoss || [...gapSources].some((source) => !captureSources.has(source));
   const channelsWithAHole = new Set(
-    captures
+    coverage.captures
       .filter((capture) => gapSources.has(capture.source))
       .map((capture) => capture.channel)
   );
   const comparedChannels = [
     ...new Set(
-      captures.filter((capture) => capture.holdsEvents).map((capture) => capture.channel)
+      coverage.captures.filter((capture) => capture.holdsEvents).map((capture) => capture.channel)
     ),
   ];
   // A capture that stops before the anchor leaves the end of the current period unread too.
   const shortChannels = new Set(shortCaptures.map((capture) => capture.channel));
   const channelsWithGaps = comparedChannels.filter(
     (channel) =>
-      holeInAnUnplacedSource ||
+      hasUnscopedGap ||
       channelsWithAHole.has(channel) ||
       shortChannels.has(channel) ||
       tally.unplacedChannels.has(channel)
   );
-  for (const capture of captures) {
+  for (const capture of coverage.captures) {
     if (
       capture.holdsEvents &&
       !counted.has(capture.channel) &&
-      !holeInAnUnplacedSource &&
+      !hasUnscopedGap &&
       !channelsWithAHole.has(capture.channel) &&
       !tally.unplacedChannels.has(capture.channel)
     ) {
@@ -911,7 +889,6 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
       counts: { ...tally.counts, channels: counted },
       gaps,
       notes: [],
-      hasTailForComparedChannels: false,
       unplacedRecords: tally.unplacedRecords,
       unreadChannels: [],
       comparedChannels,
@@ -1032,7 +1009,6 @@ export interface LiveComparisonInput {
   remote: boolean;
   /** Context for the reader that is not a shortfall, such as events deliberately left out. */
   notes: readonly string[];
-  hasTailForComparedChannels: boolean;
   /** The channels to read, each queried under the session's request ID. */
   channels: readonly string[];
   visibility: ComparisonVisibility;
@@ -1082,7 +1058,6 @@ interface ActiveSession {
   requestId: string;
   prior: PriorWindow;
   notes: string[];
-  hasTailForComparedChannels: boolean;
   currentPeriodGaps: string[][];
   currentPeriodHoleChannels: Set<string>;
   /** Whether provider-description gaps can change a count, fixed when the comparison starts. */
@@ -1096,7 +1071,6 @@ interface ActiveSession {
 }
 
 let activeSession: ActiveSession | null = null;
-let comparisonGeneration = 0;
 
 function endActiveSession(): void {
   const session = activeSession;
@@ -1110,9 +1084,10 @@ function endActiveSession(): void {
 
 function missingSequences(stream: ChannelStream): number {
   if (!stream.terminal) return 0;
-  let missing = 0;
-  for (let sequence = 0; sequence < stream.terminal.sequenceCount; sequence++) {
-    if (!stream.sequences.has(sequence)) missing++;
+  const expected = stream.terminal.sequenceCount;
+  let missing = expected;
+  for (const sequence of stream.sequences) {
+    if (Number.isSafeInteger(sequence) && sequence >= 0 && sequence < expected) missing--;
   }
   return missing;
 }
@@ -1124,7 +1099,7 @@ function expectedEvents(stream: ChannelStream): number | null {
 function describeChannel(channel: string, stream: ChannelStream): void {
   if (stream.failure !== undefined) {
     stream.gaps = [`${channel}: ${stream.failure}`];
-    stream.unread = true;
+    stream.unread = stream.received === 0;
     return;
   }
   const reply = stream.reply;
@@ -1141,6 +1116,9 @@ function describeChannel(channel: string, stream: ChannelStream): void {
   }
   if (stream.terminal) {
     const missing = missingSequences(stream);
+    if (stream.sequences.size > stream.terminal.sequenceCount - missing) {
+      gaps.push(`${channel}: a batch arrived outside the reader's declared sequence range`);
+    }
     if (missing > 0) {
       gaps.push(
         `${channel}: ${missing} ${plural(missing, "batch of events was", "batches of events were")} not received`
@@ -1156,6 +1134,14 @@ function describeChannel(channel: string, stream: ChannelStream): void {
       );
     } else if (stream.received > expected && (reply?.gaps.length ?? 0) === 0) {
       gaps.push(`${channel}: more events arrived than the reader reported`);
+    } else if (
+      stream.received === expected &&
+      stream.terminal &&
+      stream.terminal.totalRecords !== expected
+    ) {
+      gaps.push(
+        `${channel}: the reply reported ${expected} events but the end-of-stream marker reported ${stream.terminal.totalRecords}`
+      );
     }
   }
   stream.gaps = gaps;
@@ -1196,7 +1182,8 @@ function finishIfSettled(session: ActiveSession): void {
       !counted.has(channel) &&
       stream !== undefined &&
       stream.gaps.length === 0 &&
-      !tally.unplacedChannels.has(channel)
+      !tally.unplacedChannels.has(channel) &&
+      !tally.outsideWindowChannels.has(channel)
     ) {
       counted.set(channel, 0);
     }
@@ -1206,7 +1193,8 @@ function finishIfSettled(session: ActiveSession): void {
     (channel) =>
       (session.streams.get(channel)?.gaps.length ?? 0) > 0 ||
       session.currentPeriodHoleChannels.has(channel) ||
-      tally.unplacedChannels.has(channel)
+      tally.unplacedChannels.has(channel) ||
+      tally.outsideWindowChannels.has(channel)
   );
 
   const outcome: ComparisonOutcome =
@@ -1222,7 +1210,6 @@ function finishIfSettled(session: ActiveSession): void {
             counts: { ...tally.counts, channels: counted },
             gaps,
             notes: session.notes,
-            hasTailForComparedChannels: session.hasTailForComparedChannels,
             unplacedRecords: tally.unplacedRecords,
             unreadChannels,
             comparedChannels: session.channels,
@@ -1266,6 +1253,7 @@ function trySettleChannel(
   const expected = expectedEvents(stream);
   const reconciled =
     stream.terminal !== undefined &&
+    stream.sequences.size === stream.terminal.sequenceCount &&
     missingSequences(stream) === 0 &&
     expected !== null &&
     stream.received >= expected;
@@ -1301,7 +1289,7 @@ export function beginLiveComparison(input: LiveComparisonInput): LiveComparisonS
   }
 
   const { prior } = windowResult;
-  const requestId = `${COMPARISON_REQUEST_ID_PREFIX}${++comparisonGeneration}`;
+  const requestId = `${COMPARISON_REQUEST_ID_PREFIX}${crypto.randomUUID()}`;
   let resolveDone: () => void = () => {};
   const done = new Promise<void>((resolve) => {
     resolveDone = resolve;
@@ -1313,7 +1301,6 @@ export function beginLiveComparison(input: LiveComparisonInput): LiveComparisonS
       ...(input.remote ? ["Periods are computed on this computer's clock"] : []),
       ...input.notes,
     ],
-    hasTailForComparedChannels: input.hasTailForComparedChannels,
     currentPeriodGaps: input.currentPeriodGaps.map((cause) => [...cause]),
     currentPeriodHoleChannels: new Set(input.currentPeriodHoleChannels),
     providerGapsMatter: messageTextCriterionActive(input.visibility),
@@ -1349,13 +1336,12 @@ export function beginLiveComparison(input: LiveComparisonInput): LiveComparisonS
       if (!stream || stream.settled) return;
       try {
         const checked = assertParseResultShape(result);
+        const gaps = checked.coverageGaps
+          .filter((gap) => gap.kind !== "provider" || session.providerGapsMatter)
+          .map(formatCoverageGap);
         stream.reply = {
           expected: checked.totalRecords,
-          // A provider-description failure leaves every count intact unless a criterion reads the
-          // message text, in which case an event can drop out of the count for text it never had.
-          gaps: checked.coverageGaps
-            .filter((coverageGap) => coverageGap.kind !== "provider" || session.providerGapsMatter)
-            .map(formatCoverageGap),
+          gaps: mergeCoverageGaps(gaps, unmatchedReadErrors(checked)),
           replyRecords: checked.records.length,
         };
       } catch (error) {
@@ -1376,7 +1362,7 @@ export interface ComparisonBatch {
   requestId: string;
   channel: string;
   sequence: number;
-  records: readonly EvtxRecord[];
+  records: readonly EvtxFilterRecord[];
 }
 
 /**

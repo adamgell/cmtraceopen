@@ -4,25 +4,12 @@
  *
  * Evidence-first rules this module keeps:
  * - A KPI sublabel exists only when it can be derived from the input (D15).
- *   Comparative sublabels ("vs prior 24 h") exist only when the input carries
- *   a comparison, and the caller hands one in only when it is complete and
- *   current. Without one the sublabel is omitted, never estimated. A ratio
- *   is never formed from a prior count of 0 (no "infinity"), and one that would
- *   round to 1 or to 0 is stated as the two counts instead.
- * - An event without a usable timestamp is counted as unplaced. It is never
- *   put in hour 0. "Usable" mirrors the engine (`parsed_timestamp_epoch` in
- *   `src-tauri/src/event_log/timeline.rs`): a non-zero epoch, or text that
- *   parses as RFC 3339 (the date and time may be separated by "T", "t" or a
- *   space, and the offset may use the U+2212 minus sign, as chrono accepts) or
- *   as `%Y-%m-%dT%H:%M:%S%.f` read as UTC. The ranges are enforced here, as in
- *   chrono, so no field is left to `Date.parse`: hour 00 to 23 (`T24:00:00`
- *   stays unplaced), minute and second 00 to 59, an offset of +HH:MM or -HH:MM
- *   with HH 00 to 23 and MM 00 to 59 (`+24:00` and `+05:60` stay unplaced), and
- *   a day that exists in its month. One deliberate narrowing: second 60 (a leap
- *   second, which chrono accepts) stays unplaced on every engine, because
- *   JavaScript cannot represent it. Edge whitespace is trimmed as Rust's
- *   `str::trim` does, not as `String.prototype.trim` does (U+FEFF is kept, U+0085
- *   is stripped). Display text such as "2026-11-01 01:30:00.000" is never guessed at.
+ *   Comparative sublabels ("vs prior 24 h") need Phase 17b's comparison and
+ *   are not produced here.
+ * - Explicit epoch milliseconds include zero. Only Windows events without an epoch
+ *   may recover time from RFC 3339 or offsetless ISO text with a T separator.
+ *   Strict calendar and offset checks precede parsing. A leap second carries
+ *   into the following minute, preserving its fractional milliseconds.
  * - Archived text-log lines (`originKind: "log"`) are not Windows events. They
  *   count toward the visible total and the level counts and hours, which
  *   follow the visible rows, but not toward anything keyed by event ID or
@@ -31,13 +18,8 @@
  * - Hide rules that are not understood or that do not filter (an invalid
  *   Event ID list) are not reported as exclusions.
  */
-import type { ComparableWindow } from "./evtx-comparison";
 import type { CorrelationChainModel } from "./evtx-correlation-chains";
-import {
-  isEventRecord,
-  parseEventIdSelectors,
-  type EvtxQuickFilter,
-} from "./evtx-filter";
+import { EVTX_STRING_QUERY_SEPARATOR, parseEventIdSelectors, type EvtxQuickFilter } from "./evtx-filter";
 import type { EvtxTimeZoneMode } from "./evtx-time";
 import type { EvtxLevel, EvtxRecord, EvtxTimeWindow } from "./types";
 
@@ -47,7 +29,7 @@ export const TOP_EVENT_ID_LIMIT = 9;
 export const CHANNEL_ROW_LIMIT = 12;
 export const HOURS_PER_DAY = 24;
 /** Matches `heatSteps.length` in the visual tokens (six fixed steps, D11). */
-const HEAT_STEP_COUNT = 6;
+export const HEAT_STEP_COUNT = 6;
 const QUALIFIER_QUERY_LIMIT = 32;
 /** Off-order channels spread over this many color indexes after the ordered ones. */
 const OFF_ORDER_SPAN = 6;
@@ -67,7 +49,7 @@ export type EvtxChartRecord = Pick<
   EvtxRecord,
   "channel" | "provider" | "eventId" | "level" | "timestamp" | "originKind" | "sourceLabel"
 > & {
-  /** Absent or non-finite means the event has no usable time. */
+  /** A missing epoch permits text recovery only for Windows events. */
   timestampEpoch?: number | null;
 };
 
@@ -76,19 +58,6 @@ export type EvtxChartChainSummary = Pick<
   CorrelationChainModel,
   "counts" | "edgeInputComplete"
 >;
-
-/**
- * What the delta sublabels need of a comparison (spec 8.16). Supplied only for a comparison that
- * finished complete and still describes the period the tiles show; a partial, refused, running or
- * out-of-date comparison supplies none, so no delta is shown for it.
- */
-export interface EvtxChartComparison {
-  /** The window both periods have, named as the Events tile names it. */
-  window: ComparableWindow;
-  /** Counted over the comparison's own current period, not over the rows the tiles count. */
-  current: { errors: number; distinctIds: ReadonlySet<string> };
-  prior: { errors: number; distinctIds: ReadonlySet<string> };
-}
 
 export interface EvtxChartInput {
   records: readonly EvtxChartRecord[];
@@ -106,8 +75,6 @@ export interface EvtxChartInput {
   loadedChannelCount: number;
   /** Distinct text-log sources, from `countTextLogSources` (sources, not lines). */
   textLogCount: number;
-  /** A complete, current comparison with the previous period; absent when there is none. */
-  comparison?: EvtxChartComparison | null;
 }
 
 export type EvtxChartKpiId =
@@ -118,9 +85,6 @@ export type EvtxChartKpiId =
   | "distinctIds"
   | "chains";
 
-/** The glyph a trend sublabel starts with, followed by one space. */
-export const TREND_GLYPH = { up: "\u25b2", down: "\u25bc" } as const;
-
 export interface EvtxChartKpi {
   id: EvtxChartKpiId;
   label: string;
@@ -128,14 +92,6 @@ export interface EvtxChartKpi {
   value: number | null;
   /** Present only when derivable from the input. */
   sublabel: string | null;
-  /**
-   * The direction of a ratio sublabel, which then starts with `TREND_GLYPH[trend]` and a space so a
-   * reader that cannot say a glyph can say the direction instead. Null for every other sublabel,
-   * counts included: an arrow only ever sits beside a ratio that says which way it moved.
-   */
-  trend: "up" | "down" | null;
-  /** True exactly when the sublabel is a comparison delta, so the view can colour it for contrast. */
-  comparative: boolean;
 }
 
 export interface EvtxChartChannelBar {
@@ -216,45 +172,6 @@ export function chartWindowLabel(window: EvtxTimeWindow): string {
   }
 }
 
-/**
- * Distinct text-log sources: the file paths of the attached log entries plus the
- * source labels of archived text-log records, de-duplicated across both. This
- * counts sources, not lines (`EventLogAnalysisSessionStatus.logItems` counts
- * placed lines).
- */
-export function countTextLogSources(
-  entries: readonly { filePath: string }[],
-  records: readonly Pick<EvtxChartRecord, "originKind" | "sourceLabel">[],
-): number {
-  const sources = new Set<string>();
-  for (const entry of entries) sources.add(entry.filePath);
-  for (const record of records) {
-    if (!isEventRecord(record)) sources.add(record.sourceLabel);
-  }
-  return sources.size;
-}
-
-/**
- * Loaded channels. Live mode counts the channels whose load completed
- * (`loadedChannels`, not every enumerated channel). Files mode counts the
- * distinct channel names of the loaded EVENT records: an archived text log is not
- * a channel (its record's channel is its source label), a channel present in
- * several files (a rotated `Archive-System-*.evtx` beside `System.evtx`) counts
- * once, and a file with no records adds nothing.
- */
-export function loadedChannelCountFor(input: {
-  sourceMode: "files" | "live" | null;
-  loadedChannels: ReadonlySet<string>;
-  records: readonly Pick<EvtxChartRecord, "channel" | "originKind">[];
-}): number {
-  if (input.sourceMode === "live") return input.loadedChannels.size;
-  const names = new Set<string>();
-  for (const record of input.records) {
-    if (isEventRecord(record)) names.add(record.channel);
-  }
-  return names.size;
-}
-
 const pad2 = (value: number) => String(value).padStart(2, "0");
 
 function plural(count: number, one: string, many: string): string {
@@ -282,10 +199,7 @@ function trimLikeRust(text: string): string {
   return text.slice(start, end);
 }
 
-/**
- * The ES date-time format has exactly three fraction digits; chrono accepts any number and
- * truncates to milliseconds. Give `Date.parse` the three it is specified for.
- */
+/** Normalize fractional seconds to the three digits used by Date.parse. */
 function withMillisecondFraction(text: string): string {
   return text.replace(/\.(\d+)/, (_fraction, digits: string) => `.${digits.slice(0, 3).padEnd(3, "0")}`);
 }
@@ -301,41 +215,27 @@ function dayExists(text: string): boolean {
   return day <= length;
 }
 
-/**
- * The event time in epoch milliseconds, or null when the engine would call it
- * missing. Mirrors `parsed_timestamp_epoch`: a non-zero epoch is taken as is;
- * a zero epoch falls back to the text, which must be RFC 3339 (separator "T",
- * "t" or a space; a U+2212 minus sign in the offset is read as "-") or a
- * zone-less `T` ISO form read as UTC, after the edge whitespace Rust's `trim`
- * strips (`trimLikeRust`; U+FEFF is not among it). Hour, minute, second and offset are
- * range-checked by the patterns and the day by `dayExists`, all before parsing,
- * as chrono does; second 60 stays unplaced (see the module header). The fraction
- * is cut or padded to three digits first. Never `Date.parse` on a display string.
- */
+/** Follow parsed_timestamp_epoch and windows_event_millis in the native timeline. */
 export function placedEpochMs(
-  record: Pick<EvtxChartRecord, "timestamp" | "timestampEpoch">,
+  record: Pick<EvtxChartRecord, "timestamp" | "timestampEpoch" | "originKind">,
 ): number | null {
   const epoch = record.timestampEpoch;
-  if (typeof epoch !== "number" || !Number.isFinite(epoch)) return null;
-  if (epoch !== 0) return epoch;
-  // U+2212 is read as "-" only as the offset sign, never between date parts.
-  const text = trimLikeRust(record.timestamp ?? "").replace(/\u2212(?=\d{2}:\d{2}$)/, "-");
-  if (RFC3339.test(text) && dayExists(text)) {
-    const parsed = Date.parse(
-      withMillisecondFraction(text.replace(/^(\d{4}-\d{2}-\d{2})[Tt ]/, "$1T").toUpperCase()),
-    );
-    return Number.isNaN(parsed) ? null : parsed;
-  }
-  if (NAIVE_ISO.test(text) && dayExists(text)) {
-    const parsed = Date.parse(`${withMillisecondFraction(text)}Z`);
-    return Number.isNaN(parsed) ? null : parsed;
-  }
-  return null;
+  if (epoch != null) return Number.isSafeInteger(epoch) ? epoch : null;
+  if (record.originKind === "log") return null;
+  const raw = trimLikeRust(record.timestamp ?? "").replace(/\u2212(?=\d{2}:\d{2}$)/, "-");
+  // The native parser represents second 60 as second 59 plus one second.
+  const leap = raw.slice(17, 19) === "60";
+  const text = leap ? `${raw.slice(0, 17)}59${raw.slice(19)}` : raw;
+  const naive = NAIVE_ISO.test(text);
+  if ((!naive && !RFC3339.test(text)) || !dayExists(text)) return null;
+  const normalized = naive ? `${text}Z` : text.replace(/^(\d{4}-\d{2}-\d{2})[Tt ]/, "$1T").toUpperCase();
+  const parsed = Date.parse(withMillisecondFraction(normalized));
+  return Number.isNaN(parsed) ? null : parsed + (leap ? 1_000 : 0);
 }
 
 /** The hour of day (0 to 23) of an event, or null when it has no usable time. */
 export function hourOfDay(
-  record: Pick<EvtxChartRecord, "timestamp" | "timestampEpoch">,
+  record: Pick<EvtxChartRecord, "timestamp" | "timestampEpoch" | "originKind">,
   mode: EvtxTimeZoneMode,
 ): number | null {
   const epoch = placedEpochMs(record);
@@ -380,6 +280,8 @@ export function buildHideRuleQualifier(
     if (rule.action !== "hide") continue;
     const query = rule.query.trim();
     if (!query) continue;
+    if ((rule.mode === "multipleStrings" || rule.mode === "allStrings") &&
+        !query.split(EVTX_STRING_QUERY_SEPARATOR).some((term) => term.trim())) continue;
     if (rule.mode === "eventIds") {
       const parsed = parseEventIdSelectors(query);
       if (parsed.invalid) continue;
@@ -432,51 +334,6 @@ function bump(tally: Map<string, IdTally>, record: EvtxChartRecord): void {
     });
 }
 
-/** A count as the tiles print it. */
-const count = (value: number) => value.toLocaleString();
-
-/**
- * The Errors delta: a ratio of the current count to the previous one, or the two counts when no
- * ratio can be said truthfully.
- *
- * The ratio is current over previous for an increase and a decrease alike (a drop to two fifths
- * reads 0.4, never 2.5 lower), to one decimal below 10 and to a whole number from 10, with ".0"
- * dropped. It is formed only from two non-zero counts that differ, and only when its rounded form
- * is neither 1 nor 0, so an arrow is never printed beside a number that says nothing moved or that
- * everything went. A previous count of 0 has no ratio at all and reads as a count against 0.
- */
-function errorsDelta(
-  current: number,
-  prior: number,
-  window: string,
-): { sublabel: string; trend: "up" | "down" | null } {
-  const counts = (text: string) => ({ sublabel: text, trend: null });
-  if (prior === 0 && current > 0) {
-    return counts(`${count(current)} new vs 0 in prior ${window}`);
-  }
-  if (current === 0 || prior === 0 || current === prior) {
-    return counts(`${count(current)} vs ${count(prior)} in prior ${window}`);
-  }
-  // Integer arithmetic, so a ratio near a rounding boundary is decided the same way everywhere.
-  const tenths = Math.round((current * 10) / prior);
-  if (tenths === 10 || tenths === 0) {
-    return counts(`${count(current)} vs ${count(prior)} in prior ${window}`);
-  }
-  const ratio = tenths >= 100 ? count(Math.round(current / prior)) : String(tenths / 10);
-  const trend = current > prior ? "up" : "down";
-  return { sublabel: `${TREND_GLYPH[trend]} ${ratio}\u00d7 vs prior ${window}`, trend };
-}
-
-/** The IDs of the current period that the previous one did not have. */
-function newIdCount(
-  current: ReadonlySet<string>,
-  prior: ReadonlySet<string>,
-): number {
-  let fresh = 0;
-  for (const id of current) if (!prior.has(id)) fresh += 1;
-  return fresh;
-}
-
 export function buildEvtxChartData(input: EvtxChartInput): EvtxChartData {
   const {
     records,
@@ -486,7 +343,6 @@ export function buildEvtxChartData(input: EvtxChartInput): EvtxChartData {
     timeZoneMode,
     loadedChannelCount,
     textLogCount,
-    comparison,
   } = input;
 
   const byLevel: Record<EvtxLevel, number> = {
@@ -514,7 +370,7 @@ export function buildEvtxChartData(input: EvtxChartInput): EvtxChartData {
 
   for (const record of records) {
     byLevel[record.level] += 1;
-    const isEvent = isEventRecord(record);
+    const isEvent = record.originKind !== "log";
     if (isEvent) {
       bump(allIds, record);
       if (record.level === "Warning") bump(warningIds, record);
@@ -582,11 +438,11 @@ export function buildEvtxChartData(input: EvtxChartInput): EvtxChartData {
   const channels = ranked.slice(0, CHANNEL_ROW_LIMIT);
   const omitted = ranked.slice(CHANNEL_ROW_LIMIT);
 
-  const heatRows = channels.map((bar) => ({
-    channel: bar.channel,
-    colorIndex: bar.colorIndex,
-    counts: perChannel.get(bar.channel)!.hours,
-  }));
+  const heatRows = channels.map(({ channel, colorIndex }) => {
+    const tally = perChannel.get(channel);
+    if (!tally) throw new Error(`Missing hourly counts for channel ${channel}`);
+    return { channel, colorIndex, counts: tally.hours };
+  });
   const maxCount = heatRows.reduce(
     (max, row) => Math.max(max, ...row.counts),
     0,
@@ -614,22 +470,15 @@ export function buildEvtxChartData(input: EvtxChartInput): EvtxChartData {
       : null;
   const topCritical = rankIds(criticalIds)[0];
 
-  const exact = chains?.counts.exact ?? 0;
-  const chainCount = chains ? exact + chains.counts.candidate : null;
-  // A zero from a bounded edge preview is not a definite zero: whenever the
-  // edges are a loaded subset the qualifier shows, whatever the count.
-  const chainsSublabel = !chains
-    ? null
-    : !chains.edgeInputComplete
-      ? `${exact} exact, loaded edges only`
-      : chainCount! > 0
-        ? `${exact} exact`
-        : null;
+  // An omitted edge can veto a link, so even a nonzero preview is not a lower bound.
+  const counts = chains?.edgeInputComplete ? chains.counts : null;
+  const chainCount = counts ? counts.exact + counts.candidate : null;
+  const chainsSublabel = chains && !chains.edgeInputComplete
+    ? "Not all edges loaded"
+    : counts && chainCount
+      ? `${counts.exact} exact`
+      : null;
 
-  const windowLabel = comparison ? chartWindowLabel(comparison.window) : "";
-  const errorsSublabel = comparison
-    ? errorsDelta(comparison.current.errors, comparison.prior.errors, windowLabel)
-    : null;
   const kpis: EvtxChartKpi[] = [
     {
       id: "events",
@@ -643,50 +492,31 @@ export function buildEvtxChartData(input: EvtxChartInput): EvtxChartData {
               "text log",
               "text logs",
             )}`,
-      trend: null,
-      comparative: false,
     },
-    {
-      id: "errors",
-      label: "Errors",
-      value: byLevel.Error,
-      sublabel: errorsSublabel?.sublabel ?? null,
-      trend: errorsSublabel?.trend ?? null,
-      comparative: errorsSublabel !== null,
-    },
+    { id: "errors", label: "Errors", value: byLevel.Error, sublabel: null },
     {
       id: "warnings",
       label: "Warnings",
       value: byLevel.Warning,
       sublabel: warningSublabel,
-      trend: null,
-      comparative: false,
     },
     {
       id: "critical",
       label: "Critical",
       value: byLevel.Critical,
       sublabel: topCritical ? `${topCritical.provider} ${topCritical.eventId}` : null,
-      trend: null,
-      comparative: false,
     },
     {
       id: "distinctIds",
       label: "Distinct event IDs",
       value: allIds.size,
-      sublabel: comparison
-        ? `${count(newIdCount(comparison.current.distinctIds, comparison.prior.distinctIds))} new vs prior ${windowLabel}`
-        : null,
-      trend: null,
-      comparative: comparison !== null && comparison !== undefined,
+      sublabel: null,
     },
     {
       id: "chains",
       label: "Correlation chains",
       value: chainCount,
       sublabel: chainsSublabel,
-      trend: null,
-      comparative: false,
     },
   ];
 
