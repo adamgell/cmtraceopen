@@ -20,17 +20,27 @@ beforeEach(() => {
   localStorage.clear();
 });
 
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 describe("useSavedFilterStore", () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
+  it("allocates one platform UUID when a filter is created and keeps it on update", () => {
+    const id = "11111111-2222-4333-8444-555555555555";
+    const randomUUID = vi.fn(() => id);
+    vi.stubGlobal("crypto", { randomUUID });
+
+    expect(saveNamed("Boot").id).toBe(id);
+    expect(saveNamed("boot").id).toBe(id);
+    expect(randomUUID).toHaveBeenCalledOnce();
   });
 
-  it("saves a filter when Web Crypto only exposes getRandomValues", () => {
-    vi.stubGlobal("crypto", {
-      getRandomValues: (bytes: Uint8Array) => bytes.fill(0xff),
-    });
+  it("leaves the library and persisted storage untouched without randomUUID", () => {
+    vi.stubGlobal("crypto", {});
 
-    expect(saveNamed("Boot errors").id).toBe("ffffffff-ffff-4fff-bfff-ffffffffffff");
+    expect(() => useSavedFilterStore.getState().save("Boot", criteria())).toThrow();
+    expect(useSavedFilterStore.getState().savedFilters).toEqual([]);
+    expect(localStorage.getItem("cmtraceopen-evtx-saved-filters")).toBeNull();
   });
 
   it("saves a filter and stamps it as used", () => {
@@ -38,13 +48,6 @@ describe("useSavedFilterStore", () => {
     expect(saved.name).toBe("Boot errors");
     expect(saved.lastUsed).not.toBeNull();
     expect(useSavedFilterStore.getState().savedFilters).toHaveLength(1);
-  });
-
-  it("requires platform entropy before saving a new filter", () => {
-    vi.stubGlobal("crypto", {});
-
-    expect(() => saveNamed("Boot errors")).toThrow(TypeError);
-    expect(useSavedFilterStore.getState().savedFilters).toEqual([]);
   });
   it("rejects persisted v1 and unknown versions while accepting layered v2", () => {
     const layered = {
