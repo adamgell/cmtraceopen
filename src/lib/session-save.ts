@@ -1,11 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
-import { save } from "@tauri-apps/plugin-dialog";
+import { message, save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { useLogStore, getCachedTabSnapshot } from "../stores/log-store";
 import { useUiStore } from "../stores/ui-store";
 import { useFilterStore } from "../stores/filter-store";
 import { useIntuneStore } from "../workspaces/intune/intune-store";
 import type { SessionFile, SessionTab } from "./session";
+
+// Match MAX_SESSION_BYTES in src-tauri/src/commands/file_ops.rs.
+const MAX_SESSION_BYTES = 16 * 1024 * 1024;
 
 interface FileHashResult {
   hash: string;
@@ -90,6 +93,15 @@ export async function saveSession(): Promise<string | null> {
     workspaceState,
   };
 
+  const content = JSON.stringify(session, null, 2);
+  if (new TextEncoder().encode(content).byteLength > MAX_SESSION_BYTES) {
+    await message("This session exceeds the 16 MiB limit. Close some tabs or shorten your filters and try again.", {
+      title: "Cannot Save Session",
+      kind: "error",
+    });
+    return null;
+  }
+
   const options = {
     title: "Save Session",
     filters: [{ name: "CMTrace Session", extensions: ["cmtrace"] }],
@@ -105,7 +117,7 @@ export async function saveSession(): Promise<string | null> {
   }
   if (!filePath) return null;
 
-  await writeTextFile(filePath, JSON.stringify(session, null, 2));
+  await writeTextFile(filePath, content);
 
   // Add to recent sessions
   useUiStore.getState().addRecentSession(filePath);

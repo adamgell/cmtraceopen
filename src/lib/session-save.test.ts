@@ -1,8 +1,11 @@
-import { save } from "@tauri-apps/plugin-dialog";
+import { message, save } from "@tauri-apps/plugin-dialog";
+import { useLogStore } from "../stores/log-store";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useUiStore } from "../stores/ui-store";
 import { saveSession } from "./session-save";
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn(), message: vi.fn() }));
 
 describe("saveSession", () => {
   beforeEach(() => {
@@ -37,6 +40,34 @@ describe("saveSession", () => {
     await expect(saveSession()).resolves.toBe("/tmp/other.CmTrAcE");
     expect(writeTextFile).toHaveBeenCalledExactlyOnceWith("/tmp/other.CmTrAcE", expect.any(String));
     expect(useUiStore.getState().recentSessions[0]).toBe("/tmp/other.CmTrAcE");
+  });
+
+  it("enforces the reader's 16 MiB limit in UTF-8 bytes before offering to overwrite", async () => {
+    const limit = 16 * 1024 * 1024;
+    const path = "/tmp/existing.cmtrace";
+    const bytes = () => new TextEncoder().encode(vi.mocked(writeTextFile).mock.calls.at(-1)![1]).length;
+    useUiStore.getState().openTab("/tmp/app.log", "app.log");
+    vi.mocked(save).mockResolvedValue(path);
+    const { findQuery } = useLogStore.getState();
+    try {
+      useLogStore.setState({ findQuery: "" });
+      await saveSession();
+      const prefix = "x".repeat(limit - bytes() - 1);
+      useLogStore.setState({ findQuery: prefix + "e" });
+      await expect(saveSession()).resolves.toBe(path);
+      expect(bytes()).toBe(limit);
+      vi.mocked(save).mockClear();
+      vi.mocked(writeTextFile).mockClear();
+      useUiStore.setState({ recentSessions: [] });
+      useLogStore.setState({ findQuery: prefix + "é" });
+      await expect(saveSession()).resolves.toBeNull();
+      expect(save).not.toHaveBeenCalled();
+      expect(writeTextFile).not.toHaveBeenCalled();
+      expect(useUiStore.getState().recentSessions).toEqual([]);
+      expect(message).toHaveBeenCalledWith(expect.stringContaining("16 MiB"), expect.objectContaining({ kind: "error" }));
+    } finally {
+      useLogStore.setState({ findQuery });
+    }
   });
 
   it("does not offer to save a tabless non-Log workspace", async () => {
