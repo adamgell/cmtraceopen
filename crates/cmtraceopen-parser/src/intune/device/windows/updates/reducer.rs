@@ -662,8 +662,10 @@ fn build_transaction(
             continue;
         }
         if key.joins(&report.key) {
-            if service_state.is_none() {
+            if service_evidence.is_empty() {
                 service_state = Some(report.state.clone());
+            } else if service_state.as_ref() != Some(&report.state) {
+                service_state = None;
             }
             service_evidence.push(report.context.evidence_ref.clone());
         }
