@@ -17,6 +17,31 @@ fn parse(paths: &[String]) -> EvtxParseResult {
 }
 
 #[test]
+fn remote_enumeration_preserves_the_reason_and_classifies_only_native_codes() {
+    use app_lib::event_log::query_failure::ChannelQueryError;
+
+    for code in [5, 1314, 1326, 86, 1327, 1385, 53, 1722, 15007] {
+        let (kind, reason) = match code {
+            53 | 1722 | 15007 => ("record", "remote source access denied (unrelated detail)"),
+            _ => ("accessDenied", "Accès refusé par le service distant."),
+        };
+        let failure =
+            ChannelQueryError::win32(code, reason.to_owned()).into_remote_enumeration_failure();
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({ "kind": kind, "reason": reason }),
+            "code {code}"
+        );
+    }
+    let failure =
+        ChannelQueryError::from("access denied".to_owned()).into_remote_enumeration_failure();
+    assert_eq!(
+        serde_json::to_value(failure).unwrap(),
+        serde_json::json!({ "kind": "record", "reason": "access denied" })
+    );
+}
+
+#[test]
 fn unmatched_wildcard_is_distinct_from_a_missing_file_on_both_wires() {
     let root = tempfile::tempdir().unwrap();
     let pattern = root.path().join("*.evtx").to_string_lossy().into_owned();
