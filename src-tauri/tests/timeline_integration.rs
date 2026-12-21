@@ -510,6 +510,21 @@ fn event_observation_is_independent_of_preview_budget() {
     assert!(pair.iter().all(|row| row.timestamp_ms == 1_000));
     assert!(pair.iter().any(|row| row.message == "first"));
     assert!(pair.iter().any(|row| row.message.contains("digest=")));
+    {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_timeline, event_record_reuse_gap, TimelineCorrelationStrength, TimelineItem,
+        };
+
+        let mut restored: Vec<TimelineItem> =
+            serde_json::from_str(&serde_json::to_string(pair).unwrap()).unwrap();
+        let mut peer = activity_event();
+        peer.event_record_id += 1;
+        restored.extend(build(&[], &[peer]).items);
+        let (edges, gaps) = correlate_timeline(&restored, &[]);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].strength, TimelineCorrelationStrength::Exact);
+        assert!(!gaps.contains(&event_record_reuse_gap()));
+    }
 
     assert!(timeline.edges.is_empty(), "{:?}", timeline.edges);
 
@@ -1467,6 +1482,54 @@ mod native_observation_identity {
         let restored = restored_rows(&[other]).items.remove(0);
         assert_eq!(restored.severity, TimelineSeverity::Error);
         check_restored_competitor(restored);
+    }
+
+    #[test]
+    fn restored_retained_messages_distinguish_same_time_originals() {
+        let mut other = activity_event();
+        other.message = "second record".into();
+        let mut pair = check_restored_competitor(restored_rows(&[other]).items.remove(0));
+        append(&mut pair, &[], &[]);
+        assert_no_exact_match(&pair);
+    }
+
+    #[test]
+    fn dropped_restored_copy_still_occupies_its_navigation_id() {
+        use cmtraceopen_parser::unified_timeline::{correlate_origins, correlate_timeline};
+
+        let mut later = activity_event();
+        later.timestamp_epoch = Some(2_000);
+        later.activity_id = Some("{second-activity}".into());
+        let mut peer = later.clone();
+        peer.event_record_id += 1;
+        peer.timestamp_epoch = Some(3_000);
+        let second = restored_rows(&[activity_event(), later, peer]);
+        assert_eq!(second.edges[0].strength, TimelineCorrelationStrength::Exact);
+        let endpoint = origin_id(&second.items[1].origin);
+        for timestamp in [Some(1_000), None] {
+            let mut first = activity_event();
+            first.timestamp_epoch = timestamp;
+            let mut combined = restored_rows(&[first.clone(), first]);
+            let copy = if timestamp.is_some() {
+                &combined.items[1].origin
+            } else {
+                &combined.unplaced[1].origin
+            };
+            assert_eq!(origin_id(copy), endpoint);
+            combined.items.extend_from_slice(&second.items[1..]);
+            (combined.edges, combined.coverage_gaps) =
+                correlate_timeline(&combined.items, &combined.unplaced);
+            assert_no_exact_match(&combined);
+            let origins = combined
+                .items
+                .iter()
+                .map(|item| &item.origin)
+                .chain(combined.unplaced.iter().map(|item| &item.origin));
+            (combined.edges, combined.coverage_gaps) = correlate_origins(origins);
+            assert_no_exact_match(&combined);
+            append(&mut combined, &[], &[]);
+            assert_no_exact_match(&combined);
+        }
     }
 
     #[test]

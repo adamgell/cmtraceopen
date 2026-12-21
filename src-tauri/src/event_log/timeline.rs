@@ -11,7 +11,7 @@ use cmtraceopen_parser::unified_timeline::{
     bundle_from_source, correlate_origins_with_prior_gaps, event_copy_key, event_copy_priority,
     event_origin_base_id, event_record_fields, event_record_reuse_gap, from_log_entry,
     has_reused_event_record_numbers, is_transport_projected, merge, origin_sort_cmp,
-    retained_omissions, TimelineCorrelationEdge, TimelineCoverageGap, TimelineItem,
+    retained_omissions, timeline_rows, TimelineCorrelationEdge, TimelineCoverageGap, TimelineItem,
     TimelineOmission, TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem,
     UnplacedReason, MAX_TIMELINE_CORRELATION_ORIGINS, REUSED_EVENT_RECORD_ID,
     TRANSPORT_PROJECTED_EVENT,
@@ -548,7 +548,7 @@ struct EventOccurrence {
 }
 
 fn event_occurrences<'a>(
-    origins: impl Iterator<Item = (&'a TimelineOrigin, Option<(i64, TimelineSeverity)>)> + Clone,
+    origins: impl Iterator<Item = (&'a TimelineOrigin, Option<&'a TimelineItem>)> + Clone,
     retained_len: usize,
 ) -> Vec<EventOccurrence> {
     // Borrow the IDs during planning so large input retains no second owned copy of every ID.
@@ -568,7 +568,7 @@ fn event_occurrences<'a>(
                 continue;
             }
             if let Some(known) = placement {
-                *reused |= *first_placement.get_or_insert(known) != known;
+                *reused |= known.conflicts_with_retained(first_placement);
             }
             // Compare public evidence before overlap projection hides a restored row.
             if let Some(previous) = *first_origin {
@@ -601,8 +601,10 @@ fn event_occurrences<'a>(
                 if mixed_bases.contains(base) && !is_transport_projected(origin) {
                     native_placements
                         .entry((base, event_record_fields(origin)))
+                        .or_insert_with(HashMap::new)
+                        .entry(placement.map(|item| (item.timestamp_ms, item.severity)))
                         .or_insert_with(std::collections::HashSet::new)
-                        .insert(placement);
+                        .insert(placement.and_then(TimelineItem::retained_message));
                 }
             }
         }
@@ -648,9 +650,15 @@ fn event_occurrences<'a>(
                     && native_placements
                         .get(&(base, event_record_fields(origin)))
                         .is_some_and(|placements| {
-                            placement.is_none()
-                                || placements.contains(&None)
-                                || placements.contains(&placement)
+                            let Some(item) = placement else { return true };
+                            placements.contains_key(&None)
+                                || placements
+                                    .get(&Some((item.timestamp_ms, item.severity)))
+                                    .is_some_and(|messages| {
+                                        item.message_projected
+                                            || messages.contains(&None)
+                                            || messages.contains(&item.retained_message())
+                                    })
                         }),
             }
         })
@@ -838,7 +846,7 @@ fn refresh_correlations_with_limit(
         projection.origins,
         omitted_origins,
         prior_gaps,
-        &timeline.items,
+        timeline_rows(&timeline.items, &timeline.unplaced),
     );
     let reuse_gap = event_record_reuse_gap();
     if !gaps.contains(&reuse_gap) && has_reused_event_record_numbers(origins()) {
@@ -1110,13 +1118,7 @@ impl TimelineBuilder {
         let mut unplaced = self.log_unplaced;
         let rows = placed
             .iter()
-            .map(|item| {
-                (
-                    &item.origin,
-                    item.omission,
-                    Some((item.timestamp_ms, item.severity)),
-                )
-            })
+            .map(|item| (&item.origin, item.omission, Some(item)))
             .chain(
                 unplaced
                     .iter()
@@ -1132,9 +1134,7 @@ impl TimelineBuilder {
         let prior_gaps: Vec<_> = omissions.iter().collect();
         let retained_len = retained.clone().count();
         let pending = self.events.iter().map(|event| match &event.item {
-            PendingEventItem::Placed(item) => {
-                (&item.origin, Some((item.timestamp_ms, item.severity)))
-            }
+            PendingEventItem::Placed(item) => (&item.origin, Some(item)),
             PendingEventItem::Unplaced(item) => (&item.origin, None),
         });
         let mut occurrences = event_occurrences(retained.chain(pending), retained_len).into_iter();
