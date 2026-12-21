@@ -64,7 +64,7 @@ pub fn determine_stage_from_log(sessions: &[LogSession]) -> SecureBootStage {
 mod tests {
     use super::*;
     use crate::secureboot::models::{LogSession, LogSource, SecureBootScanState, SecureBootStage};
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     fn base_enabled() -> SecureBootScanState {
         SecureBootScanState {
@@ -147,7 +147,7 @@ mod tests {
     fn make_detect_session(result_stage: Option<SecureBootStage>) -> LogSession {
         LogSession {
             source: LogSource::Detect,
-            started_at: Utc::now(),
+            started_at: Timestamp::now().into(),
             ended_at: None,
             result_stage,
             result_outcome: None,
@@ -182,7 +182,7 @@ mod tests {
     fn log_stage_ignores_non_detect_sources() {
         let sessions = vec![LogSession {
             source: LogSource::Remediate,
-            started_at: Utc::now(),
+            started_at: Timestamp::now().into(),
             ended_at: None,
             result_stage: Some(SecureBootStage::Stage5),
             result_outcome: None,

@@ -710,7 +710,7 @@ fn validate_manifest_and_storage(
             let captured_utc = artifact["capturedUtc"]
                 .as_str()
                 .expect("capturedUtc was checked as a string");
-            if chrono::DateTime::parse_from_rfc3339(captured_utc).is_err() {
+            if cmtraceopen_parser::timestamp::parse_rfc3339(captured_utc).is_err() {
                 return Err(format!(
                     "{scenario}/{artifact_id}: capturedUtc is not RFC 3339"
                 ));
@@ -1592,9 +1592,13 @@ fn validate_contract(
         }
         let declared_utc = timestamp["normalizedUtc"].as_str().map(str::to_owned);
         let parsed_utc = evidence.timestamp.utc_millis.map(|millis| {
-            chrono::DateTime::from_timestamp_millis(millis)
-                .expect("fixture timestamp is representable")
-                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+            let instant = jiff::Timestamp::from_millisecond(millis)
+                .expect("fixture timestamp is representable");
+            if millis.rem_euclid(1000) == 0 {
+                format!("{instant:.0}")
+            } else {
+                format!("{instant:.3}")
+            }
         });
         if declared_utc != parsed_utc {
             return Err(format!(
