@@ -65,7 +65,7 @@ import {
 
 const DEFAULT_DETAIL_HEIGHT = 300;
 const MIN_DETAIL_HEIGHT = 100;
-const MAX_DETAIL_RATIO = 0.7;
+const MAX_DETAIL_RATIO = 0.4;
 const DIAGNOSIS_DEBOUNCE_MS = 75;
 
 const NOT_IMPLEMENTED = "Not implemented in this phase";
@@ -391,19 +391,21 @@ export function EventLogWorkspace() {
   const effectiveDockHeight = Math.min(Math.max(dockHeight, MIN_DOCK_HEIGHT), dockMax);
 
   const [detailHeight, setDetailHeight] = useState(DEFAULT_DETAIL_HEIGHT);
+  const detailRef = useRef<HTMLDivElement>(null);
   const resizeRef = useRef<{ startY: number; startHeight: number } | null>(
     null,
   );
 
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
-      if (!resizeRef.current) return;
+      const table = detailRef.current?.parentElement;
+      if (!resizeRef.current || !table) return;
       const delta = resizeRef.current.startY - e.clientY;
       const newHeight = Math.max(
         MIN_DETAIL_HEIGHT,
         Math.min(
           resizeRef.current.startHeight + delta,
-          window.innerHeight * MAX_DETAIL_RATIO,
+          table.clientHeight * MAX_DETAIL_RATIO,
         ),
       );
       setDetailHeight(newHeight);
@@ -601,10 +603,10 @@ export function EventLogWorkspace() {
     <>
       <div
         style={{
-          height: "320px",
-          minHeight: "240px",
-          maxHeight: "50vh",
-          flexShrink: 0,
+          // Share the space left by the toolbar, notices and details with the record grid.
+          flex: "1 1 0",
+          minHeight: 0,
+          maxHeight: "320px",
           overflowY: "auto",
           overflowX: "hidden",
         }}
@@ -621,7 +623,7 @@ export function EventLogWorkspace() {
           pending={timelinePending}
         />
       </div>
-      <div style={{ flex: 1, overflow: "hidden" }}>
+      <div style={{ flex: "2 1 0", minHeight: 0, overflow: "hidden" }}>
         <EvtxTimeline nowEpoch={nowEpoch} />
       </div>
 
@@ -636,18 +638,21 @@ export function EventLogWorkspace() {
               flexShrink: 0,
             }}
             onMouseDown={(e) => {
+              if (!detailRef.current) return;
               e.preventDefault();
               resizeRef.current = {
                 startY: e.clientY,
-                startHeight: detailHeight,
+                startHeight: detailRef.current.getBoundingClientRect().height,
               };
               document.body.style.cursor = "row-resize";
               document.body.style.userSelect = "none";
             }}
           />
           <div
+            ref={detailRef}
             style={{
               height: `${detailHeight}px`,
+              maxHeight: `${MAX_DETAIL_RATIO * 100}%`,
               flexShrink: 0,
               overflow: "hidden",
             }}
