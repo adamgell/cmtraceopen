@@ -77,14 +77,14 @@ test("release evidence retains the uploaded AppImage and report under their bund
   assert.ok(build.includes("args: --target ${{ matrix.target }}"));
   assert.ok(evidence.startsWith("Upload AppImage inspection evidence\n"));
   assert.match(evidence, /if: runner\.os == 'Linux'\n/);
-  assert.match(evidence, /uses: actions\/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a /);
+  assert.match(evidence, /uses: actions\/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 /);
   assert.ok(evidence.includes("name: appimage-abi-${{ matrix.label }}"));
   assert.match(evidence, /if-no-files-found: error/);
   assert.doesNotMatch(evidence, /continue-on-error|always\(\)|\n\s+run:/);
   const paths = evidence.match(/          path: \|\n((?:            .+\n)+)/)?.[1]
     .trim().split("\n").map((path) => path.trim());
   const root = "src-tauri/target/${{ matrix.target }}/release/bundle/";
-  // upload-artifact@043fb46's multi-path LCA is bundle/, so the downloaded
+  // upload-artifact's multi-path root is bundle/, so the downloaded
   // artifact has appimage/<name>.AppImage and provenance/appimage-abi.json.
   assert.deepEqual(paths, [root + "appimage/*.AppImage", root + "provenance/appimage-abi.json"]);
 });

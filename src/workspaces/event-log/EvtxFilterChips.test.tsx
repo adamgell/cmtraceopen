@@ -172,6 +172,34 @@ describe("buildFilterChips, the transient criteria", () => {
     expect(local.title).toMatch(/\(UTC[+-]\d\d:\d\d\)$/);
   });
 
+  it("distinguishes the two occurrences of a repeated local hour on the Time chip", () => {
+    const startMs = Date.UTC(2026, 10, 1, 5, 30);
+    const endMs = Date.UTC(2026, 10, 1, 6, 30);
+    const transition = Date.UTC(2026, 10, 1, 6);
+    const offset = vi.spyOn(Date.prototype, "getTimezoneOffset").mockImplementation(function (this: Date) {
+      return this.getTime() < transition ? 240 : 300;
+    });
+    const hour = vi.spyOn(Date.prototype, "getHours").mockReturnValue(1);
+    const minute = vi.spyOn(Date.prototype, "getMinutes").mockReturnValue(30);
+    const day = vi.spyOn(Date.prototype, "getDate").mockReturnValue(1);
+    const month = vi.spyOn(Date.prototype, "getMonth").mockReturnValue(10);
+    try {
+      const timeRange = { startMs, endMs };
+      const local = buildFilterChips(input({ timeRange, timeZoneMode: "local" }))[0];
+      const label = `Time: brushed 01:30 (UTC-04:00)${SEP}01:30 (UTC-05:00)`;
+      expect(local.label).toBe(label);
+      expect(local.title).toBe(label);
+      const utc = buildFilterChips(input({ timeRange, timeZoneMode: "utc" }))[0];
+      expect(utc.title).toBe(`Time: brushed 05:30${SEP}06:30 (UTC)`);
+    } finally {
+      month.mockRestore();
+      day.mockRestore();
+      minute.mockRestore();
+      hour.mockRestore();
+      offset.mockRestore();
+    }
+  });
+
   it("adds the date when the range crosses a day, and seconds below two minutes", () => {
     const across = buildFilterChips(
       input({
@@ -189,14 +217,14 @@ describe("buildFilterChips, the transient criteria", () => {
     expect(short.label).toBe(`Time: brushed 09:00:10${SEP}09:01:05`);
   });
 
-  it("says in the tooltip how many events the range hides for want of a timestamp, and leaves the line out at zero", () => {
+  it("counts hidden rows without timestamps and omits the line at zero", () => {
     const tooltip = (untimedHiddenCount: number) =>
       buildFilterChips(input({ timeRange: RANGE, timeZoneMode: "utc", untimedHiddenCount }))[0].title;
     expect(tooltip(0)).not.toMatch(/timestamp/);
     expect(tooltip(1)).toBe(
-      `Time: brushed 09:00${SEP}09:45 (UTC)\n1 event without a timestamp is hidden by this range`,
+      `Time: brushed 09:00${SEP}09:45 (UTC)\n1 row without a timestamp is hidden by this range`,
     );
-    expect(tooltip(1234)).toMatch(/\n1,234 events without a timestamp are hidden by this range$/);
+    expect(tooltip(1234)).toMatch(/\n1,234 rows without a timestamp are hidden by this range$/);
   });
 
   it("makes a Finding chip and a Chain chip from the scope's kind and title", () => {
@@ -805,12 +833,28 @@ describe("EvtxFilterChips with the transient criteria", () => {
     render(<EvtxFilterChips visibleCount={3} loadedCount={9} untimedHiddenCount={2} />);
     expect(screen.getByText(`Time: brushed 09:00${SEP}09:45`)).toHaveAttribute(
       "title",
-      `Time: brushed 09:00${SEP}09:45 (UTC)\n2 events without a timestamp are hidden by this range`,
+      `Time: brushed 09:00${SEP}09:45 (UTC)\n2 rows without a timestamp are hidden by this range`,
     );
     expect(screen.getByText("Finding: MDM enrollment failed")).toHaveAttribute(
       "title",
       "Finding: MDM enrollment failed\n3 events in this scope.",
     );
+  });
+
+  it("discloses untimed open log entries even when the brush leaves no rows", () => {
+    seedWithTransient({ timeRange: RANGE }, { timeZoneMode: "utc" });
+    const { rerender } = render(
+      <EvtxFilterChips visibleCount={0} loadedCount={0} untimedLogCount={1} />,
+    );
+    expect(screen.getByText("1 open log entry without a timestamp is hidden by this range.")).toBeVisible();
+    rerender(<EvtxFilterChips visibleCount={0} loadedCount={2} untimedHiddenCount={2} untimedLogCount={3} />);
+    expect(screen.getByText("3 open log entries without a timestamp are hidden by this range.")).toBeVisible();
+    expect(screen.getByText(`Time: brushed 09:00${SEP}09:45`)).toHaveAttribute(
+      "title",
+      `Time: brushed 09:00${SEP}09:45 (UTC)\n2 rows without a timestamp are hidden by this range`,
+    );
+    rerender(<EvtxFilterChips visibleCount={0} loadedCount={2} untimedLogCount={0} />);
+    expect(screen.queryByText(/open log entr.*without a timestamp/)).toBeNull();
   });
 
   it("removes the time range alone, and the scope alone", () => {

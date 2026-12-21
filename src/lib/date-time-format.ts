@@ -67,7 +67,8 @@ export function formatDisplayTime(value: DateLikeValue): string | null {
 }
 
 export function formatLogEntryTimestamp(entry: Pick<LogEntry, "timestamp" | "timestampDisplay" | "firewall">): string | null {
-  if (entry.firewall) return entry.timestampDisplay;
+  // Keep partial wall clocks as written. JavaScript Date can assign a year.
+  if (entry.firewall || entry.timestamp == null) return entry.timestampDisplay;
   return formatDisplayDateTime(entry.timestampDisplay ?? entry.timestamp);
 }
 

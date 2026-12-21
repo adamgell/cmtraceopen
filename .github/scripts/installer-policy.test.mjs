@@ -55,3 +55,39 @@ describe("MSI DISABLEUPDATECHECKS policy (#576)", () => {
     assert.match(executable, /exit 1/);
   });
 });
+
+describe("Windows MSI signing", () => {
+  it("leaves signing to the release workflows", async () => {
+    const pkg = JSON.parse(
+      await readFile(path.join(repoRoot, "src-tauri/installer/package.signed.json"), "utf8")
+    );
+    assert.equal(pkg.digitalSignature, undefined);
+    assert.equal(pkg.msi.digitalSignature, undefined);
+  });
+
+  for (const [workflow, stem, verify] of [
+    ["codesign.yml", "CMTrace-Open_${{ env.VERSION }}", "Verify signed MSI"],
+    ["cmtrace-nightly-signed.yml", "${{ env.ASSET_PREFIX }}", "Verify MSI output and signature"],
+  ]) {
+    it(`${workflow} signs the exact MSI after packaging and before verification`, async () => {
+      const source = await readFile(path.join(repoRoot, ".github/workflows", workflow), "utf8");
+      const steps = source.replaceAll("\r\n", "\n").split(/^      - /m);
+      const build = steps.findIndex((s) => s.startsWith("name: Build MSI with mpdev\n"));
+      const check = steps.findIndex((s) => s.startsWith(`name: ${verify}\n`));
+      const attest = steps.findIndex((s) => s.startsWith("name: Attest MSI\n"));
+      assert.ok(build > 0 && build < check && check < attest);
+      assert.doesNotMatch(steps[build], /secrets\.|AZURE_|SIGNING_/);
+      const signer = steps.slice(0, build).find((s) => /^name: Sign (release|nightly) EXEs\n/.test(s));
+      const pin = signer.match(/^ +uses: (azure\/trusted-signing-action@[a-f0-9]{40})\b/m)?.[1];
+      assert.ok(pin);
+      const signing = steps.slice(build + 1, check).filter((s) => s.includes(`uses: ${pin}`));
+      assert.equal(signing.length, 1);
+      const inputs = signing[0].split("\n").map((line) => line.trim());
+      const target = "${{ github.workspace }}\\release-artifacts\\" + stem + "_${{ matrix.artifact_suffix }}.msi";
+      assert.deepEqual(inputs.filter((s) => /^files(?:-|:)/.test(s)), [`files: ${target}`]);
+      assert.ok(inputs.includes("file-digest: SHA256"));
+      assert.ok(inputs.includes("timestamp-rfc3161: http://timestamp.acs.microsoft.com"));
+      assert.ok(inputs.includes("timestamp-digest: SHA256"));
+    });
+  }
+});

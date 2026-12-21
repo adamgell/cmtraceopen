@@ -18,6 +18,14 @@
 /** Which clock event times are shown in. */
 export type EvtxTimeZoneMode = "local" | "utc";
 
+/** Match native Option ordering and keep unplaced rows separate from epoch zero. */
+export function compareEventTimes(a: number | null, b: number | null): number {
+  if (a === b) return 0;
+  if (a === null) return -1;
+  if (b === null) return 1;
+  return a - b;
+}
+
 const pad = (value: number, width = 2) => String(value).padStart(width, "0");
 
 /**
@@ -147,6 +155,11 @@ export function formatTimeRange(startMs: number, endMs: number, mode: EvtxTimeZo
     const clock = formatClock(epochMs, mode, withSeconds);
     return crossesDays ? `${MONTH_ABBREVIATIONS[month]} ${day} ${clock}` : clock;
   };
+  const startZone = timeZoneLabel(mode, startMs);
+  const endZone = timeZoneLabel(mode, endMs);
+  if (startZone !== endZone) {
+    return `${end(startMs)} (${startZone})${TIME_RANGE_SEPARATOR}${end(endMs)} (${endZone})`;
+  }
   return `${end(startMs)}${TIME_RANGE_SEPARATOR}${end(endMs)}`;
 }
 
