@@ -410,8 +410,13 @@ function reportInterruptedFirewallReread(stopped: StoppedWatches): void {
   });
 }
 
-function cacheBatchResults(results: readonly ParseResult[]): void {
-  const registryPaths = new Set(useUiStore.getState().openTabs
+function cacheBatchResults(results: readonly ParseResult[], staged: boolean): void {
+  const { openTabs, currentPlatform } = useUiStore.getState();
+  const textPaths = staged
+    ? new Set(openTabs.filter((tab) => tab.fileKind !== "registry")
+        .map((tab) => normalizeLogPath(tab.filePath, currentPlatform)))
+    : null;
+  const registryPaths = new Set(openTabs
     .filter((tab) => tab.fileKind === "registry").map((tab) => tab.filePath));
   const replaced = new Set(results
     .filter((result) => result.parserSelection.parser !== "registry" && registryPaths.has(result.filePath))
@@ -420,6 +425,9 @@ function cacheBatchResults(results: readonly ParseResult[]): void {
 
   const state = useLogStore.getState();
   for (const result of results) {
+    // A different file can make the batch usable while this registry export is skipped.
+    if (result.parserSelection.parser === "registry" &&
+        textPaths?.has(normalizeLogPath(result.filePath, currentPlatform))) continue;
     state.registerFirewallSource(result);
     setCachedTabSnapshot(result.filePath, {
       entries: result.entries,
@@ -553,7 +561,7 @@ async function loadFolderProgressive(
     }
   }
 
-  cacheBatchResults(allResults);
+  cacheBatchResults(allResults, keepSourceOnFailure);
   if (!isCurrentTabSwitch(loadGeneration)) return [];
 
   // Build aggregate view — use Array.concat or indexed copy instead of
@@ -1165,7 +1173,7 @@ export async function loadFilesAsLogSource(
       }
     }
 
-    cacheBatchResults(results);
+    cacheBatchResults(results, keepSourceOnFailure);
     if (!isCurrentTabSwitch(loadGeneration)) return null;
 
     // Build aggregate view — avoid push(...spread) to prevent call stack overflow
