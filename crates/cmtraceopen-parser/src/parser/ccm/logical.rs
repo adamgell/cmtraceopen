@@ -577,7 +577,7 @@ fn parse_timestamp_fields(date: Option<&str>, time: Option<&str>) -> ImeClock {
         return ImeClock::default();
     };
     // Rotated-record identity uses the source clock, including sub-millisecond digits.
-    let remainder = fraction.get(3..).unwrap_or_default();
+    let remainder = fraction.get(3..).unwrap_or_default().trim_end_matches('0');
     let wall = crate::parser::civil_date(year, month, day)
         .and_then(|date| crate::parser::civil_time(date, hour, minute, second, millis));
     ImeClock {
