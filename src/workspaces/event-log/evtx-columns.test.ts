@@ -8,6 +8,10 @@ import {
   columnWidth,
   defaultColumnConfig,
   EVTX_COLUMNS,
+  MAX_INSERTION_STRING_COLUMNS,
+  discoverInsertionStrings,
+  retainedInsertionStrings,
+  stringColumnPosition,
   moveColumn,
   sanitizeColumnConfig,
   type EvtxColumnId,
@@ -172,6 +176,31 @@ describe("columnValue", () => {
 });
 
 describe("the timestamp column", () => {
+  it("leaves an unparsed Windows timestamp blank in both zones", () => {
+    for (const originKind of ["event", undefined] as const) {
+      const event = record({ originKind, timestamp: "raw-timestamp-only", timestampEpoch: null });
+      for (const zone of ["utc", "local"] as const) {
+        expect(columnValue(event, "timestamp", zone)).toBe("");
+      }
+    }
+  });
+
+  it("keeps a yearless archive stamp and still formats genuine epoch zero", () => {
+    const source = "logs.zip::mixed.log";
+    const yearless = record({
+      originKind: "log", sourceLabel: source, channel: source, eventRecordId: 3,
+      timestamp: "Jul 29 09:15:32", timestampEpoch: null,
+    });
+    const epoch = record({
+      originKind: "log", sourceLabel: source, channel: source, eventRecordId: 1,
+      timestamp: "1970-01-01 01:00:00.000", timestampEpoch: 0,
+    });
+    for (const zone of ["utc", "local"] as const) {
+      expect(columnValue(yearless, "timestamp", zone)).toBe("Jul 29 09:15:32");
+      expect(columnValue(epoch, "timestamp", zone)).toBe(formatEventTime(0, zone));
+    }
+  });
+
   it("agrees with the day the same record groups under", () => {
     // The bug this replaced: the column printed the raw UTC string Windows wrote while grouping
     // bucketed by local date, so an evening event could show a UTC time from the following day
@@ -254,6 +283,18 @@ describe("map columns", () => {
     const visible = visibleColumns(config);
     expect(visible.map((c) => c.id)).toEqual(["level", mappedColumnId("RemoteHost")]);
     expect(columnWidth(config, visible[1])).toBe(200);
+  });
+
+  it("rejects an insertion-string id that is not the canonical spelling", () => {
+    // Only what `stringColumnId` writes is a column: a persisted configuration
+    // carrying `string:1.5`, `string:1e0` or `string:01` names nothing, and
+    // accepting it lets a stray id inflate the discovered count or reach the
+    // renderer as a fractional position.
+    for (const id of ["string:1.5", "string:1e0", "string:01", "string: 2", "string:0", "string:11"]) {
+      expect(stringColumnPosition(id)).toBeNull();
+    }
+    expect(stringColumnPosition("string:1")).toBe(1);
+    expect(stringColumnPosition("string:10")).toBe(10);
   });
 
   it("still rejects an id that is neither fixed nor a map column", () => {
@@ -435,5 +476,131 @@ describe("column configurations saved before the links column existed", () => {
     });
     expect(loaded.order).toEqual(["level", "message", "links"]);
     expect(columnWidth(loaded, columnSpec("links"))).toBe(60);
+  });
+});
+
+describe("insertion-string columns", () => {
+
+  it("offers a column per value the records carry, after the map columns", () => {
+    const columns = availableColumns(["PayloadData1"], 3).map((column) => column.id);
+    expect(columns).toEqual([
+      ...EVTX_COLUMNS.map((column) => column.id),
+      "mapped:PayloadData1",
+      "string:1",
+      "string:2",
+      "string:3",
+    ]);
+  });
+
+  it("counts the widest record and stops at the cap", () => {
+    expect(
+      discoverInsertionStrings([record({ insertionStrings: ["1"] })])
+    ).toBe(1);
+    expect(
+      discoverInsertionStrings([
+        record({ insertionStrings: ["1"] }),
+        record({
+          insertionStrings: Array.from({ length: 14 }, (_, index) =>
+            `${index}`
+          ),
+        }),
+      ])
+    ).toBe(MAX_INSERTION_STRING_COLUMNS);
+    expect(availableColumns([], 99)).toHaveLength(
+      EVTX_COLUMNS.length + MAX_INSERTION_STRING_COLUMNS
+    );
+  });
+
+  it("renders the value in that position and nothing for a shorter record", () => {
+    const wide = record({
+      insertionStrings: ["Contoso", "2.1"],
+    });
+    expect(columnValue(wide, "string:1")).toBe("Contoso");
+    expect(columnValue(wide, "string:2")).toBe("2.1");
+    expect(columnValue(wide, "string:3")).toBe("");
+    expect(columnValue(record(), "string:1")).toBe("");
+  });
+
+  it("keeps a stored insertion-string column and refuses one past the cap", () => {
+    const kept = sanitizeColumnConfig({
+      order: ["level", "string:2"],
+      widths: { "string:2": 90 },
+    });
+    expect(kept.order).toEqual(["level", "string:2"]);
+    expect(kept.widths["string:2"]).toBe(90);
+    expect(sanitizeColumnConfig({ order: ["level", "string:11"] }).order).toEqual([
+      "level",
+    ]);
+    expect(sanitizeColumnConfig({ order: ["level", "string:0"] }).order).toEqual([
+      "level",
+    ]);
+  });
+
+  it("resolves their label from the id alone", () => {
+    expect(visibleColumns(config(["string:2"])).map((spec) => spec.label)).toEqual([
+      "String 2",
+    ]);
+  });
+
+  it("keeps an arranged column offerable when the records are narrower", () => {
+    const arranged = sanitizeColumnConfig({ order: ["level", "string:3"] });
+    expect(retainedInsertionStrings(arranged)).toBe(3);
+
+    const narrowerRecords = [record({ insertionStrings: ["1"] })];
+    const offered = availableColumns(
+      [],
+      Math.max(
+        discoverInsertionStrings(narrowerRecords),
+        retainedInsertionStrings(arranged)
+      )
+    ).map((column) => column.id);
+    expect(offered).toContain("string:3");
+    expect(offered).not.toContain("string:4");
+
+    // A hidden column keeps its width, so it stays offerable too.
+    expect(retainedInsertionStrings(config([], { "string:4": 90 }))).toBe(4);
+  });
+
+  it("preserves observed empty positions without including derived display fields", () => {
+    // Existing native parser fixture: an_empty_field_still_holds_its_insertion_position.
+    const sparse = record({
+      eventData: [{ name: "First", value: "alpha" }, { name: "Third", value: "gamma" }, { name: "EventPayload", value: "derived" }],
+      insertionStrings: ["alpha", "", "gamma"],
+    });
+    expect(discoverInsertionStrings([sparse])).toBe(3);
+    expect(columnValue(sparse, "string:1")).toBe("alpha");
+    expect(columnValue(sparse, "string:2")).toBe("");
+    expect(columnValue(sparse, "string:3")).toBe("gamma");
+    expect(columnValue(sparse, "string:4")).toBe("");
+  });
+
+  it.each([undefined, null, []].map(value => [value]))("never infers insertion positions from display data (%s)", (insertionStrings) => {
+    const unknown = record({ eventData: [{ name: "Data3", value: "gamma" }], insertionStrings });
+    expect(discoverInsertionStrings([unknown])).toBe(0);
+    expect(columnValue(unknown, "string:3")).toBe("");
+    expect(columnValue(unknown, "string:1")).toBe("");
+  });
+
+  it("is hidden until an operator asks for it", () => {
+    expect(defaultColumnConfig().order).not.toContain("string:1");
+  });
+
+  it.each([undefined, 190])("keeps a toggled-off string column offerable after restoring its layout (width %s)", (width) => {
+    const shown = sanitizeColumnConfig(toggleColumn(defaultColumnConfig(), "string:3"));
+    if (width !== undefined) shown.widths["string:3"] = width;
+    const hidden = sanitizeColumnConfig(toggleColumn(shown, "string:3"));
+    const restored = sanitizeColumnConfig(JSON.parse(JSON.stringify(hidden)));
+    const narrowerRecords = [record({ insertionStrings: ["1"] })];
+    const offered = availableColumns([], Math.max(
+      discoverInsertionStrings(narrowerRecords),
+      retainedInsertionStrings(restored),
+    ));
+
+    expect(restored.order).not.toContain("string:3");
+    expect(offered.map((column) => column.id)).toContain("string:3");
+    const reshown = sanitizeColumnConfig(toggleColumn(restored, "string:3"));
+    const stringColumn = visibleColumns(reshown).find((column) => column.id === "string:3");
+    if (!stringColumn) throw new Error("String 3 was not restored");
+    expect(columnWidth(reshown, stringColumn)).toBe(width ?? 140);
   });
 });

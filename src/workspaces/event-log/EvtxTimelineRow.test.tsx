@@ -27,6 +27,7 @@ import {
   resolveEvtxRowVisualState,
   shortChannelName,
 } from "./EvtxTimelineRow";
+import { requireElement, requireSelector } from "./evtx-test-dom";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import type { EvtxLevel, EvtxRecord } from "./types";
 
@@ -135,7 +136,7 @@ describe("EvtxTimelineRow triage state", () => {
 
     const row = screen.getByRole("row");
     expect(row).toHaveAttribute("aria-selected", "true");
-    expect(row).toHaveAttribute("aria-rowindex", "1");
+    expect(row).toHaveAttribute("aria-rowindex", "2");
     expect(row).toHaveAttribute("data-marker-category", "investigate");
     expect(row).toHaveAttribute("data-evtx-visual-state", "selected");
     expect(row).toHaveAttribute(
@@ -595,8 +596,7 @@ describe.each(THEMES)("EvtxTimelineRow rendering in the %s theme", (_id, theme) 
           // Inside the mark's box, so a cell's clipping cannot cut off the left edge of a match
           // that starts the cell. An outline takes no layout space.
           expect(mark.style.outlineOffset, `${role} highlight outline offset`).toBe("-1px");
-          // The outline shorthand is reported as written, not normalized to rgb().
-          expect(outlineColor(mark), `${role} highlight outline`).toBe(palette.highlight);
+          expect(asStyle(outlineColor(mark)), `${role} highlight outline`).toBe(asStyle(palette.highlight));
           expect(mark.getAttribute("style"), `${role} highlight underline`).toMatch(
             /text-decoration-line:\s*underline/,
           );
@@ -621,7 +621,7 @@ describe("the quick-filter highlight on rows its tint would swallow", () => {
       quickFilterMatch: true,
     });
     const row = styleOf(screen.getByRole("row"));
-    const mark = cell(/^Description:/).querySelector<HTMLElement>("mark")!;
+    const mark = requireElement(cell(/^Description:/).querySelector("mark"), "a mark in the Description cell");
     const background = toHex(row.backgroundColor, theme);
     // The classic Warning tint is the browser's own highlight yellow, so a default mark vanishes.
     expect(background).toBe("#ffff00");
@@ -653,7 +653,7 @@ describe("the quick-filter highlight on rows its tint would swallow", () => {
     setTheme("light");
     for (const level of LEVELS) {
       renderRow({ record: highlightRecord(level), quickFilter: HIGHLIGHT_FILTER, quickFilterMatch: true });
-      const mark = cell(/^Description:/).querySelector<HTMLElement>("mark")!;
+      const mark = requireElement(cell(/^Description:/).querySelector("mark"), `a mark in the ${level} Description cell`);
       expect(mark.style.backgroundColor, `${level} fill`).toBe("transparent");
       expect(mark.style.outline, `${level} outline`).not.toBe("");
       cleanup();
@@ -805,6 +805,7 @@ describe("EvtxTimelineRow layout and typography (spec D1, D4, 8.7)", () => {
       const element = styleOf(cell(new RegExp(`^${column.label}:`)));
       if (column.label === "Description") {
         expect(element.flexGrow).toBe("1");
+        expect(element.minWidth).toBe("120px");
       } else {
         expect(element.width).toBe(widths[column.label]);
         expect(element.flexShrink).toBe("0");
@@ -816,9 +817,8 @@ describe("EvtxTimelineRow layout and typography (spec D1, D4, 8.7)", () => {
 describe("EvtxTimelineRow minimum width", () => {
   it("is the insets, every column with a width, and the gaps", () => {
     const config = defaultColumnConfig();
-    // 4 + 12 + 12 insets, 32 + 154 + 52 + 120 + 162 + 44 widths (the description has none), and 6
-    // gaps of 10 between the 7 cells. There is no marker cell.
-    expect(evtxRowMinWidth(config, visibleColumns(config))).toBe(28 + 564 + 60);
+    // Insets, six fixed columns, the flexible Description minimum and six gaps.
+    expect(evtxRowMinWidth(config, visibleColumns(config))).toBe(28 + 564 + 120 + 60);
   });
 
   it("follows the widths a configuration sets and the columns it shows", () => {
@@ -839,6 +839,20 @@ describe("EvtxTimelineRow minimum width", () => {
 });
 
 describe("EvtxTimelineRow level cell (spec D13, 7.3)", () => {
+  it.each(LEVELS)("keeps %s visible and in the row name when Level is hidden", (level) => {
+    const columnConfig = sanitizeColumnConfig({ order: ["eventId", "message"], widths: {} });
+    const columns = visibleColumns(columnConfig);
+    renderRow({ record: levelRecord(level), columnConfig, columns });
+
+    const row = screen.getByRole("row");
+    expect(screen.getAllByRole("gridcell")).toHaveLength(2);
+    expect(cell(/^Event ID:/)).toHaveAccessibleName("Event ID: 100");
+    expect(cell(/^Description:/)).toHaveAccessibleName("Description: setup failure happened");
+    expect.soft(row).toHaveAccessibleName(new RegExp(`Level: ${level}`));
+    expect.soft(row).toHaveAccessibleName(/Event ID: 100.*Description: setup failure happened/);
+    expect(screen.getByRole("img", { name: level })).toBeVisible();
+  });
+
   it.each(LEVELS)("shows %s as an icon with an accessible name, not as colored text", (level) => {
     renderRow({ record: levelRecord(level) });
     const levelCell = cell(/^Level:/);
@@ -893,8 +907,10 @@ describe("EvtxTimelineRow selection (spec 6.2, Q-1)", () => {
   it("adds a cue that forced colors keeps, as its own element so the row's focus ring survives", () => {
     renderRow({ record: levelRecord("Error"), isSelected: true });
     const row = screen.getByRole("row");
-    const cue = row.querySelector<HTMLElement>("[data-evtx-selected-cue]")!;
-    expect(cue).not.toBeNull();
+    const cue = requireElement(
+      row.querySelector<HTMLElement>("[data-evtx-selected-cue]"),
+      "[data-evtx-selected-cue] in the selected row",
+    );
     // Forced colors replaces the background and drops the inset box-shadow; a transparent
     // outline is drawn in the system color there and is invisible everywhere else.
     expect(cue.style.outline).toBe("2px solid transparent");
@@ -1077,16 +1093,17 @@ describe("EvtxTimelineRow channel cell (spec 8.7)", () => {
     setTheme("light");
     const light = buildEvtxVisualTokens(THEMES[0][1]);
     renderRow({ record: levelRecord("Error"), channelIndex: 8 });
-    const tinted = styleOf(document.querySelector("[data-evtx-channel-swatch]")!);
+    const swatch = requireSelector("[data-evtx-channel-swatch]");
+    const tinted = styleOf(swatch);
     expect(tinted.width).toBe("7px");
     expect(tinted.height).toBe("7px");
     expect(tinted.borderRadius).toBe("2px");
     // Index 8 wraps to the third of six, as the token map cycles every six.
     expect(tinted.backgroundColor).toBe(asStyle(light.channelColor(2)));
-    expect(tinted.outline).toBe(`1px solid ${light.markOutline("Error")}`);
+    expect(asStyle(outlineColor(swatch))).toBe(asStyle(light.markOutline("Error")));
     cleanup();
     renderRow({ record: levelRecord("Information"), channelIndex: 8 });
-    expect(styleOf(document.querySelector("[data-evtx-channel-swatch]")!).outline).toBe("");
+    expect(styleOf(requireSelector("[data-evtx-channel-swatch]")).outline).toBe("");
   });
 });
 
@@ -1183,15 +1200,26 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
       />,
     );
   }
-  const header = () => document.querySelector<HTMLElement>("[data-evtx-table-header]")!;
-  const headerCell = (id: string) =>
-    document.querySelector<HTMLElement>(`[data-evtx-header-cell="${id}"]`)!;
+  const header = () => requireSelector("[data-evtx-table-header]");
+  const headerCell = (id: string) => requireSelector(`[data-evtx-header-cell="${id}"]`);
+  const timeSortIcon = () =>
+    requireElement(headerCell("timestamp").querySelector("svg"), "an svg in the timestamp header");
 
-  it("is hidden from assistive technology and adds no row to the grid", () => {
+  it("names the missing column in a failed header lookup", () => {
     renderHeader();
-    expect(header()).toHaveAttribute("aria-hidden", "true");
-    expect(screen.queryAllByRole("row")).toHaveLength(0);
-    expect(screen.queryAllByRole("columnheader")).toHaveLength(0);
+    expect(() => headerCell("missing-column")).toThrow(/missing-column/);
+  });
+
+  it("exposes the ordered column names in the first grid row", () => {
+    renderHeader();
+    expect(screen.getByRole("row")).toHaveAttribute("aria-rowindex", "1");
+    const columns = visibleColumns(defaultColumnConfig());
+    const cells = screen.getAllByRole("columnheader");
+    expect(cells).toHaveLength(columns.length);
+    cells.forEach((cell, index) => {
+      expect(cell).toHaveAccessibleName(columns[index].label);
+      expect(cell).toHaveAttribute("aria-colindex", String(index + 1));
+    });
   });
 
   it("is Background3 with a Stroke1 bottom border, 600 weight at the font size minus one", () => {
@@ -1260,7 +1288,7 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
     });
     renderHeader({ columnConfig: config });
     renderRow({ columnConfig: config, columns: visibleColumns(config), linkCount: 2 });
-    const rowStyle = styleOf(screen.getByRole("row"));
+    const rowStyle = styleOf(screen.getByRole("row", { selected: false }));
     // Same left inset (4 px slot + 12 px padding) and the same right padding.
     expect(parseFloat(styleOf(header()).paddingLeft)).toBe(parseFloat(rowStyle.paddingLeft));
     expect(styleOf(header()).paddingRight).toBe(rowStyle.paddingRight);
@@ -1273,29 +1301,51 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
       expect(headCell.flexGrow, `${column.id} flex-grow`).toBe(rowCell.flexGrow);
     }
     expect(styleOf(headerCell("channel")).width).toBe("133px");
+    expect(styleOf(headerCell("message")).minWidth).toBe("120px");
+  });
+
+  it("honors an explicit Description width below the flexible minimum", () => {
+    const config = sanitizeColumnConfig({ order: ["message"], widths: { message: 80 } });
+    renderHeader({ columnConfig: config });
+    renderRow({ columnConfig: config, columns: visibleColumns(config) });
+    expect(evtxRowMinWidth(config, visibleColumns(config))).toBe(28 + 80);
+    for (const element of [headerCell("message"), cell(/^Description:/)]) {
+      expect(styleOf(element).width).toBe("80px");
+      expect(styleOf(element).minWidth).toBe("");
+      expect(styleOf(element).flexShrink).toBe("0");
+    }
   });
 
   it("shows the sort direction on the time header when sorted by time", () => {
     const view = renderHeader({ sortField: "time", sortDirection: "desc" });
+    expect(screen.getByRole("columnheader", { name: "Event Time" })).toHaveAttribute(
+      "aria-sort",
+      "descending",
+    );
     expect(headerCell("timestamp").querySelector("[data-evtx-sort-direction]")).toHaveAttribute(
       "data-evtx-sort-direction",
       "desc",
     );
-    const down = headerCell("timestamp").querySelector("svg")!.innerHTML;
+    const down = timeSortIcon().innerHTML;
     view.unmount();
     renderHeader({ sortField: "time", sortDirection: "asc" });
+    expect(screen.getByRole("columnheader", { name: "Event Time" })).toHaveAttribute(
+      "aria-sort",
+      "ascending",
+    );
     expect(headerCell("timestamp").querySelector("[data-evtx-sort-direction]")).toHaveAttribute(
       "data-evtx-sort-direction",
       "asc",
     );
     // A different glyph, not the same chevron with a different attribute.
-    expect(headerCell("timestamp").querySelector("svg")!.innerHTML).not.toBe(down);
+    expect(timeSortIcon().innerHTML).not.toBe(down);
   });
 
   it.each(["eventId", "level", "provider", "channel"] as const)(
     "shows no direction on the time header when sorted by %s",
     (sortField) => {
       renderHeader({ sortField });
+      expect(screen.getByRole("columnheader", { name: "Event Time" })).not.toHaveAttribute("aria-sort");
       expect(header().querySelector("[data-evtx-sort-direction]")).toBeNull();
     },
   );
@@ -1306,7 +1356,26 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
       widths: { timestamp: 165 },
     });
     renderHeader({ columnConfig: config });
-    expect(headerCell("links")).toBeNull();
+    expect(document.querySelector('[data-evtx-header-cell="links"]')).toBeNull();
     expect(styleOf(headerCell("timestamp")).width).toBe("165px");
+  });
+});
+
+describe("insertion-string availability", () => {
+  it.each([undefined, null])("labels unknown positions without inventing values (%s)", (insertionStrings) => {
+    const columnConfig = { order: ["string:3"] as const, widths: {} };
+    const mutableConfig = { ...columnConfig, order: [...columnConfig.order] };
+    renderRow({ record: { ...record(), insertionStrings }, columnConfig: mutableConfig, columns: visibleColumns(mutableConfig) });
+    expect(screen.getByRole("gridcell", { name: "String 3: Unavailable" })).toHaveTextContent("Unavailable");
+    expect(screen.getByTitle("Insertion-string positions are unavailable for this record.")).toHaveAttribute(
+      "aria-description", "Insertion-string positions are unavailable for this record.",
+    );
+  });
+
+  it("keeps observed short records blank", () => {
+    const columnConfig = { order: ["string:3" as const], widths: {} };
+    renderRow({ record: { ...record(), insertionStrings: ["alpha"] }, columnConfig, columns: visibleColumns(columnConfig) });
+    expect(screen.getByRole("gridcell", { name: "String 3: Empty" })).toBeEmptyDOMElement();
+    expect(screen.queryByText("Unavailable")).toBeNull();
   });
 });

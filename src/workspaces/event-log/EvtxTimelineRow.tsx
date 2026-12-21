@@ -1,4 +1,4 @@
-import { Fragment, memo, forwardRef, type CSSProperties } from "react";
+import { Fragment, memo, forwardRef, useId, type CSSProperties } from "react";
 import { tokens } from "@fluentui/react-components";
 import {
   ChevronDown12Regular,
@@ -23,6 +23,7 @@ import type { EvtxQuickFilter } from "./evtx-filter";
 import {
   columnValue,
   columnWidth,
+  stringColumnPosition,
   type EvtxColumnConfig,
   type EvtxColumnId,
   type EvtxColumnSpec,
@@ -35,13 +36,13 @@ import { buildEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-toke
 const ROW_SLOT_PX = 4;
 const ROW_PADDING_X = 12;
 const ROW_GAP_PX = 10;
+const DESCRIPTION_MIN_WIDTH_PX = 120;
 /** The selection inset (spec 6.2). */
 const SELECTION_INSET_PX = 3;
 
 /**
- * The narrowest a row can be without its columns overlapping: the insets, every column that has a
- * width, and the gaps. The description has none while it absorbs the remaining space, so it counts
- * as zero here.
+ * The row minimum includes the insets, column widths and gaps. A flexible Description column
+ * reserves enough space to remain readable when the other columns fill the grid.
  *
  * A row is at least this wide so that its tint, or the selection, still sits behind every column
  * when the grid is narrower and scrolls sideways. Without it the background stopped at the grid's
@@ -53,7 +54,7 @@ export function evtxRowMinWidth(
 ): number {
   let width =
     ROW_SLOT_PX + ROW_PADDING_X * 2 + ROW_GAP_PX * Math.max(0, columns.length - 1);
-  for (const column of columns) width += columnWidth(config, column) ?? 0;
+  for (const column of columns) width += columnWidth(config, column) ?? DESCRIPTION_MIN_WIDTH_PX;
   return width;
 }
 
@@ -240,8 +241,8 @@ function highlightValue(
  * slot, and the `t` and `b` keys); this is the pointer route to the same two actions.
  *
  * `variant` does nothing: the timeline variant it once selected is gone. It stays only so the
- * Details pane's call is unchanged while Phase 4 (#830) rewrites that file. Phase 4 removes the
- * prop and the call-site attribute together.
+ * Details pane's call is unchanged while Phase 4 (#830) rewrites that file. The prop and the
+ * call-site attribute go together in whichever of Phase 4 (#830) and Phase 7 (#836) merges second.
  */
 export function EvtxMarkerControls({
   record,
@@ -361,7 +362,17 @@ export function columnCellBox(
   const width = columnWidth(config, column);
   return width != null
     ? { width: `${width}px`, flexShrink: 0, boxSizing: "border-box" }
-    : { flex: 1, minWidth: 0, boxSizing: "border-box" };
+    : { flex: 1, minWidth: DESCRIPTION_MIN_WIDTH_PX, boxSizing: "border-box" };
+}
+
+// When Level is hidden, move half the right padding to the left for its 12 px icon.
+// The total inset is unchanged, including on marked rows.
+function rowInsets(columns: readonly EvtxColumnSpec[], marked: boolean) {
+  const shift = columns.some((column) => column.id === "level") ? 0 : ROW_PADDING_X / 2;
+  return {
+    paddingLeft: `${ROW_PADDING_X + shift + (marked ? 0 : ROW_SLOT_PX)}px`,
+    paddingRight: `${ROW_PADDING_X - shift}px`,
+  };
 }
 
 export interface EvtxTimelineRowProps {
@@ -455,6 +466,28 @@ export const EvtxTimelineRow = memo(
     ].filter(Boolean).join("; ");
     const markStyle = highlightStyle(palette.highlight);
     const LevelIcon = visual.levels[record.level].GridIcon;
+    const rowId = useId();
+    const hiddenLevel = !columns.some((column) => column.id === "level");
+    // Links and insertion slots can require an empty cell. Keep the inset icon out of them.
+    const cueColumn = hiddenLevel
+      ? columns.findIndex(({ id }) => id !== "links" && stringColumnPosition(id) === null)
+      : -1;
+    const levelCue = hiddenLevel && (
+      <>
+        <span hidden id={`${rowId}-level`}>Level: {record.level}</span>
+        <LevelIcon
+          aria-label={cueColumn >= 0 ? record.level : undefined}
+          aria-hidden={cueColumn < 0 ? true : undefined}
+          style={{
+            position: "absolute",
+            left: `${(marker ? 0 : ROW_SLOT_PX) + SELECTION_INSET_PX}px`,
+            top: "50%",
+            transform: "translateY(-50%)",
+            color: palette.icon,
+          }}
+        />
+      </>
+    );
     const hasLinks = linkCount !== undefined && Number.isInteger(linkCount) && linkCount > 0;
     return (
       <div
@@ -468,7 +501,10 @@ export const EvtxTimelineRow = memo(
         onClick={() => onSelect(isSelected ? null : record.id)}
         onFocus={onFocus}
         role="row"
-        aria-rowindex={dataIndex + 1}
+        aria-rowindex={dataIndex + 2}
+        aria-labelledby={hiddenLevel
+          ? [`${rowId}-level`, ...columns.map((_, index) => `${rowId}-${index}`)].join(" ")
+          : undefined}
         aria-level={grouped ? depth + 1 : undefined}
         aria-selected={isSelected}
         aria-description={ariaDescription}
@@ -503,8 +539,7 @@ export const EvtxTimelineRow = memo(
           alignItems: "center",
           // The 4 px left slot belongs to the marker color. An unmarked row keeps its content at
           // the same x through padding, so the selection inset below sits flush with the edge.
-          paddingLeft: `${marker ? ROW_PADDING_X : ROW_PADDING_X + ROW_SLOT_PX}px`,
-          paddingRight: `${ROW_PADDING_X}px`,
+          ...rowInsets(columns, Boolean(marker)),
           cursor: "pointer",
           // Severity is the row-wide tint (D3). A marker no longer tints the row: its color is a
           // user value whose text contrast cannot be measured, so it is the left slot only.
@@ -525,9 +560,15 @@ export const EvtxTimelineRow = memo(
       >
         {columns.map((column, columnIndex) => {
           const box = columnCellBox(columnConfig, column);
-          const value = columnValue(record, column.id, timeZoneMode);
+          const unavailable =
+            record.insertionStrings == null && stringColumnPosition(column.id) !== null;
+          const value = unavailable ? "Unavailable" : columnValue(record, column.id, timeZoneMode);
+          const unavailableDescription = unavailable
+            ? "Insertion-string positions are unavailable for this record."
+            : undefined;
           const common = {
             role: "gridcell",
+            id: hiddenLevel ? `${rowId}-${columnIndex}` : undefined,
             "aria-colindex": columnIndex + 1,
             "aria-label": `${column.label}: ${value || "Empty"}`,
           } as const;
@@ -610,6 +651,7 @@ export const EvtxTimelineRow = memo(
                   color: palette.ink,
                 }}
               >
+                {columnIndex === cueColumn && levelCue}
                 {channelIndex !== undefined && (
                   <span
                     aria-hidden="true"
@@ -679,12 +721,15 @@ export const EvtxTimelineRow = memo(
               key={column.id}
               {...common}
               style={{ ...box, ...TRUNCATE, ...cellStyle }}
-              title={value}
+              title={unavailableDescription ?? value}
+              aria-description={unavailableDescription}
             >
-              {text(value)}
+              {columnIndex === cueColumn && levelCue}
+              {unavailable ? value : text(value)}
             </div>
           );
         })}
+        {cueColumn < 0 && levelCue}
         {isSelected && (
           // Forced colors (a Windows contrast theme) replaces the background and drops the inset
           // box-shadow, which would leave nothing to show the row is selected. A transparent
@@ -720,13 +765,8 @@ export interface EvtxTimelineHeaderProps {
 
 /**
  * The column header (spec 8.7): `colorNeutralBackground3`, a `colorNeutralStroke1` bottom border,
- * 600 weight at the font size minus one. The time header carries the sort direction.
- *
- * Presentational and hidden from assistive technology, which is acceptable for this phase: every
- * gridcell already names its column ("Event Time: ..."), and a header row inside the grid would
- * shift every row's `aria-rowindex`. Sorting stays on the filter bar's Sort control, which is the
- * accessible one. A `columnheader` row in the grid, with `aria-sort` on the time header, is the
- * follow-up that replaces this.
+ * 600 weight at the font size minus one. The time header carries the sort direction,
+ * and the filter bar's Sort control changes it.
  */
 export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderProps>(
   function EvtxTimelineHeader(
@@ -741,10 +781,12 @@ export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderP
     ref
   ) {
     const SortChevron = sortDirection === "desc" ? ChevronDown12Regular : ChevronUp12Regular;
+    const timeSort = sortDirection === "asc" ? "ascending" : "descending";
     return (
       <div
         ref={ref}
-        aria-hidden="true"
+        role="row"
+        aria-rowindex={1}
         data-evtx-table-header="true"
         style={{
           display: "flex",
@@ -752,8 +794,7 @@ export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderP
           flexShrink: 0,
           boxSizing: "border-box",
           height: `${headerLineHeight + 2}px`,
-          paddingLeft: `${ROW_PADDING_X + ROW_SLOT_PX}px`,
-          paddingRight: `${ROW_PADDING_X}px`,
+          ...rowInsets(columns, false),
           gap: `${ROW_GAP_PX}px`,
           backgroundColor: tokens.colorNeutralBackground3,
           borderBottom: `1px solid ${tokens.colorNeutralStroke1}`,
@@ -767,15 +808,21 @@ export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderP
           scrollbarGutter: "stable",
         }}
       >
-        {columns.map((column) => {
+        {columns.map((column, index) => {
           const centered = column.id === "level" || column.id === "links";
+          const sortedByTime = column.id === "timestamp" && sortField === "time";
           return (
             <div
               key={column.id}
+              role="columnheader"
+              aria-label={column.label}
+              aria-colindex={index + 1}
+              aria-sort={sortedByTime ? timeSort : undefined}
               data-evtx-header-cell={column.id}
               title={column.label}
               style={{
                 ...columnCellBox(columnConfig, column),
+                transform: "translateX(var(--evtx-header-offset, 0px))",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: centered ? "center" : "flex-start",
@@ -787,7 +834,7 @@ export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderP
               ) : (
                 <span style={{ minWidth: 0, ...TRUNCATE }}>{column.headerLabel ?? column.label}</span>
               )}
-              {column.id === "timestamp" && sortField === "time" && (
+              {sortedByTime && (
                 <SortChevron data-evtx-sort-direction={sortDirection} style={{ flex: "none" }} />
               )}
             </div>

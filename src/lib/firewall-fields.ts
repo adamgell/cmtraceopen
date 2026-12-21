@@ -21,22 +21,20 @@ function wallClock(display: string | null): string | null {
 }
 
 export function compareEntryTimes(a: LogEntry, b: LogEntry): number {
-  // Ordinary undated rows retain their legacy numeric-zero ordering in every
-  // comparison. Only firewall rows without an epoch form the unplaced group.
-  const leftTime = a.firewall ? a.timestamp : a.timestamp ?? 0;
-  const rightTime = b.firewall ? b.timestamp : b.timestamp ?? 0;
+  // A merged continuation sorts with its record without acquiring a displayed time.
+  // Firewall rows without an epoch keep their source-local wall-clock ordering.
+  const leftTime = a.firewall ? a.timestamp : a.timestamp ?? a.mergeTimestamp;
+  const rightTime = b.firewall ? b.timestamp : b.timestamp ?? b.mergeTimestamp;
   if (leftTime != null && rightTime != null) return leftTime - rightTime;
   if (leftTime != null) return -1;
   if (rightTime != null) return 1;
   // No absolute ordering is implied between two different sources.
   const sourceOrder = a.filePath.localeCompare(b.filePath);
   if (sourceOrder) return sourceOrder;
-  if (a.firewall && b.firewall) {
-    const left = wallClock(a.timestampDisplay), right = wallClock(b.timestampDisplay);
-    if (left !== null && right !== null) return left.localeCompare(right) || a.lineNumber - b.lineNumber;
-    // Unparseable rows form a stable physical-order group after validated rows.
-    if (left !== null) return -1;
-    if (right !== null) return 1;
-  }
+  const left = a.firewall ? wallClock(a.timestampDisplay) : null;
+  const right = b.firewall ? wallClock(b.timestampDisplay) : null;
+  if (left !== null && right !== null) return left.localeCompare(right) || a.lineNumber - b.lineNumber;
+  if (left !== null) return -1;
+  if (right !== null) return 1;
   return a.lineNumber - b.lineNumber;
 }

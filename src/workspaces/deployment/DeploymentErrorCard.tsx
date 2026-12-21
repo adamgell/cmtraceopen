@@ -20,16 +20,14 @@ export function DeploymentErrorCard({
   const isExpanded = expandedErrorIndex === index;
 
   const handleOpenInLogViewer = async (lineNumber: number) => {
-    // Set the pending scroll target before loading so it's ready when entries arrive
-    useLogStore.getState().setPendingScrollTarget({
-      filePath: file.path,
-      lineNumber,
-    });
-    // Switch to log view
     useUiStore.getState().setActiveView("log");
-    // Load the file
     try {
-      await loadPathAsLogSource(file.path);
+      const loaded = await loadPathAsLogSource(file.path);
+      const filePath = loaded?.selectedFilePath;
+      const logStore = useLogStore.getState();
+      if (filePath && logStore.openFilePath === filePath && useUiStore.getState().activeView === "log") {
+        logStore.setPendingScrollTarget({ filePath, lineNumber });
+      }
     } catch (err) {
       console.error("[deployment] failed to open file in log viewer", err);
     }

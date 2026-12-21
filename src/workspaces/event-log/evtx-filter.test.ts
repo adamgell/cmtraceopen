@@ -21,6 +21,7 @@ const record = (overrides: Partial<EvtxRecord> = {}): EvtxRecord => ({
   computer: "DESKTOP",
   message: "Boot completed",
   eventData: [{ name: "User", value: "Ada" }],
+  insertionStrings: ["Ada"],
   rawXml: "<Event />",
   sourceLabel: "Application",
   ...overrides,
@@ -114,6 +115,16 @@ describe("quick filter modes", () => {
 });
 
 describe("quick filter semantics", () => {
+  it("excludes an unparsed Windows timestamp from quick filters and keeps the log stamp searchable", () => {
+    const event = record({ originKind: "event", timestamp: "raw-timestamp-only", timestampEpoch: null });
+    const log = record({
+      id: 2, eventRecordId: 3, originKind: "log",
+      timestamp: "Jul 29 09:15:32", timestampEpoch: null,
+    });
+    expect(visible(quick({ query: log.timestamp }), [event, log])).toEqual([log]);
+    expect(visible(quick({ query: event.timestamp }), [event, log])).toEqual([]);
+  });
+
   it("honours case sensitivity", () => {
     expect(visible(quick({ query: "boot" }))).toHaveLength(1);
     expect(visible(quick({ query: "boot", caseSensitive: true }))).toHaveLength(0);
@@ -127,6 +138,29 @@ describe("quick filter semantics", () => {
       visible(quick({ query: "Ada", scope: "allColumns" }))
     ).toHaveLength(1);
   });
+  it("does not search the presentation-only unavailable marker", () => {
+    expect(selectVisibleRecords({
+      records: [record({ insertionStrings: undefined })],
+      selectedChannels: new Set(["Application"]),
+      filterLevels: new Set(["Information"]),
+      filterEventIds: "",
+      filterSearch: "",
+      quickFilter: quick({ query: "Unavailable", scope: "visibleColumns" }),
+      visibleColumns: ["string:3"],
+    })).toEqual([]);
+  });
+  it("discovers insertion-string candidates when visible columns are unset", () => {
+    const insertionOnly = record({ eventData: [] });
+    expect(selectVisibleRecords({
+      records: [insertionOnly],
+      selectedChannels: new Set(["Application"]),
+      filterLevels: new Set(["Information"]),
+      filterEventIds: "",
+      filterSearch: "",
+      quickFilter: quick({ query: "Ada", scope: "visibleColumns" }),
+    })).toEqual([insertionOnly]);
+  });
+
   it("discovers all-column fields once for a visible-record pass", () => {
     const records = [
       record({ id: 1, eventRecordId: 1 }),
@@ -245,6 +279,9 @@ describe("time-window boundaries", () => {
     expect(isWithinTimeWindow(now - 60 * 60 * 1000, "1h", now)).toBe(true);
     expect(isWithinTimeWindow(now - 60 * 60 * 1000 - 1, "1h", now)).toBe(false);
     expect(isWithinTimeWindow(now - 1, "all", now)).toBe(true);
+    expect(isWithinTimeWindow(null, "all", now)).toBe(true);
+    expect(isWithinTimeWindow(null, "1h", now)).toBe(false);
+    expect(isWithinTimeWindow(0, "1h", now)).toBe(true);
   });
   it("applies the before-load window in the production visible predicate", () => {
     const now = Date.parse("2026-08-18T12:00:00.000Z");

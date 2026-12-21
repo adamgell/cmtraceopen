@@ -11,12 +11,12 @@ use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use cmtraceopen_parser::intune::enrollment::windows::esp::{
     EspArtifactCoverage, EspDiagnosticsReducer, EspDiagnosticsSnapshot,
     EspEvidenceIdentityAllocator, EspEvidenceIdentityRejectionCounts, EspEvidenceRecord,
     EspIdentifiedEvidenceRecord,
 };
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -127,7 +127,7 @@ impl EspSessionClock for SystemEspSessionClock {
     fn now(&self) -> EspClockReading {
         EspClockReading {
             monotonic: self.started.elapsed(),
-            utc: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            utc: format!("{:.3}", Timestamp::now()),
         }
     }
 
@@ -920,19 +920,21 @@ fn coherent_utc_timestamp<'a>(
     requested_utc: &str,
     observed_at_values: impl IntoIterator<Item = &'a str>,
 ) -> String {
-    let mut latest = DateTime::parse_from_rfc3339(requested_utc)
-        .ok()
-        .map(|value| value.with_timezone(&Utc));
+    use cmtraceopen_parser::timestamp::{instant_order_key, parse_rfc3339, utc_string_with_leap};
+
+    let order_key = |raw: &str| {
+        let instant = parse_rfc3339(raw).ok()?;
+        Some(instant_order_key(instant, raw.get(17..19) == Some("60")))
+    };
+    let mut latest = order_key(requested_utc);
     let mut coherent = requested_utc.to_string();
     for observed_at_utc in observed_at_values {
-        let Some(observed) = DateTime::parse_from_rfc3339(observed_at_utc)
-            .ok()
-            .map(|value| value.with_timezone(&Utc))
-        else {
+        let Some(observed) = order_key(observed_at_utc) else {
             continue;
         };
         if latest.is_none_or(|current| observed > current) {
-            coherent = observed.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+            let (_, leap, instant) = observed;
+            coherent = utc_string_with_leap(instant, leap);
             latest = Some(observed);
         }
     }
@@ -1425,6 +1427,19 @@ mod tests {
         assert_eq!(
             serde_json::to_value(EspUpdateReason::Failed).expect("serialize failed reason"),
             "error"
+        );
+    }
+
+    #[test]
+    fn coherent_timestamp_keeps_leap_second_between_adjacent_regular_seconds() {
+        let leap = "1970-01-01T00:59:60.100+01:00";
+        assert_eq!(
+            coherent_utc_timestamp("1969-12-31T23:59:59.999Z", [leap]),
+            "1969-12-31T23:59:60.100Z"
+        );
+        assert_eq!(
+            coherent_utc_timestamp(leap, ["1970-01-01T00:00:00Z"]),
+            "1970-01-01T00:00:00Z"
         );
     }
 
