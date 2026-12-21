@@ -589,6 +589,31 @@ describe("a folder", () => {
     });
   });
 
+  it.each(["folder", "file"] as const)("preserves an open text tab when a mixed %s batch skips its registry export", async (kind) => {
+    const path = `${folder}\\policy.txt`;
+    const batch = [files[0], "c:/LOGS/bundle/policy.txt"];
+    dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce([path])
+      .mockResolvedValueOnce(kind === "folder" ? folder : batch);
+    commands.listLogSourceFolder.mockResolvedValueOnce(listing(batch));
+    expect((await addLogSource("file")).status).toBe("added");
+    expect((await addLogSource("file")).status).toBe("added");
+    const original = useLogStore.getState().entries;
+    expect(original).toHaveLength(2);
+    commands.parseFilesBatch.mockResolvedValueOnce([parsed(files[0]), registryExport(path)]);
+
+    expect(await addLogSource(kind)).toEqual({
+      status: "added",
+      notice: "policy.txt is a registry export; registry files are not correlated.",
+    });
+    expect(correlated().map((item) => item.path)).toEqual([files[0]]);
+    expect(useUiStore.getState().openTabs.find((tab) => tab.filePath === path)?.fileKind).toBe("log");
+    await switchToTab(A, null);
+    await switchToTab(path, null);
+    expect(useLogStore.getState().entries).toEqual(original);
+    expect(useLogStore.getState().parserSelection?.parser).toBe("ccm");
+    expect(commands.parseRegistryFile).not.toHaveBeenCalled();
+  });
+
   it.each(["folder", "file"] as const)("clears stale registry identity after a %s batch rereads text", async (kind) => {
     const path = `${folder}\\policy.txt`;
     const batch = [files[0], path];
