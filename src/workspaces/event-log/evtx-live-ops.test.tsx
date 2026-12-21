@@ -1,4 +1,4 @@
-import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { deferred } from "../../test-utils/deferred";
 import type { EvtxCoverageGap, EvtxRecord, EvtxTailStatus } from "./types";
@@ -16,6 +16,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 const { useEvtxStore } = await import("./evtx-store");
 const { ChannelPicker } = await import("./ChannelPicker");
+const { EvtxToolbarAction } = await import("./EvtxToolbarAction");
 const { EvtxCoverageBanner } = await import("./EvtxCoverageBanner");
 const { AboutDialog } = await import("../../components/dialogs/AboutDialog");
 const { useUiStore } = await import("../../stores/ui-store");
@@ -861,7 +862,7 @@ describe("event-log live operations", () => {
     const picker = render(<ChannelPicker />);
     picker.unmount();
     const remounted = render(<ChannelPicker />);
-    const tailDisabled = (remounted.getByRole("button", { name: "Start live tail" }) as HTMLButtonElement).disabled;
+    const tailDisabled = (remounted.getByRole("button", { name: "Resume live tail" }) as HTMLButtonElement).disabled;
     const refreshDisabled = (remounted.getByRole("button", { name: "Refresh" }) as HTMLButtonElement).disabled;
     const clearSelect = remounted.getByRole("combobox", { name: "Channel to clear" }) as HTMLSelectElement;
     const clearSelectDisabled = clearSelect.disabled;
@@ -875,7 +876,7 @@ describe("event-log live operations", () => {
     expect(tailDisabled).toBe(true);
     expect(refreshDisabled).toBe(true);
     expect(clearSelectDisabled).toBe(true);
-    expect(remounted.getByRole("button", { name: "Start live tail" })).not.toBeDisabled();
+    expect(remounted.getByRole("button", { name: "Resume live tail" })).not.toBeDisabled();
     expect(clearSelect).not.toBeDisabled();
   });
 
@@ -1669,6 +1670,28 @@ describe("event-log live operations", () => {
     });
   });
 
+  it("distinguishes a failed tail start from idle while keeping retry available", async () => {
+    useEvtxStore.setState({ remoteMachine: "lab-host" });
+    const view = render(<><EvtxToolbarAction /><ChannelPicker /></>);
+    const label = () => view.getByTestId("evtx-source-pill-label").textContent;
+    expect(label()).toBe("Live · lab-host");
+    invoke
+      .mockRejectedValueOnce(new Error("Application tail unavailable"))
+      .mockRejectedValueOnce(new Error("System tail unavailable"));
+    await act(async () => {
+      const statuses = await useEvtxStore.getState().startLiveTail();
+      expect(statuses.map((status) => status.mode)).toEqual(["unsupported", "unsupported"]);
+    });
+    expect(useEvtxStore.getState().tailMode).toBeNull();
+    expect(view.getByRole("button", { name: "Resume live tail" })).not.toBeDisabled();
+    expect(label()).toBe("Live · lab-host · not tailing");
+    await act(async () => { await useEvtxStore.getState().startLiveTail(); });
+    expect(label()).toBe("Live · lab-host · tailing");
+    await act(async () => { await useEvtxStore.getState().stopLiveTail(); });
+    expect(label()).toBe("Live · lab-host");
+    view.unmount();
+  });
+
   it("allows consecutive clears after all live tail starts reject", async () => {
     invoke
       .mockRejectedValueOnce(new Error("Application tail unavailable"))
@@ -1676,7 +1699,7 @@ describe("event-log live operations", () => {
     const statuses = await useEvtxStore.getState().startLiveTail();
     expect(statuses.map((status) => status.active)).toEqual([false, false]);
     const picker = render(<ChannelPicker />);
-    expect(picker.getByRole("button", { name: "Start live tail" })).not.toBeDisabled();
+    expect(picker.getByRole("button", { name: "Resume live tail" })).not.toBeDisabled();
     picker.unmount();
 
     for (const channel of ["Application", "System"]) {
@@ -4201,9 +4224,7 @@ describe("event-log live operations", () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(channelSelect).toBeDisabled();
     expect(clearButton).toBeDisabled();
-    expect(Array.from(document.querySelectorAll("button")).find((button) =>
-      button.textContent?.trim() === "Start live tail"
-    )).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Resume live tail" })).toBeDisabled();
     const clearStatus = document.querySelector('[role="status"]');
     expect(clearStatus).toHaveTextContent("Clearing Application…");
     await waitFor(() => expect(clearStatus).toHaveFocus());
@@ -4300,9 +4321,7 @@ describe("event-log live operations", () => {
     const filter = document.querySelector<HTMLInputElement>(
       'input[placeholder="Filter channels..."]',
     )!;
-    const liveTailButton = Array.from(document.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Start live tail",
-    )!;
+    const liveTailButton = screen.getByRole("button", { name: "Resume live tail" });
     await waitFor(() => expect(document.querySelector('[role="status"]')).toHaveFocus());
     expect(liveTailButton).toBeDisabled();
 

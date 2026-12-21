@@ -109,6 +109,20 @@ impl EvidenceRef {
         }
     }
 
+    // Reused event numbers can lead to different citations at one navigation target.
+    fn insert_summary<'a>(&'a self, evidence: &mut BTreeMap<(String, Option<&'a str>), &'a Self>) {
+        let activity = match self {
+            Self::Event(event) => event.activity_id.as_deref(),
+            _ => None,
+        };
+        let slot = evidence.entry((self.stable_id(), activity)).or_insert(self);
+        // Prefer an explicit decimal spelling over None, independent of arrival order.
+        match (*slot, self) {
+            (Self::Event(old), Self::Event(new)) if old.record_id_text > new.record_id_text => {}
+            _ => *slot = self,
+        }
+    }
+
     /// Returns the source-native pointer or raw identifier for display and export.
     pub fn source_reference(&self) -> String {
         match self {
@@ -152,7 +166,7 @@ impl TextLogEvidenceRef {
 }
 
 /// Coordinates for a normalized event record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventEvidenceRef {
     pub source: String,
@@ -1104,12 +1118,8 @@ impl EventDiagnosisAccumulator {
         }
 
         self.stats.relevant_event_count += 1;
-        let mut diagnosis = adapt_event_entry_for_family(entry, event_data, raw_xml, family);
-        if let (Some(record_id_text), Some(EvidenceRef::Event(evidence))) =
-            (record_id_text, diagnosis.evidence.first_mut())
-        {
-            evidence.record_id_text = Some(record_id_text.to_string());
-        }
+        let diagnosis =
+            adapt_event_entry_for_family(entry, event_data, raw_xml, family, record_id_text);
         let serialized_bytes = serde_json::to_vec(&diagnosis)
             .expect("event diagnosis serialization is infallible")
             .len();
@@ -2651,7 +2661,7 @@ pub fn adapt_event_entry_with_data_and_raw_xml(
     raw_xml: &str,
 ) -> EventDiagnosis {
     let family = event_family(&entry);
-    adapt_event_entry_for_family(entry, event_data, raw_xml, family)
+    adapt_event_entry_for_family(entry, event_data, raw_xml, family, None)
 }
 
 fn adapt_event_entry_for_family(
@@ -2659,13 +2669,16 @@ fn adapt_event_entry_for_family(
     event_data: &[String],
     raw_xml: &str,
     family: EventFamily,
+    record_id_text: Option<&str>,
 ) -> EventDiagnosis {
     let evidence = EvidenceRef::Event(EventEvidenceRef {
         source: entry.source_file.clone(),
         provider: entry.provider.clone(),
         event_id: entry.event_id,
         record_id: entry.id,
-        record_id_text: (entry.id != 0).then(|| entry.id.to_string()),
+        record_id_text: record_id_text
+            .map(str::to_owned)
+            .or_else(|| (entry.id != 0).then(|| entry.id.to_string())),
         fallback_identity: (entry.id == 0)
             .then(|| event_fallback_identity(&entry, event_data, raw_xml)),
         machine: entry.computer.clone(),
@@ -3952,25 +3965,26 @@ pub fn summarize_cross_source(
 ) -> DiagnosisSummary {
     let mut findings = Vec::new();
     let mut coverage_gaps = Vec::new();
-    let mut evidence = BTreeMap::<String, EvidenceRef>::new();
+    let mut evidence = BTreeMap::new();
     for event in &events {
         for reference in &event.evidence {
-            evidence.insert(reference.stable_id(), reference.clone());
+            reference.insert_summary(&mut evidence);
         }
         findings.extend(event.findings.clone());
     }
     findings.extend(text_findings);
     for finding in &findings {
         for reference in &finding.evidence {
-            evidence.insert(reference.stable_id(), reference.clone());
+            reference.insert_summary(&mut evidence);
         }
         for gap in &finding.coverage_gaps {
             for reference in &gap.evidence {
-                evidence.insert(reference.stable_id(), reference.clone());
+                reference.insert_summary(&mut evidence);
             }
             coverage_gaps.push(gap.clone());
         }
     }
+    let evidence: Vec<_> = evidence.into_values().cloned().collect();
     coverage_gaps.sort_by(|left, right| left.id.cmp(&right.id));
     coverage_gaps.dedup_by(|left, right| left.id == right.id);
     let correlations = correlations
@@ -4029,7 +4043,7 @@ pub fn summarize_cross_source(
     };
     DiagnosisSummary {
         findings,
-        evidence: evidence.into_values().collect(),
+        evidence,
         coverage_gaps,
         correlations,
         events,
@@ -4103,6 +4117,7 @@ mod tests {
                 coverage: TimelineCorrelationCoverage {
                     state: coverage,
                     gap,
+                    other_omission: None,
                 },
             };
             assert_eq!(
