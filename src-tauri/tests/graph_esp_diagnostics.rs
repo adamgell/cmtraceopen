@@ -73,6 +73,7 @@ fn graph_permission_status_with_oid(
         user_principal_name: user_principal_name.map(str::to_string),
         object_id: object_id.map(str::to_string),
         tenant_id: tenant_id.map(str::to_string),
+        app_registration_client_id: None,
         granted_scopes: granted_scopes
             .iter()
             .map(|scope| (*scope).to_string())
@@ -577,6 +578,7 @@ fn platform_boundary_transport_dtos_round_trip_off_windows() {
         user_principal_name: Some("user@contoso.example".to_string()),
         object_id: Some("00000000-0000-0000-0000-0000000000a1".to_string()),
         tenant_id: Some("tenant-a".to_string()),
+        app_registration_client_id: None,
         granted_scopes: GRAPH_DELEGATED_SCOPES
             .iter()
             .map(|scope| (*scope).to_string())

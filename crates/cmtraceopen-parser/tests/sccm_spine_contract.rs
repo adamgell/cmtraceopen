@@ -5895,12 +5895,11 @@ fn public_ccm_digit_only_timestamp_tails_are_fraction_only() {
         let (entries, errors) =
             cmtraceopen_parser::parser::ccm::parse_content(&text, "PolicyAgent.log", None);
         let evidence = normalize_ccm_artifact(client_policy_artifact(), &text);
-        let expected_public_timestamp = chrono::NaiveDate::from_ymd_opt(2026, 7, 30)
+        let expected_public_timestamp = "2026-07-30T10:00:00Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .and_hms_milli_opt(10, 0, 0, public_millis)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+            .as_millisecond()
+            + public_millis;
         let evidence_display = format!("07-30-2026 10:00:00.{time_tail}");
 
         assert_eq!(errors, 0, "{time_tail}");
@@ -5953,12 +5952,11 @@ fn explicit_signed_ccm_offsets_remain_normalized() {
     assert_eq!(
         entries[0].timestamp,
         Some(
-            chrono::NaiveDate::from_ymd_opt(2026, 7, 30)
+            "2026-07-30T10:00:00Z"
+                .parse::<jiff::Timestamp>()
                 .unwrap()
-                .and_hms_milli_opt(10, 0, 0, 123)
-                .unwrap()
-                .and_utc()
-                .timestamp_millis()
+                .as_millisecond()
+                + 123
                 - 240 * 60_000
         )
     );
