@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "cmtrace-open"
-version = "1.6.3"
+version = "1.6.4"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
@@ -591,11 +591,13 @@ dependencies = [
 name = "cmtraceopen-parser"
 version = "0.4.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "criterion",
  "encoding_rs",
  "jiff",
  "log",
+ "quick-xml 0.42.0",
  "regex",
  "serde",
  "serde_json",
@@ -5093,6 +5095,7 @@ dependencies = [
  "phf",
  "plist",
  "proc-macro2",
+ "quick-xml 0.42.0",
  "quote",
  "regex",
  "schemars",
@@ -5749,9 +5752,9 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "uuid"
-version = "1.26.1"
+version = "1.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
+checksum = "4a0e2d11620c50695fe12bbbfde96b3477fe606e7284c22d505c12ce51214514"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",

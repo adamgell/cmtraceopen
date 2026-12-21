@@ -4,7 +4,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useLogStore } from "../../stores/log-store";
 import { LOG_MONOSPACE_FONT_FAMILY, LOG_UI_FONT_FAMILY, getLogListMetrics } from "../../lib/log-accessibility";
 import { formatLogEntryTimestamp } from "../../lib/date-time-format";
-import { diffFileBaseName } from "../../lib/diff-entries";
+import { diffFileBaseName, getDiffDisplayEntries } from "../../lib/diff-entries";
 import { useUiStore } from "../../stores/ui-store";
 import { DiffHeader } from "./DiffHeader";
 import type { LogEntry } from "../../types/log";
@@ -158,19 +158,8 @@ function UnifiedView({
   const parentRef = useRef<HTMLDivElement>(null);
   const rowHeight = metrics.rowHeight;
 
-  const unifiedEntries = useMemo(() => {
-    const all = [
-      ...diffState.entriesA.map((e) => ({ entry: e, source: "a" as const })),
-      ...diffState.entriesB.map((e) => ({ entry: e, source: "b" as const })),
-    ];
-    all.sort((x, y) => {
-      if (x.entry.timestamp != null && y.entry.timestamp != null) {
-        if (x.entry.timestamp !== y.entry.timestamp) return x.entry.timestamp - y.entry.timestamp;
-      }
-      return x.entry.lineNumber - y.entry.lineNumber;
-    });
-    return all;
-  }, [diffState.entriesA, diffState.entriesB]);
+  const unifiedEntries = getDiffDisplayEntries(diffState);
+  const sourceA = useMemo(() => new Set(diffState.entriesA), [diffState.entriesA]);
 
   const virtualizer = useVirtualizer({
     count: unifiedEntries.length,
@@ -183,7 +172,8 @@ function UnifiedView({
     <div ref={parentRef} style={{ flex: 1, overflowY: "auto" }}>
       <div style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}>
         {virtualizer.getVirtualItems().map((row) => {
-          const { entry, source } = unifiedEntries[row.index];
+          const entry = unifiedEntries[row.index];
+          const source = sourceA.has(entry) ? "a" : "b";
           const cls = diffState.entryClassification.get(entry.id) ?? "common";
           return (
             <div

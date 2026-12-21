@@ -6,7 +6,7 @@ const expandEventLogSources = vi.hoisted(() => vi.fn());
 const parseManifest = vi.hoisted(() => vi.fn());
 const parseFiles = vi.hoisted(() => vi.fn());
 const setLoadError = vi.hoisted(() => vi.fn());
-const supersedePendingLoad = vi.hoisted(() => vi.fn());
+const beginSourceOpen = vi.hoisted(() => vi.fn());
 const loadState = vi.hoisted(() => ({ generation: 0 }));
 
 vi.mock("../../lib/commands", () => ({ expandEventLogSources }));
@@ -16,7 +16,7 @@ vi.mock("./evtx-store", () => ({
       parseManifest,
       parseFiles,
       setLoadError,
-      supersedePendingLoad,
+      beginSourceOpen,
       loadGeneration: loadState.generation,
     }),
   },
@@ -31,10 +31,10 @@ beforeEach(() => {
   parseFiles.mockReset();
   setLoadError.mockReset();
   loadState.generation = 0;
-  supersedePendingLoad.mockReset().mockImplementation(() => {
-    loadState.generation += 1;
-    return loadState.generation;
-  });
+  beginSourceOpen.mockReset().mockImplementation(() => ({
+    loadGeneration: ++loadState.generation,
+    finish: () => undefined,
+  }));
 });
 
 function manifestFor(path: string): EventLogSourceManifest {

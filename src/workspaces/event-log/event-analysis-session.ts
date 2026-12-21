@@ -255,10 +255,11 @@ function entrySerializedBytes(entry: LogEntry): number {
 
 function boundedOptionalAnalysisText(
   value: string | null | undefined,
+  foldAscii = false,
 ): string | null | undefined {
   return value === null || value === undefined
     ? value
-    : boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+    : boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, foldAscii);
 }
 
 function boundedNullableAnalysisText(value: string | null): string | null {
@@ -280,16 +281,19 @@ function projectRecordForAnalysis(record: EvtxRecord): EvtxRecord {
     provider: boundUtf8WithDigest(
       record.provider,
       EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT,
+      true,
     ),
     channel: boundUtf8WithDigest(
       record.channel,
       EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT,
+      true,
     ),
     eventId: record.eventId,
     level: record.level,
     computer: boundUtf8WithDigest(
       record.computer,
       EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT,
+      true,
     ),
     message: boundUtf8WithDigest(
       record.message,
@@ -305,14 +309,14 @@ function projectRecordForAnalysis(record: EvtxRecord): EvtxRecord {
     task: record.task,
     opcode: record.opcode,
     processId: record.processId,
-    activityId: boundedOptionalAnalysisText(record.activityId),
-    relatedActivityId: boundedOptionalAnalysisText(record.relatedActivityId),
-    sessionId: boundedOptionalAnalysisText(record.sessionId),
-    deviceId: boundedOptionalAnalysisText(record.deviceId),
-    userId: boundedOptionalAnalysisText(record.userId),
+    activityId: boundedOptionalAnalysisText(record.activityId, true),
+    relatedActivityId: boundedOptionalAnalysisText(record.relatedActivityId, true),
+    sessionId: boundedOptionalAnalysisText(record.sessionId, true),
+    deviceId: boundedOptionalAnalysisText(record.deviceId, true),
+    userId: boundedOptionalAnalysisText(record.userId, true),
     processStartTime: boundedOptionalAnalysisText(record.processStartTime),
     threadId: record.threadId,
-    userSid: boundedOptionalAnalysisText(record.userSid),
+    userSid: boundedOptionalAnalysisText(record.userSid, true),
     keywords: boundedOptionalAnalysisText(record.keywords),
   };
 }
@@ -377,10 +381,20 @@ function analysisRecordInput(record: EvtxRecord): {
   return { input, serializedBytes: inputBytes };
 }
 
-function analysisEntryInput(entry: LogEntry): {
+function analysisEntryInput(displayEntry: LogEntry): {
   input: EventLogAnalysisLogEntryInput;
   serializedBytes: number;
 } {
+  let entry = displayEntry;
+  if (displayEntry.sourceRecordId !== undefined || displayEntry.retiredSource !== undefined) {
+    const { sourceRecordId, mergeTimestamp: _mergeTimestamp, retiredSource, ...sourceEntry } = displayEntry;
+    entry = {
+      ...sourceEntry,
+      id: sourceRecordId ?? sourceEntry.id,
+      filePath: retiredSource?.path ?? sourceEntry.filePath,
+    };
+  }
+
   const originalSerializedBytes = entrySerializedBytes(entry);
   let input: EventLogAnalysisLogEntryInput = {
     entry,
