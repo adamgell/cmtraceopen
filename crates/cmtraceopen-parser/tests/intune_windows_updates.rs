@@ -987,12 +987,39 @@ fn scan_source_respects_the_client_template() {
         name: NAMED_SERVICE_GUID.to_owned(),
         value: "{3DA21691-E39D-4da6-8A4B-B43877BCB1B7}".to_owned(),
     });
-    for version in [None, Some(1), Some(0)] {
-        scan.event_version = version;
-        let observation = classify_update_client_event(scan).expect("event 26 is supported");
-        let expected = (version != Some(0)).then_some(UpdateSource::Wsus);
-        assert_eq!(observation.source, expected, "version {version:?}");
+    for id in [19, 20, 25, 26, 31, 41, 43, 44, 16, 17, 18, 21, 22] {
+        scan.event_id = id;
+        for version in [None, Some(0), Some(1)] {
+            scan.event_version = version;
+            let observation = classify_update_client_event(scan);
+            if version == Some(1) && matches!(id, 16 | 17 | 18 | 21 | 22) {
+                assert!(observation.is_none(), "event {id}, version 1");
+                continue;
+            }
+            let carries_source = matches!(id, 19 | 20 | 25 | 26) && version != Some(0);
+            assert_eq!(
+                observation.expect("supported client template").source,
+                carries_source.then_some(UpdateSource::Wsus),
+                "event {id}, version {version:?}"
+            );
+        }
     }
+
+    scan.event_id = 9999;
+    scan.event_version = None;
+    scan.named_data.push(IntuneNamedValue {
+        name: "cmtraceUpdatePhase".to_owned(),
+        value: "scan".to_owned(),
+    });
+    scan.named_data.push(IntuneNamedValue {
+        name: "cmtraceUpdateOutcome".to_owned(),
+        value: "succeeded".to_owned(),
+    });
+    let observation = classify_update_client_event(scan).expect("adapter supplies the phase");
+    assert_eq!(
+        observation.source, None,
+        "adapter hints cannot establish WSUS"
+    );
 }
 
 #[test]
