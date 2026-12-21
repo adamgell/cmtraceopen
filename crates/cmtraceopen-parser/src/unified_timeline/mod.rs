@@ -75,11 +75,17 @@ impl TimelineSeverity {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactedIdentities {
+    /// True when the machine name used to scope correlation was shortened.
     pub machine: bool,
+    /// True when the activity ID was shortened.
     pub activity_id: bool,
+    /// True when the related activity ID was shortened.
     pub related_activity_id: bool,
+    /// True when the session ID was shortened.
     pub session_id: bool,
+    /// True when the device ID was shortened.
     pub device_id: bool,
+    /// True when the user ID was shortened.
     pub user_id: bool,
 }
 
@@ -933,6 +939,9 @@ const MAX_CORRELATION_GROUP_MEMBERS: usize = 256;
 const MAX_CORRELATION_RELATIONS: usize = 25_000;
 /// Maximum number of correlation coverage notes in a timeline snapshot.
 pub const MAX_CORRELATION_GAPS: usize = 4_096;
+/// Maximum number of relevant origins selected for one native correlation pass.
+/// Rows outside the selection stay on the timeline. The reducer also uses this
+/// limit to bound omission witnesses retained beyond the visible gap list.
 pub const MAX_TIMELINE_CORRELATION_ORIGINS: usize = 25_000;
 const CORRELATION_GAP_TRUNCATION_SOURCE: &str = "correlation";
 const MAX_CORRELATION_CANDIDATE_BYTES: usize = 1_048_576;
@@ -953,12 +962,19 @@ const TRANSPORT_PROJECTED_PEER_REASON: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TimelineOmission {
+    /// An omitted event conflicts with this origin ID. This takes highest precedence.
     ConflictingId,
+    /// The input limit excluded a same-machine peer with an exact identity match.
+    /// This takes precedence over [`Self::ProjectedPeer`].
     MissingPeer,
+    /// Transport projection removed evidence needed to distinguish event identities.
     ProjectedPeer,
 }
 
 impl TimelineOmission {
+    /// Recognizes the exact coverage-gap messages for an origin ID conflict,
+    /// an omitted exact peer, or identity evidence lost in transport.
+    /// Returns `None` for every other string.
     pub fn from_reason(reason: &str) -> Option<Self> {
         match reason {
             CORRELATION_INPUT_ID_REASON => Some(Self::ConflictingId),
