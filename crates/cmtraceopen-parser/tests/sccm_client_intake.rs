@@ -1149,30 +1149,35 @@ fn public_assessment_serialization_rejects_post_build_invalid_mutation() {
 
 #[test]
 fn collection_timestamp_is_projected_as_canonical_utc() {
-    let mut artifact = synthetic_artifact("offset", "PolicyAgent.log");
-    artifact.artifact.collected_at_utc = Some("2026-07-30T05:00:00+05:00".to_owned());
+    for (raw, expected) in [
+        ("2026-07-30T05:00:00+05:00", "2026-07-30T00:00:00Z"),
+        ("2017-01-01T00:59:60.120+01:00", "2016-12-31T23:59:60.120Z"),
+    ] {
+        let mut artifact = synthetic_artifact("offset", "PolicyAgent.log");
+        artifact.artifact.collected_at_utc = Some(raw.to_owned());
 
-    let intake = assess_client_intake(&SccmClientIntakeBundle {
-        artifacts: vec![artifact],
-        capture_gaps: Vec::new(),
-    })
-    .expect("a valid RFC 3339 collection instant remains representable");
-    assert_eq!(
-        intake
-            .group("client-policy-agent")
-            .expect("policy group")
-            .fragments[0]
-            .collected_at_utc
-            .as_deref(),
-        Some("2026-07-30T00:00:00Z"),
-        "collectedAtUtc must have one deterministic UTC spelling"
-    );
+        let intake = assess_client_intake(&SccmClientIntakeBundle {
+            artifacts: vec![artifact],
+            capture_gaps: Vec::new(),
+        })
+        .expect("a valid RFC 3339 collection instant remains representable");
+        assert_eq!(
+            intake
+                .group("client-policy-agent")
+                .expect("policy group")
+                .fragments[0]
+                .collected_at_utc
+                .as_deref(),
+            Some(expected),
+            "collectedAtUtc must have one deterministic UTC spelling"
+        );
 
-    let serialized = serde_json::to_value(&intake).expect("assessment serializes");
-    assert!(
-        serde_json::from_value::<SccmClientIntakeAssessment>(serialized).is_ok(),
-        "canonical assessment output must retain a valid standalone wire round trip"
-    );
+        let serialized = serde_json::to_value(&intake).expect("assessment serializes");
+        assert!(
+            serde_json::from_value::<SccmClientIntakeAssessment>(serialized).is_ok(),
+            "canonical assessment output must retain a valid standalone wire round trip"
+        );
+    }
 }
 
 #[test]

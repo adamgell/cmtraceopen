@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use cmtraceopen_parser::timestamp::EvidenceTimestamp;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -101,7 +101,7 @@ pub enum TimelineEventType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineEntry {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: EvidenceTimestamp,
     pub source: LogSource,
     pub level: LogLevel,
     pub event_type: TimelineEventType,
@@ -115,8 +115,8 @@ pub struct TimelineEntry {
 #[serde(rename_all = "camelCase")]
 pub struct LogSession {
     pub source: LogSource,
-    pub started_at: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub started_at: EvidenceTimestamp,
+    pub ended_at: Option<EvidenceTimestamp>,
     pub result_stage: Option<SecureBootStage>,
     pub result_outcome: Option<String>,
     pub entries: Vec<TimelineEntry>,
@@ -214,4 +214,28 @@ pub struct SecureBootAnalysisResult {
     pub timeline: Vec<TimelineEntry>,
     pub diagnostics: Vec<DiagnosticFinding>,
     pub script_result: Option<ScriptExecutionResult>,
+}
+
+#[test]
+fn serializes_utc_timestamps_with_wire_precision() {
+    let original = serde_json::json!({
+        "source": "detect", "startedAt": "2026-04-29T09:12:03.010100+01:00",
+        "endedAt": null, "resultStage": null, "resultOutcome": null, "entries": []
+    });
+    let session: LogSession = serde_json::from_value(original).unwrap();
+    let value = serde_json::to_value(session).unwrap();
+    assert_eq!(value["startedAt"], "2026-04-29T08:12:03.010100Z");
+    assert!(value["endedAt"].is_null());
+}
+
+#[test]
+fn round_trips_leap_second_in_public_json() {
+    let json = serde_json::json!({
+        "source":"detect", "startedAt":"1970-01-01T01:29:60.120+01:30",
+        "endedAt":"1969-12-31T23:59:60.000000010Z", "resultStage":null, "resultOutcome":null, "entries":[]
+    });
+    let event: LogSession = serde_json::from_value(json).unwrap();
+    let value = serde_json::to_value(event).unwrap();
+    assert_eq!(value["startedAt"], "1969-12-31T23:59:60.120Z");
+    assert_eq!(value["endedAt"], "1969-12-31T23:59:60.000000010Z");
 }

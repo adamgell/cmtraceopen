@@ -15,6 +15,7 @@ import {
 } from "@fluentui/react-icons";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
 import { getBaseName } from "../../lib/file-paths";
+import { getDiffDisplayEntries } from "../../lib/diff-entries";
 import {
   getActiveSourceLabel,
   getAggregateParserDisplay,
@@ -302,7 +303,12 @@ export function WorkspaceStatusBarContent({
 
 export function StatusBar() {
   const foreground = useStatusBarForeground();
-  const entries = useLogStore((s) => s.entries);
+  const liveEntries = useLogStore((s) => s.sourceOpenMode === "diff" ? null : s.entries);
+  const comparison = useLogStore((s) => s.sourceOpenMode === "diff" ? s.diffState : null);
+  const entries = useMemo(
+    () => comparison ? getDiffDisplayEntries(comparison) : liveEntries ?? [],
+    [comparison, liveEntries],
+  );
   const totalLines = useLogStore((s) => s.totalLines);
   const formatDetected = useLogStore((s) => s.formatDetected);
   const parserSelection = useLogStore((s) => s.parserSelection);
@@ -373,7 +379,7 @@ export function StatusBar() {
   const securebootIsAnalyzing = useSecureBootStore((s) => s.isAnalyzing);
 
   const filterClauseCount = useFilterStore((s) => s.clauses.length);
-  const filteredIds = useFilterStore((s) => s.filteredIds);
+  const filteredIds = useFilterStore((s) => comparison ? null : s.filteredIds);
   const isFiltering = useFilterStore((s) => s.isFiltering);
   const filterError = useFilterStore((s) => s.filterError);
 
@@ -529,7 +535,20 @@ export function StatusBar() {
   let rightSegments: readonly EvtxStatusSegment[] | null = null;
   let leftTitleNote = "";
 
-  if (activeView === "log") {
+  if (activeView === "log" && comparison) {
+    leftParts = [
+      `Comparison ${comparison.sourceA.label} vs ${comparison.sourceB.label}`,
+      uiChromeStatus.detailsLabel,
+      uiChromeStatus.infoLabel,
+    ];
+    if (elapsedText) leftParts.push(elapsedText);
+    rightStatusText = [
+      selectedPosition === null
+        ? `${entries.length.toLocaleString()} entries`
+        : `Entry ${selectedPosition.toLocaleString()} of ${entries.length.toLocaleString()}`,
+      formatSeverityCounts(severityCounts),
+    ].filter(Boolean).join(" | ");
+  } else if (activeView === "log") {
     leftParts = [
       streamStatus.label,
       uiChromeStatus.viewLabel,

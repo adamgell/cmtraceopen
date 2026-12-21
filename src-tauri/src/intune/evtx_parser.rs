@@ -2,6 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use cmtraceopen_parser::diagnosis::{
+    diagnosis_display_text_prefix, error_code_search_text, redact_event_message,
+};
+use cmtraceopen_parser::error_db::lookup::contains_code_token;
 use evtx::EvtxParser;
 use quick_xml::events::{BytesDecl, BytesRef, BytesStart, Event};
 use quick_xml::name::QName;
@@ -1330,7 +1334,7 @@ pub fn build_event_log_correlations(
     }
 
     let mut links: Vec<EventLogCorrelationLink> = Vec::new();
-    let mut seen: HashSet<(u64, Option<u64>)> = HashSet::new();
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
 
     // Strategy 1: TimeWindowChannelMatch
     correlate_by_time_window_channel(ime_events, event_log_entries, &mut links, &mut seen);
@@ -1342,7 +1346,7 @@ pub fn build_event_log_correlations(
     correlate_by_enrollment_context(ime_events, event_log_entries, &mut links, &mut seen);
 
     // Diagnostic-level linking
-    correlate_diagnostics(event_log_entries, diagnostics, &mut links, &mut seen);
+    correlate_diagnostics(event_log_entries, diagnostics, &mut links);
 
     links
 }
@@ -1353,7 +1357,7 @@ fn correlate_by_time_window_channel(
     ime_events: &[IntuneEvent],
     entries: &[EventLogEntry],
     links: &mut Vec<EventLogCorrelationLink>,
-    seen: &mut HashSet<(u64, Option<u64>)>,
+    seen: &mut HashSet<(u64, u64)>,
 ) {
     for ime in ime_events {
         if !matches!(ime.status, IntuneStatus::Failed | IntuneStatus::Timeout) {
@@ -1384,12 +1388,12 @@ fn correlate_by_time_window_channel(
                 None => continue,
             };
 
-            let delta = (ime_ndt - entry_ndt).num_seconds().unsigned_abs() as f64;
+            let delta = ime_ndt.duration_since(entry_ndt).as_secs().unsigned_abs() as f64;
             if delta > TIME_WINDOW_CHANNEL_SECS {
                 continue;
             }
 
-            let pair = (entry.id, Some(ime.id));
+            let pair = (entry.id, ime.id);
             if seen.contains(&pair) {
                 continue;
             }
@@ -1406,13 +1410,26 @@ fn correlate_by_time_window_channel(
     }
 }
 
+fn matches_error_code(message: &str, lower_codes: &[String]) -> bool {
+    if message.len() > cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES {
+        return false;
+    }
+    let matches = |text: &str| {
+        lower_codes
+            .iter()
+            .any(|code| contains_code_token(text, code))
+    };
+    // Most entries have no candidate. Scan identity fields only on a whole-token hit.
+    matches(&message.to_ascii_lowercase()) && matches(&error_code_search_text(message))
+}
+
 /// Strategy 2: For each IME event with an error code, find event log entries
 /// whose message contains that error code.
 fn correlate_by_error_code(
     ime_events: &[IntuneEvent],
     entries: &[EventLogEntry],
     links: &mut Vec<EventLogCorrelationLink>,
-    seen: &mut HashSet<(u64, Option<u64>)>,
+    seen: &mut HashSet<(u64, u64)>,
 ) {
     for ime in ime_events {
         let error_code = match &ime.error_code {
@@ -1424,11 +1441,11 @@ fn correlate_by_error_code(
         let ime_ndt = parse_timestamp_loose(&ime_ts);
 
         for entry in entries {
-            if !entry.message.to_ascii_lowercase().contains(&error_code) {
+            if !matches_error_code(&entry.message, std::slice::from_ref(&error_code)) {
                 continue;
             }
 
-            let pair = (entry.id, Some(ime.id));
+            let pair = (entry.id, ime.id);
             if seen.contains(&pair) {
                 continue;
             }
@@ -1436,7 +1453,7 @@ fn correlate_by_error_code(
 
             let delta = ime_ndt.and_then(|i| {
                 parse_timestamp_loose(&entry.timestamp)
-                    .map(|e| (i - e).num_seconds().unsigned_abs() as f64)
+                    .map(|e| i.duration_since(e).as_secs().unsigned_abs() as f64)
             });
 
             links.push(EventLogCorrelationLink {
@@ -1456,7 +1473,7 @@ fn correlate_by_enrollment_context(
     ime_events: &[IntuneEvent],
     entries: &[EventLogEntry],
     links: &mut Vec<EventLogCorrelationLink>,
-    seen: &mut HashSet<(u64, Option<u64>)>,
+    seen: &mut HashSet<(u64, u64)>,
 ) {
     let enrollment_channels = [
         EventLogChannel::AadOperational,
@@ -1490,12 +1507,12 @@ fn correlate_by_enrollment_context(
                 None => continue,
             };
 
-            let delta = (ime_ndt - entry_ndt).num_seconds().unsigned_abs() as f64;
+            let delta = ime_ndt.duration_since(entry_ndt).as_secs().unsigned_abs() as f64;
             if delta > TIME_WINDOW_ENROLLMENT_SECS {
                 continue;
             }
 
-            let pair = (entry.id, Some(ime.id));
+            let pair = (entry.id, ime.id);
             if seen.contains(&pair) {
                 continue;
             }
@@ -1518,10 +1535,10 @@ fn correlate_diagnostics(
     entries: &[EventLogEntry],
     diagnostics: &[IntuneDiagnosticInsight],
     links: &mut Vec<EventLogCorrelationLink>,
-    seen: &mut HashSet<(u64, Option<u64>)>,
 ) {
     // Build a set of entry IDs already linked by event-level strategies
     let linked_entry_ids: HashSet<u64> = links.iter().map(|l| l.event_log_entry_id).collect();
+    let mut seen = HashSet::new();
 
     for diag in diagnostics {
         if diag.related_error_codes.is_empty() {
@@ -1531,7 +1548,9 @@ fn correlate_diagnostics(
         let lower_codes: Vec<String> = diag
             .related_error_codes
             .iter()
-            .map(|c| c.to_ascii_lowercase())
+            // Diagnostic labels carry the code followed by its display description.
+            .filter_map(|label| label.split_ascii_whitespace().next())
+            .map(str::to_ascii_lowercase)
             .collect();
 
         for entry in entries {
@@ -1541,17 +1560,13 @@ fn correlate_diagnostics(
                 continue;
             }
 
-            let lower_msg = entry.message.to_ascii_lowercase();
-            let has_match = lower_codes.iter().any(|code| lower_msg.contains(code));
-            if !has_match {
+            if !matches_error_code(&entry.message, &lower_codes) {
                 continue;
             }
 
-            let pair = (entry.id, None);
-            if seen.contains(&pair) {
+            if !seen.insert((entry.id, diag.id.as_str())) {
                 continue;
             }
-            seen.insert(pair);
 
             links.push(EventLogCorrelationLink {
                 event_log_entry_id: entry.id,
@@ -1611,40 +1626,26 @@ fn best_timestamp_for_ime(ime: &IntuneEvent) -> String {
 
 /// Parse a timestamp string loosely, supporting both ISO 8601 (EVTX) and
 /// common IME log timestamp formats.
-fn parse_timestamp_loose(ts: &str) -> Option<chrono::NaiveDateTime> {
-    if ts.is_empty() {
-        return None;
-    }
+fn parse_timestamp_loose(ts: &str) -> Option<cmtraceopen_parser::timestamp::EvidenceTimestamp> {
+    use cmtraceopen_parser::timestamp::{
+        clock_has_leap_second, parse_rfc3339_with_leap, EvidenceTimestamp,
+    };
 
-    // ISO 8601 with Z suffix (EVTX format)
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
-        return Some(dt.naive_utc());
+    if let Ok((timestamp, leap)) = parse_rfc3339_with_leap(ts) {
+        return EvidenceTimestamp::new(timestamp, leap);
     }
-
-    // ISO 8601 without timezone
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(dt);
-    }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S") {
-        return Some(dt);
-    }
-
-    // IME format: MM/DD/YYYY HH:MM:SS (12h with AM/PM)
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%m/%d/%Y %I:%M:%S %p") {
-        return Some(dt);
-    }
-
-    // IME format: MM-DD-YYYY HH:MM:SS.fff
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%m-%d-%Y %H:%M:%S%.f") {
-        return Some(dt);
-    }
-
-    // IME format: MM/DD/YYYY HH:MM:SS.fff
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts, "%m/%d/%Y %H:%M:%S%.f") {
-        return Some(dt);
-    }
-
-    None
+    [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%m/%d/%Y %I:%M:%S %p",
+        "%m-%d-%Y %H:%M:%S%.f",
+        "%m/%d/%Y %H:%M:%S%.f",
+    ]
+    .iter()
+    .find_map(|format| {
+        let civil = jiff::civil::DateTime::strptime(format, ts).ok()?;
+        let instant = jiff::tz::Offset::UTC.to_timestamp(civil).ok()?;
+        EvidenceTimestamp::new(instant, clock_has_leap_second(ts))
+    })
 }
 
 /// Build corroboration evidence strings from correlation links for appending
@@ -1668,10 +1669,12 @@ pub fn build_corroboration_evidence(
 
     for entry_id in relevant_entry_ids.iter().take(3) {
         if let Some(entry) = entry_map.get(entry_id) {
-            let truncated_msg = if entry.message.len() > 80 {
-                format!("{}...", &entry.message[..80])
+            let message = redact_event_message(&entry.message);
+            let prefix = diagnosis_display_text_prefix(&message, 80);
+            let truncated_msg = if prefix.len() < message.len() {
+                format!("{prefix}...")
             } else {
-                entry.message.clone()
+                message
             };
             evidence.push(format!(
                 "Windows Event Log: {} Event ID {} ({:?}) at {} \u{2014} {}",
@@ -2037,6 +2040,10 @@ mod tests {
         assert!(parse_timestamp_loose("03/12/2026 04:01:23 PM").is_some());
         // IME dash format
         assert!(parse_timestamp_loose("03-12-2026 16:01:23.456").is_some());
+        let ime_leap = parse_timestamp_loose("12/31/2016 11:59:60 PM").unwrap();
+        let iso_leap = parse_timestamp_loose("2016-12-31T23:59:60Z").unwrap();
+        assert_eq!(ime_leap, iso_leap);
+        assert!(ime_leap.is_leap_second());
         // Empty
         assert!(parse_timestamp_loose("").is_none());
         // Garbage
@@ -2058,6 +2065,172 @@ mod tests {
     fn build_event_log_correlations_returns_empty_for_no_entries() {
         let links = build_event_log_correlations(&[], &[], &[]);
         assert!(links.is_empty());
+    }
+
+    fn error_code_entry(id: u64, message: &str) -> EventLogEntry {
+        EventLogEntry {
+            id,
+            channel: EventLogChannel::DeviceManagementAdmin,
+            channel_display: String::new(),
+            provider: String::new(),
+            event_id: 0,
+            severity: EventLogSeverity::Error,
+            timestamp: String::new(),
+            computer: None,
+            message: message.to_string(),
+            correlation_activity_id: None,
+            source_file: String::new(),
+        }
+    }
+
+    fn error_code_diagnostic(id: &str, label: &str) -> IntuneDiagnosticInsight {
+        use crate::intune::apps::windows::ime::models::{
+            IntuneDiagnosticCategory, IntuneDiagnosticSeverity, IntuneRemediationPriority,
+        };
+
+        IntuneDiagnosticInsight {
+            id: id.to_string(),
+            severity: IntuneDiagnosticSeverity::Error,
+            category: IntuneDiagnosticCategory::State,
+            remediation_priority: IntuneRemediationPriority::High,
+            title: String::new(),
+            summary: String::new(),
+            likely_cause: None,
+            evidence: Vec::new(),
+            next_checks: Vec::new(),
+            suggested_fixes: Vec::new(),
+            focus_areas: Vec::new(),
+            affected_source_files: Vec::new(),
+            related_error_codes: vec![label.to_string()],
+        }
+    }
+
+    #[test]
+    fn error_code_links_do_not_infer_an_error_from_a_timestamp_year() {
+        let year = ["2026".to_string()];
+        let timestamp = "TimeCreated=2026-03-12T16:00:54Z";
+        assert!(!super::matches_error_code(timestamp, &year));
+        assert!(super::matches_error_code(
+            &format!("{timestamp} ErrorCode=2026"),
+            &year
+        ));
+        assert!(!super::matches_error_code(
+            "SystemTime: 2026-03-12T16:00:54.1234567+02:00",
+            &["1234567".to_string()]
+        ));
+    }
+
+    #[test]
+    fn event_log_correlations_match_error_codes_only_as_whole_tokens() {
+        for (code, label, messages) in [
+            (
+                "0x80070005",
+                "0x80070005 (Access is denied)",
+                [
+                    "0X80070005)",
+                    "(0x80070005)",
+                    "(0x80070005",
+                    "0x800700050",
+                    "code_0x80070005",
+                    "0x80070005_code",
+                ],
+            ),
+            (
+                "1355",
+                "1355 (Domain unavailable)",
+                [
+                    "Exit code:1355",
+                    "Exit code is (1355)",
+                    "https://mdm.example:1355/ failed, exit code: 1355",
+                    "Connection failed at https://mdm.example:1355/",
+                    "Connection failed at https://[2001:db8::1]:1355/",
+                    "Exit code: -1355",
+                ],
+            ),
+            (
+                "-2147024891",
+                "-2147024891 (Access is denied)",
+                [
+                    "-2147024891",
+                    "Exit code: -2147024891",
+                    "Code (-2147024891)",
+                    "2147024891",
+                    "-21470248910",
+                    "code_-2147024891",
+                ],
+            ),
+        ] {
+            let ime = IntuneEvent {
+                id: 1,
+                event_type: IntuneEventType::Other,
+                name: String::new(),
+                guid: None,
+                status: IntuneStatus::Failed,
+                start_time: None,
+                end_time: None,
+                duration_secs: None,
+                error_code: Some(code.to_string()),
+                detail: String::new(),
+                source_file: String::new(),
+                line_number: 0,
+                start_time_epoch: None,
+                end_time_epoch: None,
+                script_body: None,
+                parent_app_guid: None,
+            };
+            let entries = (10..)
+                .zip(messages)
+                .map(|(id, message)| error_code_entry(id, message))
+                .collect::<Vec<_>>();
+            let links = build_event_log_correlations(
+                &[ime],
+                &entries,
+                &[error_code_diagnostic("a", label)],
+            );
+
+            assert_eq!(
+                links
+                    .iter()
+                    .filter(|link| link.linked_intune_event_id == Some(1))
+                    .map(|link| link.event_log_entry_id)
+                    .collect::<Vec<_>>(),
+                [10, 11, 12],
+                "IME links for {code}"
+            );
+            assert_eq!(
+                links
+                    .iter()
+                    .filter(|link| link.linked_diagnostic_id.as_deref() == Some("a"))
+                    .map(|link| link.event_log_entry_id)
+                    .collect::<Vec<_>>(),
+                [10, 11, 12],
+                "diagnostic links for {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn event_log_correlations_keep_distinct_diagnostic_ids_for_one_entry() {
+        let label = "0x80070005 (Access is denied)";
+        let links = build_event_log_correlations(
+            &[],
+            &[error_code_entry(10, "0x80070005")],
+            &[
+                error_code_diagnostic("first", label),
+                error_code_diagnostic("second", label),
+                error_code_diagnostic("first", label),
+            ],
+        );
+        assert_eq!(
+            links
+                .iter()
+                .map(|link| (
+                    link.event_log_entry_id,
+                    link.linked_diagnostic_id.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [(10, Some("first")), (10, Some("second"))]
+        );
     }
 
     #[test]

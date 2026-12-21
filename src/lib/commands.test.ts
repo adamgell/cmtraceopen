@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  startTail, stopTail, pauseTail, resumeTail,
+  allocateTailWatchEpoch, startTail, stopTail, pauseTail, resumeTail,
   captureSccmDiagnostics,
   authorizeSccmAdvancedCapture,
   cancelSccmAdvancedCapture,
   captureSccmAdvancedDiagnostics,
+  analyzeDsregcmd,
   analyzeIntuneLogs,
   discoverSccmEnvironment,
   getSafeErrorMessage,
@@ -14,6 +15,7 @@ import {
   graphCancelAuthentication,
   graphReserveInteractiveOperation,
   graphRequestMissingPermissions,
+  graphSignOut,
   appendEventLogAnalysisChunk,
   appendEventLogExportChunk,
   clearEventLogChannel,
@@ -42,6 +44,7 @@ import type {
   EvtxCoverageGap,
   EvtxRecord,
 } from "../workspaces/event-log/types";
+import { analysisResult } from "../workspaces/dsregcmd/dsregcmd-test-fixtures";
 import type { LogEntry } from "../types/log";
 
 import { readAccessDenied } from "./source-error";
@@ -400,6 +403,28 @@ function validIntuneAnalysis() {
   };
 }
 
+describe("DSRegCmd maskedTaskMatches IPC response validation", () => {
+  it("accepts omitted matches and zero-based registry rows", async () => {
+    const result = analysisResult();
+    for (const response of [result, { ...result, maskedTaskMatches: [[0]] }]) {
+      vi.mocked(invoke).mockResolvedValueOnce(response);
+      await expect(analyzeDsregcmd("")).resolves.toEqual(response);
+    }
+  });
+
+  it.each([
+    { maskedTaskMatches: null },
+    { maskedTaskMatches: [0] },
+    { maskedTaskMatches: [["0"]] },
+    { maskedTaskMatches: [[0, -1]] },
+    { maskedTaskMatches: [[0.5]] },
+    { maskedTaskMatches: [[999]] },
+  ])("rejects malformed matches %#", async (patch) => {
+    vi.mocked(invoke).mockResolvedValueOnce({ ...analysisResult(), ...patch });
+    await expect(analyzeDsregcmd("")).rejects.toThrow("invalid response");
+  });
+});
+
 describe("Intune IPC response validation", () => {
   it("accepts structured diagnostics metadata", async () => {
     const result = validIntuneAnalysis();
@@ -561,6 +586,7 @@ function validGraphStatus() {
   return {
     isAuthenticated: true,
     userPrincipalName: "admin@contoso.com",
+    appRegistrationClientId: null,
     objectId: "00000000-0000-0000-0000-0000000000a1",
     tenantId: "tenant-1",
     grantedScopes: ["DeviceManagementManagedDevices.Read.All"],
@@ -808,6 +834,7 @@ describe("Graph authentication IPC boundary", () => {
       () => graphCancelAuthentication("auth-request-1"),
       "true",
     ],
+    ["graph_sign_out", () => graphSignOut(), undefined],
     [
       "graph_request_missing_permissions",
       () => graphRequestMissingPermissions("permission-request-1"),
@@ -2490,17 +2517,41 @@ describe("event-log session id rules shared with the backend", () => {
   });
 });
 
-describe("firewall command tokens", () => {
+describe("tail watcher command tokens", () => {
   it("passes the same source token to all four controls", async () => {
     vi.mocked(invoke).mockResolvedValue(undefined);
     const token = { sourceSessionId: "synthetic-session", watchEpoch: 7 };
-    await startTail("/synthetic/firewall.log", "Timestamped", 0, 0, 1, token);
+    await startTail("/synthetic/firewall.log", { firewallControl: token });
     await pauseTail("/synthetic/firewall.log", token);
     await resumeTail("/synthetic/firewall.log", token);
     await stopTail("/synthetic/firewall.log", token);
     for (const command of ["start_tail", "pause_tail", "resume_tail", "stop_tail"]) {
       expect(invoke).toHaveBeenCalledWith(command, expect.objectContaining({ firewallControl: token }));
     }
+  });
+
+  it("passes the captured ordinary epoch to all four controls", async () => {
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    const path = "/logs/ordinary.log";
+    const epoch = 7;
+    const ordinaryTailSeed = "accepted-native-seed";
+    await startTail(path, { ordinaryWatchEpoch: epoch, ordinaryTailSeed });
+    await pauseTail(path, epoch);
+    await resumeTail(path, epoch);
+    await stopTail(path, epoch);
+    expect(invoke).toHaveBeenCalledWith("start_tail", {
+      path, ordinaryWatchEpoch: epoch, ordinaryTailSeed,
+    });
+    for (const command of ["pause_tail", "resume_tail", "stop_tail"]) {
+      expect(invoke).toHaveBeenCalledWith(command, { path, ordinaryWatchEpoch: epoch });
+    }
+  });
+
+  it("allocates watch epochs through native IPC and rejects invalid responses", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(7).mockResolvedValueOnce(0);
+    await expect(allocateTailWatchEpoch()).resolves.toBe(7);
+    expect(invoke).toHaveBeenCalledWith("allocate_tail_watch_epoch", undefined);
+    await expect(allocateTailWatchEpoch()).rejects.toThrow();
   });
 });
 

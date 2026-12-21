@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::de::Error as _;
 use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1724,9 +1723,8 @@ fn normalize_artifact(
                 },
                 &content,
             );
-            let collected_utc_millis = DateTime::parse_from_rfc3339(&collected_at_utc)
-                .map_err(|_| SccmServerIntakeError::InvalidArtifact)?
-                .timestamp_millis();
+            let collected_utc_millis = crate::timestamp::rfc3339_millis(&collected_at_utc)
+                .map_err(|_| SccmServerIntakeError::InvalidArtifact)?;
             if evidence.iter().any(|record| {
                 record
                     .timestamp
@@ -3213,11 +3211,13 @@ fn normalize_advanced_capture_contract(
 }
 
 fn normalize_collected_utc(value: &str) -> Result<String, SccmServerIntakeError> {
-    let parsed =
-        DateTime::parse_from_rfc3339(value).map_err(|_| SccmServerIntakeError::InvalidArtifact)?;
-    Ok(parsed
-        .with_timezone(&Utc)
-        .to_rfc3339_opts(SecondsFormat::Secs, true))
+    let mut utc = crate::timestamp::rfc3339_utc_string(value)
+        .map_err(|_| SccmServerIntakeError::InvalidArtifact)?;
+    if let Some(fraction) = utc.find('.') {
+        utc.truncate(fraction);
+        utc.push('Z');
+    }
+    Ok(utc)
 }
 
 fn logical_source_key(

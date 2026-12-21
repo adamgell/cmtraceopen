@@ -44,6 +44,6 @@ export const dsregcmdWorkspace: WorkspaceDefinition = {
       throw new Error("Known log presets are not supported in the dsregcmd workspace.");
     }
 
-    await analyzeDsregcmdSource(source);
+    if (await analyzeDsregcmdSource(source) === null) return false;
   },
 };

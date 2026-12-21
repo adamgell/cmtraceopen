@@ -359,6 +359,7 @@ pub fn run() {
             commands::esp_diagnostics::esp_restore_app_state,
             commands::dns_dhcp::check_dns_logging_status,
             commands::dns_dhcp::enable_dns_debug_logging,
+            commands::dns_dhcp::disable_dns_debug_logging,
             commands::dns_dhcp::collect_dns_dhcp_from_domain,
             commands::file_ops::open_log_file,
             commands::file_ops::parse_files_batch,
@@ -366,6 +367,7 @@ pub fn run() {
             commands::file_ops::list_log_folder,
             commands::file_ops::inspect_path_kind,
             commands::file_ops::write_text_output_file,
+            commands::file_ops::read_session_file,
             commands::file_ops::get_initial_file_paths,
             commands::file_ops::take_second_launch_paths,
             commands::file_ops::get_initial_workspace,
@@ -379,6 +381,7 @@ pub fn run() {
             commands::registry_ops::parse_registry_file,
             commands::system_preferences::get_system_date_time_preferences,
             commands::system_preferences::set_always_on_top,
+            commands::parsing::allocate_tail_watch_epoch,
             commands::parsing::start_tail,
             commands::parsing::stop_tail,
             commands::parsing::pause_tail,
@@ -501,6 +504,8 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             commands::graph_api::graph_authenticate,
             #[cfg(target_os = "windows")]
+            commands::graph_api::graph_authenticate_app_registration,
+            #[cfg(target_os = "windows")]
             commands::graph_api::graph_reserve_interactive_operation,
             #[cfg(target_os = "windows")]
             commands::graph_api::graph_cancel_authentication,
@@ -534,8 +539,14 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
 
-    #[cfg(feature = "esp-diagnostics")]
+    #[cfg(any(target_os = "macos", feature = "esp-diagnostics"))]
     app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls, .. } = &event {
+            single_instance::handle_opened_urls(app_handle, urls);
+        }
+
+        #[cfg(feature = "esp-diagnostics")]
         if matches!(
             event,
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
@@ -547,7 +558,7 @@ pub fn run() {
         }
     });
 
-    #[cfg(not(feature = "esp-diagnostics"))]
+    #[cfg(not(any(target_os = "macos", feature = "esp-diagnostics")))]
     app.run(|_, _| {});
 }
 
