@@ -568,20 +568,20 @@ fn build_update_chain(
 ) -> UpdateChain {
     let identities = client_identities(&observations);
     let clients: BTreeSet<_> = identities.values().cloned().collect();
-    // A report for a third GUID must not attach through an unresolved KB
-    // merely because it conflicts with both of the known GUIDs.
-    let eligible: Vec<_> = clients
-        .iter()
-        .filter(|client| agreed_key(client, clients.iter()).is_some())
-        .collect();
+    // An unresolved client still competes for a KB-only report. Count all
+    // matches before checking whether the sole candidate is itself ambiguous.
     let mut targets = BTreeMap::new();
     let mut target = |key: &UpdateKey| {
         targets
             .entry(key.clone())
             .or_insert_with(|| {
-                let mut matches = eligible.iter().copied().filter(|client| client.joins(key));
+                let mut matches = clients.iter().filter(|client| client.joins(key));
                 let first = matches.next()?;
-                matches.next().is_none().then(|| first.clone())
+                if matches.next().is_some() {
+                    return None;
+                }
+                agreed_key(first, clients.iter())?;
+                Some(first.clone())
             })
             .clone()
     };
