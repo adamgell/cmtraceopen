@@ -53,7 +53,6 @@ import {
 } from "../../workspaces/event-log/evtx-time";
 import {
   currentCorrelationStatus,
-  readStateFor,
   useEvtxCorrelationStatusStore,
   useEvtxVisibleSummaryStore,
   valueForGeneration,
@@ -461,18 +460,7 @@ export function StatusBar() {
     const completedRead =
       loadFinished && loadAddedData(loadStartRef.current, evtxRecords.length, evtxLoadedChannels);
     if (!grew && !completedRead) return;
-    // Files whose records are all text logs did read something: the load finished and produced
-    // them, even though no event record was read. Only a read of nothing is not an update.
-    if (
-      readStateFor({
-        sourceMode: evtxSourceMode,
-        loadedChannelCount: evtxLoadedChannels.size,
-        records: evtxRecords,
-      }) === "nothing"
-    ) {
-      setEvtxUpdatedAt(null);
-      return;
-    }
+    // A cancelled live read can add records even when no channel completed.
     setEvtxUpdatedAt(Date.now());
   }, [evtxRecords, evtxIsLoading, evtxSourceMode, evtxLoadedChannels]);
 
