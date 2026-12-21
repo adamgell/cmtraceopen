@@ -773,7 +773,8 @@ let activeTailSourceRequestId: string | null = null;
 const activeTailOwners = new Map<string, string>();
 const activeTailModes = new Map<string, EvtxLiveMode>();
 const pendingTailStarts = new Map<string, Set<string>>();
-const pendingTailStopsByRequest = new Set<string>();
+// Keep confirmed stops separate from receipt ownership until all sibling replies arrive.
+const pendingTailStopsByRequest = new Map<string, Set<string>>();
 
 function tailWatchId(generation: number): string {
   return `event-log-tail-${requestNamespace}-${generation}`;
@@ -2381,7 +2382,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       const owner = activeTailOwners.get(status.channel);
       if (!loadedChannels.has(status.channel)) continue;
       if (status.active) {
-        if (owner !== requestId) continue;
+        if (owner !== requestId || pendingTailStopsByRequest.get(requestId)?.has(status.channel)) continue;
         if (!activeTailModes.has(status.channel)) activeTailModes.set(status.channel, status.mode);
       } else if (owner !== undefined) {
         continue;
@@ -2416,11 +2417,30 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const watches = [...activeTailOwners].filter(([channel]) => state.tailChannels.has(channel));
     // Keep one live receipt set through Stop so concurrently accepted batches stay visible.
     for (const [channel, owner] of watches) tailSequenceReceipts(tailSequenceKey(owner, channel));
-    pendingTailStopsByRequest.add(requestId);
+    const confirmed = new Set<string>();
+    pendingTailStopsByRequest.set(requestId, confirmed);
     let outcomes: TailStopOutcome[];
     try {
       outcomes = await Promise.all(
-        watches.map(([channel, owner]) => stopTailRequest(owner, channel))
+        watches.map(async ([channel, owner]) => {
+          const outcome = await stopTailRequest(owner, channel);
+          if (
+            outcome.status && isLatestTailStop(outcome) &&
+            get().tailRequestId === requestId && isCurrentTailStart(requestId, sourceRequestId) &&
+            activeTailOwners.get(channel) === owner
+          ) {
+            confirmed.add(channel);
+            activeTailModes.delete(channel);
+            // Keep final receipts routable while slower siblings finish stopping.
+            if (confirmed.size < watches.length) {
+              set((current) => ({
+                tailChannels: new Set([...current.tailChannels].filter((name) => name !== channel)),
+                tailMode: aggregateTailMode([...activeTailModes.values()]),
+              }));
+            }
+          }
+          return outcome;
+        })
       );
     } finally {
       pendingTailStopsByRequest.delete(requestId);
@@ -3268,7 +3288,9 @@ listen<unknown>("evtx-tail-batch", (event) => {
   // A replacement may deliver before Start confirms it. Keep the rows and receipts.
   const pendingReplacement = payload.requestId !== activeTailRequestId &&
     pendingTailStarts.get(payload.requestId)?.has(payload.channel) === true;
-  if (!pendingReplacement) activeTailModes.set(payload.channel, payload.mode);
+  const publishWatch = !pendingReplacement &&
+    !pendingTailStopsByRequest.get(activeTailRequestId)?.has(payload.channel);
+  if (publishWatch) activeTailModes.set(payload.channel, payload.mode);
   const previousNextSequence = receipts.nextSequence;
   receipts.received.add(payload.sequence);
   receipts.nextSequence = Math.max(previousNextSequence, payload.sequence + 1);
@@ -3281,7 +3303,7 @@ listen<unknown>("evtx-tail-batch", (event) => {
     );
     return {
       ...merged,
-      ...(pendingReplacement ? {} : {
+      ...(!publishWatch ? {} : {
         tailMode: aggregateTailMode([...activeTailModes.values()]),
         tailRequestId: activeTailRequestId,
         tailChannels: new Set([...state.tailChannels, payload.channel]),

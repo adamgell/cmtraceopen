@@ -519,6 +519,12 @@ describe("event-log live operations", () => {
     let stop!: Promise<void>;
     await act(async () => { stop = useEvtxStore.getState().stopLiveTail(); });
 
+    const duringStop = useEvtxStore.getState();
+    requireListener("evtx-tail-batch")({ payload: {
+      requestId, channel: "Application", mode: "subscription", sequence: 0,
+      records: [tailRecord(12)], coverageGaps: [],
+    } });
+    const drained = useEvtxStore.getState();
     const clear = await useEvtxStore.getState().clearChannel("Application", true);
     systemStop.resolve(await defaultInvoke("evtx_stop_tail", { channel: "System", requestId }));
     await stop;
@@ -527,6 +533,12 @@ describe("event-log live operations", () => {
 
     expect(clear).toEqual({ status: "unavailable", detail: "Wait for Live Tail to finish stopping before clearing a channel." });
     expect(applicationStops).toBe(1);
+    expect.soft(duringStop.tailChannels).toEqual(new Set(["System"]));
+    expect.soft(duringStop.tailMode).toBe("polling");
+    expect(duringStop.tailRequestId).toBe(requestId);
+    expect(drained.tailChannels).toEqual(new Set(["System"]));
+    expect(drained.tailMode).toBe("polling");
+    expect(after.records.map((record) => record.eventRecordId)).toContain(12);
     expect(after.tailRequestId).toBeNull();
   });
 
