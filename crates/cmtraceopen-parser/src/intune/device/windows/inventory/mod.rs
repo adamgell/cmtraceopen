@@ -431,10 +431,10 @@ fn rotation_header_states_failure(message: &str) -> bool {
     static FAILURE: OnceLock<Regex> = OnceLock::new();
     let failure = FAILURE.get_or_init(|| {
         Regex::new(concat!(
-            r"(?i)(?:^|\b(?:inventory|log)\s+)rotation failed\b",
+            r"(?i)(?:(?:^|\binventory\s+)rotation|\blogs?\s+(?:rotation|rollover))\s+failed\b",
             r"|\bfailed to (?:rotate|roll)\b(?:\s*(?:$|[.,:;!?])",
             r#"|\s+(?:"[^"]+\.log_?"|\S+\.log_?\b)"#,
-            r"|\s+(?:(?:the\s+)?(?:device\s+)?(?:inventory|logs?|rotation)|before archive)\b)",
+            r"|\s+(?:(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?|rotation|before archive)\b)",
         ))
         .expect("Device Inventory rotation failure regex must compile")
     });
@@ -444,16 +444,7 @@ fn rotation_header_states_failure(message: &str) -> bool {
 /// Whether a continuation line is .NET exception evidence: either a namespaced
 /// exception type (`System.IO.IOException: ...`) or an `at ...` stack frame.
 fn looks_like_dotnet_exception(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // The separator after "at" can be a space or a tab.
-    if line.starts_with([' ', '\t']) && (trimmed.starts_with("at ") || trimmed.starts_with("at\t"))
-    {
-        return true;
-    }
-    has_dotnet_exception_type(trimmed, None)
+    is_dotnet_method_frame(line) || has_dotnet_exception_type(line.trim_start(), None)
 }
 
 fn is_dotnet_method_frame(line: &str) -> bool {
@@ -497,17 +488,12 @@ fn rotation_record_is_failure(message: &str) -> bool {
 fn has_rotation_failure_signature(content: &str) -> bool {
     static CONTEXT: OnceLock<Regex> = OnceLock::new();
     let context = CONTEXT.get_or_init(|| {
-        Regex::new(
-            r"(?i)\b(?:device\s+inventory|inventory\s+(?:logs?|rotation)|log\s+(?:rotation|rollover)|(?:rotate|roll)\s+(?:the\s+)?logs?)\b",
-        )
+        Regex::new(concat!(
+            r"(?i)\b(?:inventory\s+rotation|logs?\s+(?:rotation|rollover)",
+            r"|(?:rotat(?:e|ing)|roll(?:ing)?)\s+(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?(?:\s+over)?)[.!?:;]?$",
+            r"|\bcould\s+not\s+roll\s+(?:the\s+)?(?:device\s+)?inventory\s+logs?\s+over[,:]",
+        ))
         .expect("Device Inventory rotation context regex must compile")
-    });
-    // A comma can introduce the cause of an unsuccessful rollover. Keep
-    // that context for exception matching without declaring failure here.
-    static COULD_NOT_ROLL: OnceLock<Regex> = OnceLock::new();
-    let could_not_roll = COULD_NOT_ROLL.get_or_init(|| {
-        Regex::new(r"(?i)\bcould\s+not\s+roll\s+(?:the\s+)?(?:device\s+)?inventory\s+logs?\s+over$")
-            .expect("Device Inventory rollover context regex must compile")
     });
     let mut relevant_header = false;
     // Blank stack continuations are retained by the parser but carry no
@@ -520,13 +506,10 @@ fn has_rotation_failure_signature(content: &str) -> bool {
         if let Some(captures) = rotation_re().captures(line) {
             let message = &captures["message"];
             let states_failure = rotation_header_states_failure(message);
-            // Only punctuation followed by whitespace separates clauses. Keep filename dots.
+            // Keep comma-separated causes together. A filename dot is not a sentence boundary.
             let message = message.trim_end();
             let last_clause = message
-                .rmatch_indices(['.', ';', ',', '!', '?'])
-                .filter(|(index, mark)| {
-                    *mark != "," || !could_not_roll.is_match(&message[..*index])
-                })
+                .rmatch_indices(['.', ';', '!', '?'])
                 .map(|(index, mark)| &message[index + mark.len()..])
                 .find(|suffix| suffix.starts_with([' ', '\t']))
                 .unwrap_or(message);

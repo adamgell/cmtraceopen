@@ -307,6 +307,11 @@ fn rotation_dispatch_rejects_unrelated_phrases_and_stale_exception_context() {
     for body in [
         "KeyRotation failed.",
         "Key rotation failed.",
+        "Failed to rotate Device Inventory API key.",
+        "Device Inventory API key rollover failed.\nSystem.IO.IOException: File in use",
+        "Device Inventory log rollover succeeded.\nSystem.IO.IOException: config missing",
+        "Device Inventory API key rotation failed.\nSystem.InvalidOperationException: key unavailable",
+        "Log rotation succeeded but loading configuration failed.\nSystem.IO.IOException: config missing",
         "Failed to roll back transaction.",
         "Failed to roll out update.",
         "Log rotation succeeded. Failed to load config.\n---> System.IO.IOException: File in use",
@@ -360,6 +365,9 @@ fn rotation_dispatch_accepts_win32_exception_codes() {
 #[test]
 fn rotation_dispatch_keeps_exception_context_after_a_trailing_cause() {
     assert_rotation_dispatch(
+        "Could not roll the inventory log over, access denied, retry pending.\nSystem.IO.IOException: File in use",
+    );
+    assert_rotation_dispatch(
         "Could not roll the inventory log over, access denied.\nSystem.IO.IOException: File in use\n   at Synthetic.Inventory.Rotate()",
     );
 }
@@ -375,6 +383,14 @@ fn rotation_dispatch_preserves_an_inventory_inner_exception() {
 fn rotation_dispatch_preserves_context_across_a_log_extension() {
     assert_rotation_dispatch(
         "Could not roll the inventory log over: C:\\Logs\\InventoryAdaptor.log.\nSystem.IO.IOException: File in use",
+    );
+}
+
+#[test]
+fn rotation_dispatch_recognizes_log_targets_and_rollover_failures() {
+    assert_rotation_dispatch("Failed to rotate the Device Inventory log.");
+    assert_rotation_dispatch(
+        "Device Inventory log rollover failed.\nSystem.IO.IOException: File in use",
     );
 }
 
@@ -464,7 +480,7 @@ fn unqualified_rotation_exception_uses_only_the_next_nonblank_frame() {
 fn rotation_severity_comes_from_failure_evidence_not_from_every_header() {
     // A header with no failure wording and no exception beneath it is an
     // ordinary record: the dialect does not make every line an Error.
-    let mixed = "2026-07-30T13:05:00.0000000-04:00 Starting scheduled inventory rotation.\n2026-07-30T13:05:01.1234567-04:00 Failed to rotate Device Inventory log.\nSystem.IO.IOException: The process cannot access the file.\n   at Synthetic.Inventory.Rotate()\n2026-07-30T13:05:02.0000000-04:00 Rotation retry scheduled.";
+    let mixed = "2026-07-30T13:05:00.0000000-04:00 Starting scheduled inventory rotation.\n2026-07-30T13:05:01.1234567-04:00 Failed to rotate Device Inventory log.\nSystem.IO.IOException: The process cannot access the file.\n   at Synthetic.Inventory.Rotate()\n2026-07-30T13:05:02.0000000-04:00 Rotation retry scheduled.\n  at\t03:00 UTC";
 
     let (entries, parse_errors) = parse_content(
         "IntuneDeviceInventory.log",
