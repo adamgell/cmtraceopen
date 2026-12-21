@@ -29,7 +29,12 @@ import type { EvtxQuickFilter, EvtxRecordScope, EvtxRecordScopeKind, EvtxTimeRan
 import { describeScopeCounts, formatCount } from "./evtx-insights-data";
 import { readStateFor } from "./evtx-status-summary";
 import { retainedTailChannels, useEvtxStore } from "./evtx-store";
-import { formatTimeRange, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
+import {
+  formatTimeRange,
+  timeRangeNeedsYear,
+  timeRangeZoneSuffix,
+  type EvtxTimeZoneMode,
+} from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
@@ -82,10 +87,10 @@ export interface EvtxFilterChipInput {
   recordScope?: EvtxRecordScope | null;
   /** The zone the range's times are written in. */
   timeZoneMode?: EvtxTimeZoneMode;
-  /** Text log lines excluded by the range because the parser could not place them in time. */
-  untimedTextLogCount?: number;
   /** How many grid rows the range hides only because they have no usable timestamp. */
   untimedHiddenCount?: number;
+  /** The clock the range's years are compared with (its current year); the real one when omitted. */
+  nowMs?: number;
 }
 
 /** "4624,4625  4634" becomes "4624, 4625, 4634", the way the chip and the removal label read it. */
@@ -138,21 +143,16 @@ export function buildFilterChips(input: EvtxFilterChipInput): EvtxFilterChip[] {
   if (input.timeRange) {
     const { startMs, endMs } = input.timeRange;
     const mode = input.timeZoneMode ?? "local";
-    const label = `Time: brushed ${formatTimeRange(startMs, endMs, mode)}`;
+    // The year is named when the range is not in the current year, spans two years, or is a year
+    // long, so a range brushed on a multi-year chart reads as the chart's own labels do.
+    const withYear = timeRangeNeedsYear(startMs, endMs, mode, input.nowMs ?? Date.now());
+    const label = `Time: brushed ${formatTimeRange(startMs, endMs, mode, withYear)}`;
     const untimed = input.untimedHiddenCount ?? 0;
-    const startZone = timeZoneLabel(mode, startMs);
-    const lines = [startZone === timeZoneLabel(mode, endMs) ? `${label} (${startZone})` : label];
+    const lines = [label + timeRangeZoneSuffix(startMs, endMs, mode)];
     if (untimed > 0) {
       lines.push(
         `${formatCount(untimed)} ${untimed === 1 ? "row without a timestamp is" : "rows without a timestamp are"} hidden by this range`,
       );
-    }
-    const untimedText = input.untimedTextLogCount ?? 0;
-    if (untimedText > 0) {
-      const linesWithoutTimestamps = untimedText === 1
-        ? "text log line without a timestamp is"
-        : "text log lines without a timestamp are";
-      lines.push(`${formatCount(untimedText)} ${linesWithoutTimestamps} excluded by this range`);
     }
     chips.push({
       id: "timeRange",
@@ -173,7 +173,7 @@ export function buildFilterChips(input: EvtxFilterChipInput): EvtxFilterChip[] {
       title: [
         label,
         `${formatCount(size)} ${size === 1 ? "event" : "events"} in this scope.`,
-        ...describeScopeCounts(scope.counts, scope.kind),
+        ...describeScopeCounts(scope.counts),
       ].join("\n"),
       clearedByClearAll: true,
     });
@@ -186,7 +186,7 @@ export function buildFilterChips(input: EvtxFilterChipInput): EvtxFilterChip[] {
  * The chips for the current filter state, and the channels they were counted against. The filter
  * row reads the same chips for its "More filters" number, so the two cannot disagree.
  */
-export function useFilterChips(untimedHiddenCount = 0, untimedTextLogCount = 0): {
+export function useFilterChips(untimedHiddenCount = 0): {
   chips: EvtxFilterChip[];
   heldChannels: ReadonlySet<string>;
 } {
@@ -229,7 +229,6 @@ export function useFilterChips(untimedHiddenCount = 0, untimedTextLogCount = 0):
         recordScope,
         timeZoneMode,
         untimedHiddenCount,
-        untimedTextLogCount,
       }),
     [
       filterEventIds,
@@ -241,7 +240,6 @@ export function useFilterChips(untimedHiddenCount = 0, untimedTextLogCount = 0):
       recordScope,
       timeZoneMode,
       untimedHiddenCount,
-      untimedTextLogCount,
     ],
   );
   return { chips, heldChannels };
@@ -378,7 +376,7 @@ export function EvtxFilterChips({
   const setTimeRange = useEvtxStore((s) => s.setTimeRange);
   const setRecordScope = useEvtxStore((s) => s.setRecordScope);
   const isLoading = useEvtxStore((s) => s.isLoading);
-  const { chips, heldChannels } = useFilterChips(untimedHiddenCount, untimedLogCount);
+  const { chips, heldChannels } = useFilterChips(untimedHiddenCount);
   const sourceMode = useEvtxStore((s) => s.sourceMode);
   const loadedChannelCount = useEvtxStore((s) => s.loadedChannels.size);
   const records = useEvtxStore((s) => s.records);
