@@ -183,6 +183,28 @@ fn zero_record_warning_counts_its_source_only_once() {
 }
 
 #[test]
+fn zero_record_copies_keep_one_explicit_citation_in_either_order() {
+    let mut explicit = mdm_success_record(0);
+    explicit.level = EvtxLevel::Warning;
+    let mut absent = explicit.clone();
+    absent.event_record_id_text = None;
+    for (records, exact) in [
+        (vec![explicit.clone(), absent.clone()], 0),
+        (vec![absent, explicit], 1),
+    ] {
+        let summary = finalized_session(records)
+            .diagnosis_snapshot()
+            .unwrap()
+            .event_projection
+            .into_summary(Vec::new(), Vec::new());
+        assert_eq!(summary.events.len(), 2);
+        assert_eq!(summary.evidence.len(), 1);
+        assert_eq!(summary.overview.evidence_count, 1);
+        assert_eq!(summary.evidence, summary.events[exact].evidence);
+    }
+}
+
+#[test]
 fn reused_record_number_keeps_both_activity_references_across_chunks() {
     let mut first = mdm_success_record(17);
     first.activity_id = Some("{00000001-0000-0000-0000-000000000000}".into());

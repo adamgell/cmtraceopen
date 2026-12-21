@@ -110,12 +110,17 @@ impl EvidenceRef {
     }
 
     // Reused event numbers can lead to different citations at one navigation target.
-    fn summary_key(&self) -> (String, Option<&EventEvidenceRef>) {
-        let event = match self {
-            Self::Event(event) => Some(event),
+    fn insert_summary<'a>(&'a self, evidence: &mut BTreeMap<(String, Option<&'a str>), &'a Self>) {
+        let activity = match self {
+            Self::Event(event) => event.activity_id.as_deref(),
             _ => None,
         };
-        (self.stable_id(), event)
+        let slot = evidence.entry((self.stable_id(), activity)).or_insert(self);
+        // Prefer an explicit decimal spelling over None, independent of arrival order.
+        match (*slot, self) {
+            (Self::Event(old), Self::Event(new)) if old.record_id_text > new.record_id_text => {}
+            _ => *slot = self,
+        }
     }
 
     /// Returns the source-native pointer or raw identifier for display and export.
@@ -3822,18 +3827,18 @@ pub fn summarize_cross_source(
     let mut evidence = BTreeMap::new();
     for event in &events {
         for reference in &event.evidence {
-            evidence.insert(reference.summary_key(), reference);
+            reference.insert_summary(&mut evidence);
         }
         findings.extend(event.findings.clone());
     }
     findings.extend(text_findings);
     for finding in &findings {
         for reference in &finding.evidence {
-            evidence.insert(reference.summary_key(), reference);
+            reference.insert_summary(&mut evidence);
         }
         for gap in &finding.coverage_gaps {
             for reference in &gap.evidence {
-                evidence.insert(reference.summary_key(), reference);
+                reference.insert_summary(&mut evidence);
             }
             coverage_gaps.push(gap.clone());
         }
