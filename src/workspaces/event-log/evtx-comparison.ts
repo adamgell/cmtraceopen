@@ -16,7 +16,13 @@
  */
 
 import { create } from "zustand";
-import { EVTX_COLUMNS, mappedColumnProperty, type EvtxFixedColumnId } from "./evtx-columns";
+import {
+  EVTX_COLUMNS,
+  MAX_INSERTION_STRING_COLUMNS,
+  mappedColumnProperty,
+  stringColumnPosition,
+  type EvtxFixedColumnId,
+} from "./evtx-columns";
 import { assertParseResultShape, formatCoverageGap } from "./evtx-coverage";
 import { isEventRecord, selectVisibleRecords, type VisibleRecordsInput } from "./evtx-filter";
 import {
@@ -681,6 +687,7 @@ type ComparisonField = Exclude<EvtxFixedColumnId, "provider" | "channel" | "even
 export interface ComparisonProjection {
   fields: ComparisonField[];
   mappedProperties: string[];
+  insertionPositions?: number[];
   allMapped: boolean;
   eventData: boolean;
 }
@@ -698,18 +705,27 @@ export function comparisonProjection(visibility: ComparisonVisibility): Comparis
     : [];
   const fields = new Set<ComparisonField>();
   const mappedProperties = new Set<string>();
+  const insertionPositions = new Set<number>();
+  if (allMapped) {
+    for (let position = 1; position <= MAX_INSERTION_STRING_COLUMNS; position++) {
+      insertionPositions.add(position);
+    }
+  }
   if (messageTextCriterionActive(visibility)) fields.add("message");
   for (const column of columns) {
     if (column === "provider" || column === "channel" || column === "eventId" || column === "level") {
       continue;
     }
+    const position = stringColumnPosition(column);
     const property = mappedColumnProperty(column);
-    if (property !== null) mappedProperties.add(property);
-    else fields.add(column as ComparisonField);
+    if (position !== null) insertionPositions.add(position);
+    else if (property !== null) mappedProperties.add(property);
+    else if (EVTX_COLUMNS.some((fixed) => fixed.id === column)) fields.add(column as ComparisonField);
   }
   return {
     fields: [...fields],
     mappedProperties: [...mappedProperties],
+    ...(insertionPositions.size > 0 ? { insertionPositions: [...insertionPositions] } : {}),
     allMapped,
     eventData: textQuick?.scope === "allColumns",
   };

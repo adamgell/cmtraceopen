@@ -5,6 +5,7 @@ import {
   channelStartGap,
   checkFilesCoverage,
   compareLoadedFiles,
+  comparisonProjection,
   computePriorWindow,
   countCurrentPeriod,
   createAggregator,
@@ -654,6 +655,43 @@ describe("channelStartGap", () => {
         HOUR
       );
       expect(gap?.text).toContain("may be missing up to 1 h");
+    });
+  });
+});
+
+describe("comparisonProjection insertion strings", () => {
+  it("ignores an out-of-range visible insertion position without projecting or matching it", () => {
+    const criteria = visibility({
+      quickFilter: { ...DEFAULT_QUICK_FILTER, query: "gamma", scope: "visibleColumns" },
+      visibleColumns: ["string:11"],
+    });
+    expect(comparisonProjection(criteria)).toStrictEqual({
+      fields: [], mappedProperties: [], allMapped: false, eventData: false,
+    });
+    const aggregate = createAggregator(priorFor(), criteria);
+    const sparse = record({ insertionStrings: ["alpha", "", "gamma"] });
+    expect(() => aggregate.add([sparse])).not.toThrow();
+    expect(aggregate.finish().counts.total).toBe(0);
+  });
+
+  it.each(["visibleColumns", "allColumns"] as const)("requests positional values for %s without sending invalid fixed fields", (scope) => {
+    const criteria = visibility({
+      quickFilter: { ...DEFAULT_QUICK_FILTER, query: "gamma", scope },
+      visibleColumns: scope === "visibleColumns" ? ["level", "string:3"] : ["level"],
+    });
+    const sparse = record({ insertionStrings: ["alpha", "", "gamma"] });
+    const full = createAggregator(priorFor(), criteria);
+    full.add([sparse]);
+    expect(full.finish().counts.total).toBe(1);
+    const missing = createAggregator(priorFor(), criteria);
+    missing.add([{ ...sparse, insertionStrings: undefined }]);
+    expect(missing.finish().counts.total).toBe(0);
+
+    const projection = comparisonProjection(criteria);
+    expect.soft(projection.fields).not.toContain("string:3");
+    expect(projection.eventData).toBe(scope === "allColumns");
+    expect(projection).toMatchObject({
+      insertionPositions: scope === "visibleColumns" ? [3] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     });
   });
 });

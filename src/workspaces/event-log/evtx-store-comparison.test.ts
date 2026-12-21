@@ -617,6 +617,7 @@ describe("comparing a live source with its previous period", () => {
     expect(comparisonQueries()[0].args).toHaveProperty("comparisonProjection", {
       fields: expect.arrayContaining(["timestamp", "recordId", "computer", "message"]),
       mappedProperties: [],
+      insertionPositions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
       allMapped: true,
       eventData: true,
     });

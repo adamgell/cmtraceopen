@@ -120,7 +120,9 @@ function mappedColumnSpec(id: EvtxMappedColumnId): EvtxColumnSpec {
  * A record set where one event carries twelve values and the rest carry two would otherwise offer
  * ten columns that are empty for almost every row.
  */
-export function discoverInsertionStrings(records: readonly EvtxRecord[]): number {
+export function discoverInsertionStrings(
+  records: readonly Pick<EvtxFilterRecord, "insertionStrings">[]
+): number {
   let widest = 0;
   for (const record of records) {
     widest = Math.max(widest, record.insertionStrings?.length ?? 0);
@@ -367,6 +369,7 @@ export function columnValue(
     // substituted template would put a literal %3 in a column an operator is scanning.
     return column && column.complete ? column.text : "";
   }
+  if (!COLUMN_IDS.has(id)) return "";
   return fixedColumnValue(record, id as EvtxFixedColumnId, timeZone);
 }
 
