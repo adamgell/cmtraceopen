@@ -3,10 +3,18 @@
  * two cannot drift: sorted by the grid's sort, grouped by Group by, and with the records of
  * collapsed groups left out (they are not rows).
  */
-import { buildGroupedRows, EVTX_LEVEL_RANK, type EvtxGroupField } from "./evtx-filter";
+import { buildGroupedRows, type EvtxGroupField } from "./evtx-filter";
 import type { EvtxSortDirection, EvtxSortField } from "./evtx-store";
-import type { EvtxTimeZoneMode } from "./evtx-time";
-import type { EvtxRecord } from "./types";
+import { compareEventTimes, type EvtxTimeZoneMode } from "./evtx-time";
+import type { EvtxLevel, EvtxRecord } from "./types";
+
+const LEVEL_ORDER: Record<EvtxLevel, number> = {
+  Critical: 0,
+  Error: 1,
+  Warning: 2,
+  Information: 3,
+  Verbose: 4,
+};
 
 export function compareRecords(
   a: EvtxRecord,
@@ -17,13 +25,13 @@ export function compareRecords(
   let cmp = 0;
   switch (field) {
     case "time":
-      cmp = a.timestampEpoch - b.timestampEpoch;
+      cmp = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
       break;
     case "eventId":
       cmp = a.eventId - b.eventId;
       break;
     case "level":
-      cmp = EVTX_LEVEL_RANK[a.level] - EVTX_LEVEL_RANK[b.level];
+      cmp = LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level];
       break;
     case "provider":
       cmp = a.provider.localeCompare(b.provider);

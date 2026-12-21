@@ -1,7 +1,7 @@
 /**
  * The right-hand rail of the Event Logs workbench (spec sections 5.2 and 8.13).
  *
- * Tabs: Insights, and Details, which reads "Event {id}" while a record is selected. The Chains tab
+ * The Details tab shows the selected Windows event ID or “Log entry” for archived text. The Chains tab
  * id already exists in the layout store (Phase 10c builds it); `RAIL_TABS` is the one list to add
  * it to, and a persisted `chains` selection shows Insights until then.
  *
@@ -10,7 +10,6 @@
  * callout. The Details body mounts on demand and scrolls itself under its fixed header.
  */
 import {
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -22,8 +21,6 @@ import { Tab, TabList, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
 import { EventDiagnosisPanel, actionableFindings, sortFindings } from "./EventDiagnosisPanel";
-import { parseEventIdSelectors, type EvtxQuickFilter } from "./evtx-filter";
-import type { FindingScope } from "./evtx-insights-data";
 import { EvtxDetailPane } from "./EvtxDetailPane";
 import {
   evtxRailPanelId,
@@ -31,7 +28,8 @@ import {
   useEvtxLayoutStore,
   type EvtxRailTabId,
 } from "./evtx-layout-store";
-import { findRecordById, formatCount } from "./evtx-insights-data";
+import { findRecordById, formatCount, isWindowsEvent, recordDetailsLabel } from "./evtx-insights-data";
+import { readStateFor } from "./evtx-status-summary";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
@@ -40,12 +38,12 @@ interface EvtxInsightsRailProps {
   summary: DiagnosisSummary | null;
   /** The visible records the summary was built from. */
   records: readonly EvtxRecord[];
+  /** Open log entries included separately in the analysis session. */
+  scopeLogCount?: number;
   /** A diagnosis build is under way; `summary` is null meanwhile. */
   pending?: boolean;
   /** Why the last diagnosis build failed. */
   error?: string | null;
-  /** How many text-log entries the diagnosis session was given (the event criteria never narrow them). */
-  textLogCount?: number;
 }
 
 /** Tabs the rail can show today, in order. Phase 10c adds "chains" between the two. */
@@ -54,54 +52,34 @@ const RAIL_TABS: readonly EvtxRailTabId[] = ["insights", "details"];
 /** Record summaries publish at most once per this long (spec section 11, the 75 ms precedent). */
 export const INSIGHTS_DEBOUNCE_MS = 75;
 
-/**
- * The one event ID a quick filter is showing, or null: the applied filter is in Event IDs mode, shows
- * what matches, and names exactly one ID (a range or a list names more, and an invalid one none).
- */
-export function soleQuickFilterEventId(filter: EvtxQuickFilter): number | null {
-  if (filter.mode !== "eventIds" || filter.action !== "show") return null;
-  const { selectors, invalid } = parseEventIdSelectors(filter.query);
-  if (invalid || selectors.length !== 1) return null;
-  const [only] = selectors;
-  return only.kind === "single" && only.id !== undefined ? only.id : null;
-}
-
-/**
- * The quick filter after a click on a Top event IDs row. It REPLACES the quick filter slot: mode,
- * query and action become "this ID, show" while the operator's scope, case and highlight settings
- * stay, and the filter that was there is gone (its chip changes to this one). A click on the row
- * that is the only ID shown clears the query instead, as removing the chip does.
- */
-export function quickFilterAfterEventIdClick(
-  applied: EvtxQuickFilter,
-  shown: EvtxQuickFilter,
-  eventId: number,
-): EvtxQuickFilter {
-  if (soleQuickFilterEventId(applied) === eventId) return { ...applied, query: "" };
-  return { ...shown, mode: "eventIds", action: "show", query: String(eventId) };
-}
-
 const NO_RECORDS: readonly EvtxRecord[] = [];
 const NO_FINDINGS: readonly DiagnosisFinding[] = [];
 
 /**
- * `value`, published at most once per `delayMs`: the first change starts a timer that publishes the
- * latest value when it fires, and further changes do not restart it (the analysis pump's precedent).
- * A pure trailing debounce would starve the cards while a tail never goes quiet for the delay. The
- * first value is immediate.
+ * Publish the initial records immediately. The first change starts a timer that publishes the
+ * latest batch without restarting on every update, so a continuous tail cannot starve the cards.
+ * Clearing the records discards both the published snapshot and the pending batch.
  */
-export function useThrottledValue<T>(value: T, delayMs: number): T {
+function useThrottledRecords(records: readonly EvtxRecord[], delayMs: number): readonly EvtxRecord[] {
+  const reset = records.length === 0;
+  const value = reset ? NO_RECORDS : records;
   const [published, setPublished] = useState(value);
   const latestRef = useRef(value);
   const timerRef = useRef<number | null>(null);
   latestRef.current = value;
-  useEffect(() => {
-    if (Object.is(published, value) || timerRef.current !== null) return;
+  useLayoutEffect(() => {
+    if (reset) {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+      if (published !== NO_RECORDS) setPublished(NO_RECORDS);
+      return;
+    }
+    if (published === value || timerRef.current !== null) return;
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       setPublished(latestRef.current);
     }, delayMs);
-  }, [value, published, delayMs]);
+  }, [value, published, delayMs, reset]);
   useEffect(
     () => () => {
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
@@ -109,7 +87,7 @@ export function useThrottledValue<T>(value: T, delayMs: number): T {
     },
     [],
   );
-  return published;
+  return reset ? NO_RECORDS : published;
 }
 
 function Count({ value, size, color }: { value: number; size: number; color: string }) {
@@ -131,20 +109,19 @@ function Count({ value, size, color }: { value: number; size: number; color: str
 export function EvtxInsightsRail({
   summary,
   records,
+  scopeLogCount = 0,
   pending = false,
   error = null,
-  textLogCount = 0,
 }: EvtxInsightsRailProps) {
   const railTab = useEvtxLayoutStore((s) => s.railTab);
   const setRailTab = useEvtxLayoutStore((s) => s.setRailTab);
   const railVisible = useEvtxLayoutStore((s) => s.panels.insights);
   const storeRecords = useEvtxStore((s) => s.records);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
-  const selectedEventId = useMemo(
-    () => findRecordById(storeRecords, selectedRecordId)?.eventId ?? null,
+  const selectedRecord = useMemo(
+    () => findRecordById(storeRecords, selectedRecordId),
     [storeRecords, selectedRecordId],
   );
-  const activeEventId = useEvtxStore((s) => soleQuickFilterEventId(s.quickFilter));
   const railText = useRailTextColors();
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const countSize = useMemo(
@@ -168,30 +145,41 @@ export function EvtxInsightsRail({
 
   // The diagnosis is cleared while it rebuilds. Keep showing the previous build, marked as
   // updating, so the reader's place survives a live-tail batch; drop it on failure or no input.
-  // The visible-event count is stored WITH the summary, so the scope line states the scope the
-  // shown numbers were built from, never the new count beside old numbers.
+  // Snapshot the counts with each completed diagnosis so a pending build cannot change its scope.
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
-    scopeCount: number;
-    textLogCount: number;
-    loadedCount: number;
+    scopeCount: number | null;
+    scopeTextCount: number;
+    scopeLogCount: number;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
+    const { sourceMode, loadedChannels } = useEvtxStore.getState();
+    let scopeTextCount = 0;
+    if (sourceMode !== "live") {
+      for (const record of records) {
+        if (!isWindowsEvent(record)) scopeTextCount += 1;
+      }
+    }
+    const events = records.length - scopeTextCount;
+    const eventsRead = events > 0 || readStateFor({
+      sourceMode,
+      loadedChannelCount: loadedChannels.size,
+      records: storeRecords,
+    }) === "events";
     lastBuildRef.current = {
       summary,
-      scopeCount: records.length,
-      textLogCount,
-      loadedCount: storeRecords.length,
+      scopeCount: eventsRead ? events : null,
+      scopeTextCount,
+      scopeLogCount,
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
   const shown = summary || (pending && !error) ? lastBuildRef.current : null;
   const shownSummary = shown?.summary ?? null;
 
-  // Record-derived cards are skipped while the rail cannot be seen. Everything derived from the
-  // records (cards, Details order, Same ID series) follows the debounced set (spec section 11).
+  // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
-  const debouncedRecords = useThrottledValue(records, INSIGHTS_DEBOUNCE_MS);
+  const debouncedRecords = useThrottledRecords(records, INSIGHTS_DEBOUNCE_MS);
   const cardRecords = insightsActive ? debouncedRecords : NO_RECORDS;
 
   // A finding from the previous build is not evidence for the records now shown, so the Details
@@ -203,29 +191,6 @@ export function EvtxInsightsRail({
         : NO_FINDINGS,
     [shownSummary, pending],
   );
-
-  // "Filter to {n} events": the scope is the loaded events the finding names, its title is kept as
-  // written (a rebuilt diagnosis may drop the finding), and Table is shown only if it was applied.
-  //
-  // Both handlers read the stores when called, so they close over nothing and are made once: a new
-  // function on every render would defeat the panel's `memo` and rebuild its evidence index each time.
-  const filterToFinding = useCallback((finding: DiagnosisFinding, scope: FindingScope) => {
-    const applied = useEvtxStore.getState().setRecordScope({
-      kind: "finding",
-      title: finding.title,
-      records: new Set(scope.records),
-      references: scope.references,
-      counts: scope.counts,
-    });
-    if (applied) useEvtxLayoutStore.getState().setActiveView("table");
-  }, []);
-  // A Top event IDs row replaces the quick filter with that ID, an on-load criterion: no re-query.
-  const filterToEventId = useCallback((eventId: number) => {
-    const state = useEvtxStore.getState();
-    state.setQuickFilter(
-      quickFilterAfterEventIdClick(state.quickFilter, state.quickFilterDraft ?? state.quickFilter, eventId),
-    );
-  }, []);
 
   const insightsScrollRef = useRef<HTMLDivElement>(null);
   const savedScrollRef = useRef(0);
@@ -252,7 +217,7 @@ export function EvtxInsightsRail({
       </>
     ),
     chains: "Chains",
-    details: selectedEventId !== null ? `Event ${selectedEventId}` : "Details",
+    details: selectedRecord ? recordDetailsLabel(selectedRecord) : "Details",
   };
 
   return (
@@ -304,11 +269,8 @@ export function EvtxInsightsRail({
           updating={pending}
           error={error}
           scopeCount={shown?.scopeCount ?? null}
-          textLogCount={shown?.textLogCount ?? 0}
-          loadedCount={shown?.loadedCount}
-          onFilterToFinding={filterToFinding}
-          onFilterToEventId={filterToEventId}
-          activeEventId={activeEventId}
+          scopeTextCount={shown?.scopeTextCount ?? 0}
+          scopeLogCount={shown?.scopeLogCount ?? 0}
         />
       </div>
       {activeTab === "details" && (
@@ -318,7 +280,11 @@ export function EvtxInsightsRail({
           aria-labelledby={evtxRailTabId("details")}
           style={{ flex: 1, minHeight: 0, overflow: "hidden" }}
         >
-          <EvtxDetailPane visibleRecords={debouncedRecords} findings={findings} />
+          <EvtxDetailPane
+            visibleRecords={debouncedRecords}
+            navigationRecords={records}
+            findings={findings}
+          />
         </div>
       )}
     </div>
