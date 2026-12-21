@@ -56,10 +56,12 @@ fn inventory_dialects_preserve_a_recorded_leap_second() {
     }
 }
 
-const PARTIAL_ROTATION_FAILURE_HEADERS: [&str; 3] = [
+const PARTIAL_ROTATION_FAILURE_HEADERS: [&str; 5] = [
     "2026-07-30T13:05:01.1234567-04:00 Failed to rollback transaction.",
     "2026-07-30T13:05:01.1234567-04:00 Rotation failedover to backup.",
     "2026-07-30T13:05:01.1234567-04:00 Failed to rotateCredentials.",
+    r"2026-07-30T13:05:01.1234567-04:00 Failed to rotate C:\Logs\InventoryAdaptor.log.key. See diagnostics.log.",
+    r"2026-07-30T13:05:01.1234567-04:00 Failed to rotate C:\Program Files\InventoryAdaptor.log.key. See diagnostics.log.",
 ];
 
 #[test]
@@ -459,6 +461,8 @@ fn rotation_dispatch_recognizes_log_targets_and_rollover_failures() {
 fn rotation_dispatch_recognizes_a_windows_log_path_as_the_rotation_target() {
     assert_rotation_dispatch(r"Failed to rotate C:\Logs\InventoryAdaptor.log.");
     assert_rotation_dispatch(r"Failed to rotate C:\Program Files\InventoryAdaptor.log.");
+    assert_rotation_dispatch(r#"Failed to rotate "C:\Program Files\InventoryAdaptor.log"."#);
+    assert_rotation_dispatch(r#"Failed to rotate "C:\Program Files\Inventory. Adaptor.log"."#);
     assert_rotation_dispatch(
         r"Failed to rotate C:\Program Files\InventoryAdaptor.log. File in use.",
     );
