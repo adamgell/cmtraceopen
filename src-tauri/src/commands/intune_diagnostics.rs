@@ -1653,6 +1653,7 @@ mod related_error_code_tests {
             end_time_epoch: None,
             script_body: None,
             parent_app_guid: None,
+            origin: Default::default(),
         };
         let lookup = lookup_error_code(recorded_code);
         assert!(lookup.found);

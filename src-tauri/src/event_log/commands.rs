@@ -1381,7 +1381,7 @@ pub(crate) fn evtx_log_entry(
         line_number,
         message: record.message,
         component: Some(record.provider),
-        timestamp: Some(record.timestamp_epoch),
+        timestamp: record.timestamp_epoch,
         timestamp_display: Some(record.timestamp),
         severity: match record.level {
             super::models::EvtxLevel::Critical | super::models::EvtxLevel::Error => {
@@ -1621,7 +1621,7 @@ mod tests {
             event_record_id: 1,
             event_record_id_text: Some("1".into()),
             timestamp: "2026-08-18T12:00:00Z".into(),
-            timestamp_epoch: 1_755_523_200_000,
+            timestamp_epoch: Some(1_755_523_200_000),
             provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider".into(),
             channel: "Application".into(),
             event_id: 75,

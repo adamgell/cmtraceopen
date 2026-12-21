@@ -2177,6 +2177,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             };
             let entries = (10..)
                 .zip(messages)

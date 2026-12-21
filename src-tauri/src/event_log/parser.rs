@@ -3007,7 +3007,7 @@ mod tests {
             event_record_id: 1,
             event_record_id_text: Some("1".to_string()),
             timestamp: "2026-01-01T00:00:00Z".to_string(),
-            timestamp_epoch: 0,
+            timestamp_epoch: None,
             provider: "test".to_string(),
             channel: "test".to_string(),
             event_id: 1,
@@ -4607,7 +4607,7 @@ mod tests {
         assert_eq!(system.process_id, Some(4));
         assert_eq!(
             parse_timestamp_to_epoch_ms(system.time_created.as_deref().unwrap_or_default()),
-            1_786_276_800_000
+            Some(1_786_276_800_000)
         );
     }
     #[test]

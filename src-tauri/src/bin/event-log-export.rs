@@ -744,10 +744,14 @@ fn validate_quick_filter(quick_filter: &QuickFilter) -> Result<(), String> {
 }
 
 fn displayed_timestamp(record: &EvtxRecord) -> String {
-    if record.timestamp_epoch == 0 {
-        return String::new();
-    }
-    let Ok(timestamp) = jiff::Timestamp::from_millisecond(record.timestamp_epoch) else {
+    let Some(epoch) = record.timestamp_epoch else {
+        return if record.origin_kind == app_lib::event_log::models::EvtxOriginKind::Log {
+            record.timestamp.clone()
+        } else {
+            String::new()
+        };
+    };
+    let Ok(timestamp) = jiff::Timestamp::from_millisecond(epoch) else {
         return String::new();
     };
     let mut displayed = timestamp.strftime("%Y-%m-%d %H:%M:%S").to_string();
@@ -1273,9 +1277,9 @@ impl PreparedFilter {
                     .iter()
                     .any(|value| value.to_lowercase().contains(search))
             })
-            && self
-                .time_window
-                .is_none_or(|(start, _end)| record.timestamp_epoch >= start)
+            && self.time_window.is_none_or(|(start, _end)| {
+                record.timestamp_epoch.is_some_and(|epoch| epoch >= start)
+            })
             && self.filter.quick_filter.as_ref().is_none_or(|quick| {
                 quick_filter_matches(
                     record,
@@ -1644,7 +1648,7 @@ mod tests {
             event_record_id: 1,
             event_record_id_text: Some("1".into()),
             timestamp: String::new(),
-            timestamp_epoch: 0,
+            timestamp_epoch: None,
             provider: "Provider".into(),
             channel: "Application".into(),
             event_id: 1,
@@ -1686,7 +1690,7 @@ mod tests {
     #[test]
     fn displayed_timestamp_formats_epoch_in_utc() {
         let mut record = make_record();
-        record.timestamp_epoch = 1_786_276_800_000;
+        record.timestamp_epoch = Some(1_786_276_800_000);
         assert_eq!(displayed_timestamp(&record), "2026-08-09 12:00:00.000");
     }
 
@@ -1694,7 +1698,7 @@ mod tests {
     fn displayed_timestamp_preserves_source_fractional_precision() {
         let mut record = make_record();
         record.timestamp = "2026-08-09T12:00:00.123456Z".into();
-        record.timestamp_epoch = 1_786_276_800_123;
+        record.timestamp_epoch = Some(1_786_276_800_123);
         assert_eq!(displayed_timestamp(&record), "2026-08-09 12:00:00.123456");
     }
     #[test]
@@ -1776,7 +1780,7 @@ mod tests {
             event_record_id: id as u64,
             event_record_id_text: Some(id.to_string()),
             timestamp: String::new(),
-            timestamp_epoch: id as i64,
+            timestamp_epoch: Some(id as i64),
             provider: "Provider".into(),
             channel: "Application".into(),
             event_id: id,
@@ -2510,13 +2514,13 @@ mod tests {
     fn one_hour_window_uses_epoch_milliseconds_and_all_is_unbounded() {
         let now = jiff::Timestamp::now().as_millisecond();
         let mut recent = make_record();
-        recent.timestamp_epoch = now - 30 * 60 * 1000;
+        recent.timestamp_epoch = Some(now - 30 * 60 * 1000);
         let mut old = make_record();
         old.id = 2;
-        old.timestamp_epoch = now - 2 * 60 * 60 * 1000;
+        old.timestamp_epoch = Some(now - 2 * 60 * 60 * 1000);
         let mut future = make_record();
         future.id = 3;
-        future.timestamp_epoch = now + 2 * 60 * 60 * 1000;
+        future.timestamp_epoch = Some(now + 2 * 60 * 60 * 1000);
 
         let selected = filtered_records(
             vec![recent.clone(), old.clone(), future.clone()],
@@ -2626,7 +2630,7 @@ mod tests {
     fn quick_filter_matches_the_displayed_timestamp_but_not_hidden_identity_fields() {
         let mut record = make_record();
         record.timestamp = "raw-timestamp-only".into();
-        record.timestamp_epoch = 946_728_000_000;
+        record.timestamp_epoch = Some(946_728_000_000);
         record.user_sid = Some("hidden-user-sid-only".into());
         record.source_label = "hidden-source-label-only".into();
 
@@ -2894,7 +2898,7 @@ mod tests {
             .map(|index| {
                 let mut record = make_record();
                 record.id = 10_000 + (BATCH_COUNT - index) as u64;
-                record.timestamp_epoch = 42;
+                record.timestamp_epoch = Some(42);
                 record.message = format!("batch-{index}");
                 record.raw_xml = format!("<Event><Data>{index}</Data></Event>");
                 if index == 0 || index + 1 == BATCH_COUNT {
@@ -2983,7 +2987,7 @@ mod tests {
     #[test]
     fn multi_batch_spool_matches_the_in_memory_export_and_mapped_column_union() {
         let mut later = make_record();
-        later.timestamp_epoch = 30;
+        later.timestamp_epoch = Some(30);
         later.message = "later".into();
         later.mapped = vec![MappedColumn {
             property: "LaterColumn".into(),
@@ -2991,7 +2995,7 @@ mod tests {
             complete: true,
         }];
         let mut first_tie = make_record();
-        first_tie.timestamp_epoch = 20;
+        first_tie.timestamp_epoch = Some(20);
         first_tie.message = "first-tie".into();
         first_tie.mapped = vec![MappedColumn {
             property: "FirstTieColumn".into(),
@@ -2999,7 +3003,7 @@ mod tests {
             complete: true,
         }];
         let mut early = make_record();
-        early.timestamp_epoch = 10;
+        early.timestamp_epoch = Some(10);
         early.message = "early".into();
         early.mapped = vec![MappedColumn {
             property: "EarlyColumn".into(),
@@ -3007,7 +3011,7 @@ mod tests {
             complete: true,
         }];
         let mut second_tie = make_record();
-        second_tie.timestamp_epoch = 20;
+        second_tie.timestamp_epoch = Some(20);
         second_tie.message = "second-tie".into();
 
         let first_batch = vec![later.clone(), first_tie.clone()];
@@ -3057,11 +3061,11 @@ mod tests {
     #[test]
     fn multi_batch_spool_is_byte_identical_for_every_export_format() {
         let mut first = make_record();
-        first.timestamp_epoch = 20;
+        first.timestamp_epoch = Some(20);
         first.message = "first equal timestamp".into();
         first.raw_xml = "<Event><Data>first</Data></Event>".into();
         let mut earlier = make_record();
-        earlier.timestamp_epoch = 10;
+        earlier.timestamp_epoch = Some(10);
         earlier.message = "earlier".into();
         earlier.raw_xml = "<Event><Data>earlier</Data></Event>".into();
         earlier.mapped = vec![MappedColumn {
@@ -3070,7 +3074,7 @@ mod tests {
             complete: true,
         }];
         let mut second = make_record();
-        second.timestamp_epoch = 20;
+        second.timestamp_epoch = Some(20);
         second.message = "second equal timestamp".into();
         second.raw_xml = "<Event><Data>second</Data></Event>".into();
 
@@ -3147,10 +3151,10 @@ mod tests {
         let source = directory.path().join("events.evtx");
         std::fs::write(&source, b"placeholder source").expect("source");
         let mut later = make_record();
-        later.timestamp_epoch = 20;
+        later.timestamp_epoch = Some(20);
         later.message = "later".into();
         let mut earlier = make_record();
-        earlier.timestamp_epoch = 10;
+        earlier.timestamp_epoch = Some(10);
         earlier.message = "earlier".into();
         let mut stdout = Vec::new();
 
@@ -3217,11 +3221,11 @@ mod tests {
         )
         .expect("manifest");
         let mut dropped = make_record();
-        dropped.timestamp_epoch = 20;
+        dropped.timestamp_epoch = Some(20);
         dropped.channel = "Drop".into();
         dropped.message = "first equal timestamp".into();
         let mut kept = make_record();
-        kept.timestamp_epoch = 20;
+        kept.timestamp_epoch = Some(20);
         kept.channel = "Keep".into();
         kept.message = "second equal timestamp".into();
         let mut stdout = Vec::new();
