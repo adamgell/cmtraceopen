@@ -2522,8 +2522,18 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         const outcome = await stopTailRequest(watchRequestId, channel);
         const latest = isLatestTailStop(outcome);
         if (latest && outcome.status) tailStopOperations.delete(key);
+        const stopped = latest && outcome.status !== undefined && activeTailOwners.get(channel) === watchRequestId;
+        if (stopped) {
+          activeTailOwners.delete(channel);
+          activeTailModes.delete(channel);
+        }
         if (latest && get().tailRequestId === requestId && isCurrentTailStart(requestId, sourceRequestId)) {
+          // Retire the stopped watch with its final receipts. Clear still owns the request.
           set((current) => ({
+            ...(stopped ? {
+              tailChannels: new Set([...current.tailChannels].filter((name) => name !== channel)),
+              tailMode: aggregateTailMode([...activeTailModes.values()]),
+            } : {}),
             tailCoverageGaps: mergeTailStopCoverage(
               reconcileTailStopFailures(current.tailCoverageGaps, [outcome]),
               outcome,
@@ -2536,10 +2546,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             status: "unavailable",
             detail: clearFailure,
           };
-        }
-        if (activeTailOwners.get(channel) === watchRequestId && isLatestTailStop(outcome)) {
-          activeTailOwners.delete(channel);
-          activeTailModes.delete(channel);
         }
         tailSequences.delete(key);
         pruneTailWatch(watchRequestId);
@@ -3259,7 +3265,10 @@ listen<unknown>("evtx-tail-batch", (event) => {
   const delivery = tagLiveCoverageGaps(payload.coverageGaps, owner.source, owner.tailWatchGeneration);
   if (payload.records.length === 0 && payload.coverageGaps.length > 0 && delivery.length === 0) return;
 
-  activeTailModes.set(payload.channel, payload.mode);
+  // A replacement may deliver before Start confirms it. Keep the rows and receipts.
+  const pendingReplacement = payload.requestId !== activeTailRequestId &&
+    pendingTailStarts.get(payload.requestId)?.has(payload.channel) === true;
+  if (!pendingReplacement) activeTailModes.set(payload.channel, payload.mode);
   const previousNextSequence = receipts.nextSequence;
   receipts.received.add(payload.sequence);
   receipts.nextSequence = Math.max(previousNextSequence, payload.sequence + 1);
@@ -3272,9 +3281,11 @@ listen<unknown>("evtx-tail-batch", (event) => {
     );
     return {
       ...merged,
-      tailMode: aggregateTailMode([...activeTailModes.values()]),
-      tailRequestId: activeTailRequestId,
-      tailChannels: new Set([...state.tailChannels, payload.channel]),
+      ...(pendingReplacement ? {} : {
+        tailMode: aggregateTailMode([...activeTailModes.values()]),
+        tailRequestId: activeTailRequestId,
+        tailChannels: new Set([...state.tailChannels, payload.channel]),
+      }),
       tailCoverageGaps: repairTailReceipt(
         state.tailCoverageGaps,
         delivery,

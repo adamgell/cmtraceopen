@@ -415,6 +415,62 @@ describe("event-log live operations", () => {
     expect(useEvtxStore.getState().records.map(row => [row.channel, row.eventRecordId])).toEqual([["System", 12]]);
   });
 
+  it.each([false, true])("publishes only confirmed watches during Clear and restart, sibling %s", async (sibling) => {
+    const channel = "Application";
+    const loaded = new Set(sibling ? [channel, "System"] : [channel]);
+    useEvtxStore.setState({ loadedChannels: loaded });
+    const { startLiveTail, clearChannel, stopLiveTail } = useEvtxStore.getState();
+    await startLiveTail();
+    const initial = requiredTailId();
+    const bridge = requireBridge();
+    const clearReply = deferred<void>();
+    const startReply = deferred<void>();
+    let replacement: string | undefined;
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === "evtx_clear_channel") {
+        await clearReply.promise;
+        return { channel, result: { status: "denied", detail: "Clear denied" } };
+      }
+      if (name === "evtx_start_tail") {
+        replacement = requireRequestId(args.requestId);
+        await startReply.promise;
+      }
+      return bridge(name, args);
+    });
+    const expectStopped = () => {
+      const state = useEvtxStore.getState();
+      expect.soft(state.tailChannels).toEqual(new Set(sibling ? ["System"] : []));
+      expect.soft(state.tailMode).toBe(sibling ? "polling" : null);
+      expect.soft(state.tailRequestId).toBe(initial);
+    };
+    const clearing = clearChannel(channel, true);
+    try {
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+        "evtx_clear_channel", expect.objectContaining({ channel }),
+      ));
+      expectStopped();
+      clearReply.resolve(undefined);
+      await waitFor(() => expect(replacement).toBeDefined());
+      expect(replacement).not.toBe(initial);
+      expectStopped();
+      requireListener("evtx-tail-batch")({ payload: {
+        channel, requestId: replacement, sequence: 0, mode: "subscription",
+        records: [tailRecord(11)], coverageGaps: [],
+      } });
+      expectStopped();
+    } finally {
+      clearReply.resolve(undefined);
+      startReply.resolve(undefined);
+      await clearing;
+    }
+    expect(useEvtxStore.getState().tailChannels).toEqual(loaded);
+    expect(useEvtxStore.getState().tailMode).toBe(sibling ? "mixed" : "subscription");
+    expect(useEvtxStore.getState().records.map((row) => row.eventRecordId)).toEqual([11]);
+    await stopLiveTail();
+    expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { channel, requestId: replacement });
+    if (sibling) expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { channel: "System", requestId: initial });
+  });
+
   it("blocks Stop during Clear and retains the unaffected watch after success", async () => {
     const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
     const defaultInvoke = requireBridge();
