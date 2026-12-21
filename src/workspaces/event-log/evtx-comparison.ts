@@ -130,16 +130,9 @@ export function computePriorWindow(window: EvtxTimeWindow, anchorEpoch: number):
   };
 }
 
-/**
- * Whether a record's timestamp says when it happened.
- *
- * The native parser writes 0 for a timestamp it could not read (`parse_timestamp_to_epoch_ms`
- * falls back to 0, and the timeline treats 0 as "missing"). Such a record is stamped 1970, which
- * would satisfy any "earliest event is before the period starts" test, so it is never evidence of
- * when anything happened.
- */
-function hasUsableTimestamp(epoch: number): boolean {
-  return Number.isFinite(epoch) && epoch > 0;
+/** Null is unknown. Epoch zero and pre-1970 dates are valid. */
+function hasUsableTimestamp(epoch: number | null): epoch is number {
+  return epoch !== null && Number.isFinite(epoch);
 }
 
 /** The key under which a (provider, event id) pair is stored in `ComparisonCounts.distinctEvents`. */
@@ -190,9 +183,13 @@ const ZERO_LEVELS: Readonly<Record<EvtxLevel, number>> = {
   Critical: 0, Error: 0, Warning: 0, Information: 0, Verbose: 0,
 };
 
+function isPlaced(candidate: EvtxFilterRecord): candidate is EvtxFilterRecord & { timestampEpoch: number } {
+  return hasUsableTimestamp(candidate.timestampEpoch) &&
+    Object.prototype.hasOwnProperty.call(ZERO_LEVELS, candidate.level);
+}
+
 export function isUnplaced(candidate: EvtxFilterRecord): boolean {
-  return !hasUsableTimestamp(candidate.timestampEpoch) ||
-    !Object.prototype.hasOwnProperty.call(ZERO_LEVELS, candidate.level);
+  return !isPlaced(candidate);
 }
 
 /**
@@ -219,7 +216,7 @@ export function createAggregator(
   return {
     add(records) {
       for (const candidate of selectVisibleRecords({ ...visibility, records })) {
-        if (isUnplaced(candidate)) {
+        if (!isPlaced(candidate)) {
           unplacedRecords++;
           unplacedChannels.add(candidate.channel);
         } else if (candidate.timestampEpoch < period.fromMs || candidate.timestampEpoch > period.toMs) {

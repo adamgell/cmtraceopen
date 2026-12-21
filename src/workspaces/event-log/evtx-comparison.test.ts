@@ -250,7 +250,7 @@ describe("createAggregator", () => {
         prior,
         visibility({ selectedChannels: new Set(["setup.log"]) })
       );
-      aggregator.add([textLogLine({ timestampEpoch: 0, level: "Error" })]);
+      aggregator.add([textLogLine({ timestampEpoch: null, timestamp: "", level: "Error" })]);
       const tally = aggregator.finish();
       expect(tally.unplacedRecords).toBe(1);
       expect(tally.counts.levels.Error).toBe(0);
@@ -275,7 +275,7 @@ describe("createAggregator", () => {
     const prior = priorFor();
     const aggregator = createAggregator(prior, visibility());
     aggregator.add([
-      record({ timestampEpoch: 0 }),
+      record({ timestampEpoch: null, timestamp: "" }),
       record({ timestampEpoch: Number.NaN }),
       record({ timestampEpoch: prior.fromMs }),
     ]);
@@ -486,7 +486,7 @@ describe("countCurrentPeriod", () => {
       const rows = [
         tailRow("System", { timestampEpoch: ANCHOR - HOUR }),
         tailRow("System", { timestampEpoch: ANCHOR + HOUR }),
-        tailRow("System", { timestampEpoch: 0 }),
+        tailRow("System", { timestampEpoch: null, timestamp: "" }),
       ];
       const current = countCurrentPeriod(rows, basisOf(priorFor("24h"), ["System"]), visibility());
       expect(current.tailExcluded).toBe(3);
@@ -523,7 +523,7 @@ describe("countCurrentPeriod", () => {
 
     it("leaves a channel absent when one of its visible events could not be placed in time", () => {
       const current = countCurrentPeriod(
-        [inCurrent("Setup", { timestampEpoch: 0 })],
+        [inCurrent("Setup", { timestampEpoch: null, timestamp: "" })],
         basisOf(prior(), ["Setup"]),
         visibility({ selectedChannels: new Set(["Setup"]) })
       );
@@ -792,12 +792,10 @@ describe("checkFilesCoverage", () => {
     });
   });
 
-  it("does not let a record stamped epoch 0 vouch for the start of the period", () => {
-    // The native parser writes 0 for a timestamp it could not read, so a 1970 record would
-    // otherwise satisfy "earliest event <= period start" for any capture.
+  it("does not let an unknown timestamp establish the start of the period", () => {
     const prior = priorFor();
     const records = [
-      record({ timestampEpoch: 0 }),
+      record({ timestampEpoch: null, timestamp: "" }),
       record({ timestampEpoch: prior.toMs + 1 }),
       record({ timestampEpoch: ANCHOR }),
     ];
@@ -809,7 +807,7 @@ describe("checkFilesCoverage", () => {
 
   it("is not covered, for its own reason, when no selected event has a usable timestamp", () => {
     const prior = priorFor();
-    const records = [record({ timestampEpoch: 0 }), record({ timestampEpoch: Number.NaN })];
+    const records = [record({ timestampEpoch: null, timestamp: "" }), record({ timestampEpoch: Number.NaN })];
     expect(checkFilesCoverage(records, selected, prior)).toMatchObject({
       covered: false,
       reason: "noTimedRecords",
@@ -889,7 +887,7 @@ describe("what a refusal or a gap says of a capture", () => {
 
   describe("when a capture has no entry with a usable timestamp", () => {
     const untimed = (channel: string, sourceLabel: string) =>
-      record({ channel, sourceLabel, timestampEpoch: 0 });
+      record({ channel, sourceLabel, timestampEpoch: null, timestamp: "" });
 
     it("names an event capture, says it cannot show coverage, and offers to deselect its channel", () => {
       expect(detailOf([...spans("Application", "Application.evtx"), untimed("System", "System.evtx")])).toBe(
@@ -901,7 +899,7 @@ describe("what a refusal or a gap says of a capture", () => {
       expect(
         detailOf([
           ...spans("System", "System.evtx"),
-          textLogLine({ timestampEpoch: 0 }),
+          textLogLine({ timestampEpoch: null, timestamp: "" }),
         ])
       ).toBe(
         "setup.log has no log line with a usable timestamp, so it cannot show whether it covers the previous period. Deselect setup.log to compare the other channels."
@@ -913,7 +911,7 @@ describe("what a refusal or a gap says of a capture", () => {
         detailOf([
           ...spans("Application", "Application.evtx"),
           untimed("System", "System.evtx"),
-          textLogLine({ timestampEpoch: 0 }),
+          textLogLine({ timestampEpoch: null, timestamp: "" }),
         ])
       ).toBe(
         "These loaded captures have no entry with a usable timestamp, so they cannot show whether they cover the previous period: System.evtx (System), setup.log. Deselect System, setup.log to compare the other channels."
@@ -959,7 +957,7 @@ describe("what a refusal or a gap says of a capture", () => {
       // are refused, so neither is a channel that would remain to compare.
       expect(
         detailOf([
-          record({ channel: "System", sourceLabel: "System.evtx", timestampEpoch: 0 }),
+          record({ channel: "System", sourceLabel: "System.evtx", timestampEpoch: null, timestamp: "" }),
           record({ channel: "Application", sourceLabel: "Application.evtx", timestampEpoch: prior.toMs + HOUR }),
           record({ channel: "Application", sourceLabel: "Application.evtx", timestampEpoch: ANCHOR }),
         ])
@@ -1058,7 +1056,7 @@ describe("what a refusal or a gap says of a capture", () => {
       record({ channel, sourceLabel, timestampEpoch: prior.toMs + HOUR }),
       record({ channel, sourceLabel, timestampEpoch: ANCHOR }),
     ];
-    const noTime = [textLogLine({ timestampEpoch: 0 })];
+    const noTime = [textLogLine({ timestampEpoch: null, timestamp: "" })];
     const good = spans("Application", "Application.evtx");
     const system = late("System", "System.evtx");
     const all = new Set(["System", "Application", "setup.log"]);
@@ -1191,7 +1189,7 @@ describe("what a refusal or a gap says of a capture", () => {
       record({ channel: "System", sourceLabel: "System.evtx", timestampEpoch: prior.toMs + HOUR }),
       record({ channel: "System", sourceLabel: "System.evtx", timestampEpoch: ANCHOR }),
     ];
-    const security = [record({ channel: "Security", sourceLabel: "Security.evtx", timestampEpoch: 0 })];
+    const security = [record({ channel: "Security", sourceLabel: "Security.evtx", timestampEpoch: null, timestamp: "" })];
     const application = spans("Application", "Application.evtx");
     const U = `${NOT_COVERED} System.evtx (System) does not span it.`;
     const T =
@@ -1302,7 +1300,7 @@ describe("what a refusal or a gap says of a capture", () => {
     };
 
     it("says entry, in the singular, for one event", () => {
-      expect(gapsOf([record({ timestampEpoch: 0 })])).toEqual([
+      expect(gapsOf([record({ timestampEpoch: null, timestamp: "" })])).toEqual([
         "1 loaded entry has no usable timestamp and could not be placed in either period.",
       ]);
     });
@@ -1315,8 +1313,8 @@ describe("what a refusal or a gap says of a capture", () => {
           textLogLine({ timestampEpoch: prior.fromMs }),
           textLogLine({ timestampEpoch: prior.toMs }),
           textLogLine({ timestampEpoch: ANCHOR }),
-          record({ timestampEpoch: 0 }),
-          textLogLine({ timestampEpoch: 0 }),
+          record({ timestampEpoch: null, timestamp: "" }),
+          textLogLine({ timestampEpoch: null, timestamp: "" }),
           textLogLine({ timestampEpoch: Number.NaN }),
         ])
       ).toEqual(["3 loaded entries have no usable timestamp and could not be placed in either period."]);
@@ -1346,6 +1344,19 @@ describe("compareLoadedFiles", () => {
       record({ timestampEpoch: ANCHOR }),
     ];
   }
+
+  it("counts a dated epoch-zero boundary but refuses an unknown start", () => {
+    const anchorEpoch = 2 * DAY;
+    const end = record({ timestampEpoch: anchorEpoch, timestamp: new Date(anchorEpoch).toISOString() });
+    const dated = record({ timestampEpoch: 0, timestamp: "1970-01-01T00:00:00.000Z" });
+    const unknown = record({ timestampEpoch: null, timestamp: "" });
+    expect(compareLoadedFiles(input([unknown, end], { anchorEpoch }))).toMatchObject({
+      status: "unavailable", reason: "priorPeriodNotSpanned",
+    });
+    expect(compareLoadedFiles(input([dated, end], { anchorEpoch }))).toMatchObject({
+      status: "complete", result: { counts: { total: 1 }, unplacedRecords: 0, gaps: [] },
+    });
+  });
 
   it("aggregates only the previous period and reports it complete", () => {
     const prior = priorFor();
@@ -1391,7 +1402,7 @@ describe("compareLoadedFiles", () => {
   it("is partial, and says so, when visible events have no usable timestamp", () => {
     const prior = priorFor();
     const outcome = compareLoadedFiles(
-      input([...coveringRecords(prior), record({ timestampEpoch: 0 })])
+      input([...coveringRecords(prior), record({ timestampEpoch: null, timestamp: "" })])
     );
     expect(outcome.status).toBe("partial");
     if (outcome.status !== "partial") return;
@@ -1918,7 +1929,7 @@ describe("compareLoadedFiles", () => {
         record({ channel: "Setup", sourceLabel: "Setup.evtx", timestampEpoch: prior.fromMs - HOUR }),
         record({ channel: "Setup", sourceLabel: "Setup.evtx", timestampEpoch: ANCHOR }),
         // It has no usable timestamp, so it may belong to the previous period.
-        record({ channel: "Setup", sourceLabel: "Setup.evtx", timestampEpoch: 0 }),
+        record({ channel: "Setup", sourceLabel: "Setup.evtx", timestampEpoch: null, timestamp: "" }),
       ];
       const outcome = compareLoadedFiles(
         input(records, {
@@ -2316,7 +2327,7 @@ describe("a live comparison", () => {
 
   it("does not call a channel 0 when an event it delivered could not be placed in time", () => {
     const session = begin({ channels: ["System", "Application"] });
-    batch(session, "System", 0, [record({ channel: "System", timestampEpoch: 0 })]);
+    batch(session, "System", 0, [record({ channel: "System", timestampEpoch: null, timestamp: "" })]);
     terminal(session, "System", 1, 1);
     session.replied("System", reply(1));
     deliver(session, "Application", []);
@@ -2333,7 +2344,7 @@ describe("a live comparison", () => {
 
   it("says events, not entries, for the unplaced count of a live comparison, which reads no text log", () => {
     const session = begin({ channels: ["System"] });
-    batch(session, "System", 0, systemEvents(2, { timestampEpoch: 0 }));
+    batch(session, "System", 0, systemEvents(2, { timestampEpoch: null, timestamp: "" }));
     terminal(session, "System", 1, 2);
     session.replied("System", reply(2));
 

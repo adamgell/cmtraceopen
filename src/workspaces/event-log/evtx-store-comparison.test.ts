@@ -2091,7 +2091,7 @@ describe("the anchor of a live comparison", () => {
     it("keeps an untimed tail row out of current-period coverage", async () => {
       installTailBridge();
       await useEvtxStore.getState().startLiveTail();
-      const untimed = record("System", { timestampEpoch: 0 });
+      const untimed = record("System", { timestampEpoch: null, timestamp: "" });
       tailBatch("System", [untimed]);
       await runAndSettle(ANCHOR);
       expect(useEvtxStore.getState().records).toContain(untimed);
@@ -2520,7 +2520,7 @@ describe("the current period's own gaps", () => {
   };
 
   it("marks only the current channel with a visible untimed row as partial", async () => {
-    await resetStore({ records: [record("System", { timestampEpoch: 0 })] });
+    await resetStore({ records: [record("System", { timestampEpoch: null, timestamp: "" })] });
     const outcome = await compareAndSettle();
     expect(outcome.status).toBe("partial");
     if (outcome.status !== "partial") return;
@@ -2537,7 +2537,7 @@ describe("the current period's own gaps", () => {
   });
 
   it("ignores an untimed current row hidden by the event ID filter", async () => {
-    await resetStore({ records: [record("System", { timestampEpoch: 0, eventId: 1 })], filterEventIds: "2" });
+    await resetStore({ records: [record("System", { timestampEpoch: null, timestamp: "", eventId: 1 })], filterEventIds: "2" });
     expect(await compareAndSettle()).toMatchObject({
       status: "complete",
       result: { channelsWithGaps: [], gaps: [] },
