@@ -37,8 +37,7 @@ import {
   buildParseResult,
   buildSourceManifest,
   buildSourceSelections,
-  engineInputSha256,
-  loadEngineReplies,
+  loadEngineReplays,
 } from "../fixtures/event-log-data";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -59,13 +58,7 @@ test.describe("event-logs screenshots", () => {
 
   test.beforeEach(async ({ page }) => {
     const parseResult = buildParseResult();
-    const replies = loadEngineReplies();
-    if (engineInputSha256(parseResult) !== replies.provenance.inputSha256) {
-      throw new Error(
-        "[event-logs fixture] the dataset changed since the engine replies were captured. " +
-          "Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
-      );
-    }
+    const replays = loadEngineReplays(parseResult);
     timelineGridName = `Event log timeline - ${parseResult.records.length} records`;
 
     // Same guard as e2e/fixtures/index.ts: nothing here may talk to a running backend.
@@ -74,7 +67,7 @@ test.describe("event-logs screenshots", () => {
     );
 
     await page.addInitScript(
-      ({ parseResult, replies, selections, manifest }) => {
+      ({ parseResult, replays, selections, manifest }) => {
         const overrides = window.__e2e_ipc_overrides__;
         const same = (a: unknown, b: unknown): boolean =>
           JSON.stringify(a) === JSON.stringify(b);
@@ -83,10 +76,24 @@ test.describe("event-logs screenshots", () => {
             `[event-logs fixture] ${command}: ${detail}. ` +
               "Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
           );
+        const captures = Object.values(replays);
+        const common = captures[0]?.replies;
+        if (!common || captures.some(({ replies }) =>
+          replies.sessionId !== common.sessionId || !same(replies.create, common.create)
+        )) {
+          throw stale("evtx_create_analysis_session", "captures disagree on session creation");
+        }
+        let phase: "closed" | "appending" | "finalized" = "closed";
+        let active: (typeof captures)[number] | undefined;
         const requireSession = (command: string, args: { sessionId: string }) => {
-          if (args.sessionId !== replies.sessionId) {
+          if (phase === "closed" || args.sessionId !== common.sessionId) {
             throw stale(command, `unexpected session id ${args.sessionId}`);
           }
+        };
+        const finalized = (command: string, args: { sessionId: string }) => {
+          requireSession(command, args);
+          if (phase !== "finalized" || !active) throw stale(command, "session is not finalized");
+          return active.replies;
         };
 
         const mismatch = (command: string, detail: string): Error =>
@@ -109,49 +116,56 @@ test.describe("event-logs screenshots", () => {
           return parseResult;
         };
         overrides["evtx_create_analysis_session"] = () => {
+          active = undefined;
           appendCalls = 0;
-          return replies.create;
+          phase = "appending";
+          return common.create;
         };
         overrides["evtx_append_analysis_chunk"] = (args: {
           sessionId: string;
           records: { record: unknown; originalSerializedBytes: unknown }[];
           entries: unknown[];
         }) => {
-          requireSession("evtx_append_analysis_chunk", args);
-          const expected = replies.appendChunkRecordCounts[appendCalls];
-          if (args.records.length !== expected || args.entries.length !== 0) {
-            throw stale(
-              "evtx_append_analysis_chunk",
-              `chunk ${appendCalls} carried ${args.records.length} records and ` +
-                `${args.entries.length} entries, the capture saw ${expected} and 0`,
-            );
+          const command = "evtx_append_analysis_chunk";
+          requireSession(command, args);
+          if (phase !== "appending" || args.entries.length !== 0 || !args.records.length) {
+            throw stale(command, "unexpected append or text entries");
           }
-          // The engine was given the records unprojected; any UI-side projection or reshaping
-          // would make the captured replies describe different input.
-          const start = replies.appendChunkRecordCounts
-            .slice(0, appendCalls)
-            .reduce((total, count) => total + count, 0);
-          args.records.forEach((input, index) => {
-            const wanted = { record: parseResult.records[start + index], originalSerializedBytes: null };
-            if (!same(input, wanted)) {
-              throw stale(
-                "evtx_append_analysis_chunk",
-                `record ${start + index} differs from the one the engine was given`,
-              );
-            }
+          const matches = (active ? [active] : captures).filter(({ records, replies }) => {
+            const counts = replies.appendChunkRecordCounts;
+            if (counts[appendCalls] !== args.records.length) return false;
+            const start = counts.slice(0, appendCalls).reduce((sum, n) => sum + n, 0);
+            return start + args.records.length <= records.length && args.records.every((input, i) =>
+              same(input, { record: records[start + i], originalSerializedBytes: null }),
+            );
           });
-          return replies.append[appendCalls++];
+          if (matches.length !== 1) {
+            throw stale(command, `chunk ${appendCalls} matched ${matches.length} captures`);
+          }
+          active = matches[0];
+          const status = active.replies.append[appendCalls];
+          if (!status) throw stale(command, `missing reply for chunk ${appendCalls}`);
+          appendCalls++;
+          return status;
         };
         overrides["evtx_finalize_analysis_session"] = (args: { sessionId: string }) => {
-          requireSession("evtx_finalize_analysis_session", args);
-          return replies.finalize;
+          const command = "evtx_finalize_analysis_session";
+          requireSession(command, args);
+          if (phase !== "appending" || !active ||
+            appendCalls !== active.replies.appendChunkRecordCounts.length ||
+            active.replies.appendChunkRecordCounts.reduce((sum, n) => sum + n, 0) !== active.records.length
+          ) {
+            throw stale(command, "incomplete or already finalized capture");
+          }
+          phase = "finalized";
+          return active.replies.finalize;
         };
         overrides["evtx_query_analysis_timeline"] = (args: {
           sessionId: string;
           offset: number;
           limit: number;
         }) => {
-          requireSession("evtx_query_analysis_timeline", args);
+          const replies = finalized("evtx_query_analysis_timeline", args);
           const captured = replies.timelinePages.find(
             (entry) => entry.offset === args.offset && entry.limit === args.limit,
           );
@@ -167,7 +181,7 @@ test.describe("event-logs screenshots", () => {
           sessionId: string;
           coverageGaps: unknown[];
         }) => {
-          requireSession("evtx_diagnose_analysis_session", args);
+          const replies = finalized("evtx_diagnose_analysis_session", args);
           if (!same(args.coverageGaps, replies.diagnoseCoverageGaps)) {
             throw stale(
               "evtx_diagnose_analysis_session",
@@ -176,13 +190,18 @@ test.describe("event-logs screenshots", () => {
           }
           return replies.diagnosis;
         };
-        overrides["evtx_close_analysis_session"] = () => null;
+        overrides["evtx_close_analysis_session"] = (args: { sessionId: string }) => {
+          requireSession("evtx_close_analysis_session", args);
+          phase = "closed";
+          active = undefined;
+          return null;
+        };
         // No saved markers for the fictional files.
         overrides["load_markers"] = () => null;
       },
       {
         parseResult,
-        replies,
+        replays,
         selections: buildSourceSelections(),
         manifest: buildSourceManifest(),
       },
@@ -253,8 +272,8 @@ test.describe("event-logs screenshots", () => {
     await expect(page.getByRole("region", { name: "Event log details" })).toHaveCount(0);
     // The histogram (spec 5.1 and 8.5): between the chip row and the body, a 56 px bar area, an 84 px
     // legend column and a 16 px axis, to within the spec's 2 px (section 2.2). The fixture spans 24
-    // hours, so it is 72 buckets of 20 minutes. Nothing here is brushed: a brush would hand the analysis
-    // pump a subset the captured engine replies cannot answer (see the stale-capture guard above).
+    // hours, so it is 72 buckets of 20 minutes. This baseline uses the full capture. The brushed
+    // and finding screenshots below require separate captures of their exact visible events.
     const histogram = page.locator('[data-evtx-region="histogram"]');
     await expect(histogram).toBeVisible();
     // The store's default zone mode is local and this file pins the browser's zone to UTC, so the zone
@@ -320,6 +339,48 @@ test.describe("event-logs screenshots", () => {
       expect(await location(opposite)).toBeCloseTo(fixed);
       expect((await location(side) - before) * direction).toBeGreaterThan(0);
     }
+  });
+
+  async function captureScope(page: import("@playwright/test").Page, count: number, name: string) {
+    const grid = page.getByRole("grid", { name: new RegExp(`^Event log timeline - ${count} records?$`) });
+    await expect(grid).toBeVisible();
+    const diagnosis = page.getByLabel("Operational diagnosis", { exact: true });
+    const alerts = page.getByRole("alert").filter({ hasText: /\S/ });
+    const scope = `Scoped to ${count} visible ${count === 1 ? "event" : "events"}`;
+    await expect(diagnosis.filter({ hasText: scope }).or(alerts).first()).toBeVisible({ timeout: 15_000 });
+    await expect(alerts).toHaveCount(0);
+    await expect(diagnosis).toContainText(scope);
+    await expect(diagnosis).not.toHaveAttribute("aria-busy", "true");
+    await expect(page.getByText("Loading timeline row")).toHaveCount(0);
+    await assertNoHostPaths(page);
+    await expect(alerts).toHaveCount(0);
+    await page.screenshot({ path: outPath(name), animations: "disabled" });
+  }
+
+  test("event-logs brushed histogram bucket", async ({ page }) => {
+    const plot = page.getByRole("slider", { name: "Time range" });
+    await expect(plot.locator("[data-evtx-bucket]")).toHaveCount(72);
+    await plot.press("Home");
+    for (let i = 0; i < 16; i++) await plot.press("ArrowRight");
+    await expect(plot).toHaveAttribute("aria-valuenow", "16");
+    await expect(plot).toHaveAttribute("aria-valuetext", /15:40.16:00/);
+    await plot.press("Enter");
+    await expect(plot.locator('[data-evtx-layer="wash"]')).toHaveAttribute("data-evtx-draft", "false");
+    await expect(page.locator('[data-evtx-chip="timeRange"]')).toContainText(/Time: brushed .*15:40.16:00/);
+    await captureScope(page, 23, "event-logs-brushed.png");
+  });
+
+  test("event-logs scoped to the first MDM finding", async ({ page }) => {
+    const finding = page.getByLabel("Operational diagnosis", { exact: true }).getByRole("article").first();
+    await expect(finding).toContainText("record 89131");
+    const title = await finding.getAttribute("aria-label");
+    expect(title).toBeTruthy();
+    await finding.getByRole("button", { name: "Filter to 1 event", exact: true }).click();
+    await expect(page.locator('[data-evtx-chip="recordScope"]')).toContainText(`Finding: ${title}`);
+    const row = page.getByRole("grid", { name: /^Event log timeline - 1 records?$/ }).getByRole("row").filter({ hasText: "MDM Configurati" });
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText("15:43:23");
+    await captureScope(page, 1, "event-logs-finding-scope.png");
   });
 
   test("event-logs selected record", async ({ page }) => {

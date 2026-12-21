@@ -24,7 +24,7 @@
  *    field cites the Rust that produces it.
  * 2. The analysis-session and diagnosis replies are NOT written by hand. They are the output of
  *    the real engine (`src-tauri/src/event_log/analysis_session.rs`) run over these records, and
- *    are committed in `event-log-engine-replies.json`. Regenerate with
+ *    are committed for the full dataset, time brush and finding scope. Regenerate with
  *    `node e2e/fixtures/capture-event-log-replies.mjs` (see that script's header).
  */
 import { createHash } from "node:crypto";
@@ -356,15 +356,44 @@ export interface EngineReplies {
   diagnosis: DiagnosisSummary;
 }
 
-/** The exact engine input, committed so `cargo test` can replay it (see the capture script). */
-export const ENGINE_INPUT_PATH = fileURLToPath(
-  new URL("./event-log-engine-input.json", import.meta.url),
-);
+/** Preserve append order, record identities and the unread Security source in every scope. */
+export function captureInputs(parseResult: EvtxParseResult) {
+  const start = Date.UTC(2026, 9, 6, 15, 40);
+  const end = Date.UTC(2026, 9, 6, 16);
+  const brush = parseResult.records.filter(
+    ({ timestampEpoch }) => timestampEpoch != null && timestampEpoch >= start && timestampEpoch < end,
+  );
+  const finding = parseResult.records.filter(
+    (record) => record.provider === DM_PROVIDER && record.eventId === 404 && record.eventRecordId === 89131,
+  );
+  if (brush.length !== 23 || finding.length !== 1) {
+    throw new Error(`Unexpected screenshot scopes: ${brush.length} brush records, ${finding.length} finding records`);
+  }
+  return [
+    { name: "full", records: parseResult.records },
+    { name: "brush", records: brush },
+    { name: "finding", records: finding },
+  ].map(({ name, records }) => {
+    const stem = `./event-log-engine${name === "full" ? "" : `-${name}`}`;
+    return {
+      name,
+      parseResult: { ...parseResult, records, totalRecords: records.length },
+      inputPath: fileURLToPath(new URL(`${stem}-input.json`, import.meta.url)),
+      repliesPath: fileURLToPath(new URL(`${stem}-replies.json`, import.meta.url)),
+    };
+  });
+}
 
-export const ENGINE_REPLIES_PATH = fileURLToPath(
-  new URL("./event-log-engine-replies.json", import.meta.url),
-);
-
-export function loadEngineReplies(): EngineReplies {
-  return JSON.parse(readFileSync(ENGINE_REPLIES_PATH, "utf8")) as EngineReplies;
+export function loadEngineReplays(parseResult: EvtxParseResult) {
+  const replays: Record<string, { records: EvtxRecord[]; replies: EngineReplies }> = {};
+  for (const { name, parseResult: scoped, repliesPath } of captureInputs(parseResult)) {
+    const replies = JSON.parse(readFileSync(repliesPath, "utf8")) as EngineReplies;
+    const hash = engineInputSha256(scoped);
+    if (replies.provenance.inputSha256 !== hash || replies.sessionId !== ENGINE_SESSION_ID) {
+      throw new Error(`Stale ${name} engine replies. Regenerate the Event Logs fixtures.`);
+    }
+    if (replays[hash]) throw new Error(`Duplicate engine input for ${name}`);
+    replays[hash] = { records: scoped.records, replies };
+  }
+  return replays;
 }
