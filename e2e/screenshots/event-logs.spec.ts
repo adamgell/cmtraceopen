@@ -351,6 +351,20 @@ test.describe("event-logs screenshots", () => {
     await expect(alerts).toHaveCount(0);
     await expect(diagnosis).toContainText(scope);
     await expect(diagnosis).not.toHaveAttribute("aria-busy", "true");
+    const counts = diagnosis.getByTestId("overview-counts");
+    await expect(counts).toBeVisible();
+    await expect(counts).toHaveText(
+      count === 23
+        ? "1 actionable finding, 2 source coverage gaps"
+        : "1 actionable finding, 1 source coverage gap",
+    );
+    const finding = diagnosis.getByRole("article");
+    await expect(finding).toHaveCount(1);
+    await expect(finding).toHaveAccessibleName("MDM enrollment status reports failure");
+    await expect(finding.getByText(
+      "404 · Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin · record 89131",
+      { exact: true },
+    )).toBeVisible();
     await expect(page.getByText("Loading timeline row")).toHaveCount(0);
     await assertNoHostPaths(page);
     await expect(alerts).toHaveCount(0);
