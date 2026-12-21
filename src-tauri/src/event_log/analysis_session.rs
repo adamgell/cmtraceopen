@@ -1118,7 +1118,11 @@ fn truncate_finding_details(
     stats: &mut DiagnosisDisplayProjectionStats,
 ) {
     truncate_nested(&mut finding.recommended_checks, stats);
+    let evidence_before = finding.evidence.len();
     truncate_nested(&mut finding.evidence, stats);
+    finding.evidence_omitted = finding
+        .evidence_omitted
+        .saturating_add(evidence_before - finding.evidence.len());
     truncate_nested(&mut finding.coverage_gaps, stats);
     for gap in &mut finding.coverage_gaps {
         truncate_nested(&mut gap.evidence, stats);
@@ -3009,6 +3013,7 @@ mod tests {
             title: "Enrollment failed".into(),
             summary: "Enrollment failed.".into(),
             evidence: Vec::new(),
+            evidence_omitted: 0,
             coverage_gaps: Vec::new(),
             recommended_checks: Vec::new(),
         }

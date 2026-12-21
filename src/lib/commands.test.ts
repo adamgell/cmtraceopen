@@ -1604,6 +1604,7 @@ function makeValidDiagnosisSummary(): DiagnosisSummaryFixture {
         title: "Enrollment failed",
         summary: "The event reports a failed enrollment.",
         evidence: [{ kind: "dsregcmdRaw", value: "provider evidence" }],
+        evidenceOmitted: 0,
         coverageGaps: [coverageGap],
         recommendedChecks: ["Check the source file."],
       },
@@ -1752,6 +1753,23 @@ const malformedDiagnosisCases: Array<
   [
     "finding coverage gaps",
     (summary) => withDiagnosisFindingChange(summary, { coverageGaps: [{}] }),
+  ],
+  [
+    "finding missing omitted evidence count",
+    (summary) => withDiagnosisFindingChange(summary, { evidenceOmitted: undefined }),
+  ],
+  [
+    "finding negative omitted evidence count",
+    (summary) => withDiagnosisFindingChange(summary, { evidenceOmitted: -1 }),
+  ],
+  [
+    "finding fractional omitted evidence count",
+    (summary) => withDiagnosisFindingChange(summary, { evidenceOmitted: 1.5 }),
+  ],
+  [
+    "finding unsafe omitted evidence count",
+    (summary) =>
+      withDiagnosisFindingChange(summary, { evidenceOmitted: Number.MAX_SAFE_INTEGER + 1 }),
   ],
   [
     "finding recommended checks",
@@ -2200,6 +2218,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
               },
             },
           ],
+          evidenceOmitted: 0,
           coverageGaps: [],
           recommendedChecks: [],
         },
@@ -2228,6 +2247,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           title: "Event reports a failure",
           summary: "",
           evidence: [{ kind: "dsregcmdRaw", value: "provider evidence" }],
+          evidenceOmitted: 0,
           coverageGaps: [],
           recommendedChecks: [],
         },
@@ -2266,6 +2286,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           title: "Uncited failure",
           summary: "No source was supplied.",
           evidence: [],
+          evidenceOmitted: 0,
           coverageGaps: [],
           recommendedChecks: [],
         },
