@@ -398,19 +398,17 @@ test.describe("event-logs screenshots", () => {
     await captureScreenshot(page, "event-logs-selected.png", { ready: details });
   });
 
-  // The table's states in one frame: the Error and Warning tints, plain rows, the selected row
-  // (Q-1) and the quick-filter highlight, so spec 8.7 can be reviewed from one image. The
-  // quick filter "ion" keeps rows of every level (resolution, Installation, Operational,
-  // Application, Protection) and highlights it in the channel and message cells. The Error row is
-  // the first "Installation failed." and the row after it is selected, so the Error tint stays
-  // visible beside the selection. No Critical row falls near it, so the frame shows Error.
+  // The table's states in one frame include the Error and Warning tints, plain rows, the
+  // selected row and quick-filter highlights (spec 8.7). Every fixture timestamp contains
+  // 2026, so highlighting the year preserves the complete input to the captured analysis.
+  // Select the row after the first "Installation failed." so the Error tint stays visible.
   test("event-logs table states", async ({ page }) => {
     // Tall enough for the unified-timeline pane, the Details pane and about twenty grid rows.
     await page.setViewportSize({ width: 1440, height: 1500 });
-    await page.getByPlaceholder("Quick filter...").fill("ion");
+    await page.getByPlaceholder("Quick filter...").fill("2026");
     const grid = page.getByRole("grid", { name: /^Event log timeline - \d+ records$/ });
     const scroller = grid.getByRole("rowgroup");
-    await expect(grid).not.toHaveAttribute("aria-label", timelineGridName);
+    await expect(grid).toHaveAttribute("aria-label", timelineGridName);
 
     const settle = () =>
       page.evaluate(
@@ -430,8 +428,7 @@ test.describe("event-logs screenshots", () => {
       await settle();
     };
 
-    // Page down until the Error row is rendered; its data-index is then its position in the
-    // filtered list, whatever the filter kept.
+    // Page down until the virtualized Error row renders, then read its position in the grid.
     const errorRow = scroller.getByRole("row").filter({ hasText: "Installation failed." }).first();
     const scrollHeight = await scroller.evaluate((el) => el.scrollHeight);
     let found = false;
@@ -471,6 +468,7 @@ test.describe("event-logs screenshots", () => {
     await expect(grid).toBeInViewport({ ratio: 1 });
     const clip = await grid.boundingBox();
     if (!clip) throw new Error("The event grid has no visible bounds.");
+    await expect(page.getByRole("alert").filter({ hasText: /\S/ })).toHaveCount(0);
     await captureScreenshot(page, "event-logs-table-states.png", { ready: grid, clip });
   });
 });
