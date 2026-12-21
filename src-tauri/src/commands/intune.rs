@@ -2295,6 +2295,50 @@ mod tests {
     }
 
     #[test]
+    fn oversized_message_coverage_is_visible_with_or_without_ime_events() {
+        use crate::intune::apps::windows::ime::models::EventLogAnalysis;
+        use cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES;
+        use serde_json::{from_value, json};
+
+        let mut summary = build_summary(&[], &[]);
+        let coverage = finalize_coverage(Vec::new(), &[], &[]);
+        let entry = |size| {
+            from_value(json!({
+                "id": 0, "channel": "DeviceManagementAdmin", "channelDisplay": "",
+                "provider": "", "eventId": 0, "severity": "Error", "timestamp": "",
+                "message": "x".repeat(size), "sourceFile": ""
+            }))
+            .unwrap()
+        };
+        let limit = MAX_REDACTION_TEXT_BYTES;
+        for count in [0, 1] {
+            summary.total_events = count;
+            let evaluate = |size| {
+                let analysis = EventLogAnalysis {
+                    entries: vec![entry(limit), entry(size), entry(size)],
+                    ..Default::default()
+                };
+                build_diagnostics_confidence(&summary, &coverage, &[], &[], &Some(analysis))
+            };
+            let control = evaluate(limit);
+            let actual = evaluate(limit + 1);
+            assert_eq!(actual.level, control.level);
+            assert_eq!(actual.score, control.score);
+            let notice =
+                "Error-code matching skipped 2 Windows Event Log messages larger than 256 KiB.";
+            assert!(!control.reasons.iter().any(|reason| reason == notice));
+            assert_eq!(
+                actual
+                    .reasons
+                    .iter()
+                    .filter(|reason| *reason == notice)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
     fn build_confidence_penalizes_missing_sidecars() {
         let summary = IntuneSummary {
             total_events: 2,

@@ -30,6 +30,7 @@ All notable changes to this project will be documented in this file.
 
 - **DsRegCmd short-identity exports (#646)**: Scrub classified identifiers from four bytes in exported narrative, including raw text that resembles a replacement token, while preserving tokens generated during that export. Tenant display names retain the six-byte floor.
 - **DsRegCmd blank fields (#646).** A blank `TenantId` or `DeviceId` stays blank when the next line starts with a recognized label. The next field keeps its own redaction rules.
+- **Diagnostic error codes (#909)**: Match whole error codes in Intune event links and DsRegCmd rules. Keep distinct Intune diagnostics linked to the same event when each cites the code.
 - **DsRegCmd enrollment evidence (#869, #883)**: Recognize braced and unbraced registry GUIDs and collect matching task GUIDs from the Windows Task Scheduler. Failed collections remain missing evidence. DsRegCmd leaves enrollment unknown when an Enrollments export with a UTF-16 byte order mark contains malformed or incomplete text. The Facts panel shows distinct registry GUIDs and confirmed enrollments separately. The multiple-enrollments finding requires two distinct registry entries with reconciled state 1 and matching task GUIDs.
 - **Yearless Syslog timestamps (#738)** Preserve the original month, day, and time in Log Explorer. Absolute-time filters and the Timeline require a known instant.
 - **Windows nightly builds** (#1024). Nightly builds now use the signing process shipped in 1.6.4 so the timestamp server check no longer blocks MSI packaging.
