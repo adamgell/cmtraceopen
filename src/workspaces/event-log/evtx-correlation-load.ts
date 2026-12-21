@@ -9,9 +9,7 @@
  * - `loadAnalysisEdges` reads the correlation edges. The reply to the first timeline page carries a
  *   bounded preview; when the preview is short of that SAME reply's `totalEdges`, the rest is paged
  *   with `queryEventLogAnalysisEdges`. Nothing is called when the preview is complete.
- * - `loadLinkedItems` finds the timeline items the edges name. The engine has no query for items by
- *   origin id, so it scans the timeline pages in order and keeps only the wanted items. This is the
- *   one function a backend by-origin-id query would replace.
+ * - `loadLinkedItems` looks up the placed timeline items the edges name, with explicit misses.
  *
  * Rules, all enforced here:
  * - A total that is missing or not a non-negative safe integer is UNKNOWN (`null`). It is never
@@ -23,11 +21,13 @@
  * - A failed page is retried as the unified timeline retries (`EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT` more tries,
  *   100 ms doubling), then the load stops with what it has and says it is incomplete.
  * - What was kept is bounded (`EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT` by default). Past the bound the
- *   scan stops and reports `stoppedBy: "budget"`; it never claims to be complete.
+ *   load stops and reports `stoppedBy: "budget"`.
  */
 import {
   queryEventLogAnalysisEdges,
-  queryEventLogAnalysisTimeline,
+  EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE,
+  queryEventLogAnalysisTimelineOrigins,
+  type EventLogAnalysisTimelineOrigins,
   type EventLogAnalysisEdgePage,
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
@@ -35,7 +35,6 @@ import {
 import {
   EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT,
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
-  EVENT_LOG_TIMELINE_PAGE_SIZE,
 } from "./evtx-timeline-paging";
 import {
   timelineOriginId,
@@ -47,11 +46,7 @@ import {
 export const CORRELATION_EDGE_PAGE_SIZE = 1_000;
 
 export interface CorrelationLoadDeps {
-  queryTimelinePage: (
-    sessionId: string,
-    offset: number,
-    limit: number,
-  ) => Promise<EventLogAnalysisTimelinePage>;
+  queryOriginItems: typeof queryEventLogAnalysisTimelineOrigins;
   queryEdgePage: (
     sessionId: string,
     offset: number,
@@ -61,7 +56,7 @@ export interface CorrelationLoadDeps {
 }
 
 export const DEFAULT_CORRELATION_LOAD_DEPS: CorrelationLoadDeps = {
-  queryTimelinePage: queryEventLogAnalysisTimeline,
+  queryOriginItems: queryEventLogAnalysisTimelineOrigins,
   queryEdgePage: queryEventLogAnalysisEdges,
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 };
@@ -221,123 +216,147 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
 }
 
 export interface LinkedItemsProgress {
-  scannedItems: number;
-  totalItems: number;
+  checkedIds: number;
+  totalIds: number;
   retainedItems: number;
 }
 
 export interface LoadLinkedItemsInput {
   status: EventLogAnalysisSessionStatus | null;
-  /** The reply for offset 0. Its items are read first, so a one-page timeline needs no call. */
   initialPage: EventLogAnalysisTimelinePage | null;
-  /** Origin ids to keep (`edgeEndpointIds`). Every other item is dropped as it is read. */
   wantedIds: ReadonlySet<string>;
   isCancelled: () => boolean;
   onProgress?: (progress: LinkedItemsProgress) => void;
-  /** Most bytes (as the engine serialized them) to keep. Defaults to the timeline cache bound. */
+  /** Most serialized bytes to retain. Defaults to the timeline cache bound. */
   byteBudget?: number;
   deps?: Partial<CorrelationLoadDeps>;
 }
 
 export interface LoadedLinkedItems {
-  /** The wanted items that were read, in timeline order. */
+  /** Includes each occurrence, in timeline order within its origin ID. */
   items: TimelineItem[];
-  /**
-   * Every timeline page was read, so every wanted id that is a placed item is in `items`. A wanted
-   * id that is missing from a COMPLETE load is not a placed item (it is unplaced, or it does not
-   * exist). Under an incomplete load a missing id may simply not have been read.
-   */
+  /** Requested IDs confirmed to have no placed timeline item. */
+  notFoundIds: string[];
+  /** IDs still awaiting a result, including any partially returned duplicate group. */
+  pendingIds: string[];
   complete: boolean;
-  scannedItems: number;
-  totalItems: number;
-  /** The engine's serialized size of the kept items, estimated pro rata from each page's size. */
+  checkedIds: number;
+  totalIds: number;
   retainedBytes: number;
   stoppedBy: "budget" | "error" | null;
   error: string | null;
 }
 
-/**
- * The timeline items for `wantedIds`: the one function to replace with a backend by-origin-id query.
- *
- * Reads the first page's items, then each following page in order, keeping only wanted items.
- */
-export async function loadLinkedItems(
-  input: LoadLinkedItemsInput,
-): Promise<LoadedLinkedItems> {
+/** Verify that every ID the cursor passes has a result and later IDs are untouched. */
+function originReplyCoversRange(
+  page: EventLogAnalysisTimelineOrigins,
+  ids: readonly string[],
+  end: number,
+): boolean {
+  const partial = page.nextOccurrenceOffset > 0;
+  const expected = new Set(ids.slice(page.offset, end + Number(partial)));
+  const found = new Map<string, number>();
+  for (const { origin } of page.items) {
+    const id = timelineOriginId(origin);
+    if (!expected.has(id)) return false;
+    found.set(id, (found.get(id) ?? 0) + 1);
+  }
+  const missing = new Set<string>();
+  for (const id of page.notFoundIds) {
+    if (
+      !expected.has(id) || found.has(id) || missing.has(id) ||
+      (partial && id === ids[end]) ||
+      (page.occurrenceOffset > 0 && id === ids[page.offset])
+    ) {
+      return false;
+    }
+    missing.add(id);
+  }
+  if (partial) {
+    const previousOccurrences = end === page.offset ? page.occurrenceOffset : 0;
+    if (found.get(ids[end]!) !== page.nextOccurrenceOffset - previousOccurrences) return false;
+  }
+  return found.size + missing.size === expected.size;
+}
+
+export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<LoadedLinkedItems> {
   const { status, initialPage, wantedIds, isCancelled } = input;
   if (isCancelled()) throw new CorrelationLoadCancelled();
-  const empty = (complete: boolean): LoadedLinkedItems => ({
-    items: [],
-    complete,
-    scannedItems: 0,
-    totalItems: status?.totalItems ?? 0,
-    retainedBytes: 0,
-    stoppedBy: null,
-    error: null,
+  const ids = [...wantedIds];
+  const items: TimelineItem[] = [];
+  const notFoundIds: string[] = [];
+  let checkedIds = 0;
+  let retainedBytes = 0;
+
+  const result = (
+    stoppedBy: LoadedLinkedItems["stoppedBy"] = null,
+    error: string | null = null,
+    complete = stoppedBy === null && checkedIds === ids.length,
+  ): LoadedLinkedItems => ({
+    items, notFoundIds, complete, pendingIds: ids.slice(checkedIds),
+    checkedIds, totalIds: ids.length, retainedBytes, stoppedBy, error,
   });
   if (status === null || initialPage === null || !pageMatchesStatus(status, initialPage)) {
-    return empty(false);
+    return result(null, null, false);
   }
-  // Nothing is wanted, so nothing has to be read.
-  if (wantedIds.size === 0) return empty(true);
+  if (ids.length === 0) return result();
+
+  const byteBudget = input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT;
+  const absorb = (rows: TimelineItem[], missing: string[], bytes: number, checked: number) => {
+    items.push(...rows);
+    notFoundIds.push(...missing);
+    retainedBytes += bytes;
+    checkedIds = checked;
+    input.onProgress?.({ checkedIds, totalIds: ids.length, retainedItems: items.length });
+  };
+
+  // An exhaustive first page already proves both the hits and the misses.
+  if (initialPage.offset === 0 && initialPage.nextOffset === null &&
+      initialPage.items.length === status.totalItems) {
+    const rows = initialPage.items.filter(({ origin }) => wantedIds.has(timelineOriginId(origin)));
+    const found = new Set(rows.map(({ origin }) => timelineOriginId(origin)));
+    const missing = ids.filter((id) => !found.has(id));
+    const bytes = new TextEncoder().encode(JSON.stringify({ items: rows, notFoundIds: missing })).length;
+    if (bytes > byteBudget) return result("budget");
+    absorb(rows, missing, bytes, ids.length);
+    return result();
+  }
 
   const deps = { ...DEFAULT_CORRELATION_LOAD_DEPS, ...input.deps };
-  const byteBudget = input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT;
-  const items: TimelineItem[] = [];
-  let scannedItems = 0;
-  let retainedBytes = 0;
-  const totalItems = status.totalItems;
+  for (let start = 0; start < ids.length; start += EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE) {
+    const batch = ids.slice(start, start + EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE);
+    let offset = 0;
+    let occurrenceOffset = 0;
+    while (true) {
+      let page: EventLogAnalysisTimelineOrigins;
+      try {
+        page = await withRetry(
+          () => deps.queryOriginItems(status.sessionId, status.revision, batch, offset, occurrenceOffset),
+          isCancelled,
+          deps.sleep,
+        );
+      } catch (error) {
+        if (error instanceof CorrelationLoadCancelled) throw error;
+        return result("error", messageOf(error));
+      }
 
-  const absorb = (page: EventLogAnalysisTimelinePage) => {
-    const kept = page.items.filter((item) => wantedIds.has(timelineOriginId(item.origin)));
-    items.push(...kept);
-    scannedItems += page.items.length;
-    if (page.items.length > 0) {
-      retainedBytes += (page.serializedBytes * kept.length) / page.items.length;
+      const problem = replyProblem(page, status, offset);
+      if (problem !== null) return result("error", problem);
+      const end = page.nextOffset ?? batch.length;
+      if (page.occurrenceOffset !== occurrenceOffset ||
+          (page.nextOffset === null
+            ? page.omittedBy !== null || page.nextOccurrenceOffset !== 0
+            : end >= batch.length || end < offset || page.omittedBy === null ||
+              (end === offset && page.nextOccurrenceOffset <= occurrenceOffset)) ||
+          !originReplyCoversRange(page, batch, end)) {
+        return result("error", "The event-log analysis returned an invalid origin lookup.");
+      }
+      if (retainedBytes + page.serializedBytes > byteBudget) return result("budget");
+      absorb(page.items, page.notFoundIds, page.serializedBytes, start + end);
+      if (page.nextOffset === null) break;
+      offset = page.nextOffset;
+      occurrenceOffset = page.nextOccurrenceOffset;
     }
-    input.onProgress?.({ scannedItems, totalItems, retainedItems: items.length });
-  };
-  const result = (
-    stoppedBy: "budget" | "error" | null,
-    error: string | null,
-  ): LoadedLinkedItems => ({
-    items,
-    complete: stoppedBy === null && error === null && scannedItems === totalItems,
-    scannedItems,
-    totalItems,
-    retainedBytes,
-    stoppedBy,
-    error:
-      error ??
-      (stoppedBy === null && scannedItems !== totalItems
-        ? `The timeline scan read ${scannedItems} of ${totalItems} items.`
-        : null),
-  });
-
-  absorb(initialPage);
-  if (retainedBytes > byteBudget) return result("budget", null);
-  let offset = initialPage.nextOffset;
-  while (offset !== null) {
-    const at = offset;
-    let page: EventLogAnalysisTimelinePage;
-    try {
-      page = await withRetry(
-        () => deps.queryTimelinePage(status.sessionId, at, EVENT_LOG_TIMELINE_PAGE_SIZE),
-        isCancelled,
-        deps.sleep,
-      );
-    } catch (error) {
-      if (error instanceof CorrelationLoadCancelled) throw error;
-      return result("error", messageOf(error));
-    }
-    const problem = replyProblem(page, status, at);
-    if (problem !== null) return result("error", problem);
-    absorb(page);
-    if (retainedBytes > byteBudget) return result("budget", null);
-    if (page.nextOffset !== null && page.nextOffset <= at) {
-      return result("error", "The event-log analysis returned a page that makes no progress.");
-    }
-    offset = page.nextOffset;
   }
-  return result(null, null);
+  return result();
 }

@@ -284,7 +284,7 @@ fn ticket_summary(error: &TicketError) -> &'static str {
 }
 
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 /// Run filesystem work on Tauri's blocking pool rather than an async command

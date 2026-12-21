@@ -87,17 +87,25 @@ describe("timeline.rs: identity text compaction", () => {
   });
 
   it("digests the whole value with two FNV lanes", () => {
-    expect(squash(itemText(timelineSource, "fn compact_text_digest("))).toBe(
-      squash(`fn compact_text_digest(value: &str) -> String {
-        let mut first = 2_166_136_261_u32;
-        let mut second = first ^ 0x9e37_79b9;
-        for &byte in value.as_bytes() {
-            first = (first ^ u32::from(byte)).wrapping_mul(16_777_619);
-            second = (second ^ u32::from(byte ^ 0xa5)).wrapping_mul(16_777_619);
+    expect(squash(itemText(timelineSource, "fn compact_text_digest("))).toBe(squash(`
+fn compact_text_digest(value: &str) -> String {
+    compact_digest(value, false)
+}
+    `));
+    expect(squash(itemText(timelineSource, "fn compact_digest("))).toBe(squash(`
+fn compact_digest(value: &str, fold_ascii: bool) -> String {
+    let mut first = 2_166_136_261_u32;
+    let mut second = first ^ 0x9e37_79b9;
+    for mut byte in value.bytes() {
+        if fold_ascii {
+            byte.make_ascii_lowercase();
         }
-        format!("{first:08x}{second:08x}")
-    }`),
-    );
+        first = (first ^ u32::from(byte)).wrapping_mul(16_777_619);
+        second = (second ^ u32::from(byte ^ 0xa5)).wrapping_mul(16_777_619);
+    }
+    format!("{first:08x}{second:08x}")
+}
+    `));
   });
 
   it("writes the prefix, then \"...[{len} bytes; digest={hex}]\", with a budget of the limit less the suffix, cut back to a character boundary", () => {
@@ -121,28 +129,106 @@ describe("timeline.rs: identity text compaction", () => {
     );
   });
 
-  it("compacts the source label, channel and provider of an event origin, and the file and source of a log origin, at the identity limit", () => {
-    const text = squash(itemText(timelineSource, "fn compact_timeline_origin("));
-    expect(text).toContain(
-      squash(`for value in [file, source] {
-                let (compacted, value_changed) =
-                    compact_timeline_text(value, MAX_TIMELINE_IDENTITY_TEXT_BYTES);`),
-    );
-    expect(text).toContain(
-      squash(`for value in [stable_id, source, channel, provider] {
-                let (compacted, value_changed) =
-                    compact_timeline_text(value, MAX_TIMELINE_IDENTITY_TEXT_BYTES);`),
-    );
+  it("pins raw and folded identity compaction and the stable ID budget", () => {
+    expect(squash(itemText(timelineSource, "fn compact_timeline_identity("))).toBe(squash(`
+fn compact_timeline_identity(value: &mut String) -> bool {
+    compact_identity_field(value, false)
+}
+    `));
+    expect(squash(itemText(timelineSource, "fn compact_correlation_identity("))).toBe(squash(`
+fn compact_correlation_identity(value: &mut String) -> bool {
+    compact_identity_field(value, true)
+}
+    `));
+    expect(squash(itemText(timelineSource, "fn compact_identity_field("))).toBe(squash(`
+fn compact_identity_field(value: &mut String, fold_ascii: bool) -> bool {
+    if value.len() <= MAX_TIMELINE_IDENTITY_TEXT_BYTES {
+        return false;
+    }
+    let text = if fold_ascii {
+        value.trim().trim_end_matches('.')
+    } else {
+        value.as_str()
+    };
+    if text.len() <= MAX_TIMELINE_IDENTITY_TEXT_BYTES {
+        *value = text.to_owned();
+        return true;
+    }
+    let suffix = format!("…[truncated:{}]", compact_digest(text, fold_ascii));
+    let mut end = MAX_TIMELINE_IDENTITY_TEXT_BYTES - suffix.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // Release the original allocation when the session retains this row.
+    *value = format!("{}{}", &text[..end], suffix);
+    true
+}
+    `));
+    expect(squash(itemText(timelineSource, "fn compact_event_stable_id("))).toContain(squash(`
+        MAX_TIMELINE_IDENTITY_TEXT_BYTES.saturating_sub(32)
+    } else {
+        MAX_TIMELINE_IDENTITY_TEXT_BYTES
+    };
+    if stable_id.len() <= limit {
+        return false;
+    }
+    *stable_id = compact_timeline_text(stable_id, limit).0;
+    true
+    `));
   });
 
-  it("compacts a machine and a component, as optional text at the same limit", () => {
-    const text = squash(itemText(timelineSource, "fn compact_timeline_origin("));
-    expect(text).toContain("changed|=compact_optional_timeline_text(component);");
-    expect(text).toContain("changed|=compact_optional_timeline_text(machine);");
-    expect(text).toContain("forvaluein[machine,bundle,activity_id,related_activity_id,session_id,device_id,user_id,process_start_time,record_id_text,]");
-    expect(squash(itemText(timelineSource, "fn compact_optional_timeline_text("))).toContain(
-      "compact_timeline_text(current,MAX_TIMELINE_IDENTITY_TEXT_BYTES)",
-    );
+  it("checks which log and event fields fold ASCII, including shortened flags", () => {
+    expect(squash(itemText(timelineSource, "fn compact_timeline_origin("))).toContain(squash(`
+            for value in [file, source] {
+                changed |= compact_timeline_identity(value);
+            }
+            changed |= component.as_mut().is_some_and(compact_timeline_identity);
+            changed |= machine.as_mut().is_some_and(compact_correlation_identity);
+            changed |= bundle.as_mut().is_some_and(compact_timeline_identity);
+    `));
+    expect(squash(itemText(timelineSource, "fn compact_timeline_origin("))).toContain(squash(`
+            changed |= compact_event_stable_id(stable_id);
+            let fold_source =
+                cmtraceopen_parser::unified_timeline::source_uses_windows_case(source);
+            if compact_identity_field(source, fold_source) {
+                *hidden_windows_case = fold_source
+                    && !cmtraceopen_parser::unified_timeline::source_uses_windows_case(source);
+                changed = true;
+            }
+            for value in [channel, provider] {
+                changed |= compact_correlation_identity(value);
+            }
+            for (value, shortened) in [
+                (machine, &mut compacted_identities.machine),
+                (activity_id, &mut compacted_identities.activity_id),
+                (
+                    related_activity_id,
+                    &mut compacted_identities.related_activity_id,
+                ),
+                (session_id, &mut compacted_identities.session_id),
+                (device_id, &mut compacted_identities.device_id),
+                (user_id, &mut compacted_identities.user_id),
+            ] {
+                let Some(value) = value else {
+                    continue;
+                };
+                if value.len() > MAX_TIMELINE_IDENTITY_TEXT_BYTES {
+                    *shortened =
+                        value.trim().trim_end_matches('.').len() > MAX_TIMELINE_IDENTITY_TEXT_BYTES;
+                    changed |= compact_correlation_identity(value);
+                }
+            }
+            for value in [bundle, process_start_time, record_id_text] {
+                changed |= value.as_mut().is_some_and(compact_timeline_identity);
+            }
+            if identity_conflicts.len() > MAX_TIMELINE_IDENTITY_CONFLICTS {
+                identity_conflicts.truncate(MAX_TIMELINE_IDENTITY_CONFLICTS);
+                changed = true;
+            }
+            for conflict in identity_conflicts {
+                changed |= compact_timeline_identity(conflict);
+            }
+    `));
   });
 
   it("normalizes a machine and a component (trim, then the placeholder words) before the origin is built", () => {
@@ -183,11 +269,27 @@ describe("timeline.rs: identity text compaction", () => {
   });
 
   it("compacts an event origin after origin_of has normalized it, not before", () => {
-    const text = squash(itemText(timelineSource, "pub(crate) fn push_event_record("));
-    expect(text.indexOf(squash("let mut origin = origin_of(record, 0);"))).toBeGreaterThanOrEqual(0);
-    expect(text.indexOf(squash("let mut origin = origin_of(record, 0);"))).toBeLessThan(
-      text.indexOf(squash("compact_timeline_origin(&mut origin)")),
-    );
+    expect(squash(itemText(timelineSource, "pub(crate) fn push_event_record("))).toBe(squash(`
+    pub(crate) fn push_event_record(&mut self, record: &EvtxRecord) {
+        self.push_analysis_record(record, false);
+    }
+    `));
+    expect(squash(itemText(timelineSource, "pub(crate) fn push_analysis_record("))).toContain(squash(`
+    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) {
+        let mut origin = origin_of(record, 0);
+        if projected && !is_transport_projected(&origin) {
+            if let TimelineOrigin::Event {
+                observation_digest,
+                identity_conflicts,
+                ..
+            } = &mut origin
+            {
+                *observation_digest = None;
+                identity_conflicts.insert(0, TRANSPORT_PROJECTED_EVENT.to_owned());
+            }
+        }
+        let origin_was_compacted = compact_timeline_origin(&mut origin);
+    `));
   });
 });
 
@@ -208,26 +310,28 @@ describe("analysis_session.rs: diagnosis display compaction and the malformed-id
         format!("{digest:08x}")
     }`),
     );
-    expect(squash(itemText(analysisSessionSource, "fn compact_display_text("))).toBe(
-      squash(`fn compact_display_text(value: &mut String, stats: &mut DiagnosisDisplayProjectionStats) {
-        if value.len() <= MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES {
-            return;
+    expect(squash(itemText(analysisSessionSource, "fn compact_display_text("))).toBe(squash(`
+fn compact_display_text(value: &mut String, stats: &mut DiagnosisDisplayProjectionStats) {
+    if value.len() <= MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES {
+        if value.as_str()
+            == cmtraceopen_parser::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER
+        {
+            stats.compacted_text_fields += 1;
         }
-        let suffix = format!(
-            "...[{} bytes; digest={}]",
-            value.len(),
-            display_text_digest(value)
-        );
-        let mut end = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES.saturating_sub(suffix.len());
-        end = end.min(value.len());
-        while end > 0 && !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        value.truncate(end);
-        value.push_str(&suffix);
-        stats.compacted_text_fields += 1;
-    }`),
+        return;
+    }
+    let suffix = format!(
+        "...[{} bytes; digest={}]",
+        value.len(),
+        display_text_digest(value)
     );
+    let max_prefix = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES.saturating_sub(suffix.len());
+    let end = diagnosis_display_text_prefix(value, max_prefix).len();
+    value.truncate(end);
+    value.push_str(&suffix);
+    stats.compacted_text_fields += 1;
+}
+    `));
   });
 
   it("compacts the source, provider, machine and channel of event evidence", () => {
@@ -270,16 +374,30 @@ describe("analysis_session.rs: diagnosis display compaction and the malformed-id
 
   it("applies the rewrite to event records only, before the timeline origin is built", () => {
     const text = squash(itemText(analysisSessionSource, "fn append_inputs("));
-    const branch = text.indexOf(squash("if matches!(record.origin_kind, EvtxOriginKind::Event) {"));
-    expect(branch).toBeGreaterThanOrEqual(0);
-    const malformed = text.indexOf(
-      squash("if let DiagnosisRecordIdentity::Malformed { detail } = &identity {"),
-      branch,
-    );
-    expect(malformed).toBeGreaterThan(branch);
-    const rewrite = text.indexOf(squash("sanitize_malformed_timeline_record(&mut record);"), malformed);
-    expect(rewrite).toBeGreaterThan(malformed);
-    expect(text.indexOf(squash(".push_event_record(&record);"), rewrite)).toBeGreaterThan(rewrite);
+    expect(text).toContain(squash(`
+        let identities = records
+            .iter()
+            .map(|input| diagnosis_record_identity(&input.record))
+            .collect::<Vec<_>>();
+    `));
+    expect(text).toContain(squash(`
+            if matches!(record.origin_kind, EvtxOriginKind::Event) {
+                if let DiagnosisRecordIdentity::Malformed { detail } = &identity {
+                    *self.identity_gap_counts.entry(detail.clone()).or_default() += 1;
+                    sanitize_malformed_timeline_record(&mut record);
+                    // Sanitization discarded evidence needed to prove two rows are copies.
+                    self.builder
+                        .as_mut()
+                        .expect("active builder checked above")
+                        .push_analysis_record(&record, true);
+                    continue;
+                }
+            }
+            self.builder
+                .as_mut()
+                .expect("active builder checked above")
+                .push_analysis_record(&record, original_serialized_bytes.is_some());
+    `));
   });
 });
 

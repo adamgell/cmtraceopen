@@ -41,6 +41,7 @@ describe("classifyCoverageGaps", () => {
   it("sees a global limit by its source: the input limit, the reducer's truncation, and the session's own losses", () => {
     for (const source of [
       "timeline-correlation-projection",
+      "timeline-record-id-collision",
       "correlation",
       "timeline-transport-projection",
       "event-record-identity",
@@ -54,6 +55,7 @@ describe("classifyCoverageGaps", () => {
       "correlation",
       "event-record-identity",
       "timeline-correlation-projection",
+      "timeline-record-id-collision",
       "timeline-transport-projection",
     ]);
   });

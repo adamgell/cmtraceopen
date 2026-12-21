@@ -2,7 +2,7 @@ use std::fs;
 use std::io::BufReader;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use cmtraceopen_parser::timestamp::EvidenceTimestamp;
 use regex::Regex;
 
 use crate::error::AppError;
@@ -77,18 +77,20 @@ fn parse_line(line: &str) -> Option<JamfConnectEvent> {
 }
 
 /// Accepts `2026-04-29T09:12:03+0000`, `...+00:00` and `...Z`.
-///
-/// chrono's `%z` does not accept the RFC 3339 `Z` designator, so a Zulu
-/// timestamp silently failed to parse and the whole line was dropped — the
-/// previous code documented `Z` as supported but discarded it. Normalize `Z` to
-/// an explicit numeric offset before parsing.
-fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
-    let normalized = match raw.strip_suffix(['Z', 'z']) {
-        Some(head) => format!("{head}+0000"),
-        None => raw.to_string(),
-    };
-    // `%#z` accepts both `+0000` and `+00:00`.
-    DateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%#z")
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+fn parse_timestamp(raw: &str) -> Option<EvidenceTimestamp> {
+    let (_, time) = raw.split_once('T')?;
+    let clock = time.split(['+', '-', 'Z']).next()?;
+    EvidenceTimestamp::new(
+        raw.parse().ok()?,
+        cmtraceopen_parser::timestamp::clock_has_leap_second(clock),
+    )
+}
+
+#[test]
+fn keeps_leap_marker_from_the_log_clock() {
+    let timestamp = parse_line("2016-12-31T23:59:60+0000 [INFO] [Login] example")
+        .unwrap()
+        .timestamp;
+    assert!(timestamp.is_leap_second());
+    assert!(timestamp.to_string().ends_with(":60Z"));
 }

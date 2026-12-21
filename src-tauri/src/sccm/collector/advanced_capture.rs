@@ -469,7 +469,7 @@ pub fn capture_advanced_authorized(
 ) -> Result<SccmCaptureResult, SccmCollectorError> {
     let environment = authorization.environment.clone();
     prepare_bundle_root(bundle_root)?;
-    let collected_at_utc = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let collected_at_utc = format!("{:.0}", jiff::Timestamp::now());
     let host_handle = format!(
         "cmtraceopen.host.sha256.v1:{}",
         sha256_bytes(

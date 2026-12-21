@@ -718,6 +718,19 @@ describe("Copy as text", () => {
     expect(text).toContain("Correlation details are paged and bounded");
   });
 
+  it.each<[Partial<DataOptions>, string]>([
+    [{ gaps: classifyCoverageGaps([{ source: "correlation", reason: "limit" }], 1) }, "The engine limited correlation"],
+    [{ gaps: classifyCoverageGaps([], 40) }, "More coverage gaps may exist"],
+    [{ scan: { state: "incomplete", stoppedBy: "budget" } }, "Reading the timeline stopped at its memory limit"],
+  ])("keeps the displayed warning in copied evidence (%s)", async (input, warning) => {
+    vi.mocked(writeText).mockResolvedValue(undefined);
+    show(pairData(input));
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(warning);
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(writeText).mock.calls[0]?.[0]).toContain(warning);
+  });
+
   it("reports a failed copy visibly", async () => {
     vi.mocked(writeText).mockRejectedValue(new Error("clipboard denied"));
     show(pairData());
@@ -762,6 +775,31 @@ describe("the evidence index (P8)", () => {
 });
 
 describe("selecting an entry's record from the plot", () => {
+  it("names both marker offsets when the local hour repeats", () => {
+    const start = Date.UTC(2026, 10, 1, 5, 30);
+    const end = start + 3_600_000;
+    const offset = vi.spyOn(Date.prototype, "getTimezoneOffset").mockImplementation(function (this: Date) {
+      return this.getTime() < end ? 240 : 300;
+    });
+    const hour = vi.spyOn(Date.prototype, "getHours").mockReturnValue(1);
+    const minute = vi.spyOn(Date.prototype, "getMinutes").mockReturnValue(30);
+    try {
+      useEvtxStore.setState({ timeZoneMode: "local" });
+      show(pairData({ items: [eventItem(1, start), eventItem(2, end)] }));
+      for (const [id, zone] of [[1, "UTC-04:00"], [2, "UTC-05:00"]] as const) {
+        const marker = document.querySelector(`[data-marker="${rid(id)}"]`);
+        if (!marker) throw new Error("Missing clock-change marker");
+        const clock = `01:30:00.000 (${zone})`;
+        expect.soft(marker.getAttribute("aria-label")).toContain(clock);
+        expect.soft(marker.getAttribute("title")).toContain(clock);
+      }
+    } finally {
+      minute.mockRestore();
+      hour.mockRestore();
+      offset.mockRestore();
+    }
+  });
+
   it("selects the one loaded record the marker names, and opens Details", () => {
     seedStore([recordFor(1), recordFor(2)]);
     useEvtxLayoutStore.setState({ railTab: "insights" });
@@ -769,6 +807,17 @@ describe("selecting an entry's record from the plot", () => {
     fireEvent.click(document.querySelector(`[data-marker="${rid(2)}"]`)!);
     expect(useEvtxStore.getState().selectedRecordId).toBe(2);
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+  });
+
+  it("does not open replacement records through a stale marker while updating", () => {
+    seedStore([{ ...recordFor(2), id: 77, message: "replacement export", timestampEpoch: T0 + 90_000 }]);
+    useEvtxLayoutStore.setState({ railTab: "insights" });
+    show(pairData({ builtFor: "old:1", updating: true }));
+    const marker = document.querySelector(`[data-marker="${rid(2)}"]`);
+    if (!marker) throw new Error("Missing retained marker");
+    fireEvent.click(marker);
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
   });
 
   it("selects nothing and says why when no loaded record matches, or several do", () => {
@@ -806,7 +855,7 @@ describe("the live regions (spec 10)", () => {
   const TWO = ["correlation-announcer", "correlation-action-status"];
   const running = {
     state: "running" as const,
-    progress: { scannedItems: 500, totalItems: 2_000, retainedItems: 10 },
+    progress: { checkedIds: 500, totalIds: 2_000, retainedItems: 10 },
     stoppedBy: null,
     error: null,
   };
@@ -838,7 +887,7 @@ describe("the live regions (spec 10)", () => {
   it("does not make the progress line a live region, nor put it inside one", () => {
     show(pairData({ stage: "scanning", nextScan: running, updating: true }));
     const line = screen.getByTestId("correlation-updating");
-    expect(line).toHaveTextContent("Reading 500 of 2,000 timeline items...");
+    expect(line).toHaveTextContent("Looking up 500 of 2,000 timeline origins...");
     expect(line.getAttribute("role")).toBeNull();
     expect(line.getAttribute("aria-live")).toBeNull();
     expect(line.closest('[role="status"], [role="alert"], [role="log"], [aria-live]')).toBeNull();
@@ -846,11 +895,11 @@ describe("the live regions (spec 10)", () => {
 
   it("announces at most once inside 5 s however many pages the scan reads", () => {
     vi.useFakeTimers();
-    const data = (scannedItems: number) =>
+    const data = (checkedIds: number) =>
       pairData({
         stage: "scanning",
         updating: true,
-        nextScan: { ...running, progress: { scannedItems, totalItems: 100_000, retainedItems: 10 } },
+        nextScan: { ...running, progress: { checkedIds, totalIds: 101_000, retainedItems: 10 } },
       });
     const view = show(data(1_000));
     const live = '[role="status"], [role="alert"], [role="log"], [aria-live]';
@@ -870,7 +919,7 @@ describe("the live regions (spec 10)", () => {
         }).length;
     }
     observer.disconnect();
-    expect(screen.getByTestId("correlation-updating")).toHaveTextContent("Reading 101,000 of 100,000");
+    expect(screen.getByTestId("correlation-updating")).toHaveTextContent("Looking up 101,000 of 101,000");
     expect(announcements).toBeLessThanOrEqual(1);
   });
 
@@ -890,9 +939,9 @@ describe("the live regions (spec 10)", () => {
 
 describe("a model that is being rebuilt (acceptance 18)", () => {
   it("shows the previous model as updating and never pairs it with a newer session's numbers", () => {
-    show(pairData({ builtFor: "old:1", updating: true, scope: { visibleCount: 2, loadedCount: 2, textLogCount: 0 }, nextScan: { state: "running", progress: { scannedItems: 500, totalItems: 2000, retainedItems: 10 }, stoppedBy: null, error: null } }));
+    show(pairData({ builtFor: "old:1", updating: true, scope: { visibleCount: 2, loadedCount: 2, textLogCount: 0 }, nextScan: { state: "running", progress: { checkedIds: 500, totalIds: 2000, retainedItems: 10 }, stoppedBy: null, error: null } }));
     expect(screen.getByTestId("correlation-updating")).toHaveTextContent("Updating correlation...");
-    expect(screen.getByTestId("correlation-updating")).toHaveTextContent("Reading 500 of 2,000 timeline items...");
+    expect(screen.getByTestId("correlation-updating")).toHaveTextContent("Looking up 500 of 2,000 timeline origins...");
     expect(screen.getByTestId("correlation-view")).toHaveAttribute("aria-busy", "true");
     expect(rows()).toHaveLength(1);
   });

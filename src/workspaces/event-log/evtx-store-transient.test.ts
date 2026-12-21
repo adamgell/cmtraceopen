@@ -73,15 +73,17 @@ let loaded: EvtxRecord[];
 
 beforeEach(() => {
   invoke.mockReset();
-  // Every request stays pending: these tests look at what was asked and at the state right after.
+  // Load requests stay pending. Tail and clear commands complete.
   invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
-    if (name === "evtx_start_tail") {
+    if (name === "evtx_start_tail" || name === "evtx_stop_tail") {
+      const active = name === "evtx_start_tail";
       return {
         requestId: args.requestId,
         channel: args.channel,
         mode: "subscription",
-        active: true,
-        nextSequence: 0,
+        active,
+        // The live-tail merge delivers sequence zero once on each channel.
+        nextSequence: active ? 0 : 1,
         coverageGaps: [],
       };
     }
@@ -322,8 +324,15 @@ describe("a live-tail merge", () => {
     });
     expect(visible).toEqual(scoped);
     expect(visible.map((entry) => entry.eventRecordId)).toEqual([100, 200, 300]);
+    await useEvtxStore.getState().stopLiveTail();
+    expect(useEvtxStore.getState().tailRequestId).toBeNull();
   });
 });
+
+async function clearApplication() {
+  const result = await useEvtxStore.getState().clearChannel("Application", true);
+  expect(result).toMatchObject({ status: "cleared" });
+}
 
 describe("a scope's counts are of references", () => {
   // loaded: Application has [0] [1] [2], System has [3] [4].
@@ -341,7 +350,7 @@ describe("a scope's counts are of references", () => {
       .setRecordScope(refScope([[loaded[3]], [loaded[0], loaded[1]]], { ambiguous: 1 }));
     expect(held()?.counts).toMatchObject({ notLoaded: 0, ambiguous: 1 });
 
-    await useEvtxStore.getState().clearChannel("Application", true);
+    await clearApplication();
 
     expect([...(held()?.records ?? [])]).toEqual([loaded[3]]);
     expect(held()?.counts).toMatchObject({ notLoaded: 1, ambiguous: 0 });
@@ -361,7 +370,7 @@ describe("a scope's counts are of references", () => {
     useEvtxStore
       .getState()
       .setRecordScope(refScope([[loaded[0]], [loaded[1], loaded[2], loaded[3]]], { ambiguous: 1 }));
-    await useEvtxStore.getState().clearChannel("Application", true);
+    await clearApplication();
     expect(held()?.references).toEqual([[], [loaded[3]]]);
     expect(held()?.counts).toMatchObject({ notLoaded: 1, ambiguous: 0 });
   });
@@ -374,7 +383,7 @@ describe("a scope's counts are of references", () => {
       .setRecordScope(refScope([[loaded[0]], [loaded[1], loaded[3], loaded[4]]], { ambiguous: 1 }));
     expect(held()?.counts).toMatchObject({ notLoaded: 0, ambiguous: 1 });
 
-    await useEvtxStore.getState().clearChannel("Application", true);
+    await clearApplication();
 
     expect(held()?.references).toEqual([[], [loaded[3], loaded[4]]]);
     expect([...(held()?.records ?? [])]).toEqual([loaded[3], loaded[4]]);
@@ -386,7 +395,7 @@ describe("a scope's counts are of references", () => {
       .getState()
       .setRecordScope(refScope([[loaded[0]], [], [loaded[3]]], { notLoaded: 1 }));
     expect(held()?.counts.notLoaded).toBe(1);
-    await useEvtxStore.getState().clearChannel("Application", true);
+    await clearApplication();
     expect(held()?.counts.notLoaded).toBe(2);
     expect([...(held()?.records ?? [])]).toEqual([loaded[3]]);
   });
@@ -395,9 +404,9 @@ describe("a scope's counts are of references", () => {
     useEvtxStore
       .getState()
       .setRecordScope(refScope([[loaded[3]], [loaded[0], loaded[1]]], { ambiguous: 1 }));
-    await useEvtxStore.getState().clearChannel("Application", true);
+    await clearApplication();
     const once = held()?.counts;
-    await useEvtxStore.getState().clearChannel("Application", true);
+    await clearApplication();
     expect(held()?.counts).toEqual(once);
   });
 
@@ -405,7 +414,7 @@ describe("a scope's counts are of references", () => {
     useEvtxStore.getState().setRecordScope(
       refScope([[loaded[3]], [loaded[0]]], { noUsableIdentity: 2, bounded: true }),
     );
-    await useEvtxStore.getState().clearChannel("Application", true);
+    await clearApplication();
     expect(held()?.counts).toEqual({ notLoaded: 1, noUsableIdentity: 2, ambiguous: 0, bounded: true });
   });
 
@@ -434,7 +443,7 @@ describe("a scope's counts are of references", () => {
 
   it("falls back to one reference per record for a scope that has none", async () => {
     useEvtxStore.getState().setRecordScope(scopeOf([loaded[0], loaded[1], loaded[3]]));
-    await useEvtxStore.getState().clearChannel("Application", true);
+    await clearApplication();
     expect(held()?.counts.notLoaded).toBe(2);
   });
 });
@@ -442,7 +451,7 @@ describe("a scope's counts are of references", () => {
 describe("clearing a channel", () => {
   it("drops that channel's events from the scope and counts them as not loaded", async () => {
     useEvtxStore.getState().setRecordScope(scopeOf([loaded[0], loaded[1], loaded[3]]));
-    await useEvtxStore.getState().clearChannel("Application", true);
+    await clearApplication();
     const held = useEvtxStore.getState().recordScope;
     expect([...(held?.records ?? [])]).toEqual([loaded[3]]);
     expect(held?.counts.notLoaded).toBe(2);
@@ -450,14 +459,14 @@ describe("clearing a channel", () => {
 
   it("clears the scope when none of its events is left", async () => {
     useEvtxStore.getState().setRecordScope(scopeOf([loaded[0], loaded[1]]));
-    await useEvtxStore.getState().clearChannel("Application", true);
+    await clearApplication();
     expect(useEvtxStore.getState().recordScope).toBeNull();
   });
 
   it("leaves a scope in another channel as it was", async () => {
     useEvtxStore.getState().setRecordScope(scopeOf([loaded[3], loaded[4]]));
     const before = useEvtxStore.getState().recordScope;
-    await useEvtxStore.getState().clearChannel("Application", true);
+    await clearApplication();
     expect(useEvtxStore.getState().recordScope).toBe(before);
   });
 });
