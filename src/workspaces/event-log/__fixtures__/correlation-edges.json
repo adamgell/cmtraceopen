@@ -3,7 +3,7 @@
     "api": "cmtraceopen_parser::unified_timeline::correlate_observations",
     "generator": "crates/cmtraceopen-parser/tests/correlation_chain_fixtures.rs",
     "note": "Edges are the real backend output, serialized exactly as the frontend decodes TimelineCorrelationEdge. Do not edit by hand.",
-    "parserCommit": "fea58a98",
+    "parserCommit": "190588af",
     "regenerate": "CMTRACE_CORRELATION_FIXTURES_OUTPUT=$PWD/src/workspaces/event-log/__fixtures__/correlation-edges.json CMTRACE_CORRELATION_FIXTURES_COMMIT=$(git rev-parse --short HEAD) cargo test --locked -p cmtraceopen-parser --test correlation_chain_fixtures -- --ignored --nocapture"
   },
   "scenarios": {
@@ -1842,10 +1842,16 @@
       "description": "Pair {1,2} (ActivityId x) where BOTH endpoints also carry UserId S-1-5-18, shared with 300 other records.",
       "edges": [
         {
-          "candidateIds": [],
-          "confidence": "high",
+          "candidateIds": [
+            "source4:Live|machine10:DESKTOP-01|channel6:System|record2"
+          ],
+          "confidence": "unknown",
           "coverage": {
-            "state": "covered"
+            "gap": {
+              "reason": "exact UserId identity group exceeds the 256-member correlation limit",
+              "source": "source4:Live|machine10:DESKTOP-01|channel6:System|record1"
+            },
+            "state": "gap"
           },
           "evidence": [
             {
@@ -1865,7 +1871,7 @@
             "kind": "activityId",
             "value": "x"
           },
-          "strength": "exact",
+          "strength": "ambiguous",
           "toId": "source4:Live|machine10:DESKTOP-01|channel6:System|record2"
         }
       ]
@@ -3187,10 +3193,16 @@
       "description": "Pair {1,2} (ActivityId x); record 1 also shares UserId S-1-5-18 with 300 other records (over the 256-member limit).",
       "edges": [
         {
-          "candidateIds": [],
-          "confidence": "high",
+          "candidateIds": [
+            "source4:Live|machine10:DESKTOP-01|channel6:System|record2"
+          ],
+          "confidence": "unknown",
           "coverage": {
-            "state": "covered"
+            "gap": {
+              "reason": "exact UserId identity group exceeds the 256-member correlation limit",
+              "source": "source4:Live|machine10:DESKTOP-01|channel6:System|record1"
+            },
+            "state": "gap"
           },
           "evidence": [
             {
@@ -3210,7 +3222,7 @@
             "kind": "activityId",
             "value": "x"
           },
-          "strength": "exact",
+          "strength": "ambiguous",
           "toId": "source4:Live|machine10:DESKTOP-01|channel6:System|record2"
         }
       ]

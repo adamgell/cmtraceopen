@@ -20,6 +20,7 @@ pub mod models;
 pub mod parser;
 pub mod provider;
 pub mod sccm;
+pub mod timestamp;
 pub mod unified_timeline;
 pub mod wim;
 pub(crate) mod wire;

@@ -1,7 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useFilterStore } from "../stores/filter-store";
-import { useLogStore } from "../stores/log-store";
+import { clearAllTabSnapshots, setCachedTabSnapshot, useLogStore } from "../stores/log-store";
 import { useUiStore } from "../stores/ui-store";
 import type { LogEntry } from "../types/log";
 import { useDsregcmdStore } from "../workspaces/dsregcmd/dsregcmd-store";
@@ -53,6 +53,22 @@ describe("useAppActions", () => {
       openTabs: [],
       collectionProgress: null,
     });
+  });
+
+  it("enables Find for comparison rows when the live log is empty", () => {
+    const source = { filePath: "/test.log", label: "test.log" };
+    setCachedTabSnapshot(source.filePath, {
+      entries: [makeEntry(1)], formatDetected: null, parserSelection: null,
+      totalLines: 1, byteOffset: 0, selectedSourceFilePath: source.filePath,
+      sourceOpenMode: "single-file", activeColumns: ["message"],
+    });
+    try {
+      useLogStore.getState().createDiff(source, source);
+      const { result } = renderHook(() => useAppActions());
+      expect(result.current.commandState.canFind).toBe(true);
+    } finally {
+      clearAllTabSnapshots();
+    }
   });
 
   it("derives log capabilities, visibility, labels, and guarded actions", () => {

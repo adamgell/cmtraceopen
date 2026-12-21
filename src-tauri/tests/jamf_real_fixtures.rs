@@ -96,16 +96,16 @@ fn policy_log_timestamps_are_plausible_and_ordered() {
 
     // The year is inferred from file mtime and Dec→Jan wraps are repaired, so
     // the whole capture must land in a sane window rather than 1970 or +1y.
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     for e in &result.events {
         assert!(
-            e.timestamp <= now + chrono::Duration::days(1),
+            e.timestamp <= (now + jiff::SignedDuration::from_hours(24)).into(),
             "future timestamp {} in {}",
             e.timestamp,
             e.raw_line
         );
         assert!(
-            e.timestamp > now - chrono::Duration::days(730),
+            e.timestamp > (now - jiff::SignedDuration::from_hours(730 * 24)).into(),
             "implausibly old timestamp {} in {}",
             e.timestamp,
             e.raw_line
