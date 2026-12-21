@@ -20,6 +20,7 @@ import {
   TIMELINE_LIMIT,
   displayReference,
   referenceDigest,
+  sourceReference,
   timelineReference,
 } from "./evtx-engine-compaction-test-fixtures";
 import {
@@ -112,7 +113,15 @@ describe("the reference format and the engine's vectors", () => {
 });
 
 describe("timelineTextMatches: an origin text the engine compacted", () => {
-  const changed = vectors.timelineText.filter((c) => c.changed);
+  const changed = vectors.timelineText.filter((c) => c.changed).map((c) => ({
+    ...c, compacted: sourceReference(c.input),
+  }));
+
+  it("keeps an absolute Unix path case sensitive even with a backslash", () => {
+    const raw = "/" + "A".repeat(300) + "\\X";
+    expect(timelineTextMatches(sourceReference(raw), raw)).toBe(true);
+    expect(timelineTextMatches(sourceReference(raw), raw.slice(0, -1) + "x")).toBe(false);
+  });
 
   it.each(changed.map((c) => [c.name, c] as const))("names the record value for %s", (_name, c) => {
     expect(timelineTextMatches(c.compacted, c.input)).toBe(true);
@@ -146,28 +155,25 @@ describe("timelineTextMatches: an origin text the engine compacted", () => {
     },
   );
 
-  it("rejects a suffix whose length is not the record's, whatever else agrees", () => {
-    const c = vectors.timelineText.find((entry) => entry.name === "ascii-300-backslashes") as TextCase;
-    const forged = c.compacted.replace("[300 bytes;", "[301 bytes;");
-    expect(forged).not.toBe(c.compacted);
-    expect(timelineTextMatches(forged, c.input)).toBe(false);
+  it.each(vectors.timelineText.filter((c) => c.changed))("rejects the message format for $name", (c) => {
+    expect(timelineTextMatches(c.compacted, c.input)).toBe(false);
   });
 
   it("rejects a suffix whose digest is not the record's, whatever else agrees", () => {
-    const c = vectors.timelineText.find((entry) => entry.name === "ascii-300-backslashes") as TextCase;
-    const digest = /digest=([0-9a-f]{16})\]$/.exec(c.compacted)?.[1] as string;
+    const c = changed.find((entry) => entry.name === "ascii-300-backslashes") as TextCase;
+    const digest = /truncated:([0-9a-f]{16})\]$/.exec(c.compacted)?.[1] as string;
     const flipped = `${digest.slice(0, 15)}${digest.endsWith("0") ? "1" : "0"}`;
     expect(timelineTextMatches(c.compacted.replace(digest, flipped), c.input)).toBe(false);
   });
 
   it("rejects a prefix that is not the record's", () => {
-    const c = vectors.timelineText.find((entry) => entry.name === "ascii-300-backslashes") as TextCase;
+    const c = changed.find((entry) => entry.name === "ascii-300-backslashes") as TextCase;
     expect(timelineTextMatches(`Z${c.compacted.slice(1)}`, c.input)).toBe(false);
   });
 
   it("rejects a prefix cut at the wrong place, one character short or one long", () => {
-    const c = vectors.timelineText.find((entry) => entry.name === "ascii-300-backslashes") as TextCase;
-    const suffixAt = c.compacted.lastIndexOf("...[");
+    const c = changed.find((entry) => entry.name === "ascii-300-backslashes") as TextCase;
+    const suffixAt = c.compacted.lastIndexOf("…[");
     const prefix = c.compacted.slice(0, suffixAt);
     const suffix = c.compacted.slice(suffixAt);
     expect(timelineTextMatches(`${prefix.slice(0, -1)}${suffix}`, c.input)).toBe(false);
@@ -219,12 +225,16 @@ describe("timelineTextMatches: an origin text the engine compacted", () => {
       while (new TextEncoder().encode(value).length < target) {
         value += alphabet[next() % alphabet.length] as string;
       }
-      const compacted = timelineReference(value);
+      const compacted = sourceReference(value);
       expect(timelineTextMatches(compacted, value), `round ${round}`).toBe(true);
       if (compacted !== value) {
         compactedCount += 1;
         expect(timelineTextMatches(compacted, `${value}a`), `round ${round} longer`).toBe(false);
-        expect(timelineTextMatches(compacted, value.slice(0, -1)), `round ${round} shorter`).toBe(false);
+        // A shorter Windows label may only have lost trailing whitespace.
+        const shorter = value.slice(0, -1);
+        expect(timelineTextMatches(compacted, shorter), `round ${round} shorter`).toBe(
+          sourceReference(shorter) === compacted,
+        );
       }
     }
     expect(compactedCount).toBeGreaterThan(80);
@@ -247,7 +257,7 @@ describe("timelineTextMatches reads no redaction token as a wildcard, evidenceTe
   it("keeps the same token-shaped text exact under the engine's compaction and the transport's bound", () => {
     const long = `D:\\Cases\\[case:0f1e2d3c4b5a6978]\\${"x".repeat(300)}.evtx`;
     const sibling = long.replace("0f1e2d3c4b5a6978", "8a7b6c5d4e3f2a1b");
-    const compacted = timelineReference(long);
+    const compacted = sourceReference(long);
     expect(timelineTextMatches(compacted, long)).toBe(true);
     expect(timelineTextMatches(compacted, sibling)).toBe(false);
     // Same digest and length, another token in the prefix: only a token wildcard would accept it.
@@ -286,17 +296,17 @@ describe("provenanceAgrees: machine and component are normalized, then compared"
 
   it("takes a machine that is over the limit once trimmed, compacted from the TRIMMED text", () => {
     const c = byName("all-long-padded");
-    expect(c.origin.machine).toMatch(/\.\.\.\[300 bytes; digest=[0-9a-f]{16}\]$/);
+    expect(c.origin.machine).toMatch(/…\[truncated:[0-9a-f]{16}\]$/);
     expect(provenanceAgrees(c.origin.machine, c.computer)).toBe(true);
   });
 
   it("takes a component the same way", () => {
     const padded = byName("log-component-padded");
-    expect(padded.origin.component).toMatch(/\.\.\.\[300 bytes; digest=[0-9a-f]{16}\]$/);
-    expect(provenanceAgrees(padded.origin.component ?? null, padded.provider)).toBe(true);
+    expect(padded.origin.component).toMatch(/…\[truncated:[0-9a-f]{16}\]$/);
+    expect(provenanceAgrees(padded.origin.component ?? null, padded.provider, "component")).toBe(true);
     const fits = byName("log-component-fits");
     expect(fits.origin.component).toBe(fits.provider.trim());
-    expect(provenanceAgrees(fits.origin.component ?? null, fits.provider)).toBe(true);
+    expect(provenanceAgrees(fits.origin.component ?? null, fits.provider, "component")).toBe(true);
   });
 
   it("finds no machine in a placeholder word, padded or not", () => {
@@ -319,7 +329,7 @@ describe("provenanceAgrees: machine and component are normalized, then compared"
 
   it("takes a record the transport projected, whose machine reached the engine already bounded", () => {
     const long = `HOST-${"M".repeat(400)}`;
-    const projected = boundUtf8WithDigest(long, 256);
+    const projected = boundUtf8WithDigest(long, 256, true);
     expect(provenanceAgrees(projected, long)).toBe(true);
     expect(provenanceAgrees(projected, `${long}x`)).toBe(false);
   });

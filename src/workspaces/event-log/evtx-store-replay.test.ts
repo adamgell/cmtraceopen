@@ -915,14 +915,14 @@ describe("an explicit Load's replay also reads the channels that hold partial re
     await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
     await settle();
 
-    // The re-read failed, so nothing from it removes Security's old gaps afterwards: the clear that
-    // ran before the re-read is the only thing that can. A stale "stopped" line or detail beside the
-    // new failure would describe a read that no longer exists.
+    // Only the latest failure should remain in both the banner and the structured details.
     expect(gapsText()).toContain("Security: not read");
     expect(gapsText()).not.toContain("operator stopped the load");
     expect(
       useEvtxStore.getState().coverageDetails.filter((detail) => detail.source === "Security"),
-    ).toEqual([]);
+    ).toEqual([
+      { source: "Security", kind: "record", reason: "not read (the service refused the read)" },
+    ]);
   });
 });
 

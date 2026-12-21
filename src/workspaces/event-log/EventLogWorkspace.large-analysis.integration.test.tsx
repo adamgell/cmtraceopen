@@ -59,6 +59,7 @@ const EMPTY_TIMELINE_PAGE = {
   unplacedPreview: [],
   edgesPreview: [],
   coverageGapsPreview: [],
+  coverageGapSources: { sources: [], totalSources: 0 },
 };
 
 const NEUTRAL_DIAGNOSIS = {

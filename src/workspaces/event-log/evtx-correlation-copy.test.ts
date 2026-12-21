@@ -2,7 +2,7 @@
  * The words the Correlation view says, and the copied text. The two things this file protects most
  * are that a narrowed or partial view says so, and that nothing here reads as cause.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import {
   buildCorrelationChains,
@@ -160,6 +160,8 @@ function copyInput(chain: CorrelationChain, items: TimelineItem[], overrides: Pa
     timeZoneMode: "utc",
     scope: null,
     edgeInput: COMPLETE,
+    gaps: classifyCoverageGaps([], 0),
+    scan: { state: "complete", stoppedBy: null, error: null },
     unplaced: PROVEN,
     ...overrides,
   };
@@ -177,6 +179,11 @@ describe("STRENGTH_LABELS", () => {
 });
 
 describe("scopeDisclosure with a scope that is not known (P5)", () => {
+  it("keeps an unread event count distinct from a filtered count of zero", () => {
+    const scope = { loadedCount: 2, textLogCount: 1 };
+    expect(scopeDisclosure({ ...scope, visibleCount: null })).toEqual(scopeDisclosure(null));
+    expect(scopeDisclosure({ ...scope, visibleCount: 0 })?.strengthNote).toContain("0 events visible");
+  });
   it("says so, and never reads it as nothing narrowed", () => {
     const disclosure = scopeDisclosure(null);
     expect(disclosure).toEqual({ strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: null });
@@ -186,14 +193,8 @@ describe("scopeDisclosure with a scope that is not known (P5)", () => {
   });
 
   it("goes into the copied text, so a paste cannot read as more certain than the view", () => {
-    const text = chainCopyText({
-      chain: chainFor("exactPair", [eventItem(1, T0, "info", "a", 101), eventItem(2, T0 + 1_000, "info", "b", 102)]),
-      itemsById: mapOf([eventItem(1, T0, "info", "a", 101), eventItem(2, T0 + 1_000, "info", "b", 102)]),
-      timeZoneMode: "utc",
-      scope: scopeDisclosure(null),
-      edgeInput: COMPLETE,
-      unplaced: PROVEN,
-    });
+    const items = [eventItem(1, T0, "info", "a", 101), eventItem(2, T0 + 1_000, "info", "b", 102)];
+    const text = chainCopyText(copyInput(chainFor("exactPair", items), items, { scope: scopeDisclosure(null) }));
     expect(text).toContain(SCOPE_NOT_KNOWN_NOTICE);
   });
 });
@@ -454,6 +455,35 @@ describe("chainCopyText", () => {
     eventItem(1, T0, "info", "Auto MDM Enroll: started", 72),
     eventItem(2, T0 + 6_000, "error", "Auto MDM Enroll: Failed\nstatus 0x80192ee7", 76),
   ];
+
+  it("distinguishes the repeated local hour in correlation labels and copy while preserving UTC", () => {
+    const start = Date.UTC(2026, 10, 1, 5, 30);
+    const end = Date.UTC(2026, 10, 1, 6, 30);
+    const pair = [eventItem(1, start), eventItem(2, end)];
+    const chain = chainFor("exactPair", pair);
+    const offset = vi.spyOn(Date.prototype, "getTimezoneOffset").mockImplementation(function (this: Date) {
+      return this.getTime() < Date.UTC(2026, 10, 1, 6) ? 240 : 300;
+    });
+    const hour = vi.spyOn(Date.prototype, "getHours").mockReturnValue(1);
+    const minute = vi.spyOn(Date.prototype, "getMinutes").mockReturnValue(30);
+    const day = vi.spyOn(Date.prototype, "getDate").mockReturnValue(1);
+    const month = vi.spyOn(Date.prototype, "getMonth").mockReturnValue(10);
+    try {
+      expect.soft(spanText(start, end, "local")).toBe("01:30:00 (UTC-04:00)\u201301:30:00 (UTC-05:00)");
+      const local = chainCopyText(copyInput(chain, pair, { timeZoneMode: "local" }));
+      expect.soft(local).toContain("Span: 2026-11-01 01:30:00.000 (UTC-04:00) to 2026-11-01 01:30:00.000 (UTC-05:00)");
+      expect.soft(local).not.toContain("\nTime zone: UTC-04:00\n");
+      expect.soft(spanText(start, end, "utc")).toBe("05:30:00\u201306:30:00");
+      const utc = chainCopyText(copyInput(chain, pair));
+      expect.soft(utc).toContain("\nTime zone: UTC\nSpan: 2026-11-01 05:30:00.000 to 2026-11-01 06:30:00.000\n");
+    } finally {
+      month.mockRestore();
+      day.mockRestore();
+      minute.mockRestore();
+      hour.mockRestore();
+      offset.mockRestore();
+    }
+  });
 
   it("copies the title, keys, span, counts, sequence with offsets, and the evidence rows", () => {
     const chain = chainFor("exactPair", items);
@@ -739,14 +769,12 @@ describe("no string claims an entry is unplaced without proof", () => {
     const lane = describeLanes([logLine.origin, ...read.map((item) => item.origin)])[0];
     return [
       unresolvedNotice(chain, evidence) ?? "",
-      chainCopyText({
-        chain,
-        itemsById,
-        timeZoneMode: "utc",
+      chainCopyText(copyInput(chain, [...itemsById.values()], {
         scope: narrowed,
         edgeInput: incomplete,
         unplaced: evidence,
-      }),
+        scan: { state: evidence.scanComplete ? "complete" : "incomplete", error: null, stoppedBy: null },
+      })),
       ...whyRows(chain, itemsById, evidence).map((row) => row.entry),
       ...whyRows(chain, itemsById).map((row) => row.entry),
       chainTitle(chain),
@@ -847,14 +875,7 @@ describe("no string claims an entry is unplaced without proof", () => {
     expect(unresolvedNotice(chain, proof)).toBe(
       "1 of 2 entries carry no timestamp, so they are not placed on the plot.",
     );
-    const text = chainCopyText({
-      chain,
-      itemsById: mapOf([items[0]!]),
-      timeZoneMode: "utc",
-      scope: null,
-      edgeInput: COMPLETE,
-      unplaced: proof,
-    });
+    const text = chainCopyText(copyInput(chain, [items[0]!], { unplaced: proof }));
     expect(text).toContain("Entries: 2 (1 placed, 1 not placed)");
     expect(text).toContain("Entries without a timeline position:");
     expect(text).toContain("Entry without a timeline position: activityId = x");

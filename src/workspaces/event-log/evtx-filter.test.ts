@@ -143,6 +143,16 @@ describe("quick filter modes", () => {
 });
 
 describe("quick filter semantics", () => {
+  it("excludes an unparsed Windows timestamp from quick filters and keeps the log stamp searchable", () => {
+    const event = record({ originKind: "event", timestamp: "raw-timestamp-only", timestampEpoch: null });
+    const log = record({
+      id: 2, eventRecordId: 3, originKind: "log",
+      timestamp: "Jul 29 09:15:32", timestampEpoch: null,
+    });
+    expect(visible(quick({ query: log.timestamp }), [event, log])).toEqual([log]);
+    expect(visible(quick({ query: event.timestamp }), [event, log])).toEqual([]);
+  });
+
   it("honours case sensitivity", () => {
     expect(visible(quick({ query: "boot" }))).toHaveLength(1);
     expect(visible(quick({ query: "boot", caseSensitive: true }))).toHaveLength(0);
@@ -278,6 +288,9 @@ describe("time-window boundaries", () => {
     expect(isWithinTimeWindow(now - 60 * 60 * 1000, "1h", now)).toBe(true);
     expect(isWithinTimeWindow(now - 60 * 60 * 1000 - 1, "1h", now)).toBe(false);
     expect(isWithinTimeWindow(now - 1, "all", now)).toBe(true);
+    expect(isWithinTimeWindow(null, "all", now)).toBe(true);
+    expect(isWithinTimeWindow(null, "1h", now)).toBe(false);
+    expect(isWithinTimeWindow(0, "1h", now)).toBe(true);
   });
   it("applies the before-load window in the production visible predicate", () => {
     const now = Date.parse("2026-08-18T12:00:00.000Z");
@@ -646,6 +659,43 @@ describe("the fieldQuery quick-filter mode", () => {
     expect(fieldQuick("LEVEL:ERROR", caseOn)).toEqual(["aad", "mdm"]);
   });
 
+  it("matches installer independently of the host locale in search and quick filters", () => {
+    const installer = record({ provider: "MsiInstaller" });
+    const lower = String.prototype.toLocaleLowerCase;
+    const locale = vi.spyOn(String.prototype, "toLocaleLowerCase").mockImplementation(
+      function (this: string, locales?: Intl.LocalesArgument) {
+        return lower.call(this, locales ?? "tr");
+      },
+    );
+    try {
+      for (const query of ["provider:installer", "installer"]) {
+        expect.soft(selectVisibleRecords({
+          ...NO_TRANSIENT,
+          records: [installer],
+          selectedChannels: new Set([installer.channel]),
+          filterLevels: new Set(EVTX_LEVELS),
+          filterEventIds: "",
+          filterSearch: query,
+        }), query).toEqual([installer]);
+        expect.soft(matchesQuickFilter(installer, quick({ mode: "fieldQuery", query })), query).toBe(true);
+      }
+      const caseOn = (query: string) => quick({ mode: "fieldQuery", query, caseSensitive: true });
+      expect.soft(matchesQuickFilter(installer, caseOn("provider:installer"))).toBe(true);
+      expect.soft(matchesQuickFilter(installer, caseOn("installer"))).toBe(false);
+    } finally {
+      locale.mockRestore();
+    }
+  });
+
+  it.each([
+    ["ς", "σ"],
+    ["İ", "i"],
+    ["é", "e"],
+  ])("matches provider %s like the row's case-insensitive mark for %s", (provider, needle) => {
+    const filter = quick({ mode: "fieldQuery", query: `provider:${needle}` });
+    expect(matchesQuickFilter(record({ provider }), filter)).toBe(new RegExp(needle, "i").test(provider));
+  });
+
   it("still applies Case to the free text of a query that also has field terms", () => {
     const caseOn = { caseSensitive: true };
     expect(fieldQuick("provider:aad token", caseOn)).toEqual([]);
@@ -699,13 +749,14 @@ describe("the fieldQuery quick-filter mode", () => {
     ).toBe(false);
   });
 
-  it("compiles free text with the Case setting and every field value in lower case", () => {
+  it("compiles literal patterns with Case applied only to free text", () => {
     const compiled = compileFieldQuery("Token provider:AAD data.Error:CAA2", true);
     expect(compiled.ok && compiled.query.clauses).toMatchObject([
-      [{ kind: "text", needle: "Token" }],
-      [{ kind: "textField", field: "provider", needle: "aad" }],
-      [{ kind: "data", name: "error", needle: "caa2" }],
+      [{ kind: "text", pattern: /Token/ }],
+      [{ kind: "textField", field: "provider", pattern: /AAD/i }],
+      [{ kind: "data", name: "error", pattern: /CAA2/i }],
     ]);
+    expect(fieldQuick("provider:A.D")).toEqual([]);
   });
 });
 
@@ -810,7 +861,7 @@ describe("source: matches the grid record's source label", () => {
 });
 
 describe("transient criteria in selectVisibleRecords", () => {
-  const at = (id: number, timestampEpoch: number, overrides: Partial<EvtxRecord> = {}) =>
+  const at = (id: number, timestampEpoch: number | null, overrides: Partial<EvtxRecord> = {}) =>
     record({ id, eventRecordId: id, timestampEpoch, ...overrides });
   const base = (records: EvtxRecord[]) => ({
     records,
@@ -839,16 +890,16 @@ describe("transient criteria in selectVisibleRecords", () => {
       expect(ids(right)).toEqual([3, 4]);
     });
 
-    it("places no record without a usable timestamp, even in a range that holds zero", () => {
-      const untimed = [at(1, 0), at(2, Number.NaN), at(3, -5), at(4, 150)];
-      expect(ids(selectVisibleRecords({ ...base(untimed), timeRange: { startMs: -10, endMs: 1000 } }))).toEqual([4]);
-      expect([0, Number.NaN, -5, Infinity].map((t) => hasUsableTimestamp(at(1, t)))).toEqual([
-        false,
-        false,
-        false,
-        false,
-      ]);
-      expect(hasUsableTimestamp(at(1, 1))).toBe(true);
+    it("places finite timestamps on either side of epoch zero and excludes missing clocks", () => {
+      const rows = [at(1, 0), at(2, Number.NaN), at(3, -5), at(4, 150), at(5, null)];
+      const input = { ...base(rows), timeRange: { startMs: -10, endMs: 1000 } };
+      expect(ids(selectVisibleRecords(input))).toEqual([1, 3, 4]);
+      expect(countHiddenForWantOfTimestamp(input)).toBe(2);
+      expect(isWithinTimeRange(at(1, 0), { startMs: 0, endMs: 1 })).toBe(true);
+      expect(isWithinTimeRange(at(1, 0), { startMs: -1, endMs: 0 })).toBe(false);
+      for (const timestamp of [null, Number.NaN, Infinity, -Infinity]) {
+        expect(hasUsableTimestamp(at(1, timestamp))).toBe(false);
+      }
     });
 
     it("changes nothing when it is null", () => {
@@ -934,10 +985,10 @@ describe("transient criteria in selectVisibleRecords", () => {
   describe("countHiddenForWantOfTimestamp", () => {
     const records = [
       at(1, 150),
-      at(2, 0, { message: "no clock" }),
+      at(2, null, { message: "no clock" }),
       at(3, Number.NaN, { message: "no clock either" }),
-      at(4, 0, { channel: "Elsewhere" }),
-      at(5, 0, { level: "Verbose" }),
+      at(4, null, { channel: "Elsewhere" }),
+      at(5, null, { level: "Verbose" }),
     ];
     const input = {
       ...base(records),
@@ -965,10 +1016,10 @@ describe("transient criteria in selectVisibleRecords", () => {
       const mapped = (property: string, text: string) => [{ property, text, complete: true }];
       const mixed = [
         at(1, 150, { message: "disk failure", mapped: mapped("Path", "C:\\data") }),
-        at(2, 0, { message: "disk failure", mapped: mapped("Path", "D:\\data") }),
+        at(2, null, { message: "disk failure", mapped: mapped("Path", "D:\\data") }),
         at(3, Number.NaN, { message: "network down", channel: "System" }),
         at(4, -1, { message: "disk failure", level: "Warning" }),
-        at(5, 0, { message: "quiet", mapped: mapped("Other", "disk") }),
+        at(5, null, { message: "quiet", mapped: mapped("Other", "disk") }),
         at(6, 175, { message: "disk failure", channel: "System" }),
         at(7, 0, { message: "disk failure", channel: "Elsewhere" }),
         at(8, Infinity, { message: "disk failure", eventId: 7036 }),
@@ -1007,7 +1058,7 @@ describe("transient criteria in selectVisibleRecords", () => {
           }
         }
         const timed = Array.from({ length: 500 }, (_, i) => at(100 + i, 150));
-        const untimed = [at(1, 0), at(2, Number.NaN), at(3, -1)];
+        const untimed = [at(1, null), at(2, Number.NaN), at(3, Infinity)];
         const channels = new CountingChannels(["Application", "System"]);
         const count = countHiddenForWantOfTimestamp({
           ...base([...timed, ...untimed]),

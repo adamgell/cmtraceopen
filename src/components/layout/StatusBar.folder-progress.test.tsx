@@ -28,14 +28,12 @@ vi.mock("../../workspaces/event-log/evtx-store", () => ({
     sourceMode: string;
     isLoading: boolean;
     loadedChannels: Set<string>;
-    loadElapsedMs: number;
   }) => unknown) =>
     selector({
       records: [],
       sourceMode: "idle",
       isLoading: false,
       loadedChannels: new Set(),
-      loadElapsedMs: 0,
     }),
 }));
 
