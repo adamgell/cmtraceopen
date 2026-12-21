@@ -1,11 +1,11 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "8ef60e9f87587b4ace7a224a5f21c9c94f707cad",
+    "engineCommit": "537c3d5add168461cc6d07874432c9c9254e52e4",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
-    "inputSha256": "aea7537734b15c0ea68581fec208db4baad2b63173f5749b8850ec88a10f4aa4",
-    "engineSourceSha256": "79c82bfc9181493ddd9dc98a90efe9b7be8a05afcf72f4e69484be0f016b5085"
+    "inputSha256": "73c4c50d51e7f0c4694205089bebef60b3dd21c415300cf4af65d91ede9961f6",
+    "engineSourceSha256": "3d00105edd8d688db4945b56d02261104ea55622f4295f8c81105fbfdddcff67"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
@@ -873,6 +873,7 @@
       }
     }
   ],
+  "timelineWindows": [],
   "diagnosis": {
     "findings": [
       {
