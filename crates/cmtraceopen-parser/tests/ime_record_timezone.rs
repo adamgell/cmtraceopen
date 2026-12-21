@@ -385,6 +385,14 @@ fn appworkload_overlap_ignores_rendered_line_numbers() {
             let (_, attrs) = failure.split_once("]LOG]!>").unwrap();
             let err = format!("<![LOG[Download failed for app id: a1b2c3d4-e5f6-7890-abcd-ef1234567890 with error code = 0x87D30067]LOG]!>{attrs}")
             .replace("7-31-2026","11-01-2026").replace("10:01:00.000+000","01:30:00.000");
+            let precise = [".0001234", ".0009876"]
+                .map(|fraction| err.replace(".000", fraction))
+                .join("\n");
+            let distinct = ime_observations(&precise, "AppWorkload.log");
+            assert_eq!(distinct.len(), 2);
+            assert!(distinct.iter().all(|event| event.status_is_failed()));
+            assert_eq!(build_timeline(distinct).len(), 2);
+
             let mut events = ime_observations(&err, "AppWorkload.log");
             events.extend(ime_observations(&format!("\n{err}"), "AppWorkload-1.log"));
             assert_eq!(events.len(), 2);

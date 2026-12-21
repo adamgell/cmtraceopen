@@ -261,7 +261,12 @@ pub fn parse_ime_entries(content: &str, file_path: &str) -> (Vec<LogEntry>, u32)
             message: entry.line.message,
             component: entry.line.component,
             timestamp: entry.timestamp_millis,
-            timestamp_display: entry.line.timestamp,
+            timestamp_display: entry.line.timestamp.map(|mut text| {
+                if let (LogFormat::Ccm, Some(dot)) = (&entry.format, text.find('.')) {
+                    text.truncate(dot + 4);
+                }
+                text
+            }),
             severity: entry.severity,
             thread: entry.line.thread,
             thread_display: entry.thread_display,
@@ -565,15 +570,20 @@ fn parse_timestamp_fields(date: Option<&str>, time: Option<&str>) -> ImeClock {
     let Some((month, day, year)) = date.and_then(parse_date) else {
         return ImeClock::default();
     };
-    let Some((hour, minute, second, millis, offset)) = time.and_then(parse_time) else {
+    let Some((hour, minute, second, fraction, offset)) = time.and_then(parse_time) else {
         return ImeClock::default();
     };
+    let Some(millis) = truncate_fraction_to_millis(fraction) else {
+        return ImeClock::default();
+    };
+    // Rotated-record identity uses the source clock, including sub-millisecond digits.
+    let remainder = fraction.get(3..).unwrap_or_default();
     let wall = crate::parser::civil_date(year, month, day)
         .and_then(|date| crate::parser::civil_time(date, hour, minute, second, millis));
     ImeClock {
         wall,
         display: Some(format!(
-            "{month:02}-{day:02}-{year:04} {hour:02}:{minute:02}:{second:02}.{millis:03}"
+            "{month:02}-{day:02}-{year:04} {hour:02}:{minute:02}:{second:02}.{millis:03}{remainder}"
         )),
         offset,
     }
@@ -605,7 +615,7 @@ fn parse_date(date: &str) -> Option<(u32, u32, i32)> {
     ))
 }
 
-fn parse_time(time: &str) -> Option<(u32, u32, u32, u32, Option<i32>)> {
+fn parse_time(time: &str) -> Option<(u32, u32, u32, &str, Option<i32>)> {
     let timezone_start = find_timezone_start(time);
     let (time_value, timezone_value) = match timezone_start {
         Some(index) => (&time[..index], Some(&time[index..])),
@@ -618,17 +628,11 @@ fn parse_time(time: &str) -> Option<(u32, u32, u32, u32, Option<i32>)> {
         .map_or((second_and_fraction, ""), |(seconds, fraction)| {
             (seconds, fraction)
         });
-    let millis = if fraction.is_empty() {
-        0
-    } else {
-        truncate_fraction_to_millis(fraction)?
-    };
-
     Some((
         parse_ascii_u32(hour)?,
         parse_ascii_u32(minute)?,
         parse_ascii_u32(second)?,
-        millis,
+        fraction,
         match timezone_value {
             Some(value) => Some(parse_timezone_offset(value)?),
             None => None,
