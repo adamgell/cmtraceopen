@@ -440,20 +440,34 @@ fn rotation_header_states_failure(message: &str) -> bool {
     static FAILURE: OnceLock<Regex> = OnceLock::new();
     let failure = FAILURE.get_or_init(|| {
         Regex::new(concat!(
-            r"(?i)(?:(?:^|\binventory\s+)rotation|\blogs?\s+(?:rotation|rollover))\s+failed\b",
+            r"(?i)^(?:(?:device\s+)?inventory\s+)?(?:rotation|logs?\s+(?:rotation|rollover))",
+            r"\s+failed(?:$|\s|[.,:;!?](?:\s|$))",
             r"|(?:^|[.:;!?]\s+)failed to (?:rotate|roll)\b(?:",
             r#"(?:\s+(?:"[^"]+\.log_?"|(?:(?:[a-z]:[\\/]|\\\\)"#,
             // An unquoted path can contain spaces, but punctuation followed by whitespace
             // ends the target. A later diagnostic sentence may name a different log.
             r#"(?:[^"<>:|?*\s]|[^"<>:|?*.,;!\s][ \t]+)+"#,
-            r"|\S+)\.log_?",
-            r"|(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?(?:\s+over)?))?",
+            r#"|[^\s"]+)\.log_?"#,
+            r"|(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?(?:\s+over)?)",
+            r"(?:\s+(?:(?:due\s+to|because)\s+\S.*|\(0x[0-9a-f]{8}\)))?)?",
             r"\s*(?:$|[.,:;!?](?:\s|$))",
             r"|\s+(?:rotation|before archive)\b)",
         ))
         .expect("Device Inventory rotation failure regex must compile")
     });
-    failure.is_match(strip_rotation_error_label(message.trim_start()))
+    let message = strip_rotation_error_label(message.trim_start());
+    let mut header = std::borrow::Cow::Borrowed(message);
+    let mut quoted = false;
+    // A quoted filename can contain an apparent new sentence. Mask only its
+    // clause separators so an explicit quoted .log target still matches.
+    for (index, mark) in message.match_indices(['"', '.', ':', ';', '!', '?']) {
+        if mark == "\"" {
+            quoted = !quoted;
+        } else if quoted && message[index + 1..].starts_with(char::is_whitespace) {
+            header.to_mut().replace_range(index..index + 1, " ");
+        }
+    }
+    failure.is_match(&header)
 }
 
 fn strip_rotation_error_label(message: &str) -> &str {
@@ -475,7 +489,7 @@ fn is_dotnet_method_frame(line: &str) -> bool {
     static FRAME: OnceLock<Regex> = OnceLock::new();
     FRAME
         .get_or_init(|| {
-            Regex::new(r"^[ \t]+at[ \t]+(?:\w+\.)+\w+\([^)]*\)")
+            Regex::new(r"^[ \t]+at[ \t]+(?:\w+\.)+(?:\w+|\.c?ctor)\([^)]*\)")
                 .expect("Device Inventory .NET method frame regex must compile")
         })
         .is_match(line)
@@ -531,16 +545,22 @@ fn has_rotation_failure_signature(content: &str) -> bool {
         if let Some(captures) = rotation_re().captures(line) {
             let message = &captures["message"];
             let states_failure = rotation_header_states_failure(message);
-            // Keep comma-separated causes together. A filename dot is not a sentence boundary.
+            // Keep comma-separated causes and quoted filenames in the same clause.
             let message = message.trim_end();
-            let last_clause = message
-                .rmatch_indices(['.', ';', '!', '?'])
-                .map(|(index, mark)| &message[index + mark.len()..])
-                .find(|suffix| suffix.starts_with([' ', '\t']))
-                .unwrap_or(message)
-                .trim_start();
-            let operation = strip_rotation_error_label(last_clause);
-            relevant_header = (states_failure || context.is_match(operation))
+            let mut last_clause = message;
+            let mut quoted = false;
+            for (index, mark) in message.match_indices(['"', '.', ';', '!', '?']) {
+                if mark == "\"" {
+                    quoted = !quoted;
+                } else if !quoted {
+                    let suffix = &message[index + mark.len()..];
+                    if suffix.starts_with([' ', '\t']) {
+                        last_clause = suffix;
+                    }
+                }
+            }
+            let operation = strip_rotation_error_label(last_clause.trim_start());
+            relevant_header = (states_failure || (!quoted && context.is_match(operation)))
                 && crate::timestamp::parse_rfc3339_zoned(&captures["timestamp"]).is_ok();
             if relevant_header && states_failure {
                 return true;
