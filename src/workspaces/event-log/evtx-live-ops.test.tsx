@@ -3465,7 +3465,12 @@ describe("event-log live operations", () => {
       if (name !== "evtx_query_channels") return defaultInvoke(name, args);
       const [queried] = args.channels as string[];
       complete({ payload: { channel: queried, requestId: args.requestId, sequenceCount: 0, totalRecords: 0 } });
-      return { records: [], channels: [], coverageGaps: queried === channel ? [denied] : [] };
+      return {
+        records: [],
+        channels: [{ name: queried, eventCount: 0, sourceType: "live" }],
+        totalRecords: 0,
+        coverageGaps: queried === channel ? [denied] : [],
+      };
     });
 
     for (const queried of [channel, "System"]) {

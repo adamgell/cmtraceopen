@@ -151,7 +151,7 @@ describe("lane ranking", () => {
   it("ranks on events that can be placed, so a key with only untimed events has no lane", () => {
     const scene = build([
       ...many("charted", 2),
-      ...Array.from({ length: 50 }, () => rec({ provider: "ghost", timestampEpoch: 0 })),
+      ...Array.from({ length: 50 }, () => rec({ provider: "ghost", timestampEpoch: null })),
     ]);
     expect(scene.lanes.map((lane) => lane.label)).toEqual(["charted"]);
     expect(scene.keyCount).toBe(1);
@@ -232,16 +232,18 @@ describe("the ledger of placed and untimed events", () => {
       rec({ timestampEpoch: 0 }),
       rec({ timestampEpoch: Number.NaN }),
       rec({ timestampEpoch: -10 }),
+      rec({ timestampEpoch: null }),
     ];
     const scene = build(records);
-    expect(scene.placed).toBe(7);
-    expect(scene.untimed).toBe(3);
+    expect(scene.placed).toBe(9);
+    expect(scene.untimed).toBe(2);
+    expect(scene.lanes.flatMap((lane) => [...lane.epochs])).toEqual(expect.arrayContaining([-10, 0]));
     expect(scene.placed + scene.untimed).toBe(records.length);
     expect(scene.untimed).toBe(scene.axis.untimed);
   });
 
   it("is no lanes and an unknown span when nothing has a timestamp", () => {
-    const scene = build([rec({ timestampEpoch: 0 }), rec({ timestampEpoch: 0 })]);
+    const scene = build([rec({ timestampEpoch: null }), rec({ timestampEpoch: Number.NaN })]);
     expect(scene.lanes).toEqual([]);
     expect(scene.axis.domain).toBeNull();
     expect(scene.untimed).toBe(2);
@@ -255,9 +257,10 @@ describe("the ledger of placed and untimed events", () => {
   });
 
   it("never places an untimed record on a lane or at the left edge", () => {
-    const scene = build([...many("a", 3), rec({ provider: "a", timestampEpoch: 0 })]);
+    const timed = many("a", 3);
+    const scene = build([...timed, rec({ provider: "a", timestampEpoch: null })]);
     expect(scene.lanes[0].count).toBe(3);
-    expect(scene.lanes[0].epochs.every((epoch) => epoch > 0)).toBe(true);
+    expect([...scene.lanes[0].epochs]).toEqual(timed.map((record) => record.timestampEpoch));
   });
 });
 
@@ -478,7 +481,7 @@ describe("finding a record in the scene", () => {
   });
 
   it("is null for no id, an id not charted and an untimed record", () => {
-    const scene = build([...many("a", 2), rec({ id: 77, timestampEpoch: 0 })]);
+    const scene = build([...many("a", 2), rec({ id: 77, timestampEpoch: null })]);
     expect(findRecordInScene(scene, null)).toBeNull();
     expect(findRecordInScene(scene, 999)).toBeNull();
     expect(findRecordInScene(scene, 77)).toBeNull();

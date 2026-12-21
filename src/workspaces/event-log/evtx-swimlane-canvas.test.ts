@@ -83,7 +83,7 @@ function sceneOf(lanes: DotSpec[][]): SwimlaneScene {
       foldedKeys: [],
       count: sorted.length,
       levelCounts: { Critical: 0, Error: 0, Warning: 0, Information: 0, Verbose: 0 },
-      epochs: Float64Array.from(records, (record) => record.timestampEpoch),
+      epochs: Float64Array.from(sorted, (dot, index) => dot.epoch ?? T0 + index),
       fractions: Float64Array.from(sorted, (dot) => dot.f),
       levels: Uint8Array.from(sorted, (dot) => LEVEL_SLOT[dot.level ?? "Information"]),
       records,
@@ -403,6 +403,16 @@ describe("hit-testing", () => {
   it("uses, for every level, the radius the painter draws: the hit geometry is the pixels' geometry", () => {
     expect(DRAWN).toEqual({ Critical: 5, Error: 4.5, Warning: 3.5, Information: 2.5, Verbose: 2.5 });
     for (const level of LEVELS) expect(hitRadiusOf(level), level).toBe(DRAWN[level]);
+  });
+
+  it("keeps the inclusive four-pixel boundary at fractional dot centres", () => {
+    for (const [f, side] of [[1 / 17, -1], [9 / 31, 1]] as const) {
+      const scene = sceneOf([[{ f, level: "Critical" }]]);
+      const x = px(f) + side * 9;
+      expect(Math.abs(x - px(f))).toBe(9);
+      expect(hitTest(scene, GEOMETRY, x, py(0))?.distance).toBe(4);
+      expect(hitTest(scene, GEOMETRY, x + side * 0.01, py(0))).toBeNull();
+    }
   });
 
   it("hits a dot's centre", () => {

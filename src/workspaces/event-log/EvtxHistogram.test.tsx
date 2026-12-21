@@ -283,14 +283,14 @@ describe("EvtxHistogram", () => {
   it("says counts cover loaded events only when there are coverage gaps, so an empty bar is not a zero", () => {
     seed({
       coverageGaps: ["System: newest 2000 events shown (the channel may hold more)"],
-      tailCoverageGaps: ["Security: access denied"],
+      tailCoverageGaps: [{ source: "Security", kind: "accessDenied", reason: "access denied" }],
     });
     render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
     expect(screen.getByText(describeCoverage(2))).toBeInTheDocument();
   });
 
   it("counts a gap the banner counts once even when two lists name it", () => {
-    seed({ coverageGaps: ["same gap"], tailCoverageGaps: ["same gap"] });
+    seed({ coverageGaps: ["Security: access denied"], tailCoverageGaps: [{ source: "Security", kind: "accessDenied", reason: "access denied" }] });
     render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
     expect(screen.getByText(describeCoverage(1))).toBeInTheDocument();
   });

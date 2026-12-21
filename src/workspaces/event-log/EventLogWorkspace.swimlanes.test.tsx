@@ -341,6 +341,24 @@ describe("the Timeline view in the workspace", () => {
     expect(lanesRegion()!.querySelector('[data-evtx-layer="wash"]')).toBeNull();
   });
 
+  it("refreshes the tooltip when a replacement record occupies the same dot", async () => {
+    const first = record(0, T0, "Alpha");
+    seed([first]);
+    render(<EventLogWorkspace />);
+    await showTimeline();
+    const lane = buildSwimlanes([first], "provider", "utc").lanes[0];
+    const hover = () => fireEvent.pointerMove(lanesSlider(), {
+      clientX: LEFT + lane.fractions[0] * PLOT_W, clientY: LANE / 2, buttons: 0, pointerId: 1,
+    });
+    hover();
+    expect(lanesRegion()!.querySelector("[data-evtx-tooltip]")).toHaveTextContent("Alpha 42");
+    act(() => useEvtxStore.setState({ records: [record(0, T0, "Beta")] }));
+    await flushThrottle();
+    expect(laneLabels()).toEqual(["Beta"]);
+    hover();
+    expect(lanesRegion()!.querySelector("[data-evtx-tooltip]")).toHaveTextContent("Beta 42");
+  });
+
   it("selects a clicked dot, opens Details in the rail, and leaves the range as it was", async () => {
     const records = twelve();
     seed(records);

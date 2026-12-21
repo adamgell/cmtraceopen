@@ -26,6 +26,7 @@
  * These captures are the baseline of the CURRENT Event Logs UI.
  */
 import { captureScreenshot, dismissSplash, expect, test } from "./helpers";
+import { assertNoHostPaths } from "../fixtures/host-path-guard";
 import {
   EVENT_LOG_FIXTURE_NOW_EPOCH_MS,
   buildParseResult,
@@ -562,11 +563,59 @@ test.describe("event-logs screenshots", () => {
 
     // No brush here: it would hand the analysis pump a subset the captured engine replies cannot
     // answer (see the stale-capture guard above).
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-timeline.png"),
-      animations: "disabled",
+    await captureScreenshot(page, "event-logs-timeline.png", {
+      ready: figure.locator('canvas[data-evtx-layer="marks"]'),
     });
+  });
+
+  test("event-logs timeline keeps long tooltips visible and edge marks clickable", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.getByRole("tab", { name: "Timeline" }).click();
+    const figure = page.locator('[data-evtx-region="swimlanes"]');
+    const canvas = figure.locator('canvas[data-evtx-layer="marks"]');
+    await expect(canvas).toBeVisible();
+    const scroller = figure.locator("[data-evtx-swimlane-scroller]");
+    const tip = figure.locator("[data-evtx-tooltip]");
+    const dot = await page.evaluate(async () => {
+      const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
+      const { buildSwimlanes } = await import("/src/workspaces/event-log/evtx-swimlanes.ts");
+      const scene = buildSwimlanes(useEvtxStore.getState().records, "provider", "utc");
+      for (const lane of scene.lanes) {
+        const index = lane.records.findIndex((r: { eventRecordId: number; eventId: number }) =>
+          r.eventRecordId === 89131 && r.eventId === 404);
+        if (index >= 0) return { lane: scene.lanes.indexOf(lane), fraction: lane.fractions[index] };
+      }
+      throw new Error("Missing MDM 404 fixture record 89131");
+    });
+    for (const edge of ["top", "bottom"]) {
+      await page.mouse.move(0, 0);
+      const point = await scroller.evaluate((el, { dot, edge }) => {
+        const plot = el.querySelector('[data-evtx-layer="marks"]')!.parentElement!;
+        const height = el.querySelector("[data-evtx-lane]")!.getBoundingClientRect().height;
+        const y = (dot.lane + 0.5) * height;
+        el.scrollTop = y - (edge === "top" ? height / 2 : el.clientHeight - height / 2);
+        const rect = plot.getBoundingClientRect();
+        return { x: rect.left + dot.fraction * Math.round(rect.width), y: rect.top + y, scroll: el.scrollTop };
+      }, { dot, edge });
+      await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBe(point.scroll);
+      await page.mouse.move(point.x, point.y);
+      await expect(tip).toContainText("15:43:23");
+      await expect(tip).toContainText("404 · Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin");
+      await expect(tip).toHaveCSS("pointer-events", "none");
+      await expect(tip).toBeInViewport({ ratio: 1 });
+      expect(await tip.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)).toBe(true);
+      expect(await scroller.evaluate((el) => el.scrollTop)).toBe(point.scroll);
+    }
+    // At this size Security-SPP has a dot whose painted edge reaches into the left inset.
+    const label = figure.locator("[data-evtx-lane]").filter({ hasText: "Microsoft-Windows-Security-SPP" });
+    await label.scrollIntoViewIfNeeded();
+    const row = await label.boundingBox();
+    const plot = await figure.getByRole("slider").boundingBox();
+    if (!row || !plot) throw new Error("Missing plotted Security-SPP lane");
+    await page.mouse.click(plot.x - 2, row.y + row.height / 2);
+    await expect(page.getByRole("region", { name: "Event log details" })).toContainText("Microsoft-Windows-Security-SPP");
+    await expect(page.getByText(/^Time: brushed/)).toHaveCount(0);
+    await assertNoHostPaths(page, "event-logs timeline inset");
   });
 
   test("event-logs timeline dot click", async ({ page }) => {
@@ -605,6 +654,6 @@ test.describe("event-logs screenshots", () => {
     await page.mouse.click(dot.x + along(8.8), dot.y + along(8.8));
     await expect(detail).toContainText("rebooted without cleanly shutting down");
     await expect(page.getByText(/^Time: brushed/)).toHaveCount(0);
-    await assertNoHostPaths(page);
+    await assertNoHostPaths(page, "event-logs timeline dot click");
   });
 });

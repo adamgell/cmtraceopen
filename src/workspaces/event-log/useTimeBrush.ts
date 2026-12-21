@@ -106,11 +106,12 @@ export function useTimeBrush<Plot>({
   const [hoverPosition, setHoverPosition] = useState<PointerPosition | null>(null);
   const pressRef = useRef(false);
   const captureRef = useRef<Capture | null>(null);
-  const [previous, setPrevious] = useState({ busy, resetKey });
+  const ready = !busy && axisOf(source).domain !== null;
+  const [previous, setPrevious] = useState({ ready, resetKey });
 
-  if (busy !== previous.busy || resetKey !== previous.resetKey) {
-    setPrevious({ busy, resetKey });
-    if (busy || resetKey !== previous.resetKey) {
+  if (ready !== previous.ready || resetKey !== previous.resetKey) {
+    setPrevious({ ready, resetKey });
+    if (!ready || resetKey !== previous.resetKey) {
       setKeys(null);
       setPointer(null);
       setFrozen(null);
@@ -121,7 +122,6 @@ export function useTimeBrush<Plot>({
   const view = frozen ?? source;
   const axis = axisOf(view);
   const count = axis.buckets.length;
-  const ready = !busy && axisOf(source).domain !== null;
   const appliedSpan = ready && timeRange !== null ? spanOfRange(axis, timeRange) : null;
   const appliedOnPlot = ready && timeRange !== null ? rangeOnPlot(axis, timeRange) : null;
   const key = keys === null ? null : clampBrushState(keys, count);
@@ -138,8 +138,11 @@ export function useTimeBrush<Plot>({
 
   const hasPress = pointer !== null;
   useLayoutEffect(() => {
-    if (!hasPress) releaseCapture(captureRef);
-  }, [busy, hasPress, resetKey]);
+    if (!hasPress && captureRef.current !== null) {
+      pressRef.current = false;
+      releaseCapture(captureRef);
+    }
+  }, [hasPress]);
 
   const indexAt = (event: PlotPointerEvent, clientX = event.clientX): number => {
     const { left, width } = event.currentTarget.getBoundingClientRect();
@@ -192,6 +195,9 @@ export function useTimeBrush<Plot>({
     target.focus({ preventScroll: true });
   };
 
+  const startsBrush = (event: PlotPointerEvent, startX: number) =>
+    click !== undefined && Math.abs(event.clientX - startX) >= click.dragThresholdPx;
+
   const onPointerMove = (event: PlotPointerEvent) => {
     if (!ready || (captureRef.current !== null && captureRef.current.id !== event.pointerId)) return;
     const index = indexAt(event);
@@ -205,7 +211,7 @@ export function useTimeBrush<Plot>({
       return;
     }
     if (pointer.kind === "pending") {
-      if (!click || Math.abs(event.clientX - pointer.startX) < click.dragThresholdPx) return;
+      if (!startsBrush(event, pointer.startX)) return;
       const anchor = indexAt(event, pointer.startX);
       clearHover();
       setPointer({ kind: "select", anchor, current: index });
@@ -224,16 +230,20 @@ export function useTimeBrush<Plot>({
   const onPointerUp = (event: PlotPointerEvent) => {
     if (captureRef.current === null) pressRef.current = false;
     if (captureRef.current?.id !== event.pointerId || pointer === null) return;
-    finishPointer(key?.anchor != null);
+    const releaseBrush = pointer.kind === "pending" && startsBrush(event, pointer.startX);
+    finishPointer(!releaseBrush && key?.anchor != null);
     if (!ready) return;
-    if (pointer.kind === "pending") {
+    if (pointer.kind === "pending" && !releaseBrush) {
       click?.select(event, view);
       return;
     }
     if (resizeAppliedRange) setHoverPosition(positionOnPlot(event));
     const index = indexAt(event);
     setKeys({ cursor: index, anchor: null });
-    if (pointer.kind === "select") {
+    if (pointer.kind === "pending") {
+      clearHover();
+      commit(spanOfIndices(indexAt(event, pointer.startX), index));
+    } else if (pointer.kind === "select") {
       commit(spanOfIndices(pointer.anchor, index));
     } else if (!pointer.moved && event.clientX === pointer.pressX) {
       commit(spanOfIndices(index, index));

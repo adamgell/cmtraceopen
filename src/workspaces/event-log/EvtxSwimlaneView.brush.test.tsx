@@ -204,8 +204,8 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
     expect(storeRange()).toBeNull();
     const draft = layer(name, "wash")!;
     expect(draft.dataset.evtxDraft).toBe("true");
-    expect(percent(draft.style.left)).toBeCloseTo((3 / 72) * 100, 6);
-    expect(percent(draft.style.right)).toBeCloseTo(((72 - 8) / 72) * 100, 6);
+    expect(percent(draft.style.left)).toBeCloseTo((3 / 72) * 100, 4);
+    expect(percent(draft.style.right)).toBeCloseTo(((72 - 8) / 72) * 100, 4);
     expect(edges(name).every((el) => el.style.borderLeft.includes("dashed"))).toBe(true);
 
     up(slider(), x(7));
@@ -239,7 +239,7 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
     move(slider(), x(8));
     expect(region(name).querySelectorAll('[data-evtx-layer="wash"]')).toHaveLength(1);
     expect(layer(name, "wash")!.dataset.evtxDraft).toBe("true");
-    expect(percent(layer(name, "wash")!.style.left)).toBeCloseTo((3 / 72) * 100, 6);
+    expect(percent(layer(name, "wash")!.style.left)).toBeCloseTo((3 / 72) * 100, 4);
   });
 
   it("makes the Time chip appear with the range it set", () => {
@@ -462,6 +462,7 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
 
   describe("a load", () => {
     it("keeps the plot focusable and aria-disabled while loading, and usable again afterwards", () => {
+      vi.useFakeTimers({ now: PINNED_NOW });
       const { rerender } = mount();
       act(() => {
         slider().focus();
@@ -474,9 +475,10 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
       key(slider(), "Enter");
       expect(setTimeRangeSpy).not.toHaveBeenCalled();
       rerender(stack(records));
-      act(() => {
-        vi.advanceTimersByTime(DERIVATION_THROTTLE_MS);
-      });
+      act(() => { vi.advanceTimersByTime(DERIVATION_THROTTLE_MS - 1); });
+      expect(slider()).toHaveAttribute("aria-disabled", "true");
+      expect(document.activeElement).toBe(slider());
+      act(() => { vi.advanceTimersByTime(1); });
       expect(slider()).not.toHaveAttribute("aria-disabled", "true");
       expect(document.activeElement).toBe(slider());
       expect(slider()).toHaveAttribute("aria-valuenow", "71");
@@ -704,6 +706,18 @@ describe("clicking a dot", () => {
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
   });
 
+  it.each([3, 43])("brushes on a %i px release without a qualifying move", (distance) => {
+    const { laneSlider } = mount();
+    const target = pick(0, 3);
+    down(laneSlider, target.x, target.y);
+    if (distance > 3) move(laneSlider, target.x + 2, target.y);
+    up(laneSlider, target.x + distance, target.y);
+    const first = Math.floor((target.x - LEFT) / BUCKET_PX);
+    const last = Math.floor((target.x + distance - LEFT) / BUCKET_PX);
+    expect(setTimeRangeSpy).toHaveBeenCalledExactlyOnceWith(rangeOf(first, last));
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+  });
+
   it("selects nothing when a press on a dot becomes a drag", () => {
     const { laneSlider } = mount();
     const target = pick(0, 3);
@@ -777,7 +791,7 @@ describe("clicking a dot", () => {
     const ring = region("swimlanes").querySelector<HTMLElement>('[data-evtx-layer="selected"]')!;
     expect(ring).toHaveAttribute("aria-hidden", "true");
     const scene = buildSwimlanes(records, "provider", "utc");
-    expect(percent(ring.style.left)).toBeCloseTo(scene.lanes[0].fractions[3] * 100, 6);
+    expect(percent(ring.style.left)).toBeCloseTo(scene.lanes[0].fractions[3] * 100, 4);
     expect(percent(ring.style.top)).toBe(LANE / 2);
     expect(ring.style.border).toContain("var(--colorPaletteBlueForeground2)");
     const without = records.filter((record) => record !== target.record);
@@ -876,13 +890,14 @@ describe("hovering a dot", () => {
   });
 
   it("says how many other events sit within the slop of the pointer", () => {
-    const crowded = [...records, rec(records[3].timestampEpoch + 1, "Error", records[3].provider, 5), rec(records[3].timestampEpoch + 2, "Error", records[3].provider, 6)];
+    const { timestampEpoch, provider } = records[3];
+    if (timestampEpoch === null) throw new Error("Expected a timed fixture record");
+    const near = rec(timestampEpoch + 1, "Error", provider, 5);
+    const crowded = [...records, near, rec(timestampEpoch + 2, "Error", provider, 6)];
     const { laneSlider } = mount(crowded);
-    const target = dotPoint(crowded, 0, 0);
-    // Aim at the densest dot: the first record of lane A's third dot cluster.
     const scene = buildSwimlanes(crowded, "provider", "utc");
-    const cluster = scene.lanes[0].records.findIndex((record) => record.timestampEpoch === records[3].timestampEpoch + 1);
-    void target;
+    const cluster = scene.lanes[0].records.indexOf(near);
+    expect(cluster).toBeGreaterThanOrEqual(0);
     const at = dotPoint(crowded, 0, cluster);
     move(laneSlider, at.x, at.y, 0);
     expect(tooltip()!.textContent).toMatch(/\+\d+ more within 4 px/);
@@ -920,11 +935,15 @@ describe("hovering a dot", () => {
     expect(laneSlider.className).toBe(before);
   });
 
-  it("puts a first-lane tooltip below its dot, where there is room", () => {
-    const { laneSlider } = mount();
+  it("puts a first-lane tooltip below its dot and drops it on scroll", () => {
+    const { laneSlider, container } = mount();
+    const scroller = container.querySelector<HTMLElement>("[data-evtx-swimlane-scroller]")!;
+    Object.defineProperty(scroller, "clientHeight", { value: 300, configurable: true });
     const target = point();
     move(laneSlider, target.x, target.y, 0);
-    expect(tooltip()!.style.transform).toContain("translateY(12px)");
+    expect(tooltip()!.style.top).toBe(`${target.y + 12}px`);
+    fireEvent.scroll(scroller);
+    expect(tooltip()).toBeNull();
   });
 });
 
@@ -1157,7 +1176,7 @@ describe("a reload that finishes inside the throttle window", () => {
     act(() => {
       vi.advanceTimersByTime(DERIVATION_THROTTLE_MS);
     });
-  /** A second load: other objects with the same small ids (their indexes), and the old scene still on screen. */
+  /** A second load reuses the small record ids with different objects. */
   function reloadWithinTheWindow(rerender: (ui: React.ReactElement) => void) {
     const fresh = records.map((record) => ({ ...record }));
     // The load starts (records empty, loading) and ends before the 75 ms timer fires.
@@ -1172,12 +1191,13 @@ describe("a reload that finishes inside the throttle window", () => {
     const { laneSlider, rerender } = mount();
     const old = dotPoint(records, 0, 3);
     const fresh = reloadWithinTheWindow(rerender);
-    // The old dots are still drawn and clickable, and their ids are indexes of the new set.
-    expect(laneSlider).not.toHaveAttribute("aria-disabled", "true");
+    expect(laneSlider).toHaveAttribute("aria-disabled", "true");
+    expect(sliders().histogramSlider).toHaveAttribute("aria-disabled", "true");
     down(laneSlider, old.x, old.y);
     up(laneSlider, old.x, old.y);
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
     settle();
+    expect(laneSlider).not.toHaveAttribute("aria-disabled", "true");
     const now = dotPoint(fresh, 0, 3);
     down(laneSlider, now.x, now.y);
     up(laneSlider, now.x, now.y);
@@ -1305,6 +1325,27 @@ function recordPointerCapture(target: HTMLElement) {
 }
 
 describe.each(subjects)("$name pointer capture regressions", ({ name, label }) => {
+  it("cancels a captured gesture when timestamps disappear and return without loading", () => {
+    vi.useFakeTimers({ now: PINNED_NOW });
+    const { rerender } = mount();
+    const slider = screen.getByRole("slider", { name: label });
+    const { release } = recordPointerCapture(slider);
+    const applied = rangeOf(20, 24);
+    seedRange(applied);
+    down(slider, x(20, 0));
+    move(slider, x(17, 0));
+    expect(layer(name, "wash")?.dataset.evtxDraft).toBe("true");
+    rerender(stack([{ ...records[0], timestampEpoch: null }]));
+    act(() => { vi.advanceTimersByTime(DERIVATION_THROTTLE_MS); });
+    expect(screen.queryByRole("slider", { name: label })).toBeNull();
+    expect.soft(release).toHaveBeenCalledExactlyOnceWith(1);
+    rerender(stack(records));
+    act(() => { vi.advanceTimersByTime(DERIVATION_THROTTLE_MS); });
+    up(screen.getByRole("slider", { name: label }), x(17, 0));
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
+    expect(storeRange()).toEqual(applied);
+  });
+
   it.each([
     { side: "left", clientX: LEFT - 50, expected: rangeOf(0, 5) },
     { side: "right", clientX: LEFT + PLOT_W + 80, expected: rangeOf(5, 71) },

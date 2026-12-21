@@ -1948,7 +1948,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             ? channels.length === 0
             : finalState.loadedChannels.size === 0 &&
               finalState.coverageGaps.length > 0 &&
-              !cancelled);
+              !cancelled &&
+              !finalState.coverageDetails.some((gap) => gap.unreadChannel !== undefined));
         activeLiveQueryRequestId = null;
         set({
           ...settledCriteria(filterSnapshot, !remoteQueryFailed),
@@ -2070,6 +2071,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
 
   queryChannels: async (channels, maxEvents, boundedChannels) => {
+    const retriedChannels = new Set(channels);
     const generation = get().loadGeneration + 1;
     const requestId = beginRequest("liveQuery");
     if (requestId === null) return;
@@ -2081,6 +2083,11 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     set({
       isLoading: true,
       loadError: null,
+      // Prior gaps remain evidence about the retained rows. Read status belongs to the new attempt.
+      coverageDetails: get().coverageDetails.map((gap) => {
+        const { unreadChannel, ...detail } = gap;
+        return unreadChannel !== undefined && retriedChannels.has(unreadChannel) ? detail : gap;
+      }),
       sourceManifest: null,
       archiveMembers: [],
       selectedRecordId: null,
@@ -2352,7 +2359,15 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const remoteMachine = state.remoteMachine;
     captureSelectedRecord(get().records, get().selectedRecordId);
     invalidateAllStreamedRecords(requestId);
-    // Only a committed full refresh replaces the rows and retires their coverage.
+    // A refresh of the loaded channels says nothing about an earlier refusal outside the request.
+    const refreshing = new Set(loaded);
+    const retainedUnread = current.coverageDetails.filter((gap) =>
+      current.sourceMode === "live" &&
+      gap.unreadChannel !== undefined &&
+      current.selectedChannels.has(gap.unreadChannel) &&
+      !refreshing.has(gap.unreadChannel) &&
+      matchesLiveCoverageSource(gap, liveCoverageSource(remoteMachine, gap.unreadChannel)),
+    );
     retiringTailCoverage.clear();
     set({
       records: [],
@@ -2362,8 +2377,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadGeneration: generation,
       isLoading: true,
       loadError: mode === preserveSourceOpenError ? state.loadError : null,
-      coverageGaps: [],
-      coverageDetails: [],
+      coverageGaps: mergeCoverageGaps([], retainedUnread.map(formatCoverageGap)),
+      coverageDetails: retainedUnread,
       tailCoverageGaps: current.tailCoverageGaps.filter((gap) => gap.kind === "tailStop"),
       archiveMembers: [],
     });
@@ -2489,7 +2504,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       remoteMachine !== null &&
       loadedChannels.size === 0 &&
       nextCoverageGaps.length > 0 &&
-      !cancelled;
+      !cancelled &&
+      !reportedDetails.some((gap) => gap.unreadChannel !== undefined);
     clearVisibleRequestPublication(requestId);
     activeLiveQueryRequestId = null;
     set({
@@ -3503,8 +3519,21 @@ function reconcileStreamedResult(
     // difference between a partial view and a view that claims to be whole.
     addReadLimit(`newest ${cappedAt} events shown (the channel may hold more)`);
   }
+  const channelUnread =
+    records.length === 0 &&
+    streamed.missingSequences.length === 0 &&
+    !recordShortfall &&
+    result.channels.some((entry) => entry.name === channel && entry.eventCount === 0);
+  // Accept native unread status only for the requested source and a reconciled empty result.
+  const coverageGaps = checked.coverageGaps.map((gap) => {
+    const { unreadChannel, ...detail } = gap;
+    if (unreadChannel === undefined) return gap;
+    return channelUnread && unreadChannel === channel && matchesLiveCoverageSource(gap, source)
+      ? gap
+      : detail;
+  });
   return {
-    checked,
+    checked: { ...checked, coverageGaps },
     result,
     records,
     missingSequences: streamed.missingSequences,

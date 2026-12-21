@@ -308,13 +308,13 @@ export interface DotHit {
   more: number;
 }
 
-/** First index in `fractions` (ascending) at or above `value`. */
-function lowerBoundFraction(fractions: Float64Array, value: number): number {
+// Search in painted CSS coordinates so rounding cannot discard a dot on the inclusive rim.
+function firstCandidate(fractions: Float64Array, plotWidth: number, x: number, reach: number): number {
   let low = 0;
   let high = fractions.length;
   while (low < high) {
     const middle = (low + high) >> 1;
-    if (fractions[middle] < value) low = middle + 1;
+    if (x - xOfFraction(fractions[middle], plotWidth) > reach) low = middle + 1;
     else high = middle;
   }
   return low;
@@ -361,14 +361,14 @@ export function hitTest(
   if (lane === undefined) return null;
   const cy = yOfLane(laneIndex, laneHeight);
   const reach = MAX_MARK_RADIUS_PX + slop;
-  const from = lowerBoundFraction(lane.fractions, (x - reach - PLOT_INSET_PX) / plotWidth);
-  const until = (x + reach - PLOT_INSET_PX) / plotWidth;
+  const from = firstCandidate(lane.fractions, plotWidth, x, reach);
 
   let best: DotHit | null = null;
   let within = 0;
-  for (let dot = from; dot < lane.count && lane.fractions[dot] <= until; dot += 1) {
-    const level = HISTOGRAM_STACK_ORDER[lane.levels[dot]];
+  for (let dot = from; dot < lane.count; dot += 1) {
     const cx = xOfFraction(lane.fractions[dot], plotWidth);
+    if (cx - x > reach) break;
+    const level = HISTOGRAM_STACK_ORDER[lane.levels[dot]];
     const centerDistance = Math.hypot(x - cx, y - cy);
     const distance = Math.max(0, centerDistance - hitRadiusOf(level));
     if (distance > slop) continue;

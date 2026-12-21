@@ -36,6 +36,7 @@ import { findRecordById, formatCount } from "./evtx-insights-data";
 import {
   formatEventTime,
   formatTimeRange,
+  timeRangeZoneSuffix,
   timeZoneLabel,
   type EvtxTimeZoneMode,
 } from "./evtx-time";
@@ -198,8 +199,8 @@ export function buildSwimlanes(
   const unsorted = new Array<boolean>(laneCount).fill(false);
   for (let index = 0; index < records.length; index += 1) {
     const id = keyOfRecord[index];
-    if (id < 0) continue;
     const record = records[index];
+    if (id < 0 || !hasUsableTimestamp(record)) continue;
     const lane = laneOfKey[id];
     const position = laneRecords[lane].length;
     if (position > 0 && record.timestampEpoch < epochs[lane][position - 1]) unsorted[lane] = true;
@@ -374,8 +375,8 @@ export function describeSwimlaneFigure(scene: SwimlaneScene, mode: EvtxTimeZoneM
   if (domain === null) return `Events by ${noun}, one lane per ${noun}`;
   return (
     `Events by ${noun} over ` +
-    `${formatTimeRange(domain.startMs, domain.endMs, mode, scene.axis.showYear)} ` +
-    `(${timeZoneLabel(mode, domain.startMs)}), one lane per ${noun}`
+    `${formatTimeRange(domain.startMs, domain.endMs, mode, scene.axis.showYear)}` +
+    `${timeRangeZoneSuffix(domain.startMs, domain.endMs, mode)}, one lane per ${noun}`
   );
 }
 
@@ -398,6 +399,7 @@ export function describeLaneCell(
  * dot in Other still says what it is. `more` is the number of other events within the hit slop.
  */
 export function describeDot(record: EvtxRecord, mode: EvtxTimeZoneMode, more: number): string {
+  if (!hasUsableTimestamp(record)) return "No usable timestamp";
   return (
     `${formatEventTime(record.timestampEpoch, mode)} · ${record.level} · ` +
     `${record.provider || "(no provider)"} ${record.eventId} · ${record.channel || "(no channel)"} ` +

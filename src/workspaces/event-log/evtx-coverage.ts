@@ -144,8 +144,6 @@ export function isCoverageGap(value: unknown): value is EvtxCoverageGap {
     );
   }
   const delivery = gap.kind === "tailDelivery" || gap.kind === "tailReceiptMissing";
-  const tailOnly = delivery || gap.kind === "tailStart" || gap.kind === "tailStop" ||
-    gap.kind === "tailPollingFallback";
   const generation = gap.tailWatchGeneration;
   const first = gap.tailSequence;
   const last = gap.tailLastSequence;
@@ -183,12 +181,17 @@ export function isCoverageGap(value: unknown): value is EvtxCoverageGap {
     (excluded === undefined ||
       (gap.kind === "tailDelivery" && generation !== undefined && first !== undefined &&
         last === undefined && Number.isSafeInteger(excluded) && excluded > 0)) &&
-    (gap.unreadChannel === undefined ||
-      (!tailOnly && typeof gap.unreadChannel === "string" && gap.unreadChannel.trim().length > 0)) &&
     (gap.chunkId === undefined ||
       (typeof gap.chunkId === "number" && Number.isSafeInteger(gap.chunkId) && gap.chunkId >= 0)) &&
     recordIdIsValid &&
     (gap.eventRecordIdText === undefined || recordIdText !== null) &&
+    (gap.unreadChannel === undefined ||
+      (typeof gap.unreadChannel === "string" &&
+        gap.unreadChannel.trim().length > 0 &&
+        (gap.kind === "file" || gap.kind === "record" || gap.kind === "accessDenied") &&
+        gap.chunkId === undefined &&
+        gap.eventRecordId === undefined &&
+        gap.eventRecordIdText === undefined)) &&
     providerMessageIsValid
   );
 }
@@ -399,6 +402,23 @@ export function mergeCoverageGaps(
 /** Wording for the legacy string banner summary. */
 export function summarizeCoverageGaps(gaps: readonly string[]): string {
   return gaps.length === 1 ? "1 gap in this view" : `${gaps.length} gaps in this view`;
+}
+
+/** Count distinct gaps before display limits, excluding successful polling fallbacks. */
+export function countCoverageGapMessages(
+  legacy: readonly string[],
+  tail: readonly EvtxCoverageGap[],
+  structured: readonly EvtxCoverageGap[],
+): number {
+  const messages = new Set(legacy.map((line) => line.trim()));
+  const keys = new Set<string>();
+  for (const group of [structured, tail]) {
+    for (const gap of group) {
+      messages.delete(formatCoverageGap(gap).trim());
+      if (gap.kind !== "tailPollingFallback") keys.add(coverageGapKey(gap));
+    }
+  }
+  return messages.size + keys.size;
 }
 
 /**

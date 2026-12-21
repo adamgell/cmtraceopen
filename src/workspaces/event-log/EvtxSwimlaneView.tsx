@@ -72,8 +72,8 @@ import {
 } from "./evtx-swimlanes";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
-import { DERIVATION_THROTTLE_MS, useThrottledValue } from "./evtx-throttle";
-import { formatTimeRange, timeZoneLabel } from "./evtx-time";
+import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
+import { formatTimeRange, timeRangeZoneLabel } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import { useTimeBrush } from "./useTimeBrush";
 import type { EvtxLevel, EvtxRecord } from "./types";
@@ -205,7 +205,13 @@ const useStyles = makeStyles({
     position: "absolute",
     zIndex: 10,
     pointerEvents: "none",
-    whiteSpace: "nowrap",
+    left: 0,
+    top: 0,
+    width: "max-content",
+    maxWidth: "100%",
+    boxSizing: "border-box",
+    whiteSpace: "normal",
+    overflowWrap: "anywhere",
     padding: "4px 8px",
     borderRadius: tokens.borderRadiusMedium,
     color: tokens.colorNeutralForeground1,
@@ -223,7 +229,7 @@ const useStyles = makeStyles({
     pointerEvents: "none",
     [FORCED_COLORS]: { display: "none" },
   },
-  canvas: { position: "absolute", top: 0, display: "block", pointerEvents: "none" },
+  canvas: { position: "absolute", top: 0, display: "block" },
   message: { display: "flex", alignItems: "center", justifyContent: "center" },
   axisRow: { flexShrink: 0, display: "flex", alignItems: "flex-start" },
   zone: {
@@ -384,16 +390,17 @@ function ringStyle(left: string, top: number, size: number, border: string): CSS
   };
 }
 
-/**
- * Where the tooltip sits against its dot: centred above it, tucked to the side near either end of
- * the plot so it stays inside, and below the dot in the first lane where there is no room above.
- */
-function tooltipTransform(tip: DotHit, plotWidth: number, laneHeight: number): string {
-  const fraction = plotWidth > 0 ? (tip.x - PLOT_INSET_PX) / plotWidth : 0.5;
-  const horizontal =
-    fraction < 0.15 ? "translateX(-10px)" : fraction > 0.85 ? "translateX(calc(-100% + 10px))" : "translateX(-50%)";
-  const vertical = tip.y < laneHeight ? "translateY(12px)" : "translateY(calc(-100% - 12px))";
-  return `${horizontal} ${vertical}`;
+function positionTooltip(tip: DotHit, plot: HTMLDivElement, tooltip: HTMLDivElement) {
+  const scroller = plot.closest<HTMLElement>("[data-evtx-swimlane-scroller]");
+  if (!scroller || scroller.clientHeight <= 0) return;
+  const top = scroller.scrollTop;
+  const bottom = top + scroller.clientHeight;
+  const { width, height } = tooltip.getBoundingClientRect();
+  const x = tip.x - PLOT_INSET_PX - width / 2;
+  const above = tip.y - height - 12;
+  const y = above >= top ? above : tip.y + 12;
+  tooltip.style.left = `${Math.max(0, Math.min(x, plot.clientWidth - width))}px`;
+  tooltip.style.top = `${Math.max(top, Math.min(y, bottom - height))}px`;
 }
 
 const EMPTY_FIELD_SCENE = (field: SwimlaneField): SwimlaneScene => buildSwimlanes([], field, "utc");
@@ -416,9 +423,8 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   const [field, setField] = useState<SwimlaneField>("provider");
 
   // Published at most once per 75 ms (spec section 11), so a live tail does not rebuild per batch.
-  const shown = useThrottledValue(records, DERIVATION_THROTTLE_MS);
-  // Until the throttled set catches up with an arrival, an empty `shown` is not "no events".
-  const catchingUp = shown !== records && shown.length === 0;
+  const shown = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
+  const catchingUp = records.length > 0 && shown.length === 0;
   const scene = useMemo(() => buildSwimlanes(shown, field, timeZoneMode), [shown, field, timeZoneMode]);
   const plotRef = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<DotHit | null>(null);
@@ -431,7 +437,6 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   }
 
   const busy = loading || catchingUp;
-  useLayoutEffect(() => setHover(null), [busy, field]);
   const {
     view, count, ready, cursor, focused, keyboardMode, dragging,
     timeRange, appliedOnPlot, draftRange, draftOnPlot, shownRange, plotHandlers,
@@ -499,6 +504,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [plotWidth, setPlotWidth] = useState(0);
+  useLayoutEffect(() => setHover(null), [busy, view, plotWidth, laneHeight]);
   const dpr = useDevicePixelRatio();
   const forced = useMediaMatch(FORCED_COLORS_QUERY);
   // Switching from one contrast theme to another keeps forced colors on and flips the system colours
@@ -569,7 +575,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
 
   const notes: string[] = [];
   if (!loading && !catchingUp) {
-    if (scene.untimed > 0) notes.push(describeUntimed(scene.untimed));
+    if (view.untimed > 0) notes.push(describeUntimed(view.untimed));
     if (gapCount > 0) notes.push(describeCoverage(gapCount));
     if (ready && timeRange !== null && appliedOnPlot === null) notes.push(RANGE_OUTSIDE_NOTE);
   }
@@ -585,7 +591,9 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
           : "No timestamped events to chart."
         : null;
 
-  const zone = ready && scene.axis.domain !== null ? timeZoneLabel(timeZoneMode, scene.axis.domain.startMs) : "";
+  const zone = ready && view.axis.domain !== null
+    ? timeRangeZoneLabel(view.axis.domain.startMs, view.axis.domain.endMs, timeZoneMode)
+    : "";
   const legendColors = useMemo(
     () =>
       Object.fromEntries(HISTOGRAM_STACK_ORDER.map((level) => [level, visual.levels[level].dotColor])) as Record<
@@ -640,6 +648,12 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   // cursor cell's text is shown inline in the caption line instead, which is persistent content, and
   // the slider's value text carries it for assistive technology.
   const tip = ready && !dragging ? hover : null;
+  const tooltipRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const plot = plotRef.current;
+    const tooltip = tooltipRef.current;
+    if (tip && plot && tooltip) positionTooltip(tip, plot, tooltip);
+  }, [tip, plotWidth, fontSize, timeZoneMode]);
   const cellLane = view.lanes[laneIndex] ?? null;
   const cellBucket = ready && cursor < count ? view.axis.buckets[cursor] : null;
   // Counted from the lane's dots, so it is kept while only the pointer moves.
@@ -684,7 +698,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
     <figure
       data-evtx-region="swimlanes"
       className={styles.root}
-      aria-label={describeSwimlaneFigure(ready ? scene : EMPTY_FIELD_SCENE(field), timeZoneMode)}
+      aria-label={describeSwimlaneFigure(ready ? view : EMPTY_FIELD_SCENE(field), timeZoneMode)}
       aria-busy={loading || catchingUp}
     >
       <div className={styles.header}>
@@ -735,7 +749,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
         </span>
       </div>
 
-      <div className={styles.scroller} data-evtx-swimlane-scroller>
+      <div className={styles.scroller} data-evtx-swimlane-scroller onScroll={() => setHover(null)}>
         <div className={styles.stack}>
           {ready && (
             <ul aria-label="Lanes" className={styles.labels}>
@@ -894,13 +908,9 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
                   <div
                     aria-hidden="true"
                     data-evtx-tooltip
+                    ref={tooltipRef}
                     className={styles.tooltip}
-                    style={{
-                      left: `${tip.x - PLOT_INSET_PX}px`,
-                      top: `${tip.y}px`,
-                      transform: tooltipTransform(tip, plotWidth, laneHeight),
-                      fontSize: `${Math.max(10, fontSize - 2)}px`,
-                    }}
+                    style={{ fontSize: `${Math.max(10, fontSize - 2)}px` }}
                   >
                     {describeDot(tip.record, timeZoneMode, tip.more)}
                   </div>
@@ -1027,7 +1037,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
 
       {ready && (
         <table className={styles.visuallyHidden}>
-          <caption>{describeSwimlaneFigure(scene, timeZoneMode)}</caption>
+          <caption>{describeSwimlaneFigure(view, timeZoneMode)}</caption>
           <thead>
             <tr>
               <th scope="col">{SWIMLANE_FIELD_LABELS[field]}</th>
@@ -1040,7 +1050,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
             </tr>
           </thead>
           <tbody>
-            {scene.lanes.map((lane) => (
+            {view.lanes.map((lane) => (
               <tr key={lane.id}>
                 <th scope="row">{lane.isOther ? `${lane.label}. ${describeFoldedLanes(lane, field)}` : lane.label}</th>
                 {LEGEND_ORDER.map((level) => (
@@ -1049,11 +1059,11 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
                 <td>{lane.count}</td>
               </tr>
             ))}
-            {scene.untimed > 0 && (
+            {view.untimed > 0 && (
               <tr>
                 <th scope="row">Not charted: no timestamp</th>
                 <td colSpan={LEGEND_ORDER.length} />
-                <td>{scene.untimed}</td>
+                <td>{view.untimed}</td>
               </tr>
             )}
           </tbody>

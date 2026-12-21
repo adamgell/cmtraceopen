@@ -304,10 +304,11 @@ describe("EvtxSwimlaneView", () => {
     const { container } = render(<EvtxSwimlaneView records={records} loading={false} />);
     const histogram = buildHistogram(records, "utc");
     const ticks = [...container.querySelectorAll<HTMLElement>("[data-evtx-tick]")];
-    expect(ticks.map((tick) => tick.textContent)).toEqual(buildAxisTicks(histogram, "utc").map((tick) => tick.label));
-    expect(ticks.map((tick) => parseFloat(tick.style.left))).toEqual(
-      buildAxisTicks(histogram, "utc").map((tick) => tick.fraction * 100),
-    );
+    const expected = buildAxisTicks(histogram, "utc");
+    expect(ticks.map((tick) => tick.textContent)).toEqual(expected.map((tick) => tick.label));
+    ticks.forEach((tick, index) => {
+      expect(parseFloat(tick.style.left)).toBeCloseTo(expected[index].fraction * 100, 4);
+    });
     expect(container.querySelector("[data-evtx-zone]")!.textContent).toBe(timeZoneLabel("utc", histogram.domain!.startMs));
   });
 
@@ -499,8 +500,8 @@ describe("EvtxSwimlaneView", () => {
       const { container } = render(<EvtxSwimlaneView records={records} loading={false} />);
       const wash = container.querySelector<HTMLElement>('[data-evtx-layer="wash"]')!;
       const count = histogram.buckets.length;
-      expect(parseFloat(wash.style.left)).toBeCloseTo((10 / count) * 100, 6);
-      expect(parseFloat(wash.style.right)).toBeCloseTo(((count - 20) / count) * 100, 6);
+      expect(parseFloat(wash.style.left)).toBeCloseTo((10 / count) * 100, 4);
+      expect(parseFloat(wash.style.right)).toBeCloseTo(((count - 20) / count) * 100, 4);
     });
 
     it("says when the range is outside the charted events, and draws no wash", () => {
@@ -680,13 +681,13 @@ describe("EvtxSwimlaneView", () => {
       render(<EvtxSwimlaneView records={[]} loading={false} />);
       expect(screen.getByRole("status")).toHaveTextContent("No events to chart.");
       cleanup();
-      render(<EvtxSwimlaneView records={[rec({ timestampEpoch: 0 }), rec({ timestampEpoch: 0 })]} loading={false} />);
+      render(<EvtxSwimlaneView records={[rec({ timestampEpoch: null }), rec({ timestampEpoch: null })]} loading={false} />);
       expect(screen.getByRole("status")).toHaveTextContent("No timestamped events to chart.");
       expect(screen.getByText(describeUntimed(2))).toBeInTheDocument();
     });
 
     it("says in a note and a table row how many events it could not place, and never places them", () => {
-      const records = [...sample(), rec({ timestampEpoch: 0 }), rec({ timestampEpoch: Number.NaN })];
+      const records = [...sample(), rec({ timestampEpoch: null }), rec({ timestampEpoch: Number.NaN })];
       const { container } = render(<EvtxSwimlaneView records={records} loading={false} />);
       expect(screen.getByText(describeUntimed(2))).toBeInTheDocument();
       const last = within(screen.getByRole("table")).getAllByRole("row").pop()!;
@@ -706,14 +707,14 @@ describe("EvtxSwimlaneView", () => {
     it("says counts cover loaded events only when there are coverage gaps, so an empty stretch is not a zero", () => {
       seed({
         coverageGaps: ["System: newest 2000 events shown (the channel may hold more)"],
-        tailCoverageGaps: ["Security: access denied"],
+        tailCoverageGaps: [{ source: "Security", kind: "accessDenied", reason: "access denied" }],
       });
       render(<EvtxSwimlaneView records={sample()} loading={false} />);
       expect(screen.getByText(describeCoverage(2))).toBeInTheDocument();
     });
 
     it("counts a gap named in two lists once, as the histogram does", () => {
-      seed({ coverageGaps: ["same gap"], tailCoverageGaps: ["same gap"] });
+      seed({ coverageGaps: ["Security: access denied"], tailCoverageGaps: [{ source: "Security", kind: "accessDenied", reason: "access denied" }] });
       render(<EvtxSwimlaneView records={sample()} loading={false} />);
       expect(screen.getByText(describeCoverage(1))).toBeInTheDocument();
     });

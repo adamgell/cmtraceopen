@@ -663,7 +663,7 @@ describe("countCoverageGapMessages", () => {
 
   it("counts each distinct gap once across the three sources", () => {
     expect(
-      countCoverageGapMessages(["Application: 3 records unreadable"], ["System: tail lagged"], [structured]),
+      countCoverageGapMessages(["Application: 3 records unreadable"], [{ source: "System", kind: "tailDelivery", reason: "tail lagged" }], [structured]),
     ).toBe(3);
   });
 
@@ -674,7 +674,12 @@ describe("countCoverageGapMessages", () => {
   });
 
   it("does not multiply a gap a refresh reports again", () => {
-    expect(countCoverageGapMessages(["a", "a"], ["a"], [structured, structured])).toBe(2);
+    const tail = { source: "lab-host/Security", remoteMachine: "lab-host", kind: "accessDenied" as const, unreadChannel: "Security", reason: "Windows error 5" };
+    expect(countCoverageGapMessages([formatCoverageGap(tail)], [tail, { ...tail }], [tail])).toBe(1);
+  });
+
+  it("does not count a successful polling fallback as missing channel evidence", () => {
+    expect(countCoverageGapMessages([], [{ source: "System", kind: "tailPollingFallback", reason: "using polling" }], [])).toBe(0);
   });
 
   it("is zero when nothing is missing", () => {
