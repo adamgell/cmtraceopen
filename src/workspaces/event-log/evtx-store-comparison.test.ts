@@ -1620,6 +1620,46 @@ describe("comparing loaded files with their previous period", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])(
+    "keeps the parser's Security access denial in a files comparison (Clear Application: %s)",
+    async (clearApplication) => {
+      const system = [fileRecord({ timestampEpoch: PRIOR_FROM }), fileRecord({ timestampEpoch: ANCHOR })];
+      const records = [...system];
+      const channels = [
+        { name: "System", eventCount: 2, sourceType: { file: { path: "System.evtx" } } },
+      ];
+      if (clearApplication) {
+        records.push(record("Application", { sourceLabel: "Application.evtx" }));
+        channels.push({ name: "Application", eventCount: 1, sourceType: { file: { path: "Application.evtx" } } });
+      }
+      const path = "C:/logs/Security.evtx";
+      invoke.mockResolvedValueOnce(reply(records.length, {
+        records,
+        channels,
+        coverage: [{ kind: "accessDenied", path, reason: "access denied" }],
+      }));
+      await useEvtxStore.getState().parseFiles([...channels.map((c) => c.sourceType.file.path), path]);
+      expect(useEvtxStore.getState().loadError).toBeNull();
+      useEvtxStore.setState({ timeWindow: "24h" });
+      if (clearApplication) {
+        answerClear();
+        const result = await useEvtxStore.getState().clearChannel("Application", true);
+        expect(result.status).toBe("cleared");
+        expect(useEvtxStore.getState().records).toEqual(system);
+      }
+
+      await comparePreviousPeriod(ANCHOR);
+      expect(settled()).toMatchObject({
+        status: "partial",
+        result: {
+          comparedChannels: ["System"],
+          counts: { total: 1 },
+          gaps: ["C:/logs/Security.evtx: access denied"],
+        },
+      });
+    }
+  );
+
   it("is partial, stating the span, for an export captured before the anchor", async () => {
     await resetStore({
       sourceMode: "files",
@@ -1943,8 +1983,11 @@ describe("the anchor of a live comparison", () => {
     return comparisonQueries()[0].args.filter.time;
   }
 
+  const tailNextSequences = new Map<string, number>();
+
   /** Lets a test start and stop a live tail through the real store actions. */
   function installTailBridge(): void {
+    tailNextSequences.clear();
     const base = invoke.getMockImplementation();
     invoke.mockImplementation((name: string, rawArgs: unknown) => {
       const args = rawArgs as { channel: string; requestId: string };
@@ -1954,7 +1997,9 @@ describe("the anchor of a live comparison", () => {
           channel: args.channel,
           mode: "subscription",
           active: name === "evtx_start_tail",
-          nextSequence: 0,
+          nextSequence: name === "evtx_start_tail"
+            ? 0
+            : tailNextSequences.get(`${args.requestId}\u0000${args.channel}`) ?? 0,
           coverageGaps: [],
         });
       }
@@ -1968,6 +2013,8 @@ describe("the anchor of a live comparison", () => {
     sequence = 0,
     requestId: string | null = useEvtxStore.getState().tailRequestId
   ): void {
+    const key = `${requestId}\u0000${channel}`;
+    tailNextSequences.set(key, Math.max(tailNextSequences.get(key) ?? 0, sequence + 1));
     listeners.get("evtx-tail-batch")?.({
       payload: {
         requestId,

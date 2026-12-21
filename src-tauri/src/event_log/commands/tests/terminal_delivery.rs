@@ -5,6 +5,65 @@ use super::scan_with;
 use crate::event_log::live::{append_query_status_gaps, QueryPathStatus, QueryStatusInspection};
 
 #[test]
+fn retiring_a_query_owner_preserves_sibling_registrations_and_drains_workers() {
+    use super::super::{
+        acquire_query_cancel, register_owned_query, release_query_cancel, retire_registered_queries,
+    };
+    use std::sync::atomic::Ordering;
+
+    let mut registry = std::collections::HashMap::new();
+    register_owned_query(&mut registry, "idle", "main", "events");
+    register_owned_query(&mut registry, "busy", "main", "events");
+    register_owned_query(&mut registry, "sibling", "main", "other");
+    register_owned_query(&mut registry, "separate", "second", "results");
+    let worker = acquire_query_cancel(&mut registry, "busy");
+    let _second_worker = acquire_query_cancel(&mut registry, "busy");
+    let ordinary = acquire_query_cancel(&mut registry, "ordinary");
+
+    retire_registered_queries(&mut registry, "main", Some("events"));
+    assert!(!registry.contains_key("idle"));
+    assert!(worker.flag.load(Ordering::Relaxed));
+    assert!(!release_query_cancel(&mut registry, "busy"));
+    assert!(release_query_cancel(&mut registry, "busy"));
+    assert!(!registry.contains_key("busy"));
+    assert!(!registry["sibling"].flag.load(Ordering::Relaxed));
+
+    retire_registered_queries(&mut registry, "main", None);
+    assert!(!registry.contains_key("sibling"));
+    assert!(!registry["separate"].flag.load(Ordering::Relaxed));
+    assert!(!ordinary.flag.load(Ordering::Relaxed));
+    assert!(registry.contains_key("ordinary"));
+}
+
+#[test]
+fn delayed_projected_reads_cannot_reopen_retired_queries() {
+    use super::super::{
+        acquire_query_worker, register_owned_query, release_query_cancel, retire_registered_queries,
+    };
+    use std::sync::atomic::Ordering;
+
+    let mut registry = std::collections::HashMap::new();
+    let owner = Some(("main", "events"));
+    register_owned_query(&mut registry, "idle", "main", "events");
+    register_owned_query(&mut registry, "busy", "main", "events");
+    let worker = acquire_query_worker(&mut registry, "busy", owner).unwrap();
+    retire_registered_queries(&mut registry, "main", Some("events"));
+
+    assert!(acquire_query_worker(&mut registry, "idle", owner).is_err());
+    assert!(!registry.contains_key("idle"));
+    assert!(acquire_query_worker(&mut registry, "busy", owner).is_err());
+    assert_eq!(worker.in_flight.load(Ordering::Relaxed), 1);
+    assert!(release_query_cancel(&mut registry, "busy"));
+
+    register_owned_query(&mut registry, "sibling", "main", "other");
+    assert!(acquire_query_worker(&mut registry, "sibling", owner).is_err());
+    assert_eq!(registry["sibling"].in_flight.load(Ordering::Relaxed), 0);
+    let ordinary = acquire_query_worker(&mut registry, "ordinary", None).unwrap();
+    assert!(!ordinary.flag.load(Ordering::Relaxed));
+    assert!(release_query_cancel(&mut registry, "ordinary"));
+}
+
+#[test]
 fn sibling_refusal_has_one_consistent_diagnostic_and_a_redacted_finding() {
     for path in ["HOST-A/ForwardedEvents", "host-a/ForwardedEvents"] {
         assert_sibling_refusal_is_redacted(path);

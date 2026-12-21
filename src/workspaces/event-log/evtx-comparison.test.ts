@@ -423,6 +423,25 @@ describe("countCurrentPeriod", () => {
       return row;
     };
 
+    it("ignores the moving grid window for both frozen periods and excluded tail rows", () => {
+      const prior = priorFor("24h");
+      const view = { ...visibility(), timeWindow: "24h" as const, nowEpoch: ANCHOR + DAY };
+      const previous = createAggregator(prior, view);
+      previous.add([record({ timestampEpoch: prior.fromMs })]);
+      const current = countCurrentPeriod(
+        [record({ timestampEpoch: ANCHOR - HOUR }), tailRow("System", { timestampEpoch: null, timestamp: "" })],
+        basisOf(prior, ["System"]),
+        view
+      );
+
+      expect({
+        previous: previous.finish().counts.total,
+        current: current.counts.total,
+        tailExcluded: current.tailExcluded,
+        unplaced: current.unplacedRecords,
+      }).toEqual({ previous: 1, current: 1, tailExcluded: 1, unplaced: 0 });
+    });
+
     it("counts the compared channels' tail rows that the view's criteria show, and no others", () => {
       const rows = [
         tailRow("System", { level: "Error" }),

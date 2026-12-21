@@ -51,6 +51,8 @@ pub struct OpenFile {
 #[derive(Default)]
 pub(crate) struct EventLogQueryCancel {
     pub flag: AtomicBool,
+    /// Native (window, webview) labels for a registered group. Ordinary reads have no owner.
+    pub owner: Option<(String, String)>,
     /// The caller has registered a group of reads that may still be issued.
     pub registered: AtomicBool,
     /// How many per-channel reads still hold this entry.
@@ -132,12 +134,8 @@ pub struct AppState {
     /// Backend-owned, bounded-transport GUI export sessions keyed by opaque session id.
     #[cfg(feature = "event-log")]
     pub(crate) event_log_export_sessions: Arc<Mutex<EventLogExportSessionRegistry>>,
-    /// Cancellation flags for in-flight live channel queries, keyed by request id.
-    ///
-    /// A query registers its flag before the read starts and removes it when the read settles, so
-    /// the registry holds at most one entry per in-flight request. Held behind an `Arc` like the
-    /// session registries so a command can take a cheap handle into a blocking task and still
-    /// clean its entry up afterwards.
+    /// One shared cancellation flag per request while its caller is registered or reads remain
+    /// in flight. A webview reload or window destruction retires the departing caller's groups.
     #[cfg(feature = "event-log")]
     pub(crate) event_log_query_cancels: Arc<Mutex<HashMap<String, Arc<EventLogQueryCancel>>>>,
 }

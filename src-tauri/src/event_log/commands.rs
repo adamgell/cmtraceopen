@@ -1,3 +1,6 @@
+use super::comparison_projection::ComparisonProjection;
+#[cfg(target_os = "windows")]
+use super::comparison_projection::QueryBatch;
 #[cfg(any(target_os = "windows", test))]
 use super::models::ChannelEnabledState;
 #[cfg(not(target_os = "windows"))]
@@ -7,16 +10,12 @@ use super::models::{
     EvtxParseResult, EvtxTailStatus, MAX_SAFE_EVENT_RECORD_ID,
 };
 use super::parser::{self, EventLogSourceManifest};
-use crate::state::app_state::AppState;
-#[cfg(any(target_os = "windows", test))]
-use crate::state::app_state::EventLogQueryCancel;
+use crate::state::app_state::{AppState, EventLogQueryCancel};
 use serde::Serialize;
-#[cfg(any(target_os = "windows", test))]
 use std::collections::HashMap;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-#[cfg(any(target_os = "windows", test))]
-use std::sync::atomic::{AtomicBool, AtomicUsize};
-#[cfg(any(target_os = "windows", test))]
 use std::sync::Arc;
 #[cfg(target_os = "windows")]
 use tauri::Emitter;
@@ -44,11 +43,11 @@ struct EvtxQueryProgress {
 #[cfg(target_os = "windows")]
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct EvtxRecordBatch {
+struct EvtxRecordBatch<R> {
     request_id: String,
     channel: String,
     sequence: usize,
-    records: Vec<super::models::EvtxRecord>,
+    records: Vec<R>,
 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -316,10 +315,24 @@ fn query_source_channel(
     providers: &std::sync::RwLock<super::provider_db::ProviderStore>,
     max_events: Option<u64>,
     is_cancelled: &AtomicBool,
+    comparison_projection: Option<&ComparisonProjection>,
     on_progress: impl Fn(usize, Option<usize>),
-    on_batch: impl FnMut(&mut Vec<super::models::EvtxRecord>) -> Result<(), String>,
+    on_batch: impl FnMut(&mut QueryBatch) -> Result<(), String>,
 ) -> Result<(super::live::ChannelScan, ChannelEnabledState), super::query_failure::ChannelQueryError>
 {
+    if is_cancelled.load(Ordering::Relaxed) {
+        return Ok((
+            super::live::ChannelScan {
+                records: Vec::new(),
+                delivered: 0,
+                gaps: Vec::new(),
+                provider_gaps: Vec::new(),
+                cancelled: true,
+            },
+            ChannelEnabledState::Unknown,
+        ));
+    }
+
     match remote_machine {
         Some(machine) => super::live::query_remote_channel_streamed(
             machine,
@@ -329,6 +342,7 @@ fn query_source_channel(
             providers,
             max_events,
             is_cancelled,
+            comparison_projection,
             on_progress,
             on_batch,
         ),
@@ -339,19 +353,22 @@ fn query_source_channel(
             providers,
             max_events,
             is_cancelled,
+            comparison_projection,
             on_progress,
             on_batch,
         ),
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn query_channels_impl(
     channels: Vec<String>,
     max_events: Option<u64>,
     filter: Option<cmtraceopen_parser::event_query::EventQueryFilter>,
-    app: AppHandle,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
     remote_machine: Option<String>,
     request_id: String,
+    comparison_projection: Option<ComparisonProjection>,
 ) -> Result<EvtxQueryResult, String> {
     validate_query_channels(&channels)?;
     validate_request_id(&request_id)?;
@@ -360,18 +377,16 @@ async fn query_channels_impl(
     {
         let registry = state.event_maps.clone();
         let providers = state.provider_store.clone();
-        // The frontend invokes this command once per channel with the same request id, so the
-        // entry is shared and refcounted: concurrent per-channel reads reuse one flag, and the
-        // entry leaves the registry only when the last of them settles. A single-entry replace
-        // here would swap the flag out from under an in-flight read, and removing it when one
-        // channel settles would orphan every other worker's cancel.
         let cancel = {
+            let window = comparison_projection.as_ref().map(|_| webview.window());
+            let owner = window.as_ref().map(|host| (host.label(), webview.label()));
             let mut registry = state
                 .event_log_query_cancels
                 .lock()
                 .map_err(|_| "event log cancel registry lock was poisoned".to_string())?;
-            acquire_query_cancel(&mut registry, &request_id)
+            acquire_query_worker(&mut registry, &request_id, owner)?
         };
+        let app = webview.app_handle().clone();
         let cancels = state.event_log_query_cancels.clone();
         let cleanup_request_id = request_id.clone();
         let outcome = tokio::task::spawn_blocking(move || {
@@ -404,6 +419,7 @@ async fn query_channels_impl(
                         &providers,
                         max_events,
                         &cancel.flag,
+                        comparison_projection.as_ref(),
                         |fetched, _| {
                             let _ = app_ref.emit(
                                 "evtx-query-progress",
@@ -415,32 +431,53 @@ async fn query_channels_impl(
                             );
                         },
                         |batch| {
-                            if batch.is_empty() {
+                            if batch.counts.is_empty() && batch.records.is_empty() {
                                 return Ok(());
                             }
-                            let records = std::mem::take(batch);
-                            app_ref
-                                .emit(
+                            let emitted = if !batch.counts.is_empty() {
+                                app_ref.emit(
+                                    "evtx-comparison-record-batch",
+                                    EvtxRecordBatch {
+                                        request_id: batch_request_id.clone(),
+                                        channel: batch_channel.clone(),
+                                        sequence,
+                                        records: std::mem::take(&mut batch.counts),
+                                    },
+                                )
+                            } else if let Some(projection) = &comparison_projection {
+                                let records = std::mem::take(&mut batch.records);
+                                app_ref.emit(
+                                    "evtx-comparison-record-batch",
+                                    EvtxRecordBatch {
+                                        request_id: batch_request_id.clone(),
+                                        channel: batch_channel.clone(),
+                                        sequence,
+                                        records: records.iter().map(|record| projection.record(record)).collect(),
+                                    },
+                                )
+                            } else {
+                                app_ref.emit(
                                     "evtx-record-batch",
                                     EvtxRecordBatch {
                                         request_id: batch_request_id.clone(),
                                         channel: batch_channel.clone(),
                                         sequence,
-                                        records,
+                                        records: std::mem::take(&mut batch.records),
                                     },
                                 )
-                                .map_err(|error| {
-                                    format!(
-                                        "event=evtx_batch_emit_failed channel=\"{batch_channel}\" \
-                                         sequence={sequence} error=\"{error}\""
-                                    )
-                                })?;
+                            };
+                            emitted.map_err(|error| {
+                                format!(
+                                    "event=evtx_batch_emit_failed channel=\"{batch_channel}\" \
+                                     sequence={sequence} error=\"{error}\""
+                                )
+                            })?;
                             sequence += 1;
                             Ok(())
                         },
                     );
                     let sequence_count = sequence;
-                    let total_records = outcome.as_ref().map(|(scan,_)| scan.delivered).unwrap_or(0);
+                    let total_records = outcome.as_ref().map_or(0, |(scan, _)| scan.delivered);
                     let terminal = EvtxRecordStreamComplete {
                         channel: batch_channel.clone(),
                         request_id: batch_request_id,
@@ -498,10 +535,11 @@ async fn query_channels_impl(
             channels,
             max_events,
             filter,
-            app,
+            webview,
             state,
             remote_machine,
             request_id,
+            comparison_projection,
         );
         Err("Live event log queries are only available on Windows.".to_string())
     }
@@ -513,20 +551,33 @@ pub async fn evtx_query_channels(
     max_events: Option<u64>,
     filter: Option<cmtraceopen_parser::event_query::EventQueryFilter>,
     request_id: String,
-    app: AppHandle,
+    comparison_projection: Option<ComparisonProjection>,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<EvtxQueryResult, String> {
-    query_channels_impl(channels, max_events, filter, app, state, None, request_id).await
+    query_channels_impl(
+        channels,
+        max_events,
+        filter,
+        webview,
+        state,
+        None,
+        request_id,
+        comparison_projection,
+    )
+    .await
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn evtx_query_remote_channels(
     machine: String,
     channels: Vec<String>,
     max_events: Option<u64>,
     filter: Option<cmtraceopen_parser::event_query::EventQueryFilter>,
     request_id: String,
-    app: AppHandle,
+    comparison_projection: Option<ComparisonProjection>,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<EvtxQueryResult, String> {
     #[cfg(target_os = "windows")]
@@ -535,16 +586,17 @@ pub async fn evtx_query_remote_channels(
         channels,
         max_events,
         filter,
-        app,
+        webview,
         state,
         Some(machine),
         request_id,
+        comparison_projection,
     )
     .await
 }
 
-/// Stops an in-flight live channel query. Idempotent: a request that already finished has no entry
-/// and the call still succeeds, so a stop that races the read settling is harmless.
+/// Stop current and future channel reads in an active query group. An unknown or finished request
+/// remains a no-op.
 #[tauri::command]
 pub fn evtx_cancel_channel_query(
     request_id: String,
@@ -555,10 +607,136 @@ pub fn evtx_cancel_channel_query(
         .event_log_query_cancels
         .lock()
         .map_err(|_| "event log cancel registry lock was poisoned".to_string())?;
-    if let Some(entry) = registry.get(&request_id) {
+    cancel_registered_query(&registry, &request_id);
+    Ok(())
+}
+
+fn cancel_registered_query(registry: &HashMap<String, Arc<EventLogQueryCancel>>, request_id: &str) {
+    if let Some(entry) = registry.get(request_id) {
         entry.flag.store(true, Ordering::Relaxed);
     }
+}
+
+/// Keep a cancellation flag for a group before dispatching its first channel query.
+#[tauri::command]
+pub fn evtx_register_channel_query(
+    request_id: String,
+    webview: tauri::Webview,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    set_query_registration(&state, &webview, request_id, true)
+}
+
+/// Release the caller's registration. In-flight queries keep the flag until they settle.
+#[tauri::command]
+pub fn evtx_release_channel_query(
+    request_id: String,
+    webview: tauri::Webview,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    set_query_registration(&state, &webview, request_id, false)
+}
+
+fn set_query_registration(
+    state: &AppState,
+    webview: &tauri::Webview,
+    request_id: String,
+    registered: bool,
+) -> Result<(), String> {
+    validate_request_id(&request_id)?;
+    let window = webview.window();
+    let mut registry = state
+        .event_log_query_cancels
+        .lock()
+        .map_err(|_| "event log cancel registry lock was poisoned".to_string())?;
+    if registry
+        .get(&request_id)
+        .is_some_and(|entry| !query_owner_matches(entry, window.label(), Some(webview.label())))
+    {
+        return Err("event log query belongs to another caller".to_string());
+    }
+    if registered {
+        register_owned_query(&mut registry, &request_id, window.label(), webview.label());
+    } else {
+        release_query_registration(&mut registry, &request_id);
+    }
     Ok(())
+}
+
+fn query_owner_matches(entry: &EventLogQueryCancel, window: &str, webview: Option<&str>) -> bool {
+    entry
+        .owner
+        .as_ref()
+        .is_some_and(|(host, view)| host == window && webview.is_none_or(|label| label == view))
+}
+
+fn register_owned_query(
+    registry: &mut HashMap<String, Arc<EventLogQueryCancel>>,
+    request_id: &str,
+    window: &str,
+    webview: &str,
+) {
+    let entry = registry.entry(request_id.to_owned()).or_insert_with(|| {
+        Arc::new(EventLogQueryCancel {
+            owner: Some((window.to_owned(), webview.to_owned())),
+            ..Default::default()
+        })
+    });
+    entry.registered.store(true, Ordering::Relaxed);
+}
+
+fn release_query_registration(
+    registry: &mut HashMap<String, Arc<EventLogQueryCancel>>,
+    request_id: &str,
+) {
+    if let Some(entry) = registry.get(request_id) {
+        entry.registered.store(false, Ordering::Relaxed);
+        if entry.in_flight.load(Ordering::Relaxed) == 0 {
+            registry.remove(request_id);
+        }
+    }
+}
+
+pub(crate) fn retire_query_owner(state: &AppState, window: &str, webview: Option<&str>) {
+    match state.event_log_query_cancels.lock() {
+        Ok(mut registry) => retire_registered_queries(&mut registry, window, webview),
+        Err(_) => log::error!("event log cancel registry lock was poisoned during teardown"),
+    }
+}
+
+fn retire_registered_queries(
+    registry: &mut HashMap<String, Arc<EventLogQueryCancel>>,
+    window: &str,
+    webview: Option<&str>,
+) {
+    registry.retain(|_, entry| {
+        if !entry.registered.load(Ordering::Relaxed) || !query_owner_matches(entry, window, webview)
+        {
+            return true;
+        }
+        entry.flag.store(true, Ordering::Relaxed);
+        entry.registered.store(false, Ordering::Relaxed);
+        entry.in_flight.load(Ordering::Relaxed) != 0
+    });
+}
+
+/// Check and acquire under the same registry lock so teardown cannot race a delayed worker.
+#[cfg(any(target_os = "windows", test))]
+fn acquire_query_worker(
+    registry: &mut HashMap<String, Arc<EventLogQueryCancel>>,
+    request_id: &str,
+    comparison_owner: Option<(&str, &str)>,
+) -> Result<Arc<EventLogQueryCancel>, String> {
+    if let Some((window, webview)) = comparison_owner {
+        let registered = registry.get(request_id).is_some_and(|entry| {
+            entry.registered.load(Ordering::Relaxed)
+                && query_owner_matches(entry, window, Some(webview))
+        });
+        if !registered {
+            return Err("event log comparison is not registered for this webview".to_string());
+        }
+    }
+    Ok(acquire_query_cancel(registry, request_id))
 }
 
 /// Joins or starts the shared cancel entry for `request_id`.
@@ -577,18 +755,15 @@ fn acquire_query_cancel(
             existing.clone()
         }
         None => {
-            let entry = Arc::new(EventLogQueryCancel {
-                flag: AtomicBool::new(false),
-                in_flight: AtomicUsize::new(1),
-            });
+            let entry = Arc::new(EventLogQueryCancel::default());
+            entry.in_flight.store(1, Ordering::Relaxed);
             registry.insert(request_id.to_string(), entry.clone());
             entry
         }
     }
 }
 
-/// Releases one per-channel invoke's hold on the entry, removing it once the last settles so a
-/// later cancel for a finished request stays a no-op instead of growing the registry.
+/// Release one read. A registered group can still dispatch later channels.
 #[cfg(any(target_os = "windows", test))]
 fn release_query_cancel(
     registry: &mut HashMap<String, Arc<EventLogQueryCancel>>,
@@ -598,7 +773,9 @@ fn release_query_cancel(
         return true;
     };
     // fetch_sub returns the previous count: 1 means this settle was the last.
-    if entry.in_flight.fetch_sub(1, Ordering::Relaxed) == 1 {
+    if entry.in_flight.fetch_sub(1, Ordering::Relaxed) == 1
+        && !entry.registered.load(Ordering::Relaxed)
+    {
         registry.remove(request_id);
         true
     } else {
@@ -1807,9 +1984,71 @@ mod tests {
 
     #[test]
     fn cancel_for_an_unknown_request_does_not_create_state() {
-        let mut registry = std::collections::HashMap::new();
-        assert!(super::release_query_cancel(&mut registry, "nobody"));
+        let registry = std::collections::HashMap::new();
+        super::cancel_registered_query(&registry, "nobody");
         assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn a_registered_query_remembers_cancel_before_the_first_worker() {
+        use std::sync::atomic::Ordering;
+
+        let mut registry = std::collections::HashMap::new();
+        super::register_owned_query(&mut registry, "req", "main", "events");
+        super::register_owned_query(&mut registry, "req", "main", "events");
+        super::cancel_registered_query(&registry, "req");
+
+        let worker = super::acquire_query_cancel(&mut registry, "req");
+        assert!(worker.flag.load(Ordering::Relaxed));
+        super::release_query_registration(&mut registry, "req");
+        super::release_query_registration(&mut registry, "req");
+        assert_eq!(worker.in_flight.load(Ordering::Relaxed), 1);
+        assert!(registry.contains_key("req"));
+        assert!(super::release_query_cancel(&mut registry, "req"));
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn a_registered_query_keeps_its_flag_between_workers() {
+        use std::sync::{atomic::Ordering, Arc};
+
+        let mut registry = std::collections::HashMap::new();
+        super::register_owned_query(&mut registry, "req", "main", "events");
+        let first = super::acquire_query_cancel(&mut registry, "req");
+        assert!(!super::release_query_cancel(&mut registry, "req"));
+
+        super::cancel_registered_query(&registry, "req");
+        let second = super::acquire_query_cancel(&mut registry, "req");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(second.flag.load(Ordering::Relaxed));
+        assert!(!super::release_query_cancel(&mut registry, "req"));
+        super::release_query_registration(&mut registry, "req");
+        assert!(registry.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_cancelled_channel_never_opens_a_remote_session() {
+        use crate::event_log::provider_db::ProviderStore;
+        use cmtraceopen_parser::{event_query::EventQueryFilter, eventmap::MapRegistry};
+        use std::sync::{atomic::AtomicBool, RwLock};
+
+        let (scan, enabled_state) = super::query_source_channel(
+            Some(""),
+            "Application",
+            &EventQueryFilter::default(),
+            &MapRegistry::new(),
+            &RwLock::new(ProviderStore::default()),
+            None,
+            &AtomicBool::new(true),
+            None,
+            |_, _| panic!("cancelled scan reported progress"),
+            |_| panic!("cancelled scan emitted a batch"),
+        )
+        .expect("the cancelled scan must return before validating or opening the remote target");
+        assert_eq!(enabled_state, super::ChannelEnabledState::Unknown);
+        assert!(scan.cancelled);
+        assert_eq!(scan.delivered, 0);
     }
 
     #[test]

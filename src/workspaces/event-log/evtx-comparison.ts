@@ -152,6 +152,20 @@ export type ComparisonVisibility = Pick<
   | "timeZoneMode"
 >;
 
+// A caller can pass a wider store object. Only the frozen periods decide which timestamps count.
+function selectComparisonRecords(records: readonly EvtxFilterRecord[], visibility: ComparisonVisibility) {
+  return selectVisibleRecords({
+    records,
+    selectedChannels: visibility.selectedChannels,
+    filterLevels: visibility.filterLevels,
+    filterEventIds: visibility.filterEventIds,
+    filterSearch: visibility.filterSearch,
+    quickFilter: visibility.quickFilter,
+    visibleColumns: visibility.visibleColumns,
+    timeZoneMode: visibility.timeZoneMode,
+  });
+}
+
 export interface ComparisonCounts {
   /** Events that fall in the previous period and pass the view's criteria. */
   total: number;
@@ -215,7 +229,7 @@ export function createAggregator(
 
   return {
     add(records) {
-      for (const candidate of selectVisibleRecords({ ...visibility, records })) {
+      for (const candidate of selectComparisonRecords(records, visibility)) {
         if (!isPlaced(candidate)) {
           unplacedRecords++;
           unplacedChannels.add(candidate.channel);
@@ -320,10 +334,10 @@ export function countCurrentPeriod(
   aggregator.add(records.filter((candidate) => !isTailAppended(candidate)));
   const tally = aggregator.finish();
   const compared = new Set(basis.comparedChannels);
-  const tailExcluded = selectVisibleRecords({
-    ...visibility,
-    records: tailRows.filter((candidate) => compared.has(candidate.channel)),
-  }).length;
+  const tailExcluded = selectComparisonRecords(
+    tailRows.filter((candidate) => compared.has(candidate.channel)),
+    visibility
+  ).length;
   const withGaps = new Set(basis.channelsWithGaps);
   const channels = new Map(tally.counts.channels);
   for (const channel of basis.comparedChannels) {

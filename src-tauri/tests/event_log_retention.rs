@@ -26,8 +26,8 @@ fn previous_period_requires_independent_retention_evidence() {
         scan.note_comparison_retention("SRV01/System", from, oldest);
         assert_eq!(scan.gaps.len(), usize::from(gap), "oldest={oldest:?}");
         if gap {
-            assert!(scan.gaps[0].starts_with("SRV01/System: "));
-            assert!(!scan.gaps[0].contains("overwritten"));
+            assert!(scan.gaps[0].message.starts_with("SRV01/System: "));
+            assert!(!scan.gaps[0].message.contains("overwritten"));
         }
         assert_eq!(scan.delivered, delivered);
         assert!(scan.records.is_empty());
