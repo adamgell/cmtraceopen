@@ -651,7 +651,7 @@ describe("channels that could not be read are coverage gaps", () => {
     expect(useEvtxStore.getState().selectedChannels.has("Security")).toBe(false);
   });
 
-  it("recognizes the live refusal the backend files as a record gap", () => {
+  it("keeps a record gap unread when its message and display copy mention access denial", () => {
     const refusal =
       "the Event Log service refused the channel query (Windows error 5: Access is denied)";
     resetPane({
@@ -661,7 +661,9 @@ describe("channels that could not be read are coverage gaps", () => {
       coverageGaps: [`Security: ${refusal}`],
     });
     render(<ChannelPicker />);
-    expect(paneRow("Security")).toHaveTextContent("needs elevation");
+    expect(paneRow("Security")).toHaveAttribute("data-channel-state", "notRead");
+    expect(paneRow("Security")).not.toHaveTextContent("needs elevation");
+    expect(rowDescription("Security")).toContain(refusal);
     expect(paneRow("System")).toHaveAttribute("data-channel-state", "read");
   });
 
@@ -669,9 +671,7 @@ describe("channels that could not be read are coverage gaps", () => {
     resetPane({
       remoteMachine: "SRV01",
       channels: [channel("Security", "enabled")],
-      coverageGaps: [
-        "SRV01/Security: the Event Log service refused the channel query (Windows error 5: Access is denied)",
-      ],
+      coverageDetails: [gapRecord("SRV01/Security", "accessDenied", "Accès refusé")],
     });
     render(<ChannelPicker />);
     expect(paneRow("Security")).toHaveTextContent("access denied");
@@ -1638,7 +1638,7 @@ describe("contrast of everything the pane renders", () => {
         evtxRecord("Microsoft-Windows-AAD/Operational", NOW - 3 * HOUR, "Error"),
       ],
       coverageDetails: [
-        gapRecord("Security", "record", refusal),
+        gapRecord("Security", "accessDenied", refusal),
         gapRecord("Application", "record", "record 7 could not be decoded"),
       ],
       tailMode: "subscription",

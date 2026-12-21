@@ -284,22 +284,22 @@ describe("buildChannelPaneModel", () => {
     expect(model.rows.get("Security")?.state).toBe("needsElevation");
   });
 
-  it("reports the live refusal text as needs elevation although the backend files it as a record gap", () => {
-    // `absorb_scan` turns every live scan gap into kind "record", the Windows error 5 and 1314
-    // refusals included, so the kind alone never says "denied" for a live channel.
-    for (const reason of [
-      SECURITY_REFUSAL,
-      "the Event Log service refused the channel query (Windows error 1314: A required privilege is not held by the client)",
-    ]) {
-      const model = buildChannelPaneModel(
-        paneInput({
-          channels: [live("Security")],
-          coverageDetails: [gap("Security", "record", reason)],
-          legacyCoverage: [`Security: ${reason}`],
-        }),
-      );
-      expect(model.rows.get("Security")?.state).toBe("needsElevation");
-    }
+  it.each([
+    { source: "record", input: { coverageDetails: [gap("Security", "record", SECURITY_REFUSAL)] } },
+    { source: "tail delivery", input: { tailCoverage: [gap("Security", "tailDelivery", "A required privilege is not held by the client")] } },
+    { source: "untyped query", input: { legacyCoverage: [`Security: ${SECURITY_REFUSAL}`] } },
+  ])("keeps a $source gap unread when its text mentions a denial", ({ input }) => {
+    const model = buildChannelPaneModel(paneInput({ channels: [live("Security")], ...input }));
+    expect(model.rows.get("Security")?.state).toBe("notRead");
+    expect(model.readCount).toBe(0);
+  });
+
+  it("recognizes a localized tail refusal from its kind and preserves the reason", () => {
+    const detail = gap("Security", "accessDenied", "Accès refusé");
+    const model = buildChannelPaneModel(
+      paneInput({ channels: [live("Security")], tailCoverage: [detail] }),
+    );
+    expect(model.rows.get("Security")).toMatchObject({ state: "needsElevation", reasons: [detail.reason] });
   });
 
   it("does not suggest elevating this app for a refusal from a remote machine", () => {
@@ -307,7 +307,7 @@ describe("buildChannelPaneModel", () => {
       paneInput({
         remoteMachine: "SRV01",
         channels: [live("Security")],
-        legacyCoverage: [`SRV01/Security: ${SECURITY_REFUSAL}`],
+        coverageDetails: [gap("SRV01/Security", "accessDenied", "Accès refusé")],
       }),
     );
     expect(model.rows.get("Security")?.state).toBe("accessDenied");
@@ -315,7 +315,7 @@ describe("buildChannelPaneModel", () => {
 
   it("keeps the remote denial on Security when every core query failed and the mode cleared", () => {
     const detail = {
-      ...gap("SRV01/Security", "record", `not read (${SECURITY_REFUSAL})`),
+      ...gap("SRV01/Security", "accessDenied", `not read (${SECURITY_REFUSAL})`),
       remoteMachine: "SRV01",
     };
     const model = buildChannelPaneModel(
@@ -345,7 +345,7 @@ describe("buildChannelPaneModel", () => {
       paneInput({
         sourceMode: null,
         channels: [live("Security")],
-        coverageDetails: [gap("Security", "record", SECURITY_REFUSAL)],
+        coverageDetails: [gap("Security", "accessDenied", SECURITY_REFUSAL)],
       }),
     );
     expect(model.rows.get("Security")?.state).toBe("needsElevation");
@@ -358,7 +358,7 @@ describe("buildChannelPaneModel", () => {
         sourceMode: "files",
         remoteMachine: "SRV01",
         channels: [file("Security")],
-        coverageDetails: [gap("SRV01/Security", "record", SECURITY_REFUSAL)],
+        coverageDetails: [gap("SRV01/Security", "accessDenied", SECURITY_REFUSAL)],
       }),
     );
     expect(model.rows.get("Security")?.state).toBe("read");
