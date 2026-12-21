@@ -24,7 +24,7 @@
  *    field cites the Rust that produces it.
  * 2. The analysis-session and diagnosis replies are NOT written by hand. They are the output of
  *    the real engine (`src-tauri/src/event_log/analysis_session.rs`) run over these records, and
- *    are committed in `event-log-engine-replies.json`. Regenerate with
+ *    are committed for the full dataset, time brush, both resizes and finding scope. Regenerate with
  *    `node e2e/fixtures/capture-event-log-replies.mjs` (see that script's header).
  */
 import { createHash } from "node:crypto";
@@ -49,6 +49,13 @@ const COMPUTER = "CONTOSO-PC01";
 /** Mockup day starts 10:20:00 UTC on 2026-10-06; `s` is seconds after that. */
 const BASE_EPOCH_MS = Date.UTC(2026, 9, 6, 10, 20, 0);
 const END = 86400;
+
+/**
+ * The instant a capture is taken at: the end of the mockup day, just after its last event. The
+ * status bar prints when the events were last updated from the wall clock, so a capture pins the
+ * page clock to this instead of letting the PNG carry the time it was taken.
+ */
+export const EVENT_LOG_FIXTURE_NOW_EPOCH_MS = BASE_EPOCH_MS + END * 1000;
 
 type ChannelKey = "sys" | "app" | "aad" | "dm";
 
@@ -196,7 +203,7 @@ function xmlEscape(value: string): string {
  * - `sourceLabel`: the manifest entry's path, written by `append_parsed_file`
  *   (`record.source_label = source_path`, parser.rs:1784-1787).
  */
-function toRecord(e: GeneratedEvent): EvtxRecord {
+function toRecord(e: GeneratedEvent): EvtxRecord & { timestampEpoch: number } {
   const channel = CHANNELS[e.chKey].name;
   const epoch = BASE_EPOCH_MS + e.s * 1000;
   const timestamp = new Date(epoch).toISOString();
@@ -356,15 +363,50 @@ export interface EngineReplies {
   diagnosis: DiagnosisSummary;
 }
 
-/** The exact engine input, committed so `cargo test` can replay it (see the capture script). */
-export const ENGINE_INPUT_PATH = fileURLToPath(
-  new URL("./event-log-engine-input.json", import.meta.url),
-);
+/** Preserve append order, record identities and the unread Security source in every scope. */
+export function captureInputs(parseResult: EvtxParseResult) {
+  const start = Date.UTC(2026, 9, 6, 15, 40);
+  const end = Date.UTC(2026, 9, 6, 16);
+  const interval = 20 * 60 * 1000;
+  const range = (from: number, to: number) => parseResult.records.filter(
+    ({ timestampEpoch }) => timestampEpoch != null && timestampEpoch >= from && timestampEpoch < to,
+  );
+  const brush = range(start, end);
+  const resizeStart = range(start - interval, end);
+  const resizeEnd = range(start - interval, end + interval);
+  const finding = parseResult.records.filter(
+    (record) => record.provider === DM_PROVIDER && record.eventId === 404 && record.eventRecordId === 89131,
+  );
+  if (brush.length !== 23 || resizeStart.length !== 44 || resizeEnd.length !== 62 || finding.length !== 1) {
+    throw new Error(`Unexpected scope counts: ${brush.length}, ${resizeStart.length}, ${resizeEnd.length}, ${finding.length}`);
+  }
+  return [
+    { name: "full", records: parseResult.records },
+    { name: "brush", records: brush },
+    { name: "resize-start", records: resizeStart },
+    { name: "resize-end", records: resizeEnd },
+    { name: "finding", records: finding },
+  ].map(({ name, records }) => {
+    const stem = `./event-log-engine${name === "full" ? "" : `-${name}`}`;
+    return {
+      name,
+      parseResult: { ...parseResult, records, totalRecords: records.length },
+      inputPath: fileURLToPath(new URL(`${stem}-input.json`, import.meta.url)),
+      repliesPath: fileURLToPath(new URL(`${stem}-replies.json`, import.meta.url)),
+    };
+  });
+}
 
-export const ENGINE_REPLIES_PATH = fileURLToPath(
-  new URL("./event-log-engine-replies.json", import.meta.url),
-);
-
-export function loadEngineReplies(): EngineReplies {
-  return JSON.parse(readFileSync(ENGINE_REPLIES_PATH, "utf8")) as EngineReplies;
+export function loadEngineReplays(parseResult: EvtxParseResult) {
+  const replays: Record<string, { records: EvtxRecord[]; replies: EngineReplies }> = {};
+  for (const { name, parseResult: scoped, repliesPath } of captureInputs(parseResult)) {
+    const replies = JSON.parse(readFileSync(repliesPath, "utf8")) as EngineReplies;
+    const hash = engineInputSha256(scoped);
+    if (replies.provenance.inputSha256 !== hash || replies.sessionId !== ENGINE_SESSION_ID) {
+      throw new Error(`Stale ${name} engine replies. Regenerate the Event Logs fixtures.`);
+    }
+    if (replays[hash]) throw new Error(`Duplicate engine input for ${name}`);
+    replays[hash] = { records: scoped.records, replies };
+  }
+  return replays;
 }

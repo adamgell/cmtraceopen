@@ -234,16 +234,33 @@ pub(crate) fn build_diagnostics_confidence(
     events: &[IntuneEvent],
     event_log_analysis: &Option<EventLogAnalysis>,
 ) -> IntuneDiagnosticsConfidence {
+    use cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES;
+
+    let mut reasons = Vec::new();
+    if let Some(analysis) = event_log_analysis {
+        let skipped = analysis
+            .entries
+            .iter()
+            .filter(|entry| entry.message.len() > MAX_REDACTION_TEXT_BYTES)
+            .count();
+        if skipped > 0 {
+            let limit = MAX_REDACTION_TEXT_BYTES / 1024;
+            let noun = if skipped == 1 { "message" } else { "messages" };
+            reasons.push(format!(
+                "Error-code matching skipped {skipped} Windows Event Log {noun} larger than {limit} KiB."
+            ));
+        }
+    }
     if summary.total_events == 0 && summary.total_downloads == 0 {
+        reasons.push("No Intune events or download evidence were available.".to_string());
         return IntuneDiagnosticsConfidence {
             level: IntuneDiagnosticsConfidenceLevel::Unknown,
             score: None,
-            reasons: vec!["No Intune events or download evidence were available.".to_string()],
+            reasons,
         };
     }
 
     let mut score: f64 = 0.15;
-    let mut reasons = Vec::new();
     let failed_events = events
         .iter()
         .filter(|event| matches!(event.status, IntuneStatus::Failed | IntuneStatus::Timeout))
@@ -889,11 +906,7 @@ fn related_error_codes(events: &[&IntuneEvent], limit: usize) -> Vec<String> {
         };
 
         let lookup = lookup_error_code(error_code);
-        let label = if lookup.found {
-            format!("{} ({})", lookup.code_hex, lookup.description)
-        } else {
-            format!("{} ({})", error_code, lookup.description)
-        };
+        let label = format!("{error_code} ({})", lookup.description);
 
         if labels.contains(&label) {
             continue;
@@ -1614,4 +1627,39 @@ fn top_event_labels(events: &[&IntuneEvent], limit: usize) -> Vec<String> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod related_error_code_tests {
+    use super::*;
+
+    #[test]
+    fn related_error_codes_preserve_the_recorded_spelling_of_known_errors() {
+        let recorded_code = "-2147024891";
+        let event = IntuneEvent {
+            id: 1,
+            event_type: IntuneEventType::Other,
+            name: String::new(),
+            guid: None,
+            status: IntuneStatus::Failed,
+            start_time: None,
+            end_time: None,
+            duration_secs: None,
+            error_code: Some(recorded_code.to_string()),
+            detail: String::new(),
+            source_file: String::new(),
+            line_number: 0,
+            start_time_epoch: None,
+            end_time_epoch: None,
+            script_body: None,
+            parent_app_guid: None,
+            origin: Default::default(),
+        };
+        let lookup = lookup_error_code(recorded_code);
+        assert!(lookup.found);
+        assert_eq!(
+            related_error_codes(&[&event], 3),
+            [format!("{recorded_code} ({})", lookup.description)]
+        );
+    }
 }

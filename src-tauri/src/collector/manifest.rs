@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::Path;
 
-use chrono::Utc;
+use cmtraceopen_parser::timestamp::offset_string;
+use jiff::Timestamp;
 use serde_json::json;
 
 use crate::collector::types::{ArtifactCounts, ArtifactResult, ArtifactStatus, CollectionProfile};
@@ -16,7 +17,7 @@ pub fn write_manifest(
     counts: &ArtifactCounts,
     duration_ms: u64,
 ) -> Result<(), crate::error::AppError> {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let hostname = hostname();
 
     let mut gaps: Vec<serde_json::Value> = results
@@ -55,7 +56,7 @@ pub fn write_manifest(
             .then_with(|| left_category.cmp(right_category))
     });
 
-    let collected_utc = now.to_rfc3339();
+    let collected_utc = offset_string(now);
     let mut artifacts: Vec<serde_json::Value> = results
         .iter()
         .flat_map(|result| {
@@ -102,7 +103,7 @@ pub fn write_manifest(
         "bundle": {
             "bundleId": bundle_id,
             "bundleLabel": "cmtrace-diagnostics",
-            "createdUtc": now.to_rfc3339(),
+            "createdUtc": offset_string(now),
             "summary": format!(
                 "Diagnostics collected by CMTrace Open in {:.1}s",
                 duration_ms as f64 / 1000.0
@@ -115,7 +116,7 @@ pub fn write_manifest(
         "collection": {
             "collectorProfile": profile.profile_name,
             "collectorVersion": profile.profile_version,
-            "collectedUtc": now.to_rfc3339(),
+            "collectedUtc": offset_string(now),
             "durationMs": duration_ms,
             "results": {
                 "artifactCounts": {
@@ -157,7 +158,7 @@ pub fn write_notes(
     counts: &ArtifactCounts,
     duration_ms: u64,
 ) -> Result<(), crate::error::AppError> {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let hostname = hostname();
 
     let notes = format!(
@@ -192,7 +193,7 @@ evidence/
         profile.profile_name,
         profile.profile_version,
         hostname,
-        now.format("%Y-%m-%d %H:%M:%S UTC"),
+        now.strftime("%Y-%m-%d %H:%M:%S UTC"),
         duration_ms as f64 / 1000.0,
         counts.collected,
         counts.missing,

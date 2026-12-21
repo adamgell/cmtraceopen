@@ -18,6 +18,14 @@
 /** Which clock event times are shown in. */
 export type EvtxTimeZoneMode = "local" | "utc";
 
+/** Match native Option ordering and keep unplaced rows separate from epoch zero. */
+export function compareEventTimes(a: number | null, b: number | null): number {
+  if (a === b) return 0;
+  if (a === null) return -1;
+  if (b === null) return 1;
+  return a - b;
+}
+
 const pad = (value: number, width = 2) => String(value).padStart(width, "0");
 
 /**
@@ -185,6 +193,12 @@ export function formatTimeRange(
       ? formatClock(epochMs, mode, withSeconds)
       : formatDayClock(epochMs, mode, withSeconds, form === 2);
 
+  if (rangeClockRollsBack(startMs, endMs, mode)) {
+    const from = `${endText(startMs, first)} ${timeZoneLabel(mode, startMs)}`;
+    const to = `${endText(endMs, first)} ${timeZoneLabel(mode, endMs)}`;
+    return `${from}${TIME_RANGE_SEPARATOR}${to}`;
+  }
+
   // The ladder: the clock, then the day, then the year, taking the first form whose two ends differ.
   // No range of a second or more may ever render equal ends, whatever made them alike.
   for (let form = first; form <= 2; form += 1) {
@@ -272,4 +286,22 @@ export function timeRangeNeedsYear(
 export function timeZoneLabel(mode: EvtxTimeZoneMode, epochMs = Date.now()): string {
   if (mode === "utc") return "UTC";
   return offsetLabel(zoneOffsetMinutes(epochMs, mode));
+}
+
+function rangeClockRollsBack(startMs: number, endMs: number, mode: EvtxTimeZoneMode): boolean {
+  return mode === "local" &&
+    zoneOffsetMinutes(startMs, mode) > zoneOffsetMinutes(endMs, mode) &&
+    eventDateKey(startMs, mode) === eventDateKey(endMs, mode) &&
+    formatClock(startMs, mode) >= formatClock(endMs, mode);
+}
+
+export function timeRangeZoneLabel(startMs: number, endMs: number, mode: EvtxTimeZoneMode): string {
+  const start = timeZoneLabel(mode, startMs);
+  const end = timeZoneLabel(mode, endMs);
+  return start === end ? start : `${start} to ${end}`;
+}
+
+/** Avoid repeating offsets already attached to the two clocks. */
+export function timeRangeZoneSuffix(startMs: number, endMs: number, mode: EvtxTimeZoneMode): string {
+  return rangeClockRollsBack(startMs, endMs, mode) ? "" : ` (${timeRangeZoneLabel(startMs, endMs, mode)})`;
 }
