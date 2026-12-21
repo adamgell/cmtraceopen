@@ -24,7 +24,7 @@
  *    field cites the Rust that produces it.
  * 2. The analysis-session and diagnosis replies are NOT written by hand. They are the output of
  *    the real engine (`src-tauri/src/event_log/analysis_session.rs`) run over these records, and
- *    are committed for the full dataset, time brush and finding scope. Regenerate with
+ *    are committed for the full dataset, time brush, both resizes and finding scope. Regenerate with
  *    `node e2e/fixtures/capture-event-log-replies.mjs` (see that script's header).
  */
 import { createHash } from "node:crypto";
@@ -367,18 +367,24 @@ export interface EngineReplies {
 export function captureInputs(parseResult: EvtxParseResult) {
   const start = Date.UTC(2026, 9, 6, 15, 40);
   const end = Date.UTC(2026, 9, 6, 16);
-  const brush = parseResult.records.filter(
-    ({ timestampEpoch }) => timestampEpoch != null && timestampEpoch >= start && timestampEpoch < end,
+  const interval = 20 * 60 * 1000;
+  const range = (from: number, to: number) => parseResult.records.filter(
+    ({ timestampEpoch }) => timestampEpoch != null && timestampEpoch >= from && timestampEpoch < to,
   );
+  const brush = range(start, end);
+  const resizeStart = range(start - interval, end);
+  const resizeEnd = range(start - interval, end + interval);
   const finding = parseResult.records.filter(
     (record) => record.provider === DM_PROVIDER && record.eventId === 404 && record.eventRecordId === 89131,
   );
-  if (brush.length !== 23 || finding.length !== 1) {
-    throw new Error(`Unexpected screenshot scopes: ${brush.length} brush records, ${finding.length} finding records`);
+  if (brush.length !== 23 || resizeStart.length !== 44 || resizeEnd.length !== 62 || finding.length !== 1) {
+    throw new Error(`Unexpected scope counts: ${brush.length}, ${resizeStart.length}, ${resizeEnd.length}, ${finding.length}`);
   }
   return [
     { name: "full", records: parseResult.records },
     { name: "brush", records: brush },
+    { name: "resize-start", records: resizeStart },
+    { name: "resize-end", records: resizeEnd },
     { name: "finding", records: finding },
   ].map(({ name, records }) => {
     const stem = `./event-log-engine${name === "full" ? "" : `-${name}`}`;

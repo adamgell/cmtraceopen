@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Regenerates full, brushed and finding-scoped Event Logs engine inputs and replies.
+ * Regenerates full, brushed, resized and finding-scoped Event Logs engine inputs and replies.
  *
  * Why this exists
  * ---------------
@@ -25,7 +25,7 @@
  * 2. Runs the ignored capture_event_log_replies test for each scope with distinct temporary
  *    input and output paths. The Rust test runs the real analysis engine.
  * 3. Checks the session ID and diagnosis overview and adds provenance for every reply set.
- * 4. Only then publishes all three input and reply pairs through `publishFixtures`. Each file is staged
+ * 4. Only then publishes all five input and reply pairs through `publishFixtures`. Each file is staged
  *    next to its target, existing targets are backed up, and the staged files are renamed into
  *    place (same directory, so each rename is atomic). If a rename fails, the files already
  *    renamed are restored from their backups. A failed or interrupted capture therefore leaves the

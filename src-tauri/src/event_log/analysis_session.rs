@@ -3769,7 +3769,7 @@ mod screenshot_replies {
     /// `capture-event-log-replies.mjs --check` verifies `provenance.engineSourceSha256`.
     #[test]
     fn committed_engine_replies_match_the_engine() {
-        for scope in ["", "-brush", "-finding"] {
+        for scope in ["", "-brush", "-resize-start", "-resize-end", "-finding"] {
             assert_engine_replies(
                 &format!("event-log-engine{scope}-input.json"),
                 &format!("event-log-engine{scope}-replies.json"),

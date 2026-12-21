@@ -22,7 +22,7 @@ const FIRST = Date.UTC(2026, 9, 6, 10, 20, 0);
 const LEFT = 100;
 const BUCKET_PX = 10;
 
-const rec = (timestampEpoch: number, level: EvtxLevel = "Information", id = 1): EvtxRecord =>
+const rec = (timestampEpoch: number | null, level: EvtxLevel = "Information", id = 1): EvtxRecord =>
   ({
     id,
     eventRecordId: id,
@@ -101,6 +101,8 @@ const key = (target: Element, name: string, init: Record<string, unknown> = {}) 
 const wash = (container: HTMLElement) => container.querySelector<HTMLElement>('[data-evtx-layer="wash"]');
 const edges = (container: HTMLElement) => [...container.querySelectorAll<HTMLElement>('[data-evtx-layer="edge"]')];
 const percent = (value: string) => parseFloat(value);
+// CSS serializes percentage positions to six significant digits.
+const CSS_PERCENT_DECIMALS = 4;
 const storeRange = () => useEvtxStore.getState().timeRange;
 /** Seeds the range without going through the action under test. */
 const seedRange = (range: { startMs: number; endMs: number } | null) =>
@@ -114,6 +116,31 @@ const tooltip = () => document.querySelector<HTMLElement>("[data-evtx-tooltip]")
 /** The cursor bucket's text shown inline in the caption line while the plot has keyboard focus. */
 const cursorText = () => document.querySelector<HTMLElement>("[data-evtx-cursor-text]");
 const rangeOf = (first: number, last: number) => ({ startMs: edge(first), endMs: edge(last + 1) });
+
+describe.each(["select", "resize"] as const)("pointer ownership during %s", (gesture) => {
+  it.each(["pointerDown", "pointerMove", "pointerUp", "pointerCancel", "lostPointerCapture"] as const)(
+    "ignores another pointer's %s",
+    (event) => {
+      const { slider, container } = mount();
+      const applied = gesture === "resize" ? rangeOf(20, 24) : null;
+      seedRange(applied);
+      down(slider, x(20, 0));
+      move(slider, x(17, 0));
+      const draft = wash(container)?.style.cssText;
+      expect(wash(container)?.dataset.evtxDraft).toBe("true");
+      fireEvent[event](slider, {
+        pointerId: 2, pointerType: "pen", isPrimary: true, button: 0, buttons: 1, clientX: x(40),
+      });
+      expect(setTimeRangeSpy).not.toHaveBeenCalled();
+      expect(storeRange()).toEqual(applied);
+      expect(wash(container)?.dataset.evtxDraft).toBe("true");
+      expect(wash(container)?.style.cssText).toBe(draft);
+      up(slider, x(17, 0));
+      expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
+      expect(storeRange()).toEqual(rangeOf(17, gesture === "resize" ? 24 : 20));
+    },
+  );
+});
 
 describe("resizing an applied range", () => {
   it.each([
@@ -198,8 +225,8 @@ describe("dragging a range", () => {
     expect(storeRange()).toBeNull();
     const draft = wash(container)!;
     expect(draft.dataset.evtxDraft).toBe("true");
-    expect(percent(draft.style.left)).toBeCloseTo((3 / 72) * 100, 6);
-    expect(percent(draft.style.right)).toBeCloseTo(((72 - 8) / 72) * 100, 6);
+    expect(percent(draft.style.left)).toBeCloseTo((3 / 72) * 100, CSS_PERCENT_DECIMALS);
+    expect(percent(draft.style.right)).toBeCloseTo(((72 - 8) / 72) * 100, CSS_PERCENT_DECIMALS);
     expect(edges(container).every((el) => el.style.borderLeft.includes("dashed"))).toBe(true);
 
     up(slider, x(7));
@@ -219,7 +246,7 @@ describe("dragging a range", () => {
     const washes = container.querySelectorAll<HTMLElement>('[data-evtx-layer="wash"]');
     expect(washes).toHaveLength(1);
     expect(washes[0].dataset.evtxDraft).toBe("true");
-    expect(percent(washes[0].style.left)).toBeCloseTo((3 / 72) * 100, 6);
+    expect(percent(washes[0].style.left)).toBeCloseTo((3 / 72) * 100, CSS_PERCENT_DECIMALS);
     expect(edges(container)).toHaveLength(2);
     up(slider, x(8));
     expect(container.querySelectorAll('[data-evtx-layer="wash"]')).toHaveLength(1);
@@ -476,7 +503,7 @@ describe("the keyboard", () => {
     expect(slider).toHaveAttribute("aria-valuenow", "71");
     expect(parseFloat((container.querySelector('[data-evtx-layer="cursor"]') as HTMLElement).style.left)).toBeCloseTo(
       (71 / 72) * 100,
-      6,
+      CSS_PERCENT_DECIMALS,
     );
   });
 
@@ -617,7 +644,13 @@ describe("the keyboard", () => {
     const { slider, rerender } = mount();
     fireEvent.focus(slider);
     key(slider, "ArrowLeft", { shiftKey: true });
-    const grown = [...records, rec(FIRST + 5 * DAY, "Error", 500)];
+    const chartText = () => ({
+      figure: screen.getByRole("figure").getAttribute("aria-label"),
+      table: screen.getByRole("table").textContent,
+      notes: document.querySelector("[data-evtx-notes]")?.textContent,
+    });
+    const frozen = chartText();
+    const grown = [...records, rec(FIRST + 5 * DAY, "Error", 500), rec(null, "Warning", 501)];
     rerender(
       <>
         <EvtxFilterChips visibleCount={grown.length} loadedCount={grown.length} />
@@ -627,8 +660,12 @@ describe("the keyboard", () => {
     act(() => {
       vi.advanceTimersByTime(DERIVATION_THROTTLE_MS);
     });
+    expect(chartText()).toEqual(frozen);
     key(slider, "Enter");
     expect(storeRange()).toEqual(rangeOf(70, 71));
+    expect(chartText().figure).not.toBe(frozen.figure);
+    expect(chartText().table).toContain("Not charted: no timestamp");
+    expect(chartText().notes).toMatch(/without a timestamp/);
   });
 });
 
@@ -637,8 +674,8 @@ describe("keeping the overlay and the Time chip in step", () => {
     const { container } = mount();
     expect(wash(container)).toBeNull();
     seedRange(rangeOf(10, 19));
-    expect(percent(wash(container)!.style.left)).toBeCloseTo((10 / 72) * 100, 6);
-    expect(percent(wash(container)!.style.right)).toBeCloseTo(((72 - 20) / 72) * 100, 6);
+    expect(percent(wash(container)!.style.left)).toBeCloseTo((10 / 72) * 100, CSS_PERCENT_DECIMALS);
+    expect(percent(wash(container)!.style.right)).toBeCloseTo(((72 - 20) / 72) * 100, CSS_PERCENT_DECIMALS);
     expect(edges(container)).toHaveLength(2);
   });
 
@@ -668,7 +705,7 @@ describe("keeping the overlay and the Time chip in step", () => {
     const { container } = mount();
     seedRange({ startMs: edge(0) - HOUR, endMs: edge(4) });
     expect(percent(wash(container)!.style.left)).toBe(0);
-    expect(percent(wash(container)!.style.right)).toBeCloseTo(((72 - 4) / 72) * 100, 6);
+    expect(percent(wash(container)!.style.right)).toBeCloseTo(((72 - 4) / 72) * 100, CSS_PERCENT_DECIMALS);
     expect(edges(container).map((el) => el.dataset.evtxEdge)).toEqual(["end"]);
     seedRange({ startMs: edge(70), endMs: edge(72) + HOUR });
     expect(edges(container).map((el) => el.dataset.evtxEdge)).toEqual(["start"]);
@@ -703,7 +740,7 @@ describe("what it cannot be used for", () => {
     render(<EvtxHistogram records={[]} loading={false} />);
     expect(screen.queryByRole("slider")).toBeNull();
     cleanup();
-    render(<EvtxHistogram records={[rec(0)]} loading={false} />);
+    render(<EvtxHistogram records={[rec(null)]} loading={false} />);
     expect(screen.queryByRole("slider")).toBeNull();
     expect(tooltip()).toBeNull();
   });
@@ -825,7 +862,11 @@ describe("a load that ends a gesture", () => {
     expect(cursorText()).not.toBeNull();
   });
 
-  it("drops a drag in progress when a load starts, and commits nothing on release", () => {
+  it.each<[string, EvtxRecord[], boolean]>([
+    ["a load starts", [], true],
+    ["the context becomes empty without loading", [], false],
+    ["the context becomes entirely untimed without loading", [rec(null)], false],
+  ])("drops a drag when %s and commits nothing on release", (_label, next, loading) => {
     vi.useFakeTimers({ now: PINNED_NOW });
     const { container, rerender } = render(withChips(records, false));
     const slider = screen.getByRole("slider", { name: "Time range" });
@@ -834,7 +875,11 @@ describe("a load that ends a gesture", () => {
     down(slider, x(3));
     move(slider, x(8));
     expect(wash(container)!.dataset.evtxDraft).toBe("true");
-    rerender(withChips([], true));
+    rerender(withChips(next, loading));
+    if (!loading) {
+      settle();
+      expect(screen.queryByRole("slider")).toBeNull();
+    }
     expect(wash(container)).toBeNull();
     up(slider, x(8));
     expect(setTimeRangeSpy).not.toHaveBeenCalled();
@@ -850,6 +895,7 @@ describe("a load while the plot has focus", () => {
   );
 
   it("keeps the plot focusable and aria-disabled while loading, and usable again afterwards", () => {
+    vi.useFakeTimers({ now: PINNED_NOW });
     const { slider, rerender } = mount();
     act(() => {
       slider.focus();
@@ -867,6 +913,10 @@ describe("a load while the plot has focus", () => {
     expect(setTimeRangeSpy).not.toHaveBeenCalled();
 
     rerender(withChips({ records, loading: false }));
+    act(() => { vi.advanceTimersByTime(DERIVATION_THROTTLE_MS - 1); });
+    expect(slider).toHaveAttribute("aria-disabled", "true");
+    expect(document.activeElement).toBe(slider);
+    act(() => { vi.advanceTimersByTime(1); });
     expect(screen.getByRole("slider", { name: "Time range" })).toBe(slider);
     expect(slider).not.toHaveAttribute("aria-disabled", "true");
     expect(document.activeElement).toBe(slider);
