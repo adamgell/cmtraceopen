@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Event Log finding evidence (#954)**. When a diagnosis shows only the first four evidence references, each finding now reports how many more were omitted.
 - **Bounded session reads and narrower frontend file grants (#681)**: Session restore reads UTF-8 `.cmtrace` files through an asynchronous backend command with a 16 MiB precheck, opened-file validation, and a limit during reading. Final symbolic links, multiply linked files, and Windows reparse points are refused; parent directory aliases remain supported. Windows cloud-placeholder/reparse files require an ordinary non-reparse copy. JSON and session-shape validation stay in the frontend. The current Open Session menu still uses a picker; stored recent-session paths have no UI consumer yet. Broad frontend read/write command grants are replaced by text-file grants, preserving the dialog-provided path scope.
 - **Tailing around comparisons**: The comparison uses a fixed snapshot while the source log continues to receive live rows. Closing the comparison shows the updated log. Late tail events cannot refill a closed merged view.
 

@@ -117,6 +117,27 @@ describe("real invoke build and UI paths", () => {
     }
     expect(useLogStore.getState().entries).toHaveLength(1);
   });
+  it("limits Log Explorer availability guidance to the firewall file in a mixed timeline", async () => {
+    const bundle = syntheticTimeline();
+    bundle.sources.push({
+      idx: 1,
+      kind: "intuneEvents",
+      path: "/synthetic/ime",
+      displayName: "Synthetic IME directory",
+      color: "#654321",
+      entryCount: 0,
+      timestampExcluded: 5,
+    });
+    useTimelineStore.getState().setBundle(bundle);
+    render(<TimelineWorkspace />);
+
+    const firewall = await screen.findByText(/Excluded 3 records from Synthetic firewall because they have no absolute timestamp/);
+    const intune = screen.getByText(/Excluded 5 records from Synthetic IME directory because they have no absolute timestamp/);
+    expect(firewall).toBeVisible();
+    expect(firewall).toHaveTextContent("They remain available in Log Explorer.");
+    expect(intune).toBeVisible();
+    expect(intune).not.toHaveTextContent(/Log Explorer/i);
+  });
   it("successful rebuild clears stale state and installs the new snapshot", async () => {
     useTimelineStore.getState().setBundle(syntheticTimeline());
     useTimelineStore.getState().reportQueryError(firewallTimelineError(), useTimelineStore.getState().requestOrigin());
