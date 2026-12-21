@@ -14,9 +14,9 @@
 //! [`WU_CLIENT_EVENTS`] and [`MDM_EVENTS`] are the ids this build maps. An id
 //! outside them is *not* dropped: it is counted in
 //! [`super::models::UpdateInputCoverage`], so "this build does not understand
-//! this event" stays distinguishable from "nothing happened". Adapters that
-//! decode a newer schema can steer classification through the documented
-//! named-data keys below without this table changing.
+//! this event" stays distinguishable from "nothing happened". Adapter keys can
+//! describe an unmapped client id when the record has no template version.
+//! An explicit version must be supported for that particular event id.
 
 use std::sync::OnceLock;
 
@@ -662,7 +662,7 @@ pub enum EventClassification {
     Policy(Box<PolicyObservation>),
     /// An update-chain reading, routed to the update chain.
     Update(Box<UpdateObservation>),
-    /// A modeled provider, but an event id this build does not map.
+    /// A modeled provider whose event id or template version is unmapped.
     UnmappedEventId(u32),
     /// A provider this leaf does not model at all.
     UnknownProvider(String),
@@ -698,13 +698,16 @@ pub fn classify_event(event: &NormalizedWindowsEvent) -> EventClassification {
 
 /// Classify one `Microsoft-Windows-WindowsUpdateClient` event.
 ///
-/// Returns `None` when neither the id table nor the documented adapter keys can
-/// say what phase the event belongs to. That `None` becomes an explicit unmapped
-/// count, never a silent drop.
+/// Unsupported templates return `None` so the caller records a coverage gap.
 pub fn classify_update_client_event(event: &NormalizedWindowsEvent) -> Option<UpdateObservation> {
-    let (mut phase, mut outcome) = match wu_client_event(event.event_id) {
-        Some(mapped) => mapped,
-        None => adapter_phase(&event.named_data)?,
+    // Every mapped id has version 0. Only the listed ids also have version 1.
+    // https://github.com/repnz/etw-providers-docs/blob/d5f68e8acda5da154ab44e405b610dd8c2ba1164/Manifests-Win10-18990/Microsoft-Windows-WindowsUpdateClient.xml
+    let mapped = wu_client_event(event.event_id);
+    let (mut phase, mut outcome) = match event.event_version {
+        None => mapped.or_else(|| adapter_phase(&event.named_data))?,
+        Some(0) => mapped?,
+        Some(1) if matches!(event.event_id, 19 | 20 | 25 | 26 | 31 | 41 | 43 | 44) => mapped?,
+        _ => return None,
     };
 
     // Event 26 reports how many updates a successful detection found. Zero is

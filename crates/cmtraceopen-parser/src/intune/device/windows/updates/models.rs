@@ -747,9 +747,9 @@ impl Default for ChainLinkage {
 pub struct UpdateInputCoverage {
     /// Events from a provider this leaf does not model.
     pub unknown_provider_events: u32,
-    /// Events from a modeled provider whose event id this build does not map.
+    /// Events from a modeled provider with an unmapped id or template version.
     pub unmapped_event_ids: u32,
-    /// Sorted, deduplicated list of the unmapped ids, so a reader can act.
+    /// Sorted, deduplicated ids of the affected records.
     pub unmapped_event_id_list: Vec<u32>,
     /// Sorted, deduplicated list of unmodeled providers seen.
     pub unknown_providers: Vec<String>,

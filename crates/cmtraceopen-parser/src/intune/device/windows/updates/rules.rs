@@ -791,7 +791,7 @@ fn push_unknown_schema(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFindi
     let mut parts = Vec::new();
     if coverage.unmapped_event_ids > 0 {
         parts.push(format!(
-            "{} record(s) from a modeled provider carried event id(s) {} that this build does not map",
+            "{} record(s) from a modeled provider used an unmapped id or template version (event ids: {})",
             coverage.unmapped_event_ids,
             coverage
                 .unmapped_event_id_list
@@ -817,7 +817,7 @@ fn push_unknown_schema(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFindi
             "{}. Those records are retained but contribute to no conclusion, so an absent signal here does not mean the event did not occur.",
             parts.join("; ")
         ),
-        &["Update the analyzer's event tables, or supply the phase through the documented adapter keys"],
+        &["Check the provider's event template and update the analyzer's event tables"],
         coverage.evidence.clone(),
         Vec::new(),
     ));
