@@ -77,7 +77,7 @@ function registryExport(filePath: string): ParseResult {
   return {
     ...result,
     formatDetected: "Plain",
-    parserSelection: { ...result.parserSelection!, parser: "registry" },
+    parserSelection: { ...result.parserSelection, parser: "registry" },
   };
 }
 
@@ -526,7 +526,7 @@ describe("a long selection", () => {
 describe("a folder", () => {
   const folder = "C:\\logs\\bundle";
   const files = ["one.log", "two.log"].map((name) => `${folder}\\${name}`);
-  const getName = (path: string) => path.split("\\").pop()!;
+  const getName = (path: string) => path.slice(path.lastIndexOf("\\") + 1);
 
   function listing(
     paths: string[],

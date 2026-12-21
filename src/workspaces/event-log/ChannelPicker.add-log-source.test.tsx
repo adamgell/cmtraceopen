@@ -177,9 +177,10 @@ describe("adding a text log from the channel pane", () => {
 
     await add("Add log file\u2026", [MSI]);
 
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Could not add msi-verbose.log: The file is locked. 1 text log is now correlated.",
+    expect(within(section()).getByRole("alert").textContent).toBe(
+      "Could not add msi-verbose.log: The file is locked.",
     );
+    expect(within(section()).getByRole("status")).toHaveTextContent("1 text log is now correlated.");
     expect(within(section()).getByText("IntuneManagementExtension.log")).toBeInTheDocument();
     expect(within(section()).getByText("3 entries")).toBeInTheDocument();
   });

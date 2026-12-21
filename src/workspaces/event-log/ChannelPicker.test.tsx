@@ -963,6 +963,7 @@ describe("the Add log source link", () => {
 
       expect(alertRegion()).toBe(alert);
       expect(alert).toBeEmptyDOMElement();
+      expect(statusRegion()).toBeEmptyDOMElement();
       expect(screen.queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
       expect(link()).toHaveFocus();
     });
@@ -972,14 +973,14 @@ describe("the Add log source link", () => {
     ["failed", "Could not add b.log: The file is locked."],
     ["rejected", "Not added: x.reg is a registry file, which opens in the Log workspace."],
     ["notAdded", "Not added: b.log holds no entries."],
-  ] as const)("shows a %s add as an alert that ends with how many text logs are correlated", async (status, message) => {
+  ] as const)("alerts for a %s add and reports the count politely", async (status, message) => {
     addLogSourceMock.mockResolvedValue({ status, message });
     render(<ChannelPicker />);
 
     await addFile();
 
-    expect(alertRegion()).toHaveTextContent(`${message} No text log is now correlated.`);
-    expect(statusRegion()).toBeEmptyDOMElement();
+    expect(alertRegion().textContent).toBe(message);
+    expect(statusRegion().textContent).toBe("No text log is now correlated.");
     expect(link()).toHaveFocus();
   });
 
@@ -1008,16 +1009,20 @@ describe("the Add log source link", () => {
     expect(screen.queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
   });
 
-  it("keeps the sentence true when the correlated set changes under a report that is still showing", async () => {
-    addLogSourceMock.mockResolvedValue({ status: "failed", message: "Could not add b.log: boom." });
+  it("keeps later source counts in the original polite status region after a failure", async () => {
+    const message = "Could not add b.log: boom.";
+    addLogSourceMock.mockResolvedValue({ status: "failed", message });
     render(<ChannelPicker />);
+    const status = statusRegion();
     await addFile();
-    expect(alertRegion()).toHaveTextContent("Could not add b.log: boom. No text log is now correlated.");
+    expect(alertRegion().textContent).toBe(message);
+    expect(status.textContent).toBe("No text log is now correlated.");
 
     act(() =>
       useLogStore.setState({ sourceOpenMode: "merged", entries: [textLog("C:\\logs\\a.log", 1)] }),
     );
-    expect(alertRegion()).toHaveTextContent("Could not add b.log: boom. 1 text log is now correlated.");
+    expect(alertRegion().textContent).toBe(message);
+    expect(status.textContent).toBe("1 text log is now correlated.");
 
     act(() =>
       useLogStore.setState({
@@ -1025,9 +1030,9 @@ describe("the Add log source link", () => {
         entries: [textLog("C:\\logs\\a.log", 1), textLog("C:\\logs\\c.log", 2)],
       }),
     );
-    expect(alertRegion()).toHaveTextContent("Could not add b.log: boom. 2 text logs are now correlated.");
-    // The historical part is not rewritten.
-    expect(alertRegion().textContent).toMatch(/^Could not add b\.log: boom\. /);
+    expect(statusRegion()).toBe(status);
+    expect(status.textContent).toBe("2 text logs are now correlated.");
+    expect(alertRegion().textContent).toBe(message);
   });
 
   describe("the state sentence is its own node in a region that is not atomic", () => {
@@ -1061,20 +1066,22 @@ describe("the Add log source link", () => {
       await failedAdd();
 
       const message = within(alertRegion()).getByText("Could not add b.log: boom.");
-      const sentence = within(alertRegion()).getByText("No text log is now correlated.");
+      const sentence = within(statusRegion()).getByText("No text log is now correlated.");
       expect(sentence).not.toBe(message);
       expect(sentence.textContent).toBe("No text log is now correlated.");
       expect(message.textContent).toBe("Could not add b.log: boom.");
-      expect(sentence.parentElement).toBe(alertRegion());
+      expect(sentence.parentElement).toBe(statusRegion());
       expect(message.parentElement).toBe(alertRegion());
     });
 
     it("changes only the sentence node when the count really changes", async () => {
       await failedAdd();
       const message = within(alertRegion()).getByText("Could not add b.log: boom.");
-      const sentence = within(alertRegion()).getByText("No text log is now correlated.");
+      const sentence = within(statusRegion()).getByText("No text log is now correlated.");
       const observer = new MutationObserver(() => undefined);
-      observer.observe(alertRegion(), { subtree: true, childList: true, characterData: true });
+      for (const region of [alertRegion(), statusRegion()]) {
+        observer.observe(region, { subtree: true, childList: true, characterData: true });
+      }
 
       act(() => sourcesInStore("C:\\logs\\a.log"));
 
@@ -1085,14 +1092,16 @@ describe("the Add log source link", () => {
       // reader that announces changes announces the sentence once and not the report again.
       expect(records.every((record) => sentence.contains(record.target))).toBe(true);
       expect(message.textContent).toBe("Could not add b.log: boom.");
-      expect(within(alertRegion()).getByText("1 text log is now correlated.")).toBe(sentence);
+      expect(within(statusRegion()).getByText("1 text log is now correlated.")).toBe(sentence);
     });
 
     it("holds the count at its last settled value while the log store loads, and then shows the settled one", async () => {
       await failedAdd();
-      const sentence = within(alertRegion()).getByText("No text log is now correlated.");
+      const sentence = within(statusRegion()).getByText("No text log is now correlated.");
       const observer = new MutationObserver(() => undefined);
-      observer.observe(alertRegion(), { subtree: true, childList: true, characterData: true });
+      for (const region of [alertRegion(), statusRegion()]) {
+        observer.observe(region, { subtree: true, childList: true, characterData: true });
+      }
 
       // A folder load moves the source first and the entries last: the list passes through values
       // that no load settled on.
@@ -1115,7 +1124,8 @@ describe("the Add log source link", () => {
     it("shows a real change at once when nothing is loading", async () => {
       await failedAdd();
       act(() => sourcesInStore("C:\\logs\\a.log", "C:\\logs\\b.log"));
-      expect(alertRegion()).toHaveTextContent("Could not add b.log: boom. 2 text logs are now correlated.");
+      expect(alertRegion().textContent).toBe("Could not add b.log: boom.");
+      expect(statusRegion().textContent).toBe("2 text logs are now correlated.");
     });
   });
 
@@ -1132,10 +1142,13 @@ describe("the Add log source link", () => {
       fireEvent.click(screen.getByRole("menuitem", { name: "Add log folder\u2026" }));
     });
     expect(alertRegion()).toBeEmptyDOMElement();
+    expect(statusRegion()).toBeEmptyDOMElement();
     await act(async () => {
       pending.resolve({ status: "cancelled" });
       await pending.promise;
     });
+    expect(alertRegion()).toBeEmptyDOMElement();
+    expect(statusRegion()).toBeEmptyDOMElement();
   });
 
   it("takes its text sizes from the pane, which takes them from the list font size", async () => {
@@ -2139,7 +2152,7 @@ describe("contrast of everything the pane renders", () => {
     "meets the same floors for the Add log source link and a failed add's report in %s",
     async (_id, theme) => {
       const reported = "Could not add b.log: The file is locked.";
-      const message = `${reported} No text log is now correlated.`;
+      const count = "No text log is now correlated.";
       resetPane({ channels: [channel("System", "enabled")] });
       useUiStore.setState({ themeId: theme.id });
       addLogSourceMock.mockReset().mockResolvedValue({ status: "failed", message: reported });
@@ -2148,7 +2161,9 @@ describe("contrast of everything the pane renders", () => {
       await act(async () => {
         fireEvent.click(screen.getByRole("menuitem", { name: "Add log file\u2026" }));
       });
-      expect(screen.getByRole("alert")).toHaveTextContent(message);
+      expect(screen.getByRole("alert").textContent).toBe(reported);
+      const section = screen.getByRole("region", { name: "Also correlating" });
+      expect(within(section).getByRole("status").textContent).toBe(count);
 
       // The report's text sets its own color, so the harness reads it: the message and the state
       // sentence are separate nodes, each measured.

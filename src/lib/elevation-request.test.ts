@@ -197,8 +197,8 @@ describe("textLogRestoreWorkspace", () => {
 
   it("supports every registered workspace and text-log restore target in AppWorkspace", () => {
     const body = /pub enum AppWorkspace \{([^}]*)\}/.exec(backendElevationSource)?.[1];
-    expect(body, "pub enum AppWorkspace was not found in elevation/mod.rs").toBeDefined();
-    const variants = body!
+    if (body === undefined) throw new Error("pub enum AppWorkspace was not found in elevation/mod.rs");
+    const variants = body
       .split(",")
       .map((variant) => variant.trim())
       .filter((variant) => /^[A-Z]\w*$/.test(variant))

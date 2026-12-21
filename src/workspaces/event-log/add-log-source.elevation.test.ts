@@ -143,8 +143,12 @@ async function deniedAddFromEventLogs(kind: "file" | "folder"): Promise<RestoreT
   expect(outcome.status).toBe("failed");
 
   // The offer is fire and forget: it opens the confirmation after the probe answers.
-  await vi.waitFor(() => expect(useUiStore.getState().elevationPrompt).not.toBeNull());
-  return ticketFor(useUiStore.getState().elevationPrompt!.request);
+  const prompt = await vi.waitFor(() => {
+    const { elevationPrompt } = useUiStore.getState();
+    if (elevationPrompt === null) throw new Error("Waiting for the elevation prompt");
+    return elevationPrompt;
+  });
+  return ticketFor(prompt.request);
 }
 
 describe("a denied add from Event Logs", () => {
