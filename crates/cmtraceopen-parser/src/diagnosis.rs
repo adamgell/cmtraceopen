@@ -109,6 +109,15 @@ impl EvidenceRef {
         }
     }
 
+    // Reused event numbers can lead to different citations at one navigation target.
+    fn summary_key(&self) -> (String, Option<&EventEvidenceRef>) {
+        let event = match self {
+            Self::Event(event) => Some(event),
+            _ => None,
+        };
+        (self.stable_id(), event)
+    }
+
     /// Returns the source-native pointer or raw identifier for display and export.
     pub fn source_reference(&self) -> String {
         match self {
@@ -152,7 +161,7 @@ impl TextLogEvidenceRef {
 }
 
 /// Coordinates for a normalized event record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventEvidenceRef {
     pub source: String,
@@ -3811,25 +3820,26 @@ pub fn summarize_cross_source(
 ) -> DiagnosisSummary {
     let mut findings = Vec::new();
     let mut coverage_gaps = Vec::new();
-    let mut evidence = BTreeMap::<String, EvidenceRef>::new();
+    let mut evidence = BTreeMap::new();
     for event in &events {
         for reference in &event.evidence {
-            evidence.insert(reference.stable_id(), reference.clone());
+            evidence.insert(reference.summary_key(), reference);
         }
         findings.extend(event.findings.clone());
     }
     findings.extend(text_findings);
     for finding in &findings {
         for reference in &finding.evidence {
-            evidence.insert(reference.stable_id(), reference.clone());
+            evidence.insert(reference.summary_key(), reference);
         }
         for gap in &finding.coverage_gaps {
             for reference in &gap.evidence {
-                evidence.insert(reference.stable_id(), reference.clone());
+                evidence.insert(reference.summary_key(), reference);
             }
             coverage_gaps.push(gap.clone());
         }
     }
+    let evidence: Vec<_> = evidence.into_values().cloned().collect();
     coverage_gaps.sort_by(|left, right| left.id.cmp(&right.id));
     coverage_gaps.dedup_by(|left, right| left.id == right.id);
     let correlations = correlations
@@ -3888,7 +3898,7 @@ pub fn summarize_cross_source(
     };
     DiagnosisSummary {
         findings,
-        evidence: evidence.into_values().collect(),
+        evidence,
         coverage_gaps,
         correlations,
         events,

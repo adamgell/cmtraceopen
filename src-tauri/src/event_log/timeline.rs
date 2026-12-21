@@ -867,7 +867,7 @@ enum PendingEventItem {
 }
 
 struct PendingEvent {
-    sort_timestamp: i64,
+    sort_timestamp: Option<i64>,
     sort_severity: TimelineSeverity,
     item: PendingEventItem,
 }
@@ -1011,7 +1011,6 @@ impl TimelineBuilder {
         }
         let origin_was_compacted = compact_timeline_origin(&mut origin);
         let parsed_timestamp = parsed_timestamp_epoch(record);
-        let sort_timestamp = parsed_timestamp.unwrap_or(0);
         let sort_severity = severity_of(record.level);
         let message_was_compacted = record.message.len() > MAX_TIMELINE_MESSAGE_BYTES;
         let item = match from_event_with_timestamp(record, origin, parsed_timestamp) {
@@ -1037,7 +1036,7 @@ impl TimelineBuilder {
             }
         };
         self.events.push(PendingEvent {
-            sort_timestamp,
+            sort_timestamp: parsed_timestamp,
             sort_severity,
             item,
         });
@@ -1203,7 +1202,8 @@ impl TimelineBuilder {
 
     #[cfg(test)]
     fn retained_sort_metadata_bytes(&self) -> usize {
-        self.events.len() * (std::mem::size_of::<i64>() + std::mem::size_of::<TimelineSeverity>())
+        self.events.len()
+            * (std::mem::size_of::<Option<i64>>() + std::mem::size_of::<TimelineSeverity>())
     }
 
     #[cfg(test)]
@@ -1284,6 +1284,8 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[E
 
 #[cfg(test)]
 mod tests {
+    mod timeline_projection;
+
     use super::*;
     fn record(timestamp_epoch: i64, message: &str, level: EvtxLevel) -> EvtxRecord {
         EvtxRecord {
