@@ -303,17 +303,18 @@ impl EventLogAnalysisSession {
                 if let DiagnosisRecordIdentity::Malformed { detail } = &identity {
                     *self.identity_gap_counts.entry(detail.clone()).or_default() += 1;
                     sanitize_malformed_timeline_record(&mut record);
+                    // Sanitization discarded evidence needed to prove two rows are copies.
                     self.builder
                         .as_mut()
                         .expect("active builder checked above")
-                        .push_event_record(&record);
+                        .push_analysis_record(&record, true);
                     continue;
                 }
             }
             self.builder
                 .as_mut()
                 .expect("active builder checked above")
-                .push_event_record(&record);
+                .push_analysis_record(&record, original_serialized_bytes.is_some());
 
             match record.origin_kind {
                 EvtxOriginKind::Event => {
@@ -437,7 +438,7 @@ impl EventLogAnalysisSession {
                 timeline.coverage_gaps.push(TimelineCoverageGap {
                     source: TIMELINE_TRANSPORT_PROJECTION_SOURCE.to_string(),
                     reason: format!(
-                        "timeline transport projection affected {} rows totaling {} original serialized bytes and {} retained bytes; omitted identity or derived fields may limit correlation while full records remain in the event grid or log view",
+                        "timeline transport projection affected {} rows totaling {} original serialized bytes and {} retained bytes; omitted identity or derived fields prevent projected events from proving exact matches while full records remain in the event grid or log view",
                         self.projected_row_count,
                         self.projected_original_bytes,
                         self.projected_retained_bytes,
@@ -2036,6 +2037,89 @@ mod tests {
     }
 
     #[test]
+    fn projected_competitors_cannot_prove_an_exact_activity_pair() {
+        use cmtraceopen_parser::unified_timeline::TimelineCorrelationStrength;
+
+        // Equal-length original XML can differ even when both projections are identical.
+        let first: EventLogAnalysisRecordInput = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/projected-activity-event.json"
+        ))
+        .unwrap();
+        let mut second = first.clone();
+        second.record.id = 4;
+        let peer = EventLogAnalysisRecordInput::complete(correlated_records(3).pop().unwrap());
+        let mut session = EventLogAnalysisSession::new("test-session".to_string());
+        session
+            .append_inputs(vec![first, second, peer], Vec::new())
+            .unwrap();
+        let status = session.finalize().unwrap();
+        assert_eq!(status.total_items, 3);
+        let page = session.page(0, 3).unwrap();
+        assert!(page
+            .coverage_gaps_preview
+            .iter()
+            .any(|gap| gap.source == TIMELINE_TRANSPORT_PROJECTION_SOURCE));
+        assert!(
+            page.edges_preview
+                .iter()
+                .all(|edge| edge.strength != TimelineCorrelationStrength::Exact),
+            "{:?}",
+            page.edges_preview
+        );
+    }
+
+    #[test]
+    fn projected_peer_only_weakens_its_own_activity_after_replay() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_timeline, TimelineCorrelationStrength,
+        };
+
+        let mut projected: EventLogAnalysisRecordInput = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/projected-activity-event.json"
+        ))
+        .unwrap();
+        projected.record.id = 6;
+        projected.record.event_record_id = 0;
+        projected.record.event_record_id_text = None;
+        let mut inputs = vec![projected];
+        inputs.extend(
+            correlated_records(5)
+                .into_iter()
+                .skip(1)
+                .map(EventLogAnalysisRecordInput::complete),
+        );
+        let mut session = EventLogAnalysisSession::new("test-session".to_string());
+        session.append_inputs(inputs, Vec::new()).unwrap();
+        assert_eq!(session.finalize().unwrap().total_items, 5);
+        let timeline = session.timeline.as_ref().unwrap();
+        assert_eq!(timeline.edges.len(), 2);
+        let pair = |activity: &str| {
+            timeline
+                .edges
+                .iter()
+                .find(|edge| edge.key.value == activity)
+                .unwrap()
+        };
+        let affected = pair("{00000001-0000-0000-0000-000000000000}");
+        assert_eq!(affected.strength, TimelineCorrelationStrength::Ambiguous);
+        assert!(affected
+            .coverage
+            .gap
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("transport projection"));
+        let unaffected = pair("{00000002-0000-0000-0000-000000000000}");
+        assert_eq!(unaffected.strength, TimelineCorrelationStrength::Exact);
+        assert!(unaffected.coverage.gap.is_none());
+
+        let decoded: UnifiedTimeline =
+            serde_json::from_slice(&serde_json::to_vec(timeline).unwrap()).unwrap();
+        let (edges, _) = correlate_timeline(&decoded.items, &decoded.unplaced);
+        assert_eq!(edges, timeline.edges);
+    }
+
+    #[test]
     fn projected_record_preserves_timeline_and_groups_diagnosis_uncertainty() {
         let mut session = EventLogAnalysisSession::new("test-session".to_string());
         let mut projected = record(1, 1, "ordinary projected event");
@@ -3180,6 +3264,39 @@ mod tests {
             .contains(&format!("omitted {omitted_findings} of ")));
         assert!(gap.detail.contains("omitted 0 nested detail rows"));
         assert_projection_redacts_fixture_machine(&bounded, machine);
+    }
+
+    #[test]
+    fn malformed_session_rows_cannot_prove_copies_after_sanitization() {
+        use cmtraceopen_parser::unified_timeline::{origin_id, TimelineOrigin};
+
+        let mut first = record(1234, 1_000, "malformed identity");
+        first.event_record_id_text = Some("not-decimal".into());
+        first.activity_id = Some("{first-activity}".into());
+        let mut second = first.clone();
+        second.raw_xml =
+            "<Event><System><EventRecordID>1234</EventRecordID></System></Event>".into();
+        let page = finalized_session(vec![first, second]).page(0, 2).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_ne!(
+            origin_id(&page.items[0].origin),
+            origin_id(&page.items[1].origin)
+        );
+        assert_eq!(page.total_edges, 0);
+        assert_eq!(page.total_coverage_gaps, 1);
+        assert_eq!(
+            page.coverage_gaps_preview[0].source,
+            "event-record-identity"
+        );
+        assert!(page.items.iter().all(|item| matches!(
+            &item.origin,
+            TimelineOrigin::Event {
+                activity_id: None,
+                duplicate_of: None,
+                observation_digest: None,
+                ..
+            }
+        )));
     }
 
     #[test]

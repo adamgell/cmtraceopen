@@ -1834,13 +1834,16 @@ describe("records that arrive in batches while the query runs", () => {
     expect(useEvtxStore.getState().coverageGaps).toEqual([]);
   });
 
-  it("remaps selection when a query merge reorders records", async () => {
-    const selected = { ...record("Selection", 100), id: 1 } as unknown as EvtxRecord;
+  it.each([1, 100])("remaps selection when a query merge inserts producer ID %i", async (recordId) => {
+    const selected: EvtxRecord = {
+      ...record("Selection", 100), id: 1, message: "Selected event",
+      level: "Information", mapped: undefined,
+    };
     useEvtxStore.setState({ records: [selected], selectedRecordId: 1 });
     invoke.mockImplementationOnce(async () => {
       emitTerminal("Selection", 0, 2);
       return {
-        records: [{ ...record("Selection", 1), id: 0 }],
+        records: [{ ...record("Selection", recordId), id: 0, timestampEpoch: 1 }],
         channels: [{ name: "Selection", eventCount: 2, sourceType: "live" as const }],
         totalRecords: 2,
         parseErrors: 0,
@@ -1851,8 +1854,8 @@ describe("records that arrive in batches while the query runs", () => {
     await useEvtxStore.getState().queryChannels(["Selection"]);
 
     const state = useEvtxStore.getState();
-    expect(state.records.map((item) => item.eventRecordId)).toEqual([1, 100]);
-    expect(state.records[state.selectedRecordId ?? -1]?.eventRecordId).toBe(100);
+    expect(state.records.map((item) => item.eventRecordId)).toEqual([recordId, 100]);
+    expect(state.records[state.selectedRecordId ?? -1]?.message).toBe("Selected event");
   });
 
   it("remaps selection when enumerate merges a refreshed channel", async () => {
@@ -1881,6 +1884,71 @@ describe("records that arrive in batches while the query runs", () => {
     expect(state.records[state.selectedRecordId ?? -1]?.eventRecordId).toBe(100);
   });
 
+  it.each([
+    ["select", "batch"],
+    ["clear", "batch"],
+    ["select", "reply"],
+    ["clear", "reply"],
+  ])("honors an explicit %s during refresh when the old row returns in a %s", async (action, via) => {
+    const original = { ...streamedRecord("Application", 42), id: 0, timestampEpoch: 1_042 };
+    const newer = { ...original, timestampEpoch: original.timestampEpoch + 1, message: "Selected event" };
+    useEvtxStore.setState({
+      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+      loadedChannels: new Set(["Application"]),
+      records: [original],
+      selectedRecordId: 0,
+    });
+    const reply = deferred<unknown>();
+    invoke.mockReturnValueOnce(reply.promise);
+    const refresh = useEvtxStore.getState().refreshLoadedChannels();
+    await Promise.resolve();
+    emitBatch("Application", 0, [newer]);
+    await Promise.resolve();
+
+    const visible = useEvtxStore.getState();
+    expect(visible.records).toEqual([newer]);
+    expect(visible.selectedRecordId).toBeNull();
+    visible.setSelectedRecordId(action === "select" ? newer.id : null);
+
+    if (via === "batch") {
+      emitBatch("Application", 1, [{ ...original }]);
+      await Promise.resolve();
+    }
+    const beforeReply = useEvtxStore.getState().selectedRecordId;
+    emitTerminal("Application", via === "batch" ? 2 : 1, 2);
+    reply.resolve({ ...streamedReply("Application", 2), records: via === "reply" ? [{ ...original }] : [] });
+    await refresh;
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map((row) => row.message)).toEqual([original.message, newer.message]);
+    const expected = action === "select" ? 1 : null;
+    if (via === "batch") expect(beforeReply).toBe(expected);
+    expect(state.selectedRecordId).toBe(expected);
+  });
+
+  it("keeps the pending selection until its channel finishes enumeration", async () => {
+    const selected = streamedRecord("System", 100);
+    const channels = ["Application", "System"].map((name) => ({
+      name, eventCount: 1, sourceType: "live" as const,
+    }));
+    useEvtxStore.setState({ records: [selected], selectedRecordId: selected.id });
+    const system = deferred<void>();
+    invoke.mockImplementation(async (command: string, args: { channels: string[]; requestId: string }) => {
+      if (command === "evtx_enumerate_channels") return channels;
+      const [channel] = args.channels;
+      if (channel === "System") await system.promise;
+      emitTerminal(channel, 0, 1, args.requestId);
+      const row = channel === "System" ? selected : streamedRecord(channel, 1);
+      return { ...streamedReply(channel, 1), records: [row] };
+    });
+    const loading = useEvtxStore.getState().enumerateChannels();
+    await vi.waitFor(() => expect(useEvtxStore.getState().loadedChannels.has("Application")).toBe(true));
+    system.resolve();
+    await loading;
+    const state = useEvtxStore.getState();
+    expect(state.records[state.selectedRecordId ?? -1]?.channel).toBe("System");
+  });
+
   it("remaps selection when refresh merges a replacement channel", async () => {
     const selected = { ...record("Application", 100), id: 1 } as unknown as EvtxRecord;
     useEvtxStore.setState({
@@ -1907,6 +1975,31 @@ describe("records that arrive in batches while the query runs", () => {
 
     const state = useEvtxStore.getState();
     expect(state.records[state.selectedRecordId ?? -1]?.eventRecordId).toBe(100);
+  });
+
+  it.each([1, 2])("counts only producerless occurrences when refreshing selection %i", async (selectedRecordId) => {
+    const numbered: EvtxRecord = {
+      ...record("Application", 10), level: "Information", mapped: undefined,
+    };
+    const first = { ...numbered, id: 1, eventRecordId: 0, eventRecordIdText: null };
+    const records = [numbered, first, { ...first, id: 2 }];
+    useEvtxStore.setState({
+      channels: [{ name: "Application", eventCount: 3, sourceType: "live" }],
+      loadedChannels: new Set(["Application"]),
+      records,
+      selectedRecordId,
+    });
+    invoke.mockImplementationOnce(async () => {
+      emitBatch("Application", 0, [record("Application", 1), ...records.map((row) => ({ ...row }))]);
+      emitTerminal("Application", 1, 4);
+      return streamedReply("Application", 4);
+    });
+
+    await useEvtxStore.getState().refreshLoadedChannels();
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map((row) => row.eventRecordId)).toEqual([1, 10, 0, 0]);
+    expect(state.selectedRecordId).toBe(selectedRecordId + 1);
   });
 
   it("preserves a selected producer-less row when refresh returns a clone", async () => {
@@ -1995,6 +2088,40 @@ describe("records that arrive in batches while the query runs", () => {
     expect(records.filter((item) => item.eventRecordId === 0)).toHaveLength(2);
   });
 
+  it("reconciles overlapping numbered copies without serializing event payloads", async () => {
+    const payload = "overlap-payload-".repeat(256);
+    const rows = Array.from({ length: 32 }, (_, index) => ({
+      ...streamedRecord("Application", index + 1),
+      message: payload,
+      eventData: [{ name: "Data", value: payload }],
+      rawXml: `<Event><EventData>${payload}</EventData></Event>`,
+    }));
+    const copies = rows.map((row) => ({
+      ...row,
+      eventData: row.eventData.map((field) => ({ ...field })),
+    }));
+    invoke.mockImplementationOnce(async () => {
+      emitBatch("Application", 0, rows);
+      emitTerminal("Application", 1, rows.length + copies.length);
+      return { ...streamedReply("Application", rows.length + copies.length), records: copies };
+    });
+
+    const stringify = vi.spyOn(JSON, "stringify");
+    let serializedPayload = false;
+    try {
+      await useEvtxStore.getState().queryChannels(["Application"]);
+      serializedPayload = stringify.mock.results.some(
+        ({ value }) => typeof value === "string" && value.includes(payload)
+      );
+    } finally {
+      stringify.mockRestore();
+    }
+    const state = useEvtxStore.getState();
+    expect(state.records.map((row) => row.eventRecordId)).toEqual(rows.map((row) => row.eventRecordId));
+    expect(state.coverageGaps).toEqual([]);
+    expect(serializedPayload).toBe(false);
+  });
+
   it("deduplicates equivalent numeric and textual producer IDs without a false shortfall", async () => {
     const numeric = { ...record("Application", 42), eventRecordIdText: undefined };
     const textual = { ...numeric, eventRecordIdText: "00042" };
@@ -2015,6 +2142,33 @@ describe("records that arrive in batches while the query runs", () => {
     const state = useEvtxStore.getState();
     expect(state.records).toHaveLength(1);
     expect(state.records[0].eventRecordId).toBe(42);
+    expect(state.coverageGaps).toEqual([]);
+  });
+
+  it("keeps distinct events with the same producer ID while reconciling a transport copy", async () => {
+    const later = { ...record("Application", 42), timestampEpoch: 2000, message: "Later event" };
+    const earlier = { ...later, timestampEpoch: 1000, message: "Earlier event" };
+    const sameInstant = { ...later, message: "Second event at the same instant" };
+    invoke.mockImplementationOnce(async () => {
+      emitBatch("Application", 0, [later, sameInstant]);
+      emitTerminal("Application", 1, 4);
+      return {
+        records: [earlier, { ...later, id: 99, eventRecordIdText: "00042" }],
+        channels: [{ name: "Application", eventCount: 4, sourceType: "live" as const }],
+        totalRecords: 4,
+        parseErrors: 0,
+        errorMessages: [],
+      };
+    });
+
+    await useEvtxStore.getState().queryChannels(["Application"]);
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map((item) => item.message)).toEqual([
+      "Earlier event",
+      "Later event",
+      "Second event at the same instant",
+    ]);
     expect(state.coverageGaps).toEqual([]);
   });
 });
