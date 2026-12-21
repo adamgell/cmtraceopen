@@ -389,7 +389,7 @@ describe("EventLogWorkspace status summary", () => {
 
       // An open that fails early bumps the generation while the build is still running.
       act(() => {
-        useEvtxStore.getState().supersedePendingLoad();
+        useEvtxStore.getState().beginSourceOpen().finish();
       });
       expect(useEvtxStore.getState().loadGeneration).toBe(snapshotGeneration + 1);
       await act(async () => resolveBuild(sessionResult("session-7", 3) as never));
@@ -426,7 +426,7 @@ describe("EventLogWorkspace status summary", () => {
       // openEventLogSources bumps the generation before it expands the source. A folder with no
       // .evtx files then throws, and the records, the session and its counts stay as they were.
       act(() => {
-        useEvtxStore.getState().supersedePendingLoad();
+        useEvtxStore.getState().beginSourceOpen().finish();
       });
 
       expect(correlation().analysis).not.toBeNull();

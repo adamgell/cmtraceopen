@@ -803,8 +803,6 @@ interface EvtxState {
   isLoading: boolean;
   loadingChannel: string | null;
   loadingProgress: number | null;
-  loadStartTime: number | null;
-  loadElapsedMs: number | null;
   loadError: string | null;
   coverageGaps: string[];
   sourceManifest: EventLogSourceManifest | null;
@@ -1050,8 +1048,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   loadError: null,
   loadingChannel: null,
   loadingProgress: null,
-  loadStartTime: null,
-  loadElapsedMs: null,
   loadGeneration: 0,
   coverageGaps: [],
   coverageDetails: [],
@@ -1283,7 +1279,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
 
         // Show channels immediately, then load events in parallel
         const selectedNames = new Set(availableCore);
-        const startTime = performance.now();
         captureSelectedRecord(get().records, get().selectedRecordId);
         set({
           channels: updatedChannels,
@@ -1294,10 +1289,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           isLoading: true,
           loadError: null,
           coverageGaps: emptyRemoteGaps,
-          loadStartTime: startTime,
           coverageDetails: [],
           archiveMembers: [],
-          loadElapsedMs: null,
           selectedChannels: selectedNames,
           loadedChannels: new Set<string>(),
           records: [],
@@ -1337,7 +1330,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             ...merged,
             channels: newChannels,
             loadedChannels: newLoaded,
-            loadElapsedMs: performance.now() - startTime,
             // Channels load one at a time and each may report its own gaps, so they accumulate
             // rather than replace. Deduplicated because re-querying a channel would otherwise
             // repeat the same line.
@@ -1420,7 +1412,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           isLoading: false,
           loadingChannel: null,
           loadingProgress: null,
-          loadElapsedMs: performance.now() - startTime,
           loadError: finalState.loadError ?? loadError,
         });
         if (refreshRequested) refreshBeforeLoad();
@@ -1769,7 +1760,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     }
     const generation = state.loadGeneration + 1;
     const remoteMachine = state.remoteMachine;
-    const startTime = performance.now();
     captureSelectedRecord(get().records, get().selectedRecordId);
     invalidateAllStreamedRecords(requestId);
     set({
@@ -1780,8 +1770,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadGeneration: generation,
       isLoading: true,
       loadError: mode === preserveSourceOpenError ? state.loadError : null,
-      loadStartTime: startTime,
-      loadElapsedMs: null,
       coverageGaps: [],
       coverageDetails: [],
       archiveMembers: [],
@@ -1929,7 +1917,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadError: finalState.loadError ?? loadError,
       loadingChannel: null,
       loadingProgress: null,
-      loadElapsedMs: performance.now() - startTime,
     });
     if (isCurrentRequest(requestId) && refreshRequested) refreshBeforeLoad();
   },
@@ -2476,8 +2463,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadedChannels: new Set<string>(),
       loadingChannel: null,
       loadingProgress: null,
-      loadStartTime: null,
-      loadElapsedMs: null,
       loadGeneration,
       filterLevels: new Set<EvtxLevel>(ALL_LEVELS),
       filterEventIds: "",
