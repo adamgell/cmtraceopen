@@ -47,7 +47,7 @@ struct ComparisonEventValue<'a> {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ComparisonRecord<'a> {
-    timestamp_epoch: i64,
+    timestamp_epoch: Option<i64>,
     provider: &'a str,
     channel: &'a str,
     event_id: u32,
@@ -128,7 +128,7 @@ impl ComparisonProjection {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ComparisonCountRecord {
-    timestamp_epoch: i64,
+    timestamp_epoch: Option<i64>,
     provider: String,
     channel: String,
     event_id: u32,
@@ -253,6 +253,45 @@ mod tests {
         assert_eq!(payload, to_value(projection.record(&expected)).unwrap());
         assert_eq!(payload["channel"], "ForwardedEvents");
         assert_eq!((resolution_calls, record_builds), (0, 0));
+    }
+
+    #[test]
+    fn comparison_batches_preserve_epoch_zero_and_unknown_time() {
+        use super::super::{event_node::parse_event_xml, rendered};
+        use cmtraceopen_parser::eventmap::MapRegistry;
+
+        let maps = MapRegistry::new();
+        let counts = ComparisonProjection::default();
+        let filtered = ComparisonProjection {
+            fields: HashSet::from([ComparisonField::Timestamp]),
+            ..Default::default()
+        };
+        for (time, expected) in [
+            ("<TimeCreated SystemTime='1970-01-01T00:00:00Z'/>", json!(0)),
+            ("", json!(null)),
+        ] {
+            let xml = format!(
+                "<Event><System><Provider Name='Fixture Provider'/><EventID>42</EventID>\
+                 <Level>2</Level>{time}<Channel>Application</Channel></System></Event>"
+            );
+            let parsed = parse_event_xml(&xml).expect("well-formed fixture");
+            let mut batch = QueryBatch::default();
+            batch.push_event(
+                Some(&counts),
+                &parsed,
+                "Application",
+                |_, _| panic!("count-only query resolved a message"),
+                |_, _, _| panic!("count-only query built a record"),
+            );
+            let record = rendered::parse_xml_to_record(&xml, "Application", &maps, None).unwrap();
+            for payload in [
+                to_value(&record).unwrap(),
+                to_value(&batch.counts[0]).unwrap(),
+                to_value(filtered.record(&record)).unwrap(),
+            ] {
+                assert_eq!(payload.get("timestampEpoch"), Some(&expected));
+            }
+        }
     }
 
     #[test]

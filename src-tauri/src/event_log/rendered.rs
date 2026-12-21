@@ -33,7 +33,7 @@ pub(super) struct RecordHeader {
     pub event_id: u32,
     pub level: EvtxLevel,
     pub timestamp: String,
-    pub timestamp_epoch: i64,
+    pub timestamp_epoch: Option<i64>,
 }
 
 pub(super) fn take_record_header(system: &mut SystemFields) -> RecordHeader {
