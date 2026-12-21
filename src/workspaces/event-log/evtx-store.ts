@@ -8,7 +8,7 @@ import {
   mergeTailCoverageDelivery,
   sourceCoverageMessages,
 } from "./evtx-coverage";
-import type { EvtxTimeZoneMode } from "./evtx-time";
+import { compareEventTimes, type EvtxTimeZoneMode } from "./evtx-time";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
@@ -127,7 +127,7 @@ function compareDecimalRecordIds(a: EvtxRecord, b: EvtxRecord): number {
 
 function compareStoredRecords(a: EvtxRecord, b: EvtxRecord): number {
   return (
-    a.timestampEpoch - b.timestampEpoch ||
+    compareEventTimes(a.timestampEpoch, b.timestampEpoch) ||
     a.sourceLabel.localeCompare(b.sourceLabel) ||
     a.channel.localeCompare(b.channel) ||
     compareDecimalRecordIds(a, b) ||
