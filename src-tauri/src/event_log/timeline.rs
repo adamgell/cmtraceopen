@@ -548,27 +548,27 @@ struct EventOccurrence {
 }
 
 fn event_occurrences<'a>(
-    origins: impl Iterator<Item = (&'a TimelineOrigin, Option<&'a i64>)> + Clone,
+    origins: impl Iterator<Item = (&'a TimelineOrigin, Option<(i64, TimelineSeverity)>)> + Clone,
     retained_len: usize,
 ) -> Vec<EventOccurrence> {
     // Borrow the IDs during planning so large input retains no second owned copy of every ID.
     let mut by_id = HashMap::new();
     let mut mixed_bases = std::collections::HashSet::new();
-    for (origin, timestamp) in origins.clone() {
+    for (origin, placement) in origins.clone() {
         if let TimelineOrigin::Event {
             stable_id,
             observation_digest,
             ..
         } = origin
         {
-            let (first, first_origin, first_time, reused, _) = by_id
+            let (first, first_origin, first_placement, reused, _) = by_id
                 .entry(event_origin_base_id(stable_id))
                 .or_insert((None, None::<&TimelineOrigin>, None, false, 0));
             if is_transport_projected(origin) {
                 continue;
             }
-            if let Some(time) = timestamp {
-                *reused |= *first_time.get_or_insert(time) != time;
+            if let Some(known) = placement {
+                *reused |= *first_placement.get_or_insert(known) != known;
             }
             // Compare public evidence before overlap projection hides a restored row.
             if let Some(previous) = *first_origin {
@@ -588,9 +588,9 @@ fn event_occurrences<'a>(
             }
         }
     }
-    let mut native_times = HashMap::new();
+    let mut native_placements = HashMap::new();
     if !mixed_bases.is_empty() {
-        for (origin, timestamp) in origins.clone() {
+        for (origin, placement) in origins.clone() {
             if let TimelineOrigin::Event {
                 stable_id,
                 observation_digest: Some(_),
@@ -599,10 +599,10 @@ fn event_occurrences<'a>(
             {
                 let base = event_origin_base_id(stable_id);
                 if mixed_bases.contains(base) && !is_transport_projected(origin) {
-                    native_times
+                    native_placements
                         .entry((base, event_record_fields(origin)))
                         .or_insert_with(std::collections::HashSet::new)
-                        .insert(timestamp);
+                        .insert(placement);
                 }
             }
         }
@@ -610,7 +610,7 @@ fn event_occurrences<'a>(
     let mut occupied = std::collections::HashSet::new();
     origins
         .enumerate()
-        .map(|(position, (origin, timestamp))| {
+        .map(|(position, (origin, placement))| {
             let TimelineOrigin::Event {
                 stable_id,
                 observation_digest,
@@ -645,12 +645,12 @@ fn event_occurrences<'a>(
                 repeated: first.is_some() && *reused,
                 restored_overlap: first.is_some()
                     && observation_digest.is_none()
-                    && native_times
+                    && native_placements
                         .get(&(base, event_record_fields(origin)))
-                        .is_some_and(|times| {
-                            timestamp.is_none()
-                                || times.contains(&None)
-                                || times.contains(&timestamp)
+                        .is_some_and(|placements| {
+                            placement.is_none()
+                                || placements.contains(&None)
+                                || placements.contains(&placement)
                         }),
             }
         })
@@ -834,8 +834,12 @@ fn refresh_correlations_with_limit(
         .skip(retained_origin_count)
         .take(omitted_origin_count)
         .chain(origins().filter(|origin| is_transport_projected(origin)));
-    let (edges, mut gaps, omission_witnesses) =
-        correlate_origins_with_prior_gaps(projection.origins, omitted_origins, prior_gaps);
+    let (edges, mut gaps, omission_witnesses) = correlate_origins_with_prior_gaps(
+        projection.origins,
+        omitted_origins,
+        prior_gaps,
+        &timeline.items,
+    );
     let reuse_gap = event_record_reuse_gap();
     if !gaps.contains(&reuse_gap) && has_reused_event_record_numbers(origins()) {
         gaps.push(reuse_gap);
@@ -1106,7 +1110,13 @@ impl TimelineBuilder {
         let mut unplaced = self.log_unplaced;
         let rows = placed
             .iter()
-            .map(|item| (&item.origin, item.omission, Some(&item.timestamp_ms)))
+            .map(|item| {
+                (
+                    &item.origin,
+                    item.omission,
+                    Some((item.timestamp_ms, item.severity)),
+                )
+            })
             .chain(
                 unplaced
                     .iter()
@@ -1122,7 +1132,9 @@ impl TimelineBuilder {
         let prior_gaps: Vec<_> = omissions.iter().collect();
         let retained_len = retained.clone().count();
         let pending = self.events.iter().map(|event| match &event.item {
-            PendingEventItem::Placed(item) => (&item.origin, Some(&item.timestamp_ms)),
+            PendingEventItem::Placed(item) => {
+                (&item.origin, Some((item.timestamp_ms, item.severity)))
+            }
             PendingEventItem::Unplaced(item) => (&item.origin, None),
         });
         let mut occurrences = event_occurrences(retained.chain(pending), retained_len).into_iter();

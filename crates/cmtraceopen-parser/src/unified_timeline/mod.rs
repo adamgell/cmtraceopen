@@ -24,7 +24,9 @@ use crate::intune::enrollment::windows::esp::{
 use crate::models::log_entry::{LogEntry, Severity};
 
 /// Severity normalized across both sides of the merge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum TimelineSeverity {
     /// Diagnostic detail, from a verbose event. Text logs have no equivalent.
@@ -1667,7 +1669,7 @@ pub fn correlate_timeline(
         .chain(unplaced.iter().map(|item| (&item.origin, item.omission)));
     let omissions = retained_omissions(rows.clone(), &[], &[]);
     let prior: Vec<_> = omissions.iter().collect();
-    let (edges, gaps, _) = correlate_origins_inner(
+    let (edges, gaps, _) = correlate_origins_with_prior_gaps(
         rows.map(|(origin, _)| origin),
         std::iter::empty(),
         &prior,
@@ -1805,11 +1807,14 @@ fn conflicting_event_ids<'a>(
     placed: &'a [TimelineItem],
     reused: &mut bool,
 ) -> HashSet<&'a str> {
-    let mut first_by_id = HashMap::<&str, (&TimelineOrigin, bool, Option<i64>)>::new();
+    let mut first_by_id =
+        HashMap::<&str, (&TimelineOrigin, bool, Option<(i64, TimelineSeverity)>)>::new();
+    let mut selected_copies = HashMap::new();
     let mut conflicts = HashSet::new();
     for &origin in origins {
         let TimelineOrigin::Event {
             stable_id,
+            duplicate_of,
             observation_digest,
             ..
         } = origin
@@ -1820,6 +1825,9 @@ fn conflicting_event_ids<'a>(
             continue;
         }
         let id = stable_id.as_str();
+        if duplicate_of.is_some() {
+            selected_copies.insert(event_copy_key(origin), id);
+        }
         let native = observation_digest.is_some();
         if let Some((first, first_native, _)) = first_by_id.get(id) {
             // Equal public keys cannot establish a replay across the JSON boundary.
@@ -1830,10 +1838,11 @@ fn conflicting_event_ids<'a>(
             first_by_id.insert(id, (origin, native, None));
         }
     }
-    // Separate JSON snapshots can assign one navigation ID to different occurrences.
+    // Separate snapshots can reuse a navigation ID or a copy link for another occurrence.
     for item in placed {
         let TimelineOrigin::Event {
             stable_id,
+            duplicate_of,
             record_id,
             record_id_text,
             ..
@@ -1844,9 +1853,25 @@ fn conflicting_event_ids<'a>(
         if is_transport_projected(&item.origin) {
             continue;
         }
-        if let Some((_, _, first_time)) = first_by_id.get_mut(stable_id.as_str()) {
-            if *first_time.get_or_insert(item.timestamp_ms) != item.timestamp_ms {
-                conflicts.insert(stable_id.as_str());
+        let id = if let Some(original) = duplicate_of {
+            let key = event_copy_key(&item.origin);
+            if let Some(&representative) = selected_copies.get(&key) {
+                representative
+            } else if first_by_id
+                .get(original.as_str())
+                .is_some_and(|(origin, _, _)| event_copy_key(origin) == key)
+            {
+                original.as_str()
+            } else {
+                continue;
+            }
+        } else {
+            stable_id.as_str()
+        };
+        if let Some((_, _, first_placement)) = first_by_id.get_mut(id) {
+            let placement = (item.timestamp_ms, item.severity);
+            if *first_placement.get_or_insert(placement) != placement {
+                conflicts.insert(id);
                 *reused |=
                     *record_id != 0 || usable_record_text(record_id_text.as_deref()).is_some();
             }
@@ -1860,24 +1885,12 @@ pub fn correlate_origins_with_omissions<'a>(
     origins: impl IntoIterator<Item = &'a TimelineOrigin>,
     omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
-    let (edges, gaps, _) = correlate_origins_with_prior_gaps(origins, omitted_origins, &[]);
+    let (edges, gaps, _) = correlate_origins_with_prior_gaps(origins, omitted_origins, &[], &[]);
     (edges, gaps)
 }
 
 /// Returns edges, display gaps and undisplayed omission witnesses for the next append.
 pub fn correlate_origins_with_prior_gaps<'a>(
-    origins: impl IntoIterator<Item = &'a TimelineOrigin>,
-    omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
-    prior_gaps: &[&TimelineCoverageGap],
-) -> (
-    Vec<TimelineCorrelationEdge>,
-    Vec<TimelineCoverageGap>,
-    Vec<TimelineCoverageGap>,
-) {
-    correlate_origins_inner(origins, omitted_origins, prior_gaps, &[])
-}
-
-fn correlate_origins_inner<'a>(
     origins: impl IntoIterator<Item = &'a TimelineOrigin>,
     omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
     prior_gaps: &[&TimelineCoverageGap],
