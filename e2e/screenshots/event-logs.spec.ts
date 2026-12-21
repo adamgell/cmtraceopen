@@ -26,6 +26,7 @@
  * These captures are the baseline of the CURRENT Event Logs UI.
  */
 import type { Locator } from "@playwright/test";
+import { compareEventTimes } from "../../src/workspaces/event-log/evtx-time";
 import { captureScreenshot, dismissSplash, expect, test } from "./helpers";
 import {
   EVENT_LOG_FIXTURE_NOW_EPOCH_MS,
@@ -361,7 +362,7 @@ test.describe("event-logs screenshots", () => {
     // fixture and the row height from the page, so this does not depend on either row height or
     // where the record falls.
     const newestFirst = [...buildParseResult().records].sort(
-      (a, b) => b.timestampEpoch - a.timestampEpoch,
+      (a, b) => compareEventTimes(b.timestampEpoch, a.timestampEpoch),
     );
     const targetIndex = newestFirst.findIndex((record) =>
       record.message.includes("Installation failed."),
