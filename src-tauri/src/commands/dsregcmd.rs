@@ -1911,6 +1911,16 @@ mod tests {
         assert_eq!(result.derived.confirmed_enrollment_count, None);
         assert!(!missing(&result));
 
+        let damaged = format!(
+            "{prefix}AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB]]\r\n\"EnrollmentState\"=dword:00000001\r\n"
+        );
+        let tasks = super::classify_enterprise_mgmt_tasks(native_task_output(0, b"[]"));
+        let result = analyze_with_tasks(Some(damaged.as_bytes()), false, tasks.as_ref());
+        assert_eq!(result.derived.mdm_enrolled, None);
+        assert!(result.enrollment_evidence.is_none());
+        assert_eq!(result.derived.confirmed_enrollment_count, None);
+        assert!(!missing(&result));
+
         for code in [0, 1] {
             let tasks = super::classify_enterprise_mgmt_tasks(native_task_output(code, b"[]"));
             let result = analyze_with_tasks(Some(root_only), false, tasks.as_ref());
