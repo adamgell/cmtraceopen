@@ -27,6 +27,7 @@ import {
   resolveEvtxRowVisualState,
   shortChannelName,
 } from "./EvtxTimelineRow";
+import { requireElement, requireSelector } from "./evtx-test-dom";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import type { EvtxLevel, EvtxRecord } from "./types";
 
@@ -620,7 +621,7 @@ describe("the quick-filter highlight on rows its tint would swallow", () => {
       quickFilterMatch: true,
     });
     const row = styleOf(screen.getByRole("row"));
-    const mark = cell(/^Description:/).querySelector<HTMLElement>("mark")!;
+    const mark = requireElement(cell(/^Description:/).querySelector("mark"), "a mark in the Description cell");
     const background = toHex(row.backgroundColor, theme);
     // The classic Warning tint is the browser's own highlight yellow, so a default mark vanishes.
     expect(background).toBe("#ffff00");
@@ -652,7 +653,7 @@ describe("the quick-filter highlight on rows its tint would swallow", () => {
     setTheme("light");
     for (const level of LEVELS) {
       renderRow({ record: highlightRecord(level), quickFilter: HIGHLIGHT_FILTER, quickFilterMatch: true });
-      const mark = cell(/^Description:/).querySelector<HTMLElement>("mark")!;
+      const mark = requireElement(cell(/^Description:/).querySelector("mark"), `a mark in the ${level} Description cell`);
       expect(mark.style.backgroundColor, `${level} fill`).toBe("transparent");
       expect(mark.style.outline, `${level} outline`).not.toBe("");
       cleanup();
@@ -906,8 +907,10 @@ describe("EvtxTimelineRow selection (spec 6.2, Q-1)", () => {
   it("adds a cue that forced colors keeps, as its own element so the row's focus ring survives", () => {
     renderRow({ record: levelRecord("Error"), isSelected: true });
     const row = screen.getByRole("row");
-    const cue = row.querySelector<HTMLElement>("[data-evtx-selected-cue]")!;
-    expect(cue).not.toBeNull();
+    const cue = requireElement(
+      row.querySelector<HTMLElement>("[data-evtx-selected-cue]"),
+      "[data-evtx-selected-cue] in the selected row",
+    );
     // Forced colors replaces the background and drops the inset box-shadow; a transparent
     // outline is drawn in the system color there and is invisible everywhere else.
     expect(cue.style.outline).toBe("2px solid transparent");
@@ -1090,7 +1093,7 @@ describe("EvtxTimelineRow channel cell (spec 8.7)", () => {
     setTheme("light");
     const light = buildEvtxVisualTokens(THEMES[0][1]);
     renderRow({ record: levelRecord("Error"), channelIndex: 8 });
-    const swatch = document.querySelector<HTMLElement>("[data-evtx-channel-swatch]")!;
+    const swatch = requireSelector("[data-evtx-channel-swatch]");
     const tinted = styleOf(swatch);
     expect(tinted.width).toBe("7px");
     expect(tinted.height).toBe("7px");
@@ -1100,7 +1103,7 @@ describe("EvtxTimelineRow channel cell (spec 8.7)", () => {
     expect(asStyle(outlineColor(swatch))).toBe(asStyle(light.markOutline("Error")));
     cleanup();
     renderRow({ record: levelRecord("Information"), channelIndex: 8 });
-    expect(styleOf(document.querySelector("[data-evtx-channel-swatch]")!).outline).toBe("");
+    expect(styleOf(requireSelector("[data-evtx-channel-swatch]")).outline).toBe("");
   });
 });
 
@@ -1197,9 +1200,15 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
       />,
     );
   }
-  const header = () => document.querySelector<HTMLElement>("[data-evtx-table-header]")!;
-  const headerCell = (id: string) =>
-    document.querySelector<HTMLElement>(`[data-evtx-header-cell="${id}"]`)!;
+  const header = () => requireSelector("[data-evtx-table-header]");
+  const headerCell = (id: string) => requireSelector(`[data-evtx-header-cell="${id}"]`);
+  const timeSortIcon = () =>
+    requireElement(headerCell("timestamp").querySelector("svg"), "an svg in the timestamp header");
+
+  it("names the missing column in a failed header lookup", () => {
+    renderHeader();
+    expect(() => headerCell("missing-column")).toThrow(/missing-column/);
+  });
 
   it("exposes the ordered column names in the first grid row", () => {
     renderHeader();
@@ -1317,7 +1326,7 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
       "data-evtx-sort-direction",
       "desc",
     );
-    const down = headerCell("timestamp").querySelector("svg")!.innerHTML;
+    const down = timeSortIcon().innerHTML;
     view.unmount();
     renderHeader({ sortField: "time", sortDirection: "asc" });
     expect(screen.getByRole("columnheader", { name: "Event Time" })).toHaveAttribute(
@@ -1329,7 +1338,7 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
       "asc",
     );
     // A different glyph, not the same chevron with a different attribute.
-    expect(headerCell("timestamp").querySelector("svg")!.innerHTML).not.toBe(down);
+    expect(timeSortIcon().innerHTML).not.toBe(down);
   });
 
   it.each(["eventId", "level", "provider", "channel"] as const)(
@@ -1347,7 +1356,7 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
       widths: { timestamp: 165 },
     });
     renderHeader({ columnConfig: config });
-    expect(headerCell("links")).toBeNull();
+    expect(document.querySelector('[data-evtx-header-cell="links"]')).toBeNull();
     expect(styleOf(headerCell("timestamp")).width).toBe("165px");
   });
 });
