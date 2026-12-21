@@ -15,7 +15,7 @@ import { useEvtxStore } from "./evtx-store";
 import { useMarkerStore } from "../../stores/marker-store";
 import type { DiagnosisSummary, EvtxRecord } from "./types";
 
-const RECORD: EvtxRecord = {
+const RECORD: EvtxRecord & { timestampEpoch: number } = {
   id: 1,
   eventRecordId: 101,
   timestamp: "2026-08-18T12:00:00Z",
@@ -41,6 +41,7 @@ const SUMMARY: DiagnosisSummary = {
       title: "Enrollment failed",
       summary: "The provider reported a failure.",
       evidence: [],
+      evidenceOmitted: 0,
       coverageGaps: [],
       recommendedChecks: [],
     },
@@ -124,7 +125,7 @@ describe("EvtxInsightsRail", () => {
     expect(tab("Event 1000")).toHaveAttribute("aria-controls", panel.id);
   });
 
-  it('labels the Details tab "Event {id}" while a record is selected', () => {
+  it('labels the Details tab "Event {id}" while a Windows event is selected', () => {
     render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
     expect(tab("Details")).toBeInTheDocument();
 
@@ -182,6 +183,98 @@ describe("EvtxInsightsRail", () => {
     expect(screen.getByText("Select a record to view details.")).toBeInTheDocument();
   });
 
+  describe("archived text rows", () => {
+    const text: EvtxRecord = {
+      ...RECORD,
+      id: 2,
+      originKind: "log",
+      sourceLabel: "ime.log",
+      channel: "ime.log",
+      level: "Information",
+    };
+    const mixed = [RECORD, text];
+
+    it.each([
+      ["log", "Jul 29 09:15:32", "Log entry", "Jul 29 09:15:32"],
+      ["log", "", "Log entry", "Time unavailable"],
+      ["event", "raw-timestamp-only", "Event 0", "Time unavailable"],
+    ] as const)("labels a selected %s row with source stamp '%s'", (originKind, timestamp, label, time) => {
+      const row: EvtxRecord = {
+        ...(originKind === "log" ? text : RECORD),
+        originKind,
+        eventId: 0,
+        timestamp,
+        timestampEpoch: null,
+      };
+      useEvtxStore.setState({ sourceMode: "files", records: [row], selectedRecordId: row.id, timeZoneMode: "utc" });
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      render(<EvtxInsightsRail summary={SUMMARY} records={[row]} />);
+      const details = within(screen.getByRole("region", { name: "Event log details" }));
+      expect.soft(screen.queryByRole("tab", { name: label })).toHaveAttribute("aria-selected", "true");
+      expect.soft(details.queryByText(label)).toBeVisible();
+      expect.soft(details.queryByText(time)).toBeVisible();
+      if (originKind === "log") expect(details.queryByText("Event 0")).toBeNull();
+    });
+
+    it("counts text separately and keeps only events in the level mix and top IDs", () => {
+      useEvtxStore.setState({ sourceMode: "files", records: mixed });
+      render(<EvtxInsightsRail summary={SUMMARY} records={mixed} />);
+
+      const diagnosis = screen.getByLabelText("Operational diagnosis");
+      expect.soft(diagnosis).toHaveTextContent("Scoped to 1 visible event");
+      expect.soft(diagnosis).toHaveTextContent(/1 (?:visible )?text row/);
+      const mix = screen.getByRole("region", { name: "Level mix" });
+      expect.soft(within(mix).getByRole("img")).toHaveAccessibleName("Error 1");
+      const ids = screen.getByRole("region", { name: "Top event IDs" });
+      const row = within(ids).getByRole("listitem");
+      expect(row).toHaveAttribute("data-event-id", "1000");
+      expect(row.lastElementChild).toHaveTextContent(/^1$/);
+    });
+
+    it("keeps the diagnosis scope for events, archived text and open logs until a rebuild completes", () => {
+      useEvtxStore.setState({ sourceMode: "files", records: mixed });
+      const { rerender } = render(
+        <EvtxInsightsRail summary={SUMMARY} records={mixed} scopeLogCount={2} />,
+      );
+      const diagnosis = screen.getByLabelText("Operational diagnosis");
+      const scope = "Scoped to 1 visible event, 1 visible text row, 2 open log entries";
+      expect.soft(diagnosis).toHaveTextContent(scope);
+
+      act(() => useEvtxStore.setState({ sourceMode: null, records: [] }));
+      rerender(<EvtxInsightsRail summary={null} records={[]} scopeLogCount={1} pending />);
+      expect.soft(diagnosis).toHaveTextContent(scope);
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={[]} scopeLogCount={1} />);
+      expect.soft(diagnosis).toHaveTextContent("Scoped to 1 open log entry");
+      expect(diagnosis).not.toHaveTextContent(/visible events?|visible text rows?/);
+    });
+
+    it("distinguishes unavailable event counts from a filter hiding every loaded event", () => {
+      useEvtxStore.setState({ sourceMode: "files", records: [text] });
+      const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={[text]} />);
+      const diagnosis = screen.getByLabelText("Operational diagnosis");
+      expect.soft(diagnosis).toHaveTextContent(/1 (?:visible )?text row/);
+      expect.soft(diagnosis).not.toHaveTextContent(/\d+ visible events?/);
+      expect.soft(screen.queryByRole("region", { name: "Level mix" })).toBeNull();
+      expect.soft(screen.queryByRole("region", { name: "Top event IDs" })).toBeNull();
+
+      act(() => useEvtxStore.setState({ records: mixed }));
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={[text]} />);
+      expect(diagnosis).toHaveTextContent("Scoped to 0 visible events");
+      expect(diagnosis).toHaveTextContent(/1 (?:visible )?text row/);
+    });
+
+    it("excludes a matching text row from Same ID and omits the card for text selections", () => {
+      useEvtxStore.setState({ sourceMode: "files", records: mixed, selectedRecordId: RECORD.id });
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      render(<EvtxInsightsRail summary={SUMMARY} records={mixed} />);
+
+      expect.soft(screen.getByRole("group", { name: "Same ID" })).toHaveTextContent(/1 occurrence\b/);
+      act(() => useEvtxStore.setState({ selectedRecordId: text.id }));
+      expect(screen.getByRole("region", { name: "Event log details" })).toBeVisible();
+      expect(screen.queryByRole("group", { name: "Same ID" })).toBeNull();
+    });
+  });
+
   describe("restart, rebuilds and cost", () => {
     const withGap: DiagnosisSummary = {
       ...SUMMARY,
@@ -190,6 +283,29 @@ describe("EvtxInsightsRail", () => {
       ],
       overview: { ...SUMMARY.overview, coverageGapCount: 1 },
     };
+
+    it("keeps the diagnosis scope unknown after a failed read and shows zero after filtering", () => {
+      const coverageOnly: DiagnosisSummary = {
+        ...withGap,
+        findings: [],
+        overview: {
+          ...withGap.overview,
+          outcome: "insufficientEvidence",
+          headline: "The log was not captured.",
+          findingCount: 0,
+          actionableFindingCount: 0,
+        },
+      };
+      useEvtxStore.setState({ sourceMode: "files", records: [] });
+      const { rerender } = render(<EvtxInsightsRail summary={coverageOnly} records={[]} />);
+      const diagnosis = screen.getByLabelText("Operational diagnosis");
+      expect.soft(diagnosis).not.toHaveTextContent("Scoped to 0 visible events");
+      expect.soft(diagnosis).toHaveTextContent(/event count unknown/i);
+
+      act(() => useEvtxStore.setState({ records: [RECORD] }));
+      rerender(<EvtxInsightsRail summary={{ ...coverageOnly }} records={[]} />);
+      expect(diagnosis).toHaveTextContent("Scoped to 0 visible events");
+    });
 
     it("opens on Insights after a restart that left the tab on Details with nothing selected", () => {
       useEvtxLayoutStore.setState({ railTab: "details" });
@@ -317,6 +433,59 @@ describe("EvtxInsightsRail", () => {
       expect(screen.getByRole("status")).toHaveTextContent(
         "There are no events or text logs to diagnose.",
       );
+    });
+
+    it("clears record cards immediately without flashing the old set on refill", () => {
+      vi.useFakeTimers();
+      try {
+        const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
+        const level = () => screen.queryByRole("region", { name: "Level mix" });
+        const ids = () => screen.queryByRole("region", { name: "Top event IDs" });
+        expect(level()).toHaveTextContent("Error 1");
+        expect(ids()).toHaveTextContent("1000");
+
+        rerender(<EvtxInsightsRail summary={null} records={[RECORD, { ...RECORD, id: 2 }]} pending />);
+        act(() => void vi.advanceTimersByTime(20));
+        rerender(<EvtxInsightsRail summary={null} records={[]} />);
+        expect.soft(level()).toBeNull();
+        expect.soft(ids()).toBeNull();
+
+        const replacement: EvtxRecord = { ...RECORD, id: 3, level: "Warning", eventId: 42 };
+        rerender(<EvtxInsightsRail summary={null} records={[replacement]} pending />);
+        expect(level()?.textContent ?? "").not.toContain("Error");
+        expect(ids()?.textContent ?? "").not.toContain("1000");
+        act(() => void vi.advanceTimersByTime(75));
+        expect(level()).toHaveTextContent("Warning 1");
+        expect(ids()).toHaveTextContent("42");
+        expect(ids()).not.toHaveTextContent("1000");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      ["Previous event", 0],
+      ["Next event", 4],
+    ] as const)("uses the current visible rows for %s before the cards update", (name, expectedId) => {
+      vi.useFakeTimers();
+      try {
+        const records = Array.from({ length: 5 }, (_, id) => ({
+          ...RECORD,
+          id,
+          eventRecordId: RECORD.eventRecordId + id,
+          timestampEpoch: RECORD.timestampEpoch + id * 1000,
+        }));
+        useEvtxStore.setState({ records, selectedRecordId: 2, timeWindow: "all" });
+        useEvtxLayoutStore.setState({ railTab: "details" });
+        const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={records} />);
+
+        const visible = [records[0], records[2], records[4]];
+        rerender(<EvtxInsightsRail summary={null} records={visible} pending />);
+        fireEvent.click(screen.getByRole("button", { name }));
+        expect(useEvtxStore.getState().selectedRecordId).toBe(expectedId);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("debounces the record-derived cards by 75 ms", () => {

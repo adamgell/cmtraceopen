@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
 import {
@@ -59,7 +59,7 @@ describe("buildSameIdSeries", () => {
     const window = [
       selected,
       record(2, { timestampEpoch: 5000 }),
-      record(3, { timestampEpoch: 0 }),
+      record(3, { timestampEpoch: null }),
       record(4, { timestampEpoch: Number.NaN }),
       record(5, { timestampEpoch: 9000, eventId: 999 }),
     ];
@@ -76,8 +76,18 @@ describe("buildSameIdSeries", () => {
     expect(series.occurrences).toBe(1);
   });
 
+  it("bins epoch zero and counts undated matches without binning them", () => {
+    const epoch = record(1, { timestampEpoch: 0 });
+    const missing = record(2, { timestampEpoch: null });
+    expect(buildSameIdSeries([missing, epoch], epoch, 2)).toEqual({
+      occurrences: 2,
+      bins: [1, 0],
+      firstEpoch: 0,
+    });
+  });
+
   it("returns no bins and no first time when no match has a usable timestamp", () => {
-    const selected = record(1, { timestampEpoch: 0 });
+    const selected = record(1, { timestampEpoch: null });
     expect(buildSameIdSeries([selected], selected)).toEqual({
       occurrences: 1,
       bins: [],
@@ -126,6 +136,7 @@ function findingWith(...refs: ReturnType<typeof evidence>[]): DiagnosisFinding {
     title: "t",
     summary: "s",
     evidence: refs,
+    evidenceOmitted: 0,
     coverageGaps: [],
     recommendedChecks: [],
   };
@@ -168,6 +179,26 @@ describe("redactedValueMatches", () => {
     expect(redactedValueMatches(evidence, "bundle\\PC\\System.evtx")).toBe(true);
     expect(redactedValueMatches(evidence, "old-bundle\\PC\\System.evtx")).toBe(false);
     expect(redactedValueMatches(evidence, "bundle\\PC\\System.evtx.bak")).toBe(false);
+  });
+
+  it("matches repeated source tokens without a chain of backtracking wildcards", () => {
+    const source = `bundle/${HOST.repeat(4)}/System.evtx`;
+    const guarded = new Proxy(RegExp, {
+      construct(target, args) {
+        if (String(args[0]).split(".+").length > 2) throw new Error("Repeated greedy wildcards");
+        return Reflect.construct(target, args);
+      },
+    });
+    vi.stubGlobal("RegExp", guarded);
+    try {
+      expect(redactedValueMatches(source, "bundle/abcd/System.evtx")).toBe(true);
+      expect(redactedValueMatches(source, "bundle/abc/System.evtx")).toBe(false);
+      expect(redactedValueMatches(source, "bundle/abcdef/Other.evtx")).toBe(false);
+      expect(redactedValueMatches(`A${HOST}B${HOST}C`, "A/B/B/C")).toBe(true);
+      expect(redactedValueMatches(`A${HOST}B${HOST}C`, "A/BC")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   describe("digest-bounded identity fields (the real boundUtf8WithDigest)", () => {
@@ -267,6 +298,15 @@ describe("findingForRecord", () => {
     const raw = findingWith(evidence({ machine: "PC-1", source: "a.evtx" }));
     expect(findingForRecord([raw], selected, loaded)).toBe(raw);
   });
+  it("withholds a finding when repeated source tokens match two archive labels", () => {
+    const a = record(1, { sourceLabel: "bundle/a/a/System.evtx" });
+    const b = record(2, { eventRecordId: 1001, sourceLabel: "bundle/b/b/System.evtx" });
+    const finding = findingWith(evidence({ source: `bundle/${HOST}/${HOST}/System.evtx` }));
+    expect(findingForRecord([finding], a, [a])).toBe(finding);
+    expect(findingForRecord([finding], a, [a, b])).toBeNull();
+    expect(findingForRecord([finding], b, [b, a])).toBeNull();
+  });
+
   it("shows no match when two loaded records from different machines share every matched field", () => {
     const first = record(1, { computer: "LAB-PC-07", sourceLabel: "bundle\\LAB-PC-07\\System.evtx" });
     const twin = record(2, { computer: "LAB-PC-08", sourceLabel: "bundle\\LAB-PC-08\\System.evtx", eventRecordId: 1001 });

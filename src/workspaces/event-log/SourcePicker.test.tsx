@@ -105,7 +105,7 @@ describe("SourcePicker remote source", () => {
     render(<SourcePicker />);
 
     const input = screen.getByLabelText("Remote computer name");
-    fireEvent.change(input, { target: { value: "lab-host" } });
+    fireEvent.change(input, { target: { value: String.raw`\\ lab-host` } });
     const remoteButton = screen.getByText("Remote computer").closest("button");
     if (!remoteButton) throw new Error("Expected the remote computer button");
     fireEvent.click(remoteButton);
@@ -113,6 +113,12 @@ describe("SourcePicker remote source", () => {
     await waitFor(
       () => {
         expect(useEvtxStore.getState().remoteMachine).toBe("lab-host");
+        expect(screen.getByLabelText("Remote computer name")).toHaveValue("lab-host");
+        expect(invoke).toHaveBeenCalledWith("evtx_enumerate_remote_channels", { machine: "lab-host" });
+        expect(invoke).toHaveBeenCalledWith(
+          "evtx_query_remote_channels",
+          expect.objectContaining({ machine: "lab-host" }),
+        );
         const completedButton = screen.getByText("Remote computer").closest("button");
         expect(completedButton).toBeInTheDocument();
         expect(completedButton).toBeEnabled();

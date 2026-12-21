@@ -10,7 +10,6 @@ import { useMarkerStore } from "../../stores/marker-store";
 import {
   evtxMarkerKey,
   getEvtxMarker,
-  isEvtxMarkerAddressable,
   loadEvtxMarkers,
   toggleEvtxBookmark,
   toggleEvtxTag,
@@ -28,24 +27,12 @@ import { EvtxTimelineRow } from "./EvtxTimelineRow";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { sortForGrid } from "./evtx-row-order";
 
-const evtxRecordRowKeyCache = new WeakMap<EvtxRecord, string>();
-
-function cachedEventRowKey(record: EvtxRecord): string {
-  const cached = evtxRecordRowKeyCache.get(record);
-  if (cached) return cached;
-
-  const key = `event:${evtxMarkerKey(record)}`;
-  evtxRecordRowKeyCache.set(record, key);
-  return key;
-}
-
 function evtxRowKeys(rows: readonly EvtxRow[]): string[] {
   const occurrencesByFingerprint = new Map<string, number>();
   return rows.map((row) => {
     if (row.kind === "group") return `group:${row.key}`;
-    const key = cachedEventRowKey(row.record);
-    if (isEvtxMarkerAddressable(row.record)) return key;
-
+    const key = `event:${evtxMarkerKey(row.record)}`;
+    // Identical copies share a bookmark but each needs its own keyboard stop.
     const occurrence = occurrencesByFingerprint.get(key) ?? 0;
     occurrencesByFingerprint.set(key, occurrence + 1);
     return `${key}:occurrence:${occurrence}`;
@@ -267,16 +254,17 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
   // scroll the grid when only the numbering changed.
   const lastScrolledRowKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (selectedRecordId === null) return;
-    const selectedRowIndex = rowIndexByRecordId.get(selectedRecordId);
-    if (selectedRowIndex === undefined) return;
-    const row = rows[selectedRowIndex];
-    if (row?.kind !== "record") return;
-    const key = cachedEventRowKey(row.record);
+    const selectedRowIndex =
+      selectedRecordId === null ? undefined : rowIndexByRecordId.get(selectedRecordId);
+    if (selectedRowIndex === undefined) {
+      lastScrolledRowKeyRef.current = null;
+      return;
+    }
+    const key = uiRowKeys[selectedRowIndex];
     if (lastScrolledRowKeyRef.current === key) return;
     lastScrolledRowKeyRef.current = key;
     virtualizer.scrollToIndex(selectedRowIndex, { align: "auto" });
-  }, [rowIndexByRecordId, rows, selectedRecordId, virtualizer]);
+  }, [rowIndexByRecordId, selectedRecordId, uiRowKeys, virtualizer]);
 
   const virtualRows = virtualizer.getVirtualItems();
 

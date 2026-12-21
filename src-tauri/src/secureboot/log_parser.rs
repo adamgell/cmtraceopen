@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
-use chrono::{NaiveDateTime, TimeZone, Utc};
+use cmtraceopen_parser::timestamp::EvidenceTimestamp;
+use jiff::{civil::DateTime, tz::Offset};
 use regex::Regex;
 
 use super::models::{
@@ -110,8 +111,11 @@ fn parse_line(line: &str) -> Option<TimelineEntry> {
     let level_str = &caps[3];
     let message = caps[4].to_owned();
 
-    let naive = NaiveDateTime::parse_from_str(timestamp_str, "%Y-%m-%d %H:%M:%S").ok()?;
-    let timestamp = Utc.from_utc_datetime(&naive);
+    let naive = DateTime::strptime("%Y-%m-%d %H:%M:%S", timestamp_str).ok()?;
+    let timestamp = EvidenceTimestamp::new(
+        Offset::UTC.to_timestamp(naive).ok()?,
+        cmtraceopen_parser::timestamp::clock_has_leap_second(timestamp_str),
+    )?;
 
     let source = parse_source(source_str);
     let level = parse_level(level_str);
@@ -210,6 +214,15 @@ fn build_sessions(entries: &[TimelineEntry]) -> Vec<LogSession> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn keeps_leap_marker_from_the_log_clock() {
+    let timestamp = parse_line("2016-12-31 23:59:60 [DETECT] [INFO] example")
+        .unwrap()
+        .timestamp;
+    assert!(timestamp.is_leap_second());
+    assert!(timestamp.to_string().ends_with(":60Z"));
+}
 
 #[cfg(test)]
 mod tests {

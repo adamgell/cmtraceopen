@@ -1,8 +1,7 @@
+#[cfg(any(target_os = "windows", test))]
+use super::models::ChannelEnabledState;
 #[cfg(not(target_os = "windows"))]
 use super::models::EvtxLiveMode;
-// Named only by the Windows query path, which is where these channel entries are built.
-#[cfg(target_os = "windows")]
-use super::models::ChannelEnabledState;
 use super::models::{
     EvtxChannelInfo, EvtxClearResult, EvtxClearStatus, EvtxCoverageGap, EvtxCoverageGapKind,
     EvtxParseResult, EvtxTailStatus, MAX_SAFE_EVENT_RECORD_ID,
@@ -11,7 +10,6 @@ use super::parser::{self, EventLogSourceManifest};
 use crate::state::app_state::AppState;
 #[cfg(any(target_os = "windows", test))]
 use crate::state::app_state::EventLogQueryCancel;
-#[cfg(target_os = "windows")]
 use serde::Serialize;
 #[cfg(any(target_os = "windows", test))]
 use std::collections::HashMap;
@@ -52,7 +50,6 @@ struct EvtxRecordBatch {
     sequence: usize,
     records: Vec<super::models::EvtxRecord>,
 }
-#[cfg(target_os = "windows")]
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EvtxRecordStreamComplete {
@@ -60,6 +57,16 @@ struct EvtxRecordStreamComplete {
     request_id: String,
     sequence_count: usize,
     total_records: usize,
+}
+
+/// A query can still report every stream boundary when an event emission failed.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvtxQueryResult {
+    #[serde(flatten)]
+    result: EvtxParseResult,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    undelivered_terminals: Vec<EvtxRecordStreamComplete>,
 }
 
 const MAX_QUERY_CHANNELS: usize = 256;
@@ -115,34 +122,87 @@ fn validate_request_id(request_id: &str) -> Result<(), String> {
 #[cfg(any(target_os = "windows", test))]
 #[derive(Default)]
 struct QueryAggregation {
+    remote: bool,
     records: Vec<super::models::EvtxRecord>,
     parse_errors: u32,
     error_messages: Vec<String>,
     coverage_gaps: Vec<EvtxCoverageGap>,
+    undelivered_terminals: Vec<EvtxRecordStreamComplete>,
 }
 
 #[cfg(any(target_os = "windows", test))]
 impl QueryAggregation {
-    fn absorb_scan(&mut self, coverage_source: &str, scan: super::live::ChannelScan) {
+    fn absorb_channel(
+        &mut self,
+        channel: &str,
+        coverage_source: &str,
+        outcome: Result<
+            (super::live::ChannelScan, ChannelEnabledState),
+            super::query_failure::ChannelQueryError,
+        >,
+        terminal_emit: Result<(), (EvtxRecordStreamComplete, String)>,
+    ) -> (usize, ChannelEnabledState) {
+        let summary = match outcome {
+            Ok((scan, enabled_state)) => {
+                let summary = (scan.delivered, enabled_state);
+                self.absorb_scan(channel, coverage_source, scan);
+                summary
+            }
+            Err(error) => {
+                log::warn!(
+                    "event=evtx_channel_query_error channel=\"{}\" error=\"{}\"",
+                    channel,
+                    error
+                );
+                self.absorb_failure(channel, coverage_source, error);
+                (0, ChannelEnabledState::Unknown)
+            }
+        };
+        // A failed notification cannot change what the service read or refused.
+        if let Err((terminal, error)) = terminal_emit {
+            self.undelivered_terminals.push(terminal);
+            log::warn!("{error}");
+            self.absorb_failure(channel, coverage_source, error.into());
+        }
+        summary
+    }
+
+    fn finish(mut self, channels: Vec<EvtxChannelInfo>, total_records: u64) -> EvtxQueryResult {
+        self.records.sort_by_key(|record| record.timestamp_epoch);
+        EvtxQueryResult {
+            result: EvtxParseResult {
+                records: self.records,
+                channels,
+                total_records,
+                parse_errors: self.parse_errors,
+                error_messages: self.error_messages,
+                coverage_gaps: self.coverage_gaps,
+                coverage: Vec::new(),
+                archive_members: Vec::new(),
+            },
+            undelivered_terminals: self.undelivered_terminals,
+        }
+    }
+
+    fn absorb_scan(
+        &mut self,
+        channel: &str,
+        coverage_source: &str,
+        scan: super::live::ChannelScan,
+    ) {
+        // Record-conversion gaps also account for reads that produced no usable records.
+        let entirely_unread = scan.is_entirely_unread();
         self.parse_errors = self.parse_errors.saturating_add(scan.gaps.len() as u32);
-        self.error_messages.extend(scan.gaps.iter().cloned());
-        self.coverage_gaps.extend(scan.gaps.into_iter().map(|gap| {
-            let reason = gap
-                .strip_prefix(&format!("{coverage_source}: "))
-                .unwrap_or(&gap)
-                .to_string();
-            EvtxCoverageGap::new(
-                coverage_source.to_string(),
-                EvtxCoverageGapKind::Record,
-                reason,
-            )
-        }));
-        self.error_messages.extend(
-            scan.provider_gaps
-                .iter()
-                .map(super::live::format_provider_gap),
-        );
-        self.coverage_gaps.extend(scan.provider_gaps);
+        for gap in scan
+            .gaps
+            .iter()
+            .map(|gap| gap.to_coverage(coverage_source, channel, entirely_unread))
+            .chain(scan.provider_gaps)
+        {
+            self.error_messages
+                .push(super::live::format_coverage_gap(&gap));
+            self.coverage_gaps.push(gap);
+        }
         if scan.cancelled {
             // A deliberately stopped read is a partial read and must say so with the count the
             // operator already saw. Reported under its own kind so the frontend can tell a stop
@@ -160,6 +220,25 @@ impl QueryAggregation {
             ));
         }
         self.records.extend(scan.records);
+    }
+
+    /// Records a query or delivery failure. Only a native query error with a Windows code
+    /// establishes that the channel itself was unread.
+    fn absorb_failure(
+        &mut self,
+        channel: &str,
+        coverage_source: &str,
+        failure: super::query_failure::ChannelQueryError,
+    ) {
+        let kind = failure.coverage_kind(self.remote, EvtxCoverageGapKind::File);
+        self.error_messages
+            .push(format!("{coverage_source}: {}", failure.message));
+        let mut coverage = EvtxCoverageGap::new(coverage_source, kind, failure.message);
+        if failure.code.is_some() {
+            coverage.unread_channel = Some(channel.to_string());
+        }
+        self.coverage_gaps.push(coverage);
+        self.parse_errors = self.parse_errors.saturating_add(1);
     }
 }
 
@@ -216,18 +295,15 @@ pub async fn evtx_enumerate_channels() -> Result<Vec<EvtxChannelInfo>, String> {
 #[tauri::command]
 pub async fn evtx_enumerate_remote_channels(
     machine: String,
-) -> Result<Vec<EvtxChannelInfo>, String> {
+) -> Result<Vec<EvtxChannelInfo>, super::query_failure::RemoteEnumerationFailure> {
     #[cfg(target_os = "windows")]
-    {
+    let result =
         tokio::task::spawn_blocking(move || super::live::enumerate_remote_channels(&machine))
             .await
-            .map_err(|e| format!("Task join error: {e}"))?
-    }
+            .unwrap_or_else(|error| Err(format!("Task join error: {error}").into()));
     #[cfg(not(target_os = "windows"))]
-    {
-        let _ = machine;
-        Err("Remote event log queries are only available on Windows.".to_string())
-    }
+    let result = super::live::enumerate_remote_channels(&machine);
+    result.map_err(super::query_failure::ChannelQueryError::into_remote_enumeration_failure)
 }
 
 #[cfg(target_os = "windows")]
@@ -242,7 +318,8 @@ fn query_source_channel(
     is_cancelled: &AtomicBool,
     on_progress: impl Fn(usize, Option<usize>),
     on_batch: impl FnMut(&mut Vec<super::models::EvtxRecord>) -> Result<(), String>,
-) -> Result<super::live::ChannelScan, String> {
+) -> Result<(super::live::ChannelScan, ChannelEnabledState), super::query_failure::ChannelQueryError>
+{
     match remote_machine {
         Some(machine) => super::live::query_remote_channel_streamed(
             machine,
@@ -275,7 +352,7 @@ async fn query_channels_impl(
     state: tauri::State<'_, AppState>,
     remote_machine: Option<String>,
     request_id: String,
-) -> Result<EvtxParseResult, String> {
+) -> Result<EvtxQueryResult, String> {
     validate_query_channels(&channels)?;
     validate_request_id(&request_id)?;
 
@@ -311,7 +388,7 @@ async fn query_channels_impl(
                 })
                 .unwrap_or(super::models::ChannelSourceType::Live);
 
-            let per_channel: Vec<(String, Result<super::live::ChannelScan, String>)> = channels
+            let per_channel: Vec<_> = channels
                 .par_iter()
                 .map(|channel| {
                     let app_ref = &app;
@@ -363,100 +440,50 @@ async fn query_channels_impl(
                         },
                     );
                     let sequence_count = sequence;
-                    let total_records = outcome.as_ref().map(|scan| scan.delivered).unwrap_or(0);
+                    let total_records = outcome.as_ref().map(|(scan,_)| scan.delivered).unwrap_or(0);
+                    let terminal = EvtxRecordStreamComplete {
+                        channel: batch_channel.clone(),
+                        request_id: batch_request_id,
+                        sequence_count,
+                        total_records,
+                    };
                     let terminal_emit = app_ref
-                        .emit(
-                            "evtx-record-stream-complete",
-                            EvtxRecordStreamComplete {
-                                channel: batch_channel.clone(),
-                                request_id: batch_request_id.clone(),
-                                sequence_count,
-                                total_records,
-                            },
-                        )
+                        .emit("evtx-record-stream-complete", &terminal)
                         .map_err(|error| {
-                            format!(
+                            let message = format!(
                                 "event=evtx_stream_complete_emit_failed channel=\"{batch_channel}\" \
                                  error=\"{error}\""
-                            )
+                            );
+                            (terminal, message)
                         });
-                    let outcome = match terminal_emit {
-                        Ok(()) => outcome,
-                        Err(terminal_error) => match outcome {
-                            Ok(_) => Err(terminal_error),
-                            Err(query_error) => {
-                                Err(format!("{query_error}; {terminal_error}"))
-                            }
-                        },
-                    };
-                    (channel.clone(), outcome)
+                    (channel.clone(), outcome, terminal_emit)
                 })
                 .collect();
 
-            let mut aggregation = QueryAggregation::default();
+            let mut aggregation = QueryAggregation {
+                remote: remote_machine.is_some(),
+                ..QueryAggregation::default()
+            };
             let mut channel_infos = Vec::new();
             let mut streamed = 0usize;
 
-            for (channel, outcome) in per_channel {
+            for (channel, outcome, terminal_emit) in per_channel {
                 let coverage_source = remote_machine
                     .as_deref()
                     .map(|machine| format!("{machine}/{channel}"))
                     .unwrap_or_else(|| channel.clone());
-                match outcome {
-                    Ok(scan) => {
-                        channel_infos.push(EvtxChannelInfo {
-                            name: channel.clone(),
-                            event_count: scan.delivered as u64,
-                            source_type: source_type.clone(),
-                            // It was read, so it exists and is recording. A channel that is switched
-                            // off is refused by the service, which is why this is proof of the one
-                            // and not of the other.
-                            enabled_state: ChannelEnabledState::Enabled,
-                        });
-                        streamed += scan.delivered;
-                        aggregation.absorb_scan(&coverage_source, scan);
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "event=evtx_channel_query_error channel=\"{}\" error=\"{}\"",
-                            channel,
-                            error
-                        );
-                        aggregation
-                            .error_messages
-                            .push(format!("{coverage_source}: {error}"));
-                        aggregation.coverage_gaps.push(EvtxCoverageGap::new(
-                            coverage_source,
-                            EvtxCoverageGapKind::File,
-                            error,
-                        ));
-                        channel_infos.push(EvtxChannelInfo {
-                            name: channel,
-                            event_count: 0,
-                            source_type: source_type.clone(),
-                            // A refusal says nothing about the channel's configuration, so it is not
-                            // reported as switched off. The refusal itself is the gap.
-                            enabled_state: ChannelEnabledState::Unknown,
-                        });
-                        aggregation.parse_errors = aggregation.parse_errors.saturating_add(1);
-                    }
-                }
+                let (delivered, enabled_state) =
+                    aggregation.absorb_channel(&channel, &coverage_source, outcome, terminal_emit);
+                streamed += delivered;
+                channel_infos.push(EvtxChannelInfo {
+                    name: channel,
+                    event_count: delivered as u64,
+                    source_type: source_type.clone(),
+                    enabled_state,
+                });
             }
 
-            aggregation
-                .records
-                .sort_by_key(|record| record.timestamp_epoch);
-            let total_records = streamed as u64;
-            Ok(EvtxParseResult {
-                records: aggregation.records,
-                channels: channel_infos,
-                total_records,
-                parse_errors: aggregation.parse_errors,
-                error_messages: aggregation.error_messages,
-                coverage_gaps: aggregation.coverage_gaps,
-                coverage: Vec::new(),
-                archive_members: Vec::new(),
-            })
+            Ok(aggregation.finish(channel_infos, streamed as u64))
         })
         .await
         .map_err(|error| format!("Task join error: {error}"));
@@ -488,7 +515,7 @@ pub async fn evtx_query_channels(
     request_id: String,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
-) -> Result<EvtxParseResult, String> {
+) -> Result<EvtxQueryResult, String> {
     query_channels_impl(channels, max_events, filter, app, state, None, request_id).await
 }
 
@@ -501,7 +528,7 @@ pub async fn evtx_query_remote_channels(
     request_id: String,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
-) -> Result<EvtxParseResult, String> {
+) -> Result<EvtxQueryResult, String> {
     #[cfg(target_os = "windows")]
     let machine = super::live::normalize_remote_machine_name(&machine)?;
     query_channels_impl(
@@ -619,12 +646,16 @@ pub async fn evtx_start_tail(
     {
         let _ = (filter, remote_machine, app, state);
         Ok(EvtxTailStatus {
+            coverage_gaps: vec![EvtxCoverageGap::new(
+                &channel,
+                EvtxCoverageGapKind::Unsupported,
+                "Live event log tails are only available on Windows.",
+            )],
             request_id,
             channel,
             mode: EvtxLiveMode::Unsupported,
             active: false,
             next_sequence: 0,
-            coverage_gaps: vec!["Live event log tails are only available on Windows.".to_string()],
         })
     }
 }
@@ -647,12 +678,16 @@ pub async fn evtx_stop_tail(request_id: String, channel: String) -> Result<EvtxT
     #[cfg(not(target_os = "windows"))]
     {
         Ok(EvtxTailStatus {
+            coverage_gaps: vec![EvtxCoverageGap::new(
+                &channel,
+                EvtxCoverageGapKind::Unsupported,
+                "Live event log tails are only available on Windows.",
+            )],
             request_id,
             channel,
             mode: EvtxLiveMode::Unsupported,
             active: false,
             next_sequence: 0,
-            coverage_gaps: vec!["Live event log tails are only available on Windows.".to_string()],
         })
     }
 }
@@ -1182,6 +1217,28 @@ pub(crate) fn validate_diagnosis_log_entry(
     Ok(())
 }
 
+fn remote_coverage_suffix<'a>(source: &'a str, machine: &str) -> Option<&'a str> {
+    // The qualifier comes from the normalized remote route. Local channels and archive paths
+    // also contain slashes, so only an explicit, matching qualifier authorizes masking.
+    if machine.is_empty()
+        || machine.trim() != machine
+        || machine.contains(['/', '\\'])
+        || machine.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let suffix = source.strip_prefix(machine)?;
+    if suffix.is_empty()
+        || suffix
+            .strip_prefix('/')
+            .is_some_and(|channel| !channel.trim().is_empty())
+    {
+        Some(suffix)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn validate_diagnosis_coverage_gaps(
     coverage_gaps: &[EvtxCoverageGap],
 ) -> Result<(), String> {
@@ -1230,6 +1287,54 @@ pub(crate) fn validate_diagnosis_coverage_gaps(
         if gap.reason.trim().is_empty() {
             return Err("coverage reason must not be empty".to_string());
         }
+        if gap.kind == EvtxCoverageGapKind::TailPollingFallback {
+            return Err(
+                "successful live tail polling fallback is not a diagnosis coverage gap".to_string(),
+            );
+        }
+        if gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced {
+            if gap.tail_diagnostics_count().is_none()
+                || gap.chunk_id.is_some()
+                || gap.event_record_id.is_some()
+                || gap.event_record_id_text.is_some()
+                || gap.provider_message.is_some()
+                || gap.unread_channel.is_some()
+                || gap.tail_sequence.is_some()
+                || gap.tail_last_sequence.is_some()
+            {
+                return Err("live tail coverage summary must carry only a positive omission count for its source".to_string());
+            }
+        } else if gap.coalesced_count.is_some() {
+            return Err("only live tail coverage summaries may carry omission counts".to_string());
+        }
+        let is_delivery = matches!(
+            gap.kind,
+            EvtxCoverageGapKind::TailDelivery | EvtxCoverageGapKind::TailReceiptMissing
+        );
+        if gap.tail_watch_generation.is_some_and(|generation| {
+            !is_delivery || generation == 0 || generation > MAX_SAFE_EVENT_RECORD_ID
+        }) {
+            return Err("invalid live tail coverage watch generation".to_string());
+        }
+        if gap
+            .tail_sequence
+            .is_some_and(|sequence| !is_delivery || sequence > MAX_SAFE_EVENT_RECORD_ID)
+            || gap.tail_last_sequence.is_some_and(|last| {
+                last > MAX_SAFE_EVENT_RECORD_ID
+                    || gap.tail_sequence.is_none_or(|first| last <= first)
+            })
+            || gap.tail_excluded_records.is_some_and(|count| {
+                gap.kind != EvtxCoverageGapKind::TailDelivery
+                    || gap.tail_sequence.is_none()
+                    || gap.tail_last_sequence.is_some()
+                    || gap.tail_watch_generation.is_none()
+                    || count == 0
+                    || count > MAX_SAFE_EVENT_RECORD_ID
+            })
+            || (gap.kind == EvtxCoverageGapKind::TailReceiptMissing && gap.tail_sequence.is_none())
+        {
+            return Err("invalid live tail coverage sequence".to_string());
+        }
         bounded_diagnosis_string(
             &gap.source,
             "coverage source",
@@ -1242,6 +1347,33 @@ pub(crate) fn validate_diagnosis_coverage_gaps(
             MAX_DIAGNOSIS_STRING_BYTES,
             &mut total_bytes,
         )?;
+        if let Some(machine) = gap.remote_machine.as_deref() {
+            bounded_diagnosis_string(
+                machine,
+                "coverage remote machine",
+                MAX_DIAGNOSIS_STRING_BYTES,
+                &mut total_bytes,
+            )?;
+            if remote_coverage_suffix(&gap.source, machine).is_none() {
+                return Err("coverage remote machine must qualify the live source".to_string());
+            }
+        }
+        if let Some(unread_channel) = gap.unread_channel.as_deref() {
+            bounded_diagnosis_string(
+                unread_channel,
+                "coverage unread channel",
+                MAX_DIAGNOSIS_STRING_BYTES,
+                &mut total_bytes,
+            )?;
+        }
+        if let Some(coalesced_count) = gap.coalesced_count.as_deref() {
+            bounded_diagnosis_string(
+                coalesced_count,
+                "coverage coalesced count",
+                MAX_DIAGNOSIS_STRING_BYTES,
+                &mut total_bytes,
+            )?;
+        }
         if let Some(provider_message) = gap.provider_message.as_deref() {
             bounded_diagnosis_string(
                 &provider_message.provider,
@@ -1331,6 +1463,71 @@ pub(crate) fn diagnosis_event_input(
     })
 }
 
+fn redact_remote_coverage_reason(reason: String, machine: &str, token: &str) -> String {
+    use cmtraceopen_parser::diagnosis::{
+        may_label_sensitive_event_field, redact_event_message, remote_refusal_code_range,
+    };
+
+    let is_name_character =
+        |character: char| character.is_alphanumeric() || matches!(character, '-' | '_');
+    let host = super::live::remote_host_key(machine);
+    let mut reason = reason;
+    // Only field-name collisions need credential masking before the alias pass.
+    // Otherwise a generic identity rule can split a whole remote alias.
+    if may_label_sensitive_event_field(host) {
+        let body = reason
+            .strip_prefix("live tail unavailable (")
+            .unwrap_or(&reason)
+            .strip_prefix("cannot open remote session to ")
+            .and_then(|text| text.split_once(": "))
+            .filter(|(endpoint, _)| {
+                super::live::remote_host_key(endpoint).eq_ignore_ascii_case(host)
+            })
+            .map_or(reason.as_str(), |(_, detail)| detail);
+        let start = reason.len() - body.len();
+        let end = remote_refusal_code_range(&reason)
+            .and_then(|slot| reason[..slot.start].strip_suffix(", error "))
+            .filter(|prefix| prefix.len() >= start)
+            .map_or(reason.len(), str::len);
+        let masked = redact_event_message(&reason[start..end]);
+        reason.replace_range(start..end, &masked);
+    }
+    let machine = host.to_ascii_lowercase();
+    let matching_reason = reason.to_ascii_lowercase();
+    let refusal_code = remote_refusal_code_range(&reason);
+    let mut redacted = String::new();
+    let mut copied_until = 0;
+    for (start, matched) in matching_reason.match_indices(machine.as_str()) {
+        let end = start + matched.len();
+        let follows_name = reason[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|character| is_name_character(character) || character == '.');
+        let tail = &reason[end..];
+        let precedes_name = tail
+            .strip_prefix('.')
+            .unwrap_or(tail)
+            .chars()
+            .next()
+            .is_some_and(is_name_character);
+        if follows_name || precedes_name {
+            continue;
+        }
+        // A numeric host may match the refusal code as well as the endpoint.
+        if refusal_code == Some(start..end) {
+            continue;
+        }
+        redacted.push_str(&reason[copied_until..start]);
+        redacted.push_str(token);
+        copied_until = end;
+    }
+    if copied_until == 0 {
+        return reason;
+    }
+    redacted.push_str(&reason[copied_until..]);
+    redacted
+}
+
 pub(crate) fn diagnosis_finding_for_gap(
     gap: EvtxCoverageGap,
 ) -> cmtraceopen_parser::diagnosis::DiagnosisFinding {
@@ -1338,24 +1535,67 @@ pub(crate) fn diagnosis_finding_for_gap(
         .event_record_id_text
         .clone()
         .or_else(|| gap.event_record_id.map(|value| value.to_string()));
+    let loss = match gap.kind {
+        EvtxCoverageGapKind::TailReceiptMissing => Some("received"),
+        EvtxCoverageGapKind::TailDelivery => Some("delivered"),
+        _ => None,
+    };
+    let generated_detail = match (loss, gap.tail_sequence, gap.tail_last_sequence) {
+        (Some(action), Some(first), Some(last)) => Some(format!(
+            "live tail batches {first}–{last} were not {action}"
+        )),
+        (Some(action), Some(sequence), None) => Some(match gap.tail_excluded_records {
+            Some(count) => format!(
+                "live tail batch {sequence} arrived after retirement ({count} records excluded)"
+            ),
+            None => format!("live tail batch {sequence} was not {action}"),
+        }),
+        _ => gap
+            .tail_diagnostics_count()
+            .map(|count| format!("{count} additional live tail diagnostics were coalesced")),
+    };
+    let (source, reason) = match gap.remote_machine.as_deref().and_then(|machine| {
+        remote_coverage_suffix(&gap.source, machine).map(|suffix| (machine, suffix))
+    }) {
+        Some((machine, suffix)) => {
+            use cmtraceopen_parser::diagnosis::REDACTED_REMOTE_HOST;
+
+            // Typed coordinates are numeric evidence even when the alias is a number.
+            let reason = generated_detail.unwrap_or_else(|| {
+                redact_remote_coverage_reason(gap.reason, machine, REDACTED_REMOTE_HOST)
+            });
+            (format!("{REDACTED_REMOTE_HOST}{suffix}"), reason)
+        }
+        None => (gap.source, generated_detail.unwrap_or(gap.reason)),
+    };
     let detail = match (gap.chunk_id, event_record_id) {
         (Some(chunk_id), Some(event_record_id)) => {
-            format!(
-                "{} (chunk {chunk_id}, event record {event_record_id})",
-                gap.reason
-            )
+            format!("{reason} (chunk {chunk_id}, event record {event_record_id})")
         }
-        (Some(chunk_id), None) => format!("{} (chunk {chunk_id})", gap.reason),
-        (None, Some(event_record_id)) => {
-            format!("{} (event record {event_record_id})", gap.reason)
-        }
-        (None, None) => gap.reason,
+        (Some(chunk_id), None) => format!("{reason} (chunk {chunk_id})"),
+        (None, Some(event_record_id)) => format!("{reason} (event record {event_record_id})"),
+        (None, None) => reason,
     };
-    cmtraceopen_parser::diagnosis::finding_for_coverage(
-        gap.source,
+    let mut finding = cmtraceopen_parser::diagnosis::finding_for_coverage(
+        source,
         diagnosis_coverage_state(gap.kind),
         detail,
-    )
+    );
+    // Ordinary coverage IDs join the source and reason with colons. Neither
+    // may collide with a generated diagnostic, even without a watch ID.
+    if gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced
+        || (loss.is_some() && gap.tail_sequence.is_some())
+    {
+        finding.finding_id.insert_str(0, "live-tail-");
+        finding.coverage_gaps[0].id.insert_str(0, "live-tail-");
+    }
+    if let Some(generation) = gap.tail_watch_generation {
+        // Keep this opaque ID component intact through the display redaction pass.
+        let scope = format!("[tailwatch:{generation:016x}]/");
+        finding.finding_id.insert_str(0, &scope);
+        finding.coverage_gaps[0].id.insert_str(0, &scope);
+    }
+    finding
 }
 
 /// The finding for the coverage gap the caller supplied at `ordinal`. The row carries the ordinal
@@ -1388,7 +1628,7 @@ pub(crate) fn evtx_log_entry(
         line_number,
         message: record.message,
         component: Some(record.provider),
-        timestamp: Some(record.timestamp_epoch),
+        timestamp: record.timestamp_epoch,
         timestamp_display: Some(record.timestamp),
         severity: match record.level {
             super::models::EvtxLevel::Critical | super::models::EvtxLevel::Error => {
@@ -1454,16 +1694,25 @@ pub(crate) fn diagnosis_coverage_state(
     kind: EvtxCoverageGapKind,
 ) -> cmtraceopen_parser::diagnosis::CoverageState {
     match kind {
-        EvtxCoverageGapKind::Unsupported => {
+        EvtxCoverageGapKind::Unsupported
+        | EvtxCoverageGapKind::WildcardUnsupported
+        | EvtxCoverageGapKind::TailStart => {
             cmtraceopen_parser::diagnosis::CoverageState::Unsupported
         }
-        EvtxCoverageGapKind::AccessDenied => {
+        EvtxCoverageGapKind::TailPollingFallback => {
+            cmtraceopen_parser::diagnosis::CoverageState::Covered
+        }
+        EvtxCoverageGapKind::AccessDenied | EvtxCoverageGapKind::WildcardAccessDenied => {
             cmtraceopen_parser::diagnosis::CoverageState::AccessDenied
         }
-        EvtxCoverageGapKind::Missing | EvtxCoverageGapKind::Empty => {
-            cmtraceopen_parser::diagnosis::CoverageState::Absent
-        }
-        EvtxCoverageGapKind::LimitReached | EvtxCoverageGapKind::Limit => {
+        EvtxCoverageGapKind::Missing
+        | EvtxCoverageGapKind::UnmatchedWildcard
+        | EvtxCoverageGapKind::Empty => cmtraceopen_parser::diagnosis::CoverageState::Absent,
+        EvtxCoverageGapKind::LimitReached
+        | EvtxCoverageGapKind::Limit
+        | EvtxCoverageGapKind::TailDiagnosticsCoalesced
+        | EvtxCoverageGapKind::TailDelivery
+        | EvtxCoverageGapKind::TailReceiptMissing => {
             cmtraceopen_parser::diagnosis::CoverageState::Capped
         }
         EvtxCoverageGapKind::InvalidPattern => {
@@ -1472,7 +1721,10 @@ pub(crate) fn diagnosis_coverage_state(
         EvtxCoverageGapKind::File
         | EvtxCoverageGapKind::Chunk
         | EvtxCoverageGapKind::Record
-        | EvtxCoverageGapKind::Xml => cmtraceopen_parser::diagnosis::CoverageState::ParseFailed,
+        | EvtxCoverageGapKind::Xml
+        | EvtxCoverageGapKind::TailStop => {
+            cmtraceopen_parser::diagnosis::CoverageState::ParseFailed
+        }
         EvtxCoverageGapKind::Provider => {
             cmtraceopen_parser::diagnosis::CoverageState::ProviderDescriptionUnavailable
         }
@@ -1484,6 +1736,63 @@ pub(crate) fn diagnosis_coverage_state(
 
 #[cfg(test)]
 mod tests {
+    mod terminal_delivery;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires an unelevated Windows token that is refused Security"]
+    fn zero_record_security_query_reports_access_denied() {
+        use cmtraceopen_parser::{event_query::EventQueryFilter, eventmap::MapRegistry};
+        use std::sync::RwLock;
+
+        assert!(
+            matches!(crate::elevation::relaunch::is_process_elevated(), Ok(false)),
+            "the querying process must have a verified unelevated Windows token"
+        );
+        let channel = "Security";
+        let result = super::super::live::query_channel_filtered(
+            channel,
+            &EventQueryFilter::default(),
+            &MapRegistry::new(),
+            &RwLock::new(super::super::provider_db::ProviderStore::default()),
+            // EvtQuery and its status inspection still run. EvtNext is never called.
+            Some(0),
+        );
+        let mut aggregation = super::QueryAggregation::default();
+        let code = match result {
+            Ok(scan) => {
+                aggregation.absorb_scan(channel, channel, scan);
+                None
+            }
+            Err(error) => {
+                let code = error.code;
+                aggregation.absorb_failure(channel, channel, error);
+                code
+            }
+        };
+        let refused = aggregation.coverage_gaps.iter().any(|gap| {
+            gap.source == channel
+                && gap.kind == super::EvtxCoverageGapKind::AccessDenied
+                && gap.unread_channel.as_deref() == Some(channel)
+        });
+        let records = aggregation.records.len();
+        println!(
+            "{}",
+            serde_json::json!({
+                "channel": channel,
+                "elevated": false,
+                "accessDenied": refused,
+                "recordCount": records,
+                "win32Code": code
+            })
+        );
+        assert_eq!(records, 0);
+        assert!(
+            refused,
+            "the zero-record Security query did not show refusal"
+        );
+    }
+
     #[test]
     fn concurrent_channel_invokes_share_one_cancel_flag_until_the_last_settles() {
         // The frontend sends one query per channel under one request id. The first invoke starts
@@ -1528,6 +1837,7 @@ mod tests {
         let mut aggregation = super::QueryAggregation::default();
         aggregation.absorb_scan(
             "Security",
+            "Security",
             super::super::live::ChannelScan {
                 records: vec![record],
                 delivered: 42,
@@ -1568,6 +1878,7 @@ mod tests {
         );
         let mut aggregation = super::QueryAggregation::default();
         aggregation.absorb_scan(
+            "ForwardedEvents",
             "remote-host/ForwardedEvents",
             super::super::live::ChannelScan {
                 records: vec![record],
@@ -1591,14 +1902,15 @@ mod tests {
         );
 
         aggregation.absorb_scan(
+            "ForwardedEvents",
             "remote-host/ForwardedEvents",
             super::super::live::ChannelScan {
                 records: Vec::new(),
                 delivered: 0,
-                gaps: vec![
+                gaps: vec![super::super::live::ScanGap::record(
                     "remote-host/ForwardedEvents: one event could not be read and is missing"
                         .to_string(),
-                ],
+                )],
                 provider_gaps: Vec::new(),
                 cancelled: false,
             },
@@ -1619,6 +1931,423 @@ mod tests {
         );
     }
 
+    /// Runs one channel query status through the scan and the aggregation, as a live load does.
+    fn absorb_query_status(
+        coverage_source: &str,
+        path: &str,
+        status: u32,
+    ) -> super::QueryAggregation {
+        let mut scan = super::super::live::ChannelScan {
+            records: Vec::new(),
+            delivered: 0,
+            gaps: Vec::new(),
+            provider_gaps: Vec::new(),
+            cancelled: false,
+        };
+        super::super::live::append_query_status_gaps(
+            false,
+            &mut scan,
+            &super::super::live::QueryStatusInspection::Available(vec![
+                super::super::live::QueryPathStatus {
+                    path: path.to_string(),
+                    status,
+                },
+            ]),
+        );
+        let mut aggregation = super::QueryAggregation::default();
+        aggregation.absorb_scan(coverage_source, coverage_source, scan);
+        aggregation
+    }
+
+    #[test]
+    fn a_channel_the_service_refuses_is_reported_as_access_denied() {
+        // An unelevated live load of Security gets one of these two from the service. Filing it as
+        // a record gap hides the one fix the operator has: reading it elevated.
+        for (code, error_text) in [
+            (5, "Windows error 5: Access is denied"),
+            (
+                1314,
+                "Windows error 1314: A required privilege is not held by the client",
+            ),
+        ] {
+            let aggregation = absorb_query_status("Security", "Security", code);
+
+            assert_eq!(aggregation.coverage_gaps.len(), 1, "code {code}");
+            let gap = &aggregation.coverage_gaps[0];
+            assert_eq!(
+                gap.kind,
+                super::super::models::EvtxCoverageGapKind::AccessDenied,
+                "code {code}"
+            );
+            assert_eq!(gap.source, "Security");
+            assert!(
+                gap.reason.contains(error_text),
+                "the detail keeps the service's error text: {}",
+                gap.reason
+            );
+            // The frontend drops the legacy string only when it equals the formatted gap, so the
+            // two must stay identical or a regex-classified duplicate comes back.
+            assert_eq!(
+                aggregation.error_messages,
+                vec![format!("{}: {}", gap.source, gap.reason)]
+            );
+            assert_eq!(aggregation.parse_errors, 1);
+            assert_eq!(
+                super::diagnosis_coverage_state(gap.kind),
+                cmtraceopen_parser::diagnosis::CoverageState::AccessDenied
+            );
+        }
+    }
+
+    #[test]
+    fn a_remote_channel_the_service_refuses_is_reported_as_access_denied() {
+        let aggregation = absorb_query_status("HOST-A/Security", "HOST-A/Security", 5);
+
+        assert_eq!(aggregation.coverage_gaps.len(), 1);
+        assert_eq!(
+            aggregation.coverage_gaps[0].kind,
+            super::super::models::EvtxCoverageGapKind::AccessDenied
+        );
+        assert_eq!(aggregation.coverage_gaps[0].source, "HOST-A/Security");
+    }
+
+    #[test]
+    fn a_channel_query_failure_that_is_not_a_refusal_stays_a_record_gap() {
+        let aggregation = absorb_query_status("Application", "Application", 15007);
+
+        assert_eq!(aggregation.coverage_gaps.len(), 1);
+        let gap = &aggregation.coverage_gaps[0];
+        assert_eq!(gap.kind, super::super::models::EvtxCoverageGapKind::Record);
+        assert_eq!(
+            gap.reason,
+            "the Event Log service reported a channel query failure (Windows error 15007)"
+        );
+    }
+
+    #[test]
+    fn credential_refusal_preserves_the_requested_channel_and_scope() {
+        use super::super::query_failure::ChannelQueryError;
+        use super::EvtxCoverageGapKind::{AccessDenied, File};
+
+        for (remote, channel, expected) in [
+            (false, "fixture/Security", File),
+            (true, "Security", AccessDenied),
+        ] {
+            let mut aggregation = super::QueryAggregation {
+                remote,
+                ..Default::default()
+            };
+            let failure = ChannelQueryError::win32(1326, "lecture refusée".into());
+            aggregation.absorb_channel(channel, "fixture/Security", Err(failure), Ok(()));
+            let result = aggregation.finish(Vec::new(), 0).result;
+            assert_eq!(result.parse_errors, 1);
+            assert_eq!(result.coverage_gaps.len(), 1);
+            let gap = &result.coverage_gaps[0];
+            assert_eq!(gap.kind, expected);
+            assert_eq!(gap.unread_channel.as_deref(), Some(channel));
+            assert_eq!(gap.source, "fixture/Security");
+            assert_eq!(gap.reason, "lecture refusée");
+        }
+    }
+
+    #[test]
+    fn a_channel_the_service_will_not_open_is_reported_as_access_denied() {
+        // EvtQuery itself can refuse the channel, so no scan exists at all. The refusal is the
+        // channel's gap and must keep its kind and the service's text.
+        for code in [5, 1314] {
+            let mut aggregation = super::QueryAggregation::default();
+            aggregation.absorb_failure(
+                "Security",
+                "Security",
+                super::super::query_failure::ChannelQueryError::win32(
+                    code,
+                    "EvtQuery(Security): Access is denied.".to_string(),
+                ),
+            );
+
+            assert_eq!(aggregation.coverage_gaps.len(), 1, "code {code}");
+            let gap = &aggregation.coverage_gaps[0];
+            assert_eq!(
+                gap.kind,
+                super::super::models::EvtxCoverageGapKind::AccessDenied,
+                "code {code}"
+            );
+            assert_eq!(gap.source, "Security");
+            assert_eq!(gap.reason, "EvtQuery(Security): Access is denied.");
+            assert_eq!(
+                aggregation.error_messages,
+                vec![format!("{}: {}", gap.source, gap.reason)]
+            );
+            assert_eq!(aggregation.parse_errors, 1);
+        }
+    }
+
+    #[test]
+    fn a_channel_that_cannot_be_opened_for_another_reason_stays_a_file_gap() {
+        for failure in [
+            super::super::query_failure::ChannelQueryError::win32(
+                15007,
+                "EvtQuery(Missing): The specified channel could not be found.".to_string(),
+            ),
+            super::super::query_failure::ChannelQueryError::from(
+                "cannot compile event query for Missing: too many event IDs".to_string(),
+            ),
+        ] {
+            let mut aggregation = super::QueryAggregation::default();
+            aggregation.absorb_failure("Missing", "Missing", failure.clone());
+
+            let gap = &aggregation.coverage_gaps[0];
+            assert_eq!(gap.source, "Missing");
+            assert_eq!(gap.kind, super::super::models::EvtxCoverageGapKind::File);
+            assert_eq!(gap.reason, failure.message);
+            assert_eq!(gap.unread_channel.is_some(), failure.code.is_some());
+            assert_eq!(
+                aggregation.error_messages,
+                vec![format!("Missing: {}", failure.message)]
+            );
+        }
+    }
+
+    fn scan_with(
+        delivered: usize,
+        gaps: Vec<super::super::live::ScanGap>,
+    ) -> super::super::live::ChannelScan {
+        super::super::live::ChannelScan {
+            records: Vec::new(),
+            delivered,
+            gaps,
+            provider_gaps: Vec::new(),
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn a_channel_the_service_refused_outright_has_an_unknown_configuration() {
+        // No configuration evidence was available for the refused channel.
+        for status in [5, 1314, 15007] {
+            let mut scan = scan_with(0, Vec::new());
+            super::super::live::append_query_status_gaps(
+                false,
+                &mut scan,
+                &super::super::live::QueryStatusInspection::Available(vec![
+                    super::super::live::QueryPathStatus {
+                        path: "Security".to_string(),
+                        status,
+                    },
+                ]),
+            );
+
+            let mut aggregation = super::QueryAggregation::default();
+            let (_, state) = aggregation.absorb_channel(
+                "Security",
+                "Security",
+                Ok((scan, super::ChannelEnabledState::Unknown)),
+                Ok(()),
+            );
+            assert_eq!(
+                state,
+                super::ChannelEnabledState::Unknown,
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_read_failure_names_only_the_unread_channel() {
+        use super::super::live::{decode_query_path_status_list, QueryStatusInspection, ScanGap};
+        use super::super::query_failure::ChannelQueryError;
+
+        let source = "HOST-A/Microsoft-Windows-Example/Operational";
+        let channel = "Microsoft-Windows-Example/Operational";
+        let mut unread = scan_with(0, Vec::new());
+        let statuses = decode_query_path_status_list(
+            vec![
+                "HOST-B/Microsoft-Windows-Example/Operational".to_string(),
+                channel.to_string(),
+            ],
+            vec![5, 15007],
+            source,
+            Some("HOST-A"),
+        )
+        .unwrap();
+        assert!(decode_query_path_status_list(
+            vec![String::new()],
+            vec![5],
+            source,
+            Some("HOST-A")
+        )
+        .is_err());
+        super::super::live::append_query_status_gaps(
+            true,
+            &mut unread,
+            &QueryStatusInspection::Available(statuses),
+        );
+        let mut aggregation = super::QueryAggregation::default();
+        aggregation.absorb_scan(channel, source, unread);
+        assert_eq!(aggregation.coverage_gaps[0].unread_channel, None);
+        assert_eq!(
+            aggregation.coverage_gaps[1].unread_channel.as_deref(),
+            Some(channel)
+        );
+        assert_eq!(
+            serde_json::to_value(&aggregation.coverage_gaps[1]).unwrap()["unreadChannel"],
+            channel
+        );
+
+        let reason = format!("{source}: The Event Log service stopped reading");
+        let scan = scan_with(
+            1,
+            vec![ScanGap::read_stopped(
+                ChannelQueryError::win32(5, reason),
+                source,
+                true,
+            )],
+        );
+        aggregation.absorb_scan(channel, source, scan);
+        assert_eq!(aggregation.coverage_gaps[2].unread_channel, None);
+
+        aggregation.absorb_failure(
+            channel,
+            source,
+            ChannelQueryError::win32(15007, "channel not found".to_string()),
+        );
+        assert_eq!(
+            aggregation.coverage_gaps[3].unread_channel.as_deref(),
+            Some(channel)
+        );
+        aggregation.absorb_failure(
+            channel,
+            source,
+            ChannelQueryError::from("batch emit failed".to_string()),
+        );
+        assert_eq!(aggregation.coverage_gaps[4].unread_channel, None);
+        assert!(serde_json::to_value(&aggregation.coverage_gaps[4])
+            .unwrap()
+            .get("unreadChannel")
+            .is_none());
+    }
+
+    #[test]
+    fn a_read_preserves_the_probed_configuration_and_coverage() {
+        use super::ChannelEnabledState::{Disabled, Enabled, Unknown};
+
+        let refused_partway = super::super::live::ScanGap {
+            kind: super::super::models::EvtxCoverageGapKind::AccessDenied,
+            read_failure_path: Some("Security".to_string()),
+            message: "Security: stopped after 3 events, the channel could not be read further"
+                .to_string(),
+            coalesced_count: 0,
+        };
+        let unparsable = super::super::live::ScanGap::record(
+            "Application: 1 events could not be read and are missing from this view".to_string(),
+        );
+        let mut disabled = scan_with(1, vec![unparsable]);
+        disabled.records.push(diagnosis_record(
+            super::super::models::EvtxOriginKind::Event,
+            "raw fallback",
+        ));
+        for (scan, channel, configured) in [
+            (scan_with(0, Vec::new()), "Application", Enabled),
+            (scan_with(3, vec![refused_partway]), "Security", Unknown),
+            (disabled, "Application", Disabled),
+        ] {
+            let delivered = scan.delivered;
+            let records = scan.records.len();
+            let gaps = scan.gaps.len();
+            let mut aggregation = super::QueryAggregation::default();
+            assert_eq!(
+                aggregation.absorb_channel(channel, channel, Ok((scan, configured)), Ok(())),
+                (delivered, configured)
+            );
+            assert_eq!(aggregation.records.len(), records);
+            assert_eq!(aggregation.coverage_gaps.len(), gaps);
+        }
+    }
+
+    #[test]
+    fn a_remote_refusal_reaches_the_gap_with_its_machine_and_channel() {
+        // The service names the path without the machine. The decoder qualifies it, and the gap
+        // the aggregation files must carry both and keep the refusal's kind.
+        let statuses = super::super::live::decode_query_path_status_list(
+            vec!["Security".to_string()],
+            vec![5],
+            "HOST-A/Security",
+            Some("HOST-A"),
+        )
+        .expect("one path and one status decode");
+        let mut scan = scan_with(0, Vec::new());
+        super::super::live::append_query_status_gaps(
+            true,
+            &mut scan,
+            &super::super::live::QueryStatusInspection::Available(statuses),
+        );
+        let mut aggregation = super::QueryAggregation::default();
+        aggregation.absorb_scan("Security", "HOST-A/Security", scan);
+
+        assert_eq!(aggregation.coverage_gaps.len(), 1);
+        let gap = &aggregation.coverage_gaps[0];
+        assert_eq!(gap.source, "HOST-A/Security");
+        assert_eq!(
+            gap.kind,
+            super::super::models::EvtxCoverageGapKind::AccessDenied
+        );
+        assert_eq!(
+            gap.reason,
+            "the Event Log service refused the channel query (Windows error 5: Access is denied)"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_real_windows_error_reports_its_refusal_through_both_paths() {
+        // Built from a real Error, as the live sites build theirs, so the Win32 code extraction
+        // that decides accessDenied runs in a test rather than only in code no test reaches.
+        use super::super::models::EvtxCoverageGapKind;
+        use windows::core::{Error, HRESULT};
+
+        for (code, unqueried_kind, stopped_kind) in [
+            (
+                5,
+                EvtxCoverageGapKind::AccessDenied,
+                EvtxCoverageGapKind::AccessDenied,
+            ),
+            (
+                1314,
+                EvtxCoverageGapKind::AccessDenied,
+                EvtxCoverageGapKind::AccessDenied,
+            ),
+            (
+                15007,
+                EvtxCoverageGapKind::File,
+                EvtxCoverageGapKind::Record,
+            ),
+        ] {
+            let error = Error::from_hresult(HRESULT::from_win32(code));
+
+            let failure = super::super::live::channel_query_error(
+                &error,
+                "EvtQuery(Security): refused".to_string(),
+            );
+            assert_eq!(failure.code, Some(code));
+            let mut aggregation = super::QueryAggregation::default();
+            aggregation.absorb_failure("Security", "Security", failure);
+            assert_eq!(
+                aggregation.coverage_gaps[0].kind, unqueried_kind,
+                "code {code}"
+            );
+
+            let stopped = super::super::live::ScanGap::read_stopped(
+                super::super::live::channel_query_error(
+                    &error,
+                    "Security: stopped after 3 events".to_string(),
+                ),
+                "Security",
+                false,
+            );
+            assert_eq!(stopped.kind, stopped_kind, "code {code}");
+        }
+    }
+
     fn diagnosis_record(
         origin_kind: super::super::models::EvtxOriginKind,
         message: &str,
@@ -1628,7 +2357,7 @@ mod tests {
             event_record_id: 1,
             event_record_id_text: Some("1".into()),
             timestamp: "2026-08-18T12:00:00Z".into(),
-            timestamp_epoch: 1_755_523_200_000,
+            timestamp_epoch: Some(1_755_523_200_000),
             provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider".into(),
             channel: "Application".into(),
             event_id: 75,
@@ -1656,12 +2385,143 @@ mod tests {
     }
 
     #[test]
+    fn remote_publication_accepts_host_only_enumeration_denial() {
+        let mut gap = super::EvtxCoverageGap::new(
+            "LAB-TEST",
+            super::EvtxCoverageGapKind::AccessDenied,
+            "Access denied on LAB-TEST",
+        );
+        gap.remote_machine = Some("LAB-TEST".into());
+        super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+        let finding = super::diagnosis_finding_for_gap(gap);
+        assert_eq!(finding.coverage_gaps[0].source, "[redacted]");
+        assert!(!serde_json::to_string(&finding)
+            .unwrap()
+            .contains("LAB-TEST"));
+    }
+
+    #[test]
+    fn remote_publication_masks_diagnosis_alias_distinct_from_computer() {
+        use cmtraceopen_parser::diagnosis::{
+            adapt_event_entry, redacted_display_projection, summarize_cross_source,
+        };
+        let mut record = diagnosis_record(super::super::models::EvtxOriginKind::Event, "");
+        record.source_label = "Remote: LAB-ALIAS".into();
+        record.computer = "LAB-NODE".into();
+        let identity = super::diagnosis_record_identity(&record);
+        let input = super::diagnosis_event_input(record, &identity).unwrap();
+        let summary = redacted_display_projection(summarize_cross_source(
+            vec![adapt_event_entry(input.entry)],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(!json.contains("LAB-ALIAS"));
+        assert!(!json.contains("LAB-NODE"));
+        assert!(json.contains("Remote: [redacted]"));
+    }
+
+    #[test]
     fn diagnosis_classifies_correlation_budget_gaps_as_capped() {
         assert_eq!(
             super::timeline_coverage_state("correlation relation budget of 25000 was reached"),
             cmtraceopen_parser::diagnosis::CoverageState::Capped
         );
     }
+    #[test]
+    fn diagnosis_keeps_matching_delivery_losses_from_different_watches() {
+        use cmtraceopen_parser::diagnosis::{redacted_display_projection, summarize_cross_source};
+
+        let mut first = super::EvtxCoverageGap::new(
+            "LAB-A/Application",
+            super::EvtxCoverageGapKind::TailDelivery,
+            "live tail batch 0 was not delivered",
+        );
+        first.remote_machine = Some("LAB-A".into());
+        first.tail_sequence = Some(0);
+        first.tail_watch_generation = Some(1);
+        let mut second = first.clone();
+        second.tail_watch_generation = Some(2);
+        super::validate_diagnosis_coverage_gaps(&[first.clone(), second.clone()]).unwrap();
+
+        let summary = redacted_display_projection(summarize_cross_source(
+            Vec::new(),
+            vec![
+                super::diagnosis_finding_for_gap(first),
+                super::diagnosis_finding_for_gap(second),
+            ],
+            Vec::new(),
+        ));
+        assert_eq!(summary.coverage_gaps.len(), 2);
+        assert_eq!(
+            summary.coverage_gaps[0].source,
+            summary.coverage_gaps[1].source
+        );
+        assert_eq!(
+            summary.coverage_gaps[0].detail,
+            summary.coverage_gaps[1].detail
+        );
+        assert_ne!(summary.coverage_gaps[0].id, summary.coverage_gaps[1].id);
+        assert_ne!(
+            summary.findings[0].finding_id,
+            summary.findings[1].finding_id
+        );
+        assert!(!serde_json::to_string(&summary).unwrap().contains("LAB-A"));
+    }
+
+    #[test]
+    fn diagnosis_validates_typed_tail_metadata() {
+        let mut summary =
+            super::EvtxCoverageGap::tail_diagnostics_summary("fixture/Security", u128::MAX);
+        summary.reason = "Localized display text".to_string();
+        super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&summary))
+            .expect("an exact u128 count is independent of display wording");
+
+        for invalid in [
+            None,
+            Some("0"),
+            Some("01"),
+            Some("340282366920938463463374607431768211456"),
+        ] {
+            let mut invalid_summary = summary.clone();
+            invalid_summary.coalesced_count = invalid.map(str::to_string);
+            assert!(super::validate_diagnosis_coverage_gaps(&[invalid_summary]).is_err());
+        }
+
+        let mut ordinary = summary.clone();
+        ordinary.kind = super::EvtxCoverageGapKind::Record;
+        assert!(super::validate_diagnosis_coverage_gaps(&[ordinary]).is_err());
+
+        let mut missing = super::EvtxCoverageGap::new(
+            "fixture/Security",
+            super::EvtxCoverageGapKind::TailReceiptMissing,
+            "Live tail batches 4–6 were not received",
+        );
+        assert!(super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&missing)).is_err());
+        missing.tail_sequence = Some(4);
+        missing.tail_last_sequence = Some(6);
+        missing.tail_watch_generation = Some(1);
+        super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&missing))
+            .expect("a structured inferred receipt range is valid Diagnosis input");
+        for generation in [0, super::MAX_SAFE_EVENT_RECORD_ID + 1] {
+            let mut invalid = missing.clone();
+            invalid.tail_watch_generation = Some(generation);
+            assert!(super::validate_diagnosis_coverage_gaps(&[invalid]).is_err());
+        }
+        let mut invalid_summary = summary.clone();
+        invalid_summary.tail_watch_generation = Some(1);
+        assert!(super::validate_diagnosis_coverage_gaps(&[invalid_summary]).is_err());
+        missing.tail_last_sequence = Some(super::MAX_SAFE_EVENT_RECORD_ID + 1);
+        assert!(super::validate_diagnosis_coverage_gaps(&[missing]).is_err());
+
+        let fallback = super::EvtxCoverageGap::new(
+            "fixture/Security",
+            super::EvtxCoverageGapKind::TailPollingFallback,
+            "polling is active",
+        );
+        assert!(super::validate_diagnosis_coverage_gaps(&[fallback]).is_err());
+    }
+
     #[test]
     fn diagnosis_rejects_empty_and_whitespace_coverage_identity_fields() {
         for (source, reason, field) in [
@@ -1707,6 +2567,39 @@ mod tests {
     }
 
     #[test]
+    fn diagnosis_bounds_unread_channel_identity() {
+        let mut gap = super::super::models::EvtxCoverageGap::new(
+            "Application",
+            super::super::models::EvtxCoverageGapKind::AccessDenied,
+            "access denied",
+        );
+        gap.unread_channel = Some("x".repeat(super::MAX_DIAGNOSIS_STRING_BYTES));
+        super::validate_diagnosis_coverage_gaps(&[gap.clone()])
+            .expect("the exact per-string limit is accepted");
+        gap.unread_channel.as_mut().unwrap().push('x');
+        let error = super::validate_diagnosis_coverage_gaps(&[gap])
+            .expect_err("oversized unread channel identity must be rejected");
+        assert!(error.contains("coverage unread channel"));
+    }
+
+    #[test]
+    fn diagnosis_counts_unread_channels_toward_total_input() {
+        let mut gap = super::super::models::EvtxCoverageGap::new(
+            "Application",
+            super::super::models::EvtxCoverageGapKind::AccessDenied,
+            "access denied",
+        );
+        gap.unread_channel = Some("x".repeat(super::MAX_DIAGNOSIS_STRING_BYTES));
+        let gap_count = super::MAX_DIAGNOSIS_TOTAL_INPUT_BYTES / super::MAX_DIAGNOSIS_STRING_BYTES;
+        let gaps = vec![gap; gap_count];
+        super::validate_diagnosis_coverage_gaps(&gaps[..gap_count - 1])
+            .expect("coverage below the aggregate byte limit is accepted");
+        let error = super::validate_diagnosis_coverage_gaps(&gaps)
+            .expect_err("unread channels must count toward the aggregate byte limit");
+        assert!(error.contains("diagnosis input exceeds"));
+    }
+
+    #[test]
     fn diagnosis_rejects_noncanonical_or_oversized_coverage_event_id_text() {
         for value in ["00042".to_string(), "9".repeat(256 * 1024)] {
             let mut gap = super::super::models::EvtxCoverageGap::new(
@@ -1721,6 +2614,73 @@ mod tests {
 
             assert!(error.contains("coverage event ID text"));
         }
+    }
+
+    #[test]
+    fn diagnosis_validates_the_remote_coverage_qualifier() {
+        let kind = super::EvtxCoverageGapKind::TailDelivery;
+        let machine = "LAB-TAIL-A";
+        let mut gap = super::EvtxCoverageGap::new(
+            "LAB-TAIL-A/Microsoft-Windows-AAD/Operational",
+            kind,
+            "live tail delivery failed",
+        );
+        gap.remote_machine = Some(machine.into());
+        super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+
+        for (machine, source) in [
+            ("", "/Security"),
+            (" LAB-TAIL-A", " LAB-TAIL-A/Security"),
+            ("LAB-TAIL-A", "lab-tail-a/Security"),
+            ("LAB-TAIL-A", "LAB-TAIL-AB/Security"),
+            ("LAB-TAIL-A", "LAB-TAIL-A/"),
+            ("LAB-TAIL-A/Other", "LAB-TAIL-A/Other/Security"),
+            ("\\LAB-TAIL-A", "\\LAB-TAIL-A/Security"),
+            ("LAB\nTAIL-A", "LAB\nTAIL-A/Security"),
+        ] {
+            gap.remote_machine = Some(machine.into());
+            gap.source = source.into();
+            assert!(super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).is_err());
+        }
+
+        gap.remote_machine = Some("x".repeat(super::MAX_DIAGNOSIS_STRING_BYTES + 1));
+        gap.source = format!("{}/Security", gap.remote_machine.as_deref().unwrap());
+        assert!(super::validate_diagnosis_coverage_gaps(&[gap]).is_err());
+    }
+
+    #[test]
+    fn diagnosis_keeps_a_count_equal_to_the_remote_machine_name() {
+        let mut gap = super::EvtxCoverageGap::tail_diagnostics_summary("18/Security", 18);
+        gap.remote_machine = Some("18".into());
+        super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+
+        let finding = super::diagnosis_finding_for_gap(gap);
+        assert_eq!(
+            finding.summary,
+            "18 additional live tail diagnostics were coalesced"
+        );
+        assert_eq!(
+            finding.coverage_gaps[0].detail,
+            "18 additional live tail diagnostics were coalesced"
+        );
+        assert_ne!(finding.coverage_gaps[0].source, "18/Security");
+    }
+
+    #[test]
+    fn diagnosis_masks_an_ascii_case_variant_at_the_end_of_a_sentence() {
+        let machine = "LAB-TAIL-A";
+        let mut gap = super::EvtxCoverageGap::new(
+            "LAB-TAIL-A/Security",
+            super::EvtxCoverageGapKind::AccessDenied,
+            "Could not reach lab-tail-a. LAB-TAIL-AX and LAB-TAIL-A.example are separate.",
+        );
+        gap.remote_machine = Some(machine.into());
+        super::validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+        let finding = super::diagnosis_finding_for_gap(gap);
+        assert_eq!(
+            finding.summary,
+            "Could not reach [redacted]. LAB-TAIL-AX and LAB-TAIL-A.example are separate."
+        );
     }
 
     #[test]
@@ -1855,8 +2815,10 @@ mod tests {
         let result = tauri::async_runtime::block_on(super::evtx_enumerate_remote_channels(
             "lab-host".to_string(),
         ));
+        let failure = result.expect_err("remote enumeration must be unsupported");
+        assert_eq!(failure.kind, super::EvtxCoverageGapKind::Record);
         assert_eq!(
-            result.expect_err("remote enumeration must be unsupported"),
+            failure.reason,
             "Remote event log queries are only available on Windows."
         );
     }

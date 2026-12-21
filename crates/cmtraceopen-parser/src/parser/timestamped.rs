@@ -45,7 +45,7 @@ fn syslog_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
     Regex::new(
-        r"^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+([0-9]{1,2})\s+([0-9]{2}):([0-9]{2}):([0-9]{2})\s+(.*)"
+        r"^((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+[0-9]{1,2}\s+[0-9]{2}:[0-9]{2}:[0-9]{2})\s+(.*)"
     ).unwrap()
 })
 }
@@ -233,8 +233,8 @@ fn try_iso(line: &str) -> Option<LogEntry> {
         .map(|m| m.as_str().to_string())
         .unwrap_or_default();
 
-    let timestamp = chrono::NaiveDate::from_ymd_opt(yr, mon, day)
-        .and_then(|d| d.and_hms_milli_opt(h, m, s, ms))
+    let timestamp = crate::parser::civil_date(yr, mon, day)
+        .and_then(|d| crate::parser::civil_time(d, h, m, s, ms))
         .map(|naive| naive_to_utc_millis(naive, tz_offset));
 
     let timestamp_display = Some(format!(
@@ -330,9 +330,9 @@ fn try_slash_date(line: &str, date_order: DateOrder) -> Option<LogEntry> {
         .map(|m| m.as_str().to_string())
         .unwrap_or_default();
 
-    let timestamp = chrono::NaiveDate::from_ymd_opt(yr, mon, day)
-        .and_then(|d| d.and_hms_milli_opt(h, m, s, ms))
-        .map(|dt| dt.and_utc().timestamp_millis());
+    let timestamp = crate::parser::civil_date(yr, mon, day)
+        .and_then(|d| crate::parser::civil_time(d, h, m, s, ms))
+        .map(crate::parser::utc_millis);
 
     let timestamp_display = Some(format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
@@ -397,32 +397,10 @@ fn try_slash_date(line: &str, date_order: DateOrder) -> Option<LogEntry> {
 fn try_syslog(line: &str) -> Option<LogEntry> {
     let caps = syslog_re().captures(line)?;
 
-    let month_str = caps.get(1)?.as_str();
-    let day: u32 = caps.get(2)?.as_str().parse().ok()?;
-    let h: u32 = caps.get(3)?.as_str().parse().ok()?;
-    let m: u32 = caps.get(4)?.as_str().parse().ok()?;
-    let s: u32 = caps.get(5)?.as_str().parse().ok()?;
-    let message = caps
-        .get(6)
-        .map(|m| m.as_str().to_string())
-        .unwrap_or_default();
-
-    let mon = month_name_to_number(month_str)?;
-    let yr = chrono::Local::now()
-        .format("%Y")
-        .to_string()
-        .parse::<i32>()
-        .unwrap_or(2024);
-
-    let timestamp = chrono::NaiveDate::from_ymd_opt(yr, mon, day)
-        .and_then(|d| d.and_hms_opt(h, m, s))
-        .map(|dt| dt.and_utc().timestamp_millis());
-
-    let timestamp_display = Some(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.000",
-        yr, mon, day, h, m, s
-    ));
-
+    // These records carry neither the event year nor the source offset.
+    // File modification times describe the artifact, so keep the stamp as written.
+    let timestamp_display = Some(caps.get(1)?.as_str().to_owned());
+    let message = caps.get(2)?.as_str().to_owned();
     let severity = detect_severity_from_text(&message);
 
     Some(LogEntry {
@@ -430,7 +408,7 @@ fn try_syslog(line: &str) -> Option<LogEntry> {
         line_number: 0,
         message,
         component: None,
-        timestamp,
+        timestamp: None,
         timestamp_display,
         severity,
         thread: None,
@@ -591,30 +569,10 @@ fn parse_tz_offset(tz: Option<&str>) -> Option<i32> {
     }
 }
 
-fn month_name_to_number(name: &str) -> Option<u32> {
-    match name {
-        "Jan" => Some(1),
-        "Feb" => Some(2),
-        "Mar" => Some(3),
-        "Apr" => Some(4),
-        "May" => Some(5),
-        "Jun" => Some(6),
-        "Jul" => Some(7),
-        "Aug" => Some(8),
-        "Sep" => Some(9),
-        "Oct" => Some(10),
-        "Nov" => Some(11),
-        "Dec" => Some(12),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::log_entry::Severity;
-    use chrono::FixedOffset;
-    use chrono::TimeZone;
 
     #[test]
     fn test_iso_with_z() {
@@ -642,17 +600,10 @@ mod tests {
         assert_eq!(entry.timezone_offset, Some(330));
         assert_eq!(entry.severity, Severity::Info);
         // Verify the epoch millis are correct: 14:30 at UTC+5:30 = 09:00 UTC
-        let expected_ts = FixedOffset::east_opt(330 * 60)
+        let expected_ts = "2024-01-15T09:00:00Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .from_local_datetime(
-                &chrono::NaiveDate::from_ymd_opt(2024, 1, 15)
-                    .unwrap()
-                    .and_hms_milli_opt(14, 30, 0, 0)
-                    .unwrap(),
-            )
-            .single()
-            .unwrap()
-            .timestamp_millis();
+            .as_millisecond();
         assert_eq!(entry.timestamp, Some(expected_ts));
     }
 
@@ -716,19 +667,22 @@ mod tests {
     }
 
     #[test]
-    fn test_syslog() {
-        let entry = parse_line(
-            "Jan 15 14:30:00 myhost kernel: NIC Link is Up",
-            DateOrder::MonthFirst,
-        )
-        .unwrap();
-        assert!(entry
-            .timestamp_display
-            .as_deref()
-            .unwrap()
-            .contains("14:30:00"));
-        assert!(entry.message.contains("myhost"));
-        assert_eq!(entry.format, LogFormat::Timestamped);
+    fn yearless_syslog_keeps_its_wall_clock_across_new_year() {
+        // Transform the Syslog record in src-tauri/tests/corpus/timestamped/clean/mixed.log.
+        let exemplar = "Jul 29 09:15:32 host daemon: request complete";
+        let december = exemplar.replacen("Jul 29 09:15:32", "Dec 31 23:59:59", 1);
+        let january = exemplar.replacen("Jul 29 09:15:32", "Jan  1 00:00:00", 1);
+        let (entries, errors) =
+            parse_lines(&[&december, &january], "syslog", DateOrder::MonthFirst);
+        assert_eq!(errors, 0);
+        assert_eq!(entries.len(), 2);
+        for (entry, stamp) in entries.iter().zip(["Dec 31 23:59:59", "Jan  1 00:00:00"]) {
+            assert_eq!(entry.timestamp, None);
+            assert_eq!(entry.timestamp_display.as_deref(), Some(stamp));
+            assert_eq!(entry.timezone_offset, None);
+            assert_eq!(entry.message, "host daemon: request complete");
+            assert_eq!(entry.format, LogFormat::Timestamped);
+        }
     }
 
     #[test]

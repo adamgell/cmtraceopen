@@ -93,6 +93,7 @@ const finding = {
       },
     },
   ],
+  evidenceOmitted: 0,
   coverageGaps: [],
   recommendedChecks: ["Inspect the provider record."],
 };
@@ -108,6 +109,7 @@ const summary: DiagnosisSummary = {
       title: "IME coverage gap",
       summary: "The log was not captured.",
       evidence: [],
+      evidenceOmitted: 0,
       coverageGaps: [coverageGap],
       recommendedChecks: [],
     },
@@ -292,6 +294,37 @@ describe("EventDiagnosisPanel", () => {
     },
   );
 
+  it("wraps long provider and path text without widening the shared Insights column", () => {
+    const provider = "Provider".repeat(16);
+    const path = `C:\\${coverageGap.source.repeat(5)}`;
+    const severities: DiagnosisFinding["severity"][] = ["critical", "error", "warning", "info"];
+    const longSummary: DiagnosisSummary = {
+      ...summary,
+      overview: { ...summary.overview, findingCount: 4, actionableFindingCount: 4 },
+      findings: severities.map((severity) => ({
+        ...actionable(severity, severity, "high"),
+        summary: `${provider} reported access denied.`,
+      })),
+      coverageGaps: [{ ...coverageGap, source: path }],
+    };
+    render(
+      <div style={{ width: "280px" }}>
+        <EventDiagnosisPanel summary={longSummary} records={[record(1, 100, "Error")]} />
+      </div>,
+    );
+    const grid = screen.getByLabelText("Operational diagnosis");
+    for (const severity of severities) {
+      const card = within(grid).getByRole("article", { name: `Finding ${severity}` });
+      expect(card).toHaveTextContent(provider);
+      expect(within(card).getByText(severity)).toHaveStyle({ whiteSpace: "nowrap" });
+    }
+    expect(expand(/Coverage gaps/)).toHaveTextContent(path);
+    expect(within(grid).getByRole("region", { name: "Level mix" })).toBeVisible();
+    expect(within(grid).getByRole("region", { name: "Top event IDs" })).toBeVisible();
+    // jsdom does not lay out grid tracks. Check the shared column and inherited wrapping rule.
+    expect(grid).toHaveStyle({ gridTemplateColumns: "minmax(0, 1fr)", overflowWrap: "anywhere" });
+  });
+
   describe("finding cards", () => {
     it("shows one card per actionable finding and none for coverage-gap findings", () => {
       render(<EventDiagnosisPanel summary={summary} />);
@@ -403,6 +436,38 @@ describe("EventDiagnosisPanel", () => {
       expect(screen.getByText("3 actionable findings omitted.")).toBeTruthy();
     });
   });
+
+  it.each([
+    [0, []],
+    [1, ["1 evidence reference omitted."]],
+    [7, ["7 evidence references omitted."]],
+  ] as const)(
+    "discloses %i omitted evidence references for a finding with four retained",
+    (evidenceOmitted, expected) => {
+      const source = finding.evidence[0];
+      const evidence = [12, 13, 14, 15].map((recordId) => ({
+        ...source,
+        value: { ...source.value, recordId },
+      }));
+      const bounded = { ...finding, evidence, evidenceOmitted };
+      render(
+        <EventDiagnosisPanel
+          summary={{ ...summary, findings: [bounded, summary.findings[1]] }}
+        />,
+      );
+      const row = screen.getByRole("article");
+      fireEvent.click(within(row).getByRole("button", { name: "+1 more" }));
+      expect(within(row).getAllByText(/record \d+$/).map((item) => item.textContent)).toEqual(
+        [12, 13, 14, 15].map((id) => `75 \u00b7 Provider \u00b7 record ${id}`),
+      );
+      const disclosures = screen.queryAllByText(/evidence references? omitted/i);
+      expect(disclosures.map((item) => item.textContent)).toEqual(expected);
+      for (const item of disclosures) {
+        expect(row).toContainElement(item);
+        expect(item.closest("a, button, [role='button'], [role='link']")).toBeNull();
+      }
+    },
+  );
 
   describe("coverage disclosure", () => {
     it("is collapsed, counts the authoritative total and groups identical gaps", () => {
@@ -703,7 +768,10 @@ describe("EventDiagnosisPanel", () => {
     expand("Coverage gaps (4,228)");
     expect(screen.getByText("4,227 coverage gaps omitted.")).toBeTruthy();
     expand("Show diagnosis details");
-    expect(screen.getByText("848 correlations omitted.")).toBeTruthy();
+    expect(screen.queryByText(/correlations? omitted/i)).toBeNull();
+    expect(
+      screen.getByText("Correlation evidence: event-1 activityId=activity-1"),
+    ).toBeTruthy();
     expect(
       screen.getByText("206 error-token event details omitted."),
     ).toBeTruthy();
@@ -1044,11 +1112,15 @@ describe("EventDiagnosisPanel", () => {
       for (const text of [
         "2 actionable findings omitted.",
         "3 coverage gaps omitted.",
-        "4 correlations omitted.",
         "2 error-token event details omitted.",
       ]) {
         expect(effectiveOpacity(screen.getByText(text)), text).toBeCloseTo(0.6, 5);
       }
+      const card = screen.getByRole("region", { name: "Correlations" });
+      const preview = within(card).getByText(
+        (_, el) => el?.textContent?.replace(/\s+/g, " ").trim() === "Showing the first 1 of 5 relations",
+      );
+      expect(effectiveOpacity(preview)).toBeCloseTo(0.6, 5);
       // The rows inside a stale disclosure carry no dimming of their own.
       expect(screen.getByText("3 coverage gaps omitted.").style.opacity).toBe("");
       expect(screen.getByText("2 actionable findings omitted.").style.opacity).toBe("0.6");
