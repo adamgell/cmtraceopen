@@ -492,6 +492,30 @@ const fieldQuick = (query: string, overrides: Partial<EvtxQuickFilter> = {}) =>
   searched("", quick({ mode: "fieldQuery", query, ...overrides }));
 
 describe("field query terms", () => {
+  it("distinguishes Event ID zero from an archived text row without an Event ID", () => {
+    const event = record({ id: 1, originKind: "event", eventId: 0 });
+    const log = record({ id: 2, originKind: "log", eventId: 0, sourceLabel: "bundle.zip::App.log" });
+    const records = [event, log];
+    const search = (filterSearch: string, filterEventIds = "") => selectVisibleRecords({
+      records, selectedChannels: new Set(["Application"]), filterLevels: new Set(EVTX_LEVELS),
+      filterEventIds, filterSearch,
+    });
+    expect.soft(search("id:0")).toEqual([event]);
+    expect.soft(search("-id:0")).toEqual([log]);
+    expect.soft(search("", "0")).toEqual([event]);
+    expect.soft(visible(quick({ mode: "eventIds", query: "0" }), records)).toEqual([event]);
+    expect.soft(visible(quick({ mode: "fieldQuery", query: "id:0-1" }), records)).toEqual([event]);
+    expect.soft(visible(quick({ mode: "fieldQuery", query: "id:0", action: "hide" }), records)).toEqual([log]);
+    expect(search("source:App.log OR id:0")).toEqual(records);
+    const visibleZero = (action: "show" | "hide") => selectVisibleRecords({
+      records, selectedChannels: new Set(["Application"]), filterLevels: new Set(EVTX_LEVELS),
+      filterSearch: "", filterEventIds: "", visibleColumns: ["eventId"],
+      quickFilter: quick({ mode: "fieldQuery", query: "0", scope: "visibleColumns", action }),
+    });
+    expect.soft(visibleZero("show")).toEqual([event]);
+    expect.soft(visibleZero("hide")).toEqual([log]);
+  });
+
   it("id: matches single IDs and inclusive ranges exactly, as the Event IDs mode does", () => {
     expect(searched("id:76")).toEqual(["mdm"]);
     expect(searched("id:1098,76")).toEqual(["aad", "mdm"]);

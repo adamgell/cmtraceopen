@@ -1215,6 +1215,31 @@ describe("More filters", () => {
     }
   });
 
+  it("restores saved Event IDs over a stale draft when applying a field query with the same IDs", async () => {
+    seed({ filterEventIds: "42", quickFilter: {
+      ...useEvtxStore.getState().quickFilter, mode: "fieldQuery", query: "level:error",
+    } });
+    render(<EvtxFilterBar nowEpoch={0} />);
+    const popover = within(await openPopover());
+    const saved = popover.getByRole("combobox", { name: "Saved filters" });
+    fireEvent.click(saved);
+    fireEvent.click(await screen.findByRole("option", { name: "Save current..." }));
+    const name = popover.getByRole("textbox", { name: "Name this filter" });
+    fireEvent.change(name, { target: { value: "Errors" } });
+    fireEvent.keyDown(name, { key: "Enter" });
+    const query = popover.getByRole("textbox", { name: "Quick filter query" });
+    fireEvent.change(query, { target: { value: "level:warning" } });
+    const ids = popover.getByRole("textbox", { name: "Event IDs" });
+    fireEvent.change(ids, { target: { value: "42,broken" } });
+    fireEvent.blur(ids);
+    expect(useEvtxStore.getState().filterEventIds).toBe("42");
+    fireEvent.click(saved);
+    fireEvent.click(await screen.findByRole("option", { name: "Errors" }));
+    expect(query).toHaveValue("level:error");
+    expect(ids).toHaveValue("42");
+    expect(ids).toHaveAttribute("aria-invalid", "false");
+  });
+
   it("saves the search and quick filter as typed, and loads a query that does not parse as not applied", async () => {
     seed({ filterSearch: "token" });
     render(<EvtxFilterBar nowEpoch={0} />);

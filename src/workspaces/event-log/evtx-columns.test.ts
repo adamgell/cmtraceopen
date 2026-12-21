@@ -121,6 +121,11 @@ describe("toggleColumn", () => {
 });
 
 describe("columnValue", () => {
+  it("leaves archived text Event IDs empty while preserving genuine Windows zero", () => {
+    expect(columnValue(record({ originKind: "event", eventId: 0 }), "eventId")).toBe("0");
+    expect(columnValue(record({ originKind: "log", eventId: 0 }), "eventId")).toBe("");
+  });
+
   it("renders present values", () => {
     const r = record({ task: 13312, processId: 1234, keywords: "0x80" });
     expect(columnValue(r, "eventId")).toBe("326");
