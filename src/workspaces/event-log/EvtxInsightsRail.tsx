@@ -1,7 +1,7 @@
 /**
  * The right-hand rail of the Event Logs workbench (spec sections 5.2 and 8.13).
  *
- * Tabs: Insights, and Details, which reads "Event {id}" while a record is selected. The Chains tab
+ * The Details tab shows the selected Windows event ID or “Log entry” for archived text. The Chains tab
  * id already exists in the layout store (Phase 10c builds it); `RAIL_TABS` is the one list to add
  * it to, and a persisted `chains` selection shows Insights until then.
  *
@@ -28,7 +28,7 @@ import {
   useEvtxLayoutStore,
   type EvtxRailTabId,
 } from "./evtx-layout-store";
-import { findRecordById, formatCount, isWindowsEvent } from "./evtx-insights-data";
+import { findRecordById, formatCount, isWindowsEvent, recordDetailsLabel } from "./evtx-insights-data";
 import { readStateFor } from "./evtx-status-summary";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
@@ -118,8 +118,8 @@ export function EvtxInsightsRail({
   const railVisible = useEvtxLayoutStore((s) => s.panels.insights);
   const storeRecords = useEvtxStore((s) => s.records);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
-  const selectedEventId = useMemo(
-    () => findRecordById(storeRecords, selectedRecordId)?.eventId ?? null,
+  const selectedRecord = useMemo(
+    () => findRecordById(storeRecords, selectedRecordId),
     [storeRecords, selectedRecordId],
   );
   const railText = useRailTextColors();
@@ -217,7 +217,7 @@ export function EvtxInsightsRail({
       </>
     ),
     chains: "Chains",
-    details: selectedEventId !== null ? `Event ${selectedEventId}` : "Details",
+    details: selectedRecord ? recordDetailsLabel(selectedRecord) : "Details",
   };
 
   return (

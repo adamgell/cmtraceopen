@@ -125,7 +125,7 @@ describe("EvtxInsightsRail", () => {
     expect(tab("Event 1000")).toHaveAttribute("aria-controls", panel.id);
   });
 
-  it('labels the Details tab "Event {id}" while a record is selected', () => {
+  it('labels the Details tab "Event {id}" while a Windows event is selected', () => {
     render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
     expect(tab("Details")).toBeInTheDocument();
 
@@ -193,6 +193,28 @@ describe("EvtxInsightsRail", () => {
       level: "Information",
     };
     const mixed = [RECORD, text];
+
+    it.each([
+      ["log", "Jul 29 09:15:32", "Log entry", "Jul 29 09:15:32"],
+      ["log", "", "Log entry", "Time unavailable"],
+      ["event", "raw-timestamp-only", "Event 0", "Time unavailable"],
+    ] as const)("labels a selected %s row with source stamp '%s'", (originKind, timestamp, label, time) => {
+      const row: EvtxRecord = {
+        ...(originKind === "log" ? text : RECORD),
+        originKind,
+        eventId: 0,
+        timestamp,
+        timestampEpoch: null,
+      };
+      useEvtxStore.setState({ sourceMode: "files", records: [row], selectedRecordId: row.id, timeZoneMode: "utc" });
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      render(<EvtxInsightsRail summary={SUMMARY} records={[row]} />);
+      const details = within(screen.getByRole("region", { name: "Event log details" }));
+      expect.soft(screen.queryByRole("tab", { name: label })).toHaveAttribute("aria-selected", "true");
+      expect.soft(details.queryByText(label)).toBeVisible();
+      expect.soft(details.queryByText(time)).toBeVisible();
+      if (originKind === "log") expect(details.queryByText("Event 0")).toBeNull();
+    });
 
     it("counts text separately and keeps only events in the level mix and top IDs", () => {
       useEvtxStore.setState({ sourceMode: "files", records: mixed });

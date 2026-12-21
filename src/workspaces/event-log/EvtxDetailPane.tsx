@@ -41,6 +41,7 @@ import {
   hasUsableTimestamp,
   isWindowsEvent,
   neighborRecordId,
+  recordDetailsLabel,
 } from "./evtx-insights-data";
 import { formatEventTime } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
@@ -315,8 +316,8 @@ export function EvtxDetailPane({
         lineHeight: `${detailLineHeight}px`,
       }}
     >
-      {/* Summary header: level, id, level word, previous, next and close on the first row; the
-          marker actions take the row below, so the close button cannot be pushed off the rail. */}
+      {/* Keep the record label and navigation together above the marker actions so the close
+          button remains visible even when the rail is narrow. */}
       <div
         data-evtx-marker-key={evtxMarkerKey(record)}
         style={{
@@ -337,7 +338,7 @@ export function EvtxDetailPane({
             color: railText.primary,
           }}
         >
-          Event {record.eventId}
+          {recordDetailsLabel(record)}
         </span>
         <span
           style={{
@@ -477,7 +478,9 @@ export function EvtxDetailPane({
               <span style={{ fontFamily: tokens.fontFamilyNumeric }}>
                 {hasUsableTimestamp(record)
                   ? formatEventTime(record.timestampEpoch, timeZoneMode, record.timestamp)
-                  : "Time unavailable"}
+                  : !isWindowsEvent(record) && record.timestamp.trim()
+                    ? record.timestamp
+                    : "Time unavailable"}
               </span>
               {` · ${record.computer}`}
             </div>

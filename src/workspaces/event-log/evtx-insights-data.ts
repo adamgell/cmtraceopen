@@ -52,6 +52,10 @@ export function isWindowsEvent(record: EvtxRecord): boolean {
   return record.originKind !== "log";
 }
 
+export function recordDetailsLabel(record: EvtxRecord): string {
+  return isWindowsEvent(record) ? `Event ${record.eventId}` : "Log entry";
+}
+
 export function summarizeRecords(records: readonly EvtxRecord[]): RecordSummary {
   const levelCounts = new Map<EvtxLevel, number>();
   const idCounts = new Map<number, number>();
