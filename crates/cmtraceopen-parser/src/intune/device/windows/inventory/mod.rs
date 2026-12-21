@@ -442,7 +442,11 @@ fn rotation_header_states_failure(message: &str) -> bool {
         Regex::new(concat!(
             r"(?i)(?:(?:^|\binventory\s+)rotation|\blogs?\s+(?:rotation|rollover))\s+failed\b",
             r"|(?:^|[.:;!?]\s+)failed to (?:rotate|roll)\b(?:",
-            r#"(?:\s+(?:"[^"]+\.log_?"|(?:(?:[a-z]:[\\/]|\\\\)[^"<>:|?*\r\n]+|\S+)\.log_?"#,
+            r#"(?:\s+(?:"[^"]+\.log_?"|(?:(?:[a-z]:[\\/]|\\\\)"#,
+            // An unquoted path can contain spaces, but punctuation followed by whitespace
+            // ends the target. A later diagnostic sentence may name a different log.
+            r#"(?:[^"<>:|?*\s]|[^"<>:|?*.,;!\s][ \t]+)+"#,
+            r"|\S+)\.log_?",
             r"|(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?(?:\s+over)?))?",
             r"\s*(?:$|[.,:;!?](?:\s|$))",
             r"|\s+(?:rotation|before archive)\b)",
