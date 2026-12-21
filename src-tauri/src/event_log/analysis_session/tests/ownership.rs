@@ -205,3 +205,78 @@ fn neutral_timeline_labels_survive_an_unrelated_numeric_machine() {
     assert_eq!(after.events.len(), 1);
     assert_eq!(before.correlations, after.correlations);
 }
+
+#[test]
+fn zero_record_warning_counts_its_source_only_once() {
+    let mut event = mdm_success_record(0);
+    event.level = EvtxLevel::Warning;
+    let summary = finalized_session(vec![event])
+        .diagnosis_snapshot()
+        .unwrap()
+        .event_projection
+        .into_summary(Vec::new(), Vec::new());
+    assert_eq!(summary.events.len(), 1);
+    assert!(!summary.findings.is_empty());
+    assert_eq!(summary.evidence.len(), 1);
+    assert_eq!(summary.overview.evidence_count, 1);
+    assert_eq!(summary.evidence, summary.events[0].evidence);
+}
+
+#[test]
+fn zero_record_copies_keep_one_explicit_citation_in_either_order() {
+    let mut explicit = mdm_success_record(0);
+    explicit.level = EvtxLevel::Warning;
+    let mut absent = explicit.clone();
+    absent.event_record_id_text = None;
+    for (records, exact) in [
+        (vec![explicit.clone(), absent.clone()], 0),
+        (vec![absent, explicit], 1),
+    ] {
+        let summary = finalized_session(records)
+            .diagnosis_snapshot()
+            .unwrap()
+            .event_projection
+            .into_summary(Vec::new(), Vec::new());
+        assert_eq!(summary.events.len(), 2);
+        assert_eq!(summary.evidence.len(), 1);
+        assert_eq!(summary.overview.evidence_count, 1);
+        assert_eq!(summary.evidence, summary.events[exact].evidence);
+    }
+}
+
+#[test]
+fn reused_record_number_keeps_both_activity_references_across_chunks() {
+    let mut first = mdm_success_record(17);
+    first.activity_id = Some("{00000001-0000-0000-0000-000000000000}".into());
+    let first_epoch = 1_788_091_217_000;
+    first.timestamp_epoch = Some(first_epoch);
+    let mut second = mdm_success_record(17);
+    second.id += 1;
+    second.activity_id = Some("{00000002-0000-0000-0000-000000000000}".into());
+    second.timestamp = mdm_success_record(18).timestamp;
+    second.timestamp_epoch = Some(first_epoch + 1_000);
+
+    let forward = finalized_session(vec![first.clone(), first.clone(), second.clone()]);
+    let mut reversed = EventLogAnalysisSession::new("test-session".into());
+    reversed.append(vec![second], Vec::new()).unwrap();
+    reversed.append(vec![first.clone()], Vec::new()).unwrap();
+    reversed.append(vec![first], Vec::new()).unwrap();
+    reversed.finalize().unwrap();
+
+    let [forward_refs, reversed_refs] = [forward, reversed].map(|session| {
+        let summary = session
+            .diagnosis_snapshot()
+            .unwrap()
+            .event_projection
+            .into_summary(Vec::new(), Vec::new());
+        assert_eq!(summary.events.len(), 3);
+        assert_eq!(summary.evidence.len(), 2);
+        assert_eq!(summary.overview.evidence_count, 2);
+        assert_ne!(summary.evidence[0], summary.evidence[1]);
+        for event in &summary.events {
+            assert!(summary.evidence.contains(&event.evidence[0]));
+        }
+        summary.evidence
+    });
+    assert_eq!(forward_refs, reversed_refs);
+}
