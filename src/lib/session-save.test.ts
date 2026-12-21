@@ -45,7 +45,11 @@ describe("saveSession", () => {
   it("enforces the reader's 16 MiB limit in UTF-8 bytes before offering to overwrite", async () => {
     const limit = 16 * 1024 * 1024;
     const path = "/tmp/existing.cmtrace";
-    const bytes = () => new TextEncoder().encode(vi.mocked(writeTextFile).mock.calls.at(-1)![1]).length;
+    const bytes = () => {
+      const write = vi.mocked(writeTextFile).mock.calls.at(-1);
+      if (!write) throw new Error("Expected saveSession to call writeTextFile before measuring session size");
+      return new TextEncoder().encode(write[1]).length;
+    };
     useUiStore.getState().openTab("/tmp/app.log", "app.log");
     vi.mocked(save).mockResolvedValue(path);
     const { findQuery } = useLogStore.getState();
