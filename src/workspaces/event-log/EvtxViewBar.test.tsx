@@ -241,6 +241,25 @@ describe("EvtxViewBar", () => {
     expect(useEvtxStore.getState().columnConfig.order.length).toBe(count + 1);
   });
 
+  it("retains a hidden insertion column after loading narrower records", async () => {
+    useEvtxStore.setState({ records: [{ ...RECORD, insertionStrings: ["alpha", "", "gamma"] }] });
+    render(<EvtxViewBar nowEpoch={0} />);
+    const count = useEvtxStore.getState().columnConfig.order.length;
+    fireEvent.click(screen.getByRole("button", { name: `Columns (${count})` }));
+    fireEvent.click(await screen.findByRole("combobox", { name: "Visible columns" }));
+    const third = () => screen.findByRole("menuitemcheckbox", { name: "String 3" });
+    fireEvent.click(await third());
+    expect(useEvtxStore.getState().columnConfig.order).toContain("string:3");
+    expect(screen.queryByRole("menuitemcheckbox", { name: "String 4" })).toBeNull();
+    act(() => {
+      useEvtxStore.setState({ records: [{ ...RECORD, insertionStrings: ["alpha"] }] });
+    });
+    fireEvent.click(await third());
+    expect(useEvtxStore.getState().columnConfig.order).not.toContain("string:3");
+    fireEvent.click(await third());
+    expect(useEvtxStore.getState().columnConfig.order).toContain("string:3");
+  });
+
   it("lists exactly the existing export formats", async () => {
     render(<EvtxViewBar nowEpoch={0} />);
     fireEvent.click(

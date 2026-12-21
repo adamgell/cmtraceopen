@@ -32,6 +32,18 @@ function eventParts(record: EvtxRecord) {
 
 /** Compare a transport copy without retaining a second copy of its payload. */
 export function sameEventContent(left: EvtxRecord, right: EvtxRecord): boolean {
+  const leftStrings = left.insertionStrings ?? null;
+  const rightStrings = right.insertionStrings ?? null;
+  if (
+    leftStrings !== rightStrings &&
+    (leftStrings === null ||
+      rightStrings === null ||
+      leftStrings.length !== rightStrings.length ||
+      !leftStrings.every((value, index) => value === rightStrings[index]))
+  ) {
+    return false;
+  }
+
   const other = eventParts(right);
   return eventParts(left).every((part, index) => {
     const value = other[index];
@@ -46,9 +58,9 @@ export function sameEventContent(left: EvtxRecord, right: EvtxRecord): boolean {
 }
 
 export function eventContent(record: EvtxRecord): string {
-  return JSON.stringify(
-    eventParts(record).map((part) =>
-      Array.isArray(part) ? part.map((field) => [field.name, field.value]) : part
-    )
+  const parts: unknown[] = eventParts(record).map((part) =>
+    Array.isArray(part) ? part.map((field) => [field.name, field.value]) : part
   );
+  if (record.insertionStrings != null) parts.push(record.insertionStrings);
+  return JSON.stringify(parts);
 }
