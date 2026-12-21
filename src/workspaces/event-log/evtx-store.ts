@@ -752,6 +752,8 @@ function isLatestTailStop(outcome: TailStopOutcome): boolean {
   return tailStopLatestAttempts.get(tailSequenceKey(outcome.requestId, outcome.channel)) === outcome.attempt;
 }
 
+// Native streams can outlive a webview reload and deliver to its replacement.
+const requestNamespace = crypto.randomUUID();
 let requestGeneration = 0;
 let activeRequestId = "initial";
 let waitingForClearRequestId: string | null = null;
@@ -774,7 +776,7 @@ const pendingTailStarts = new Map<string, Set<string>>();
 const pendingTailStopsByRequest = new Set<string>();
 
 function tailWatchId(generation: number): string {
-  return `event-log-tail-${generation}`;
+  return `event-log-tail-${requestNamespace}-${generation}`;
 }
 
 function allocateTailWatch(machine: string | null): string {
@@ -877,7 +879,7 @@ function beginRequest(
   activeTailSourceRequestId = null;
   activeTailOwners.clear();
   activeTailModes.clear();
-  const requestId = `event-log-${++requestGeneration}`;
+  const requestId = `event-log-${requestNamespace}-${++requestGeneration}`;
   activeRequestId = requestId;
   waitingForClearRequestId = null;
   activeLiveQueryRequestId = null;

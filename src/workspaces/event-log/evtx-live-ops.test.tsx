@@ -79,7 +79,7 @@ function tailOmission(source: string, count: number): EvtxCoverageGap {
 }
 
 function watchGeneration(requestId: string): number {
-  return Number(requestId.slice("event-log-tail-".length));
+  return Number(requestId.slice(requestId.lastIndexOf("-") + 1));
 }
 
 function missingReceipt(requestId: string, first: number, last = first): EvtxCoverageGap {
@@ -191,6 +191,62 @@ describe("event-log live operations", () => {
       sourceLabel: "Live",
     };
   }
+
+  it.each(["tail", "query"])("ignores a stale remote %s after a webview reload", async (kind) => {
+    const saved = new Map(listeners);
+    const channel = "Application";
+    const fresh = async (remoteMachine: string | null) => {
+      vi.resetModules();
+      const { useEvtxStore: store } = await import("./evtx-store");
+      store.setState({ sourceMode: "live", remoteMachine, loadedChannels: new Set([channel]) });
+      return store;
+    };
+    const batch = (requestId: string, computer: string) => {
+      requireListener(kind === "tail" ? "evtx-tail-batch" : "evtx-record-batch")({ payload: {
+        channel, requestId, sequence: 0, mode: "subscription", coverageGaps: [],
+        records: [{ ...tailRecord(1), computer }],
+      } });
+    };
+    try {
+      const remote = await fresh("LAB-A");
+      if (kind === "tail") {
+        await remote.getState().startLiveTail();
+        const local = await fresh(null);
+        await local.getState().startLiveTail();
+        batch(requireRequestId(remote.getState().tailRequestId), "LAB-A");
+        batch(requireRequestId(local.getState().tailRequestId), "LOCAL");
+        expect(local.getState().records.map((r) => r.computer)).toEqual(["LOCAL"]);
+        await local.getState().stopLiveTail();
+        await remote.getState().stopLiveTail();
+      } else {
+        const reply = { records: [], channels: [], parseErrors: 0, errorMessages: [] };
+        const oldComplete = requireListener("evtx-record-stream-complete");
+        const started = deferred<string>();
+        invoke.mockImplementationOnce(async (_, args) => {
+          started.resolve(requireRequestId(args.requestId));
+          return reply;
+        });
+        const pending = remote.getState().queryChannels([channel]);
+        const oldId = await started.promise;
+        const local = await fresh(null);
+        invoke.mockImplementationOnce(async (_, args) => {
+          const complete = requireListener("evtx-record-stream-complete");
+          for (const [requestId, computer] of [[oldId, "LAB-A"], [requireRequestId(args.requestId), "LOCAL"]] as const) {
+            batch(requestId, computer);
+            complete({ payload: { channel, requestId, sequenceCount: 1, totalRecords: 1 } });
+          }
+          return { ...reply, totalRecords: 1 };
+        });
+        await local.getState().queryChannels([channel]);
+        oldComplete({ payload: { channel, requestId: oldId, sequenceCount: 0, totalRecords: 0 } });
+        await pending;
+        expect(local.getState().records.map((r) => r.computer)).toEqual(["LOCAL"]);
+      }
+    } finally {
+      listeners.clear();
+      for (const [name, handler] of saved) listeners.set(name, handler);
+    }
+  });
 
   it("returns the nested clear status and forwards the selected remote host", async () => {
     useEvtxStore.setState({ remoteMachine: "lab-host" });
