@@ -129,9 +129,10 @@ describe("service channel identity", () => {
       expect(providers.map((provider) => provider.name)).toEqual(["Acme", "Contoso"]);
       return providers.map((provider) => {
         const folder = sortedChannelChildren(provider).find((child) => child.name === "Security");
-        expect(folder?.channel).toBeNull();
-        expect(folder?.children.size).toBe(2);
-        return folder!.fullPath || folder!.name;
+        if (!folder) throw new Error(`Missing Security folder for ${provider.name}`);
+        expect(folder.channel).toBeNull();
+        expect(folder.children.size).toBe(2);
+        return folder.fullPath || folder.name;
       });
     };
     const keys = expansionKeys(names);

@@ -451,7 +451,7 @@ function filePathOf(channel: EvtxChannelInfo): string | null {
 
 interface ListedChannel {
   channel: EvtxChannelInfo;
-  /** Every source a gap can name this channel by: its name and the path of each file it came from. */
+  /** The live source name or each file path the channel came from. */
   keys: string[];
 }
 
@@ -465,8 +465,8 @@ function listChannel(
   const existing = listed.get(channel.name);
   if (existing === undefined) {
     // Remote sources use Machine/Channel. A slash can also be part of the channel name.
-    const key = machine ? `${machine}/${channel.name}` : channel.name;
-    listed.set(channel.name, { channel, keys: path === null ? [key] : [key, path] });
+    const key = path ?? (machine ? `${machine}/${channel.name}` : channel.name);
+    listed.set(channel.name, { channel, keys: [key] });
   } else if (path !== null && !existing.keys.includes(path)) {
     existing.keys.push(path);
   }
@@ -556,13 +556,7 @@ export function buildChannelPaneModel(input: ChannelPaneInput): ChannelPaneModel
   const knownSources = new Set(
     [...listed.values(), ...listedLogs.values()].flatMap((entry) => entry.keys)
   );
-  const strays = new Map<string, ChannelGap[]>();
-  for (const gap of concreteGaps) {
-    if (knownSources.has(gap.source)) continue;
-    const list = strays.get(gap.source);
-    if (list === undefined) strays.set(gap.source, [gap]);
-    else list.push(gap);
-  }
+  const candidates: { source: string; stem: string }[] = [];
   // A member the open listed as neither EVTX nor text (a registry hive, a trace, a web page) is
   // inventory: it can never be a channel, so a gap about it is no gap in any channel's coverage. It
   // stays in the coverage banner and the diagnosis input.
@@ -571,15 +565,16 @@ export function buildChannelPaneModel(input: ChannelPaneInput): ChannelPaneModel
       .filter((member) => member.kind === "registry" || member.kind === "binary")
       .map((member) => member.path)
   );
+  for (const [source, sourceGaps] of index) {
+    if (knownSources.has(source) || inventoryOnly.has(source)) continue;
+    const stem = evtxStem(source);
+    if (stem === null) unattributed.push(...sourceGaps);
+    else candidates.push({ source, stem });
+  }
+  candidates.sort((a, b) => (a.source < b.source ? -1 : a.source > b.source ? 1 : 0));
   const takenNames = new Set([...listed.keys()].map((name) => name.toLowerCase()));
   const unopened: EvtxChannelInfo[] = [];
-  for (const [source, sourceGaps] of strays) {
-    if (inventoryOnly.has(source)) continue;
-    const stem = evtxStem(source);
-    if (stem === null) {
-      unattributed.push(...sourceGaps);
-      continue;
-    }
+  for (const { source, stem } of candidates) {
     // The file's own name when that is free; otherwise its path, which is unique, so two files
     // called Security.evtx (or one called System.evtx beside the System channel) stay two rows.
     const name = takenNames.has(stem.toLowerCase()) ? source : stem;

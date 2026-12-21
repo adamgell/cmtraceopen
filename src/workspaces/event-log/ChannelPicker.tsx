@@ -385,6 +385,23 @@ export function ChannelPicker() {
     onToggleExpand: toggleExpand,
   };
 
+  function renderChannel(ch: EvtxChannelInfo, depth: number) {
+    const row = model.rows.get(ch.name);
+    if (!row) return null;
+    return (
+      <ChannelRow
+        key={ch.name}
+        channel={ch}
+        row={row}
+        label={ch.name}
+        depth={depth}
+        selected={selectedChannels.has(ch.name)}
+        tailing={tailChannels.has(ch.name)}
+        {...rowEnv}
+      />
+    );
+  }
+
   return (
     // The pane is exactly `sidebarWidth` wide including its 1 px right border (spec 5.2). The
     // resize strip is overlaid on that border rather than adding a band beside it.
@@ -545,18 +562,7 @@ export function ChannelPicker() {
         >
           {filteredChannels ? (
             // Flat search results
-            filteredChannels.map((ch) => (
-              <ChannelRow
-                key={ch.name}
-                channel={ch}
-                row={model.rows.get(ch.name)!}
-                label={ch.name}
-                depth={0}
-                selected={selectedChannels.has(ch.name)}
-                tailing={tailChannels.has(ch.name)}
-                {...rowEnv}
-              />
-            ))
+            filteredChannels.map((ch) => renderChannel(ch, 0))
           ) : (
             <>
               {/* Windows Logs */}
@@ -570,18 +576,7 @@ export function ChannelPicker() {
                 metrics={rowMetrics}
               />
               {expanded.has(WINDOWS_LOGS_GROUP) &&
-                model.tree.windowsLogs.map((ch) => (
-                  <ChannelRow
-                    key={ch.name}
-                    channel={ch}
-                    row={model.rows.get(ch.name)!}
-                    label={ch.name}
-                    depth={1}
-                    selected={selectedChannels.has(ch.name)}
-                    tailing={tailChannels.has(ch.name)}
-                    {...rowEnv}
-                  />
-                ))}
+                model.tree.windowsLogs.map((ch) => renderChannel(ch, 1))}
 
               {/* Applications and Services Logs */}
               <GroupRow

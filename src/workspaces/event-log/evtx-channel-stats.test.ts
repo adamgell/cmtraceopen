@@ -19,6 +19,11 @@ import type {
 } from "./types";
 
 const WILDCARD_MISSING_REASON = "wildcard did not match any filesystem path";
+
+function requireFixture<T>(value: T | undefined): T {
+  if (value === undefined) throw new Error("Missing channel statistics fixture");
+  return value;
+}
 const HOUR = 60 * 60 * 1000;
 const NOW = Date.UTC(2026, 9, 10, 12, 0, 0);
 const DAY_START = NOW - 24 * HOUR;
@@ -96,7 +101,7 @@ describe("computeChannelStats", () => {
   it("anchors a finite window at now and splits it into 24 equal bins", () => {
     const result = computeChannelStats([record("System", NOW - 30 * 60 * 1000)], options);
     expect(result.span).toEqual({ startMs: DAY_START, endMs: NOW });
-    const bins = result.byChannel.get("System")!.bins;
+    const bins = requireFixture(result.byChannel.get("System")).bins;
     expect(bins).toHaveLength(CHANNEL_ACTIVITY_BINS);
     expect(CHANNEL_ACTIVITY_BINS).toBe(24);
     expect(bins.filter((count) => count > 0)).toHaveLength(1);
@@ -113,7 +118,7 @@ describe("computeChannelStats", () => {
       ],
       options,
     );
-    const bins = byChannel.get("A")!.bins;
+    const bins = requireFixture(byChannel.get("A")).bins;
     expect(bins[0]).toBe(1);
     expect(bins[4]).toBe(1);
     expect(bins[5]).toBe(1);
@@ -132,7 +137,7 @@ describe("computeChannelStats", () => {
       ],
       options,
     );
-    const stats = byChannel.get("A")!;
+    const stats = requireFixture(byChannel.get("A"));
     expect(stats).toMatchObject({ total: 5, errors: 1, warnings: 1, unplaced: 2, outsideSpan: 2 });
     expect(stats.bins[0]).toBe(0);
     expect(stats.bins.reduce((sum, count) => sum + count, 0)).toBe(1);
@@ -143,7 +148,7 @@ describe("computeChannelStats", () => {
       [record("A", DAY_START - 1), record("A", NOW + 1), record("A", NOW - HOUR)],
       options,
     );
-    const stats = byChannel.get("A")!;
+    const stats = requireFixture(byChannel.get("A"));
     expect(stats.total).toBe(3);
     expect(stats.outsideSpan).toBe(2);
     expect(stats.unplaced).toBe(0);
@@ -157,10 +162,10 @@ describe("computeChannelStats", () => {
       { nowMs: NOW, timeWindow: "all" },
     );
     expect(result.span).toEqual({ startMs: -HOUR, endMs: HOUR });
-    expect(result.byChannel.get("A")!.bins[0]).toBe(1);
-    expect(result.byChannel.get("A")!.bins[12]).toBe(1);
-    expect(result.byChannel.get("B")!.bins[23]).toBe(1);
-    expect(result.byChannel.get("B")!.unplaced).toBe(1);
+    expect(requireFixture(result.byChannel.get("A")).bins[0]).toBe(1);
+    expect(requireFixture(result.byChannel.get("A")).bins[12]).toBe(1);
+    expect(requireFixture(result.byChannel.get("B")).bins[23]).toBe(1);
+    expect(requireFixture(result.byChannel.get("B")).unplaced).toBe(1);
   });
 
   it("has no span, and flat bins, when All time holds no placed record", () => {
@@ -169,7 +174,7 @@ describe("computeChannelStats", () => {
       timeWindow: "all",
     });
     expect(result.span).toBeNull();
-    const stats = result.byChannel.get("A")!;
+    const stats = requireFixture(result.byChannel.get("A"));
     expect(stats.total).toBe(2);
     expect(stats.unplaced).toBe(2);
     expect(stats.bins.every((count) => count === 0)).toBe(true);
@@ -181,7 +186,7 @@ describe("computeChannelStats", () => {
       timeWindow: "all",
     });
     expect(result.span).toEqual({ startMs: NOW, endMs: NOW + 1 });
-    expect(result.byChannel.get("A")!.bins[0]).toBe(2);
+    expect(requireFixture(result.byChannel.get("A")).bins[0]).toBe(2);
   });
 
   it("returns an empty result for no records", () => {
@@ -568,7 +573,7 @@ describe("buildChannelPaneModel", () => {
     });
 
     it("never gives it numbers", () => {
-      const row = buildChannelPaneModel(input).rows.get("Security")!;
+      const row = requireFixture(buildChannelPaneModel(input).rows.get("Security"));
       expect(row.state).not.toBe("read");
       expect(row.stats.bins.every((count) => count === 0)).toBe(true);
     });
@@ -733,6 +738,31 @@ describe("files mode: a gap belongs to the file a channel was read from", () => 
       }),
     );
     expect(model.rows.get("System")?.state).toBe("notRead");
+  });
+
+  it("keeps a relative folder gap separate from a file channel with the same name", () => {
+    const model = buildChannelPaneModel(
+      filesInput({
+        channels: [file("System")],
+        records: [record("System", NOW - HOUR)],
+        coverageDetails: [gap("System", "accessDenied", "source metadata access was denied")],
+      }),
+    );
+    expect(model.rows.get("System")).toMatchObject({ state: "read", reasons: [] });
+    expect(model.unattributed).toEqual({
+      count: 1,
+      reasons: ["System: source metadata access was denied"],
+    });
+  });
+
+  it("keeps unopened files with the same stem attached to stable row names in either gap order", () => {
+    const a = gap("D:\\a\\Security.evtx", "accessDenied", "source metadata access was denied");
+    const b = gap("D:\\b\\Security.evtx", "accessDenied", "access was denied");
+    for (const coverageDetails of [[a, b], [b, a]]) {
+      const model = buildChannelPaneModel(filesInput({ coverageDetails }));
+      expect(model.rows.get("Security")?.reasons).toEqual([a.reason]);
+      expect(model.rows.get(b.source)?.reasons).toEqual([b.reason]);
+    }
   });
 
   it("attributes a gap to a file that is not named after its channel", () => {

@@ -41,6 +41,11 @@ const { useUiStore } = await import("../../stores/ui-store");
 
 const WILDCARD_MISSING_REASON = "wildcard did not match any filesystem path";
 
+function requireFixture<T>(value: T | null | undefined): T {
+  if (value == null) throw new Error("Missing channel pane fixture");
+  return value;
+}
+
 function channel(
   name: string,
   enabledState: EvtxChannelEnabledState,
@@ -245,7 +250,7 @@ function rowSparkline(name: string): SVGElement {
 /** What a screen reader gets for a row: the text the checkbox is described by. */
 function rowDescription(name: string): string {
   const box = within(paneRow(name)).getByRole("checkbox");
-  return document.getElementById(box.getAttribute("aria-describedby")!)!.textContent ?? "";
+  return requireFixture(document.getElementById(requireFixture(box.getAttribute("aria-describedby")))).textContent ?? "";
 }
 
 function plottedBins(name: string): number[] {
@@ -277,6 +282,27 @@ describe("the channel pane header and rows", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+  });
+
+  it("keeps other channels visible when a row is missing from the tree or search results", async () => {
+    const stats = await import("./evtx-channel-stats");
+    const build = stats.buildChannelPaneModel;
+    const spy = vi.spyOn(stats, "buildChannelPaneModel").mockImplementation((input) => {
+      const model = build(input);
+      const rows = new Map(model.rows);
+      rows.delete("System");
+      return { ...model, rows };
+    });
+    try {
+      render(<ChannelPicker />);
+      expect(paneRow("Setup")).toBeInTheDocument();
+      expect(document.querySelector('[data-channel-row="System"]')).toBeNull();
+      fireEvent.change(screen.getByPlaceholderText("Filter channels..."), { target: { value: "s" } });
+      expect(paneRow("Setup")).toBeInTheDocument();
+      expect(document.querySelector('[data-channel-row="System"]')).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("reads '{read} of {total} read' with the activity window", () => {
@@ -323,7 +349,7 @@ describe("the channel pane header and rows", () => {
 
   it("hides the visible counts line from assistive technology, since the description says it once", () => {
     render(<ChannelPicker />);
-    const counts = within(paneRow("System")).getByText("2 err").parentElement!;
+    const counts = requireFixture(within(paneRow("System")).getByText("2 err").parentElement);
     expect(counts).toHaveAttribute("aria-hidden", "true");
   });
 
@@ -371,7 +397,7 @@ describe("the channel pane header and rows", () => {
   it("describes the checkbox by the row's counts so the numbers reach a screen reader", () => {
     render(<ChannelPicker />);
     const box = within(paneRow("System")).getByRole("checkbox", { name: "Select System" });
-    const description = document.getElementById(box.getAttribute("aria-describedby")!)!;
+    const description = requireFixture(document.getElementById(requireFixture(box.getAttribute("aria-describedby"))));
     expect(description).toHaveTextContent("2 err");
     expect(description).toHaveTextContent("1 warn");
   });
@@ -395,7 +421,7 @@ describe("the channel pane header and rows", () => {
     expect(selected.style.backgroundColor).toBe(tokens.colorPaletteBlueBackground2);
     expect(selected.style.boxShadow).toContain(tokens.colorPaletteBlueBorderActive);
     expect(selected.style.boxShadow).toContain("inset 3px 0 0");
-    const selectedBar = selected.querySelector<SVGElement>("rect[data-bin]")!;
+    const selectedBar = requireFixture(selected.querySelector<SVGElement>("rect[data-bin]"));
     expect(selectedBar.style.fill).toBe(tokens.colorPaletteBlueForeground2);
 
     const plain = paneRow("Application");
@@ -409,7 +435,7 @@ describe("the channel pane header and rows", () => {
     });
     render(<ChannelPicker />);
     const swatch = (name: string) =>
-      paneRow(name).querySelector<HTMLElement>('span[aria-hidden="true"][style*="border-radius"]')!;
+      requireFixture(paneRow(name).querySelector<HTMLElement>('span[aria-hidden="true"][style*="border-radius"]'));
     const inTree = swatch("System").style.backgroundColor;
     expect(inTree).not.toBe("");
     // Application and System are Windows Logs 0 and 2, so their colors differ.
@@ -446,11 +472,11 @@ describe("the channel pane header and rows", () => {
       useUiStore.setState({ logListFontSize: size });
       const metrics = getLogListMetrics(size);
       render(<ChannelPicker />);
-      const label = paneRow("System").querySelector("label")!;
+      const label = requireFixture(paneRow("System").querySelector("label"));
       expect(label.style.height).toBe(`${metrics.rowHeight}px`);
-      expect(label.parentElement!.style.fontSize).toBe(`${metrics.fontSize}px`);
+      expect(requireFixture(label.parentElement).style.fontSize).toBe(`${metrics.fontSize}px`);
       expect(screen.getByText("2 err").style.color).not.toBe("");
-      expect(screen.getByText("2 err").parentElement!.style.fontSize).toBe(
+      expect(requireFixture(screen.getByText("2 err").parentElement).style.fontSize).toBe(
         `${Math.max(10, metrics.fontSize - 3)}px`,
       );
       expect(screen.getByText("Windows Logs").style.fontSize).toBe(
@@ -461,7 +487,7 @@ describe("the channel pane header and rows", () => {
 
   it("keeps the pane exactly as wide as the layout sets it, with its border and resize handle", () => {
     render(<ChannelPicker />);
-    const pane = document.getElementById("evtx-channel-pane")!;
+    const pane = requireFixture(document.getElementById("evtx-channel-pane"));
     expect(pane.style.width).toBe("250px");
     expect(pane.style.borderRight).toBe(`1px solid ${tokens.colorNeutralStroke2}`);
     expect(screen.getByRole("separator", { name: "Resize channel pane" })).toBeInTheDocument();
@@ -764,7 +790,7 @@ describe("a row that is not complete says why in text", () => {
     expect(description).toContain("Partial: some events may be missing");
     expect(description).toContain("Why: record 7 could not be decoded; chunk 2 was zero-filled");
     // The tooltip says the same, but it is not the only carrier.
-    expect(paneRow("System").querySelector("label")!.getAttribute("title")).toContain(
+    expect(requireFixture(paneRow("System").querySelector("label")).getAttribute("title")).toContain(
       "record 7 could not be decoded",
     );
   });
@@ -800,11 +826,11 @@ describe("the description is read once, and reads cleanly", () => {
     });
     render(<ChannelPicker />);
     const box = within(paneRow("System")).getByRole("checkbox");
-    const node = document.getElementById(box.getAttribute("aria-describedby")!)!;
+    const node = requireFixture(document.getElementById(requireFixture(box.getAttribute("aria-describedby"))));
     expect(node).toHaveAttribute("aria-hidden", "true");
     expect(node.textContent).toMatch(/^1 event, 0 errors, 0 warnings\./);
     // aria-describedby still names it, so the checkbox is described by it.
-    expect(box).toHaveAccessibleDescription(node.textContent!);
+    expect(box).toHaveAccessibleDescription(requireFixture(node.textContent));
   });
 
   it("does not speak a sha256 digest, but keeps it in the tooltip", () => {
@@ -823,15 +849,15 @@ describe("the description is read once, and reads cleanly", () => {
     render(<ChannelPicker />);
     // A service-tree row sits in a group that starts closed: nothing in it holds events.
     fireEvent.click(screen.getByRole("button", { name: "Expand Applications and Services Logs" }));
-    const description = document
+    const description = requireFixture(requireFixture(document
       .getElementById(
-        within(paneRow("Corrupt")).getByRole("checkbox").getAttribute("aria-describedby")!,
-      )!
-      .textContent!;
+        requireFixture(within(paneRow("Corrupt")).getByRole("checkbox").getAttribute("aria-describedby")),
+      ))
+      .textContent);
     expect(description).toContain("Why: member could not be parsed");
     expect(description).not.toContain("sha256");
     expect(description).not.toContain(digest);
-    expect(paneRow("Corrupt").querySelector("label")!.getAttribute("title")).toContain(digest);
+    expect(requireFixture(paneRow("Corrupt").querySelector("label")).getAttribute("title")).toContain(digest);
   });
 });
 
@@ -1044,7 +1070,7 @@ describe("text logs from archives", () => {
 
   it("shows an entry count and none of an event channel's marks", () => {
     render(<ChannelPicker />);
-    const row = textLogRow()!;
+    const row = requireFixture(textLogRow());
     expect(row).toHaveTextContent("2 entries");
     // No swatch, no sparkline, no error or warning counts, no read state.
     expect(row.querySelector("svg")).toBeNull();
@@ -1060,12 +1086,12 @@ describe("text logs from archives", () => {
 
   it("keeps its checkbox, which gates whether the records are shown", () => {
     render(<ChannelPicker />);
-    const box = within(textLogRow()!).getByRole("checkbox", { name: `Select ${MEMBER}` });
+    const box = within(requireFixture(textLogRow())).getByRole("checkbox", { name: `Select ${MEMBER}` });
     expect(box).toBeChecked();
     fireEvent.click(box);
     expect(useEvtxStore.getState().selectedChannels.has(MEMBER)).toBe(false);
     expect(useEvtxStore.getState().selectedChannels.has("System")).toBe(true);
-    expect(document.getElementById(box.getAttribute("aria-describedby")!)).toHaveTextContent(
+    expect(document.getElementById(requireFixture(box.getAttribute("aria-describedby")))).toHaveTextContent(
       "2 entries. A text log from an archive, not an event channel.",
     );
   });
@@ -1090,7 +1116,7 @@ describe("text logs from archives", () => {
       sourceType: { file: { path: "C:\\cases\\bundle.zip::logs/AAD.evtx" } },
     };
     const swatch = (name: string) =>
-      paneRow(name).querySelector<HTMLElement>('span[aria-hidden="true"][style*="border-radius"]')!;
+      requireFixture(paneRow(name).querySelector<HTMLElement>('span[aria-hidden="true"][style*="border-radius"]'));
     const channels = (extra: EvtxChannelInfo[]) => [
       {
         name: "System",
@@ -1142,13 +1168,13 @@ describe("text-log members carry their coverage", () => {
     originKind: "log" as const,
   });
   const textLogRow = () =>
-    [...document.querySelectorAll<HTMLElement>("[data-text-log-row]")].find(
+    requireFixture([...document.querySelectorAll<HTMLElement>("[data-text-log-row]")].find(
       (row) => row.getAttribute("data-text-log-row") === MEMBER,
-    )!;
+    ));
   const describedBy = (row: HTMLElement) =>
-    document.getElementById(
-      row.querySelector('input[type="checkbox"]')!.getAttribute("aria-describedby")!,
-    )!;
+    requireFixture(document.getElementById(
+      requireFixture(requireFixture(row.querySelector('input[type="checkbox"]')).getAttribute("aria-describedby")),
+    ));
 
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -1174,10 +1200,10 @@ describe("text-log members carry their coverage", () => {
     expect(row).toHaveAttribute("data-text-log-state", "partial");
     expect(row).toHaveTextContent("partial");
     expect(row).toHaveTextContent("2 entries");
-    const description = describedBy(row).textContent!;
+    const description = requireFixture(describedBy(row).textContent);
     expect(description).toContain("Partial: some entries may be missing");
     expect(description).toContain(`Why: ${reason}`);
-    expect(row.querySelector("label")!.getAttribute("title")).toContain(reason);
+    expect(requireFixture(row.querySelector("label")).getAttribute("title")).toContain(reason);
   });
 
   it("shows a member nothing was kept from as not read, with a dash and no zero", () => {
@@ -1252,12 +1278,12 @@ describe("the pane's rows follow orderChannelNames", () => {
 
   it("draws each row's swatch in channelColor(i) for its place in that order", () => {
     render(<ChannelPicker />);
-    const light = getAllThemes().find((theme) => theme.id === "light")!;
+    const light = requireFixture(getAllThemes().find((theme) => theme.id === "light"));
     const visual = buildEvtxVisualTokens(light);
     orderChannelNames(NAMES).forEach((name, index) => {
-      const swatch = paneRow(name).querySelector<HTMLElement>(
+      const swatch = requireFixture(paneRow(name).querySelector<HTMLElement>(
         'span[aria-hidden="true"][style*="border-radius"]',
-      )!;
+      ));
       expect(toHex(swatch.style.backgroundColor)).toBe(visual.channelColor(index));
     });
   });
@@ -1287,8 +1313,8 @@ describe("the dim cue and the eyebrow keep the designed color where it reads", (
   const colors = () => ({
     eyebrow: screen.getByText("Channels").style.color,
     headerCount: screen.getByText(/ read \u00B7 /).style.color,
-    unavailableName: paneRow("Security").querySelector("label")!.style.color,
-    name: paneRow("System").querySelector("label")!.style.color,
+    unavailableName: requireFixture(paneRow("Security").querySelector("label")).style.color,
+    name: requireFixture(paneRow("System").querySelector("label")).style.color,
   });
 
   it("uses Foreground3 for the eyebrow, the header count and an unavailable name where it passes 4.5:1", () => {
@@ -1543,7 +1569,7 @@ function measurePane(container: HTMLElement, theme: CMTraceTheme): MeasuredPair[
     'span[aria-hidden="true"][style*="border-radius"]',
   )) {
     const background = swatch.style.backgroundColor;
-    const onto = surface(swatch.parentElement!);
+    const onto = surface(requireFixture(swatch.parentElement));
     if (background === "" || background === "transparent") {
       // A hollow mark (the idle live-tail ring) is drawn by its border alone.
       const ring = /solid (.+)$/.exec(swatch.style.border)?.[1];
@@ -1573,7 +1599,7 @@ function measurePane(container: HTMLElement, theme: CMTraceTheme): MeasuredPair[
   for (const bar of container.querySelectorAll<SVGElement>("rect[data-bin]")) {
     pairs.push({
       what: `sparkline bar ${bar.style.fill}`,
-      ratio: contrastRatio(resolve(bar.style.fill), surface(bar.parentElement!)),
+      ratio: contrastRatio(resolve(bar.style.fill), surface(requireFixture(bar.parentElement))),
       minimum: 3,
     });
   }
