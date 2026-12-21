@@ -23,6 +23,13 @@ import {
 } from "./unified-timeline";
 
 const UNPLACED_PREVIEW_LIMIT = 100;
+const unplacedMessageStyle = {
+  width: "100%",
+  minWidth: 0,
+  whiteSpace: "pre-wrap",
+  overflowWrap: "anywhere",
+  color: tokens.colorNeutralForeground1,
+} as const;
 export const EVENT_LOG_TIMELINE_PAGE_SIZE = 1_000;
 export const EVENT_LOG_TIMELINE_CACHE_RADIUS = 1;
 export const EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT = 24 * 1024 * 1024;
@@ -764,6 +771,7 @@ export function UnifiedTimelineView({
                     title={originDetail(entry.origin)}
                     style={{
                       display: "flex",
+                      flexWrap: "wrap",
                       alignItems: "center",
                       gap: "10px",
                       padding: "6px 8px",
@@ -807,6 +815,7 @@ export function UnifiedTimelineView({
                       {originContext(entry.origin)}
                     </span>
                     <span style={{ color: tokens.colorNeutralForeground3 }}>No timestamp</span>
+                    {entry.message && <div style={unplacedMessageStyle}>{entry.message}</div>}
                   </div>
                 ))}
               </div>
@@ -981,6 +990,7 @@ export function UnifiedTimelineView({
                 >
                   {isEventOrigin(unplaced.origin) ? "Unplaced event" : "Unplaced log"}: no timestamp ·{" "}
                   {originContext(unplaced.origin)}
+                  {unplaced.message && <div style={unplacedMessageStyle}>{unplaced.message}</div>}
                 </div>
               ))}
               {unplacedOmittedCount > 0 && (

@@ -103,6 +103,7 @@ export interface TimelineItem {
 }
 
 export interface UnplacedItem {
+  message: string;
   origin: TimelineOrigin;
   reason: "missingTimestamp";
 }
@@ -423,7 +424,12 @@ function decodeTimelineItem(value: unknown, path: string): TimelineItem {
 
 function decodeUnplacedItem(value: unknown, path: string): UnplacedItem {
   const item = timelineRecord(value, path);
+  const message = timelineString(item.message, `${path}.message`);
+  if (message.length > 8192 || utf8Encoder.encode(message).byteLength > 8192) {
+    throw new Error(`Invalid unified timeline: ${path}.message`);
+  }
   return {
+    message,
     origin: decodeTimelineOrigin(item.origin, `${path}.origin`),
     reason: timelineEnum(item.reason, `${path}.reason`, [
       "missingTimestamp",
