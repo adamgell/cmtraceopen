@@ -132,6 +132,14 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
         (r#""Value"="escaped\""#, false),
         (r#""Value"="#, false),
         (r#""UPN""#, false),
+        (r#"@=hex:"#, true),
+        (r#""Value"=dword:00000001"#, true),
+        ("\"Value\"=hex(2):41,00,\\\r\n  00,00", true),
+        (r#"@=hex:0"#, false),
+        (r#""Value"=hex:01,"#, false),
+        ("\"Value\"=hex:0,\\\r\n  01", false),
+        (r#""Value"=dword:0000000"#, false),
+        (r#""Value"=dword:0000000G"#, false),
     ] {
         std::fs::write(&export, format!("{root}{row}")).unwrap();
         let result = analyze(r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#);
@@ -233,6 +241,7 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
         (r#""EnrollmentState\\"=dword:00000006"#, Some(true)),
         (r#""EnrollmentState\=dword:00000006"#, None),
         (r#""EnrollmentState\"=dword:00000006"#, None),
+        (r#""EnrollmentState"=DwOrD:00000001"#, Some(true)),
         (r#""EnrollmentState=Backup"="6""#, Some(true)),
         (r#""EnrollmentState\""="6""#, Some(true)),
         (r#""EnrollmentState\"="6""#, None),
@@ -259,7 +268,11 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
     }
     let signed = entry.replace("00000001", "+0000001");
     let bare = signed.replace("dword:", "");
+    let truncated = entry.replace("00000001", "0000001");
     for body in [
+        truncated.clone(),
+        format!("{entry}{truncated}"),
+        format!("{truncated}{entry}"),
         signed.clone(),
         format!("{entry}{signed}"),
         format!("{signed}{entry}"),

@@ -246,6 +246,16 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
     static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"^"(?:\\.|[^"\\])*"$"#).expect("valid registry string")
     });
+    static DWORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^dword:[0-9a-f]{8}$").expect("valid exported DWORD")
+    });
+    static HEX_PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^hex(?:\([0-9a-f]{1,8}\))?:").expect("valid registry hex prefix")
+    });
+    static HEX_ROW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^[0-9a-f]{2}(?:,\s*[0-9a-f]{2})*(?:,\s*\\)?$")
+            .expect("valid registry hex row")
+    });
     let mut continuing_hex = false;
     let mut enrollment_key = false;
     if !reg_key_headers(&content)
@@ -259,11 +269,6 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 return false;
             }
             if continuing_hex {
-                static HEX_ROW: std::sync::LazyLock<regex::Regex> =
-                    std::sync::LazyLock::new(|| {
-                        regex::Regex::new(r"(?i)^[0-9a-f]{2}(?:,\s*[0-9a-f]{2})*(?:,\s*\\)?$")
-                            .expect("valid registry hex continuation")
-                    });
                 continuing_hex = line.ends_with('\\');
                 return !HEX_ROW.is_match(line);
             }
@@ -304,18 +309,19 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                     .iter()
                     .any(|known| name.trim_matches('"').eq_ignore_ascii_case(known));
             if let Some(value) = value {
-                if value.is_empty() {
-                    return !tracked;
+                if QUOTED.is_match(value) || DWORD.is_match(value) {
+                    return false;
                 }
                 // Brackets outside a complete string can hide a joined key header.
-                if value.contains(['"', '[', ']']) && !QUOTED.is_match(value) {
-                    return !tracked || value.contains(['[', ']']);
+                if value.contains(['[', ']']) {
+                    return true;
                 }
-                continuing_hex = value.ends_with('\\')
-                    && value
-                        .get(..3)
-                        .is_some_and(|s| s.eq_ignore_ascii_case("hex"));
-                return false;
+                if let Some(prefix) = HEX_PREFIX.find(value) {
+                    let bytes = &value[prefix.end()..];
+                    continuing_hex = bytes.ends_with('\\');
+                    return !tracked && !bytes.is_empty() && !HEX_ROW.is_match(bytes);
+                }
+                return !tracked;
             }
             !tracked || line.contains(['[', ']'])
         })
@@ -376,11 +382,9 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             // A malformed name casts an unknown vote even alongside a valid duplicate.
             let state = value
                 .filter(|_| raw_name.eq_ignore_ascii_case("\"EnrollmentState\""))
-                .and_then(parse_registry_value)
-                .and_then(|value| match value {
-                    RegistryValue::Dword(state) => Some(state),
-                    RegistryValue::String(_) => None,
-                });
+                .filter(|raw| DWORD.is_match(raw))
+                .and_then(|raw| raw.split_once(':'))
+                .and_then(|(_, digits)| u32::from_str_radix(digits, 16).ok());
             record_vote(&mut fields.state, state);
         } else if name.eq_ignore_ascii_case("UPN") || name.eq_ignore_ascii_case("ProviderID") {
             let text = value
