@@ -70,6 +70,7 @@ const finding = {
       },
     },
   ],
+  evidenceOmitted: 0,
   coverageGaps: [],
   recommendedChecks: ["Inspect the provider record."],
 };
@@ -85,6 +86,7 @@ const summary: DiagnosisSummary = {
       title: "IME coverage gap",
       summary: "The log was not captured.",
       evidence: [],
+      evidenceOmitted: 0,
       coverageGaps: [coverageGap],
       recommendedChecks: [],
     },
@@ -258,6 +260,41 @@ describe("EventDiagnosisPanel", () => {
     );
   });
 
+  it.each([
+    [0, []],
+    [1, ["1 evidence reference omitted."]],
+    [7, ["7 evidence references omitted."]],
+  ] as const)(
+    "discloses %i omitted evidence references for a finding with four retained",
+    (evidenceOmitted, expected) => {
+      const source = finding.evidence[0];
+      const evidence = [12, 13, 14, 15].map((recordId) => ({
+        ...source,
+        value: { ...source.value, recordId },
+      }));
+      const bounded = { ...finding, evidence, evidenceOmitted };
+      render(
+        <EventDiagnosisPanel
+          summary={{ ...summary, findings: [bounded, summary.findings[1]] }}
+        />,
+      );
+      expandDiagnosis();
+
+      const references = screen.getByText(/^Evidence:/);
+      const row = references.parentElement;
+      expect(row).not.toBeNull();
+      expect(references.textContent?.match(/recordId=\d+/g)).toEqual([
+        "recordId=12", "recordId=13", "recordId=14", "recordId=15",
+      ]);
+      const disclosures = screen.queryAllByText(/evidence references? omitted/i);
+      expect(disclosures.map((item) => item.textContent)).toEqual(expected);
+      for (const item of disclosures) {
+        expect(row).toContainElement(item);
+        expect(item.closest("a, button, [role='button'], [role='link']")).toBeNull();
+      }
+    },
+  );
+
   it("does not treat evidence-only events as event details", () => {
     render(<EventDiagnosisPanel summary={summary} />);
     expandDiagnosis();
@@ -279,20 +316,6 @@ describe("EventDiagnosisPanel", () => {
         "Coverage: IntuneManagementExtension.log (absent): The log was not captured. (2 occurrences)",
       ),
     ).toBeTruthy();
-  });
-
-  it("displays a wildcard and a file gap separately when the path and detail match", () => {
-    const file = {
-      ...coverageGap,
-      source: "Security[copy].evtx",
-      detail: "The source could not be read.",
-    };
-    const pattern = { ...file, id: "pattern-gap", sourceIsPattern: true };
-    render(<EventDiagnosisPanel summary={{ ...summary, coverageGaps: [file, pattern] }} />);
-    expandDiagnosis();
-
-    expect(screen.getByText("Coverage: Security[copy].evtx (absent): The source could not be read. (1 occurrence)")).toBeTruthy();
-    expect(screen.getByText("Coverage: Security[copy].evtx (selection pattern) (absent): The source could not be read. (1 occurrence)")).toBeTruthy();
   });
 
   it("reports omitted rows when an expanded detailed section reaches its cap", () => {
@@ -336,7 +359,10 @@ describe("EventDiagnosisPanel", () => {
     expandDiagnosis();
     expect(screen.getByText("711 actionable findings omitted.")).toBeTruthy();
     expect(screen.getByText("4227 coverage gaps omitted.")).toBeTruthy();
-    expect(screen.getByText("848 correlations omitted.")).toBeTruthy();
+    expect(screen.queryByText(/correlations? omitted/i)).toBeNull();
+    expect(
+      screen.getByText("Correlation evidence: event-1 activityId=activity-1"),
+    ).toBeTruthy();
     expect(
       screen.getByText("206 error-token event details omitted."),
     ).toBeTruthy();

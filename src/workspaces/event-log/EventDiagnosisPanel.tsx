@@ -18,7 +18,6 @@ interface EventDiagnosisPanelProps {
 }
 
 interface GroupedCoverageGap {
-  key: string;
   gap: DiagnosisCoverageGap;
   occurrences: number;
 }
@@ -30,12 +29,12 @@ function actionableFindings(findings: DiagnosisFinding[]): DiagnosisFinding[] {
 function groupCoverageGaps(gaps: DiagnosisCoverageGap[]): GroupedCoverageGap[] {
   const grouped = new Map<string, GroupedCoverageGap>();
   for (const gap of gaps) {
-    const key = JSON.stringify([gap.sourceIsPattern === true, gap.source, gap.state, gap.detail]);
+    const key = JSON.stringify([gap.source, gap.state, gap.detail]);
     const existing = grouped.get(key);
     if (existing) {
       existing.occurrences += 1;
     } else {
-      grouped.set(key, { key, gap, occurrences: 1 });
+      grouped.set(key, { gap, occurrences: 1 });
     }
   }
   return [...grouped.values()];
@@ -126,6 +125,7 @@ function FindingRow({ finding }: { finding: DiagnosisFinding }) {
       {finding.evidence.length > 0 && (
         <Text size={200}>Evidence: {evidenceText(finding.evidence)}</Text>
       )}
+      <OmittedRows count={finding.evidenceOmitted} singular="evidence reference" />
       {finding.recommendedChecks.length > 0 && (
         <Text size={200}>Next: {finding.recommendedChecks.join("; ")}</Text>
       )}
@@ -149,8 +149,7 @@ function CoverageGapRow({
         size={200}
         style={{ color: tokens.colorPaletteDarkOrangeForeground1 }}
       >
-        Coverage: {gap.source}
-        {gap.sourceIsPattern === true && " (selection pattern)"} ({gap.state}): {gap.detail} (
+        Coverage: {gap.source} ({gap.state}): {gap.detail} (
         {countLabel(occurrences, "occurrence")})
       </Text>
       {gap.evidence.length > 0 && (
@@ -262,10 +261,7 @@ export function EventDiagnosisPanel({ summary }: EventDiagnosisPanelProps) {
     summary.coverageGaps,
     summary.overview.coverageGapCount,
   );
-  const correlations = capSection(
-    summary.correlations,
-    summary.overview.correlationCount,
-  );
+  const correlations = summary.correlations.slice(0, DETAIL_RENDER_CAP);
   const events = capSection(
     summary.events.filter((event) => event.errorTokens.length > 0),
     summary.overview.errorTokenEventCount,
@@ -336,25 +332,24 @@ export function EventDiagnosisPanel({ summary }: EventDiagnosisPanelProps) {
           {coverageGaps.items.length > 0 && (
             <Text weight="semibold">Source coverage</Text>
           )}
-          {coverageGaps.items.map(({ key, gap, occurrences }) => (
+          {coverageGaps.items.map(({ gap, occurrences }) => (
             <CoverageGapRow
-              key={key}
+              key={`${gap.source}-${gap.state}-${gap.detail}`}
               gap={gap}
               occurrences={occurrences}
             />
           ))}
           <OmittedRows count={coverageGaps.omitted} singular="coverage gap" />
 
-          {correlations.items.length > 0 && (
+          {correlations.length > 0 && (
             <Text weight="semibold">Correlations</Text>
           )}
-          {correlations.items.map((edge, index) => (
+          {correlations.map((edge, index) => (
             <CorrelationRow
               key={`${edge.left}-${edge.right ?? "none"}-${index}`}
               edge={edge}
             />
           ))}
-          <OmittedRows count={correlations.omitted} singular="correlation" />
 
           {events.items.length > 0 && (
             <Text weight="semibold">Error-token event details</Text>
