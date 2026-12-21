@@ -304,6 +304,8 @@ pub struct DiagnosisFinding {
     pub summary: String,
     #[serde(default)]
     pub evidence: Vec<EvidenceRef>,
+    /// Direct evidence references omitted from this finding during response projection.
+    pub evidence_omitted: usize,
     #[serde(default)]
     pub coverage_gaps: Vec<CoverageGap>,
     #[serde(default)]
@@ -337,6 +339,7 @@ pub fn finding_for_coverage(
         title: format!("{source} evidence coverage is incomplete"),
         summary: detail,
         evidence: Vec::new(),
+        evidence_omitted: 0,
         coverage_gaps: vec![gap],
         recommended_checks: vec![format!(
             "Collect or grant access to the {source} evidence source."
@@ -1698,6 +1701,7 @@ fn rule_finding(
         title,
         summary,
         evidence: vec![evidence.clone()],
+        evidence_omitted: 0,
         coverage_gaps: Vec::new(),
         recommended_checks,
     }
@@ -1726,6 +1730,7 @@ fn rule_coverage_finding(
         title: format!("{family} event evidence is incomplete"),
         summary: detail,
         evidence: vec![evidence.clone()],
+        evidence_omitted: 0,
         coverage_gaps: vec![gap],
         recommended_checks: vec![recommended_check],
     }
@@ -2336,6 +2341,15 @@ fn has_sensitive_xml_fragment(name: &str) -> bool {
     false
 }
 
+/// Whether replacing a literal alias could erase a sensitive event field label.
+pub fn may_label_sensitive_event_field(label: &str) -> bool {
+    use crate::intune::apps::windows::common::starts_redacted_field;
+
+    sensitive_xml_label(label)
+        || starts_redacted_field(&format!("{label}="))
+        || starts_redacted_field(&format!("-{label} x"))
+}
+
 fn sensitive_xml_label(label: &str) -> bool {
     const SENSITIVE_FIELDS: &str = concat!(
         "Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|",
@@ -2892,6 +2906,7 @@ fn adapt_event_entry_for_family(
             title: format!("{} event contains contradictory status signals", family_label(family)),
             summary: "The same event contains both success and failure language; no terminal outcome is asserted.".to_string(),
             evidence: vec![evidence.clone()],
+            evidence_omitted: 0,
             coverage_gaps: Vec::new(),
             recommended_checks: vec!["Inspect the provider XML and adjacent records for the authoritative terminal state.".to_string()],
         });
@@ -2909,6 +2924,7 @@ fn adapt_event_entry_for_family(
             title: format!("{} event reports a failure", family_label(family)),
             summary: entry.message.clone(),
             evidence: vec![evidence.clone()],
+            evidence_omitted: 0,
             coverage_gaps: Vec::new(),
             recommended_checks: vec![format!(
                 "Inspect the {} source record and its provider-specific error details.",
@@ -2926,6 +2942,7 @@ fn adapt_event_entry_for_family(
             title: format!("{} event is a warning", family_label(family)),
             summary: entry.message.clone(),
             evidence: vec![evidence.clone()],
+            evidence_omitted: 0,
             coverage_gaps: Vec::new(),
             recommended_checks: vec![
                 "Compare this warning with the surrounding timeline and source coverage."
@@ -3002,6 +3019,7 @@ pub fn adapt_log_entry(entry: LogEntry) -> Option<DiagnosisFinding> {
         },
         summary: entry.message,
         evidence: vec![evidence],
+        evidence_omitted: 0,
         coverage_gaps: Vec::new(),
         recommended_checks: vec![
             "Inspect the source log entry and adjacent records for the terminal operation state."
@@ -3042,6 +3060,7 @@ pub fn adapt_intune_finding(value: &IntuneFinding) -> DiagnosisFinding {
             .cloned()
             .map(EvidenceRef::Intune)
             .collect(),
+        evidence_omitted: 0,
         coverage_gaps: value
             .coverage_gap_ids
             .iter()
@@ -3091,6 +3110,7 @@ pub fn adapt_esp_finding(value: &EspDiagnosticFinding) -> DiagnosisFinding {
             .cloned()
             .map(EvidenceRef::Esp)
             .collect(),
+        evidence_omitted: 0,
         coverage_gaps: value
             .coverage_gap_ids
             .iter()
@@ -3159,6 +3179,7 @@ pub fn adapt_sccm_finding(value: &SccmFinding) -> DiagnosisFinding {
         title: value.title.clone(),
         summary: value.summary.clone(),
         evidence,
+        evidence_omitted: 0,
         coverage_gaps: value
             .coverage_gaps
             .iter()
@@ -3213,6 +3234,7 @@ pub fn adapt_dsregcmd_insight(
             .cloned()
             .map(EvidenceRef::DsregcmdRaw)
             .collect(),
+        evidence_omitted: 0,
         coverage_gaps: Vec::new(),
         recommended_checks: value.next_checks.clone(),
     }
@@ -3376,13 +3398,14 @@ pub(crate) fn map_event_source_gaps(
 }
 
 fn redact_identifier(value: &str, machines: &MachineReplacements<'_>) -> String {
-    redact_identifier_with_origin(value, machines, None)
+    redact_identifier_fields(value, machines, None, |_| None)
 }
 
-fn redact_identifier_with_origin(
+fn redact_identifier_fields(
     value: &str,
     machines: &MachineReplacements<'_>,
     origin: Option<(&str, &str)>,
+    coordinate: impl Fn(&str) -> Option<Range<usize>>,
 ) -> String {
     use crate::intune::apps::windows::common::redact_text_with_field_spans;
 
@@ -3431,28 +3454,71 @@ fn redact_identifier_with_origin(
         out.push_str(&source[cursor..]);
         out
     };
-    let Some((source, label)) = origin else {
+    let mut fields: Vec<_> = origin.into_iter().collect();
+    if value.contains("Remote: ") {
+        fields.extend(machines.ordered.iter().copied().filter(|&(source, label)| {
+            source.starts_with("Remote: ")
+                && label == "Remote: [redacted]"
+                && value.contains(source)
+        }));
+    }
+    let protected = coordinate(value);
+    if fields.is_empty() && protected.is_none() {
         return map_event_source_gaps(value, |text, _, _, xml| scrub(text, xml));
+    }
+
+    // Match whole origins and longest recorded routes before broad masking.
+    // Keep each field intact so a credential can consume the entire replacement.
+    let locate = |text: &str| {
+        let mut spans = Vec::new();
+        if !fields.is_empty() {
+            let mut cursor = 0;
+            for (at, _) in text.char_indices() {
+                if at < cursor {
+                    continue;
+                }
+                if let Some(&(source, label)) = fields
+                    .iter()
+                    .find(|&&(source, _)| text[at..].starts_with(source))
+                {
+                    cursor = at + source.len();
+                    spans.push((at..cursor, label));
+                }
+            }
+        }
+        spans
     };
-    // Match whole origins before broad identity masking. Leave the surrounding
-    // field intact so a quoted credential can consume the entire replacement.
-    let occurrences = value.matches(source).count();
+    let original = locate(value);
     let tracked = redact_text_with_field_spans(value, |prepared| {
-        if prepared.matches(source).count() != occurrences {
-            // XML or Security field masking has already split an origin.
+        let found = locate(prepared);
+        if original
+            .iter()
+            .map(|(range, _)| &value[range.clone()])
+            .ne(found.iter().map(|(range, _)| &prepared[range.clone()]))
+        {
+            // XML or Security field masking has already split a recorded source.
             return vec![(0..prepared.len(), "[redacted]".to_owned())];
         }
-        let growth = label
-            .len()
-            .saturating_sub(source.len())
-            .saturating_mul(occurrences);
-        if prepared.len().saturating_add(growth) > MAX_REDACTION_TEXT_BYTES {
-            return vec![(0..prepared.len(), REDACTION_OVERSIZE_MARKER.to_owned())];
+        let mut bytes = prepared.len();
+        let mut spans = Vec::new();
+        for (range, label) in found {
+            bytes = bytes.saturating_add(label.len().saturating_sub(range.len()));
+            if bytes > MAX_REDACTION_TEXT_BYTES {
+                return vec![(0..prepared.len(), REDACTION_OVERSIZE_MARKER.to_owned())];
+            }
+            spans.push((range, label.to_owned()));
         }
-        prepared
-            .match_indices(source)
-            .map(|(at, _)| (at..at + source.len(), label.to_owned()))
-            .collect()
+        if let (Some(raw), Some(slot)) = (protected, coordinate(prepared)) {
+            if value[raw] == prepared[slot.clone()]
+                && spans
+                    .iter()
+                    .all(|(range, _)| range.end <= slot.start || slot.end <= range.start)
+            {
+                spans.push((slot.clone(), prepared[slot].to_owned()));
+                spans.sort_unstable_by_key(|(range, _)| range.start);
+            }
+        }
+        spans
     });
     let xml = contains_xml_markup(value);
     let projected = tracked.map_source_gaps(|text, _, _| scrub(text, xml));
@@ -3513,11 +3579,62 @@ fn redact_evidence(reference: &mut EvidenceRef, machines: &MachineReplacements<'
     }
 }
 
+/// Event Logs has no caller-provided analysis secret. Mask remote aliases without
+/// preserving equality across exports (ADR-004 revision 1, ruling 4).
+pub const REDACTED_REMOTE_HOST: &str = "[redacted]";
+
+/// Byte range of a Windows refusal code in a native remote coverage message.
+/// This preserves numeric evidence during masking. The caller supplies the coverage kind.
+pub fn remote_refusal_code_range(reason: &str) -> Option<std::ops::Range<usize>> {
+    const QUERY: &str = "the Event Log service refused the channel query (Windows error ";
+    if let Some(status) = reason.strip_prefix(QUERY) {
+        let code = match status {
+            "5: Access is denied)" => "5",
+            "1314: A required privilege is not held by the client)" => "1314",
+            _ => return None,
+        };
+        return Some(QUERY.len()..QUERY.len() + code.len());
+    }
+    // Tail startup, enumeration and interrupted reads can wrap the native error.
+    let body = reason.strip_suffix(')')?;
+    let body = body.strip_suffix(')').unwrap_or(body);
+    let (detail, allowed): (&str, &[&str]) =
+        if let Some((_, detail)) = body.rsplit_once(": access denied (") {
+            (detail, &["5", "1314"])
+        } else {
+            let (_, detail) = body.rsplit_once(": credentials rejected (")?;
+            (detail, &["86", "1326", "1327", "1385"])
+        };
+    let code = match detail.rsplit_once(", error ") {
+        Some((_, code)) => code,
+        None => detail.strip_prefix("error ")?,
+    };
+    allowed
+        .contains(&code)
+        .then(|| body.len() - code.len()..body.len())
+}
+
+/// Masks the normalized remote route without interpreting file paths as hosts.
+pub fn redacted_remote_source_label(source: &str) -> Option<String> {
+    let machine = source.strip_prefix("Remote: ")?;
+    if machine.is_empty()
+        || machine.trim() != machine
+        || machine.contains(['/', '\\'])
+        || machine.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(format!("Remote: {REDACTED_REMOTE_HOST}"))
+}
+
 fn collect_machines_from_evidence(
     reference: &EvidenceRef,
     machines: &mut BTreeMap<String, String>,
 ) {
     if let EvidenceRef::Event(value) = reference {
+        if let Some(masked) = redacted_remote_source_label(&value.source) {
+            machines.insert(value.source.clone(), masked);
+        }
         if let Some(machine) = value.machine.as_deref() {
             let labeled = machine.split_once('=');
             if labeled.is_none() && machines.contains_key(machine) {
@@ -3604,18 +3721,30 @@ fn timeline_coverage_source(gap: &CoverageGap) -> Option<String> {
     timeline_origin_label(origin).map(|label| format!("timeline:{label}"))
 }
 
+fn redact_coverage_id(value: &str, machines: &MachineReplacements<'_>) -> String {
+    redact_identifier_fields(value, machines, None, |text| {
+        let (token, rest) = split_leading_token(text)?;
+        (token.starts_with("[tailwatch:") && rest.starts_with('/')).then_some(0..token.len())
+    })
+}
+
 fn redact_coverage_gap(gap: &mut CoverageGap, machines: &MachineReplacements<'_>) {
-    let source = timeline_coverage_source(gap);
-    gap.detail = redact_identifier_with_origin(
-        &gap.detail,
-        machines,
-        source.as_deref().map(|label| (gap.source.as_str(), label)),
-    );
-    if let Some(label) = source {
+    if let Some(label) = timeline_coverage_source(gap) {
+        gap.detail =
+            redact_identifier_fields(&gap.detail, machines, Some((&gap.source, &label)), |_| None);
         gap.id = coverage_id(&label, gap.state, &gap.detail);
         gap.source = label;
     } else {
-        gap.id = redact_identifier(&gap.id, machines);
+        let remote = gap
+            .source
+            .strip_prefix(REDACTED_REMOTE_HOST)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'));
+        gap.detail = if remote {
+            redact_identifier_fields(&gap.detail, machines, None, remote_refusal_code_range)
+        } else {
+            redact_identifier(&gap.detail, machines)
+        };
+        gap.id = redact_coverage_id(&gap.id, machines);
         gap.source = redact_identifier(&gap.source, machines);
     }
     for evidence in &mut gap.evidence {
@@ -3633,10 +3762,19 @@ fn redact_finding(finding: &mut DiagnosisFinding, machines: &MachineReplacements
     let origin = timeline
         .as_ref()
         .map(|(source, label)| (*source, label.as_str()));
-    let project = |text: &str| redact_identifier_with_origin(text, machines, origin);
-    finding.finding_id = project(&finding.finding_id);
+    let project = |text: &str| redact_identifier_fields(text, machines, origin, |_| None);
+    let coverage = finding.class == FindingClass::CoverageGap;
+    let mirrors_gap = coverage
+        && matches!(finding.coverage_gaps.as_slice(), [gap] if finding.summary == gap.detail);
+    finding.finding_id = if coverage && origin.is_none() {
+        redact_coverage_id(&finding.finding_id, machines)
+    } else {
+        project(&finding.finding_id)
+    };
     finding.title = project(&finding.title);
-    finding.summary = project(&finding.summary);
+    if !mirrors_gap {
+        finding.summary = project(&finding.summary);
+    }
     for check in &mut finding.recommended_checks {
         *check = project(check);
     }
@@ -3645,6 +3783,9 @@ fn redact_finding(finding: &mut DiagnosisFinding, machines: &MachineReplacements
     }
     for gap in &mut finding.coverage_gaps {
         redact_coverage_gap(gap, machines);
+    }
+    if mirrors_gap {
+        finding.summary.clone_from(&finding.coverage_gaps[0].detail);
     }
 }
 
@@ -4089,6 +4230,7 @@ mod tests {
             title: "Enrollment failed".into(),
             summary: "jane.doe@example.invalid failed with PASSWORD=hunter2 <Password>xml-secret</Password>".into(),
             evidence: vec![evidence.clone()],
+            evidence_omitted: 0,
             coverage_gaps: vec![super::CoverageGap {
                 id: format!("coverage:{source}"),
                 source: source.clone(),

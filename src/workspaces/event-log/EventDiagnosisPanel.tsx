@@ -125,6 +125,7 @@ function FindingRow({ finding }: { finding: DiagnosisFinding }) {
       {finding.evidence.length > 0 && (
         <Text size={200}>Evidence: {evidenceText(finding.evidence)}</Text>
       )}
+      <OmittedRows count={finding.evidenceOmitted} singular="evidence reference" />
       {finding.recommendedChecks.length > 0 && (
         <Text size={200}>Next: {finding.recommendedChecks.join("; ")}</Text>
       )}
