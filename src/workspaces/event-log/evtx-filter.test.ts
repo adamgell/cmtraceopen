@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
+  type EvtxEventIdSelector,
   isEventRecord,
   isWithinTimeWindow,
   parseEventIdSelectors,
@@ -52,6 +53,12 @@ const visible = (
   });
 
 describe("Event ID selectors", () => {
+  it("requires an ID for singles and both endpoints for ranges", () => {
+    expectTypeOf<{ kind: "single" }>().not.toExtend<EvtxEventIdSelector>();
+    expectTypeOf<{ kind: "range"; high: number }>().not.toExtend<EvtxEventIdSelector>();
+    expectTypeOf<{ kind: "range"; low: number }>().not.toExtend<EvtxEventIdSelector>();
+  });
+
   it("returns no selectors for an empty filter", () => {
     expect(parseEventIdSelectors("   ")).toEqual({ selectors: [], invalid: false });
   });

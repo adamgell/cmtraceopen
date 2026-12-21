@@ -3283,14 +3283,16 @@ function readCoversCriteria(
   if (!requested.eventIds) return false;
 
   // Check adjacent inclusive ranges without expanding them into individual IDs.
-  const sorted = [...eventIds].sort((a, b) => (a.id ?? a.low!) - (b.id ?? b.low!));
+  const interval = (selector: EvtxEventIdSelector) =>
+    selector.kind === "single" ? { low: selector.id, high: selector.id } : selector;
+  const sorted = eventIds.map(interval).sort((a, b) => a.low - b.low);
   return requested.eventIds.every((selector) => {
-    let next = selector.id ?? selector.low!;
-    const end = selector.id ?? selector.high!;
+    const { low, high } = interval(selector);
+    let next = low;
     for (const loaded of sorted) {
-      if ((loaded.id ?? loaded.low!) > next) return false;
-      next = Math.max(next, (loaded.id ?? loaded.high!) + 1);
-      if (next > end) return true;
+      if (loaded.low > next) return false;
+      next = Math.max(next, loaded.high + 1);
+      if (next > high) return true;
     }
     return false;
   });

@@ -161,12 +161,9 @@ export function isWithinTimeWindow(
 }
 
 /** One parsed Event ID or inclusive range from the filter grammar. */
-export interface EvtxEventIdSelector {
-  kind: "single" | "range";
-  id?: number;
-  low?: number;
-  high?: number;
-}
+export type EvtxEventIdSelector =
+  | { kind: "single"; id: number }
+  | { kind: "range"; low: number; high: number };
 
 export interface EvtxEventIdSelectorParseResult {
   selectors: EvtxEventIdSelector[];
@@ -217,7 +214,7 @@ function eventIdMatchesSelectors(eventId: number, parsed: EvtxEventIdSelectorPar
   return !parsed.invalid && parsed.selectors.some((selector) =>
     selector.kind === "single"
       ? selector.id === eventId
-      : eventId >= (selector.low ?? 0) && eventId <= (selector.high ?? 0)
+      : eventId >= selector.low && eventId <= selector.high
   );
 }
 
