@@ -1233,6 +1233,33 @@ describe("source loading progress ownership", () => {
     expect(useLogStore.getState().openFilePath).toBe(targetPath);
   });
 
+  it("never exposes a retired watch on the displayed tab between batch parsing and commit", async () => {
+    const currentPath = "C:/a/one.log";
+    const paths = [sourceEntries[0].path, "C:/Windows/CCM/Logs/CIAgent.log"];
+    commands.openLogSourceFile.mockResolvedValueOnce({
+      ...parseResult, filePath: currentPath, ordinaryTailSeed: "accepted-current",
+    });
+    await loadLogSource({ kind: "file", path: currentPath });
+    useLogStore.getState().beginOrdinaryWatches(new Map([[currentPath, 1]]));
+    const pending = deferred<ParseResult[]>();
+    commands.parseFilesBatch.mockReturnValueOnce(pending.promise);
+    const opening = loadFilesAsLogSource(paths);
+    await vi.waitFor(() => expect(commands.parseFilesBatch).toHaveBeenCalled());
+
+    pending.resolve(paths.map((filePath) => ({ ...parseResult, filePath })));
+    const returning = new Promise<void>((resolve, reject) => {
+      queueMicrotask(() => {
+        const state = useLogStore.getState();
+        if (state.sourceOpenMode !== "aggregate-folder" && state.ordinaryWatchEpochs.get(currentPath) !== 1) {
+          reject(new Error("The displayed watch was retired before the batch committed"));
+        }
+        switchToTab(currentPath, null).then(resolve, reject);
+      });
+    });
+    await Promise.all([opening, returning]);
+    expect(useLogStore.getState().openFilePath).toBe(currentPath);
+  });
+
   describe.each(["folder", "multi-file"] as const)("ordinary %s batch", (mode) => {
     const paths = [sourceEntries[0].path, "C:/Windows/CCM/Logs/CIAgent.log"];
 

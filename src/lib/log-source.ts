@@ -20,6 +20,7 @@ import {
   type AccessDeniedClassification,
 } from "./source-error";
 import { useUiStore, type TabFileKind, type TabSourceContext } from "../stores/ui-store";
+import { clearCachedRegistry, getCachedRegistry, setCachedRegistry, useRegistryStore } from "../stores/registry-store";
 import { MULTI_FILE_OPEN_TRIGGER } from "./log-load-triggers";
 import { useFilterStore } from "../stores/filter-store";
 import type {
@@ -256,7 +257,6 @@ async function applyParseResultToStore(
       console.error("[log-source] failed to load registry file", err);
       throw err;
     }
-    const { setCachedRegistry, useRegistryStore } = await import("../stores/registry-store");
     if (!isCurrentTabSwitch(switchGeneration)) return false;
     const state = useLogStore.getState();
     if (!keepSourceOnFailure) {
@@ -297,13 +297,7 @@ async function applyParseResultToStore(
     return true;
   }
 
-  if (useUiStore.getState().openTabs.some(
-    (tab) => tab.filePath === selectedFilePath && tab.fileKind === "registry",
-  )) {
-    const { clearCachedRegistry } = await import("../stores/registry-store");
-    if (!isCurrentTabSwitch(switchGeneration)) return false;
-    clearCachedRegistry(selectedFilePath);
-  }
+  clearCachedRegistry(selectedFilePath);
   const state = useLogStore.getState();
   const columns = getColumnsForParser(result.parserSelection.parser);
   state.registerFirewallSource(result);
@@ -416,17 +410,13 @@ function reportInterruptedFirewallReread(stopped: StoppedWatches): void {
   });
 }
 
-async function cacheBatchResults(results: readonly ParseResult[], generation: number): Promise<void> {
+function cacheBatchResults(results: readonly ParseResult[]): void {
   const registryPaths = new Set(useUiStore.getState().openTabs
     .filter((tab) => tab.fileKind === "registry").map((tab) => tab.filePath));
   const replaced = new Set(results
     .filter((result) => result.parserSelection.parser !== "registry" && registryPaths.has(result.filePath))
     .map((result) => result.filePath));
-  if (replaced.size > 0) {
-    const { clearCachedRegistry } = await import("../stores/registry-store");
-    if (!isCurrentTabSwitch(generation)) return;
-    for (const path of replaced) clearCachedRegistry(path);
-  }
+  for (const path of replaced) clearCachedRegistry(path);
 
   const state = useLogStore.getState();
   for (const result of results) {
@@ -563,7 +553,7 @@ async function loadFolderProgressive(
     }
   }
 
-  await cacheBatchResults(allResults, loadGeneration);
+  cacheBatchResults(allResults);
   if (!isCurrentTabSwitch(loadGeneration)) return [];
 
   // Build aggregate view — use Array.concat or indexed copy instead of
@@ -855,7 +845,6 @@ export async function loadSelectedLogFile(
     if (cached.parserSelection?.parser === "registry") {
       console.info("[log-source] loadSelectedLogFile registry from cache", { filePath });
 
-      const { getCachedRegistry, setCachedRegistry, useRegistryStore } = await import("../stores/registry-store");
       if (!isCurrentTabSwitch(loadGeneration)) return null;
 
       let regData = getCachedRegistry(filePath);
@@ -1013,7 +1002,6 @@ export async function switchToTab(
       }
 
       // Restore registry data from cache (or reload)
-      const { getCachedRegistry, setCachedRegistry, useRegistryStore } = await import("../stores/registry-store");
       if (!isCurrentTabSwitch(generation)) return;
       const cachedReg = getCachedRegistry(filePath);
       if (cachedReg) {
@@ -1177,7 +1165,7 @@ export async function loadFilesAsLogSource(
       }
     }
 
-    await cacheBatchResults(results, loadGeneration);
+    cacheBatchResults(results);
     if (!isCurrentTabSwitch(loadGeneration)) return null;
 
     // Build aggregate view — avoid push(...spread) to prevent call stack overflow
