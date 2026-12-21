@@ -167,7 +167,7 @@ describe("buildEventLogAnalysisSession", () => {
     expect(retired.filePath).toBe(live.filePath);
   });
 
-  it("projects one oversized ordinary event without mutating the source record", async () => {
+  it.each(["", ".", " "])("projects one oversized ordinary event without mutating the source record, session suffix %j", async (suffix) => {
     const oversizedMessage = `Example event message ${"🙂".repeat(
       Math.ceil(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT / 4) + 1_024,
     )}`;
@@ -186,6 +186,7 @@ describe("buildEventLogAnalysisSession", () => {
       level: "Information",
       computer: "TEST-PC",
       message: oversizedMessage,
+      sessionId: "S".repeat(300) + suffix,
       eventData,
       rawXml: "<Event><System><EventID>42</EventID></System></Event>",
       sourceLabel: "sample.evtx",
@@ -222,6 +223,10 @@ describe("buildEventLogAnalysisSession", () => {
 
     const projected = outboundRecords[0].record;
     expect(projected).not.toBe(record);
+    expect(projected.sessionId).toBe(
+      `${"S".repeat(225)}…[truncated:366cc5419687a304]`,
+    );
+    expect(record.sessionId).toBe("S".repeat(300) + suffix);
     expect(projected.provider).toBe(record.provider);
     expect(projected.channel).toBe(record.channel);
     expect(projected.eventId).toBe(record.eventId);

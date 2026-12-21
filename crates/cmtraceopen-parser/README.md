@@ -166,6 +166,12 @@ The parser rejects a `scheduledTaskEvidence` object with an empty `enterpriseMgm
 - `dsregcmd::extended::unbraced_guid` validates an enrollment GUID and returns its unbraced spelling with the original letter case.
 - `DsregcmdEnrollmentEvidence::enrollment_count` counts enrollment registry keys. `confirmed_enrollment_count` counts distinct registry GUIDs with reconciled state 1 and a matching task GUID. It is `None` when either source was uncollected. The `multiple-enrollments` rule fires when more than one enrollment is confirmed in the capture.
 
+For exhaustive Rust literals, initialize `UnifiedTimeline.projection` with `Default::default()`. Initialize `TimelineItem.omission` and `UnplacedItem.omission` with `None` for new rows. Each surviving event carries its own omission reason across appends, even outside the displayed gaps and the active correlation projection. Set `TimelineItem.message_projected` and `TimelineOrigin::Event.hidden_windows_case` to `false` for ordinary rows. Set `TimelineCorrelationCoverage.other_omission` to `None` unless both endpoints independently lost evidence. Exhaustive patterns can bind the fields or use `..`.
+
+Native preview counters stay out of JSON. Rust writes `messageProjected` as `true` when the preview budget replaces a message with a placeholder. It omits the field when `false` and treats an absent field as `false` on read. The TypeScript decoder preserves explicit boolean values and rejects other values. Saved timelines retain the Windows case rule when compaction hides a path separator. They also retain omission witnesses beyond the visible detail limit so a later append cannot turn missing evidence into an exact match.
+
+For ordinary `TimelineOrigin::Event` literals, set `compacted_identities: Default::default()`, `observation_digest: None`, and `duplicate_of: None`. Bind all three fields in exhaustive patterns or use `..`. The native digest stays out of JSON. Rust writes `compactedIdentities` only when it contains flags identifying shortened values. A confirmed copy carries the first row’s stable ID in `duplicateOf`. Correlation counts each observation once even when a selection contains only a copy. After JSON restoration, appending events with the same source and record number leaves the earlier observations available as possible competitors because their digests are unavailable.
+
 These source API changes require the parser version to advance to `0.4.0`. Crate publication remains a separate step.
 
 ## License

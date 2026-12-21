@@ -8,7 +8,11 @@ interface Utf8Scan {
   prefixHasLoneSurrogate: boolean;
 }
 
-function scanUtf8(value: string, prefixByteLimit: number): Utf8Scan {
+function scanUtf8(
+  value: string,
+  prefixByteLimit: number,
+  foldAscii: boolean,
+): Utf8Scan {
   let first = 2_166_136_261;
   let second = (first ^ 0x9e37_79b9) >>> 0;
   let byteLength = 0;
@@ -42,7 +46,11 @@ function scanUtf8(value: string, prefixByteLimit: number): Utf8Scan {
     let codePointByteLength: number;
     if (codePoint <= 0x7f) {
       codePointByteLength = 1;
-      hash(codePoint);
+      hash(
+        foldAscii && codePoint >= 0x41 && codePoint <= 0x5a
+          ? codePoint + 0x20
+          : codePoint,
+      );
     } else if (codePoint <= 0x7ff) {
       codePointByteLength = 2;
       hash(0xc0 | (codePoint >> 6));
@@ -102,11 +110,30 @@ function replaceLoneSurrogates(value: string): string {
   return `${result}${value.slice(segmentStart)}`;
 }
 
-/** Bounds UTF-8 without splitting a code point and preserves a digest of the full value. */
-export function boundUtf8WithDigest(value: string, byteLimit: number): string {
+/** Preserve the original UTF-8 prefix. Only the digest can fold ASCII for identity matching. */
+export function boundUtf8WithDigest(
+  value: string,
+  byteLimit: number,
+  foldAscii = false,
+): string {
   const prefixByteLimit = Math.max(0, byteLimit - DIGEST_SUFFIX_BYTE_LENGTH);
-  const scan = scanUtf8(value, prefixByteLimit);
+  let scan = scanUtf8(value, prefixByteLimit, foldAscii);
   if (scan.byteLength <= byteLimit) return value;
+  if (foldAscii) {
+    // Match the parser's trim().trim_end_matches('.') before hashing an identity.
+    // JS trim() treats U+0085 and U+FEFF differently from Rust.
+    const whitespace = /\p{White_Space}/u;
+    let start = 0;
+    let end = value.length;
+    while (start < end && whitespace.test(value[start])) start++;
+    while (end > start && whitespace.test(value[end - 1])) end--;
+    while (end > start && value[end - 1] === ".") end--;
+    if (start !== 0 || end !== value.length) {
+      value = value.slice(start, end);
+      scan = scanUtf8(value, prefixByteLimit, foldAscii);
+      if (scan.byteLength <= byteLimit) return value;
+    }
+  }
   if (DIGEST_SUFFIX_BYTE_LENGTH > byteLimit) {
     throw new Error("The UTF-8 bound is too small for its digest suffix.");
   }

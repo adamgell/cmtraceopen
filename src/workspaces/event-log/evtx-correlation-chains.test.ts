@@ -433,21 +433,21 @@ describe("real backend fixtures", () => {
     ]);
   });
 
-  // Current behavior, recorded as the backend emits it: an identity group over 256 members is
-  // skipped (the over-limit gaps live in the timeline's coverageGaps, which is not a model input),
-  // so the shared pair stays exact. Below the limit the same shape is ambiguous. This is the
-  // engine defect tracked in #887 (a coverage gap must not raise a pair to exact); when #887
-  // attaches the gap to the edge, regenerate the fixture and expect a coverage blocked row here.
-  it("gives the over-256 fan-out pair an exact row, and the same shape below the limit an ambiguous one", () => {
+  it("keeps the fan-out pair ambiguous and shows the limit when the group was skipped", () => {
     for (const name of ["fanOut", "bothSystem300"]) {
       const model = build({ timelineEdges: fixtureEdges(name) });
       expect(model.counts).toEqual({
-        exact: 1,
+        exact: 0,
         candidate: 0,
-        ambiguous: 0,
+        ambiguous: 1,
         coverageBlocked: 0,
       });
       expect(model.chains.map(records)).toEqual([[1, 2]]);
+      expect(model.chains[0]?.coverageGaps).toEqual([
+        expect.objectContaining({
+          reason: "exact UserId identity group exceeds the 256-member correlation limit",
+        }),
+      ]);
     }
     const below = build({ timelineEdges: fixtureEdges("belowFanOut") });
     expect(below.counts).toMatchObject({ exact: 0, ambiguous: 2 });
