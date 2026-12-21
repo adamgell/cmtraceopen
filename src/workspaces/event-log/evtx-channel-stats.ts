@@ -65,17 +65,10 @@ export const NO_CHANNEL_STATS: ChannelStats = Object.freeze({
   outsideSpan: 0,
 });
 
-/**
- * The event's time in Unix milliseconds, or null when it has none.
- *
- * The backend writes 0 for an event whose timestamp it could not read (`parsed_timestamp_epoch` in
- * timeline.rs treats 0 as missing), and a negative value predates any event log, so neither is a
- * time. The `timestamp` text is deliberately not parsed as a fallback: a naive local timestamp read
- * by `Date.parse` would invent a UTC offset.
- */
+/** Only the epoch establishes an absolute instant. Display text may lack a UTC offset. */
 export function recordTimestampMs(record: Pick<EvtxRecord, "timestampEpoch">): number | null {
   const epoch = record.timestampEpoch;
-  return Number.isFinite(epoch) && epoch > 0 ? epoch : null;
+  return Number.isSafeInteger(epoch) ? epoch : null;
 }
 
 export interface ChannelStatsOptions {
@@ -204,7 +197,11 @@ interface ChannelGap {
   /** Null for a legacy string, which carries no kind. */
   kind: EvtxCoverageGapKind | null;
   reason: string;
-  sourceIsPattern?: boolean;
+}
+
+function isSelectionGap(gap: ChannelGap): boolean {
+  return gap.kind === "invalidPattern" || gap.kind === "unmatchedWildcard" ||
+    gap.kind === "wildcardAccessDenied" || gap.kind === "wildcardUnsupported";
 }
 
 /**
@@ -313,20 +310,12 @@ function evtxStem(source: string): string | null {
 /** Gaps by the exact source they name. A channel finds its gaps by its name or its file path. */
 type GapIndex = Map<string, ChannelGap[]>;
 
-function indexGaps(gaps: readonly ChannelGap[], remoteMachine: string | null): GapIndex {
+function indexGaps(gaps: readonly ChannelGap[]): GapIndex {
   const index: GapIndex = new Map();
-  const push = (key: string, gap: ChannelGap) => {
-    const list = index.get(key);
-    if (list === undefined) index.set(key, [gap]);
-    else list.push(gap);
-  };
-  const remotePrefix = remoteMachine ? `${remoteMachine}/` : null;
   for (const gap of gaps) {
-    push(gap.source, gap);
-    // A remote query names its gaps "Machine/Channel"; the channel list names them "Channel".
-    if (remotePrefix !== null && gap.source.startsWith(remotePrefix)) {
-      push(gap.source.slice(remotePrefix.length), gap);
-    }
+    const list = index.get(gap.source);
+    if (list === undefined) index.set(gap.source, [gap]);
+    else list.push(gap);
   }
   return index;
 }
@@ -356,8 +345,8 @@ export interface ChannelPaneInput {
   manifestCoverage: readonly EventLogSourceCoverage[];
   /** The legacy gap strings (`coverageGaps`); a thrown query leaves nothing else. */
   legacyCoverage: readonly string[];
-  /** The live tail's gap strings (`tailCoverageGaps`); only those that mean lost events count. */
-  tailCoverage: readonly string[];
+  /** Structured live diagnostics. Delivery loss stays attached to the affected channel. */
+  tailCoverage: readonly EvtxCoverageGap[];
   /** The archive members the open reported (`archiveMembers`): which text members are not channels. */
   archiveMembers: readonly Pick<EvtxArchiveMember, "path" | "kind">[];
   /** True when the service reports the channel as switched off. */
@@ -450,23 +439,9 @@ function distinctReasons(gaps: readonly ChannelGap[]): string[] {
   return [...new Set(gaps.map((gap) => gap.reason.trim()).filter(Boolean))].slice(0, MAX_REASONS);
 }
 
-/**
- * Live tail gaps that do not mean an event was lost. A tail that could not start, a subscription
- * that fell back to polling, and a provider message that could not be formatted all leave every
- * event delivered so far intact. Everything else a tail reports (a batch that was not received or
- * delivered, a callback error, a poll that could not read events, and a stop that failed, after
- * which the tail's own check for missing batches never ran) says events may be missing, and an
- * unrecognized gap is treated that way too.
- */
-const NEUTRAL_TAIL_GAP =
-  /\blive tail unavailable\b|polling fallback is active|raw event data is shown instead|provider database lookup failed/i;
-
-/**
- * True when a live tail gap string says events may be missing. The store uses it to keep such a gap
- * as long as the records it qualifies stay loaded, after the tail's own list is reset.
- */
-export function isLossShapedTailGap(text: string): boolean {
-  return !NEUTRAL_TAIL_GAP.test(legacyGap(text).reason);
+/** A failed start or a switch to polling leaves previously read events intact. */
+function affectsReadCoverage(gap: EvtxCoverageGap): boolean {
+  return gap.kind !== "tailStart" && gap.kind !== "tailPollingFallback";
 }
 
 function filePathOf(channel: EvtxChannelInfo): string | null {
@@ -481,11 +456,17 @@ interface ListedChannel {
 }
 
 /** One entry per channel name: two exports of the same log are one channel read from two files. */
-function listChannel(listed: Map<string, ListedChannel>, channel: EvtxChannelInfo): void {
+function listChannel(
+  listed: Map<string, ListedChannel>,
+  channel: EvtxChannelInfo,
+  machine: string | null,
+): void {
   const path = filePathOf(channel);
   const existing = listed.get(channel.name);
   if (existing === undefined) {
-    listed.set(channel.name, { channel, keys: path === null ? [channel.name] : [channel.name, path] });
+    // Remote sources use Machine/Channel. A slash can also be part of the channel name.
+    const key = machine ? `${machine}/${channel.name}` : channel.name;
+    listed.set(channel.name, { channel, keys: path === null ? [key] : [key, path] });
   } else if (path !== null && !existing.keys.includes(path)) {
     existing.keys.push(path);
   }
@@ -542,18 +523,19 @@ export function buildChannelPaneModel(input: ChannelPaneInput): ChannelPaneModel
       .filter((message) => !formattedGaps.has(message.trim()))
       .map(legacyGap)
       .filter((gap) => !structuredKeys.has(twinKey(gap))),
-    ...input.tailCoverage.map(legacyGap).filter((gap) => !NEUTRAL_TAIL_GAP.test(gap.reason)),
+    ...input.tailCoverage.filter(affectsReadCoverage),
   ].filter(isIncomplete);
   // Pattern diagnostics belong to the selection even when a concrete path
   // has the same spelling. Keep them out of the row index and stray rows.
-  const unattributed = gaps.filter((gap) => gap.sourceIsPattern === true);
-  const concreteGaps = gaps.filter((gap) => gap.sourceIsPattern !== true);
-  const index = indexGaps(concreteGaps, remoteMachine);
+  const unattributed = gaps.filter(isSelectionGap);
+  const concreteGaps = gaps.filter((gap) => !isSelectionGap(gap));
+  const index = indexGaps(concreteGaps);
 
   const listed = new Map<string, ListedChannel>();
   const listedLogs = new Map<string, ListedChannel>();
   for (const channel of input.channels) {
-    listChannel(textLogNames.has(channel.name) ? listedLogs : listed, channel);
+    listChannel(textLogNames.has(channel.name) ? listedLogs : listed, channel,
+      sourceMode === "files" ? null : remoteMachine);
   }
 
   const textLogs: TextLogRowModel[] = [...listedLogs.values()].map(({ channel, keys }) => {
@@ -574,11 +556,9 @@ export function buildChannelPaneModel(input: ChannelPaneInput): ChannelPaneModel
   const knownSources = new Set(
     [...listed.values(), ...listedLogs.values()].flatMap((entry) => entry.keys)
   );
-  const remotePrefix = remoteMachine ? `${remoteMachine}/` : "";
   const strays = new Map<string, ChannelGap[]>();
   for (const gap of concreteGaps) {
     if (knownSources.has(gap.source)) continue;
-    if (remotePrefix !== "" && knownSources.has(gap.source.slice(remotePrefix.length))) continue;
     const list = strays.get(gap.source);
     if (list === undefined) strays.set(gap.source, [gap]);
     else list.push(gap);
@@ -716,10 +696,14 @@ export function summarizeLogSources(
 
 // ── Which groups start open ─────────────────────────────────────────────────
 
-/** Group keys of the two top-level headers; nested folders use `fullPath || name`. */
+/** Top-level headers and service paths share the same expansion state. */
 export const WINDOWS_LOGS_GROUP = "Windows Logs";
 export const APP_SERVICES_GROUP = "AppServices";
 export const TEXT_LOGS_GROUP = "TextLogs";
+
+export function serviceGroupKey(fullPath: string): string {
+  return `service:${fullPath}`;
+}
 
 /**
  * The groups that start open: Windows Logs, and every group on the path to a channel that was
@@ -745,7 +729,7 @@ export function defaultExpandedGroups(
     for (const child of node.children.values()) {
       if (visit(child)) found = true;
     }
-    if (found && node !== model.tree.serviceTree) open.add(node.fullPath || node.name);
+    if (found && node !== model.tree.serviceTree) open.add(serviceGroupKey(node.fullPath));
     return found;
   };
   if (visit(model.tree.serviceTree)) open.add(APP_SERVICES_GROUP);

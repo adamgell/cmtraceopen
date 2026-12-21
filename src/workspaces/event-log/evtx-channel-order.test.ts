@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   buildChannelTree,
+  countChannelLeaves,
+  sortedChannelChildren,
   isEvtxMemberName,
   isTextLogChannel,
   orderChannelNames,
@@ -74,6 +76,67 @@ describe("orderChannelNames", () => {
     };
     walk(tree.serviceTree);
     expect(orderChannelNames(names)).toEqual(rendered);
+  });
+});
+
+describe("service channel identity", () => {
+  const cases = [
+    { names: ["Acme-Audit", "Acme/Audit"] },
+    { names: ["Acme/Audit", "Acme-Audit"] },
+    { names: ["Contoso", "Contoso/Operational"] },
+    { names: ["Contoso/Operational", "Contoso"] },
+  ];
+
+  it.each(cases)("orders both channels exactly once for $names", ({ names }) => {
+    const ordered = orderChannelNames(names);
+    expect([...ordered].sort()).toEqual([...names].sort());
+    expect(ordered).toEqual(orderChannelNames([...names].reverse()));
+    if (names.includes("Contoso")) {
+      expect(ordered).toEqual(["Contoso", "Contoso/Operational"]);
+    }
+  });
+
+  it.each(cases)("exposes both channels below the pane root for $names", ({ names }) => {
+    const { serviceTree } = buildChannelTree(names.map((name) => ({ name })));
+    const rendered: string[] = [];
+    const walk = (node: typeof serviceTree) => {
+      for (const child of sortedChannelChildren(node)) {
+        if (child.channel) rendered.push(child.channel.name);
+        walk(child);
+      }
+    };
+    walk(serviceTree);
+    expect([...rendered].sort()).toEqual([...names].sort());
+    expect(countChannelLeaves(serviceTree)).toBe(2);
+    if (names.includes("Contoso")) {
+      expect(rendered).toEqual(["Contoso", "Contoso/Operational"]);
+    }
+  });
+
+  it("keeps identically named Security folders independently expandable across providers", () => {
+    const names = [
+      "Acme-Security/Admin",
+      "Acme-Security/Operational",
+      "Acme-Other",
+      "Contoso-Security/Admin",
+      "Contoso-Security/Operational",
+      "Contoso-Other",
+    ];
+    const expansionKeys = (input: string[]) => {
+      const { serviceTree } = buildChannelTree(input.map((name) => ({ name })));
+      expect(countChannelLeaves(serviceTree)).toBe(6);
+      const providers = sortedChannelChildren(serviceTree);
+      expect(providers.map((provider) => provider.name)).toEqual(["Acme", "Contoso"]);
+      return providers.map((provider) => {
+        const folder = sortedChannelChildren(provider).find((child) => child.name === "Security");
+        expect(folder?.channel).toBeNull();
+        expect(folder?.children.size).toBe(2);
+        return folder!.fullPath || folder!.name;
+      });
+    };
+    const keys = expansionKeys(names);
+    expect(expansionKeys([...names].reverse())).toEqual(keys);
+    expect(new Set(keys).size).toBe(2);
   });
 });
 

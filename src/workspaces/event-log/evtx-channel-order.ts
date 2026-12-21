@@ -39,26 +39,23 @@ export function buildChannelTree<T extends NamedChannel>(channels: readonly T[])
       continue;
     }
 
-    // Split channel path: "Microsoft-Windows-AAD/Operational"
-    // → split on "/" first, then split the provider part on "-"
+    // Group by provider and slash components, preserving the original separators in keys.
     const slashParts = ch.name.split("/");
     const providerParts = slashParts[0].split("-");
     const allParts = [...providerParts, ...slashParts.slice(1)];
 
     let node = root;
-    for (const part of allParts) {
-      if (!node.children.has(part)) {
-        node.children.set(part, {
-          name: part,
-          fullPath: "",
-          channel: null,
-          children: new Map(),
-        });
+    for (const [index, part] of allParts.entries()) {
+      const separator = index === 0 ? "" : index < providerParts.length ? "-" : "/";
+      const fullPath = node.fullPath + separator + part;
+      let child = node.children.get(fullPath);
+      if (!child) {
+        child = { name: part, fullPath, channel: null, children: new Map() };
+        node.children.set(fullPath, child);
       }
-      node = node.children.get(part)!;
+      node = child;
     }
     node.channel = ch;
-    node.fullPath = ch.name;
   }
 
   // Collapse single-child chains: if a node has exactly one child and no channel,
@@ -73,24 +70,26 @@ export function buildChannelTree<T extends NamedChannel>(channels: readonly T[])
 }
 
 function collapseChains<T extends NamedChannel>(node: ChannelTreeNode<T>) {
-  // Process children first (bottom-up)
+  const labels = new Map<string, ChannelTreeNode<T>>();
   for (const child of node.children.values()) {
     collapseChains(child);
-  }
-
-  // If this node has exactly one child, no channel, and child also has no channel,
-  // merge child's name into this node
-  if (node.children.size === 1 && !node.channel) {
-    const [childName, child] = [...node.children.entries()][0];
-    if (!child.channel || child.children.size > 0) {
-      // Merge: combine names with "-"
-      const mergedName = node.name ? `${node.name}-${childName}` : childName;
-      node.name = mergedName;
-      node.channel = child.channel;
-      node.fullPath = child.fullPath;
-      node.children = child.children;
+    const sibling = labels.get(child.name);
+    if (sibling) {
+      // Distinguish rows such as Acme-Audit and Acme/Audit in the pane.
+      sibling.name = sibling.fullPath;
+      child.name = child.fullPath;
+    } else {
+      labels.set(child.name, child);
     }
   }
+
+  if (node.channel || node.children.size !== 1) return;
+  const [child] = [...node.children.values()];
+  if (child.channel) return;
+
+  node.name = node.name ? `${node.name}-${child.name}` : child.name;
+  node.fullPath = child.fullPath;
+  node.children = child.children;
 }
 
 export function countChannelLeaves<T extends NamedChannel>(node: ChannelTreeNode<T>): number {
@@ -105,7 +104,10 @@ export function countChannelLeaves<T extends NamedChannel>(node: ChannelTreeNode
 export function sortedChannelChildren<T extends NamedChannel>(
   node: ChannelTreeNode<T>
 ): ChannelTreeNode<T>[] {
-  return [...node.children.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return [...node.children.values()].sort(
+    (a, b) => a.name.localeCompare(b.name) ||
+      (a.fullPath < b.fullPath ? -1 : a.fullPath > b.fullPath ? 1 : 0),
+  );
 }
 
 /**
