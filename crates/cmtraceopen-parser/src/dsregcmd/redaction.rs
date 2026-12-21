@@ -87,8 +87,7 @@ use aho_corasick::{AhoCorasick, BuildError};
 
 use crate::intune::apps::windows::common::{
     append_caseless_char, caseless_key, redact_field_value, redact_text,
-    redact_text_with_field_spans, redact_text_with_spans, MAX_REDACTION_INPUT_BYTES,
-    REMOVED_OVERSIZE,
+    redact_text_with_field_spans, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
@@ -292,7 +291,7 @@ impl IdentityLiterals {
         let mut remaining = MAX_MATCH_BYTES_PER_GAP;
         for hit in matcher.find_overlapping_iter(&key) {
             let Some(next) = remaining.checked_sub(hit.end() - hit.start()) else {
-                return REMOVED_OVERSIZE.to_owned();
+                return REDACTION_OVERSIZE_MARKER.to_owned();
             };
             remaining = next;
             let literal = &self.values[&key[hit.range()]];
@@ -456,8 +455,9 @@ impl Projection {
     /// A free-text field: the shared grammar first, then this lane's literal
     /// scrub.
     fn text(&self, value: &str) -> String {
-        redact_text_with_spans(value)
-            .map_source_gaps(|source, before, after| self.literals.scrub_gap(source, before, after))
+        crate::diagnosis::map_event_source_gaps(value, |source, before, after, _| {
+            self.literals.scrub_gap(source, before, after)
+        })
     }
 
     fn text_opt(&self, value: &Option<String>) -> Option<String> {
@@ -557,8 +557,8 @@ fn project_analysis(
 /// read it back from a bundle, so masking where it is *stored* would change what
 /// they conclude rather than what they publish.
 pub fn redacted_status_text(input: &str) -> String {
-    if input.len() > MAX_REDACTION_INPUT_BYTES {
-        return REMOVED_OVERSIZE.to_owned();
+    if input.len() > MAX_REDACTION_TEXT_BYTES {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
     }
     let literals = capture_literals(input);
     let mut output = String::with_capacity(input.len());
@@ -580,23 +580,25 @@ fn status_identity_kind(key: &str) -> &'static str {
 }
 
 fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
-    // Mask padded IDs whole before the shared grammar can split off a brace.
-    let fields = super::parser::status_identity_ranges(input)
-        .filter(|(key, range)| match key.as_str() {
-            "domainname" => range.len() < MIN_UNBOUNDED_LITERAL_BYTES,
-            "tenantid" | "deviceid" => input[range.clone()].contains(char::is_whitespace),
-            _ => false,
-        })
-        .map(|(key, range)| {
-            let value = &input[range.clone()];
-            let kind = status_identity_kind(&key);
-            let token = literals
-                .token_for(value)
-                .map_or_else(|| identity_token(value, kind), str::to_owned);
-            (range, token)
-        });
-    redact_text_with_field_spans(input, fields)
-        .map_source_gaps(|source, before, after| literals.scrub_gap(source, before, after))
+    redact_text_with_field_spans(input, |prepared| {
+        // Mask padded IDs whole before the shared grammar can split off a brace.
+        super::parser::status_identity_ranges(prepared)
+            .filter(|(key, range)| match key.as_str() {
+                "domainname" => range.len() < MIN_UNBOUNDED_LITERAL_BYTES,
+                "tenantid" | "deviceid" => prepared[range.clone()].contains(char::is_whitespace),
+                _ => false,
+            })
+            .map(|(key, range)| {
+                let value = &prepared[range.clone()];
+                let kind = status_identity_kind(&key);
+                let token = literals
+                    .token_for(value)
+                    .map_or_else(|| identity_token(value, kind), str::to_owned);
+                (range, token)
+            })
+            .collect()
+    })
+    .map_source_gaps(|source, before, after| literals.scrub_gap(source, before, after))
 }
 
 impl Projection {
