@@ -1,7 +1,7 @@
 /**
  * The right-hand rail of the Event Logs workbench (spec sections 5.2 and 8.13).
  *
- * Tabs: Insights, and Details, which reads "Event {id}" while a record is selected. The Chains tab
+ * The Details tab shows the selected Windows event ID or “Log entry” for archived text. The Chains tab
  * id already exists in the layout store (Phase 10c builds it); `RAIL_TABS` is the one list to add
  * it to, and a persisted `chains` selection shows Insights until then.
  *
@@ -15,6 +15,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type ReactNode,
 } from "react";
 import { Tab, TabList, tokens } from "@fluentui/react-components";
@@ -30,11 +31,11 @@ import {
   useEvtxLayoutStore,
   type EvtxRailTabId,
 } from "./evtx-layout-store";
-import { findRecordById, formatCount } from "./evtx-insights-data";
+import { findRecordById, formatCount, recordDetailsLabel } from "./evtx-insights-data";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
-import { DERIVATION_THROTTLE_MS, useThrottledValue } from "./evtx-throttle";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
+import { DERIVATION_THROTTLE_MS } from "./evtx-throttle";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 
 interface EvtxInsightsRailProps {
@@ -86,6 +87,41 @@ export function quickFilterAfterEventIdClick(
 const NO_RECORDS: readonly EvtxRecord[] = [];
 const NO_FINDINGS: readonly DiagnosisFinding[] = [];
 
+/**
+ * Publish the initial records immediately. The first change starts a timer that publishes the
+ * latest batch without restarting on every update, so a continuous tail cannot starve the cards.
+ * Clearing the records discards both the published snapshot and the pending batch.
+ */
+function useThrottledRecords(records: readonly EvtxRecord[], delayMs: number): readonly EvtxRecord[] {
+  const reset = records.length === 0;
+  const value = reset ? NO_RECORDS : records;
+  const [published, setPublished] = useState(value);
+  const latestRef = useRef(value);
+  const timerRef = useRef<number | null>(null);
+  latestRef.current = value;
+  useLayoutEffect(() => {
+    if (reset) {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+      if (published !== NO_RECORDS) setPublished(NO_RECORDS);
+      return;
+    }
+    if (published === value || timerRef.current !== null) return;
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      setPublished(latestRef.current);
+    }, delayMs);
+  }, [value, published, delayMs, reset]);
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    },
+    [],
+  );
+  return reset ? NO_RECORDS : published;
+}
+
 function Count({ value, size, color }: { value: number; size: number; color: string }) {
   return (
     <span
@@ -114,8 +150,8 @@ export function EvtxInsightsRail({
   const railVisible = useEvtxLayoutStore((s) => s.panels.insights);
   const storeRecords = useEvtxStore((s) => s.records);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
-  const selectedEventId = useMemo(
-    () => findRecordById(storeRecords, selectedRecordId)?.eventId ?? null,
+  const selectedRecord = useMemo(
+    () => findRecordById(storeRecords, selectedRecordId),
     [storeRecords, selectedRecordId],
   );
   const activeEventId = useEvtxStore((s) => soleQuickFilterEventId(s.quickFilter));
@@ -147,26 +183,21 @@ export function EvtxInsightsRail({
   // for that session, not the store's records now: the loaded count is read once, at the publish.
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
-    scopeCount: number | null;
-    textLogCount: number;
-    loadedCount: number | undefined;
+    scope: ScopeDisclosureInput | null;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
     lastBuildRef.current = {
       summary,
-      scopeCount: scope?.visibleCount ?? null,
-      textLogCount: scope?.textLogsTimeScoped ? 0 : (scope?.textLogCount ?? 0),
-      loadedCount: scope?.loadedCount,
+      scope,
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
   const shown = summary || (pending && !error) ? lastBuildRef.current : null;
   const shownSummary = shown?.summary ?? null;
 
-  // Record-derived cards are skipped while the rail cannot be seen. Everything derived from the
-  // records (cards, Details order, Same ID series) follows the debounced set (spec section 11).
+  // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
-  const debouncedRecords = useThrottledValue(records, DERIVATION_THROTTLE_MS);
+  const debouncedRecords = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
   const cardRecords = insightsActive ? debouncedRecords : NO_RECORDS;
 
   // A finding from the previous build is not evidence for the records now shown, so the Details
@@ -227,7 +258,7 @@ export function EvtxInsightsRail({
       </>
     ),
     chains: "Chains",
-    details: selectedEventId !== null ? `Event ${selectedEventId}` : "Details",
+    details: selectedRecord ? recordDetailsLabel(selectedRecord) : "Details",
   };
 
   return (
@@ -278,9 +309,10 @@ export function EvtxInsightsRail({
           records={cardRecords.length > 0 ? cardRecords : undefined}
           updating={pending}
           error={error}
-          scopeCount={shown?.scopeCount ?? null}
-          textLogCount={shown?.textLogCount ?? 0}
-          loadedCount={shown?.loadedCount}
+          scopeCount={shown?.scope?.visibleCount ?? null}
+          scopeTextCount={shown?.scope?.visibleTextCount ?? 0}
+          scopeLogCount={shown?.scope?.textLogCount ?? 0}
+          loadedCount={shown?.scope?.textLogsTimeScoped ? undefined : shown?.scope?.loadedCount}
           onFilterToFinding={filterToFinding}
           onFilterToEventId={filterToEventId}
           activeEventId={activeEventId}
@@ -293,7 +325,11 @@ export function EvtxInsightsRail({
           aria-labelledby={evtxRailTabId("details")}
           style={{ flex: 1, minHeight: 0, overflow: "hidden" }}
         >
-          <EvtxDetailPane visibleRecords={debouncedRecords} findings={findings} />
+          <EvtxDetailPane
+            visibleRecords={debouncedRecords}
+            navigationRecords={records}
+            findings={findings}
+          />
         </div>
       )}
     </div>

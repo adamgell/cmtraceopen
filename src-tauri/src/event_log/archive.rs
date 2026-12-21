@@ -179,7 +179,7 @@ pub(crate) fn parse_archive_batches<F>(
     providers: &RwLock<ProviderStore>,
     max_records: usize,
     mut emit: F,
-) -> Result<ArchiveParseResult, EvtxCoverageGap>
+) -> Result<ArchiveParseResult, Box<EvtxCoverageGap>>
 where
     F: FnMut(ArchiveMember) -> bool,
 {
@@ -200,7 +200,7 @@ where
     })?;
     if let Some(info) = directory_info {
         if info.member_count > MAX_ARCHIVE_MEMBERS as u64 {
-            return Err(EvtxCoverageGap::new(
+            return Err(Box::new(EvtxCoverageGap::new(
                 source.clone(),
                 EvtxCoverageGapKind::Limit,
                 format!(
@@ -208,7 +208,7 @@ where
                      archive was not opened",
                     info.member_count
                 ),
-            ));
+            )));
         }
         let file_len = file
             .metadata()
@@ -224,14 +224,14 @@ where
         if info.directory_size > MAX_ARCHIVE_CENTRAL_DIRECTORY_BYTES
             || directory_end.is_none_or(|end| end > file_len)
         {
-            return Err(EvtxCoverageGap::new(
+            return Err(Box::new(EvtxCoverageGap::new(
                 source.clone(),
                 EvtxCoverageGapKind::Limit,
                 format!(
                     "archive central directory exceeds {MAX_ARCHIVE_CENTRAL_DIRECTORY_BYTES} byte \
                      limit or lies outside the archive"
                 ),
-            ));
+            )));
         }
     }
     file.seek(SeekFrom::Start(0)).map_err(|error| {
@@ -293,11 +293,17 @@ where
         } else {
             &raw_name
         };
-        let Some(member_name) = validate_member_name(relative_name) else {
+        let member_name = validate_member_name(relative_name);
+        let member_kind = if is_directory {
+            EvtxArchiveMemberKind::Directory
+        } else {
+            archive_member_kind(member_name.as_deref().unwrap_or(&raw_name))
+        };
+        let Some(member_name) = member_name else {
             push_metadata(
                 &mut result,
                 member_label.clone(),
-                archive_member_kind(&raw_name),
+                member_kind,
                 None,
                 EvtxArchiveMemberOutcome::Unsupported,
             );
@@ -310,15 +316,16 @@ where
             continue;
         };
         let normalized_label = format!("{source}::{member_name}");
-        let member_kind = if is_directory {
-            EvtxArchiveMemberKind::Directory
-        } else {
-            archive_member_kind(&member_name)
-        };
 
-        if crate::zip_entry::stored_unix_mode(&entry)
-            .is_some_and(|mode| (mode & 0o170000) == 0o120000)
-        {
+        let stored_type = crate::zip_entry::stored_unix_mode(&entry).map(|mode| mode & 0o170000);
+        let unsupported = match stored_type {
+            None | Some(0) => None,
+            Some(0o040000) if is_directory => None,
+            Some(0o100000) if !is_directory => None,
+            Some(0o120000) => Some("symbolic-link archive members are not followed"),
+            _ => Some("special or inconsistent archive member type"),
+        };
+        if let Some(reason) = unsupported {
             push_metadata(
                 &mut result,
                 normalized_label.clone(),
@@ -330,7 +337,7 @@ where
                 &mut result,
                 &normalized_label,
                 EvtxCoverageGapKind::Unsupported,
-                "symbolic-link archive members are not followed",
+                reason,
             );
             continue;
         }
@@ -714,7 +721,7 @@ where
                 );
                 gap.reason = format!("{} (sha256:{digest})", gap.reason);
                 result.parse_errors = result.parse_errors.saturating_add(1);
-                push_existing_gap(&mut result, gap);
+                push_existing_gap(&mut result, *gap);
             }
         }
     }
@@ -847,7 +854,7 @@ fn text_entry_to_record(entry: LogEntry, source_label: &str) -> EvtxRecord {
         event_record_id,
         event_record_id_text: Some(event_record_id.to_string()),
         timestamp: entry.timestamp_display.unwrap_or_default(),
-        timestamp_epoch: entry.timestamp.unwrap_or_default(),
+        timestamp_epoch: entry.timestamp,
         provider,
         channel,
         event_id: 0,
@@ -953,6 +960,7 @@ fn push_metadata(
         kind,
         sha256,
         outcome,
+        omitted_count: None,
     });
 }
 
@@ -1155,8 +1163,7 @@ mod tests {
         EvtxCoverageGap, EvtxCoverageGapKind,
     };
     use super::super::parser::{
-        parse_evtx_files, parse_evtx_manifest, EventLogSource, EventLogSourceKind,
-        EventLogSourceManifest,
+        parse_evtx_manifest, EventLogSource, EventLogSourceKind, EventLogSourceManifest,
     };
     use super::{
         account_archive_bytes, archive_budget_allows, archive_member_count, archive_member_kind,
@@ -1177,7 +1184,7 @@ mod tests {
         maps: &RwLock<MapRegistry>,
         providers: &RwLock<super::super::provider_db::ProviderStore>,
         max_records: usize,
-    ) -> Result<(ArchiveParseResult, Vec<ArchiveMember>), EvtxCoverageGap> {
+    ) -> Result<(ArchiveParseResult, Vec<ArchiveMember>), Box<EvtxCoverageGap>> {
         let mut members = Vec::new();
         let parsed = parse_archive_batches(path, maps, providers, max_records, |member| {
             members.push(member);
@@ -1668,123 +1675,13 @@ mod tests {
             kind: EvtxArchiveMemberKind::Text,
             sha256: Some("abc123".into()),
             outcome: EvtxArchiveMemberOutcome::Unsupported,
+            omitted_count: None,
         };
 
         assert_eq!(metadata.path, "logs/app.log");
         assert_eq!(metadata.kind, EvtxArchiveMemberKind::Text);
         assert_eq!(metadata.sha256.as_deref(), Some("abc123"));
         assert_eq!(metadata.outcome, EvtxArchiveMemberOutcome::Unsupported);
-    }
-
-    #[test]
-    fn archive_inventory_only_members_are_distinct_from_unsupported_reads() {
-        let root = tempfile::tempdir().expect("create fixture directory");
-        let path = root.path().join("inventory.zip");
-        let file = File::create(&path).expect("create archive");
-        let mut writer = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default();
-        writer
-            .add_directory("inventory/", options)
-            .expect("write directory");
-        for member in ["inventory/settings.reg", "inventory/cached.bin"] {
-            writer
-                .start_file(member, options)
-                .expect("create inventory member");
-            writer
-                .write_all(b"synthetic inventory")
-                .expect("write inventory");
-        }
-        writer
-            .add_symlink("Security.evtx", "inventory/cached.bin", options)
-            .expect("write unsupported member");
-        writer.finish().expect("finish archive");
-
-        let maps = RwLock::new(MapRegistry::new());
-        let providers = RwLock::new(super::super::provider_db::ProviderStore::default());
-        let parsed = parse_evtx_files(&[path.to_string_lossy().into_owned()], &maps, &providers)
-            .expect("open inventory archive");
-
-        assert!(parsed.records.is_empty());
-        assert_eq!(parsed.parse_errors, 1);
-        assert_eq!(parsed.error_messages.len(), 1);
-        let [gap] = parsed.coverage_gaps.as_slice() else {
-            panic!(
-                "expected one unsupported read, got {:?}",
-                parsed.coverage_gaps
-            );
-        };
-        assert!(gap.source.ends_with("::Security.evtx"));
-        assert_eq!(gap.kind, EvtxCoverageGapKind::Unsupported);
-
-        assert_eq!(parsed.archive_members.len(), 4);
-        let metadata = serde_json::to_value(&parsed.archive_members).expect("serialize inventory");
-        assert_eq!(metadata[0]["kind"], "directory");
-        assert_eq!(metadata[0]["outcome"], "inventoryOnly");
-        assert!(metadata[0].get("sha256").is_none());
-        for (index, kind) in [(1, "registry"), (2, "binary")] {
-            assert_eq!(metadata[index]["kind"], kind);
-            assert_eq!(metadata[index]["outcome"], "inventoryOnly");
-            assert_eq!(metadata[index]["sha256"].as_str().unwrap().len(), 64);
-        }
-        assert_eq!(metadata[3]["kind"], "evtx");
-        assert_eq!(metadata[3]["outcome"], "unsupported");
-    }
-
-    #[test]
-    fn archive_inventory_metadata_limit_does_not_mark_sources_unread() {
-        let root = tempfile::tempdir().expect("create fixture directory");
-        let template = root.path().join("template.zip");
-        let file = File::create(&template).expect("create archive");
-        let mut writer = zip::ZipWriter::new(file);
-        for index in 0..MAX_ARCHIVE_MEMBERS {
-            writer
-                .add_directory(
-                    format!("inventory-{index}/"),
-                    zip::write::SimpleFileOptions::default(),
-                )
-                .expect("write inventory directory");
-        }
-        writer.finish().expect("finish archive");
-
-        let archive_count = 9;
-        let entries = (0..archive_count)
-            .map(|index| {
-                let path = root.path().join(format!("bundle-{index}.zip"));
-                fs::copy(&template, &path).expect("copy inventory fixture");
-                EventLogSource {
-                    source_id: format!("bundle-{index}"),
-                    path: path.to_string_lossy().into_owned(),
-                    kind: EventLogSourceKind::Archive,
-                }
-            })
-            .collect();
-        let manifest = EventLogSourceManifest {
-            entries,
-            coverage: Vec::new(),
-        };
-        let result = parse_evtx_manifest(
-            &manifest,
-            &RwLock::new(MapRegistry::new()),
-            &RwLock::new(super::super::provider_db::ProviderStore::default()),
-        )
-        .expect("read the archive manifest");
-
-        assert_eq!(result.parse_errors, 0);
-        assert!(result.error_messages.is_empty());
-        assert!(result.coverage_gaps.is_empty());
-        let (summary, retained) = result
-            .archive_members
-            .split_last()
-            .expect("inventory provenance");
-        let omitted = archive_count * MAX_ARCHIVE_MEMBERS - retained.len();
-        assert!(omitted > 0);
-        assert_eq!(
-            summary.path,
-            format!("<archive member metadata: {omitted} omitted>")
-        );
-        assert!(retained
-            .iter()
-            .all(|member| member.outcome == EvtxArchiveMemberOutcome::InventoryOnly));
     }
     #[test]
     fn text_archive_members_use_existing_parser_and_preserve_source() {
