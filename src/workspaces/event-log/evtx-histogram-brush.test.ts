@@ -66,6 +66,26 @@ describe("pointer positions", () => {
     expect(bucketIndexFromFraction(Number.NaN, count)).toBe(0);
   });
 
+  it("selects the bucket starting at epoch zero on the exact 15th edge of 22", () => {
+    const chart = buildHistogram([rec(-15_000), rec(0), rec(6_999)], "utc");
+    expect(chart.buckets).toHaveLength(22);
+    expect(chart.edges[15]).toBe(0);
+    const index = bucketIndexFromFraction(150 / 220, chart.buckets.length);
+    expect(index).toBe(15);
+    expect(rangeOfSpan(chart, { first: index, last: index })).toEqual({ startMs: 0, endMs: 1_000 });
+  });
+
+  it("assigns each interior edge to the later bucket without moving nearby points", () => {
+    for (let count = 2; count <= 96; count += 1) {
+      for (let index = 1; index < count; index += 1) {
+        const edge = index / count;
+        expect(bucketIndexFromFraction(edge - Number.EPSILON, count)).toBe(index - 1);
+        expect(bucketIndexFromFraction(edge, count)).toBe(index);
+        expect(bucketIndexFromFraction(edge + Number.EPSILON, count)).toBe(index);
+      }
+    }
+  });
+
   it("orders the ends of a drag", () => {
     expect(spanOfIndices(7, 3)).toEqual({ first: 3, last: 7 });
     expect(spanOfIndices(2, 2)).toEqual({ first: 2, last: 2 });

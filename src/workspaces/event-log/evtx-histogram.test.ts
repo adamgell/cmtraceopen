@@ -55,7 +55,7 @@ const DAY = 24 * HOUR;
 const utc = (month: number, day: number, hour = 0, minute = 0, second = 0, ms = 0) =>
   Date.UTC(2026, month - 1, day, hour, minute, second, ms);
 
-const rec = (timestampEpoch: number, level: EvtxLevel = "Information", id = 1): EvtxRecord =>
+const rec = (timestampEpoch: number | null, level: EvtxLevel = "Information", id = 1): EvtxRecord =>
   ({
     id,
     eventRecordId: id,
@@ -300,8 +300,8 @@ describe("buildHistogram", () => {
     const records = [
       rec(utc(10, 6, 12, 0)),
       rec(utc(10, 6, 13, 0)),
-      rec(0),
-      rec(-5),
+      rec(null),
+      rec(Number.NEGATIVE_INFINITY),
       rec(Number.NaN),
       rec(Number.POSITIVE_INFINITY),
     ];
@@ -313,8 +313,15 @@ describe("buildHistogram", () => {
     expect(histogram.domain?.startMs).toBeGreaterThan(utc(10, 6, 11, 0));
   });
 
+  it("places negative and zero timestamps in their own whole buckets", () => {
+    const histogram = buildHistogram([rec(-5), rec(0)], "utc");
+    expect(histogram.placed).toBe(2);
+    expect(histogram.untimed).toBe(0);
+    expect(histogram.edges).toEqual([-1000, 0, 1000]);
+  });
+
   it("has no buckets when nothing is timed, and says how many it could not place", () => {
-    const histogram = buildHistogram([rec(0), rec(Number.NaN)], "utc");
+    const histogram = buildHistogram([rec(null), rec(Number.NaN)], "utc");
     expect(histogram.buckets).toEqual([]);
     expect(histogram.edges).toEqual([]);
     expect(histogram.domain).toBeNull();
@@ -463,7 +470,7 @@ describe("zones", () => {
     const histogram = buildHistogram(records, "utc", KOLKATA);
     expect(histogram.placed).toBe(300);
     expect(histogram.edges[0]).toBeLessThanOrEqual(base);
-    expect(histogram.edges[histogram.edges.length - 1]).toBeGreaterThan(records[records.length - 1].timestampEpoch);
+    expect(histogram.edges[histogram.edges.length - 1]).toBeGreaterThan(base + 299 * 11 * MINUTE);
     expect(histogram.edges.every((edge) => new Date(edge).getUTCMinutes() % 30 === 0)).toBe(true);
   });
 });
@@ -542,6 +549,26 @@ describe("text", () => {
   it("gives a bucket across a DST change its own zone", () => {
     const local = describeBucket(bucket({ Information: 1 }, utc(3, 8, 6, 0)), "local");
     expect(local).toMatch(/\(UTC[+-]\d\d:\d\d\)$/);
+  });
+
+  it("labels the bucket and figure during a rollback with distinct clock readings", () => {
+    const restore = modelZone(LONDON_2026);
+    try {
+      const startMs = utc(10, 25, 0, 50);
+      const endMs = utc(10, 25, 1, 10);
+      const label = describeBucket(bucket({ Information: 1 }, startMs), "local");
+      const range = `01:50 UTC+01:00${TIME_RANGE_SEPARATOR}01:10 UTC+00:00`;
+      expect(label).toBe(`${range} · 0 errors, 0 warnings, 1 info`);
+      const histogram = buildHistogram(
+        [rec(startMs), rec(endMs - 1, "Warning", 2)], "local", syntheticZone(LONDON_2026, [0, 60]),
+      );
+      expect(histogram.domain).toEqual({ startMs, endMs });
+      expect(describeFigure(histogram, "local")).toBe(
+        `Events per ${describeInterval(histogram.intervalMs)} over ${range}, stacked by level`,
+      );
+    } finally {
+      restore();
+    }
   });
 
   it("names the interval in whole units, singular for one", () => {
