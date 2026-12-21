@@ -38,8 +38,11 @@ import {
   findRecordById,
   findingForRecord,
   formatCount,
+  isWindowsEvent,
   neighborRecordId,
+  recordDetailsLabel,
 } from "./evtx-insights-data";
+import { hasUsableTimestamp } from "./evtx-filter";
 import { formatEventTime } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import { EVTX_TIME_WINDOW_LABELS, type DiagnosisFinding, type EvtxRecord } from "./types";
@@ -79,8 +82,10 @@ function Sparkline({ bins, color }: { bins: number[]; color: string }) {
 }
 
 interface EvtxDetailPaneProps {
-  /** The visible records, for Previous and Next and the Same ID card. */
+  /** The visible records published for the Same ID card. */
   visibleRecords?: readonly EvtxRecord[];
+  /** Current grid membership while the rail's charts await publication. */
+  navigationRecords?: readonly EvtxRecord[];
   /** Actionable findings in display order, for the finding callout. */
   findings?: readonly DiagnosisFinding[];
 }
@@ -104,6 +109,7 @@ interface ErrorCodeMention {
 
 export function EvtxDetailPane({
   visibleRecords = NO_RECORDS,
+  navigationRecords = visibleRecords,
   findings = NO_FINDINGS,
 }: EvtxDetailPaneProps) {
   const markersByFile = useMarkerStore((s) => s.markersByFile);
@@ -139,29 +145,32 @@ export function EvtxDetailPane({
     () => findRecordById(records, selectedRecordId),
     [records, selectedRecordId],
   );
-  // The grid's rendered row order (sorted, grouped, collapsed groups skipped), so Previous and Next
-  // walk the rows the way they read. Memoized: `visibleRecords` is the rail's debounced set.
+  // Follow the current grid order, including grouping and collapsed rows.
   const ordered = useMemo(
     () =>
-      visibleRecords.length > 0
+      navigationRecords.length > 0
         ? renderedRecords(
-            sortForGrid(visibleRecords, sortField, sortDirection),
+            sortForGrid(navigationRecords, sortField, sortDirection),
             groupBy,
             collapsedGroups,
             timeZoneMode,
           )
         : NO_RECORDS,
-    [visibleRecords, sortField, sortDirection, groupBy, collapsedGroups, timeZoneMode],
+    [navigationRecords, sortField, sortDirection, groupBy, collapsedGroups, timeZoneMode],
   );
+  // A merge can renumber neighbors in place while membership and the selected ID stay fixed.
   const { previousId, nextId } = useMemo(
     () => ({
       previousId: neighborRecordId(ordered, selectedRecordId, -1),
       nextId: neighborRecordId(ordered, selectedRecordId, 1),
     }),
-    [ordered, selectedRecordId],
+    [ordered, selectedRecordId, records],
   );
   const sameId = useMemo(
-    () => (record && visibleRecords.length > 0 ? buildSameIdSeries(visibleRecords, record) : null),
+    () =>
+      record && isWindowsEvent(record) && visibleRecords.length > 0
+        ? buildSameIdSeries(visibleRecords, record)
+        : null,
     [record, visibleRecords],
   );
   const finding = useMemo(
@@ -223,12 +232,11 @@ export function EvtxDetailPane({
     if (record) loadEvtxMarkers([record.sourceLabel]);
   }, [record?.sourceLabel]);
 
-  // A different record starts on Details with its EventData collapsed.
-  const recordId = record?.id;
+  // Live merges keep each observation object while reassigning its grid ID.
   useEffect(() => {
     setSubTab("details");
     setShowAllEventData(false);
-  }, [recordId]);
+  }, [record]);
 
   if (!record) {
     return (
@@ -308,8 +316,8 @@ export function EvtxDetailPane({
         lineHeight: `${detailLineHeight}px`,
       }}
     >
-      {/* Summary header: level, id, level word, previous, next and close on the first row; the
-          marker actions take the row below, so the close button cannot be pushed off the rail. */}
+      {/* Keep the record label and navigation together above the marker actions so the close
+          button remains visible even when the rail is narrow. */}
       <div
         data-evtx-marker-key={evtxMarkerKey(record)}
         style={{
@@ -330,7 +338,7 @@ export function EvtxDetailPane({
             color: railText.primary,
           }}
         >
-          Event {record.eventId}
+          {recordDetailsLabel(record)}
         </span>
         <span
           style={{
@@ -468,7 +476,11 @@ export function EvtxDetailPane({
               }}
             >
               <span style={{ fontFamily: tokens.fontFamilyNumeric }}>
-                {formatEventTime(record.timestampEpoch, timeZoneMode, record.timestamp)}
+                {hasUsableTimestamp(record)
+                  ? formatEventTime(record.timestampEpoch, timeZoneMode, record.timestamp)
+                  : !isWindowsEvent(record) && record.timestamp.trim()
+                    ? record.timestamp
+                    : "Time unavailable"}
               </span>
               {` · ${record.computer}`}
             </div>

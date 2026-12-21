@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mergeEntries } from "../../lib/merge-entries";
 
 const mocks = vi.hoisted(() => ({
   append: vi.fn(),
@@ -108,7 +109,66 @@ describe("buildEventLogAnalysisSession", () => {
     });
   });
 
-  it("projects one oversized ordinary event without mutating the source record", async () => {
+  it("preserves source record IDs when sending merged rows to analysis", async () => {
+    const later = logEntry();
+    const earlier = logEntry({
+      id: 31,
+      lineNumber: 24,
+      filePath: "C:\\Logs\\earlier.log",
+      timestamp: 1_755_523_199_000,
+    });
+    const merged = mergeEntries({
+      [later.filePath]: [later],
+      [earlier.filePath]: [earlier],
+    });
+    expect(merged.map(({ id }) => id)).toEqual([0, 1]);
+
+    await buildEventLogAnalysisSession({
+      records: [],
+      entries: merged,
+      coverageGaps: [],
+    });
+
+    expect(mocks.append).toHaveBeenCalledTimes(1);
+    const outbound = mocks.append.mock.calls[0][2] as Array<{ entry: LogEntry }>;
+    const references = outbound.map(({ entry: { id, filePath, lineNumber } }) => ({
+      id,
+      filePath,
+      lineNumber,
+    }));
+    expect(references).toEqual([
+      { id: earlier.id, filePath: earlier.filePath, lineNumber: earlier.lineNumber },
+      { id: later.id, filePath: later.filePath, lineNumber: later.lineNumber },
+    ]);
+    for (const { entry } of outbound) {
+      expect(entry).not.toHaveProperty("sourceRecordId");
+      expect(entry).not.toHaveProperty("mergeTimestamp");
+    }
+    expect(merged.map(({ id }) => id)).toEqual([0, 1]);
+  });
+
+  it("keeps a retired entry distinct from its live replacement in analysis", async () => {
+    const live = logEntry({ sourceRecordId: 5 });
+    const retiredPath = "C:\\Logs\\example.lo_";
+    const retired = {
+      ...live,
+      id: 8,
+      retiredSource: { path: retiredPath, identity: "test-archive" },
+    };
+
+    await buildEventLogAnalysisSession({ records: [], entries: [retired, live], coverageGaps: [] });
+
+    const outbound = mocks.append.mock.calls[0][2] as Array<{ entry: LogEntry }>;
+    expect(outbound.map(({ entry: { id, filePath, lineNumber } }) => ({ id, filePath, lineNumber })))
+      .toEqual([
+        { id: 5, filePath: retiredPath, lineNumber: live.lineNumber },
+        { id: 5, filePath: live.filePath, lineNumber: live.lineNumber },
+      ]);
+    expect(outbound[0].entry).not.toHaveProperty("retiredSource");
+    expect(retired.filePath).toBe(live.filePath);
+  });
+
+  it.each(["", ".", " "])("projects one oversized ordinary event without mutating the source record, session suffix %j", async (suffix) => {
     const oversizedMessage = `Example event message ${"🙂".repeat(
       Math.ceil(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT / 4) + 1_024,
     )}`;
@@ -127,6 +187,7 @@ describe("buildEventLogAnalysisSession", () => {
       level: "Information",
       computer: "TEST-PC",
       message: oversizedMessage,
+      sessionId: "S".repeat(300) + suffix,
       eventData,
       rawXml: "<Event><System><EventID>42</EventID></System></Event>",
       sourceLabel: "sample.evtx",
@@ -163,6 +224,10 @@ describe("buildEventLogAnalysisSession", () => {
 
     const projected = outboundRecords[0].record;
     expect(projected).not.toBe(record);
+    expect(projected.sessionId).toBe(
+      `${"S".repeat(225)}…[truncated:366cc5419687a304]`,
+    );
+    expect(record.sessionId).toBe("S".repeat(300) + suffix);
     expect(projected.provider).toBe(record.provider);
     expect(projected.channel).toBe(record.channel);
     expect(projected.eventId).toBe(record.eventId);

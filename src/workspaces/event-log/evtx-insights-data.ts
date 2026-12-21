@@ -46,9 +46,20 @@ export interface RecordSummary {
   topEventIds: TopEventId[];
 }
 
+export function isWindowsEvent(record: EvtxRecord): boolean {
+  return record.originKind !== "log";
+}
+
+export function recordDetailsLabel(record: EvtxRecord): string {
+  return isWindowsEvent(record) ? `Event ${record.eventId}` : "Log entry";
+}
+
 export function summarizeRecords(records: readonly EvtxRecord[]): RecordSummary {
   const idCounts = new Map<number, number>();
+  let total = 0;
   for (const record of records) {
+    if (!isWindowsEvent(record)) continue;
+    total += 1;
     idCounts.set(record.eventId, (idCounts.get(record.eventId) ?? 0) + 1);
   }
   // Most severe first, the order of the level-mix bar and its legend.
@@ -61,7 +72,7 @@ export function summarizeRecords(records: readonly EvtxRecord[]): RecordSummary 
     .map(([eventId, count]) => ({ eventId, count }))
     .sort((a, b) => b.count - a.count || a.eventId - b.eventId)
     .slice(0, TOP_EVENT_ID_COUNT);
-  return { total: records.length, levelMix, topEventIds };
+  return { total, levelMix, topEventIds };
 }
 
 export interface SameIdSeries {
@@ -76,8 +87,8 @@ export interface SameIdSeries {
 /**
  * The same event ID from the same provider across `window`, the visible records. A record without
  * a usable timestamp is counted as an occurrence but never binned (it must not read as bin 0).
- * The window is the extent of the usable timestamps of ALL visible records, so the sparkline
- * shows when the ID occurred relative to the rest of what is on screen.
+ * The window spans the usable timestamps of visible Windows events, so archived text rows
+ * cannot shift an occurrence to a different bin.
  */
 export function buildSameIdSeries(
   window: readonly EvtxRecord[],
@@ -85,7 +96,10 @@ export function buildSameIdSeries(
   binCount = SAME_ID_BIN_COUNT,
 ): SameIdSeries {
   const matches = window.filter(
-    (record) => record.eventId === selected.eventId && record.provider === selected.provider,
+    (record) =>
+      isWindowsEvent(record) &&
+      record.eventId === selected.eventId &&
+      record.provider === selected.provider,
   );
   const timed = matches.filter(hasUsableTimestamp);
   if (timed.length === 0) {
@@ -94,7 +108,7 @@ export function buildSameIdSeries(
   let start = Infinity;
   let end = -Infinity;
   for (const record of window) {
-    if (!hasUsableTimestamp(record)) continue;
+    if (!isWindowsEvent(record) || !hasUsableTimestamp(record)) continue;
     start = Math.min(start, record.timestampEpoch);
     end = Math.max(end, record.timestampEpoch);
   }
@@ -405,7 +419,7 @@ export function evidenceMatchesRecord(
   value: DiagnosisEventEvidence,
   record: EvtxRecord,
 ): boolean {
-  if (value.eventId !== record.eventId) return false;
+  if (!isWindowsEvent(record) || value.eventId !== record.eventId) return false;
   // Record identity first: it is a string compare, so a live tail does not build patterns for every
   // record that merely shares the event ID.
   const own = recordIdentityText(record);
@@ -559,12 +573,11 @@ export interface FindingScope {
  * Two references are the same when everything the matcher reads from them is the same: citing one
  * event twice is one reference, while the same record ID from two sources is two.
  */
-function referenceKey(value: DiagnosisEventEvidence): string {
+function referenceKey(value: DiagnosisEventEvidence, identity: string | null): string {
   return JSON.stringify([
     value.eventId,
-    value.recordIdText ?? null,
-    value.fallbackIdentity ?? null,
-    value.recordId,
+    identity,
+    identity === null ? value.fallbackIdentity || null : null,
     value.provider,
     value.channel ?? null,
     value.machine ?? null,
@@ -593,10 +606,10 @@ export function scopeForFinding(
   let noUsableIdentity = 0;
   for (const evidence of finding.evidence) {
     if (evidence.kind !== "event") continue;
-    const key = referenceKey(evidence.value);
+    const identity = evidenceIdentityText(evidence.value);
+    const key = referenceKey(evidence.value, identity);
     if (seen.has(key)) continue;
     seen.add(key);
-    const identity = evidenceIdentityText(evidence.value);
     if (identity === null) {
       noUsableIdentity += 1;
       continue;

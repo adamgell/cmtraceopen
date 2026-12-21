@@ -12,7 +12,7 @@ import {
   isEvtxMarkerAddressable,
   type EvtxHighlightTerms,
 } from "./evtx-marker-adapter";
-import type { EvtxQuickFilter } from "./evtx-filter";
+import { literalSearchPattern, type EvtxQuickFilter } from "./evtx-filter";
 import {
   columnValue,
   columnWidth,
@@ -51,10 +51,6 @@ export function resolveEvtxRowVisualState(input: {
   return "default";
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 const NO_HIGHLIGHT_TERMS: EvtxHighlightTerms = { text: [], columns: {} };
 
 /**
@@ -67,11 +63,14 @@ function matchRanges(
   terms: readonly string[],
   caseSensitive: boolean
 ): Array<[number, number]> {
-  const pattern = terms.filter(Boolean).map(escapeRegExp).join("|");
-  if (!pattern) return [];
   const ranges: Array<[number, number]> = [];
-  for (const match of value.matchAll(new RegExp(pattern, caseSensitive ? "g" : "gi"))) {
-    if (match[0]) ranges.push([match.index, match.index + match[0].length]);
+  // A combined alternation consumes the start of a second overlapping term.
+  for (const term of new Set(terms)) {
+    if (!term) continue;
+    const pattern = literalSearchPattern(term, caseSensitive, true);
+    for (const match of value.matchAll(pattern)) {
+      ranges.push([match.index, match.index + match[0].length]);
+    }
   }
   return ranges;
 }

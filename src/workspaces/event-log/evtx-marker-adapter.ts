@@ -1,12 +1,14 @@
 import type { Marker } from "../../types/markers";
 import { useMarkerStore } from "../../stores/marker-store";
 import {
+  compileFieldQuery,
   EVTX_STRING_QUERY_SEPARATOR,
   type EvtxQuickFilter,
 } from "./evtx-filter";
 import type { EvtxColumnId } from "./evtx-columns";
-import { parseFieldQuery, type EvtxQueryField } from "./evtx-query-grammar";
+import type { EvtxQueryField } from "./evtx-query-grammar";
 import type { EvtxRecord } from "./types";
+import { eventContent } from "./evtx-record-identity";
 
 export const DEFAULT_EVTX_QUICK_FILTER: EvtxQuickFilter = {
   mode: "oneString",
@@ -55,20 +57,20 @@ export function isEvtxMarkerAddressable(record: EvtxRecord): boolean {
   return evtxMarkerRecordIdentity(record) !== null;
 }
 
-/**
- * Build a source-scoped projection key. The unaddressable fallback is for row rendering only;
- * marker lookup and mutation fail closed unless the producer supplied EventRecordID.
- */
+const markerKeys = new WeakMap<EvtxRecord, string>();
+
+/** Cache the bounded projection for each immutable record, never its full event payload. */
 export function evtxMarkerKey(record: EvtxRecord): string {
-  const recordIdentity =
-    evtxMarkerRecordIdentity(record) ??
-    `unaddressable:${evtxOccurrenceDigest(record)}`;
-  return JSON.stringify([
-    record.originKind ?? "event",
-    record.sourceLabel,
-    record.channel,
-    recordIdentity,
-  ]);
+  const cached = markerKeys.get(record);
+  if (cached !== undefined) return cached;
+
+  const producer = evtxMarkerRecordIdentity(record) ?? "unaddressable";
+  const content = eventContent(record);
+  const first = hashEvtxMarkerKey(content, hashEvtxMarkerKey(producer));
+  const second = hashEvtxMarkerKey(content, hashEvtxMarkerKey(producer, 2166136261 ^ 0x9e3779b9));
+  const key = first.toString(16).padStart(8, "0") + second.toString(16).padStart(8, "0");
+  markerKeys.set(record, key);
+  return key;
 }
 
 function hashEvtxMarkerKey(key: string, seed = 2166136261): number {
@@ -83,32 +85,6 @@ function hashEvtxMarkerKey(key: string, seed = 2166136261): number {
 /** A deterministic non-positional ID for the existing numeric marker persistence format. */
 export function evtxMarkerLineId(record: EvtxRecord): number {
   return hashEvtxMarkerKey(evtxMarkerKey(record));
-}
-
-/** Bounded projection identity for malformed records without a producer record ID. */
-function evtxOccurrenceDigest(record: EvtxRecord): string {
-  let first = 2166136261;
-  let second = first ^ 0x9e3779b9;
-  const feed = (value: string) => {
-    const framed = String(value.length) + ":" + value;
-    first = hashEvtxMarkerKey(framed, first);
-    second = hashEvtxMarkerKey(framed, second);
-  };
-  feed(String(record.timestampEpoch));
-  feed(record.eventRecordIdText ?? "");
-  feed(String(record.eventId));
-  feed(record.provider);
-  feed(record.message);
-  feed(String(record.eventData.length));
-  for (const field of record.eventData) {
-    feed(field.name);
-    feed(field.value);
-  }
-  feed(record.rawXml);
-  return (
-    first.toString(16).padStart(8, "0") +
-    second.toString(16).padStart(8, "0")
-  );
 }
 
 interface EvtxMarkerMatch {
@@ -307,9 +283,9 @@ function textModeTerms(mode: EvtxQuickFilter["mode"], query: string): string[] {
  */
 function fieldQueryHighlightTerms(query: string): EvtxHighlightTerms {
   const terms: EvtxHighlightTerms = { text: [], columns: {} };
-  const parsed = parseFieldQuery(query);
-  if (!parsed.ok) return terms;
-  for (const term of parsed.query.clauses.flat()) {
+  const compiled = compileFieldQuery(query, false);
+  if (!compiled.ok) return terms;
+  for (const term of compiled.parsed.clauses.flat()) {
     if (term.negated) continue;
     if (term.kind === "text") {
       terms.text.push(term.value);
