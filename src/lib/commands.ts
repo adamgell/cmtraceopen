@@ -40,6 +40,7 @@ import {
   assertParseResultShape,
   isNativeCoverageGap,
   parseU64Text,
+  retainDiagnosisCoverageGaps,
 } from "../workspaces/event-log/evtx-coverage";
 import {
   assertUnifiedTimelineShape,
@@ -2462,22 +2463,29 @@ function diagnosisCoverageGapsForTransport(
     return transportChanged ? projected : coverageGaps;
   }
 
-  const retainedOriginalCount = Math.min(
-    projected.length,
-    EVENT_LOG_DIAGNOSIS_COVERAGE_GAP_LIMIT - 1,
-  );
-  const omittedOriginalGapCount = projected.length - retainedOriginalCount;
+  // A capped merge has already reserved a slot. Preserve its omission count
+  // alongside the transport notice without displacing another original gap.
+  const last = projected[projected.length - 1];
+  const previousNotice = projected.length === EVENT_LOG_DIAGNOSIS_COVERAGE_GAP_LIMIT &&
+    last.source === "frontend-diagnosis" && last.kind === "limitReached"
+    ? projected.pop()
+    : undefined;
+  const retained = retainDiagnosisCoverageGaps(projected, EVENT_LOG_DIAGNOSIS_COVERAGE_GAP_LIMIT - 1);
+  const omittedOriginalGapCount = projected.length - retained.length;
   const fieldLabel = compactedFieldCount === 1 ? "field" : "fields";
   const gapLabel = omittedOriginalGapCount === 1 ? "gap" : "gaps";
+  const reason =
+    `Diagnosis coverage transport compacted ${compactedFieldCount} oversized text ${fieldLabel} ` +
+    `to ${EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT} UTF-8 bytes` +
+    (previousNotice
+      ? `. ${previousNotice.reason}`
+      : ` and omitted ${omittedOriginalGapCount} original coverage ${gapLabel} to reserve this projection notice.`);
   return [
-    ...projected.slice(0, retainedOriginalCount),
+    ...retained,
     {
       source: DIAGNOSIS_COVERAGE_PROJECTION_SOURCE,
       kind: "limit",
-      reason:
-        `Diagnosis coverage transport compacted ${compactedFieldCount} oversized text ${fieldLabel} ` +
-        `to ${EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT} UTF-8 bytes and omitted ` +
-        `${omittedOriginalGapCount} original coverage ${gapLabel} to reserve this projection notice.`,
+      reason: boundUtf8WithDigest(reason, EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT),
     },
   ];
 }

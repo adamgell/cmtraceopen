@@ -309,13 +309,19 @@ function tailCoverageOwner(requestId: string, channel: string): TailCoverageOwne
   };
 }
 
-function isSiblingChannelStatus(gap: EvtxCoverageGap, remoteMachine: string | undefined): boolean {
+function matchesLiveGapSource(
+  gap: EvtxCoverageGap,
+  remoteMachine: string | undefined,
+  ownerSource?: string,
+): boolean {
   if (gap.remoteMachine !== undefined && gap.remoteMachine !== remoteMachine) return false;
+  if (gap.unreadChannel !== undefined &&
+      gap.source !== liveCoverageSource(remoteMachine, gap.unreadChannel).source) return false;
+  if (gap.source === ownerSource) return true;
   if (gap.kind !== "accessDenied" && gap.kind !== "record") return false;
+  if (gap.unreadChannel !== undefined) return true;
   if (remoteMachine !== undefined) return gap.source.startsWith(`${remoteMachine}/`);
-  if (gap.kind === "accessDenied") return true;
-  // A bare local channel can fail before enumeration. A path-like source
-  // must match a known live channel before it can repair a retired receipt.
+  // A bare local channel can fail before enumeration. A path needs local evidence.
   return !/[\\/:]|\.evtx$/i.test(gap.source) || useEvtxStore.getState().channels.some(
     (channel) => channel.sourceType === "live" && channel.name === gap.source,
   );
@@ -327,17 +333,18 @@ function tagLiveCoverageGaps(
   tailWatchGeneration?: number,
 ): EvtxCoverageGap[] {
   if (owner.remoteMachine === undefined && tailWatchGeneration === undefined) return gaps;
-  return gaps.map((gap) => {
-    if (gap.source !== owner.source) {
-      // A channel status on a sibling path identifies its host without owning this watch's receipts.
-      return owner.remoteMachine !== undefined && isSiblingChannelStatus(gap, owner.remoteMachine)
-        ? { ...gap, remoteMachine: owner.remoteMachine }
-        : gap;
+  return gaps.flatMap((gap): EvtxCoverageGap[] => {
+    if (!matchesLiveGapSource(gap, owner.remoteMachine, owner.source)) {
+      if (tailWatchGeneration !== undefined &&
+          (gap.kind === "accessDenied" || gap.unreadChannel !== undefined || gap.remoteMachine !== undefined)) {
+        return [];
+      }
+      return [gap];
     }
-    if (tailWatchGeneration !== undefined && isTailDeliveryLoss(gap)) {
-      return { ...gap, ...owner, tailWatchGeneration };
+    if (gap.source === owner.source && tailWatchGeneration !== undefined && isTailDeliveryLoss(gap)) {
+      return [{ ...gap, ...owner, tailWatchGeneration }];
     }
-    return owner.remoteMachine === undefined ? gap : { ...gap, ...owner };
+    return owner.remoteMachine === undefined ? [gap] : [{ ...gap, remoteMachine: owner.remoteMachine }];
   });
 }
 
@@ -431,12 +438,10 @@ function carryLoadedTailCoverage(
   const loadedSources = new Set(
     [...channels].map((channel) => liveCoverageSource(remoteMachine, channel).source),
   );
-  const retained = state.tailCoverageGaps.filter((gap) => {
-    if (gap.remoteMachine !== (remoteMachine ?? undefined)) return false;
-    if (loadedSources.has(gap.source)) return true;
-    if (channels.size === 0 || !isSiblingChannelStatus(gap, remoteMachine ?? undefined)) return false;
-    return !gap.unreadChannel || gap.source === liveCoverageSource(remoteMachine, gap.unreadChannel).source;
-  });
+  const retained = state.tailCoverageGaps.filter((gap) =>
+    channels.size > 0 && gap.remoteMachine === (remoteMachine ?? undefined) &&
+    matchesLiveGapSource(gap, gap.remoteMachine, loadedSources.has(gap.source) ? gap.source : undefined),
+  );
   // A failed Stop still owns its warning until that specific watch recovers.
   const pendingStops = new Set(tailStopGapOwners.values());
   const warnings = state.tailCoverageGaps.filter((gap) =>
@@ -567,10 +572,10 @@ function canUpdateStaleTailGap(outcome: TailStopOutcome): boolean {
 }
 
 function retiredBatchGaps(payload: EvtxTailBatch, owner: TailCoverageOwner): EvtxCoverageGap[] | null {
-  const gaps = payload.coverageGaps.filter(
-    (gap) => gap.source === owner.source.source || isSiblingChannelStatus(gap, owner.source.remoteMachine),
+  const gaps = payload.coverageGaps.filter((gap) =>
+    matchesLiveGapSource(gap, owner.source.remoteMachine, owner.source.source),
   );
-  if (payload.coverageGaps.length > 0 && gaps.length === 0) return null;
+  if (payload.records.length === 0 && payload.coverageGaps.length > 0 && gaps.length === 0) return null;
   const delivery = tagLiveCoverageGaps(gaps, owner.source, owner.tailWatchGeneration)
     .filter((gap) => gap.kind !== "tailPollingFallback");
   if (payload.records.length > 0) {
@@ -641,7 +646,7 @@ function archiveRetiredTailStop(outcome: TailStopOutcome, key: string): void {
       return state;
     }
     const terminal = mergeTailStopCoverage(watch.delivery, outcome)
-      .filter((gap) => matchesLiveCoverageSource(gap, source) || isSiblingChannelStatus(gap, source.remoteMachine));
+      .filter((gap) => matchesLiveGapSource(gap, source.remoteMachine, source.source));
     return {
       // Only replace inferred holes carried from this watch. A previous watch
       // can have an independent loss with the same channel and sequence.
@@ -3248,11 +3253,14 @@ listen<unknown>("evtx-tail-batch", (event) => {
   const receipts = tailSequenceReceipts(key);
   if (receipts.received.has(payload.sequence)) return;
 
+  const owner = tailCoverageOwner(payload.requestId, payload.channel);
+  const delivery = tagLiveCoverageGaps(payload.coverageGaps, owner.source, owner.tailWatchGeneration);
+  if (payload.records.length === 0 && payload.coverageGaps.length > 0 && delivery.length === 0) return;
+
   activeTailModes.set(payload.channel, payload.mode);
   const previousNextSequence = receipts.nextSequence;
   receipts.received.add(payload.sequence);
   receipts.nextSequence = Math.max(previousNextSequence, payload.sequence + 1);
-  const owner = tailCoverageOwner(payload.requestId, payload.channel);
 
   useEvtxStore.setState((state) => {
     const merged = mergeRecordsPreservingSelection(
@@ -3267,7 +3275,7 @@ listen<unknown>("evtx-tail-batch", (event) => {
       tailChannels: new Set([...state.tailChannels, payload.channel]),
       tailCoverageGaps: repairTailReceipt(
         state.tailCoverageGaps,
-        tagLiveCoverageGaps(payload.coverageGaps, owner.source, owner.tailWatchGeneration),
+        delivery,
         owner,
         previousNextSequence,
         payload.sequence,

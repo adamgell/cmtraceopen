@@ -1,6 +1,80 @@
 use super::*;
 
 #[test]
+fn remote_coverage_masks_whole_sid_shaped_aliases_before_identity_projection() {
+    let session = finalized_session(Vec::new());
+    let machine = "LAB-S-1-5-21-42";
+    let mut failures = Vec::new();
+    for reason in [
+        "remote source access denied (cannot open remote session to LAB-S-1-5-21-42: access denied (error 5))",
+        "Could not reach LAB-S-1-5-21-42.",
+    ] {
+        let mut gap = EvtxCoverageGap::new(
+            format!("{machine}/Security"),
+            EvtxCoverageGapKind::AccessDenied,
+            reason,
+        );
+        gap.remote_machine = Some(machine.into());
+        validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(vec![gap]);
+        assert!(summary.events.is_empty());
+        let wire = serde_json::to_string(&summary).unwrap();
+        let expected = reason.replace(machine, "[redacted]");
+        if wire.contains("LAB-")
+            || wire.contains("[sid:")
+            || !summary.coverage_gaps.iter().any(|gap| {
+                gap.source == "[redacted]/Security" && gap.detail == expected
+            })
+        {
+            failures.push(reason);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "incomplete remote masking: {failures:?}"
+    );
+}
+
+#[test]
+fn remote_alias_matching_a_credential_label_cannot_expose_its_value() {
+    let session = finalized_session(Vec::new());
+    let anchor =
+        "cannot open remote session to ApiSecret: access denied (ApiSecret=hunter2, error 5)";
+    let mut leaks = Vec::new();
+    for (format, field) in [
+        ("plain", "ApiSecret=hunter2"),
+        ("json", r#"{"ApiSecret":"hunter2"}"#),
+        ("xml", r#"<Data Name="ApiSecret">hunter2</Data>"#),
+    ] {
+        let mut gap = EvtxCoverageGap::new(
+            "ApiSecret/Security",
+            EvtxCoverageGapKind::AccessDenied,
+            anchor.replace("ApiSecret=hunter2", field),
+        );
+        gap.remote_machine = Some("ApiSecret".into());
+        validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(vec![gap]);
+        assert!(summary.events.is_empty());
+        let wire = serde_json::to_string(&summary).unwrap();
+        if wire.contains("hunter2") {
+            leaks.push(format);
+        }
+        assert!(
+            summary.coverage_gaps.iter().any(|gap| {
+                gap.state == CoverageState::AccessDenied
+                    && gap.source == "[redacted]/Security"
+                    && gap
+                        .detail
+                        .starts_with("cannot open remote session to [redacted]: access denied (")
+                    && gap.detail.ends_with("error 5)")
+            }),
+            "{format}"
+        );
+    }
+    assert!(leaks.is_empty(), "credential exposed in {leaks:?}");
+}
+
+#[test]
 fn remote_denial_masks_both_root_dot_spellings_without_hiding_a_longer_name() {
     let session = finalized_session(Vec::new());
     for (machine, reported) in [
@@ -374,4 +448,73 @@ fn numeric_host_cannot_hide_failed_delivery_coordinates() {
                     .iter()
                     .any(|gap| gap.source == "[redacted]/Security" && gap.detail == detail)));
     }
+}
+
+#[test]
+fn remote_refusal_and_tail_total_survive_response_row_pressure() {
+    let session = finalized_session(Vec::new());
+    let mut gaps: Vec<_> = (0..MAX_DIAGNOSIS_RESPONSE_ROWS)
+        .map(|index| {
+            EvtxCoverageGap::new(
+                "A-ordinary",
+                EvtxCoverageGapKind::Record,
+                format!("ordinary input gap {index:03}"),
+            )
+        })
+        .collect();
+    let source = "LAB-TAIL-A/Security";
+    let mut refusal = EvtxCoverageGap::new(
+        source,
+        EvtxCoverageGapKind::AccessDenied,
+        "live tail unavailable (cannot open remote session to LAB-TAIL-A: Windows error 5)",
+    );
+    refusal.remote_machine = Some("LAB-TAIL-A".into());
+    let mut total = EvtxCoverageGap::tail_diagnostics_summary(source, 18);
+    total.remote_machine = refusal.remote_machine.clone();
+    gaps.extend([refusal, total]);
+
+    let mut failures = Vec::new();
+    for (order, input) in [gaps.clone(), gaps.into_iter().rev().collect()]
+        .into_iter()
+        .enumerate()
+    {
+        validate_diagnosis_coverage_gaps(&input).unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(input);
+        assert_eq!(summary.coverage_gaps.len(), MAX_DIAGNOSIS_RESPONSE_ROWS);
+        assert_eq!(summary.findings.len(), MAX_DIAGNOSIS_RESPONSE_ROWS);
+        assert_eq!(summary.overview.coverage_gap_count, 103);
+        assert!(!serde_json::to_string(&summary)
+            .unwrap()
+            .contains("LAB-TAIL-A"));
+        for (state, detail) in [
+            (
+                CoverageState::AccessDenied,
+                "live tail unavailable (cannot open remote session to [redacted]: Windows error 5)",
+            ),
+            (
+                CoverageState::Capped,
+                "18 additional live tail diagnostics were coalesced",
+            ),
+        ] {
+            let matches = |gap: &&CoverageGap| {
+                gap.source == "[redacted]/Security" && gap.state == state && gap.detail == detail
+            };
+            let top = summary.coverage_gaps.iter().find(matches);
+            let nested = summary
+                .findings
+                .iter()
+                .filter(|finding| {
+                    finding.class == FindingClass::CoverageGap && finding.summary == detail
+                })
+                .flat_map(|finding| &finding.coverage_gaps)
+                .find(matches);
+            if top.is_none() || top != nested {
+                failures.push((order, state, top.is_some(), nested.is_some()));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "(order, state, top, nested): {failures:?}"
+    );
 }

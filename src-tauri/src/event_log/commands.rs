@@ -1460,13 +1460,37 @@ pub(crate) fn diagnosis_event_input(
 }
 
 fn redact_remote_coverage_reason(reason: String, machine: &str, token: &str) -> String {
+    use cmtraceopen_parser::diagnosis::{
+        may_label_sensitive_event_field, redact_event_message, remote_refusal_code_range,
+    };
+
     let is_name_character =
         |character: char| character.is_alphanumeric() || matches!(character, '-' | '_');
-    // ASCII case folding keeps byte offsets valid for the original UTF-8 reason.
+    let host = super::live::remote_host_key(machine);
+    let mut reason = reason;
+    // Only field-name collisions need credential masking before the alias pass.
+    // Otherwise a generic identity rule can split a whole remote alias.
+    if may_label_sensitive_event_field(host) {
+        let body = reason
+            .strip_prefix("live tail unavailable (")
+            .unwrap_or(&reason)
+            .strip_prefix("cannot open remote session to ")
+            .and_then(|text| text.split_once(": "))
+            .filter(|(endpoint, _)| {
+                super::live::remote_host_key(endpoint).eq_ignore_ascii_case(host)
+            })
+            .map_or(reason.as_str(), |(_, detail)| detail);
+        let start = reason.len() - body.len();
+        let end = remote_refusal_code_range(&reason)
+            .and_then(|slot| reason[..slot.start].strip_suffix(", error "))
+            .filter(|prefix| prefix.len() >= start)
+            .map_or(reason.len(), str::len);
+        let masked = redact_event_message(&reason[start..end]);
+        reason.replace_range(start..end, &masked);
+    }
+    let machine = host.to_ascii_lowercase();
     let matching_reason = reason.to_ascii_lowercase();
-    // Windows can omit the DNS root dot when reporting a remote endpoint.
-    let machine = super::live::remote_host_key(machine).to_ascii_lowercase();
-    let refusal_code = cmtraceopen_parser::diagnosis::remote_refusal_code_range(&reason);
+    let refusal_code = remote_refusal_code_range(&reason);
     let mut redacted = String::new();
     let mut copied_until = 0;
     for (start, matched) in matching_reason.match_indices(machine.as_str()) {

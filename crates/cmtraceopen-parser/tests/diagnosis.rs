@@ -83,3 +83,36 @@ fn machine_redaction_scrubs_raw_lookalikes_but_preserves_generated_tokens() {
     }
     assert_eq!(redacted_display_projection(once.clone()), once);
 }
+
+#[test]
+fn tailwatch_ids_survive_omitted_numeric_machine_redaction() {
+    use cmtraceopen_parser::diagnosis::{
+        finding_for_coverage, redacted_display_projection_with, CoverageState,
+    };
+
+    let prefix = "[tailwatch:0123456789abcdef]/";
+    let source = "1/Application";
+    let mut evidence = EvidenceRef::from_event(source, "Test.Provider", 100, 3);
+    let EvidenceRef::Event(event) = &mut evidence else {
+        panic!("expected event evidence");
+    };
+    event.machine = Some("1".into());
+    let mut finding = finding_for_coverage(source, CoverageState::Skipped, "could not read".into());
+    finding.finding_id.insert_str(0, prefix);
+    finding.coverage_gaps[0].id.insert_str(0, prefix);
+    let summary = DiagnosisSummary {
+        evidence: vec![evidence],
+        coverage_gaps: finding.coverage_gaps.clone(),
+        findings: vec![finding],
+        ..Default::default()
+    };
+
+    let published = redacted_display_projection_with(summary, |rows| rows.evidence.clear());
+    assert!(published.evidence.is_empty());
+    let finding = &published.findings[0];
+    assert_eq!(published.coverage_gaps[0].id, finding.coverage_gaps[0].id);
+    for id in [&published.coverage_gaps[0].id, &finding.finding_id] {
+        assert!(id.starts_with(prefix), "{id}");
+        assert!(!id.contains(source), "{id}");
+    }
+}

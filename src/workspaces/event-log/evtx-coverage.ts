@@ -324,6 +324,12 @@ function legacyCoverageGap(value: string, fallbackSource: string): EvtxCoverageG
   };
 }
 
+export function retainDiagnosisCoverageGaps(gaps: EvtxCoverageGap[], limit: number): EvtxCoverageGap[] {
+  if (gaps.length <= limit) return gaps;
+  const priority = (gap: EvtxCoverageGap) => isTailOmissionSummary(gap) || gap.kind === "accessDenied";
+  return [...gaps.filter(priority), ...gaps.filter((gap) => !priority(gap))].slice(0, limit);
+}
+
 /**
  * Builds the bounded coverage contract sent to operational diagnosis.
  *
@@ -360,11 +366,10 @@ export function mergeDiagnosisCoverageGaps(
   );
   if (merged.length <= MAX_DIAGNOSIS_COVERAGE_GAPS) return merged;
 
-  const priority = (gap: EvtxCoverageGap) => isTailOmissionSummary(gap) || gap.kind === "accessDenied";
-  const ordered = [...merged.filter(priority), ...merged.filter((gap) => !priority(gap))];
-  const omitted = merged.length - (MAX_DIAGNOSIS_COVERAGE_GAPS - 1);
+  const retained = retainDiagnosisCoverageGaps(merged, MAX_DIAGNOSIS_COVERAGE_GAPS - 1);
+  const omitted = merged.length - retained.length;
   return [
-    ...ordered.slice(0, MAX_DIAGNOSIS_COVERAGE_GAPS - 1),
+    ...retained,
     {
       source: "frontend-diagnosis",
       kind: "limitReached",

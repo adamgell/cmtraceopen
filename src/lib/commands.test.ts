@@ -1776,6 +1776,37 @@ describe("event-log analysis diagnosis IPC boundary", () => {
     expect(coverageGaps[0]?.reason.replace(/…\[truncated:[0-9a-f]{16}\]$/u, "")).toBe(prefix);
   });
 
+  it.each(["delivery", "diagnosis", "overflow"])("keeps the Live Tail refusal and total when compacting a full %s", async (order) => {
+    const { mergeTailCoverageDelivery, mergeDiagnosisCoverageGaps } = await import("../workspaces/event-log/evtx-coverage");
+    const source = "Application";
+    const providers: EvtxCoverageGap[] = Array.from({ length: order === "overflow" ? 255 : 254 }, (_, i) => ({
+      source, kind: "provider", eventRecordId: i + 1,
+      reason: i === 0 ? "x".repeat(4097) : "No provider message",
+    }));
+    const refusal: EvtxCoverageGap = {
+      source, kind: "accessDenied", unreadChannel: source, reason: "Polling read was refused",
+    };
+    const total: EvtxCoverageGap = {
+      source, kind: "tailDiagnosticsCoalesced", coalescedCount: "2",
+      reason: "2 additional live tail diagnostics were coalesced",
+    };
+    const delivery = mergeTailCoverageDelivery([], [...providers, refusal, total]);
+    const merged = order === "delivery" ? delivery : mergeDiagnosisCoverageGaps([], [], [], delivery);
+    expect(merged).toHaveLength(256);
+    vi.mocked(invoke).mockResolvedValueOnce(makeValidDiagnosisSummary());
+    await diagnoseEventLogAnalysisSession("analysis-session", merged);
+    const { coverageGaps } = vi.mocked(invoke).mock.calls[0][1] as { coverageGaps: EvtxCoverageGap[] };
+    expect(coverageGaps).toHaveLength(256);
+    expect(coverageGaps[255]).toMatchObject({
+      source: "diagnosis-input-projection", kind: "limit",
+      reason: expect.stringMatching(order === "overflow"
+        ? /compacted 1 oversized text field .*omitted 2 additional gaps/
+        : /compacted 1 oversized text field .*omitted 1 original coverage gap/),
+    });
+    expect(coverageGaps.filter((gap) => gap.kind === "accessDenied" || gap.kind === "tailDiagnosticsCoalesced"))
+      .toEqual(expect.arrayContaining([refusal, total]));
+  });
+
   it("bounds oversized coverage fields and reports exact projection accounting", async () => {
     const oversized = "🙂".repeat(100_000);
     const coverageGaps: EvtxCoverageGap[] = Array.from(

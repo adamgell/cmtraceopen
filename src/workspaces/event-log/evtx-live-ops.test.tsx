@@ -3191,6 +3191,26 @@ describe("event-log live operations", () => {
     }
   });
 
+  it("keeps a local receipt missing when a foreign refusal arrives during Stop", async () => {
+    const channel = "Application";
+    useEvtxStore.setState({ remoteMachine: null, loadedChannels: new Set([channel]) });
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = requiredTailId();
+    const reply = deferred<EvtxTailStatus>();
+    invoke.mockImplementationOnce(() => reply.promise);
+    const stopping = useEvtxStore.getState().stopLiveTail();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { requestId, channel }));
+    requiredListener("evtx-tail-batch")({ payload: {
+      requestId, channel, mode: "subscription", sequence: 0, records: [],
+      coverageGaps: [{
+        source: "LAB-B/Application", kind: "accessDenied", unreadChannel: channel, reason: "Read refused",
+      }],
+    } });
+    reply.resolve({ requestId, channel, mode: "subscription", active: false, nextSequence: 1, coverageGaps: [] });
+    await stopping;
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual([missingReceipt(requestId, 0)]);
+  });
+
   it.each([
     { scenario: "an unrelated query", secondChannel: "Setup" },
     { scenario: "a successful reread", secondChannel: "Application" },
@@ -3297,7 +3317,10 @@ describe("event-log live operations", () => {
         stopReply.resolve({
           requestId, channel: "Application", mode: "subscription", active: false,
           nextSequence: 4,
-          coverageGaps: [nativeLoss, tailOmission(owner.source, 4), refusal, foreignRefusal, fallback],
+          coverageGaps: [
+            nativeLoss, tailOmission(owner.source, 4), refusal, foreignRefusal,
+            { ...refusal, source: "LAB-A/Setup" }, fallback,
+          ],
         });
         await stopReply.promise;
       });
@@ -3568,13 +3591,47 @@ describe("event-log live operations", () => {
     expect(banner.queryByText(totals[255])).not.toBeInTheDocument();
   });
 
-  it.each(["late", "mixed", "superseded"])("preserves a local polling sibling refusal on %s delivery", async (order) => {
+  it("keeps a retired local receipt open after a foreign refusal claims the local channel", async () => {
     const channel = "Application";
     useEvtxStore.setState({ remoteMachine: null, loadedChannels: new Set([channel]) });
     await useEvtxStore.getState().startLiveTail();
     const requestId = requiredTailId();
+    await useEvtxStore.getState().stopLiveTail();
+    const missing = missingReceipt(requestId, 0);
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual([missing]);
+
+    const emit = requiredListener("evtx-tail-batch");
+    const batch = { requestId, channel, mode: "subscription", sequence: 0, records: [] };
+    emit({ payload: { ...batch, coverageGaps: [{
+      source: "LAB-B/Application", kind: "accessDenied", unreadChannel: channel, reason: "Read refused",
+    }] } });
+    expect.soft(useEvtxStore.getState().tailCoverageGaps).toEqual([missing]);
+    emit({ payload: { ...batch, coverageGaps: [{
+      source: "LAB-B/Application", kind: "accessDenied", reason: "Read refused",
+    }] } });
+    expect.soft(useEvtxStore.getState().tailCoverageGaps).toEqual([missing]);
+    const local = tailOmission(channel, 4);
+    emit({ payload: { ...batch, coverageGaps: [local] } });
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual([local]);
+  });
+
+  it.each(["late", "mixed", "superseded", "explicit path", "enumerated path"])("preserves a local polling sibling refusal on %s delivery", async (order) => {
+    const channel = "Application";
+    const path = "Microsoft-Windows-GroupPolicy/Operational";
+    useEvtxStore.setState({ remoteMachine: null, loadedChannels: new Set([channel]) });
+    if (order === "enumerated path") {
+      useEvtxStore.setState((state) => ({
+        channels: [...state.channels, { name: path, eventCount: 0, sourceType: "live" as const }],
+      }));
+    }
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = requiredTailId();
     const watch = { requestId, channel, mode: "polling" };
-    const refusal: EvtxCoverageGap = { source: "Security", kind: "accessDenied", reason: "Read refused" };
+    const refusal: EvtxCoverageGap = {
+      source: order === "explicit path" || order === "enumerated path" ? path : "Security",
+      ...(order === "explicit path" ? { unreadChannel: path } : {}),
+      kind: "accessDenied", reason: "Read refused",
+    };
     const emit = requiredListener("evtx-tail-batch");
     const failedPath: EvtxCoverageGap = {
       source: "Setup", kind: "record",
