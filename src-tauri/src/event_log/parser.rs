@@ -1711,7 +1711,7 @@ where
                     );
                     parse_errors = parse_errors.saturating_add(1);
                     error_messages.push(format_coverage_gap(&gap));
-                    coverage_gaps.push(gap);
+                    coverage_gaps.push(*gap);
                 }
             }
         } else {
@@ -1735,7 +1735,7 @@ where
                     );
                     parse_errors = parse_errors.saturating_add(1);
                     error_messages.push(format_coverage_gap(&gap));
-                    coverage_gaps.push(gap);
+                    coverage_gaps.push(*gap);
                 }
             }
         }
@@ -2227,7 +2227,7 @@ fn parse_single_file(
     path: &Path,
     maps: &RwLock<MapRegistry>,
     providers: &RwLock<ProviderStore>,
-) -> Result<ParsedFile, EvtxCoverageGap> {
+) -> Result<ParsedFile, Box<EvtxCoverageGap>> {
     let source_path = path.to_string_lossy().into_owned();
     let file = fs::File::open(path).map_err(|error| {
         EvtxCoverageGap::new(
@@ -2251,7 +2251,7 @@ pub(crate) fn parse_evtx_buffer(
     source_label: &str,
     maps: &RwLock<MapRegistry>,
     providers: &RwLock<ProviderStore>,
-) -> Result<ParsedFile, EvtxCoverageGap> {
+) -> Result<ParsedFile, Box<EvtxCoverageGap>> {
     parse_evtx_reader(
         std::io::Cursor::new(bytes),
         source_label,
@@ -2269,7 +2269,7 @@ fn parse_evtx_reader<R: Read + Seek>(
     parser_error_context: &str,
     maps: &RwLock<MapRegistry>,
     providers: &RwLock<ProviderStore>,
-) -> Result<ParsedFile, EvtxCoverageGap> {
+) -> Result<ParsedFile, Box<EvtxCoverageGap>> {
     let (reader, coverage) = ObservedEvtxReader::new(reader);
     let parser = EvtxParser::from_read_seek(reader).map_err(|error| {
         EvtxCoverageGap::new(
@@ -2293,7 +2293,7 @@ fn parse_evtx_parser<T>(
     source_label: &str,
     maps: &RwLock<MapRegistry>,
     providers: &RwLock<ProviderStore>,
-) -> Result<ParsedFile, EvtxCoverageGap>
+) -> Result<ParsedFile, Box<EvtxCoverageGap>>
 where
     T: std::io::Read + std::io::Seek,
 {
