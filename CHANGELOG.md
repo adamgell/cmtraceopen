@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Insertion-string columns (#664)**: Show native insertion values as optional String 1–10 columns. Empty insertion positions and shorter records remain blank; records without positional data show “Unavailable”. Arranged columns remain available to hide and re-enable after loading narrower records or restoring a column configuration.
+
 ### Fixed
 
 - **Bounded session reads and narrower frontend file grants (#681)**: Session restore reads UTF-8 `.cmtrace` files through an asynchronous backend command with a 16 MiB precheck, opened-file validation, and a limit during reading. Final symbolic links, multiply linked files, and Windows reparse points are refused; parent directory aliases remain supported. Windows cloud-placeholder/reparse files require an ordinary non-reparse copy. JSON and session-shape validation stay in the frontend. The current Open Session menu still uses a picker; stored recent-session paths have no UI consumer yet. Broad frontend read/write command grants are replaced by text-file grants, preserving the dialog-provided path scope.

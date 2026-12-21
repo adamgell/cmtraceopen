@@ -64,21 +64,46 @@ test("string columns survive narrower records, hiding and layout restoration", a
   });
   await loadRecords(page, [wideRecord, shortRecord]);
 
-  const chooser = page.getByTitle("Choose which columns the list shows.");
+  const chooser = page.getByRole("button", { name: /^Columns \(\d+\)$/ });
+  const visibleColumns = page.getByRole("combobox", { name: "Visible columns", exact: true });
+  const stringOption = (position: number) =>
+    page.getByRole("menuitemcheckbox", { name: `String ${position}`, exact: true });
   const cells = page.getByRole("gridcell", { name: /^String 3:/ });
+
+  async function openColumns() {
+    await chooser.click();
+    await visibleColumns.click();
+    await expect(visibleColumns).toHaveAttribute("aria-expanded", "true");
+  }
+
+  async function closeColumns() {
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("combobox", { name: "Visible columns", exact: true, expanded: true })).toHaveCount(0);
+    if (await visibleColumns.isVisible()) await page.keyboard.press("Escape");
+    await expect(visibleColumns).toBeHidden();
+  }
+
+  async function toggleString(position: number) {
+    await openColumns();
+    await stringOption(position).click();
+    await closeColumns();
+  }
+
+  async function resetColumns() {
+    await chooser.click();
+    await page.getByRole("button", { name: "Reset columns", exact: true }).click();
+    await page.keyboard.press("Escape");
+    await expect(visibleColumns).toBeHidden();
+  }
+
   await expect(cells).toHaveCount(0);
-  await chooser.click();
-  await page.getByRole("menuitemcheckbox", { name: "String 3", exact: true }).click();
-  await page.keyboard.press("Escape");
+  await toggleString(3);
   await expect(page.getByRole("gridcell", { name: "String 3: gamma", exact: true })).toHaveText("gamma");
   await expect(page.getByRole("gridcell", { name: "String 3: Empty", exact: true })).toHaveText("");
-  await chooser.click();
-  await page.getByRole("menuitemcheckbox", { name: "String 2", exact: true }).click();
-  await page.keyboard.press("Escape");
+  await toggleString(2);
   await expect(page.getByRole("gridcell", { name: "String 2: Empty", exact: true })).toHaveCount(2);
-  await chooser.click();
-  await page.getByRole("menuitemcheckbox", { name: "String 2", exact: true }).click();
-  await page.keyboard.press("Escape");
+  await toggleString(2);
+  await expect(page.getByRole("gridcell", { name: /^String 2:/ })).toHaveCount(0);
   await testInfo.attach("string-column-and-short-record", { body: await page.screenshot(), contentType: "image/png" });
 
   // Exercise the actual visible-column quick filter against the enabled string.
@@ -92,14 +117,14 @@ test("string columns survive narrower records, hiding and layout restoration", a
   await loadRecords(page, [shortRecord]);
   await expect(cells).toHaveCount(1);
   await expect(cells).toHaveText("");
-  await chooser.click();
-  const stringOption = page.getByRole("menuitemcheckbox", { name: "String 3", exact: true });
-  await expect(stringOption).toHaveAttribute("aria-checked", "true");
-  await stringOption.click();
+  await openColumns();
+  const third = stringOption(3);
+  await expect(third).toHaveAttribute("aria-checked", "true");
+  await third.click();
   await expect(cells).toHaveCount(0);
-  await expect(stringOption).toBeVisible();
-  await expect(stringOption).toHaveAttribute("aria-checked", "false");
-  await page.keyboard.press("Escape");
+  await expect(third).toBeVisible();
+  await expect(third).toHaveAttribute("aria-checked", "false");
+  await closeColumns();
 
   // Round-trip the supported configuration boundary. There is no claim here
   // that event-log column layouts persist automatically across app launches.
@@ -107,16 +132,20 @@ test("string columns survive narrower records, hiding and layout restoration", a
     const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
     return JSON.stringify(useEvtxStore.getState().columnConfig);
   });
-  await page.getByRole("button", { name: "Reset columns", exact: true }).click();
+  await resetColumns();
+  await openColumns();
+  await expect(stringOption(1)).toBeVisible();
+  await expect(third).toHaveCount(0);
+  await closeColumns();
   await page.evaluate(async (serialized) => {
     const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
     const { sanitizeColumnConfig } = await import("/src/workspaces/event-log/evtx-columns.ts");
     useEvtxStore.setState({ columnConfig: sanitizeColumnConfig(JSON.parse(serialized)) });
   }, savedLayout);
-  await chooser.click();
-  await expect(stringOption).toBeVisible();
-  await stringOption.click();
-  await page.keyboard.press("Escape");
+  await openColumns();
+  await expect(third).toHaveAttribute("aria-checked", "false");
+  await third.click();
+  await closeColumns();
   await expect(cells).toHaveCount(1);
   await expect(cells).toHaveText("");
   await loadRecords(page, [{ ...shortRecord, insertionStrings: undefined }]);
@@ -127,6 +156,6 @@ test("string columns survive narrower records, hiding and layout restoration", a
   await page.getByRole("textbox", { name: "Quick filter query", exact: true }).fill("");
   await loadRecords(page, [wideRecord, shortRecord]);
   await expect(page.getByRole("gridcell", { name: "String 3: gamma", exact: true })).toHaveText("gamma");
-  await page.getByRole("button", { name: "Reset columns", exact: true }).click();
+  await resetColumns();
   await expect(cells).toHaveCount(0);
 });
