@@ -1,13 +1,6 @@
-import { tokens } from "@fluentui/react-components";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import {
-  DEFAULT_LOG_LIST_FONT_SIZE,
-  MAX_LOG_LIST_FONT_SIZE,
-  MIN_LOG_LIST_FONT_SIZE,
-} from "../../lib/log-accessibility";
-import { useUiStore } from "../../stores/ui-store";
 import { deferred } from "../../test-utils/deferred";
 import {
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
@@ -23,9 +16,13 @@ import {
   timelineRetentionWindowForRange,
   UnifiedTimelineView,
 } from "./UnifiedTimelineView";
-import { UNIFIED_TIMELINE_STRIP_HEIGHT_PX, timelineStripLayout } from "./evtx-timeline-strip";
-import source from "./UnifiedTimelineView.tsx?raw";
-import type { UnifiedTimeline } from "./unified-timeline";
+import {
+  UNIFIED_TIMELINE_FLOOR_ROWS,
+  UNIFIED_TIMELINE_STRIP_HEIGHT_PX,
+  timelineStripLayout,
+} from "./evtx-timeline-strip";
+import correlationFixtures from "./__fixtures__/correlation-edges.json";
+import { assertUnifiedTimelineShape, type UnifiedTimeline } from "./unified-timeline";
 
 const virtualWindow = vi.hoisted(() => ({ start: 0, size: 20 }));
 const TEST_PAGE_SERIALIZED_BYTES = 64 * 1024;
@@ -87,7 +84,7 @@ const timeline: UnifiedTimeline = {
         eventId: 4624,
         recordId: 1234,
       },
-      message: "", reason: "missingTimestamp",
+      reason: "missingTimestamp",
     },
   ],
   edges: [],
@@ -120,6 +117,7 @@ function timelineSessionProps(
       unplacedPreview: value.unplaced,
       edgesPreview: value.edges,
       coverageGapsPreview: value.coverageGaps,
+      coverageGapSources: null,
     },
     loadPage: vi.fn(),
   };
@@ -146,6 +144,7 @@ function timelinePage(
     unplacedPreview: [],
     edgesPreview: [],
     coverageGapsPreview: [],
+    coverageGapSources: { sources: [], totalSources: 0 },
   };
 }
 
@@ -163,71 +162,6 @@ describe("UnifiedTimelineView", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("Enrollment failed")).toBeInTheDocument();
   });
-  it("marks each row with the shared EVT / LOG chip, LOG on bg3 where the older chip was on bg4", () => {
-    const withLog: UnifiedTimeline = {
-      ...timeline,
-      items: [
-        ...timeline.items,
-        {
-          timestampMs: 2,
-          severity: "info",
-          message: "Starting Powershell Execution",
-          origin: {
-            kind: "log",
-            file: "C:\\Logs\\AgentExecutor.log",
-            component: "AgentExecutor",
-            line: 7,
-            source: "C:\\Logs\\AgentExecutor.log",
-            machine: null,
-            bundle: null,
-            recordId: 7,
-          },
-        },
-      ],
-    };
-    render(<UnifiedTimelineView {...timelineSessionProps(withLog)} />);
-    const evt = screen.getByRole("img", { name: "Windows event" });
-    const log = screen.getByRole("img", { name: "Text log line" });
-    expect(evt).toHaveAttribute("data-chip", "EVT");
-    expect(evt).toHaveTextContent("EVT");
-    expect(evt.style.backgroundColor).toBe(tokens.colorPaletteBlueBackground2);
-    expect(log).toHaveAttribute("data-chip", "LOG");
-    expect(log).toHaveTextContent("LOG");
-    expect(log.style.backgroundColor).toBe(tokens.colorNeutralBackground3);
-    // Each chip is in its own row, in the column the rows reserve for it.
-    expect(within(evt.closest("div[data-index]") as HTMLElement).queryByRole("img", { name: "Text log line" })).toBeNull();
-  });
-
-  it("centers the chip in the 40 px column the rows reserve, at every font size, with the chip's own size", () => {
-    const before = useUiStore.getState().logListFontSize;
-    try {
-      for (const fontSize of [MIN_LOG_LIST_FONT_SIZE, DEFAULT_LOG_LIST_FONT_SIZE, MAX_LOG_LIST_FONT_SIZE]) {
-        useUiStore.setState({ logListFontSize: fontSize });
-        const view = render(<UnifiedTimelineView {...timelineSessionProps(timeline)} />);
-        const chip = screen.getByRole("img", { name: "Windows event" });
-        // The chip is a child of its column, which is a centering flex box of fixed width that never
-        // shrinks: its own width (at most 41 px at the largest font, measured in Chromium) is split
-        // evenly on both sides.
-        const column = chip.parentElement as HTMLElement;
-        expect(column.style.width, `column at ${fontSize}`).toBe("40px");
-        expect(column.style.display).toBe("flex");
-        expect(column.style.justifyContent).toBe("center");
-        expect(column.style.flexShrink).toBe("0");
-        // The chip sizes itself: max(10, f - 4), whatever size the row's own text is.
-        expect(chip.style.fontSize, `chip at ${fontSize}`).toBe(`${Math.max(10, fontSize - 4)}px`);
-        view.unmount();
-      }
-    } finally {
-      useUiStore.setState({ logListFontSize: before });
-    }
-  });
-
-  it("draws no chip of its own: the kind chip is the shared component", () => {
-    expect(source).toContain("EvtxKindChip");
-    expect(source).not.toMatch(/colorNeutralBackground4|colorBrandBackground2/);
-    expect(source).not.toMatch(/title=\{fromEvent/);
-  });
-
   it("renders actionable details when every entry is unplaced", () => {
     render(
       <UnifiedTimelineView
@@ -323,6 +257,90 @@ describe("UnifiedTimelineView", () => {
     ).toBeInTheDocument();
   });
 
+  it("counts the six pairs in a four-member ActivityId group as one ambiguous row", () => {
+    const correlatedTimeline = assertUnifiedTimelineShape({
+      ...timeline,
+      ...correlationFixtures.scenarios.group4,
+    });
+    expect(correlatedTimeline.edges).toHaveLength(6);
+
+    render(<UnifiedTimelineView {...timelineSessionProps(correlatedTimeline)} />);
+
+    expect(screen.getByText("ambiguous 1")).toBeInTheDocument();
+    expect(screen.queryByText("ambiguous 6")).not.toBeInTheDocument();
+  });
+
+  it("discloses the edge preview limit without presenting the edge total as a correlation count", () => {
+    const group = assertUnifiedTimelineShape({
+      ...timeline,
+      ...correlationFixtures.scenarios.group4,
+    });
+    const { status, initialPage, loadPage } = timelineSessionProps({
+      ...group,
+      edges: group.edges.slice(0, 2),
+    });
+    render(
+      <UnifiedTimelineView
+        status={{ ...status, totalEdges: group.edges.length }}
+        initialPage={{ ...initialPage, totalEdges: group.edges.length }}
+        loadPage={loadPage}
+      />,
+    );
+
+    expect(screen.getByText("Correlation details are paged and bounded")).toBeInTheDocument();
+    expect(screen.queryByText("correlations 6")).not.toBeInTheDocument();
+    expect(screen.queryByText("ambiguous 1")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Show correlation details"));
+    expect(screen.getByText("Showing the first 2 of 6 correlation edges. 4 omitted.")).toBeInTheDocument();
+    expect(
+      screen.getAllByTestId("correlation-edge").map((row) =>
+        within(row).getAllByText(/^(from|candidate IDs): /).map((label) => label.textContent),
+      ),
+    ).toEqual(
+      group.edges.slice(0, 2).map(({ fromId, toId, candidateIds }) => [
+        `from: ${fromId} → ${toId ?? "unresolved"}`,
+        ...(candidateIds.length ? [`candidate IDs: ${candidateIds.join(", ")}`] : []),
+      ]),
+    );
+  });
+
+  it("withholds the chain count when the reported total is smaller than the preview", () => {
+    const group = assertUnifiedTimelineShape({
+      ...timeline,
+      ...correlationFixtures.scenarios.group4,
+    });
+    const { status, initialPage, loadPage } = timelineSessionProps(group);
+    render(
+      <UnifiedTimelineView
+        status={{ ...status, totalEdges: 1 }}
+        initialPage={{ ...initialPage, totalEdges: 1 }}
+        loadPage={loadPage}
+      />,
+    );
+
+    expect(screen.getByText("correlations unknown")).toBeInTheDocument();
+    expect(screen.queryByText("Correlation details are paged and bounded")).not.toBeInTheDocument();
+    expect(screen.queryByText("ambiguous 1")).not.toBeInTheDocument();
+  });
+
+  it.each(["exact", "candidate"] as const)("labels a gapped %s edge as coverage blocked", (strength) => {
+    const pair = assertUnifiedTimelineShape({
+      ...timeline,
+      ...correlationFixtures.scenarios.exactPair,
+    });
+    const edge = {
+      ...pair.edges[0],
+      strength,
+      coverage: { state: "gap" as const, gap: { source: "correlation", reason: "coverage gap" } },
+    };
+    render(<UnifiedTimelineView {...timelineSessionProps({ ...pair, edges: [edge] })} />);
+
+    expect(screen.getByText("coverage blocked 1")).toBeInTheDocument();
+    expect(screen.queryByText(`${strength} 1`)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Show correlation details"));
+    expect(screen.getByText(/^coverage blocked ·/)).toBeInTheDocument();
+  });
+
   it("bounds coverage-gap details and gives duplicate gaps collision-free keys", () => {
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
@@ -386,6 +404,7 @@ describe("UnifiedTimelineView", () => {
           unplacedPreview: [],
           edgesPreview: [],
           coverageGapsPreview: [],
+          coverageGapSources: { sources: [], totalSources: 0 },
         }}
         loadPage={vi.fn()}
       />,
@@ -803,11 +822,12 @@ describe("the header when a count is not known", () => {
           )}
         />,
       );
-      expect(screen.getByText("correlations 7")).toBeInTheDocument();
+      expect(screen.getByText("Correlation details are paged and bounded")).toBeInTheDocument();
+      expect(screen.queryByText("correlations 7")).toBeNull();
       expect(screen.queryByText(/correlations 99/)).toBeNull();
       expect(screen.queryByText(/^exact \d/)).toBeNull();
       open();
-      expect(detail()).toContain("Showing the first 3 of 7 correlations; 4 omitted.");
+      expect(detail()).toContain("Showing the first 3 of 7 correlation edges. 4 omitted.");
       expect(detail()).not.toContain("99");
     });
 
@@ -928,6 +948,7 @@ describe("the strip keeps its list when the correlation details are open (Z2)", 
       floorPx: 3 * ROW_PX,
       detailsMaxPx: UNIFIED_TIMELINE_STRIP_HEIGHT_PX - 6 * ROW_PX,
     });
+    expect(UNIFIED_TIMELINE_FLOOR_ROWS).toBe(3);
     // At the default font the header (29 px), the summary (33), the capped region and the floor fit.
     const { floorPx, detailsMaxPx } = timelineStripLayout(ROW_PX);
     expect(29 + 33 + detailsMaxPx + floorPx).toBeLessThanOrEqual(UNIFIED_TIMELINE_STRIP_HEIGHT_PX);

@@ -36,8 +36,6 @@ import { LOG_MONOSPACE_FONT_FAMILY, getLogListMetrics } from "../../lib/log-acce
 import { useUiStore } from "../../stores/ui-store";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 import { useRailTextColors } from "./evtx-rail-text";
-import { EvtxArchiveRecordAction, type ArchiveRecordNavigation } from "./EvtxArchiveRecordAction";
-import { archiveLogOrigin } from "./evtx-correlation-origin-index";
 import { edgeInputNotice } from "./evtx-correlation-copy";
 import { openCorrelationView, openUnplacedList } from "./evtx-correlation-store";
 import { describeUnplaced, unplacedCardLine } from "./evtx-unplaced";
@@ -99,9 +97,6 @@ const CLASS_LABELS: Record<DiagnosisFindingClass, string> = {
 };
 
 interface EventDiagnosisPanelProps {
-  archiveNavigation?: ArchiveRecordNavigation & {
-    inputRecordsById: ReadonlyMap<number, EvtxRecord> | undefined;
-  };
   summary: DiagnosisSummary | null;
   /**
    * The records the summary was built from (the visible set). Feeds the level mix and the top
@@ -115,25 +110,20 @@ interface EventDiagnosisPanelProps {
   /**
    * How many visible events the shown summary was built from. While a rebuild is pending this is
    * the previous build's count, so the scope line never pairs a new count with old numbers.
-   * Defaults to `records.length`.
+   * A null event count means the source did not establish an event count.
    */
   scopeCount?: number | null;
-  /** How many text log lines the diagnosis received without a time range. */
-  textLogCount?: number;
-  /**
-   * How many events were loaded when the shown summary was built. The scope line says text logs are
-   * not scoped only when the visible events are fewer than these: with no narrowing there is
-   * nothing the text logs were left out of. Absent, the line is not shown.
-   */
+  /** Visible archived text rows in the same diagnosis build. */
+  scopeTextCount?: number;
+  /** Separately opened log entries included in the same diagnosis build. */
+  scopeLogCount?: number;
+  /** Loaded event count for comparison when only event criteria narrowed the diagnosis. */
   loadedCount?: number;
-  /**
-   * Narrows the view to the loaded events a finding's event evidence names. Called with the finding
-   * and what was resolved; absent, a finding card has no "Filter to" link.
-   */
+  /** Narrow the view to the loaded events named by a finding. */
   onFilterToFinding?: (finding: DiagnosisFinding, scope: FindingScope) => void;
-  /** Narrows the view to one event ID. Absent, the Top event IDs rows are information only. */
+  /** Narrow the view to one event ID. */
   onFilterToEventId?: (eventId: number) => void;
-  /** The one event ID the quick filter shows now, for the pressed state of its row. */
+  /** The single event ID selected by the applied quick filter. */
   activeEventId?: number | null;
 }
 
@@ -217,7 +207,7 @@ function evidenceLabel(evidence: DiagnosisEvidence, includeOrigin = false): stri
   if (value && typeof value === "object") {
     const details = Object.entries(value)
       .filter(
-        ([key, field]) => key !== "archiveRecordId" && (typeof field === "string" || typeof field === "number"),
+        ([, field]) => typeof field === "string" || typeof field === "number",
       )
       .map(([field, fieldValue]) => `${field}=${String(fieldValue)}`)
       .join(", ");
@@ -292,7 +282,6 @@ function FindingCard({
   visuals,
   scope,
   onFilter,
-  archiveNavigation,
 }: {
   finding: DiagnosisFinding;
   includeOrigin: boolean;
@@ -302,7 +291,6 @@ function FindingCard({
   /** What the finding's event evidence resolves to; null when the panel has no way to filter. */
   scope: FindingScope | null;
   onFilter?: (finding: DiagnosisFinding, scope: FindingScope) => void;
-  archiveNavigation?: EventDiagnosisPanelProps["archiveNavigation"];
 }) {
   const [checksExpanded, setChecksExpanded] = useState(false);
   const { cardSecondary } = useRailTextColors();
@@ -311,7 +299,8 @@ function FindingCard({
   const shownEvidence = evidenceExpanded
     ? finding.evidence.slice(0, DETAIL_RENDER_CAP)
     : finding.evidence.slice(0, EVIDENCE_PREVIEW_COUNT);
-  const hiddenEvidence = finding.evidence.length - shownEvidence.length;
+  const omittedEvidence = finding.evidenceOmitted
+    + (evidenceExpanded ? finding.evidence.length - shownEvidence.length : 0);
   const [firstCheck, ...otherChecks] = finding.recommendedChecks;
   return (
     <article
@@ -344,6 +333,7 @@ function FindingCard({
             fontWeight: 700,
             letterSpacing: "0.08em",
             textTransform: "uppercase",
+            whiteSpace: "nowrap",
             color: level.textColor,
           }}
         >
@@ -378,7 +368,7 @@ function FindingCard({
       >
         {finding.summary}
       </div>
-      {shownEvidence.length > 0 && (
+      {(shownEvidence.length > 0 || omittedEvidence > 0) && (
         <div
           style={{
             display: "grid",
@@ -392,29 +382,12 @@ function FindingCard({
             wordBreak: "break-word",
           }}
         >
-          {shownEvidence.map((item, index) => {
-            const archiveId = item.kind === "textLog" ? item.value.archiveRecordId : undefined;
-            const record = archiveId === undefined ? undefined : archiveNavigation?.inputRecordsById?.get(archiveId);
-            const label = evidenceLabel(item, includeOrigin);
-            return (
-              <div key={index}>
-                {label}
-                {archiveId !== undefined && archiveNavigation !== undefined && (
-                  <EvtxArchiveRecordAction
-                    origin={archiveLogOrigin(record)}
-                    label={label}
-                    updating={stale}
-                    fontSize={sizes.small}
-                    navigation={archiveNavigation}
-                    citedRecord={record}
-                  />
-                )}
-              </div>
-            );
-          })}
-          {evidenceExpanded && hiddenEvidence > 0 && (
+          {shownEvidence.map((item, index) => (
+            <div key={index}>{evidenceLabel(item, includeOrigin)}</div>
+          ))}
+          {omittedEvidence > 0 && (
             <div style={{ color: cardSecondary }}>
-              {omittedLabel(hiddenEvidence, "evidence reference")}
+              {omittedLabel(omittedEvidence, "evidence reference")}
             </div>
           )}
           {finding.evidence.length > EVIDENCE_PREVIEW_COUNT && (
@@ -526,14 +499,16 @@ export const OUTCOME_LABELS: Record<DiagnosisOverview["outcome"], string> = {
 function OverviewBlock({
   overview,
   scopeCount,
-  textLogCount,
+  scopeTextCount,
+  scopeLogCount,
   loadedCount,
   updating,
   sizes,
 }: {
   overview: DiagnosisOverview;
   scopeCount: number | null;
-  textLogCount: number;
+  scopeTextCount: number;
+  scopeLogCount: number;
   loadedCount: number | undefined;
   updating: boolean;
   sizes: RailSizes;
@@ -578,16 +553,38 @@ function OverviewBlock({
           <Count value={overview.coverageGapCount} />{" "}
           {overview.coverageGapCount === 1 ? "source coverage gap" : "source coverage gaps"}
         </div>
-        {scopeCount !== null && (
+        {scopeCount !== null || scopeTextCount > 0 || scopeLogCount > 0 ? (
           <div style={{ fontSize: `${sizes.caption}px`, color: railText.secondary }}>
-            Scoped to <Count value={scopeCount} /> visible {scopeCount === 1 ? "event" : "events"}
+            Scoped to{" "}
+            {scopeCount !== null && (
+              <>
+                <Count value={scopeCount} /> visible {scopeCount === 1 ? "event" : "events"}
+              </>
+            )}
+            {scopeCount !== null && scopeTextCount > 0 && ", "}
+            {scopeTextCount > 0 && (
+              <>
+                <Count value={scopeTextCount} /> visible text {scopeTextCount === 1 ? "row" : "rows"}
+              </>
+            )}
+            {(scopeCount !== null || scopeTextCount > 0) && scopeLogCount > 0 && ", "}
+            {scopeLogCount > 0 && (
+              <>
+                <Count value={scopeLogCount} /> open log {scopeLogCount === 1 ? "entry" : "entries"}
+              </>
+            )}
+          </div>
+        ) : overview.coverageGapCount > 0 && (
+          <div style={{ fontSize: `${sizes.caption}px`, color: railText.secondary }}>
+            Event count unknown
           </div>
         )}
         {scopeCount !== null &&
-          textLogCount > 0 &&
+          scopeLogCount > 0 &&
           loadedCount !== undefined &&
           scopeCount < loadedCount && (
-          // Event-only criteria leave text log lines unchanged when there is no time range.
+          // Event-only filters leave independently opened logs intact. A time range clips both,
+          // so the rail omits this comparison for a brushed diagnosis.
           <div style={{ fontSize: `${sizes.caption}px`, color: railText.secondary }}>
             Text logs are not scoped.
           </div>
@@ -1036,11 +1033,11 @@ function Disclosure({
 export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   summary,
   records,
-  archiveNavigation,
   updating = false,
   error = null,
   scopeCount,
-  textLogCount = 0,
+  scopeTextCount,
+  scopeLogCount = 0,
   loadedCount,
   onFilterToFinding,
   onFilterToEventId,
@@ -1051,6 +1048,13 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   const visuals = useEvtxVisualTokens();
   const [coverageOpen, setCoverageOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const gridStyle = {
+    display: "grid",
+    gridTemplateColumns: "minmax(0, 1fr)",
+    overflowWrap: "anywhere",
+    gap: "12px",
+    fontSize: `${sizes.f}px`,
+  } as const;
   const recordSummary = useMemo(
     () => (records && records.length > 0 ? summarizeRecords(records) : null),
     [records],
@@ -1106,7 +1110,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
     return (
       <section
         aria-label="Operational diagnosis status"
-        style={{ display: "grid", gap: "12px", fontSize: `${sizes.f}px` }}
+        style={gridStyle}
       >
         <div
           role="status"
@@ -1136,12 +1140,13 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
     <section
       aria-label="Operational diagnosis"
       aria-busy={updating || undefined}
-      style={{ display: "grid", gap: "12px", fontSize: `${sizes.f}px` }}
+      style={gridStyle}
     >
       <OverviewBlock
         overview={summary.overview}
-        scopeCount={scopeCount !== undefined ? scopeCount : records ? records.length : null}
-        textLogCount={textLogCount}
+        scopeCount={scopeCount !== undefined ? scopeCount : recordSummary?.total || null}
+        scopeTextCount={scopeTextCount ?? (records?.length ?? 0) - (recordSummary?.total ?? 0)}
+        scopeLogCount={scopeLogCount}
         loadedCount={loadedCount}
         updating={updating}
         sizes={sizes}
@@ -1172,7 +1177,6 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
                 evidenceIndex ? scopeForFinding(finding, evidenceIndex, engineBounded) : null
               }
               onFilter={onFilterToFinding}
-              archiveNavigation={archiveNavigation}
             />
           ))}
           <OmittedRows

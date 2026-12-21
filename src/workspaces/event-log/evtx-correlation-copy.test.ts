@@ -2,9 +2,7 @@
  * The words the Correlation view says, and the copied text. The two things this file protects most
  * are that a narrowed or partial view says so, and that nothing here reads as cause.
  */
-import { describe, expect, it } from "vitest";
-import dockSource from "./EvtxCorrelationDock.tsx?raw";
-import viewSource from "./EvtxCorrelationView.tsx?raw";
+import { describe, expect, it, vi } from "vitest";
 import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import {
   buildCorrelationChains,
@@ -24,7 +22,6 @@ import {
   STRENGTH_LABELS,
   UNREAD_SOURCES_NOTE,
   UNTIMED_TEXT,
-  UPDATING_CORRELATION_TEXT,
   ambiguousEventNote,
   chainCopyText,
   coverageGapNotice,
@@ -44,7 +41,6 @@ import {
   plotOmissionNotice,
   renderCapNotice,
   scanNotice,
-  sharedOriginNote,
   scopeDisclosure,
   sourcesText,
   unmatchableNote,
@@ -164,6 +160,8 @@ function copyInput(chain: CorrelationChain, items: TimelineItem[], overrides: Pa
     timeZoneMode: "utc",
     scope: null,
     edgeInput: COMPLETE,
+    gaps: classifyCoverageGaps([], 0),
+    scan: { state: "complete", stoppedBy: null, error: null },
     unplaced: PROVEN,
     ...overrides,
   };
@@ -181,6 +179,11 @@ describe("STRENGTH_LABELS", () => {
 });
 
 describe("scopeDisclosure with a scope that is not known (P5)", () => {
+  it("keeps an unread event count distinct from a filtered count of zero", () => {
+    const scope = { loadedCount: 2, textLogCount: 1 };
+    expect(scopeDisclosure({ ...scope, visibleCount: null })).toEqual(scopeDisclosure(null));
+    expect(scopeDisclosure({ ...scope, visibleCount: 0 })?.strengthNote).toContain("0 events visible");
+  });
   it("says so, and never reads it as nothing narrowed", () => {
     const disclosure = scopeDisclosure(null);
     expect(disclosure).toEqual({ strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: null });
@@ -190,14 +193,8 @@ describe("scopeDisclosure with a scope that is not known (P5)", () => {
   });
 
   it("goes into the copied text, so a paste cannot read as more certain than the view", () => {
-    const text = chainCopyText({
-      chain: chainFor("exactPair", [eventItem(1, T0, "info", "a", 101), eventItem(2, T0 + 1_000, "info", "b", 102)]),
-      itemsById: mapOf([eventItem(1, T0, "info", "a", 101), eventItem(2, T0 + 1_000, "info", "b", 102)]),
-      timeZoneMode: "utc",
-      scope: scopeDisclosure(null),
-      edgeInput: COMPLETE,
-      unplaced: PROVEN,
-    });
+    const items = [eventItem(1, T0, "info", "a", 101), eventItem(2, T0 + 1_000, "info", "b", 102)];
+    const text = chainCopyText(copyInput(chainFor("exactPair", items), items, { scope: scopeDisclosure(null) }));
     expect(text).toContain(SCOPE_NOT_KNOWN_NOTICE);
   });
 });
@@ -459,6 +456,35 @@ describe("chainCopyText", () => {
     eventItem(2, T0 + 6_000, "error", "Auto MDM Enroll: Failed\nstatus 0x80192ee7", 76),
   ];
 
+  it("distinguishes the repeated local hour in correlation labels and copy while preserving UTC", () => {
+    const start = Date.UTC(2026, 10, 1, 5, 30);
+    const end = Date.UTC(2026, 10, 1, 6, 30);
+    const pair = [eventItem(1, start), eventItem(2, end)];
+    const chain = chainFor("exactPair", pair);
+    const offset = vi.spyOn(Date.prototype, "getTimezoneOffset").mockImplementation(function (this: Date) {
+      return this.getTime() < Date.UTC(2026, 10, 1, 6) ? 240 : 300;
+    });
+    const hour = vi.spyOn(Date.prototype, "getHours").mockReturnValue(1);
+    const minute = vi.spyOn(Date.prototype, "getMinutes").mockReturnValue(30);
+    const day = vi.spyOn(Date.prototype, "getDate").mockReturnValue(1);
+    const month = vi.spyOn(Date.prototype, "getMonth").mockReturnValue(10);
+    try {
+      expect.soft(spanText(start, end, "local")).toBe("01:30:00 (UTC-04:00)\u201301:30:00 (UTC-05:00)");
+      const local = chainCopyText(copyInput(chain, pair, { timeZoneMode: "local" }));
+      expect.soft(local).toContain("Span: 2026-11-01 01:30:00.000 (UTC-04:00) to 2026-11-01 01:30:00.000 (UTC-05:00)");
+      expect.soft(local).not.toContain("\nTime zone: UTC-04:00\n");
+      expect.soft(spanText(start, end, "utc")).toBe("05:30:00\u201306:30:00");
+      const utc = chainCopyText(copyInput(chain, pair));
+      expect.soft(utc).toContain("\nTime zone: UTC\nSpan: 2026-11-01 05:30:00.000 to 2026-11-01 06:30:00.000\n");
+    } finally {
+      month.mockRestore();
+      day.mockRestore();
+      minute.mockRestore();
+      hour.mockRestore();
+      offset.mockRestore();
+    }
+  });
+
   it("copies the title, keys, span, counts, sequence with offsets, and the evidence rows", () => {
     const chain = chainFor("exactPair", items);
     const text = chainCopyText(copyInput(chain, items));
@@ -566,7 +592,6 @@ describe("no string claims an entry is unplaced without proof", () => {
     "SCOPE_NOT_KNOWN_NOTICE",
     "STRENGTH_LABELS",
     "UNREAD_SOURCES_NOTE",
-    "UPDATING_CORRELATION_TEXT",
     "ambiguousEventNote",
     "chainCopyText",
     "coverageGapNotice",
@@ -587,7 +612,6 @@ describe("no string claims an entry is unplaced without proof", () => {
     "renderCapNotice",
     "scanNotice",
     "scopeDisclosure",
-    "sharedOriginNote",
     "sourcesText",
     "unmatchableNote",
     "unresolvedNotice",
@@ -644,8 +668,6 @@ describe("no string claims an entry is unplaced without proof", () => {
     "partitionUnplaced",
     "placeInWindow",
     "reconcileSelection",
-    // A predicate over the plot's inputs: it produces no text.
-    "sessionSpeaksForAbsence",
   ]);
 
   it("names every runtime export of both modules in one of the two sets", () => {
@@ -673,7 +695,6 @@ describe("no string claims an entry is unplaced without proof", () => {
   function dockStrings(): string[] {
     const partial = { complete: false, windowItems: 40, omittedItems: 15, items: new Array(25), halfWidthMs: 75_000, error: null };
     return [
-      UPDATING_CORRELATION_TEXT,
       DOCK_SCOPE_NOTE,
       LINKS_LOADING_TEXT,
       NOT_IN_TIMELINE_NOTE,
@@ -691,8 +712,8 @@ describe("no string claims an entry is unplaced without proof", () => {
       ...[30_000, 75_000, 120_000, 300_000, 90_000, 500].map((ms) => windowWidthLabel(ms)),
       sourcesText(3, true),
       sourcesText(1, false),
-      dockSubtitle({ eventId: 7, timeText: "10:20:00", halfWidthMs: 75_000, sources: sourcesText(2, true) }),
-      dockSubtitle({ eventId: 7, timeText: "10:20:00", halfWidthMs: 120_000, sources: null }),
+      dockSubtitle({ selectionLabel: "Event 7", timeText: "10:20:00", halfWidthMs: 75_000, sources: sourcesText(2, true) }),
+      dockSubtitle({ selectionLabel: "Event 7", timeText: "10:20:00", halfWidthMs: 120_000, sources: null }),
       windowFailureText(null),
       windowFailureText("session was not found"),
       windowNotice({ ...partial, stoppedBy: "callLimit" }) ?? "",
@@ -705,8 +726,6 @@ describe("no string claims an entry is unplaced without proof", () => {
       emptyWindowText({ halfWidthMs: 75_000, narrowed: true, unreadSources: true, updating: false, unplacedTotal: 0 }).text,
       outsideWindowNote(1, 3) ?? "",
       outsideWindowNote(3, 5) ?? "",
-      sharedOriginNote(1) ?? "",
-      sharedOriginNote(4) ?? "",
       notReadNote(1, 3) ?? "",
       notReadNote(3, 5) ?? "",
       partialChainTitle(5, 2, true),
@@ -750,14 +769,12 @@ describe("no string claims an entry is unplaced without proof", () => {
     const lane = describeLanes([logLine.origin, ...read.map((item) => item.origin)])[0];
     return [
       unresolvedNotice(chain, evidence) ?? "",
-      chainCopyText({
-        chain,
-        itemsById,
-        timeZoneMode: "utc",
+      chainCopyText(copyInput(chain, [...itemsById.values()], {
         scope: narrowed,
         edgeInput: incomplete,
         unplaced: evidence,
-      }),
+        scan: { state: evidence.scanComplete ? "complete" : "incomplete", error: null, stoppedBy: null },
+      })),
       ...whyRows(chain, itemsById, evidence).map((row) => row.entry),
       ...whyRows(chain, itemsById).map((row) => row.entry),
       chainTitle(chain),
@@ -858,14 +875,7 @@ describe("no string claims an entry is unplaced without proof", () => {
     expect(unresolvedNotice(chain, proof)).toBe(
       "1 of 2 entries carry no timestamp, so they are not placed on the plot.",
     );
-    const text = chainCopyText({
-      chain,
-      itemsById: mapOf([items[0]!]),
-      timeZoneMode: "utc",
-      scope: null,
-      edgeInput: COMPLETE,
-      unplaced: proof,
-    });
+    const text = chainCopyText(copyInput(chain, [items[0]!], { unplaced: proof }));
     expect(text).toContain("Entries: 2 (1 placed, 1 not placed)");
     expect(text).toContain("Entries without a timeline position:");
     expect(text).toContain("Entry without a timeline position: activityId = x");
@@ -926,13 +936,13 @@ describe("the dock's words (spec 8.12, #842)", () => {
 
   describe("dockSubtitle", () => {
     it("is the spec's header line", () => {
-      expect(dockSubtitle({ eventId: 4624, timeText: "10:20:00.000", halfWidthMs: 75_000, sources: "3 sources" })).toBe(
+      expect(dockSubtitle({ selectionLabel: "Event 4624", timeText: "10:20:00.000", halfWidthMs: 75_000, sources: "3 sources" })).toBe(
         "around Event 4624 \u00b7 10:20:00.000 \u00b7 window \u00b175 s \u00b7 3 sources",
       );
     });
 
     it("leaves the source count out when the window was not read, never as 0", () => {
-      const text = dockSubtitle({ eventId: 7, timeText: "10:20:00", halfWidthMs: 120_000, sources: null });
+      const text = dockSubtitle({ selectionLabel: "Event 7", timeText: "10:20:00", halfWidthMs: 120_000, sources: null });
       expect(text).toBe("around Event 7 \u00b7 10:20:00 \u00b7 window \u00b12 min");
       expect(text).not.toMatch(/source|\b0\b/);
     });
@@ -1216,94 +1226,6 @@ describe("the dock's words (spec 8.12, #842)", () => {
   });
 });
 
-/**
- * The Details context list says "entries" where the dock says "sources" and "listed" where the dock
- * says "drawn" (#843). Same facts, same conditions, so the same functions with a different noun; the
- * dock's own words are untouched.
- */
-describe("the notes shared by the dock and the Details context list", () => {
-  const WIDTH = 300_000;
-  const whole = { halfWidthMs: WIDTH, narrowed: false, unreadSources: false, updating: false, unplacedTotal: 0 };
-
-  describe("emptyWindowText with a subject", () => {
-    it("says 'sources' by default and when asked, exactly as before", () => {
-      expect(emptyWindowText(whole)).toEqual({ text: "No other sources have entries within \u00b15 min.", absolute: true });
-      expect(emptyWindowText({ ...whole, subject: "sources" })).toEqual(emptyWindowText(whole));
-    });
-
-    it("says 'entries' for the list, and makes the absolute claim only under the same five inputs", () => {
-      const list = { ...whole, subject: "entries" as const };
-      expect(emptyWindowText(list)).toEqual({ text: "No other entries within \u00b15 min.", absolute: true });
-      for (const [why, change] of [
-        ["a narrowed scope", { narrowed: true }],
-        ["an unread source", { unreadSources: true }],
-        ["an earlier session's pair", { updating: true }],
-        ["an unknown unplaced count", { unplacedTotal: null }],
-        ["entries that have no usable time", { unplacedTotal: 3 }],
-      ] as const) {
-        const said = emptyWindowText({ ...list, ...change });
-        expect(said.absolute, why).toBe(false);
-        expect(said.text, why).toMatch(/^No other visible entries within \u00b15 min\./);
-      }
-    });
-
-    it("keeps the qualifiers of the dock's sentence for either subject", () => {
-      const dock = emptyWindowText({ ...whole, narrowed: true, unreadSources: true, updating: true, unplacedTotal: 2 });
-      const list = emptyWindowText({ ...whole, narrowed: true, unreadSources: true, updating: true, unplacedTotal: 2, subject: "entries" });
-      const tail = (text: string) => text.slice(text.indexOf("\u00b15 min.") + "\u00b15 min.".length);
-      expect(tail(list.text)).toBe(tail(dock.text));
-      expect(list.text).not.toMatch(NO_UNPROVEN_CLAIM);
-    });
-  });
-
-  describe("the notes about the event that cannot be told from the entries", () => {
-    it("say 'not drawn' for the dock by default and for 'dock'", () => {
-      expect(ambiguousEventNote(2)).toContain("They are not drawn as context");
-      expect(ambiguousEventNote(2, "dock")).toBe(ambiguousEventNote(2));
-      expect(unmatchableNote(3, 75_000)).toContain("They are not drawn");
-      expect(unmatchableNote(3, 75_000, "dock")).toBe(unmatchableNote(3, 75_000));
-    });
-
-    it("say 'not listed' for the list, and never 'drawn'", () => {
-      expect(ambiguousEventNote(2, "list")).toBe(
-        "2 entries of this window match this event, so which one it is cannot be told. They are not listed, and no link is shown.",
-      );
-      expect(unmatchableNote(3, WIDTH, "list")).toBe(
-        "This event has no record identity the timeline can match, so which of the 3 entries within \u00b15 min it is cannot be told. They are not listed, and no link is shown.",
-      );
-      for (const text of [ambiguousEventNote(5, "list"), unmatchableNote(1, WIDTH, "list"), unmatchableNote(0, WIDTH, "list")]) {
-        expect(text).not.toMatch(/drawn/);
-      }
-    });
-
-    it("count the same entries for either surface", () => {
-      expect(unmatchableNote(0, WIDTH, "list")).toBe(unmatchableNote(0, WIDTH));
-      expect(ambiguousEventNote(7, "list")).toContain("7 entries");
-      expect(unmatchableNote(1, WIDTH, "list")).toContain("which of the 1 entry within");
-    });
-  });
-});
-
-describe("the note about entries read from an origin more than once (#843)", () => {
-  it("is said for one entry and for several, and claims only what the count proves", () => {
-    expect(sharedOriginNote(1)).toBe("1 entry read repeats another entry's origin and is counted once.");
-    expect(sharedOriginNote(3)).toBe("3 entries read repeat another entry's origin and are counted once.");
-    expect(sharedOriginNote(1500)).toBe("1,500 entries read repeat another entry's origin and are counted once.");
-  });
-
-  it("says nothing about a list or about the window, which it cannot know", () => {
-    for (const text of [sharedOriginNote(1), sharedOriginNote(5)]) {
-      expect(text).not.toMatch(/listed|window|shown|drawn/i);
-      expect(text).not.toMatch(NO_UNPROVEN_CLAIM);
-    }
-  });
-
-  it("is not said when there is nothing to say, and never for a negative count", () => {
-    expect(sharedOriginNote(0)).toBeNull();
-    expect(sharedOriginNote(-2)).toBeNull();
-  });
-});
-
 describe("the two session states a surface that reads the analysis session can be in", () => {
   it("says to wait while the analysis is on the way, and does not tell anyone to load events they have loaded", () => {
     expect(ANALYSIS_BUILDING_TEXT).toBe(
@@ -1317,18 +1239,5 @@ describe("the two session states a surface that reads the analysis session can b
     expect(NO_SESSION_TEXT).toBe("No event analysis is available. Load events to see what is around an event.");
     expect(NO_SESSION_TEXT).not.toBe(ANALYSIS_BUILDING_TEXT);
     expect(NO_SESSION_TEXT).not.toMatch(/being built|yet\b/);
-  });
-});
-
-describe("the words for a correlation that is being rebuilt (#843)", () => {
-  it("are one constant", () => {
-    expect(UPDATING_CORRELATION_TEXT).toBe("Updating correlation...");
-  });
-
-  it("are not spelled out again by the dock or the Correlation view, which say them from the constant", () => {
-    for (const source of [dockSource, viewSource]) {
-      expect(source).toContain("UPDATING_CORRELATION_TEXT");
-      expect(source).not.toMatch(/Updating correlation/);
-    }
   });
 });

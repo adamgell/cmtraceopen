@@ -1,7 +1,7 @@
 /**
  * The right-hand rail of the Event Logs workbench (spec sections 5.2 and 8.13).
  *
- * Tabs: Insights, and Details, which reads "Event {id}" while a record is selected. The Chains tab
+ * The Details tab shows the selected Windows event ID or “Log entry” for archived text. The Chains tab
  * id already exists in the layout store (Phase 10c builds it); `RAIL_TABS` is the one list to add
  * it to, and a persisted `chains` selection shows Insights until then.
  *
@@ -30,20 +30,17 @@ import {
   useEvtxLayoutStore,
   type EvtxRailTabId,
 } from "./evtx-layout-store";
-import { findRecordById, formatCount } from "./evtx-insights-data";
+import { findRecordById, formatCount, recordDetailsLabel } from "./evtx-insights-data";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
-import { DERIVATION_THROTTLE_MS, useThrottledValue } from "./evtx-throttle";
+import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
-import { showArchiveRecord } from "./evtx-select-record";
 
 interface EvtxInsightsRailProps {
   summary: DiagnosisSummary | null;
   /** The visible records the summary was built from. */
   records: readonly EvtxRecord[];
-  /** Original grid rows keyed by the IDs sent in this diagnosis request. */
-  archiveEvidenceRecords?: ReadonlyMap<number, EvtxRecord>;
   /** A diagnosis build is under way; `summary` is null meanwhile. */
   pending?: boolean;
   /** Why the last diagnosis build failed. */
@@ -108,7 +105,6 @@ function Count({ value, size, color }: { value: number; size: number; color: str
 export function EvtxInsightsRail({
   summary,
   records,
-  archiveEvidenceRecords,
   pending = false,
   error = null,
   scope = null,
@@ -118,8 +114,8 @@ export function EvtxInsightsRail({
   const railVisible = useEvtxLayoutStore((s) => s.panels.insights);
   const storeRecords = useEvtxStore((s) => s.records);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
-  const selectedEventId = useMemo(
-    () => findRecordById(storeRecords, selectedRecordId)?.eventId ?? null,
+  const selectedRecord = useMemo(
+    () => findRecordById(storeRecords, selectedRecordId),
     [storeRecords, selectedRecordId],
   );
   const activeEventId = useEvtxStore((s) => soleQuickFilterEventId(s.quickFilter));
@@ -151,39 +147,22 @@ export function EvtxInsightsRail({
   // for that session, not the store's records now: the loaded count is read once, at the publish.
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
-    archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord> | undefined;
-    scopeCount: number | null;
-    textLogCount: number;
-    loadedCount: number | undefined;
+    scope: ScopeDisclosureInput | null;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
     lastBuildRef.current = {
       summary,
-      archiveEvidenceRecords,
-      scopeCount: scope?.visibleCount ?? null,
-      textLogCount: scope?.textLogsTimeScoped ? 0 : (scope?.textLogCount ?? 0),
-      loadedCount: scope?.loadedCount,
+      scope,
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
   const shown = summary || (pending && !error) ? lastBuildRef.current : null;
   const shownSummary = shown?.summary ?? null;
-  const shownArchiveEvidenceRecords = shown?.archiveEvidenceRecords;
 
-  // Record-derived cards are skipped while the rail cannot be seen. Everything derived from the
-  // records (cards, Details order, Same ID series) follows the debounced set (spec section 11).
+  // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
-  const debouncedRecords = useThrottledValue(records, DERIVATION_THROTTLE_MS);
+  const debouncedRecords = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
   const cardRecords = insightsActive ? debouncedRecords : NO_RECORDS;
-  const hasArchiveEvidence = useMemo(() => shownSummary?.findings.some((finding) =>
-    finding.evidence.some((item) => item.kind === "textLog" && item.value.archiveRecordId !== undefined)
-  ) ?? false, [shownSummary]);
-  const archiveNavigation = useMemo(
-    () => insightsActive && hasArchiveEvidence
-      ? { inputRecordsById: shownArchiveEvidenceRecords, records: storeRecords, show: showArchiveRecord }
-      : undefined,
-    [insightsActive, hasArchiveEvidence, storeRecords, shownArchiveEvidenceRecords],
-  );
 
   // A finding from the previous build is not evidence for the records now shown, so the Details
   // callout waits for the new build.
@@ -243,7 +222,7 @@ export function EvtxInsightsRail({
       </>
     ),
     chains: "Chains",
-    details: selectedEventId !== null ? `Event ${selectedEventId}` : "Details",
+    details: selectedRecord ? recordDetailsLabel(selectedRecord) : "Details",
   };
 
   return (
@@ -292,12 +271,12 @@ export function EvtxInsightsRail({
         <EventDiagnosisPanel
           summary={shownSummary}
           records={cardRecords.length > 0 ? cardRecords : undefined}
-          archiveNavigation={archiveNavigation}
           updating={pending}
           error={error}
-          scopeCount={shown?.scopeCount ?? null}
-          textLogCount={shown?.textLogCount ?? 0}
-          loadedCount={shown?.loadedCount}
+          scopeCount={shown?.scope?.visibleCount ?? null}
+          scopeTextCount={shown?.scope?.visibleTextCount ?? 0}
+          scopeLogCount={shown?.scope?.textLogCount ?? 0}
+          loadedCount={shown?.scope?.textLogsTimeScoped ? undefined : shown?.scope?.loadedCount}
           onFilterToFinding={filterToFinding}
           onFilterToEventId={filterToEventId}
           activeEventId={activeEventId}
@@ -310,7 +289,11 @@ export function EvtxInsightsRail({
           aria-labelledby={evtxRailTabId("details")}
           style={{ flex: 1, minHeight: 0, overflow: "hidden" }}
         >
-          <EvtxDetailPane visibleRecords={debouncedRecords} findings={findings} />
+          <EvtxDetailPane
+            visibleRecords={debouncedRecords}
+            navigationRecords={records}
+            findings={findings}
+          />
         </div>
       )}
     </div>

@@ -40,7 +40,6 @@ import {
   NO_SESSION_TEXT,
   READING_WINDOW_TEXT,
   UNTIMED_TEXT,
-  UPDATING_CORRELATION_TEXT,
   dockSubtitle,
   keyKindLabel,
   nearbyReason,
@@ -52,13 +51,15 @@ import {
   buildDockModel,
   dockCenterMs,
   dockMarkerName,
+  dockSelectionLabel,
   resolveMarkerClick,
   type DockCounts,
   type DockModel,
   type DockReady,
   type MarkerSelectability,
 } from "./evtx-correlation-dock-model";
-import { analysisSessionState, useEvtxAnalysisSession, type EvtxAnalysisSession } from "./evtx-analysis-session";
+import { useEvtxAnalysisSession, type EvtxAnalysisSession } from "./evtx-analysis-session";
+import { sessionKeyOf } from "./evtx-correlation-load";
 import { itemsByOriginId } from "./evtx-correlation-origin-index";
 import { openCorrelationView } from "./evtx-correlation-store";
 import type { CorrelationWindowDeps, LoadedCorrelationWindow } from "./evtx-correlation-window";
@@ -121,7 +122,7 @@ export default function EvtxCorrelationDock({
   const unreadSources = useUnreadSources();
 
   const centerMs = dockCenterMs(record);
-  const { window, reading, retry } = useEvtxCorrelationWindow({
+  const { window: read, reading, retry } = useEvtxCorrelationWindow({
     status,
     centerMs,
     halfWidthMs,
@@ -139,6 +140,7 @@ export default function EvtxCorrelationDock({
   const countsGaps = counts?.gaps;
   const countsScope = counts?.scope;
   const countsUnplaced = counts?.unplacedList;
+  const countsUnplacedComplete = counts?.unplacedListComplete;
   const countsUpdating = counts?.updating;
   const dockCounts = useMemo<DockCounts | null>(
     () =>
@@ -148,6 +150,7 @@ export default function EvtxCorrelationDock({
       countsGaps === undefined ||
       countsScope === undefined ||
       countsUnplaced === undefined ||
+      countsUnplacedComplete === undefined ||
       countsUpdating === undefined
         ? null
         : {
@@ -157,10 +160,17 @@ export default function EvtxCorrelationDock({
             gaps: countsGaps,
             scope: countsScope,
             unplacedList: countsUnplaced,
+            unplacedListComplete: countsUnplacedComplete,
             updating: countsUpdating,
           },
-    [countsModel, countsBuiltFor, countsPartners, countsGaps, countsScope, countsUnplaced, countsUpdating],
+    [countsModel, countsBuiltFor, countsPartners, countsGaps, countsScope, countsUnplaced, countsUnplacedComplete, countsUpdating],
   );
+  const refreshingPair = read !== null && read.windowItems !== null &&
+    dockCounts?.updating && dockCounts.builtFor === read.sessionKey &&
+    (status !== null || stage === "pending");
+  const window = read !== null && read.centerMs === centerMs && read.halfWidthMs === halfWidthMs &&
+    (read.sessionKey === sessionKeyOf(status) || refreshingPair) ? read : null;
+
   // Nothing is built while collapsed: no read was made, and the body is not shown.
   const model = useMemo(
     () => (collapsed ? null : buildDockModel({ record, window, counts: dockCounts, unreadSources })),
@@ -217,7 +227,7 @@ export default function EvtxCorrelationDock({
     record === null || centerMs === null
       ? null
       : dockSubtitle({
-          eventId: record.eventId,
+          selectionLabel: ready?.selectionLabel ?? dockSelectionLabel(record),
           timeText: formatClock(centerMs, timeZoneMode, true),
           halfWidthMs: ready?.halfWidthMs ?? halfWidthMs,
           sources: ready?.sources ?? null,
@@ -226,8 +236,7 @@ export default function EvtxCorrelationDock({
   const openDisabled = ready !== null && "disabled" in ready.open ? ready.open.disabled : null;
   const canOpen = ready !== null && "rowId" in ready.open;
   // Waiting for a session that is on the way is busy too: the body says so, and a reader is told.
-  const waitingForSession =
-    model !== null && model.kind === "unread" && analysisSessionState(status, stage) === "building";
+  const waitingForSession = model !== null && model.kind === "unread" && status === null && stage === "pending";
   const busy = !collapsed && (reading || waitingForSession || (ready !== null && ready.updating));
   const primary = railText.primary;
   const secondary = railText.secondary;
@@ -321,7 +330,7 @@ export default function EvtxCorrelationDock({
               disabledFocusable={!canOpen}
               aria-describedby={openDisabled !== null ? reasonId : undefined}
               title={
-                ready !== null && ready.row !== null
+                ready !== null && !ready.updating && ready.row !== null
                   ? `Open this event's chain, ${ready.row.title}, in the Correlation view`
                   : undefined
               }
@@ -409,14 +418,8 @@ function messageFor(
     case "ready":
       // No session is two states: one is on the way (the events are loaded and the analysis is being
       // built or rebuilt), or none is and none is coming. Only the second says there is nothing.
-      switch (analysisSessionState(status, stage)) {
-        case "available":
-          return READING_WINDOW_TEXT;
-        case "building":
-          return ANALYSIS_BUILDING_TEXT;
-        case "none":
-          return NO_SESSION_TEXT;
-      }
+      if (status !== null) return READING_WINDOW_TEXT;
+      return stage === "pending" ? ANALYSIS_BUILDING_TEXT : NO_SESSION_TEXT;
   }
 }
 
@@ -465,7 +468,7 @@ function ReadyBody({
     <>
       {ready.updating && (
         <div data-testid="correlation-dock-updating" style={{ fontSize: `${sizes.lane}px`, color: secondary }}>
-          {UPDATING_CORRELATION_TEXT}
+          Updating correlation...
         </div>
       )}
       <EvtxCorrelationLanes
@@ -473,9 +476,9 @@ function ReadyBody({
         plot={plot}
         timeZoneMode={timeZoneMode}
         sizes={sizes}
-        label={`Lane plot of the entries around Event ${ready.eventId}: ${plot.lanes.length.toLocaleString()} sources shown`}
+        label={`Lane plot of the entries around ${ready.selectionLabel}: ${plot.lanes.length.toLocaleString()} sources shown`}
         markerName={markerName}
-        onActivate={onActivate}
+        onActivate={ready.updating ? undefined : onActivate}
         onEscape={onEscape}
       />
       {plot.nearby.length > 0 && <CorrelationLegend plot={plot} sizes={sizes} />}
