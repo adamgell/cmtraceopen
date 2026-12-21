@@ -450,6 +450,13 @@ export function StatusBar() {
     if (loadStarted) {
       loadStartRef.current = { recordCount: evtxRecords.length, channels: evtxLoadedChannels };
     }
+    if (
+      evtxSourceMode === null ||
+      (evtxRecords.length === 0 && (evtxSourceMode !== "live" || evtxLoadedChannels.size === 0))
+    ) {
+      setEvtxUpdatedAt(null);
+      return;
+    }
     if (evtxIsLoading) return;
     const completedRead =
       loadFinished && loadAddedData(loadStartRef.current, evtxRecords.length, evtxLoadedChannels);
@@ -463,6 +470,7 @@ export function StatusBar() {
         records: evtxRecords,
       }) === "nothing"
     ) {
+      setEvtxUpdatedAt(null);
       return;
     }
     setEvtxUpdatedAt(Date.now());
@@ -777,10 +785,13 @@ export function StatusBar() {
           leftTitleNote = ` (${rows.events.loaded.toLocaleString()} loaded)`;
         }
       }
-      // A read that produced nothing publishes no rows, and no update time is claimed for it.
+      // A cancelled retry can drop the last loaded flag while the earlier records remain.
+      // Their update time is still known even though the workspace withholds counts.
+      const retainedLiveRecords =
+        evtxSourceMode === "live" && evtxLoadedChannels.size === 0 && evtxRecords.length > 0;
       rightSegments = [
         [{ text: `${EVTX_VIEW_LABELS[evtxLayoutView]} view` }],
-        ...(evtxUpdatedAt === null || rows === null
+        ...(evtxUpdatedAt === null || (rows === null && !retainedLiveRecords)
           ? []
           : [
               [

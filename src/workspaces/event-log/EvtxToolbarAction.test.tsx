@@ -333,12 +333,16 @@ describe("EvtxToolbarAction copy", () => {
   });
 
   describe("files source", () => {
-    it("counts the opened sources", () => {
+    it("counts selected sources even when one file is corrupt", () => {
       loadFiles(3);
+      useEvtxStore.setState({
+        coverageGaps: ["C:\\Evidence\\log2.evtx: file is corrupt"],
+      });
       render(<EvtxToolbarAction />);
 
       expect(label().textContent).toBe("Files · 3 sources");
       expect(pill()).toHaveAttribute("data-source", "files");
+      expect(pill()).toHaveAttribute("title", "3 sources selected.");
     });
 
     it("uses the singular for one source", () => {
@@ -346,6 +350,7 @@ describe("EvtxToolbarAction copy", () => {
       render(<EvtxToolbarAction />);
 
       expect(label().textContent).toBe("Files · 1 source");
+      expect(pill()).toHaveAttribute("title", "1 source selected.");
     });
 
     it("prints no number when no source is on record", () => {

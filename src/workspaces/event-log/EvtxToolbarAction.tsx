@@ -2,7 +2,7 @@
  * The Event Logs workspace toolbar action: a live or files source pill (spec 8.1).
  *
  * It names where the events on screen came from. A live source shows the machine and the tail
- * state; a file source shows how many sources were opened. It is a status, not a control: it has
+ * state; a file source shows how many sources were selected. It is a status, not a control: it has
  * no hover, focus or pressed state, so the colors below are the only ones it ever draws.
  *
  * The live pill is drawn from `liveSource` in the visual token map and from nothing else; the
@@ -178,8 +178,8 @@ export function filesLabel(sourceCount: number): string {
 
 function filesDescription(sourceCount: number): string {
   return sourceCount > 0
-    ? `Event logs opened from ${sourceCount.toLocaleString()} ${sourceCount === 1 ? "source" : "sources"}.`
-    : "Event logs opened from files.";
+    ? `${sourceCount.toLocaleString()} ${sourceCount === 1 ? "source" : "sources"} selected.`
+    : "Event log files.";
 }
 
 const DOT_SIZE_PX = 7;
