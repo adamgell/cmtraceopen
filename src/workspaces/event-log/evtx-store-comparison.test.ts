@@ -2674,6 +2674,31 @@ describe("the current period's own gaps", () => {
     expect((await compareAndSettle()).status).toBe("complete");
   });
 
+  it.each([
+    { evidence: "a mirrored provider diagnostic", interrupted: false },
+    { evidence: "an independent read interruption alongside a provider diagnostic", interrupted: true },
+  ])("reconciles $evidence from the current load before comparing", async ({ interrupted }) => {
+    useEvtxStore.setState({ selectedChannels: new Set(["System"]), loadedChannels: new Set<string>() });
+    const row = record("System");
+    const provider = { source: "System", kind: "provider", reason: "message text unavailable" };
+    const error = "System: Read interrupted.";
+    invoke.mockImplementation(async (_name: string, rawArgs: unknown) => ({
+      ...streamedReply(rawArgs as QueryArgs, [row], [provider]),
+      errorMessages: ["System: message text unavailable", ...(interrupted ? [error, error] : [])],
+    }));
+    await withClockRunning(useEvtxStore.getState().queryChannels(["System"]));
+    installBridge();
+    expect(useEvtxStore.getState().loadedChannels.has("System")).toBe(true);
+    expect(useEvtxStore.getState().records.map((entry) => entry.eventRecordId)).toEqual([row.eventRecordId]);
+
+    const outcome = await compareAndSettle();
+    expect(outcome.status).toBe(interrupted ? "partial" : "complete");
+    if (outcome.status === "complete" || outcome.status === "partial") {
+      expect(outcome.result.channelsWithGaps).toEqual(interrupted ? ["System"] : []);
+      expect(outcome.result.gaps).toEqual(interrupted ? [`Current period: ${error}`] : []);
+    }
+  });
+
   it("counts a provider-description gap only while a search reads the message text", async () => {
     const providerGap = {
       source: "System",
