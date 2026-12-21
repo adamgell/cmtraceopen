@@ -602,7 +602,7 @@ describe("EvtxCoverageBanner rail variant (coverage note)", () => {
         ],
       },
       coverageGaps: [`Security: ${LIVE_REFUSAL_5}`],
-      tailCoverageGaps: ["Security: live tail access denied"],
+      tailCoverageGaps: [{ source: "Security", kind: "tailDelivery", reason: "live tail access denied" }],
     });
 
     const { container } = render(<EvtxCoverageBanner variant="rail" visible />);
@@ -688,6 +688,28 @@ describe("EvtxCoverageBanner rail variant (coverage note)", () => {
     expect(screen.queryByText(/channel not read/)).toBeNull();
     const action = screen.getByRole("button", { name: "Elevate to read Security.evtx" });
     expect(action).toHaveAccessibleDescription(FILE_PATH);
+  });
+
+  it("offers elevation for a local typed Live Tail refusal", async () => {
+    answerElevation(OFFERABLE);
+    useEvtxStore.setState({
+      tailCoverageGaps: [{ ...liveDenied("Security"), unreadChannel: "Security" }],
+    });
+    await renderRail();
+    expect(screen.getByRole("button", { name: "Elevate to read Security" })).toBeVisible();
+    expect(elevationProbes()).toBe(1);
+  });
+
+  it.each([null, "LAB-B"])("keeps a typed Live Tail refusal on its recorded machine when viewing %s", async (remoteMachine) => {
+    answerElevation(OFFERABLE);
+    useEvtxStore.setState({
+      remoteMachine,
+      tailCoverageGaps: [{ ...liveDenied("LAB-A/Security"), unreadChannel: "Security", remoteMachine: "LAB-A" }],
+    });
+    await renderRail();
+    expect(screen.getByText("Security channel on LAB-A not read. Findings may be incomplete.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Elevate/ })).toBeNull();
+    expect(elevationProbes()).toBe(0);
   });
 
   it("keeps a remote channel's note without an Elevate action, whatever the local elevation", async () => {

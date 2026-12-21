@@ -5,6 +5,8 @@
  * ordinal is which caller gap) can compute it without the IPC module, which many tests replace.
  */
 import { boundUtf8WithDigest } from "./bounded-utf8";
+import { remoteHostKey } from "./event-log-machine";
+import { retainDiagnosisCoverageGaps } from "../workspaces/event-log/evtx-coverage";
 import type { EvtxCoverageGap } from "../workspaces/event-log/types";
 
 export const EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT = 4 * 1024;
@@ -33,27 +35,42 @@ function canonicalCoverageRecordIdText(value: string): string {
   return canonical;
 }
 
-/**
- * The coverage gaps as the diagnose command sends them, and how many of the caller's gaps reach the
- * engine at their own ordinal. The engine echoes those ordinals on its rows (`inputIndices`); a
- * bounded transport keeps the first gaps and puts its notice after them, so the notice's ordinal
- * belongs to no caller gap.
- */
+function boundDiagnosisCoverageReason(reason: string, remoteMachine?: string): string {
+  const bounded = boundUtf8WithDigest(reason, EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT);
+  if (remoteMachine === undefined || bounded === reason) return bounded;
+
+  const marker = /…\[truncated:[0-9a-f]{16}\]$/u.exec(bounded);
+  if (marker === null) return bounded;
+  // Keep the original digest and complete earlier occurrences for the native redactor.
+  const start = Math.max(0, marker.index - remoteMachine.length + 1);
+  const end = marker.index + remoteMachine.length - 1;
+  const contextStart = Math.max(0, start - 2);
+  const asciiLowercase = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  const alias = asciiLowercase(remoteHostKey(remoteMachine)).replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
+  // A sentence period ends a hostname, while a dot followed by a label does not.
+  const labelChar = "[\\p{Alphabetic}\\p{Number}_-]";
+  const leftChar = "[\\p{Alphabetic}\\p{Number}_.-]";
+  const pattern = new RegExp("(?<!" + leftChar + ")" + alias + "(?!" + labelChar + "|\\." + labelChar + ")", "gu");
+  pattern.lastIndex = start - contextStart;
+  const occurrence = pattern.exec(asciiLowercase(reason.slice(contextStart, end + 3)));
+  const occurrenceStart = occurrence === null ? marker.index : contextStart + occurrence.index;
+  return occurrenceStart < marker.index ? bounded.slice(0, occurrenceStart) + marker[0] : bounded;
+}
+
+/** Each echoed input index addresses the corresponding original in wire order.
+ * The transport notice has no corresponding caller gap. */
 export function projectDiagnosisCoverageGaps(coverageGaps: EvtxCoverageGap[]): {
   gaps: EvtxCoverageGap[];
-  ordinalCount: number;
+  retainedOriginals: EvtxCoverageGap[];
 } {
   let compactedFieldCount = 0;
-  let transportChanged = false;
+  const originals = new Map<EvtxCoverageGap, EvtxCoverageGap>();
   const projected = coverageGaps.map((gap) => {
     const source = boundUtf8WithDigest(
       gap.source,
       EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
     );
-    const reason = boundUtf8WithDigest(
-      gap.reason,
-      EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
-    );
+    const reason = boundDiagnosisCoverageReason(gap.reason, gap.remoteMachine);
     const provider =
       gap.providerMessage === undefined
         ? undefined
@@ -75,9 +92,8 @@ export function projectDiagnosisCoverageGaps(coverageGaps: EvtxCoverageGap[]): {
       reason === gap.reason &&
       provider === gap.providerMessage?.provider &&
       eventRecordIdText === gap.eventRecordIdText;
-    transportChanged ||= !unchanged;
     if (unchanged) return gap;
-    return {
+    const bounded: EvtxCoverageGap = {
       ...gap,
       source,
       reason,
@@ -91,46 +107,40 @@ export function projectDiagnosisCoverageGaps(coverageGaps: EvtxCoverageGap[]): {
             },
           }),
     };
+    originals.set(bounded, gap);
+    return bounded;
   });
 
-  if (
-    compactedFieldCount === 0 &&
-    projected.length <= EVENT_LOG_DIAGNOSIS_COVERAGE_GAP_LIMIT
-  ) {
-    return {
-      gaps: transportChanged ? projected : coverageGaps,
-      ordinalCount: coverageGaps.length,
-    };
+  if (compactedFieldCount === 0 && projected.length <= EVENT_LOG_DIAGNOSIS_COVERAGE_GAP_LIMIT) {
+    return { gaps: originals.size ? projected : coverageGaps, retainedOriginals: coverageGaps };
   }
 
-  const retainedOriginalCount = Math.min(
-    projected.length,
-    EVENT_LOG_DIAGNOSIS_COVERAGE_GAP_LIMIT - 1,
-  );
-  const omittedOriginalGapCount = projected.length - retainedOriginalCount;
+  // A capped merge has already reserved a slot. Preserve its omission count
+  // alongside the transport notice without displacing another original gap.
+  const last = projected[projected.length - 1];
+  const previousNotice = projected.length === EVENT_LOG_DIAGNOSIS_COVERAGE_GAP_LIMIT &&
+    last.source === "frontend-diagnosis" && last.kind === "limitReached"
+    ? projected.pop()
+    : undefined;
+  const retained = retainDiagnosisCoverageGaps(projected, EVENT_LOG_DIAGNOSIS_COVERAGE_GAP_LIMIT - 1);
+  const omittedOriginalGapCount = projected.length - retained.length;
   const fieldLabel = compactedFieldCount === 1 ? "field" : "fields";
   const gapLabel = omittedOriginalGapCount === 1 ? "gap" : "gaps";
+  const reason =
+    `Diagnosis coverage transport compacted ${compactedFieldCount} oversized text ${fieldLabel} ` +
+    `to ${EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT} UTF-8 bytes` +
+    (previousNotice
+      ? `. ${previousNotice.reason}`
+      : ` and omitted ${omittedOriginalGapCount} original coverage ${gapLabel} to reserve this projection notice.`);
   return {
+    retainedOriginals: retained.map((gap) => originals.get(gap) ?? gap),
     gaps: [
-      ...projected.slice(0, retainedOriginalCount),
+      ...retained,
       {
         source: DIAGNOSIS_COVERAGE_PROJECTION_SOURCE,
         kind: "limit",
-        reason:
-          `Diagnosis coverage transport compacted ${compactedFieldCount} oversized text ${fieldLabel} ` +
-          `to ${EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT} UTF-8 bytes and omitted ` +
-          `${omittedOriginalGapCount} original coverage ${gapLabel} to reserve this projection notice.`,
+        reason: boundUtf8WithDigest(reason, EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT),
       },
     ],
-    ordinalCount: retainedOriginalCount,
   };
-}
-
-
-/**
- * How many of `coverageGaps` reach the diagnosis engine at their own ordinal: all of them, unless
- * the transport bounds them (then the first ones, followed by its notice).
- */
-export function diagnosisCoverageInputOrdinalCount(coverageGaps: EvtxCoverageGap[]): number {
-  return projectDiagnosisCoverageGaps(coverageGaps).ordinalCount;
 }

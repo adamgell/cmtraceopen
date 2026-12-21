@@ -137,7 +137,7 @@ function summaryOf(
         errorTokenEventCount: 0,
       },
     },
-    input: coverageInputKeys(diagnosisInput, diagnosisInput.length),
+    input: coverageInputKeys(diagnosisInput),
     display,
   };
 }
@@ -360,6 +360,32 @@ describe("every current load gap is visible on exactly one rendered surface", ()
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it.each([
+    [null, 2, 1],
+    [0, 1, 1],
+    [1, 1, 1],
+    [2, 2, 0],
+  ] as const)("keeps identical Live Tail text independently visible when the rail lists ordinal %s", async (ordinal, totals, ordinary) => {
+    invoke.mockResolvedValue(NOT_WINDOWS);
+    const source = "HOST-A/Security";
+    const reason = "18 additional live tail diagnostics were coalesced";
+    const local: EvtxCoverageGap = { source, reason, kind: "tailDiagnosticsCoalesced", coalescedCount: "18" };
+    const remote = { ...local, remoteMachine: "HOST-A" };
+    const literal: EvtxCoverageGap = { source, reason, kind: "limitReached" };
+    useEvtxLayoutStore.setState({ panels: { channels: true, insights: true, dock: false }, railTab: "insights" });
+    useEvtxStore.setState({ sourceMode: "live", records: [RECORD], ...storeGaps([literal]), tailCoverageGaps: [local, remote] });
+    const { summary, input } = summaryOf([local, remote, literal]);
+    summary.coverageGaps = summary.coverageGaps.filter((_, index) => index === ordinal);
+    render(<Surfaces summary={ordinal === null ? null : summary} input={input} pending={ordinal === null} error={null} />);
+    await settle();
+    expandCoverageDisclosures();
+    const lines = (selector: string) => Array.from(document.querySelectorAll(`[data-coverage-banner] ${selector} li`))
+      .filter(isVisible).map((item) => item.textContent);
+    expect(lines("ul[aria-labelledby]")).toEqual(Array(totals).fill(formatCoverageGap(local)));
+    expect(lines("ul:not([aria-labelledby])")).toEqual(Array(ordinary).fill(formatCoverageGap(literal)));
+    expect(occurrences(local, undefined).rail).toBe(ordinal === null ? 0 : 1);
   });
 
   it.each(ROWS.map((row) => [row.name, row] as const))("%s", async (_name, row) => {

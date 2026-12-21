@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diagnosisCoverageInputOrdinalCount } from "../../lib/diagnosis-coverage-transport";
+import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
 import {
   assertParseResultShape,
   coverageInputKeys,
@@ -542,6 +542,40 @@ describe("typed tail coverage", () => {
       .toEqual([unqualified, remote, total(source, "9007199254741004")]);
   });
 
+  it("keeps identical Live Tail text distinct by machine and kind when claiming one ordinal", () => {
+    const local = total("HOST-A/Security", "18");
+    const remote = { ...local, remoteMachine: "HOST-A" };
+    const literal = { source: local.source, kind: "limitReached" as const, reason: local.reason };
+    const input = mergeDiagnosisCoverageGaps([literal], [], [formatCoverageGap(literal)], [local, remote]);
+    expect(input).toEqual([local, remote, literal]);
+    const keys = coverageInputKeys(input);
+    expect(new Set(keys).size).toBe(3);
+    for (const ordinal of [0, 1, 2]) {
+      const claimed = listedCoverageKeys(keys, [{ inputIndices: [ordinal] }]);
+      expect(keys.map((key) => claimed.has(key))).toEqual(keys.map((_, index) => index === ordinal));
+    }
+  });
+
+  it("keeps local delivery losses from separate watch generations independently visible", () => {
+    const first = {
+      source: "Application",
+      kind: "tailDelivery" as const,
+      reason: "live tail batch 0 was not delivered",
+      tailSequence: 0,
+      tailWatchGeneration: 1,
+    };
+    const second = { ...first, tailWatchGeneration: 2 };
+    expect(formatCoverageGap(first)).toBe(formatCoverageGap(second));
+    const input = mergeDiagnosisCoverageGaps([first], [], [formatCoverageGap(first)], [second, { ...second }]);
+    expect(input).toEqual([first, second]);
+    const keys = coverageInputKeys(input);
+    expect(coverageInputKeys([{ ...second }])).toEqual([keys[1]]);
+    for (const ordinal of [0, 1]) {
+      const claimed = listedCoverageKeys(keys, [{ inputIndices: [ordinal] }]);
+      expect(input.filter((_, index) => !claimed.has(keys[index]))).toEqual([input[1 - ordinal]]);
+    }
+  });
+
   it("keeps a successful polling fallback out of diagnosis gaps", () => {
     expect(mergeDiagnosisCoverageGaps([], [], [], [{
       kind: "tailPollingFallback",
@@ -662,17 +696,15 @@ describe("the shared coverage key", () => {
   // and the diagnosis input it became must share one key or it shows twice or nowhere.
   const keysOf = (...args: Parameters<typeof mergeDiagnosisCoverageGaps>) => {
     const input = mergeDiagnosisCoverageGaps(...args);
-    return new Set(coverageInputKeys(input, input.length));
+    return new Set(coverageInputKeys(input));
   };
 
   it("keys a legacy line with no source the way diagnosis files it", () => {
-    expect(legacyCoverageDisclosureKey("  reader stalled  ", "legacy")).toBe(
+    expect(legacyCoverageDisclosureKey("  reader stalled  ")).toBe(
       "event-log: reader stalled",
     );
-    expect(legacyCoverageDisclosureKey("batch 4 was not received", "tail")).toBe(
-      "live-tail: batch 4 was not received",
-    );
-    expect(keysOf([], [], ["  reader stalled  "], ["batch 4 was not received"])).toEqual(
+    const tail = { source: "live-tail", kind: "tailDelivery" as const, reason: "batch 4 was not received" };
+    expect(keysOf([], [], ["  reader stalled  "], [tail])).toEqual(
       new Set(["event-log: reader stalled", "live-tail: batch 4 was not received"]),
     );
   });
@@ -680,7 +712,7 @@ describe("the shared coverage key", () => {
   it("keys a manifest row and its mirrored legacy line as one", () => {
     const path = "C:\\Fixture\\EventLogs\\Security.evtx";
     const reason = "source metadata access was denied";
-    const legacyKey = legacyCoverageDisclosureKey(`${path}: ${reason}`, "legacy");
+    const legacyKey = legacyCoverageDisclosureKey(`${path}: ${reason}`);
     expect(legacyKey).toBe(`${path}: ${reason}`);
     expect(
       keysOf([], [{ kind: "accessDenied", path, reason }], [`${path}: ${reason}`], []),
@@ -691,7 +723,7 @@ describe("the shared coverage key", () => {
     const gap = { source: "C:\\x.evtx", kind: "chunk" as const, reason: "chunk rejected", chunkId: 3 };
     const line = formatCoverageGap(gap);
     expect(line).toBe("C:\\x.evtx chunk 3: chunk rejected");
-    expect(legacyCoverageDisclosureKey(line, "legacy")).toBe(line);
+    expect(legacyCoverageDisclosureKey(line)).toBe(line);
     expect(keysOf([gap], [], [line], [])).toEqual(new Set([line]));
   });
 
@@ -719,16 +751,16 @@ describe("claiming only the coverage rows a surface lists", () => {
   };
 
   it("keys the inputs that reach the engine at their own ordinal", () => {
-    expect(coverageInputKeys([SYSTEM, PROFILE], 2)).toEqual([
+    expect(coverageInputKeys([SYSTEM, PROFILE])).toEqual([
       formatCoverageGap(SYSTEM),
       formatCoverageGap(PROFILE),
     ]);
     // A bounded transport's notice takes the next ordinal; it names no store gap.
-    expect(coverageInputKeys([SYSTEM, PROFILE], 1)).toEqual([formatCoverageGap(SYSTEM)]);
+    expect(coverageInputKeys([SYSTEM])).toEqual([formatCoverageGap(SYSTEM)]);
   });
 
   it("joins a listed row to its gaps by ordinal, whatever the row's text says", () => {
-    const keys = coverageInputKeys([SYSTEM, PROFILE], 2);
+    const keys = coverageInputKeys([SYSTEM, PROFILE]);
     // The engine's display projection rewrote the profile path; the ordinal still names it.
     const redactedRow = { source: "C:\\Users\\[user]\\Downloads\\System.evtx", inputIndices: [1] };
     expect(listedCoverageKeys(keys, [redactedRow])).toEqual(new Set([formatCoverageGap(PROFILE)]));
@@ -739,7 +771,7 @@ describe("claiming only the coverage rows a surface lists", () => {
   });
 
   it("names nothing through an engine-found row, an unknown ordinal, or an unlisted row", () => {
-    const keys = coverageInputKeys([SYSTEM], 1);
+    const keys = coverageInputKeys([SYSTEM]);
     expect(listedCoverageKeys(keys, [{}, { inputIndices: [] }])).toEqual(new Set());
     expect(listedCoverageKeys(keys, [{ inputIndices: [5] }])).toEqual(new Set());
     expect(listedCoverageKeys(keys, [])).toEqual(new Set());
@@ -755,16 +787,33 @@ describe("which input ordinals reach the engine", () => {
   const oversized = { ...gap(0), reason: "x".repeat(5_000) };
 
   it("is every gap when the transport carries them unchanged", () => {
-    expect(diagnosisCoverageInputOrdinalCount([gap(0), gap(1)])).toBe(2);
+    expect(projectDiagnosisCoverageGaps([gap(0), gap(1)]).retainedOriginals).toHaveLength(2);
   });
 
   it("is every gap when it only compacts a field: its notice follows them", () => {
-    expect(diagnosisCoverageInputOrdinalCount([oversized, gap(1)])).toBe(2);
+    expect(projectDiagnosisCoverageGaps([oversized, gap(1)]).retainedOriginals).toHaveLength(2);
+  });
+
+  it("keeps original disclosure keys in wire order when a late refusal displaces a gap", () => {
+    const refusal = { ...gap(255), kind: "accessDenied" as const };
+    const ordinary = Array.from({ length: 254 }, (_, i) => gap(i + 1));
+    const input = [oversized, ...ordinary, refusal];
+    const projection = projectDiagnosisCoverageGaps(input);
+    expect(projection.gaps[0]).toEqual(refusal);
+    expect(projection.gaps[1].reason).toContain("…[truncated:");
+    expect(projection.gaps[255].source).toBe("diagnosis-input-projection");
+    expect(projection).toHaveProperty("retainedOriginals", [refusal, oversized, ...ordinary.slice(0, -1)]);
+    const keys = coverageInputKeys(projection.retainedOriginals);
+    expect(listedCoverageKeys(keys, [{ inputIndices: [0, 1, 255] }])).toEqual(
+      new Set([formatCoverageGap(refusal), formatCoverageGap(oversized)]),
+    );
+    expect(input[0]).toBe(oversized);
+    expect(input[255]).toBe(refusal);
   });
 
   it("stops one short at the transport bound: the notice takes the last ordinal", () => {
     const full = [oversized, ...Array.from({ length: 255 }, (_, index) => gap(index + 1))];
     expect(full).toHaveLength(256);
-    expect(diagnosisCoverageInputOrdinalCount(full)).toBe(255);
+    expect(projectDiagnosisCoverageGaps(full).retainedOriginals).toHaveLength(255);
   });
 });

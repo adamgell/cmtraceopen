@@ -636,7 +636,7 @@ describe("EventDiagnosisPanel", () => {
             <EvtxCoverageBanner />
             <EventDiagnosisPanel
               summary={deniedSummary}
-              coverageInput={coverageInputKeys([deniedSecurity], 1)}
+              coverageInput={coverageInputKeys([deniedSecurity])}
               {...props}
             />
           </CoverageClaimsProvider>,
@@ -694,7 +694,7 @@ describe("EventDiagnosisPanel", () => {
             <EvtxCoverageBanner />
             <EventDiagnosisPanel
               summary={grouped}
-              coverageInput={coverageInputKeys([alice, bob], 2)}
+              coverageInput={coverageInputKeys([alice, bob])}
             />
           </CoverageClaimsProvider>,
         );

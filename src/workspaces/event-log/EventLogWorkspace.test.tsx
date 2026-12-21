@@ -856,14 +856,33 @@ describe("EventLogWorkspace fixtures", () => {
     expect(useEvtxStore.getState().coverageDetails).toEqual(refused ? [gap] : []);
     expect(useEvtxStore.getState().archiveMembers).toEqual(archiveMembers);
     render(<EventLogWorkspace />);
-    expect(screen.getByText(`Archive member provenance (${archiveMembers.length})`)).toBeInTheDocument();
-    expect(screen.getByText("bundle.zip::logs: directory inventory only")).toBeInTheDocument();
+    const title = `Archive member provenance (${archiveMembers.length})`;
+    const member = "bundle.zip::logs: directory inventory only";
+    const rail = requireSelector('[data-evtx-region="rail"]');
+    expect(rail).toBeVisible();
+    expect(within(rail).getByText(title)).toBeInTheDocument();
+    expect(within(rail).getByText(member)).toBeInTheDocument();
+    expect(document.querySelector("[data-coverage-banner] [data-archive-provenance]")).toBeNull();
     if (refused) {
-      expect(screen.getByText("1 gap in this view")).toBeInTheDocument();
-      expect(screen.getByText(`${source}: ${reason}`)).toBeInTheDocument();
+      const banner = within(requireSelector("[data-coverage-banner]"));
+      expect(banner.getByText("1 gap in this view")).toBeVisible();
+      expect(banner.getByText(`${source}: ${reason}`)).toBeVisible();
+      expect(requireSelector("[data-coverage-announcer]")).toHaveTextContent(`${source}: ${reason}`);
     } else {
-      expect(screen.getByText("3 archive members in this view")).toBeInTheDocument();
-      expect(screen.queryByText(/\bgaps? in this view/)).not.toBeInTheDocument();
+      expect(document.querySelector("[data-coverage-banner]")).toBeNull();
+    }
+
+    act(() => useEvtxLayoutStore.getState().setPanel("insights", false));
+    expect(rail).not.toBeVisible();
+    const grid = within(requireSelector("[data-coverage-banner]"));
+    expect(grid.getByText(title)).toBeInTheDocument();
+    expect(grid.getByText(member)).toBeInTheDocument();
+    if (refused) {
+      expect(grid.getByText("1 gap in this view")).toBeVisible();
+      expect(grid.getByText(`${source}: ${reason}`)).toBeVisible();
+    } else {
+      expect(grid.getByText("3 archive members in this view")).toBeVisible();
+      expect(grid.queryByText(/\bgaps? in this view/)).not.toBeInTheDocument();
     }
   });
 

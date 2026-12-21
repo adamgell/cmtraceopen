@@ -247,7 +247,7 @@ impl EventEvidenceRef {
 }
 
 /// Coverage is separate from an assertion about a source's health.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub enum CoverageState {
@@ -3996,11 +3996,18 @@ pub fn summarize_cross_source(
         }
     }
     let evidence: Vec<_> = evidence.into_values().cloned().collect();
-    coverage_gaps.sort_by(|left, right| left.id.cmp(&right.id));
-    // One row per id. A duplicate's input ordinals move to the row kept, so the caller can still
-    // join every input it supplied to the row that reports it.
+    // A colon in a source or detail can give distinct gaps the same formatted ID.
+    let compare_gaps = |left: &CoverageGap, right: &CoverageGap| {
+        (&left.id, &left.source, left.state, &left.detail).cmp(&(
+            &right.id,
+            &right.source,
+            right.state,
+            &right.detail,
+        ))
+    };
+    coverage_gaps.sort_by(compare_gaps);
     coverage_gaps.dedup_by(|later, kept| {
-        if later.id != kept.id {
+        if !compare_gaps(later, kept).is_eq() {
             return false;
         }
         kept.input_indices.append(&mut later.input_indices);
@@ -4705,6 +4712,39 @@ mod tests {
             vec![("Application", vec![1]), ("System", vec![0, 4])]
         );
         assert_eq!(summary.overview.coverage_gap_count, 2);
+    }
+
+    #[test]
+    fn distinct_absent_gaps_keep_their_own_input_ordinals() {
+        let absent = |source: &str, detail: &str, ordinal: u32| {
+            let mut finding =
+                super::finding_for_coverage(source, CoverageState::Absent, detail.to_owned());
+            finding.coverage_gaps[0].input_indices = vec![ordinal];
+            finding
+        };
+        let summary = super::summarize_cross_source(
+            Vec::new(),
+            vec![
+                absent("A", "B:Absent:C", 0),
+                absent("A:Absent:B", "C", 1),
+                absent("A", "B:Absent:C", 2),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(summary.overview.coverage_gap_count, 2);
+        let mut rows = summary
+            .coverage_gaps
+            .iter()
+            .map(|gap| (gap.source.as_str(), gap.detail.as_str(), &gap.input_indices))
+            .collect::<Vec<_>>();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("A", "B:Absent:C", &vec![0, 2]),
+                ("A:Absent:B", "C", &vec![1])
+            ]
+        );
     }
 
     #[test]
