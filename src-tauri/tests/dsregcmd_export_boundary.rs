@@ -124,6 +124,35 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
             "{artifact}"
         );
     }
+    for (row, complete) in [
+        (r#"@="""#, true),
+        (r#""Value"="C:\\path with \"quotes\"""#, true),
+        (r#"@="partial"#, false),
+        (r#""Value"="partial"#, false),
+        (r#""Value"="escaped\""#, false),
+        (r#""Value"="#, false),
+        (r#""UPN""#, false),
+    ] {
+        std::fs::write(&export, format!("{root}{row}")).unwrap();
+        let result = analyze(r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#);
+        assert_eq!(result.enrollment_evidence.is_some(), complete, "{row}");
+        assert_eq!(
+            result.derived.mdm_enrolled,
+            complete.then_some(false),
+            "{row}"
+        );
+        assert_eq!(
+            result.derived.confirmed_enrollment_count,
+            complete.then_some(0),
+            "{row}"
+        );
+        let missing = result
+            .diagnostics
+            .iter()
+            .any(|d| d.id == "enrollment-missing-on-joined");
+        assert_eq!(missing, complete, "{row}");
+    }
+    std::fs::write(&export, root).unwrap();
     #[cfg(target_os = "windows")]
     {
         use app_lib::commands::dsregcmd::{load_dsregcmd_source, DsregcmdPathSourceKind};
