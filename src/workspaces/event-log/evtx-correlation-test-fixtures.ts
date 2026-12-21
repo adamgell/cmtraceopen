@@ -185,7 +185,7 @@ function knownEdgeTotal(total: number): number | null {
  * only for a run, so an unplaced list of null (no run) is refused by the type: it must not become a
  * counted zero here. `makeData` gives no counts for it.
  */
-export function makeCounts(
+function makeCounts(
   options: Omit<DataOptions, "unplacedList"> & {
     unplacedList?: NonNullable<DataOptions["unplacedList"]>;
   },
@@ -208,8 +208,6 @@ export function makeCounts(
       ...options.edgeState,
     },
     linkPartners: linkPartnerCounts(model.linkedPairs),
-    gaps: options.gaps ?? CLEAR_GAPS,
-    scope: options.scope === undefined ? UNNARROWED_SCOPE : options.scope,
     unplacedList: options.unplacedList === undefined ? EMPTY_UNPLACED_LIST : options.unplacedList,
     updating: options.updating ?? false,
   };

@@ -24,6 +24,7 @@ import { SourcePicker } from "./SourcePicker";
 import { ChannelPicker } from "./ChannelPicker";
 import { EvtxFilterBar } from "./EvtxFilterBar";
 import { EvtxFilterChips } from "./EvtxFilterChips";
+import { EvtxHistogram } from "./EvtxHistogram";
 import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
@@ -75,6 +76,8 @@ import { EvtxCorrelationProvider, useEvtxCorrelation } from "./useEvtxCorrelatio
 const EvtxCorrelationView = lazy(() => import("./EvtxCorrelationView"));
 
 const DIAGNOSIS_DEBOUNCE_MS = 75;
+
+const NO_EVENTS: EvtxRecord[] = [];
 
 const NOT_IMPLEMENTED = "Not implemented in this phase";
 
@@ -289,8 +292,8 @@ export function EventLogWorkspace() {
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
   // Inspecting the current records does not move their time-window boundary.
   const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
-  // One input for every pass over the records, so the chip row's count cannot read another set.
-  const visibleInput = useMemo<VisibleRecordsInput>(
+  // The histogram retains the record scope and all filters except the brush itself.
+  const contextInput = useMemo<VisibleRecordsInput>(
     () => ({
       records,
       selectedChannels,
@@ -302,7 +305,7 @@ export function EventLogWorkspace() {
       visibleColumns: columnOrder,
       timeZoneMode,
       timeWindow,
-      timeRange,
+      timeRange: null,
       scopeRecords: recordScope?.records ?? null,
     }),
     [
@@ -315,14 +318,25 @@ export function EventLogWorkspace() {
       columnOrder,
       timeZoneMode,
       timeWindow,
-      timeRange,
       recordScope,
       nowEpoch,
     ],
   );
+  // One input for every pass over the records, so the chip row's count cannot read another set.
+  const visibleInput = useMemo<VisibleRecordsInput>(
+    () => ({ ...contextInput, timeRange }),
+    [contextInput, timeRange],
+  );
+  const contextRecords = useMemo(
+    () => (isLoading ? NO_EVENTS : selectVisibleRecords(contextInput)),
+    [isLoading, contextInput],
+  );
+  // Without a range the visible set IS the context, so there is one pass and one array; with one it
+  // is a pass of its own, by the same selector the grid and the export use.
   const visibleRecords = useMemo(
-    () => (isLoading ? [] : selectVisibleRecords(visibleInput)),
-    [isLoading, visibleInput],
+    () =>
+      isLoading ? NO_EVENTS : timeRange === null ? contextRecords : selectVisibleRecords(visibleInput),
+    [isLoading, timeRange, contextRecords, visibleInput],
   );
   const untimedHiddenCount = useMemo(
     () => (isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput)),
@@ -790,6 +804,7 @@ export function EventLogWorkspace() {
           untimedHiddenCount={untimedHiddenCount}
           untimedLogCount={logStoreLoading ? 0 : untimedTextLogCount}
         />
+        <EvtxHistogram records={contextRecords} loading={isLoading} />
         <EvtxCoverageBanner />
 
         {timelineError && (

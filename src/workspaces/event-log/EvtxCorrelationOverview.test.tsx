@@ -11,7 +11,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 import { useUiStore } from "../../stores/ui-store";
 import { EvtxCorrelationOverview } from "./EvtxCorrelationOverview";
-import { correlationSizes } from "./evtx-correlation-sizes";
+import { correlationSizes } from "./EvtxCorrelationLanes";
 import type { CorrelationChain, CorrelationChainStrength } from "./evtx-correlation-chains";
 import {
   OVERVIEW_BAR_HEIGHT_PX,
@@ -240,6 +240,28 @@ describe("what it draws", () => {
     ]);
   });
 
+  it("keeps the minimum band inside the strip with separate edge and pan targets", () => {
+    mount({ chains: [chain("A", "exact", 0, 800)], window: win(988, 1000) });
+    const wash = layer("wash")[0]!;
+    const [start, end] = layer("edge");
+    const left = start!.parentElement!;
+    const right = end!.parentElement!;
+    const body = left.parentElement!;
+    const expected = document.createElement("div").style;
+    expected.marginLeft = "min(0px, calc(1% - 12px))";
+    expect(expected.marginLeft).not.toBe("");
+    for (const target of [wash, body]) {
+      expect(target.style.minWidth).toBe("12px");
+      expect(target.style.marginLeft).toBe(expected.marginLeft);
+    }
+    expect(body).toHaveAttribute("data-part", "body");
+    expect(getComputedStyle(body).pointerEvents).toBe("auto");
+    expect([start!.style.left, end!.style.right]).toEqual(["8px", "8px"]);
+    const overlap = (handle: HTMLElement, offset: string) =>
+      parseFloat(getComputedStyle(handle).width) + parseFloat(offset);
+    expect(12 - overlap(left, left.style.left) - overlap(right, right.style.right)).toBeGreaterThanOrEqual(4);
+  });
+
   it("draws the wash at the opacity solved from the token map: 0.6, and 0.5 in high contrast", () => {
     mount();
     expect(layer("wash")[0]!.style.opacity).toBe("0.6");
@@ -350,6 +372,15 @@ describe("dragging with the pointer", () => {
     expect(onWindowChange.mock.calls.length).toBe(calls);
   });
 
+  it("pans to the release position without an intermediate move", () => {
+    const { box } = mount({ window });
+    const grab = xOf(window.startMs) + 20;
+    down(box, grab);
+    up(box, grab + 40);
+    expect(onWindowChange).toHaveBeenCalledTimes(1);
+    expect(lastWindow()!.startMs).toBeCloseTo(window.startMs + msOf(grab + 40) - msOf(grab), 0);
+  });
+
   it("resizes only the pressed edge when a handle is dragged", () => {
     const { box } = mount({ window });
     const startHandle = document.querySelector("[data-part='start']")!;
@@ -397,6 +428,28 @@ describe("dragging with the pointer", () => {
     move(box, xOf(window.startMs) + 60, 0);
     expect(onWindowChange).not.toHaveBeenCalled();
     move(box, xOf(window.startMs) + 90);
+    expect(onWindowChange).not.toHaveBeenCalled();
+  });
+
+  it("ignores movement and cancellation from another pointer", () => {
+    const { box } = mount({ window });
+    const x = xOf(window.startMs) + 20;
+    down(box, x);
+    fireEvent.pointerMove(box, { pointerId: 2, clientX: x + 80, buttons: 1 });
+    expect.soft(onWindowChange).not.toHaveBeenCalled();
+    onWindowChange.mockClear();
+    fireEvent.pointerCancel(box, { pointerId: 2 });
+    move(box, x + 30);
+    expect(onWindowChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("abandons a drag when another chain is selected in the same domain", () => {
+    const { box, rerenderWith } = mount({ window });
+    const x = xOf(window.startMs) + 20;
+    down(box, x);
+    rerenderWith({ selectedId: "B", window: win(40, 60) });
+    move(box, x + 30);
+    key(box, "Escape");
     expect(onWindowChange).not.toHaveBeenCalled();
   });
 

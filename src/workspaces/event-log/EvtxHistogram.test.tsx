@@ -22,6 +22,7 @@ import {
 import { useEvtxStore } from "./evtx-store";
 import { DERIVATION_THROTTLE_MS } from "./evtx-throttle";
 import { TIME_RANGE_SEPARATOR, timeZoneLabel } from "./evtx-time";
+import { LONDON_2026, modelZone } from "./__fixtures__/model-zone";
 import { buildEvtxVisualTokens } from "./evtx-visual-tokens";
 import type { EvtxLevel, EvtxRecord } from "./types";
 
@@ -30,7 +31,7 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const FIRST = Date.UTC(2026, 9, 6, 10, 20, 0);
 
-const rec = (timestampEpoch: number, level: EvtxLevel = "Information", id = 1): EvtxRecord =>
+const rec = (timestampEpoch: number | null, level: EvtxLevel = "Information", id = 1): EvtxRecord =>
   ({
     id,
     eventRecordId: id,
@@ -265,7 +266,7 @@ describe("EvtxHistogram", () => {
   });
 
   it("says in the table, and in a note, how many events it could not place", () => {
-    const records = [...dayOfEvents(), rec(0), rec(Number.NaN)];
+    const records = [...dayOfEvents(), rec(null), rec(Number.NaN)];
     render(<EvtxHistogram records={records} loading={false} />);
     expect(screen.getByText(describeUntimed(2))).toBeInTheDocument();
     const last = within(screen.getByRole("table")).getAllByRole("row").pop()!;
@@ -395,9 +396,15 @@ describe("EvtxHistogram", () => {
     expect(screen.getByRole("status")).toHaveTextContent("No events to chart.");
     expect(screen.getByRole("figure")).toHaveAttribute("aria-busy", "false");
     cleanup();
-    render(<EvtxHistogram records={[rec(0), rec(0)]} loading={false} />);
+    render(<EvtxHistogram records={[rec(null), rec(null)]} loading={false} />);
     expect(screen.getByRole("status")).toHaveTextContent("No timestamped events to chart.");
     expect(screen.getByText(describeUntimed(2))).toBeInTheDocument();
+  });
+
+  it("charts Unix epoch zero as a timestamp", () => {
+    const { container } = render(<EvtxHistogram records={[rec(0)]} loading={false} />);
+    expect(container.querySelectorAll("[data-evtx-bucket]")).toHaveLength(1);
+    expect(screen.queryByText(describeUntimed(1))).toBeNull();
   });
 
   it("shows the throttled set, and not 'no events', while the first events are still arriving", () => {
@@ -413,6 +420,32 @@ describe("EvtxHistogram", () => {
     });
     expect(screen.queryByRole("status")).toBeNull();
     expect(container.querySelectorAll("[data-evtx-bucket]")).toHaveLength(72);
+  });
+
+  it("discards published and pending bars when cleared before rapid repopulation", () => {
+    vi.useFakeTimers({ now: PINNED_NOW });
+    const first = dayOfEvents();
+    const { rerender, container } = render(<EvtxHistogram records={first} loading={false} />);
+    const bars = () => container.querySelector("[data-evtx-layer=bars]");
+    expect(bars()).not.toBeNull();
+    rerender(<EvtxHistogram records={[...first, rec(FIRST + 3 * DAY)]} loading={false} />);
+    act(() => { vi.advanceTimersByTime(DERIVATION_THROTTLE_MS - 1); });
+    rerender(<EvtxHistogram records={[]} loading={false} />);
+    expect(bars()).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("No events to chart.");
+    expect(screen.getByRole("figure")).toHaveAttribute("aria-busy", "false");
+
+    const next = [rec(FIRST + 7 * DAY, "Error")];
+    rerender(<EvtxHistogram records={next} loading={false} />);
+    expect(bars()).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Loading events...");
+    act(() => { vi.advanceTimersByTime(DERIVATION_THROTTLE_MS - 1); });
+    expect(bars()).toBeNull();
+    expect(screen.getByRole("figure")).toHaveAttribute("aria-busy", "true");
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(bars()).not.toBeNull();
+    expect(screen.getByRole("figure")).toHaveAccessibleName(describeFigure(buildHistogram(next, "utc"), "utc"));
+    expect(screen.getByRole("figure")).toHaveAttribute("aria-busy", "false");
   });
 
   it("rebuckets at most once per 75 ms while a tail appends", () => {
@@ -460,6 +493,18 @@ describe("EvtxHistogram", () => {
     expect(within(screen.getByRole("table")).getAllByRole("rowheader").map((cell) => cell.textContent)).toContain(
       tooltip()!.textContent,
     );
+  });
+
+  it("shows both legend offsets across a rollback", () => {
+    const restore = modelZone(LONDON_2026);
+    try {
+      seed({ timeZoneMode: "local" });
+      const records = [rec(Date.UTC(2026, 9, 25, 0, 50)), rec(Date.UTC(2026, 9, 25, 1, 10), "Warning", 2)];
+      render(<EvtxHistogram records={records} loading={false} />);
+      expect(screen.getByRole("list", { name: "Levels" })).toHaveTextContent("UTC+01:00 to UTC+00:00");
+    } finally {
+      restore();
+    }
   });
 
   it("reads the zone from the store: local mode relabels the legend with the offset", () => {

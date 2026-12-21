@@ -383,6 +383,21 @@ describe("the repeated hour of a modelled fall-back, whatever the host's zone", 
     }
   });
 
+  it("labels both offsets during a rollback with distinct clock readings", () => {
+    const restore = modelZone(LONDON_2026);
+    try {
+      const start = Date.UTC(2026, 9, 25, 0, 50);
+      const end = Date.UTC(2026, 9, 25, 1, 10);
+      expect(formatTimeRange(start, end, "utc")).toBe(`00:50${SEP}01:10`);
+      expect(formatTimeRange(start, end, "local")).toBe(`01:50 UTC+01:00${SEP}01:10 UTC+00:00`);
+      expect(formatTimeRange(start, end, "local", true)).toBe(
+        `Oct 25 2026 01:50 UTC+01:00${SEP}Oct 25 2026 01:10 UTC+00:00`,
+      );
+    } finally {
+      restore();
+    }
+  });
+
   it("gives a range an hour either side of the repeated hour no offset", () => {
     const restore = modelZone(LONDON_2026);
     try {

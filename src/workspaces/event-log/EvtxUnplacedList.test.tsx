@@ -15,7 +15,7 @@ import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import type { LogEntry } from "../../types/log";
 import { EvtxUnplacedList } from "./EvtxUnplacedList";
-import { correlationSizes } from "./evtx-correlation-sizes";
+import { correlationSizes } from "./EvtxCorrelationLanes";
 import { EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT } from "./evtx-timeline-paging";
 import { unplacedCopyText, describeUnplaced } from "./evtx-unplaced";
 import { resolveToken } from "./evtx-visual-tokens";
@@ -203,6 +203,22 @@ describe("Copy as text", () => {
     expect(onReply).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])("does not report a late clipboard result on another chain (success=%s)", async (success) => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve, reject) => {
+      finish = () => success ? resolve() : reject(new Error("clipboard denied"));
+    });
+    vi.mocked(writeText).mockReturnValueOnce(pending);
+    const { unmount } = mount();
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    unmount();
+    finish();
+    await pending.catch(() => undefined);
+    expect(onReply).not.toHaveBeenCalled();
+    expect(onFail).not.toHaveBeenCalled();
+  });
+
   it("waits while the data is updating: the list on show belongs to an earlier session", () => {
     mount({ updating: true });
     const copy = screen.getByRole("button", { name: "Copy as text" });
@@ -297,7 +313,8 @@ describe("Open in Log Viewer: arming the target", () => {
     const entriesBefore = useLogStore.getState().entries;
     expect(useUiStore.getState().activeView).toBe("event-log");
     fireEvent.click(openButtons()[1]!);
-    expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 9 });
+    expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 9, entries: entriesBefore });
+    expect(useLogStore.getState().pendingScrollTarget?.entries).toBe(entriesBefore);
     expect(useUiStore.getState().activeView).toBe("log");
     // No reload: the entries are the very ones that were loaded.
     expect(useLogStore.getState().entries).toBe(entriesBefore);

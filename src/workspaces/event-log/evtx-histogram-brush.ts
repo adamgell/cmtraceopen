@@ -26,8 +26,12 @@ export function spanOfIndices(a: number, b: number): BucketSpan {
 
 /** The bucket under a point `fraction` (0 to 1) across the plot, clamped to the first and last. */
 export function bucketIndexFromFraction(fraction: number, count: number): number {
-  if (count < 1 || Number.isNaN(fraction)) return 0;
-  return Math.min(count - 1, Math.max(0, Math.floor(fraction * count)));
+  if (count < 1 || Number.isNaN(fraction) || fraction <= 0) return 0;
+  if (fraction >= 1) return count - 1;
+  // Multiplication can round an interior point onto an edge, or an exact edge below it.
+  // Compare in the original coordinate space to preserve the half-open boundary.
+  const edge = Math.round(fraction * count);
+  return fraction < edge / count ? edge - 1 : edge;
 }
 
 /** The time range of whole buckets. */

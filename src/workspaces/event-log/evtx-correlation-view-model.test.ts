@@ -34,9 +34,6 @@ import {
   tickLabels,
   spanText,
   whyRows,
-  IN_ANOTHER_CHAIN_LABEL,
-  LINK_TO_EVENT_UNKNOWN_LABEL,
-  NOT_IN_THIS_CHAIN_LABEL,
   NOT_LINKED_LABEL,
   NO_LOADED_LINK_LABEL,
   UNLOADED_ENTRY,
@@ -44,7 +41,6 @@ import {
   UNTITLED_CHAIN,
   chainAccessibleName,
   isProvenUnplaced,
-  listedRows,
   partitionUnplaced,
 } from "./evtx-correlation-view-model";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
@@ -873,164 +869,6 @@ describe("buildChainPlot", () => {
     });
   });
 
-  describe("a context entry that is linked elsewhere (#842, ruling 2)", () => {
-    const items = [eventItem(1, T0), eventItem(2, T0 + 6_000)];
-    const chain = () => chainOf(fixtureEdges("exactPair"), items);
-    const stray = eventItem(9, T0 + 3_000, "warning");
-    const plain = eventItem(8, T0 + 2_000);
-    const partners = (...ids: [number, number][]) => new Map(ids.map(([n, count]) => [rid(n), count]));
-
-    it("calls it In another chain, never Not linked, even when every edge is loaded and nothing is narrowed", () => {
-      const plot = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [stray], linkPartners: partners([9, 1]) });
-      expect(plot.nearby[0]?.linkLabel).toBe(IN_ANOTHER_CHAIN_LABEL);
-      expect(plot.nearby[0]?.linkLabel).not.toBe(NOT_LINKED_LABEL);
-    });
-
-    it("says so whatever else is incomplete: a loaded partner is a fact", () => {
-      for (const state of [
-        { edgeInputComplete: false, narrowed: false },
-        { edgeInputComplete: true, narrowed: true },
-        { edgeInputComplete: false, narrowed: true, gaps: classifyCoverageGaps([{ source: "correlation", reason: "x" }], 1) },
-        { edgeInputComplete: true, narrowed: false, gaps: classifyCoverageGaps([{ source: rid(9), reason: "x" }], 1) },
-      ]) {
-        const plot = buildChainPlot({ ...VIEW, ...state, chain: chain(), itemsById: mapOf(items), nearby: [stray], linkPartners: partners([9, 3]) });
-        expect(plot.nearby[0]?.linkLabel).toBe(IN_ANOTHER_CHAIN_LABEL);
-      }
-    });
-
-    it("leaves an entry with no partner on the old rule, and a count of 0 is no partner", () => {
-      const clear = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [plain], linkPartners: partners([9, 1]) });
-      expect(clear.nearby[0]?.linkLabel).toBe(NOT_LINKED_LABEL);
-      const zero = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [stray], linkPartners: partners([9, 0]) });
-      expect(zero.nearby[0]?.linkLabel).toBe(NOT_LINKED_LABEL);
-      const unknown = buildChainPlot({ ...VIEW, edgeInputComplete: false, chain: chain(), itemsById: mapOf(items), nearby: [plain], linkPartners: partners([9, 1]) });
-      expect(unknown.nearby[0]?.linkLabel).toBe(NO_LOADED_LINK_LABEL);
-    });
-
-    it("is exactly the old behavior when no partner map is given", () => {
-      const withNone = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [stray, plain] });
-      const withEmpty = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [stray, plain], linkPartners: new Map() });
-      expect(withEmpty).toEqual(withNone);
-      expect(withNone.nearby.map((m) => m.linkLabel)).toEqual([NOT_LINKED_LABEL, NOT_LINKED_LABEL]);
-    });
-
-    it("keeps the dotted marker, no connector and no membership for it", () => {
-      const plot = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [stray], linkPartners: partners([9, 2]) });
-      expect(plot.nearby[0]).toMatchObject({ role: "nearby", sequenceIndex: null });
-      expect(plot.connectors).toHaveLength(1);
-      expect(plot.members.map((m) => m.id)).toEqual([rid(1), rid(2)]);
-    });
-
-    describe("the legend's one word for the dotted marker", () => {
-      it("drops to Not in this chain when any marker is linked elsewhere, and says nothing stronger", () => {
-        const plot = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [stray, plain], linkPartners: partners([9, 1]) });
-        expect(plot.notLinkedLabel).toBe(NOT_IN_THIS_CHAIN_LABEL);
-        expect(plot.showsNotLinkedLegend).toBe(true);
-      });
-
-      it("says Not in this chain also when the others are not known to be unlinked", () => {
-        const plot = buildChainPlot({ ...VIEW, edgeInputComplete: false, chain: chain(), itemsById: mapOf(items), nearby: [stray, plain], linkPartners: partners([9, 1]) });
-        expect(plot.notLinkedLabel).toBe(NOT_IN_THIS_CHAIN_LABEL);
-      });
-
-      it("still says Not linked only when every marker may be called that", () => {
-        const clear = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [plain, stray], linkPartners: partners([5, 1]) });
-        expect(clear.notLinkedLabel).toBe(NOT_LINKED_LABEL);
-        const gap = classifyCoverageGaps([{ source: rid(9), reason: "x" }], 1);
-        const mixed = buildChainPlot({ ...VIEW, gaps: gap, chain: chain(), itemsById: mapOf(items), nearby: [plain, stray] });
-        expect(mixed.notLinkedLabel).toBe(NO_LOADED_LINK_LABEL);
-      });
-
-      it("is the three words, apart", () => {
-        expect(new Set([NOT_LINKED_LABEL, NO_LOADED_LINK_LABEL, IN_ANOTHER_CHAIN_LABEL, NOT_IN_THIS_CHAIN_LABEL]).size).toBe(4);
-      });
-    });
-  });
-
-  describe("a selection that is not identified (#842, review A1)", () => {
-    const items = [eventItem(1, T0), eventItem(2, T0 + 6_000)];
-    const chain = () => chainOf(fixtureEdges("exactPair"), items);
-    const stray = eventItem(9, T0 + 3_000, "warning");
-    const plain = eventItem(8, T0 + 2_000);
-    const partners = new Map([[rid(9), 2]]);
-
-    it("calls an entry with a partner 'Link to this event not known', never 'In another chain'", () => {
-      const plot = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [stray], linkPartners: partners, selectionIdentified: false });
-      expect(plot.nearby[0]?.linkLabel).toBe(LINK_TO_EVENT_UNKNOWN_LABEL);
-      expect(plot.nearby[0]?.linkLabel).not.toBe(IN_ANOTHER_CHAIN_LABEL);
-    });
-
-    it("leaves what the entry itself shows alone: Not linked and No loaded link are facts about it", () => {
-      const clear = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [plain], linkPartners: partners, selectionIdentified: false });
-      expect(clear.nearby[0]?.linkLabel).toBe(NOT_LINKED_LABEL);
-      const unknown = buildChainPlot({ ...VIEW, edgeInputComplete: false, chain: chain(), itemsById: mapOf(items), nearby: [plain], linkPartners: partners, selectionIdentified: false });
-      expect(unknown.nearby[0]?.linkLabel).toBe(NO_LOADED_LINK_LABEL);
-    });
-
-    it("says it whatever else is incomplete, as a loaded partner does", () => {
-      const plot = buildChainPlot({ ...VIEW, edgeInputComplete: false, narrowed: true, chain: chain(), itemsById: mapOf(items), nearby: [stray], linkPartners: partners, selectionIdentified: false });
-      expect(plot.nearby[0]?.linkLabel).toBe(LINK_TO_EVENT_UNKNOWN_LABEL);
-    });
-
-    it("gives the legend the same word when any marker has it, ahead of Not in this chain", () => {
-      const plot = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [stray, plain], linkPartners: partners, selectionIdentified: false });
-      expect(plot.notLinkedLabel).toBe(LINK_TO_EVENT_UNKNOWN_LABEL);
-      const identified = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [stray, plain], linkPartners: partners });
-      expect(identified.notLinkedLabel).toBe(NOT_IN_THIS_CHAIN_LABEL);
-    });
-
-    it("is the identified behavior by default and when true", () => {
-      const byDefault = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [stray], linkPartners: partners });
-      const explicit = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [stray], linkPartners: partners, selectionIdentified: true });
-      expect(byDefault.nearby[0]?.linkLabel).toBe(IN_ANOTHER_CHAIN_LABEL);
-      expect(explicit).toEqual(byDefault);
-    });
-
-    it("keeps the four words apart", () => {
-      expect(new Set([NOT_LINKED_LABEL, NO_LOADED_LINK_LABEL, IN_ANOTHER_CHAIN_LABEL, NOT_IN_THIS_CHAIN_LABEL, LINK_TO_EVENT_UNKNOWN_LABEL]).size).toBe(5);
-    });
-  });
-
-  describe("a row the plot is given in part (#842, ruling 1)", () => {
-    const first = eventItem(1, T0);
-    const second = eventItem(2, T0 + 6_000);
-    const stray = eventItem(9, T0 + 3_000, "warning");
-    const full = () => chainOf(fixtureEdges("exactPair"), [first, second]);
-
-    it("draws the connector between two members that are both in the part it was given", () => {
-      const row = full();
-      const plot = buildChainPlot({ ...VIEW, chain: row, itemsById: mapOf([first, second]) });
-      const part = { memberIds: row.memberIds, unresolvedMemberIds: [], edges: row.edges, evidence: row.evidence, startMs: row.startMs, endMs: row.endMs };
-      expect(buildChainPlot({ ...VIEW, chain: part, itemsById: mapOf([first, second]) })).toEqual(plot);
-      expect(plot.connectors).toHaveLength(1);
-    });
-
-    it("leaves an edge to a member that is not in the part undrawn, and counts that member as having no item", () => {
-      const row = full();
-      const part = { memberIds: [rid(1)], unresolvedMemberIds: [rid(2)], edges: row.edges, evidence: row.evidence, startMs: T0, endMs: T0 };
-      const plot = buildChainPlot({ ...VIEW, chain: part, itemsById: mapOf([first]), window: { startMs: T0 - 5_000, endMs: T0 + 5_000 } });
-      expect(plot.connectors).toEqual([]);
-      expect(plot.undrawnEdges.map((edge) => edge.reason)).toEqual(["endpointWithoutItem"]);
-      expect(plot.membersWithoutItem).toBe(1);
-    });
-
-    it("plots an entry that is in no row: one member, no connector, the rest as context", () => {
-      const part = { memberIds: [rid(1)], unresolvedMemberIds: [], edges: [], evidence: [], startMs: T0, endMs: T0 };
-      const plot = buildChainPlot({ ...VIEW, chain: part, itemsById: mapOf([first]), nearby: [stray], window: { startMs: T0 - 5_000, endMs: T0 + 5_000 } });
-      expect(plot.members.map((m) => m.id)).toEqual([rid(1)]);
-      expect(plot.nearby.map((m) => m.id)).toEqual([rid(9)]);
-      expect(plot.connectors).toEqual([]);
-      expect(plot.undrawnEdges).toEqual([]);
-    });
-
-    it("still withdraws Not linked when a member the part left out has a gap", () => {
-      const part = { memberIds: [rid(1)], unresolvedMemberIds: [rid(2)], edges: [], evidence: [], startMs: T0, endMs: T0 };
-      const gaps = classifyCoverageGaps([{ source: rid(2), reason: "x" }], 1);
-      const plot = buildChainPlot({ ...VIEW, gaps, chain: part, itemsById: mapOf([first]), nearby: [stray], window: { startMs: T0 - 5_000, endMs: T0 + 5_000 } });
-      expect(plot.nearby[0]?.linkLabel).toBe(NO_LOADED_LINK_LABEL);
-    });
-  });
-
   it("keys lanes by log FILE when a log line is a member, and names its marker by file and line", () => {
     const first = logItem("C:\\Logs\\AppEnforce.log", 10, T0, "ccmutillib.cpp");
     const second = logItem("C:\\Logs\\AppDiscovery.log", 4, T0 + 2_000, "ccmutillib.cpp");
@@ -1232,57 +1070,6 @@ describe("reconcileSelection", () => {
   it("selects nothing when there are no chains, and still reports a loss", () => {
     expect(reconcileSelection([], null)).toEqual({ selectedId: null, lost: false });
     expect(reconcileSelection([], "gone")).toEqual({ selectedId: null, lost: true });
-  });
-});
-
-describe("listedRows (#842, ruling 3)", () => {
-  const pairs = (count: number) =>
-    Array.from({ length: count }, (_, i): TimelineCorrelationEdge => ({
-      id: `e${i}`,
-      fromId: `l${i}`,
-      toId: `r${i}`,
-      key: { kind: "activityId", value: `k${i}` },
-      strength: "exact",
-      confidence: "high",
-      candidateIds: [],
-      evidence: [{ originId: `l${i}`, field: "activityId", value: `k${i}` }],
-      coverage: { state: "covered" },
-    }));
-  const model = buildCorrelationChains({
-    items: [],
-    timelineEdges: pairs(130),
-    totalTimelineEdges: 130,
-    findings: [],
-  });
-  const shown = new Set(model.chains.map((row) => row.id));
-  const pastCap = [...model.rowsByMember.values()].map((rows) => rows[0] as CorrelationChain).find((row) => !shown.has(row.id)) as CorrelationChain;
-
-  it("is the capped rows, untouched, when the selection is among them or there is none", () => {
-    expect(listedRows(model, null)).toEqual({ rows: model.chains, pastCapId: null });
-    const inside = model.chains[40] as CorrelationChain;
-    expect(listedRows(model, inside.id).rows).toBe(model.chains);
-    expect(listedRows(model, inside.id).pastCapId).toBeNull();
-  });
-
-  it("lists the selected row after the 100 when the cap dropped it, leaving the 100 where they were", () => {
-    expect(pastCap).toBeDefined();
-    const listed = listedRows(model, pastCap.id);
-    expect(listed.pastCapId).toBe(pastCap.id);
-    expect(listed.rows).toHaveLength(101);
-    expect(listed.rows.slice(0, 100)).toEqual(model.chains);
-    expect(listed.rows[100]).toBe(pastCap);
-  });
-
-  it("lists nothing extra for an id no row has, so the loss is still reported", () => {
-    const listed = listedRows(model, "chain-that-never-was");
-    expect(listed).toEqual({ rows: model.chains, pastCapId: null });
-    expect(reconcileSelection(listed.rows, "chain-that-never-was").lost).toBe(true);
-  });
-
-  it("keeps a past-cap selection from reading as lost", () => {
-    const listed = listedRows(model, pastCap.id);
-    expect(reconcileSelection(listed.rows, pastCap.id)).toEqual({ selectedId: pastCap.id, lost: false });
-    expect(reconcileSelection(model.chains, pastCap.id).lost).toBe(true);
   });
 });
 

@@ -16,14 +16,14 @@
  * store can change between the two and a target that cannot be consumed would stay armed for a later
  * load. It arms the target and switches to the Log view with no reload.
  */
-import { useMemo, type KeyboardEvent } from "react";
+import { useLayoutEffect, useMemo, useRef, type KeyboardEvent } from "react";
 import { Button, tokens } from "@fluentui/react-components";
 import { Copy16Regular, Open16Regular } from "@fluentui/react-icons";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
-import type { CorrelationSizes } from "./evtx-correlation-sizes";
+import type { CorrelationSizes } from "./EvtxCorrelationLanes";
 import {
   OPEN_IN_LOG_VIEWER_LABEL,
   WAIT_FOR_UPDATE_REASON,
@@ -60,6 +60,10 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
   const visuals = useEvtxVisualTokens();
   const { cardSecondary } = useRailTextColors();
   const view = useMemo(() => describeUnplaced(list), [list]);
+  const copyRequest = useRef(0);
+  useLayoutEffect(() => () => {
+    copyRequest.current += 1;
+  }, [list, updating]);
   const openFilePath = useLogStore((s) => s.openFilePath);
   const sourceOpenMode = useLogStore((s) => s.sourceOpenMode);
   const entries = useLogStore((s) => s.entries);
@@ -104,10 +108,12 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
   };
 
   const copy = async () => {
+    const request = ++copyRequest.current;
     try {
       await writeText(unplacedCopyText(view));
-      onReply("Copied the unplaced list as text.");
+      if (request === copyRequest.current) onReply("Copied the unplaced list as text.");
     } catch (error) {
+      if (request !== copyRequest.current) return;
       onFail(`Copy failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   };

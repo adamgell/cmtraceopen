@@ -33,7 +33,7 @@
  *    field cites the Rust that produces it.
  * 2. The analysis-session and diagnosis replies are NOT written by hand. They are the output of
  *    the real engine (`src-tauri/src/event_log/analysis_session.rs`) run over these records, and
- *    are committed in `event-log-engine-replies.json`. Regenerate with
+ *    are committed for the full dataset, time brush, both resizes and finding scope. Regenerate with
  *    `node e2e/fixtures/capture-event-log-replies.mjs` (see that script's header).
  */
 import { createHash } from "node:crypto";
@@ -52,7 +52,6 @@ import type {
 import type {
   EventLogAnalysisSessionStatus,
   EventLogAnalysisTimelinePage,
-  EventLogAnalysisTimelineWindow,
 } from "../../src/lib/commands";
 
 const COMPUTER = "CONTOSO-PC01";
@@ -94,9 +93,6 @@ export const ENGINE_CHUNK_RECORD_LIMIT = 1_000;
 export const ENGINE_PAGE_SIZE = 1_000;
 /** Fixed placeholder so a regeneration only changes the JSON when the engine's answer changes. */
 export const ENGINE_SESSION_ID = "00000000-0000-4000-8000-000000000828";
-
-/** Rows asked for per window call: CORRELATION_WINDOW_LIMIT in evtx-correlation-window.ts. */
-export const ENGINE_WINDOW_LIMIT = 1_000;
 
 const DM_PROVIDER = "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider";
 
@@ -446,7 +442,6 @@ export function engineInput(parseResult: EvtxParseResult) {
     chunkRecordLimit: ENGINE_CHUNK_RECORD_LIMIT,
     pageSize: ENGINE_PAGE_SIZE,
     sessionId: ENGINE_SESSION_ID,
-    timelineWindows: timelineWindowRequests(parseResult),
   };
 }
 
@@ -479,105 +474,53 @@ export interface EngineReplies {
   append: EventLogAnalysisSessionStatus[];
   finalize: EventLogAnalysisSessionStatus;
   timelinePages: { offset: number; limit: number; page: EventLogAnalysisTimelinePage }[];
-  /** One entry per window of `engineInput().timelineWindows`, in that order, as the engine answered. */
-  timelineWindows: {
-    name: string;
-    centerMs: number;
-    halfWidthMs: number;
-    startMs: number;
-    endMs: number;
-    limit: number;
-    window: EventLogAnalysisTimelineWindow;
-  }[];
   diagnosis: DiagnosisSummary;
 }
 
-/**
- * A record the specs select, named by what identifies it in this dataset: the channel it is in, its
- * event ID and its event record ID (unique in the dataset). Its `timestampEpoch` is read from the
- * dataset, never written down, so a change to the dataset moves the windows with it.
- */
-interface FixtureRecordRef {
-  channel: ChannelKey;
-  eventId: number;
-  eventRecordId: number;
-}
-
-/**
- * The windows the specs ask the engine for, and nothing else: the screenshot spec's
- * `evtx_query_analysis_timeline_window` override matches a request EXACTLY against these, so a
- * spec that asks for another center or another width trips the replay guard instead of being
- * answered with something that was never captured.
- *
- * - `dock`: the correlation dock's default width (+/-75 s, `DEFAULT_DOCK_WINDOW_MS`) around the
- *   record the "Correlation dock" capture selects: the "Auto MDM Enroll: Failed" (76) of the
- *   dataset's first Exact pair, whose 72 comes 6 s before it.
- * - `selectedContext`: +/-300 s (the Details context list, #843) around the record the "selected
- *   record" capture selects: the DeviceManagement 404 at record 89131. Nothing asks for it yet;
- *   it is captured here so the Details context's capture needs no second Rust change.
- */
-const TIMELINE_WINDOW_REQUESTS: readonly {
-  name: string;
-  record: FixtureRecordRef;
-  halfWidthMs: number;
-}[] = [
-  { name: "dock", record: { channel: "dm", eventId: 76, eventRecordId: 91915 }, halfWidthMs: 75_000 },
-  {
-    name: "selectedContext",
-    record: { channel: "dm", eventId: 404, eventRecordId: 89131 },
-    halfWidthMs: 300_000,
-  },
-];
-
-/**
- * The dataset record a named window is centered on, so a spec selects the very record the engine
- * was asked about. Throws when the dataset no longer holds it.
- */
-export function timelineWindowRecord(parseResult: EvtxParseResult, windowName: string): EvtxRecord {
-  const request = TIMELINE_WINDOW_REQUESTS.find((candidate) => candidate.name === windowName);
-  if (request === undefined) {
-    throw new Error(`[event-logs fixture] there is no window named "${windowName}"`);
-  }
-  const { record } = request;
-  const found = parseResult.records.find(
-    (candidate) =>
-      candidate.channel === CHANNELS[record.channel].name &&
-      candidate.eventId === record.eventId &&
-      candidate.eventRecordId === record.eventRecordId,
+/** Preserve append order, record identities and the unread Security source in every scope. */
+export function captureInputs(parseResult: EvtxParseResult) {
+  const start = Date.UTC(2026, 9, 6, 15, 40);
+  const end = Date.UTC(2026, 9, 6, 16);
+  const interval = 20 * 60 * 1000;
+  const range = (from: number, to: number) => parseResult.records.filter(
+    ({ timestampEpoch }) => timestampEpoch != null && timestampEpoch >= from && timestampEpoch < to,
   );
-  if (found === undefined) {
-    throw new Error(
-      `[event-logs fixture] window "${windowName}": no ${CHANNELS[record.channel].name} event ` +
-        `${record.eventId} with record ID ${record.eventRecordId} in the dataset`,
-    );
+  const brush = range(start, end);
+  const resizeStart = range(start - interval, end);
+  const resizeEnd = range(start - interval, end + interval);
+  const finding = parseResult.records.filter(
+    (record) => record.provider === DM_PROVIDER && record.eventId === 404 && record.eventRecordId === 89131,
+  );
+  if (brush.length !== 23 || resizeStart.length !== 44 || resizeEnd.length !== 62 || finding.length !== 1) {
+    throw new Error(`Unexpected scope counts: ${brush.length}, ${resizeStart.length}, ${resizeEnd.length}, ${finding.length}`);
   }
-  return found;
-}
-
-/** The window requests with their centers and bounds filled in from the dataset's own records. */
-export function timelineWindowRequests(parseResult: EvtxParseResult) {
-  return TIMELINE_WINDOW_REQUESTS.map(({ name, halfWidthMs }) => {
-    const centerMs = timelineWindowRecord(parseResult, name).timestampEpoch;
+  return [
+    { name: "full", records: parseResult.records },
+    { name: "brush", records: brush },
+    { name: "resize-start", records: resizeStart },
+    { name: "resize-end", records: resizeEnd },
+    { name: "finding", records: finding },
+  ].map(({ name, records }) => {
+    const stem = `./event-log-engine${name === "full" ? "" : `-${name}`}`;
     return {
       name,
-      centerMs,
-      halfWidthMs,
-      startMs: centerMs - halfWidthMs,
-      endMs: centerMs + halfWidthMs,
-      limit: ENGINE_WINDOW_LIMIT,
+      parseResult: { ...parseResult, records, totalRecords: records.length },
+      inputPath: fileURLToPath(new URL(`${stem}-input.json`, import.meta.url)),
+      repliesPath: fileURLToPath(new URL(`${stem}-replies.json`, import.meta.url)),
     };
   });
 }
 
-/** The exact engine input, committed so `cargo test` can replay it (see the capture script). */
-export const ENGINE_INPUT_PATH = fileURLToPath(
-  new URL("./event-log-engine-input.json", import.meta.url),
-);
-
-export const ENGINE_REPLIES_PATH = fileURLToPath(
-  new URL("./event-log-engine-replies.json", import.meta.url),
-);
-
-export function loadEngineReplies(): EngineReplies {
-  return JSON.parse(readFileSync(ENGINE_REPLIES_PATH, "utf8")) as EngineReplies;
+export function loadEngineReplays(parseResult: EvtxParseResult) {
+  const replays: Record<string, { records: EvtxRecord[]; replies: EngineReplies }> = {};
+  for (const { name, parseResult: scoped, repliesPath } of captureInputs(parseResult)) {
+    const replies = JSON.parse(readFileSync(repliesPath, "utf8")) as EngineReplies;
+    const hash = engineInputSha256(scoped);
+    if (replies.provenance.inputSha256 !== hash || replies.sessionId !== ENGINE_SESSION_ID) {
+      throw new Error(`Stale ${name} engine replies. Regenerate the Event Logs fixtures.`);
+    }
+    if (replays[hash]) throw new Error(`Duplicate engine input for ${name}`);
+    replays[hash] = { records: scoped.records, replies };
+  }
+  return replays;
 }

@@ -18,8 +18,12 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Copy16Regular, Filter16Regular } from "@fluentui/react-icons";
 import { LOG_MONOSPACE_FONT_FAMILY, LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
-import { CorrelationLegend, EvtxCorrelationLanes } from "./EvtxCorrelationLanes";
-import { correlationSizes, type CorrelationSizes } from "./evtx-correlation-sizes";
+import {
+  CorrelationLegend,
+  EvtxCorrelationLanes,
+  correlationSizes,
+  type CorrelationSizes,
+} from "./EvtxCorrelationLanes";
 import { EvtxCorrelationOverview } from "./EvtxCorrelationOverview";
 import { EvtxUnplacedList } from "./EvtxUnplacedList";
 import {
@@ -29,7 +33,6 @@ import {
   edgeErrorNotice,
   edgeInputNotice,
   keyKindLabel,
-  pastCapNotice,
   plotOmissionNotice,
   renderCapNotice,
   scanNotice,
@@ -38,12 +41,11 @@ import {
   whyHeading,
   whyStatement,
 } from "./evtx-correlation-copy";
-import type { CorrelationChain } from "./evtx-correlation-chains";
+import type { CorrelationChain, CorrelationChainStrength } from "./evtx-correlation-chains";
 import {
   resolveOriginRecords,
   scopeForChain,
 } from "./evtx-correlation-origin-index";
-import { resolveMarkerClick } from "./evtx-correlation-dock-model";
 import { zoomWindowFor, type ZoomState } from "./evtx-correlation-overview";
 import {
   lossStillTrue,
@@ -74,12 +76,10 @@ import {
   formatDelta,
   isPartialChain,
   keyHeader,
-  listedRows,
   memberLinkSummary,
   reconcileSelection,
   spanText,
   whyRows,
-  type ListedRows,
   type PlotMarker,
   type TimeWindow,
 } from "./evtx-correlation-view-model";
@@ -92,7 +92,6 @@ import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
 import { formatEventTime, timeZoneLabel } from "./evtx-time";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
-import { EvtxStrengthBadge } from "./EvtxStrengthBadge";
 import { useThrottledValue } from "./evtx-throttle";
 import type { TimelineItem } from "./unified-timeline";
 
@@ -110,7 +109,6 @@ interface ActionMessage {
 /** Message heads in the Sequence list; the full message is in the copied text. */
 const MESSAGE_HEAD_CHARS = 140;
 const NO_NEARBY: readonly TimelineItem[] = [];
-const NO_LISTED_ROWS: ListedRows = { rows: [], pastCapId: null };
 
 export interface EvtxCorrelationViewProps {
   /**
@@ -135,14 +133,6 @@ const useStyles = makeStyles({
     ":hover": { filter: "brightness(0.97)" },
   },
 });
-
-/** Why a click on a log entry's marker selected nothing (an archive text row is selected, so these are the rest). */
-const LOG_ENTRY_NO_SELECTION: Record<Extract<ReturnType<typeof resolveMarkerClick>, { kind: "nothing" }>["selectability"], string> = {
-  log: "This is a line of a log file with no record in the grid, so no record is selected.",
-  notLoaded: "No loaded log record matches this entry, so no record is selected.",
-  ambiguous: "More than one loaded log record matches this entry, so none is selected.",
-  noIdentity: "This entry has no usable record identity, so no record is selected.",
-};
 
 /**
  * The index of the records loaded NOW, built when a click needs it and not before. Loaded records
@@ -177,6 +167,44 @@ interface Palette {
   listSecondary: string;
   /** On the detail's surface (Background1). */
   caption: string;
+}
+
+function StrengthBadge({
+  strength,
+  selected,
+  palette,
+}: {
+  strength: CorrelationChainStrength;
+  selected: boolean;
+  palette: Palette;
+}) {
+  const badge = palette.visuals.strengths[strength];
+  // On a selected row the Exact badge's own fill IS the selection fill (1.00:1), so it is drawn on
+  // the surface color with its border and its text; the other badges already differ from it.
+  const background = selected && strength === "exact" ? tokens.colorNeutralBackground1 : badge.background;
+  const Icon = badge.Icon;
+  return (
+    <span
+      data-strength-badge={strength}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "3px",
+        padding: "1px 6px",
+        borderRadius: "8px",
+        fontSize: `${palette.sizes.label}px`,
+        fontWeight: 700,
+        lineHeight: 1.3,
+        backgroundColor: background,
+        color: badge.foreground,
+        border: `1px ${badge.borderStyle} ${badge.border}`,
+        whiteSpace: "nowrap",
+      }}
+    >
+      {Icon !== undefined && <Icon aria-hidden="true" style={{ width: "12px", height: "12px" }} />}
+      {STRENGTH_LABELS[strength]}
+    </span>
+  );
 }
 
 function ChainRow({
@@ -223,7 +251,7 @@ function ChainRow({
       }}
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
-        <EvtxStrengthBadge strength={chain.strength} selected={selected} visuals={palette.visuals} textSize={palette.sizes.label} />
+        <StrengthBadge strength={chain.strength} selected={selected} palette={palette} />
         <span
           style={{
             fontSize: `${sizes.label}px`,
@@ -396,7 +424,6 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const selectChain = useEvtxCorrelationStore((s) => s.selectChain);
   const unplacedOpen = useEvtxCorrelationStore((s) => s.unplacedOpen);
   const showUnplaced = useEvtxCorrelationStore((s) => s.showUnplaced);
-  const openedCount = useEvtxCorrelationStore((s) => s.openedCount);
   const listRef = useRef<HTMLDivElement>(null);
   const palette = useMemo<Palette>(
     () => ({
@@ -411,19 +438,13 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
   // One snapshot: all of these were stored together with the model.
   const { model, itemsById, origins, gaps, scan, unplaced, edges, hasItems } = data;
-  // The rows the list shows: the model's capped rows, and the selected row after them when the cap
-  // dropped it (the dock and the rail open a row by id, and it can be one of thousands).
-  const listed = useMemo(
-    () => (model === null ? NO_LISTED_ROWS : listedRows(model, selectedChainId)),
+  const reconciled = useMemo(
+    () => reconcileSelection(model?.chains ?? [], selectedChainId),
     [model, selectedChainId],
   );
-  const reconciled = useMemo(
-    () => reconcileSelection(listed.rows, selectedChainId),
-    [listed, selectedChainId],
-  );
   const chain = useMemo(
-    () => listed.rows.find((row) => row.id === reconciled.selectedId) ?? null,
-    [listed, reconciled.selectedId],
+    () => model?.chains.find((row) => row.id === reconciled.selectedId) ?? null,
+    [model, reconciled.selectedId],
   );
   // The "Not placed" pane: its list is the model's own (it was stored with it), null is no run, and
   // an unknown count is a list that is shown as unknown.
@@ -454,23 +475,13 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   }, [model, data.updating, showPane, unplacedOpen, reconciled.selectedId, reconciled.lost, selectedChainId, selectChain]);
   const lossFacts = useMemo<LossFacts>(
     () => ({
-      // The chains the list shows: the model's capped rows, and the selected row when the cap dropped it.
-      chainIds: listed.rows.map((row) => row.id),
+      chainIds: model?.chains.map((row) => row.id) ?? [],
       showPane,
       unplacedPresent,
       chainShown: chain !== null,
     }),
-    [listed, showPane, unplacedPresent, chain],
+    [model, showPane, unplacedPresent, chain],
   );
-  // A chain opened from outside (the dock's Open) replaces the selection a loss was about, so the loss
-  // is dropped with it. This runs after the reconcile above in the commit that applies the open: an
-  // opened id this model does not have is not a chain that was lost, and records no loss.
-  const seenOpened = useRef(openedCount);
-  useEffect(() => {
-    if (seenOpened.current === openedCount) return;
-    seenOpened.current = openedCount;
-    setLoss(null);
-  }, [openedCount]);
   // A record that stops being true (the pane is shown, the items are listed again, the chain is back)
   // is dropped, so it cannot come true again later and be said about something that did not happen.
   // A pick of a chain drops it in `pickChain`; a pick of Not placed shows the pane, which drops it here.
@@ -488,12 +499,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   // default. It reaches the plot as `undefined` for that default (null would mean no window at all)
   // and is never the time-range criterion.
   const [zoom, setZoom] = useState<ZoomState | null>(null);
-  const zoomWindow = zoomWindowFor(zoom, chain?.id ?? null);
   const defaultWindow = chain === null ? null : defaultLaneWindow(chain.startMs, chain.endMs);
+  const zoomChainId = chain !== null && defaultWindow !== null ? chain.id : null;
+  const zoomWindow = zoomWindowFor(zoom, zoomChainId);
   const defaultStartMs = defaultWindow?.startMs;
   const defaultEndMs = defaultWindow?.endMs;
   const bandWindow: TimeWindow | null = zoomWindow ?? defaultWindow;
-  const zoomChainId = chain?.id ?? null;
   const onBandChange = useCallback(
     (next: TimeWindow | null) => {
       if (zoomChainId === null) return;
@@ -546,11 +557,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     setShowAllWhy(false);
     setActionMessage(null);
   }, [chain?.id, showPane]);
-  // The band belongs to its chain: choosing another starts from that chain's default window, and so
-  // does coming back. (A live rebuild keeps the chain's id, so it keeps the band.)
+  // Keep the band only while the same chain retains a loaded position.
   useEffect(() => {
     setZoom(null);
-  }, [chain?.id]);
+  }, [zoomChainId]);
   const pickChain = useCallback(
     (chainId: string | null) => {
       setLoss(null);
@@ -594,7 +604,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const optionId = (index: number) => `${uid}-chain-${index}`;
   // The options of the listbox: the chains, then "Not placed" last when the session has unplaced items.
   const onListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const chains = listed.rows;
+    const chains = model?.chains ?? [];
     const count = chains.length + (unplacedPresent ? 1 : 0);
     const current = showPane ? chains.length : chains.findIndex((row) => row.id === reconciled.selectedId);
     const go = (index: number) => {
@@ -659,20 +669,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       if (data.updating || !hasItems) return;
       const item = itemsById.get(marker.id);
       if (item === undefined) return;
-      if (item.origin.kind === "log") {
-        // An archive text row is a grid record: the dock's resolver, over the strict log matcher.
-        const click = resolveMarkerClick(item.origin, useEvtxStore.getState().records);
-        if (click.kind === "select") {
-          setActionMessage(null);
-          selectRecordAndShowDetails(click.recordId);
-        } else {
-          reply(LOG_ENTRY_NO_SELECTION[click.selectability]);
-        }
-        return;
-      }
       const resolution = resolveOriginRecords(item.origin, loadedEvidenceIndex());
-      if (resolution.kind === "notEvent") return; // a log entry was handled above
-      if (resolution.kind === "noUsableIdentity") {
+      if (resolution.kind === "notEvent") {
+        reply("A text-log line is not an event record, so there is no record to select.");
+      } else if (resolution.kind === "noUsableIdentity") {
         reply("This entry has no usable record identity, so no record is selected.");
       } else if (resolution.records.length === 1) {
         setActionMessage(null);
@@ -804,9 +804,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       totalCount: model.totalCount,
       omittedCount: model.omittedCount,
     }),
-    listed.pastCapId === null ? null : pastCapNotice(model.chains.length),
   ].filter((text): text is string => text !== null);
-  const selectedIndex = showPane ? listed.rows.length : listed.rows.findIndex((row) => row.id === chain?.id);
+  const selectedIndex = showPane ? model.chains.length : model.chains.findIndex((row) => row.id === chain?.id);
   const header = chain === null ? null : keyHeader(chain.keys);
   const visibleSequence = sequence === null ? [] : showAllSequence ? sequence.entries : sequence.entries.slice(0, CORRELATION_SEQUENCE_INITIAL);
   const visibleWhy = showAllWhy ? why : why.slice(0, CORRELATION_SEQUENCE_INITIAL);
@@ -865,7 +864,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
             onKeyDown={onListKeyDown}
             style={{ overflowY: "auto", flex: model.chains.length > 0 ? 1 : undefined, minHeight: 0 }}
           >
-            {listed.rows.map((row, index) => (
+            {model.chains.map((row, index) => (
               <ChainRow
                 key={row.id}
                 chain={row}
@@ -878,7 +877,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
             ))}
             {unplacedPresent && (
               <NotPlacedRow
-                id={optionId(listed.rows.length)}
+                id={optionId(model.chains.length)}
                 view={unplacedView}
                 selected={showPane}
                 palette={palette}
@@ -950,7 +949,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                 >
                   {chainTitle(chain)}
                 </h2>
-                <EvtxStrengthBadge strength={chain.strength} visuals={palette.visuals} textSize={palette.sizes.label} />
+                <StrengthBadge strength={chain.strength} selected={false} palette={palette} />
               </div>
               <div style={{ fontSize: `${sizes.lane}px`, color: palette.caption, display: "flex", gap: "6px", flexWrap: "wrap" }}>
                 {header !== null && (
@@ -980,7 +979,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
             {plot !== null ? (
               <>
                 <EvtxCorrelationOverview
-                  chains={listed.rows}
+                  chains={model.chains}
                   selectedId={chain.id}
                   window={bandWindow}
                   onWindowChange={onBandChange}

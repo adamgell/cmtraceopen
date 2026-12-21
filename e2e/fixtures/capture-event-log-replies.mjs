@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 /**
- * Regenerates e2e/fixtures/event-log-engine-replies.json: the analysis-session and diagnosis
- * replies the Event Logs screenshot spec replays.
+ * Regenerates full, brushed, resized and finding-scoped Event Logs engine inputs and replies.
  *
  * Why this exists
  * ---------------
@@ -10,9 +9,7 @@
  * REAL engine (`EventLogAnalysisSession` in src-tauri/src/event_log/analysis_session.rs) over the
  * fixture's records and writes down exactly what it answers, with the same call sequence the UI
  * makes (event-analysis-session.ts): create, append in chunks of 1,000 records, finalize, every
- * timeline page of 1,000, the timeline windows the specs ask for (`timelineWindows` in the engine
- * input: the correlation dock's window and the Details context's, each centered on a named fixture
- * record), then diagnose with the coverage gaps.
+ * timeline page of 1,000, then diagnose with the coverage gaps.
  *
  * Why not the debug IPC bridge (127.0.0.1:1422)
  * ---------------------------------------------
@@ -24,17 +21,11 @@
  *
  * How it works
  * ------------
- * 1. Writes the fixture's records and gaps to `input.json` in a fresh `mkdtemp` directory under the
- *    OS temp dir. Nothing under e2e/fixtures is touched yet.
- * 2. Runs the committed, ignored, env-gated test `event_log::analysis_session::screenshot_replies::
- *    capture_event_log_replies` (src-tauri/src/event_log/analysis_session.rs) through `cargo test`,
- *    with CMTRACE_EVENT_LOG_REPLIES_INPUT pointing at that temp `input.json` and
- *    CMTRACE_EVENT_LOG_REPLIES_OUTPUT at `output.json` in the same temp directory. This script
- *    never edits a source file.
- * 3. Validates the engine output (it must exist, carry the expected sessionId and a diagnosis
- *    overview) and adds provenance (git commit, dirty flag, input and engine-source hashes).
- * 4. Only then publishes BOTH committed fixtures, event-log-engine-input.json and
- *    event-log-engine-replies.json, together through `publishFixtures`: each new file is staged
+ * 1. Writes each scope's records and gaps to a separate input file in a fresh temporary directory.
+ * 2. Runs the ignored capture_event_log_replies test for each scope with distinct temporary
+ *    input and output paths. The Rust test runs the real analysis engine.
+ * 3. Checks the session ID and diagnosis overview and adds provenance for every reply set.
+ * 4. Only then publishes all five input and reply pairs through `publishFixtures`. Each file is staged
  *    next to its target, existing targets are backed up, and the staged files are renamed into
  *    place (same directory, so each rename is atomic). If a rename fails, the files already
  *    renamed are restored from their backups. A failed or interrupted capture therefore leaves the
@@ -86,8 +77,7 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import {
   buildParseResult,
-  ENGINE_INPUT_PATH,
-  ENGINE_REPLIES_PATH,
+  captureInputs,
   engineInput,
   engineInputSha256,
 } from "./event-log-data.ts";
@@ -166,30 +156,32 @@ function publishFixtures(pairs) {
   }
 }
 
-const parseResult = buildParseResult();
+const inputs = captureInputs(buildParseResult());
+const sourceHash = engineSourceSha256();
 
 if (process.argv.includes("--check")) {
-  const { provenance } = JSON.parse(readFileSync(ENGINE_REPLIES_PATH, "utf8"));
   const problems = [];
-  if (provenance.inputSha256 !== engineInputSha256(parseResult)) {
-    problems.push("the dataset (event-log-data.ts) changed since capture");
-  }
-  let committedInput = null;
-  try {
-    committedInput = readFileSync(ENGINE_INPUT_PATH, "utf8");
-  } catch {
-    // Reported below.
-  }
-  if (committedInput !== JSON.stringify(engineInput(parseResult))) {
-    problems.push(
-      "event-log-engine-input.json is missing or differs from the dataset (event-log-data.ts)",
-    );
-  }
-  if (provenance.engineSourceSha256 !== engineSourceSha256()) {
-    problems.push("the engine changed since capture (src-tauri/src/event_log, parser crate, Cargo)");
+  for (const { name, parseResult, inputPath, repliesPath } of inputs) {
+    if (!existsSync(inputPath) || readFileSync(inputPath, "utf8") !== JSON.stringify(engineInput(parseResult))) {
+      problems.push(`${name} input is missing or differs from the dataset`);
+    }
+    if (!existsSync(repliesPath)) {
+      problems.push(`${name} replies are missing`);
+      continue;
+    }
+    const { provenance, sessionId, diagnosis } = JSON.parse(readFileSync(repliesPath, "utf8"));
+    if (sessionId !== engineInput(parseResult).sessionId || !diagnosis?.overview) {
+      problems.push(`${name} replies lack the expected session ID or diagnosis`);
+    }
+    if (provenance?.inputSha256 !== engineInputSha256(parseResult)) {
+      problems.push(`${name} dataset changed since capture`);
+    }
+    if (provenance?.engineSourceSha256 !== sourceHash) {
+      problems.push(`${name} engine sources changed since capture`);
+    }
   }
   if (problems.length > 0) {
-    console.error(`event-log-engine-replies.json is stale: ${problems.join("; ")}.`);
+    console.error(`Event Logs captures are stale: ${problems.join("; ")}.`);
     console.error("Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.");
     console.error(
       "(The cargo test event_log::analysis_session::screenshot_replies replays the committed " +
@@ -197,21 +189,18 @@ if (process.argv.includes("--check")) {
     );
     process.exit(1);
   }
-  console.log("event-log-engine-replies.json matches the dataset and the engine sources.");
+  console.log("Each Event Logs capture matches the dataset and the engine sources.");
   process.exit(0);
 }
 
-const tempDir = mkdtempSync(path.join(os.tmpdir(), "cmtrace-event-log-capture-"));
-// Nothing under e2e/fixtures is touched until the capture has succeeded and its output has been
-// validated, so a failed run leaves the committed input and replies exactly as they were.
-try {
-  const inputPath = path.join(tempDir, "input.json");
-  const outputPath = path.join(tempDir, "output.json");
+const engineCommit = git("rev-parse", "HEAD");
+const engineTreeDirty = git("status", "--porcelain", "--", ...DIRTY_PATHS) !== "";
+
+function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tempDir) {
+  const inputPath = path.join(tempDir, `${name}-input.json`);
+  const outputPath = path.join(tempDir, `${name}-output.json`);
   const inputText = JSON.stringify(engineInput(parseResult));
   writeFileSync(inputPath, inputText);
-
-  const engineCommit = git("rev-parse", "HEAD");
-  const engineTreeDirty = git("status", "--porcelain", "--", ...DIRTY_PATHS) !== "";
 
   execFileSync(
     "cargo",
@@ -234,12 +223,6 @@ try {
   if (engine.sessionId !== engineInput(parseResult).sessionId || !engine.diagnosis?.overview) {
     throw new Error("the capture output is not an engine reply set (missing sessionId or diagnosis)");
   }
-  if (
-    !Array.isArray(engine.timelineWindows) ||
-    engine.timelineWindows.length !== engineInput(parseResult).timelineWindows.length
-  ) {
-    throw new Error("the capture output holds no reply for some timeline window that was asked for");
-  }
   const replies = {
     about:
       "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the " +
@@ -251,23 +234,27 @@ try {
       engineTreeDirty,
       capturedBy: "e2e/fixtures/capture-event-log-replies.mjs",
       inputSha256: engineInputSha256(parseResult),
-      engineSourceSha256: engineSourceSha256(),
+      engineSourceSha256: sourceHash,
     },
     ...engine,
   };
   const repliesText = JSON.stringify(replies, null, 2) + "\n";
 
-  publishFixtures([
-    [ENGINE_INPUT_PATH, inputText],
-    [ENGINE_REPLIES_PATH, repliesText],
-  ]);
-
   console.log(
-    `wrote ${path.relative(REPO, ENGINE_REPLIES_PATH)} ` +
+    `captured ${path.relative(REPO, repliesPath)} ` +
       `(outcome ${replies.diagnosis.overview.outcome}, ` +
-      `${replies.diagnosis.overview.findingCount} findings, ` +
-      `${replies.timelineWindows.length} timeline windows, commit ${engineCommit})`,
+      `${replies.diagnosis.overview.findingCount} findings, commit ${engineCommit})`,
   );
+  return [
+    [targetInput, inputText],
+    [repliesPath, repliesText],
+  ];
+}
+
+const tempDir = mkdtempSync(path.join(os.tmpdir(), "cmtrace-event-log-capture-"));
+try {
+  const pairs = inputs.flatMap((input) => capture(input, tempDir));
+  publishFixtures(pairs);
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }
