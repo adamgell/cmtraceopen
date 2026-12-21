@@ -333,6 +333,7 @@ export interface DiagnosisFinding {
   title: string;
   summary: string;
   evidence: DiagnosisEvidence[];
+  evidenceOmitted: number;
   coverageGaps: DiagnosisCoverageGap[];
   recommendedChecks: string[];
 }
