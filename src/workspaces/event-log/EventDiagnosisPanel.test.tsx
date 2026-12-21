@@ -281,7 +281,8 @@ describe("EventDiagnosisPanel", () => {
       expandDiagnosis();
 
       const references = screen.getByText(/^Evidence:/);
-      const row = references.parentElement!;
+      const row = references.parentElement;
+      expect(row).not.toBeNull();
       expect(references.textContent?.match(/recordId=\d+/g)).toEqual([
         "recordId=12", "recordId=13", "recordId=14", "recordId=15",
       ]);
