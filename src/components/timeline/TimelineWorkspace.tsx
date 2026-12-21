@@ -151,7 +151,8 @@ export function TimelineWorkspace() {
             void buildTimelineFromSources(bundle.sources.map(source => ({ path: source.path, displayName: source.displayName }))).catch(() => {});
           }}>{building ? "Rebuilding…" : "Rebuild timeline"}</button>}
           {excludedSources.map(source => <div role="status" key={source.idx}>
-            Excluded {source.timestampExcluded} records from {source.displayName} because they have no absolute timestamp. They remain available in Log Explorer.
+            Excluded {source.timestampExcluded} records from {source.displayName} because they have no absolute timestamp.
+            {source.kind !== "intuneEvents" && " They remain available in Log Explorer."}
           </div>)}
           {bundle.errors.length > 0 && (
             <div role="alert" aria-label="Timeline source errors">
