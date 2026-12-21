@@ -29,6 +29,12 @@ const records = [
 ];
 const ids = (list: EvtxRecord[]) => list.map((r) => r.id);
 
+it("sorts missing times separately from epoch zero in both directions", () => {
+  const rows = [record(0, "B", 0), { ...records[1], timestampEpoch: null }, record(2, "B", -1)];
+  expect(ids(sortForGrid(rows, "time", "asc"))).toEqual([1, 2, 0]);
+  expect(ids(sortForGrid(rows, "time", "desc"))).toEqual([0, 2, 1]);
+});
+
 describe("renderedRecords", () => {
   it("is the sorted order with no grouping", () => {
     const sorted = sortForGrid(records, "time", "desc");

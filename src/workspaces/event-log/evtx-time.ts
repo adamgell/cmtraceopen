@@ -155,6 +155,11 @@ export function formatTimeRange(startMs: number, endMs: number, mode: EvtxTimeZo
     const clock = formatClock(epochMs, mode, withSeconds);
     return crossesDays ? `${MONTH_ABBREVIATIONS[month]} ${day} ${clock}` : clock;
   };
+  const startZone = timeZoneLabel(mode, startMs);
+  const endZone = timeZoneLabel(mode, endMs);
+  if (startZone !== endZone) {
+    return `${end(startMs)} (${startZone})${TIME_RANGE_SEPARATOR}${end(endMs)} (${endZone})`;
+  }
   return `${end(startMs)}${TIME_RANGE_SEPARATOR}${end(endMs)}`;
 }
 

@@ -43,7 +43,6 @@ import { useUiStore } from "../../stores/ui-store";
 import type { LogEntry } from "../../types/log";
 import { useEvtxStore } from "./evtx-store";
 import { EventLogWorkspace } from "./EventLogWorkspace";
-import type { LogEntry } from "../../types/log";
 import type { EvtxRecord } from "./types";
 
 const RECORD: EvtxRecord = {
@@ -170,26 +169,29 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
   });
 
   describe("the text logs the session is given", () => {
-    const logEntry = (n: number) => ({ id: n, lineNumber: n, message: `log ${n}` }) as unknown as LogEntry;
+    const logEntry = (n: number) => textLog(LOG_A, n);
     const lastRailProps = () =>
-      mocks.rail.mock.calls[mocks.rail.mock.calls.length - 1]?.[0] as { textLogCount?: number };
+      mocks.rail.mock.calls[mocks.rail.mock.calls.length - 1]?.[0] as { scopeLogCount?: number };
 
-    it("tells the rail how many, so its scope line can say they are not scoped", async () => {
+    it("reports only the active file's analysis entries to the rail", async () => {
       seed([RECORD]);
-      useLogStore.setState({ entries: [logEntry(1), logEntry(2), logEntry(3)], sourceOpenMode: "merged" });
+      const active = [logEntry(1), logEntry(2)];
+      useLogStore.setState({
+        entries: [...active, textLog(LOG_B, 3)],
+        activeSource: { kind: "file", path: LOG_A },
+        sourceOpenMode: "single-file",
+      });
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-      expect(mocks.buildAnalysis).toHaveBeenCalledWith(
-        expect.objectContaining({ entries: expect.arrayContaining([expect.objectContaining({ id: 1 })]) }),
-      );
-      expect(lastRailProps().textLogCount).toBe(3);
+      expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual(active);
+      expect(lastRailProps().scopeLogCount).toBe(active.length);
     });
 
     it("tells it none when the session holds no text log", async () => {
       seed([RECORD]);
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-      expect(lastRailProps().textLogCount).toBe(0);
+      expect(lastRailProps().scopeLogCount).toBe(0);
     });
 
     it("does not narrow them when an event criterion is set", async () => {
@@ -204,7 +206,7 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
           entries: [expect.objectContaining({ id: 1 }), expect.objectContaining({ id: 2 })],
         }),
       );
-      expect(lastRailProps().textLogCount).toBe(2);
+      expect(lastRailProps().scopeLogCount).toBe(2);
     });
   });
 

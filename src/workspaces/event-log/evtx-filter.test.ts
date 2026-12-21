@@ -669,6 +669,7 @@ describe("the fieldQuery quick-filter mode", () => {
     try {
       for (const query of ["provider:installer", "installer"]) {
         expect.soft(selectVisibleRecords({
+          ...NO_TRANSIENT,
           records: [installer],
           selectedChannels: new Set([installer.channel]),
           filterLevels: new Set(EVTX_LEVELS),
@@ -859,7 +860,7 @@ describe("source: matches the grid record's source label", () => {
 });
 
 describe("transient criteria in selectVisibleRecords", () => {
-  const at = (id: number, timestampEpoch: number, overrides: Partial<EvtxRecord> = {}) =>
+  const at = (id: number, timestampEpoch: number | null, overrides: Partial<EvtxRecord> = {}) =>
     record({ id, eventRecordId: id, timestampEpoch, ...overrides });
   const base = (records: EvtxRecord[]) => ({
     records,
@@ -888,16 +889,16 @@ describe("transient criteria in selectVisibleRecords", () => {
       expect(ids(right)).toEqual([3, 4]);
     });
 
-    it("places no record without a usable timestamp, even in a range that holds zero", () => {
-      const untimed = [at(1, 0), at(2, Number.NaN), at(3, -5), at(4, 150)];
-      expect(ids(selectVisibleRecords({ ...base(untimed), timeRange: { startMs: -10, endMs: 1000 } }))).toEqual([4]);
-      expect([0, Number.NaN, -5, Infinity].map((t) => hasUsableTimestamp(at(1, t)))).toEqual([
-        false,
-        false,
-        false,
-        false,
-      ]);
-      expect(hasUsableTimestamp(at(1, 1))).toBe(true);
+    it("places finite timestamps on either side of epoch zero and excludes missing clocks", () => {
+      const rows = [at(1, 0), at(2, Number.NaN), at(3, -5), at(4, 150), at(5, null)];
+      const input = { ...base(rows), timeRange: { startMs: -10, endMs: 1000 } };
+      expect(ids(selectVisibleRecords(input))).toEqual([1, 3, 4]);
+      expect(countHiddenForWantOfTimestamp(input)).toBe(2);
+      expect(isWithinTimeRange(at(1, 0), { startMs: 0, endMs: 1 })).toBe(true);
+      expect(isWithinTimeRange(at(1, 0), { startMs: -1, endMs: 0 })).toBe(false);
+      for (const timestamp of [null, Number.NaN, Infinity, -Infinity]) {
+        expect(hasUsableTimestamp(at(1, timestamp))).toBe(false);
+      }
     });
 
     it("changes nothing when it is null", () => {
@@ -983,10 +984,10 @@ describe("transient criteria in selectVisibleRecords", () => {
   describe("countHiddenForWantOfTimestamp", () => {
     const records = [
       at(1, 150),
-      at(2, 0, { message: "no clock" }),
+      at(2, null, { message: "no clock" }),
       at(3, Number.NaN, { message: "no clock either" }),
-      at(4, 0, { channel: "Elsewhere" }),
-      at(5, 0, { level: "Verbose" }),
+      at(4, null, { channel: "Elsewhere" }),
+      at(5, null, { level: "Verbose" }),
     ];
     const input = {
       ...base(records),
@@ -1014,10 +1015,10 @@ describe("transient criteria in selectVisibleRecords", () => {
       const mapped = (property: string, text: string) => [{ property, text, complete: true }];
       const mixed = [
         at(1, 150, { message: "disk failure", mapped: mapped("Path", "C:\\data") }),
-        at(2, 0, { message: "disk failure", mapped: mapped("Path", "D:\\data") }),
+        at(2, null, { message: "disk failure", mapped: mapped("Path", "D:\\data") }),
         at(3, Number.NaN, { message: "network down", channel: "System" }),
         at(4, -1, { message: "disk failure", level: "Warning" }),
-        at(5, 0, { message: "quiet", mapped: mapped("Other", "disk") }),
+        at(5, null, { message: "quiet", mapped: mapped("Other", "disk") }),
         at(6, 175, { message: "disk failure", channel: "System" }),
         at(7, 0, { message: "disk failure", channel: "Elsewhere" }),
         at(8, Infinity, { message: "disk failure", eventId: 7036 }),
@@ -1056,7 +1057,7 @@ describe("transient criteria in selectVisibleRecords", () => {
           }
         }
         const timed = Array.from({ length: 500 }, (_, i) => at(100 + i, 150));
-        const untimed = [at(1, 0), at(2, Number.NaN), at(3, -1)];
+        const untimed = [at(1, null), at(2, Number.NaN), at(3, Infinity)];
         const channels = new CountingChannels(["Application", "System"]);
         const count = countHiddenForWantOfTimestamp({
           ...base([...timed, ...untimed]),

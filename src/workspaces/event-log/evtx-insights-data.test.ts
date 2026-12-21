@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
-import { countByLevel, EVTX_LEVELS } from "./evtx-filter";
+import { countByLevel, countScopeReferences, EVTX_LEVELS } from "./evtx-filter";
 import {
   buildEvidenceIndex,
   buildSameIdSeries,
@@ -85,7 +85,7 @@ describe("buildSameIdSeries", () => {
     const window = [
       selected,
       record(2, { timestampEpoch: 5000 }),
-      record(3, { timestampEpoch: 0 }),
+      record(3, { timestampEpoch: null }),
       record(4, { timestampEpoch: Number.NaN }),
       record(5, { timestampEpoch: 9000, eventId: 999 }),
     ];
@@ -102,8 +102,18 @@ describe("buildSameIdSeries", () => {
     expect(series.occurrences).toBe(1);
   });
 
+  it("bins epoch zero and counts undated matches without binning them", () => {
+    const epoch = record(1, { timestampEpoch: 0 });
+    const missing = record(2, { timestampEpoch: null });
+    expect(buildSameIdSeries([missing, epoch], epoch, 2)).toEqual({
+      occurrences: 2,
+      bins: [1, 0],
+      firstEpoch: 0,
+    });
+  });
+
   it("returns no bins and no first time when no match has a usable timestamp", () => {
-    const selected = record(1, { timestampEpoch: 0 });
+    const selected = record(1, { timestampEpoch: null });
     expect(buildSameIdSeries([selected], selected)).toEqual({
       occurrences: 1,
       bins: [],
@@ -152,6 +162,7 @@ function findingWith(...refs: ReturnType<typeof evidence>[]): DiagnosisFinding {
     title: "t",
     summary: "s",
     evidence: refs,
+    evidenceOmitted: 0,
     coverageGaps: [],
     recommendedChecks: [],
   };
@@ -505,6 +516,22 @@ describe("scopeForFinding", () => {
       const loadedTwice = find(findingWith(evidence({ recordId: 1001 }), evidence({ recordId: 1001 })), loaded);
       expect(loadedTwice.references).toEqual([[loaded[0]]]);
       expect(loadedTwice.records).toEqual(loaded);
+    });
+
+    it("counts equivalent event identities once before and after pruning", () => {
+      const loaded = record(1);
+      const scope = find(findingWith(
+        evidence({ recordId: 1001 }),
+        evidence({ recordId: 1001, recordIdText: "0" }),
+        evidence({ recordId: 7, recordIdText: "1001" }),
+        evidence({ recordId: 9999 }),
+        evidence({ recordId: 9999, recordIdText: "" }),
+      ), [loaded]);
+      expect.soft(scope.records).toEqual([loaded]);
+      expect.soft(scope.references).toEqual([[loaded], []]);
+      expect.soft(scope.counts.notLoaded).toBe(1);
+      const pruned = scope.references.map((refs) => refs.filter((candidate) => candidate !== loaded));
+      expect(countScopeReferences(pruned, 0, false).notLoaded).toBe(2);
     });
 
     it("counts a reference with no usable identity once however often it is cited", () => {
