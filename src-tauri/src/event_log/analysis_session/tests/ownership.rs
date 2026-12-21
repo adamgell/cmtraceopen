@@ -208,12 +208,13 @@ fn zero_record_copies_keep_one_explicit_citation_in_either_order() {
 fn reused_record_number_keeps_both_activity_references_across_chunks() {
     let mut first = mdm_success_record(17);
     first.activity_id = Some("{00000001-0000-0000-0000-000000000000}".into());
-    first.timestamp_epoch = 1_788_091_217_000;
+    let first_epoch = 1_788_091_217_000;
+    first.timestamp_epoch = Some(first_epoch);
     let mut second = mdm_success_record(17);
     second.id += 1;
     second.activity_id = Some("{00000002-0000-0000-0000-000000000000}".into());
     second.timestamp = mdm_success_record(18).timestamp;
-    second.timestamp_epoch = first.timestamp_epoch + 1_000;
+    second.timestamp_epoch = Some(first_epoch + 1_000);
 
     let forward = finalized_session(vec![first.clone(), first.clone(), second.clone()]);
     let mut reversed = EventLogAnalysisSession::new("test-session".into());

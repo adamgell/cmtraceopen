@@ -1839,7 +1839,7 @@ describe("records that arrive in batches while the query runs", () => {
     ["select", "reply"],
     ["clear", "reply"],
   ])("honors an explicit %s during refresh when the old row returns in a %s", async (action, via) => {
-    const original = { ...streamedRecord("Application", 42), id: 0 };
+    const original = { ...streamedRecord("Application", 42), id: 0, timestampEpoch: 1_042 };
     const newer = { ...original, timestampEpoch: original.timestampEpoch + 1, message: "Selected event" };
     useEvtxStore.setState({
       channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],

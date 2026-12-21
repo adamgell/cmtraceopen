@@ -440,7 +440,7 @@ fn duplicate_event_rows_do_not_corroborate_themselves() {
     .is_empty());
 
     let mut later = first.clone();
-    later.timestamp_epoch = 2_000;
+    later.timestamp_epoch = Some(2_000);
     let mut distinct = build(&[], &copies[..1]);
     append(&mut distinct, &[], std::slice::from_ref(&later));
     assert_eq!(distinct, build(&[], &[first.clone(), later]));
@@ -451,7 +451,7 @@ fn duplicate_event_rows_do_not_corroborate_themselves() {
     );
 
     let mut undated = first.clone();
-    undated.timestamp_epoch = 0;
+    undated.timestamp_epoch = None;
     let mut unplaced = build(&[], std::slice::from_ref(&undated));
     append(&mut unplaced, &[], &[undated]);
     assert_eq!(unplaced.unplaced.len(), 2);
@@ -459,7 +459,7 @@ fn duplicate_event_rows_do_not_corroborate_themselves() {
 
     let mut peer = first.clone();
     peer.event_record_id += 1;
-    peer.timestamp_epoch = 3_000;
+    peer.timestamp_epoch = Some(3_000);
     peer.message = "related to first".into();
     append(&mut appended, &[], std::slice::from_ref(&peer));
     assert_eq!(appended, build(&[], &[first.clone(), first, peer]));
@@ -493,7 +493,7 @@ fn event_observation_is_independent_of_preview_budget() {
     let first = activity_event();
     let mut filler = first.clone();
     filler.activity_id = None;
-    filler.timestamp_epoch = 2_000;
+    filler.timestamp_epoch = Some(2_000);
     filler.message = "x".repeat(8 * 1024);
     let mut records = Vec::with_capacity(8194);
     for index in 0..8192 {
@@ -564,7 +564,7 @@ fn event_observation_keeps_distinct_undated_competitors() {
     use cmtraceopen_parser::unified_timeline::TimelineCorrelationStrength;
 
     let mut first = activity_event();
-    first.timestamp_epoch = 0;
+    first.timestamp_epoch = None;
     first.message = "first record".into();
     let mut second = first.clone();
     second.message = "second record".into();
@@ -666,7 +666,7 @@ mod native_observation_identity {
         let gap = event_record_reuse_gap();
         for (timestamp, reused) in [(1_000, false), (2_000, true)] {
             let mut other = first.clone();
-            other.timestamp_epoch = timestamp;
+            other.timestamp_epoch = Some(timestamp);
             let together = build(&[], &[first.clone(), other.clone()]);
             assert_eq!(together.coverage_gaps.contains(&gap), reused);
             let mut restored: UnifiedTimeline = serde_json::from_str(&wire).unwrap();
@@ -684,7 +684,7 @@ mod native_observation_identity {
 
         let first = activity_event();
         let mut later = first.clone();
-        later.timestamp_epoch = 2_000;
+        later.timestamp_epoch = Some(2_000);
         let built = build(&[], &[first.clone(), later]);
         assert!(built.coverage_gaps.contains(&event_record_reuse_gap()));
         let mut restored: UnifiedTimeline =
@@ -742,10 +742,10 @@ mod native_observation_identity {
         let a = activity_event();
         let mut b = a.clone();
         b.event_record_id += 1;
-        b.timestamp_epoch = 2_000;
+        b.timestamp_epoch = Some(2_000);
         let mut c = a.clone();
         c.event_record_id += 2;
-        c.timestamp_epoch = 3_000;
+        c.timestamp_epoch = Some(3_000);
         let built = build(&[], &[a.clone(), a, b, c]);
         let restored: UnifiedTimeline =
             serde_json::from_str(&serde_json::to_string(&built).unwrap()).unwrap();
@@ -764,7 +764,7 @@ mod native_observation_identity {
         let a = activity_event();
         let mut b = a.clone();
         b.event_record_id += 1;
-        b.timestamp_epoch = 2_000;
+        b.timestamp_epoch = Some(2_000);
         let native = build(&[], &[a.clone(), a, b]);
         let restored = serde_json::from_str(&serde_json::to_string(&native).unwrap()).unwrap();
         (native, restored)
@@ -781,7 +781,7 @@ mod native_observation_identity {
             first.channel = "Application".into();
             let mut peer = first.clone();
             peer.event_record_id += 1;
-            peer.timestamp_epoch = 2_000;
+            peer.timestamp_epoch = Some(2_000);
             let mut timeline = build(&[], &[first.clone(), peer]);
             let original = origin_id(&timeline.items[0].origin);
             assert_eq!(original.len(), width + 60);
@@ -922,7 +922,7 @@ mod native_observation_identity {
         let mut rows = vec![first.clone(); 11];
         let mut peer = first.clone();
         peer.event_record_id += 1;
-        peer.timestamp_epoch = 2_000;
+        peer.timestamp_epoch = Some(2_000);
         rows.push(peer);
         let mut native = build(&[], &rows);
         native.items.retain(|item| {
@@ -945,7 +945,7 @@ mod native_observation_identity {
             serde_json::from_str(&serde_json::to_string(&native).unwrap()).unwrap();
         let mut unrelated = first;
         unrelated.event_record_id += 2;
-        unrelated.timestamp_epoch = 3_000;
+        unrelated.timestamp_epoch = Some(3_000);
         unrelated.activity_id = Some("{second-activity}".into());
         let after = [native, restored].map(|mut timeline| {
             append(&mut timeline, &[], std::slice::from_ref(&unrelated));
@@ -1003,7 +1003,7 @@ mod native_observation_identity {
         let (before, restored_before) = original_copy_and_peer();
         let mut after = before.clone();
         let mut later = activity_event();
-        later.timestamp_epoch = 3_000;
+        later.timestamp_epoch = Some(3_000);
         append(&mut after, &[], &[later]);
         let restored: UnifiedTimeline =
             serde_json::from_str(&serde_json::to_string(&after).unwrap()).unwrap();
@@ -1128,7 +1128,7 @@ mod native_observation_identity {
             let mut rows = vec![activity_event(); count];
             for (index, row) in rows.iter_mut().enumerate() {
                 row.event_record_id = start + index as u64;
-                row.timestamp_epoch = time;
+                row.timestamp_epoch = Some(time);
             }
             rows
         };
@@ -1189,7 +1189,7 @@ mod native_observation_identity {
         // Earlier unrelated records displace the survivor without removing it.
         let mut noise = vec![activity_event(); MAX_TIMELINE_CORRELATION_ORIGINS];
         for (index, row) in noise.iter_mut().enumerate() {
-            row.timestamp_epoch = 500;
+            row.timestamp_epoch = Some(500);
             row.event_record_id = 100_000 + index as u64;
             row.activity_id = Some(format!("noise-{index}"));
         }
@@ -1478,7 +1478,7 @@ mod native_observation_identity {
         selected.items.remove(0);
         let mut c = activity_event();
         c.event_record_id += 2;
-        c.timestamp_epoch = 3_000;
+        c.timestamp_epoch = Some(3_000);
         append(&mut selected, &[], &[c]);
         assert_eq!(selected.items.len(), 3);
         assert_eq!(selected.edges.len(), 3, "{:?}", selected.edges);
@@ -1512,7 +1512,7 @@ mod native_observation_identity {
             selected.items.remove(0);
             let copy_id = origin_id(&selected.items[0].origin);
             let mut later = activity_event();
-            later.timestamp_epoch = 3_000;
+            later.timestamp_epoch = Some(3_000);
             append(&mut selected, &[], &[later]);
             assert_eq!(selected.items.len(), 3);
             assert_eq!(origin_id(&selected.items[0].origin), copy_id);
@@ -1540,7 +1540,7 @@ mod native_observation_identity {
             let mut unrelated = activity_event();
             unrelated.activity_id = Some("{unrelated}".into());
             unrelated.event_record_id += 100;
-            unrelated.timestamp_epoch = 4_000;
+            unrelated.timestamp_epoch = Some(4_000);
             append(&mut selected, &[], &[unrelated]);
             for edges in [&direct, &selected.edges] {
                 assert_eq!(edges.len(), 1);
@@ -1570,10 +1570,10 @@ mod native_observation_identity {
         }
         let mut b = activity_event();
         b.event_record_id += 1;
-        b.timestamp_epoch = 2_000;
+        b.timestamp_epoch = Some(2_000);
         let mut c = b.clone();
         c.event_record_id += 1;
-        c.timestamp_epoch = 3_000;
+        c.timestamp_epoch = Some(3_000);
         append(&mut selected, &[], &[b, c]);
         assert_eq!(selected.edges.len(), 3, "{:?}", selected.edges);
         assert!(selected
@@ -1654,7 +1654,7 @@ mod native_observation_identity {
             first.source_label = format!("{}{separator}long-recording.evtx", "A".repeat(240));
             let mut later = first.clone();
             later.source_label = first.source_label.to_ascii_lowercase();
-            later.timestamp_epoch = 2_000;
+            later.timestamp_epoch = Some(2_000);
             let rows = [first, later];
             let ids = rows
                 .each_ref()
@@ -1689,7 +1689,7 @@ mod native_observation_identity {
             first.source_label = format!("{prefix}Capture.evtx");
             let mut later = first.clone();
             later.source_label = format!("{prefix}capture.evtx");
-            later.timestamp_epoch = 2_000;
+            later.timestamp_epoch = Some(2_000);
             let rows = [first, later];
             let ids = rows
                 .each_ref()
