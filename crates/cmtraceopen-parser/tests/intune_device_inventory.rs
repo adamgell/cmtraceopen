@@ -273,6 +273,45 @@ fn invalid_offset_cannot_supply_or_inherit_rotation_evidence() {
 }
 
 #[test]
+fn generic_timestamp_headers_end_rotation_exception_context() {
+    for timestamp in [
+        "2026-07-30 13:05:02Z",
+        "2026-07-30 13:05:02,456-04:00",
+        "07/30/2026 13:05:02",
+        "Jul 30 13:05:02",
+        "13:05:02",
+    ] {
+        let content = format!(
+            "2026-07-30T13:05:01.1234567-04:00 Could not roll the inventory log over.\n\
+             {timestamp} Unhandled exception in service.\n\
+             System.Exception: Access denied."
+        );
+        for path in ["unrelated.log", "IntuneDeviceInventory.log"] {
+            assert_eq!(detect_dialect(path, &content), None, "{path}: {content}");
+            let (result, selection) = parse_with_dispatcher(&content, path, content.len() as u64);
+            assert_eq!(selection.parser, ParserKind::Timestamped);
+            assert_eq!(
+                selection.implementation,
+                ParserImplementation::GenericTimestamped
+            );
+            assert_eq!(selection.specialization, None);
+            assert_eq!(selection.record_framing, RecordFraming::PhysicalLine);
+            assert_eq!(result.entries.len(), 3);
+        }
+
+        let mixed = format!("{content}\n{ROTATION_FAILURE}");
+        let dialect = DeviceInventoryLogDialect::RotationFailure;
+        assert_eq!(detect_dialect("unrelated.log", &mixed), Some(dialect));
+        let (rows, _) = parse_content("unrelated.log", &mixed, dialect);
+        assert_eq!(rows[0].severity, Severity::Info);
+        assert_eq!(rows[0].message, "Could not roll the inventory log over.");
+        assert!(rows[1].message.contains("System.Exception: Access denied."));
+        assert_eq!(rows[1].severity, Severity::Info);
+        assert_eq!(rows.last().unwrap().severity, Severity::Error);
+    }
+}
+
+#[test]
 fn generic_iso_exception_needs_inventory_evidence_in_its_own_header() {
     for first in [
         "Completed an unrelated service operation.",

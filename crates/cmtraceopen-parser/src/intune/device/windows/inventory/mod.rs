@@ -12,6 +12,7 @@ use regex::{Captures, Regex};
 use std::sync::OnceLock;
 
 use crate::models::log_entry::{LogEntry, LogFormat, Severity};
+use crate::parser::timestamped::matches_any_timestamp;
 use crate::timestamp::{clock_has_leap_second, EvidenceTimestamp};
 
 /// Maximum UTF-8 byte length of one in-memory Device Inventory logical record.
@@ -202,7 +203,9 @@ fn is_record_header(dialect: DeviceInventoryLogDialect, line: &str) -> bool {
     match dialect {
         DeviceInventoryLogDialect::Harvester => harvester_re().is_match(line),
         DeviceInventoryLogDialect::InventoryAdaptor => adaptor_re().is_match(line),
-        DeviceInventoryLogDialect::RotationFailure => rotation_re().is_match(line),
+        DeviceInventoryLogDialect::RotationFailure => {
+            rotation_re().is_match(line) || matches_any_timestamp(line)
+        }
     }
 }
 
@@ -401,7 +404,13 @@ fn project_logical_record(
     // Rotation-failure severity can only be decided once continuations are
     // attached, because the failure evidence is usually the .NET exception
     // beneath the header rather than the header text itself.
-    if matches!(dialect, DeviceInventoryLogDialect::RotationFailure) {
+    if matches!(dialect, DeviceInventoryLogDialect::RotationFailure)
+        && framed_record
+            .content
+            .lines()
+            .next()
+            .is_some_and(|line| rotation_re().is_match(line))
+    {
         for record in records.iter_mut() {
             record.severity = if rotation_record_is_failure(&record.message) {
                 Severity::Error
@@ -527,6 +536,8 @@ fn has_rotation_failure_signature(content: &str) -> bool {
             if relevant_header && states_failure {
                 return true;
             }
+        } else if matches_any_timestamp(line) {
+            relevant_header = false;
         } else if relevant_header
             && has_dotnet_exception_type(line.trim_start(), lines.peek().copied())
         {
