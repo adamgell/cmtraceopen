@@ -968,6 +968,54 @@ fn an_unreadable_device_record_is_not_evidence_of_the_workload_owner() {
 }
 
 #[test]
+fn scan_source_respects_the_client_template() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        classify_update_client_event, NAMED_SERVICE_GUID,
+    };
+
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let scan = bundle
+        .events
+        .iter_mut()
+        .find(|event| event.event_id == 26)
+        .expect("the WSUS fixture carries the client scan");
+    scan.named_data
+        .retain(|field| !field.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
+    scan.named_data.push(IntuneNamedValue {
+        name: NAMED_SERVICE_GUID.to_owned(),
+        value: "{3DA21691-E39D-4da6-8A4B-B43877BCB1B7}".to_owned(),
+    });
+    for version in [None, Some(1), Some(0)] {
+        scan.event_version = version;
+        let observation = classify_update_client_event(scan).expect("event 26 is supported");
+        let expected = (version != Some(0)).then_some(UpdateSource::Wsus);
+        assert_eq!(observation.source, expected, "version {version:?}");
+    }
+}
+
+#[test]
+fn scan_source_requires_a_well_formed_service_guid() {
+    use cmtraceopen_parser::intune::device::windows::updates::source_for_service_id;
+
+    let unknown = "{00000000-0000-0000-0000-000000000009}";
+    assert_eq!(
+        source_for_service_id(unknown),
+        Some(UpdateSource::Unknown(unknown.to_owned()))
+    );
+    for malformed in [
+        "not-a-guid",
+        "{3DA21691-E39D-4da6-8A4B-B43877BCB1B7",
+        "3DA21691-E39D-4da6-8A4B-B43877BCB1B7}",
+        "{{3DA21691-E39D-4da6-8A4B-B43877BCB1B7}}",
+        "00000000-0000-0000-0000-00000000000Z",
+    ] {
+        assert_eq!(source_for_service_id(malformed), None, "{malformed}");
+    }
+}
+
+#[test]
 fn client_template_versions_preserve_supported_install_events() {
     let scenario = "policy-applied-update-installed-no-observed-restart";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
