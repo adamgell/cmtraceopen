@@ -7,6 +7,7 @@ import {
   mergeStructuredCoverageGaps,
   mergeTailCoverageDelivery,
   sourceCoverageMessages,
+  unmatchedReadErrors,
 } from "./evtx-coverage";
 import { compareEventTimes, type EvtxTimeZoneMode } from "./evtx-time";
 import { invoke } from "@tauri-apps/api/core";
@@ -818,6 +819,7 @@ function discardQueuedRefresh(): void {
 type LoadedChannelRead = ChannelRead & {
   filter: ServerFilter;
   limit: "zero" | "bounded" | "automaticCap" | null;
+  unmatchedErrors: string[];
 };
 const channelReadEpochs = new Map<string, LoadedChannelRead>();
 
@@ -1057,7 +1059,7 @@ async function invokeEventQuery(
   const result = await invokeChannelQuery(requestId, remoteMachine, channel, maxEvents, filter);
   const limit = maxEvents === 0 ? "zero"
     : maxEvents !== null && result.totalRecords >= maxEvents ? "bounded" : null;
-  return { result, read: { ...finishRead(), filter, limit } };
+  return { result, read: { ...finishRead(), filter, limit, unmatchedErrors: [] } };
 }
 
 async function invokeChannelQuery(
@@ -1820,7 +1822,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
                 requestId,
                 result,
                 liveCoverageSource(remoteMachine, ch),
-                read
+                read,
+                "automatic"
               );
               if (!isCurrentRequest(requestId)) return;
               mergeResult(ch, reconciliation, read);
@@ -2069,7 +2072,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         }
         await waitForStreamReconciliation(channel, requestId);
         if (!isCurrentRequest(requestId)) return;
-        const reconciliation = reconcileStreamedResult(channel, requestId, result, liveCoverageSource(remoteMachine, channel));
+        const reconciliation = reconcileStreamedResult(
+          channel, requestId, result, liveCoverageSource(remoteMachine, channel), read, "manual"
+        );
         if (!isCurrentRequest(requestId)) return;
         const { checked, records } = reconciliation;
         appendRecords(recordsToMerge, records);
@@ -2329,7 +2334,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           requestId,
           result,
           liveCoverageSource(remoteMachine, channel),
-          read
+          read,
+          "automatic"
         );
         if (!isCurrentRequest(requestId)) return;
         const { checked, records } = reconciliation;
@@ -3354,9 +3360,11 @@ function reconcileStreamedResult(
   requestId: string,
   result: EvtxParseResult,
   source: LiveCoverageSource,
-  automaticRead?: LoadedChannelRead | null
+  read: LoadedChannelRead | null,
+  mode: "automatic" | "manual"
 ): StreamReconciliation {
   const checked = assertParseResultShape(result);
+  if (read) read.unmatchedErrors = unmatchedReadErrors(checked);
   checked.coverageGaps = tagLiveCoverageGaps(checked.coverageGaps, source);
   const addReadLimit = (reason: string) => {
     checked.coverageGaps.push({ ...source, kind: "limitReached", reason });
@@ -3390,10 +3398,10 @@ function reconcileStreamedResult(
   if (recordShortfall) {
     addReadLimit(`${expected - records.length} of ${expected} events did not reach the view`);
   }
-  if (automaticRead && automaticRead.limit !== "zero" && records.length >= AUTO_LOAD_MAX_EVENTS) {
+  if (mode === "automatic" && read && read.limit !== "zero" && records.length >= AUTO_LOAD_MAX_EVENTS) {
     // The reconciled rows prove the bound was reached even if the reply undercounted them.
     // Only usable reads publish this stamp. A stopped or short stream still needs Load.
-    automaticRead.limit = "automaticCap";
+    read.limit = "automaticCap";
     addReadLimit(`newest ${AUTO_LOAD_MAX_EVENTS} events shown (the channel may hold more)`);
   }
   return {
@@ -3835,6 +3843,10 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
   const reportedGaps = new Set<string>();
   const currentPeriodHoleChannels = new Set<string>();
   for (const [channel, read] of readEpochs) {
+    for (const message of read.unmatchedErrors) {
+      reportedGaps.add(message);
+      currentPeriodHoleChannels.add(channel);
+    }
     if (read.filter.time?.kind !== "last" || read.filter.time.milliseconds !== windowResult.prior.lengthMs) continue;
     const startGap = channelStartGap(channel, read, anchorEpoch, windowResult.prior.lengthMs);
     if (startGap !== null) {
