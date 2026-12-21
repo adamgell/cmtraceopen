@@ -5,7 +5,7 @@
  */
 import { buildGroupedRows, type EvtxGroupField } from "./evtx-filter";
 import type { EvtxSortDirection, EvtxSortField } from "./evtx-store";
-import type { EvtxTimeZoneMode } from "./evtx-time";
+import { compareEventTimes, type EvtxTimeZoneMode } from "./evtx-time";
 import type { EvtxLevel, EvtxRecord } from "./types";
 
 const LEVEL_ORDER: Record<EvtxLevel, number> = {
@@ -25,7 +25,7 @@ export function compareRecords(
   let cmp = 0;
   switch (field) {
     case "time":
-      cmp = a.timestampEpoch - b.timestampEpoch;
+      cmp = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
       break;
     case "eventId":
       cmp = a.eventId - b.eventId;

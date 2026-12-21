@@ -38,6 +38,8 @@ import {
   findRecordById,
   findingForRecord,
   formatCount,
+  hasUsableTimestamp,
+  isWindowsEvent,
   neighborRecordId,
 } from "./evtx-insights-data";
 import { formatEventTime } from "./evtx-time";
@@ -79,8 +81,10 @@ function Sparkline({ bins, color }: { bins: number[]; color: string }) {
 }
 
 interface EvtxDetailPaneProps {
-  /** The visible records, for Previous and Next and the Same ID card. */
+  /** The visible records published for the Same ID card. */
   visibleRecords?: readonly EvtxRecord[];
+  /** Current grid membership while the rail's charts await publication. */
+  navigationRecords?: readonly EvtxRecord[];
   /** Actionable findings in display order, for the finding callout. */
   findings?: readonly DiagnosisFinding[];
 }
@@ -104,6 +108,7 @@ interface ErrorCodeMention {
 
 export function EvtxDetailPane({
   visibleRecords = NO_RECORDS,
+  navigationRecords = visibleRecords,
   findings = NO_FINDINGS,
 }: EvtxDetailPaneProps) {
   const markersByFile = useMarkerStore((s) => s.markersByFile);
@@ -139,29 +144,32 @@ export function EvtxDetailPane({
     () => findRecordById(records, selectedRecordId),
     [records, selectedRecordId],
   );
-  // The grid's rendered row order (sorted, grouped, collapsed groups skipped), so Previous and Next
-  // walk the rows the way they read. Memoized: `visibleRecords` is the rail's debounced set.
+  // Follow the current grid order, including grouping and collapsed rows.
   const ordered = useMemo(
     () =>
-      visibleRecords.length > 0
+      navigationRecords.length > 0
         ? renderedRecords(
-            sortForGrid(visibleRecords, sortField, sortDirection),
+            sortForGrid(navigationRecords, sortField, sortDirection),
             groupBy,
             collapsedGroups,
             timeZoneMode,
           )
         : NO_RECORDS,
-    [visibleRecords, sortField, sortDirection, groupBy, collapsedGroups, timeZoneMode],
+    [navigationRecords, sortField, sortDirection, groupBy, collapsedGroups, timeZoneMode],
   );
+  // A merge can renumber neighbors in place while membership and the selected ID stay fixed.
   const { previousId, nextId } = useMemo(
     () => ({
       previousId: neighborRecordId(ordered, selectedRecordId, -1),
       nextId: neighborRecordId(ordered, selectedRecordId, 1),
     }),
-    [ordered, selectedRecordId],
+    [ordered, selectedRecordId, records],
   );
   const sameId = useMemo(
-    () => (record && visibleRecords.length > 0 ? buildSameIdSeries(visibleRecords, record) : null),
+    () =>
+      record && isWindowsEvent(record) && visibleRecords.length > 0
+        ? buildSameIdSeries(visibleRecords, record)
+        : null,
     [record, visibleRecords],
   );
   const finding = useMemo(
@@ -223,12 +231,11 @@ export function EvtxDetailPane({
     if (record) loadEvtxMarkers([record.sourceLabel]);
   }, [record?.sourceLabel]);
 
-  // A different record starts on Details with its EventData collapsed.
-  const recordId = record?.id;
+  // Live merges keep each observation object while reassigning its grid ID.
   useEffect(() => {
     setSubTab("details");
     setShowAllEventData(false);
-  }, [recordId]);
+  }, [record]);
 
   if (!record) {
     return (
@@ -468,7 +475,9 @@ export function EvtxDetailPane({
               }}
             >
               <span style={{ fontFamily: tokens.fontFamilyNumeric }}>
-                {formatEventTime(record.timestampEpoch, timeZoneMode, record.timestamp)}
+                {hasUsableTimestamp(record)
+                  ? formatEventTime(record.timestampEpoch, timeZoneMode, record.timestamp)
+                  : "Time unavailable"}
               </span>
               {` · ${record.computer}`}
             </div>

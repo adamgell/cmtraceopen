@@ -59,7 +59,7 @@ describe("buildSameIdSeries", () => {
     const window = [
       selected,
       record(2, { timestampEpoch: 5000 }),
-      record(3, { timestampEpoch: 0 }),
+      record(3, { timestampEpoch: null }),
       record(4, { timestampEpoch: Number.NaN }),
       record(5, { timestampEpoch: 9000, eventId: 999 }),
     ];
@@ -76,8 +76,18 @@ describe("buildSameIdSeries", () => {
     expect(series.occurrences).toBe(1);
   });
 
+  it("bins epoch zero and counts undated matches without binning them", () => {
+    const epoch = record(1, { timestampEpoch: 0 });
+    const missing = record(2, { timestampEpoch: null });
+    expect(buildSameIdSeries([missing, epoch], epoch, 2)).toEqual({
+      occurrences: 2,
+      bins: [1, 0],
+      firstEpoch: 0,
+    });
+  });
+
   it("returns no bins and no first time when no match has a usable timestamp", () => {
-    const selected = record(1, { timestampEpoch: 0 });
+    const selected = record(1, { timestampEpoch: null });
     expect(buildSameIdSeries([selected], selected)).toEqual({
       occurrences: 1,
       bins: [],
@@ -126,6 +136,7 @@ function findingWith(...refs: ReturnType<typeof evidence>[]): DiagnosisFinding {
     title: "t",
     summary: "s",
     evidence: refs,
+    evidenceOmitted: 0,
     coverageGaps: [],
     recommendedChecks: [],
   };

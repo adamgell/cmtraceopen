@@ -1521,6 +1521,23 @@ describe("EventLogWorkspace fixtures", () => {
     expect(useEvtxLayoutStore.getState().panels.insights).toBe(false);
   });
 
+  it("scrolls an externally selected row into view again after selection was cleared", () => {
+    seedFixtureEvents();
+    const [only] = useEvtxStore.getState().records;
+    useEvtxStore.setState({ selectedRecordId: null });
+    render(<EventLogWorkspace />);
+
+    virtualizerState.scrollToIndex.mockClear();
+    act(() => useEvtxStore.getState().setSelectedRecordId(only.id));
+    expect(virtualizerState.scrollToIndex).toHaveBeenCalledWith(0, { align: "auto" });
+
+    virtualizerState.scrollToIndex.mockClear();
+    act(() => useEvtxStore.setState({ selectedRecordId: null }));
+    expect(virtualizerState.scrollToIndex).not.toHaveBeenCalled();
+    act(() => useEvtxStore.getState().setSelectedRecordId(only.id));
+    expect(virtualizerState.scrollToIndex).toHaveBeenCalledWith(0, { align: "auto" });
+  });
+
   it("scrolls a selection made outside the grid into view, but not when a live-tail renumber only changes the ids", () => {
     seedFixtureEvents();
     const [only] = useEvtxStore.getState().records;
