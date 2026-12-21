@@ -1399,7 +1399,7 @@ function isEventLogTailMode(value: unknown): value is EvtxTailStatus["mode"] {
 function isTailCoverage(value: unknown): value is EvtxCoverageGap[] {
   return Array.isArray(value) && value.length <= 256 && value.every((gap) =>
     isNativeCoverageGap(gap) && gap.source.trim().length > 0 &&
-    (gap.reason.trim().length > 0 || gap.kind === "tailDiagnosticsCoalesced" || gap.tailSequence !== undefined)
+    (gap.reason.trim().length > 0 || gap.kind === "tailDiagnosticsCoalesced")
   );
 }
 

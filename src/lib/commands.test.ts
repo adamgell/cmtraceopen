@@ -1392,6 +1392,8 @@ describe("event-log manifest commands", () => {
       { ...notice, tailSequence: 0 },
       { ...delivery, coalescedCount: "1" },
       { ...delivery, unreadChannel: "Application" },
+      { ...delivery, reason: "" },
+      { ...delivery, reason: " \t" },
       { ...delivery, tailSequence: undefined },
       { ...delivery, tailSequence: -1 },
       { ...delivery, tailSequence: 0.5 },
