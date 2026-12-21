@@ -82,7 +82,7 @@ function loadReadOf(
   const placed = returned
     .filter((record) => record.channel === channel)
     .map((record) => record.timestampEpoch)
-    .filter((at) => at > 0);
+    .filter((at): at is number => at !== null && Number.isFinite(at));
   return {
     readThrough,
     oldestPlacedMs: placed.length > 0 ? Math.min(...placed) : null,
@@ -352,7 +352,7 @@ describe("EvtxGroupedTable: selecting an expanded event (spec 9)", () => {
     const records = sampleRecords();
     const errors = records
       .filter((record) => record.eventId === 1000)
-      .sort((a, b) => b.timestampEpoch - a.timestampEpoch);
+      .sort((a, b) => (b.timestampEpoch ?? -Infinity) - (a.timestampEpoch ?? -Infinity));
     const view = renderTable({ result: summaries(records), onSelectRecord, selectedRecordId });
     fireEvent.click(disclosure(/^Event ID 1000/));
     return { errors, onSelectRecord, view };
@@ -659,6 +659,48 @@ describe("EvtxGroupedView", () => {
     useEvtxLayoutStore.setState({ activeView: "grouped" });
   });
 
+  it("labels each last-seen time with its own local offset", () => {
+    const offset = vi.spyOn(Date.prototype, "getTimezoneOffset").mockImplementation(function (this: Date) {
+      return this.getTime() === DAY_START ? 240 : 300;
+    });
+    try {
+      const records = [rec({ eventId: 1, at: DAY_START }), rec({ eventId: 2, at: NOW })];
+      useEvtxStore.setState({ records, sourceMode: "files", timeWindow: "all", timeZoneMode: "local", groupBy: [] });
+      render(<EvtxGroupedView records={records} nowEpoch={NOW} />);
+      const title = (id: number) => document.querySelector(`[data-group-value="${id}"] [data-evtx-grouped-last-seen]`)?.getAttribute("title");
+      expect(title(1)).toMatch(/ UTC-04:00$/);
+      expect(title(2)).toMatch(/ UTC-05:00$/);
+    } finally {
+      offset.mockRestore();
+    }
+  });
+
+  it("keeps the window and zone with the displayed groups until the next update", () => {
+    vi.useFakeTimers();
+    try {
+      const records = [rec({ at: NOW })];
+      useEvtxStore.setState({ records, sourceMode: "files", timeWindow: "all", timeZoneMode: "utc" });
+      render(<EvtxGroupedView records={records} nowEpoch={NOW} />);
+      const title = () => document.querySelector("[data-evtx-grouped-last-seen]")?.getAttribute("title");
+      act(() => { useEvtxStore.setState({ timeWindow: "1h", timeZoneMode: "local" }); });
+      expect(screen.getByRole("columnheader", { name: "All loaded trend" })).toBeInTheDocument();
+      expect(title()).toMatch(/ UTC$/);
+      act(() => vi.advanceTimersByTime(GROUPED_DEBOUNCE_MS));
+      expect(screen.getByRole("columnheader", { name: "1 h trend" })).toBeInTheDocument();
+      expect(title()).toMatch(/ UTC[+-]\d\d:\d\d$/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not offer archived text as Windows Event ID 0", () => {
+    const records = [rec({ originKind: "log", eventId: 0, sourceLabel: "archive.zip::agent.log" })];
+    useEvtxStore.setState({ records, sourceMode: "files", timeWindow: "all", groupBy: [] });
+    render(<EvtxGroupedView records={records} nowEpoch={NOW} />);
+    expect(screen.queryByRole("button", { name: /^Event ID 0,/ })).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("No Windows events");
+  });
+
   it("says it is loading rather than showing no groups while records load", () => {
     useEvtxStore.setState({ isLoading: true, records: [] });
     render(<EvtxGroupedView records={[]} nowEpoch={NOW} />);
@@ -907,7 +949,7 @@ describe("a channel the store loaded only up to its bound", () => {
     });
 
     it("records what the load returned: its count and its oldest placed time", async () => {
-      const unplaced = rec({ eventId: 4624, channel: "Security", at: 0 });
+      const unplaced = rec({ eventId: 4624, channel: "Security", timestampEpoch: null });
       replyWith([...beforeLoad(), unplaced]);
       liveSecurity(true);
       await useEvtxStore.getState().refreshLoadedChannels();
@@ -916,6 +958,18 @@ describe("a channel the store loaded only up to its bound", () => {
       // The unplaced record has no time; the oldest placed one is 15:00.
       expect(read?.oldestPlacedMs).toBe(NOW - 9 * HOUR);
       expect(read?.serverFiltered).toBe(false);
+    });
+
+    it.each([0, -10])("keeps %i as the oldest placed timestamp in a channel read", async (at) => {
+      await loadSecurity([
+        rec({ channel: "Security", timestampEpoch: null }),
+        rec({ channel: "Security", at }),
+        rec({ channel: "Security", at: 1000 }),
+      ]);
+      expect(useEvtxStore.getState().channelReadThrough.get("Security")).toMatchObject({
+        returnedCount: 3,
+        oldestPlacedMs: at,
+      });
     });
 
     it("marks a refresh under a level filter as server-filtered", async () => {
@@ -934,6 +988,39 @@ describe("a channel the store loaded only up to its bound", () => {
       expect(useEvtxStore.getState().channelReadThrough.get("Security")?.serverFiltered).toBe(true);
     });
 
+    describe.each(["enumerate", "query", "refresh"])("%s channel count evidence", (path) => {
+      const security = { name: "Security", eventCount: 0, sourceType: "live" };
+      it.each([
+        { label: "explicit zero", channels: [security], verified: true },
+        { label: "no channel row", channels: [], verified: false },
+        { label: "missing count", channels: [{ name: "Security", sourceType: "live" }], verified: false },
+        { label: "another channel only", channels: [{ ...security, name: "System" }], verified: false },
+        { label: "negative count", channels: [{ ...security, eventCount: -1 }], verified: false },
+        { label: "ambiguous count", channels: [security, { ...security, eventCount: 1 }], verified: false },
+      ])("requires the requested channel's own zero for an empty span ($label)", async ({ channels, verified }) => {
+        vi.mocked(invoke).mockImplementation(async (command: string, raw?: unknown) => {
+          if (command === "evtx_enumerate_channels") return [security];
+          const { requestId } = raw as { requestId: string };
+          listeners.get("evtx-record-stream-complete")?.({
+            payload: { requestId, channel: "Security", sequenceCount: 0, totalRecords: 0 },
+          });
+          return { records: [], channels, totalRecords: 0, parseErrors: 0, errorMessages: [] };
+        });
+        if (path === "enumerate") await useEvtxStore.getState().enumerateChannels();
+        else {
+          liveSecurity(path === "refresh");
+          if (path === "refresh") await useEvtxStore.getState().refreshLoadedChannels();
+          else await useEvtxStore.getState().queryChannels(["Security"]);
+        }
+        expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({ channels: ["Security"] }));
+        const state = useEvtxStore.getState();
+        expect(state.loadError).toBeNull();
+        const read = state.channelReadThrough.get("Security");
+        if (verified) expect(read).toMatchObject({ returnedCount: 0, oldestPlacedMs: null, serverFiltered: false });
+        else expect(read).toBeUndefined();
+      });
+    });
+
     it("marks the automatic load as server-filtered only when it carries a criterion", async () => {
       replyWith([]);
       await useEvtxStore.getState().enumerateChannels();
@@ -947,6 +1034,28 @@ describe("a channel the store loaded only up to its bound", () => {
       useEvtxStore.setState({ filterEventIds: "not-an-id" });
       await useEvtxStore.getState().enumerateChannels();
       expect(useEvtxStore.getState().channelReadThrough.get("Security")?.serverFiltered).toBe(true);
+    });
+
+    it("honors a synchronous reset when a reload drops the previous read stamp", async () => {
+      await loadSecurity(beforeLoad());
+      vi.mocked(invoke).mockClear();
+      let reset = false;
+      const unsubscribe = useEvtxStore.subscribe((current, previous) => {
+        if (reset || !previous.channelReadThrough.has("Security") || current.channelReadThrough.has("Security")) return;
+        reset = true;
+        current.reset();
+      });
+      try {
+        await useEvtxStore.getState().queryChannels(["Security"]);
+      } finally {
+        unsubscribe();
+      }
+      expect(reset).toBe(true);
+      const state = useEvtxStore.getState();
+      expect(state.isLoading).toBe(false);
+      expect(state.sourceMode).toBeNull();
+      expect(state.channelReadThrough.size).toBe(0);
+      expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "evtx_query_channels")).toBe(false);
     });
 
     it("drops a channel's stamp when it is reloaded, until that load lands", async () => {

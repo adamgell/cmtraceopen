@@ -487,10 +487,6 @@ test.describe("event-logs screenshots", () => {
     await expect(first).toHaveAttribute("aria-expanded", "true");
     await expect(grouped.getByRole("button", { name: /^Show all [\d,]+ in table$/ })).toBeVisible();
 
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-grouped.png"),
-      animations: "disabled",
-    });
+    await captureScreenshot(page, "event-logs-grouped.png", { ready: grouped });
   });
 });

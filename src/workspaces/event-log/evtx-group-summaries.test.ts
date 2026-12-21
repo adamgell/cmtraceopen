@@ -62,7 +62,7 @@ function loadRead(
   serverFiltered = false,
 ): ChannelReadRecord {
   const own = returned.filter((record) => record.channel === channel);
-  const placed = own.map((record) => record.timestampEpoch).filter((at) => at > 0);
+  const placed = own.map((record) => record.timestampEpoch).filter((at): at is number => at !== null && Number.isFinite(at));
   return {
     readThrough,
     oldestPlacedMs: placed.length > 0 ? Math.min(...placed) : null,
@@ -210,6 +210,25 @@ describe("buildGroupSummaries: grouping, counts and sort (spec 8.8)", () => {
     expect(byProvider.eventIds).toEqual([1, 2]);
   });
 
+  it("keeps archived text visible in its own table bucket for Event ID grouping", () => {
+    const event = rec({ originKind: "event", eventId: 0 });
+    const text = rec({ originKind: "log", eventId: 0 });
+    const rows = buildGroupedRows([event, text], ["eventId"], new Set());
+    expect(rows.map((row) => row.kind === "group" ? row.label : row.record)).toEqual([
+      "0", event, "(no Event ID)", text,
+    ]);
+  });
+
+  it("keeps a real Windows ID zero separate from the archived text placeholder", () => {
+    const event = rec({ originKind: "event", eventId: 0 });
+    const text = rec({ originKind: "log", eventId: 0, sourceLabel: "archive.zip::agent.log" });
+    const { summaries } = buildGroupSummaries(input({ records: [event, text], sourceMode: "files" }));
+    const zero = summaries.find((group) => group.value === "0");
+    expect(zero?.count).toBe(1);
+    expect(zero?.recent).toEqual([event]);
+    expect(summaries.filter((group) => group.eventIds.includes(0))).toEqual([zero]);
+  });
+
   it("returns no summaries for no records", () => {
     const result = buildGroupSummaries(input({ records: [] }));
     expect(result.summaries).toEqual([]);
@@ -247,13 +266,13 @@ describe("buildGroupSummaries: typical message and last seen", () => {
     const records = [
       rec({ at: DAY_START + 2 * HOUR }),
       rec({ at: DAY_START + 7 * HOUR }),
-      rec({ at: 0 }),
+      rec({ timestampEpoch: null }),
     ];
     expect(buildGroupSummaries(input({ records })).summaries[0].lastSeenMs).toBe(
       DAY_START + 7 * HOUR,
     );
     const none = buildGroupSummaries(
-      input({ records: [rec({ at: 0 })], timeWindow: "all" }),
+      input({ records: [rec({ timestampEpoch: null })], timeWindow: "all" }),
     );
     expect(none.summaries[0].lastSeenMs).toBeNull();
   });
@@ -271,7 +290,7 @@ describe("buildGroupSummaries: recent items", () => {
   });
 
   it("puts records without a timestamp after every timed one", () => {
-    const untimed = rec({ at: 0 });
+    const untimed = rec({ timestampEpoch: null });
     const timed = rec({ at: DAY_START + HOUR });
     const [summary] = buildGroupSummaries(
       input({ records: [untimed, timed], timeWindow: "all" }),
@@ -281,6 +300,22 @@ describe("buildGroupSummaries: recent items", () => {
 });
 
 describe("buildGroupSummaries: the 24-bin trend", () => {
+  it("places pre-epoch and epoch events while leaving missing time unplaced", () => {
+    const older = rec({ at: -24, message: "older" });
+    const epoch = rec({ at: 0, message: "epoch" });
+    const missing = rec({ timestampEpoch: null, message: "missing" });
+    const result = buildGroupSummaries(input({
+      records: [missing, older, epoch], timeWindow: "all", sourceMode: "files",
+    }));
+    expect(result.span).toEqual({ startMs: -24, endMs: 0 });
+    const [group] = result.summaries;
+    expect(group.lastSeenMs).toBe(0);
+    expect(group.typicalMessage).toBe("epoch");
+    expect(group.recent).toEqual([epoch, older, missing]);
+    expect(group.unplaced).toBe(1);
+    expect(group.trend).toEqual([1, ...Array(22).fill(0), 1]);
+  });
+
   it("spans the time window ending now, one bin per hour for 24 h", () => {
     const records = [
       rec({ at: DAY_START + 30 * 60 * 1000 }),
@@ -320,7 +355,7 @@ describe("buildGroupSummaries: the 24-bin trend", () => {
   });
 
   it("leaves events without a timestamp out of the bins and counts them as unplaced", () => {
-    const records = [rec({ at: 0 }), rec({ at: DAY_START + HOUR })];
+    const records = [rec({ timestampEpoch: null }), rec({ at: DAY_START + HOUR })];
     const [summary] = buildGroupSummaries(input({ records })).summaries;
     expect(summary.count).toBe(2);
     expect(summary.unplaced).toBe(1);
@@ -329,7 +364,7 @@ describe("buildGroupSummaries: the 24-bin trend", () => {
 
   it("has no span and an all-unknown trend when nothing loaded carries a timestamp", () => {
     const result = buildGroupSummaries(
-      input({ records: [rec({ at: 0 })], timeWindow: "all", sourceMode: "files" }),
+      input({ records: [rec({ timestampEpoch: null })], timeWindow: "all", sourceMode: "files" }),
     );
     expect(result.span).toBeNull();
     expect(result.summaries[0].trend.every((bin) => bin === null)).toBe(true);
@@ -546,7 +581,7 @@ describe("buildGroupSummaries: every channel in the visible scope must be read",
     });
 
     it("a load whose records all have unreadable times proves nothing", () => {
-      const unplaced = [0, 0, 0].map((at) => rec({ channel: "TaskScheduler", at }));
+      const unplaced = Array.from({ length: 3 }, () => rec({ channel: "TaskScheduler", timestampEpoch: null }));
       const read = { readThrough: NOW, oldestPlacedMs: null, returnedCount: 3, serverFiltered: false };
       expect(unknownButCounts(trendWith(read, unplaced))).toBe(true);
     });
@@ -695,6 +730,25 @@ describe("buildGroupSummaries: a live read ends where the load read, not at a re
 });
 
 describe("buildGroupSummaries: a file set is read file by file", () => {
+  it.each([
+    { name: "Windows only", selected: false, text: false, event: false, expected: 0 },
+    { name: "separate text-only channel", selected: true, text: true, event: false, expected: 0 },
+    { name: "mixed channel with one Windows instant", selected: true, text: true, event: true, expected: null },
+    { name: "selected channel with no records", selected: true, text: false, event: false, expected: null },
+  ])("preserves Windows trend coverage for $name", ({ selected, text, event, expected }) => {
+    const records = [rec({ at: DAY_START }), rec({ at: NOW })];
+    const loadedRecords = [...records];
+    if (text) loadedRecords.push(rec({ originKind: "log", channel: "Agent", sourceLabel: "agent.log" }));
+    if (event) loadedRecords.push(rec({ originKind: "event", channel: "Agent", sourceLabel: "Agent.evtx" }));
+    const { summaries: [group] } = buildGroupSummaries(input({
+      records, loadedRecords, sourceMode: "files", timeWindow: "all",
+      scopeChannels: selected ? ["System", "Agent"] : ["System"],
+    }));
+    expect(group.trend[0]).toBe(1);
+    expect(group.trend[12]).toBe(expected);
+    expect(group.trend[23]).toBe(1);
+  });
+
   it("knows a file only from its oldest to its newest event", () => {
     const records = [
       rec({ eventId: 2, channel: "Application", sourceLabel: "/x/Application.evtx", at: DAY_START + 6 * HOUR }),
@@ -888,8 +942,62 @@ describe("classifyChannelReads", () => {
     ["a message shown as raw data", "System: provider message unavailable; raw event data is shown instead"],
     ["a provider lookup that failed", "System: provider database lookup failed (Microsoft-Windows-X)"],
   ])("does not count %s as a loss", (_what, gap) => {
-    const read = classifyChannelReads({ ...base, tailCoverage: [gap] });
+    const read = classifyChannelReads({ ...base, legacyCoverage: [gap] });
     expect(read.kind("System")).toBe("complete");
+  });
+
+  it("uses typed tail evidence even when the reason resembles a harmless warning", () => {
+    const read = classifyChannelReads({
+      ...base,
+      tailCoverage: [
+        { source: "System", kind: "tailStart", reason: "unsupported" },
+        { source: "Setup", kind: "tailPollingFallback", reason: "subscription unavailable" },
+        { source: "Security", kind: "tailDelivery", reason: "live tail unavailable" },
+        { source: "Application", kind: "tailReceiptMissing", tailSequence: 3, reason: "batch missing" },
+      ],
+    });
+    expect(read.kind("System")).toBe("complete");
+    expect(read.kind("Setup")).toBe("complete");
+    expect(read.kind("Security")).toBe("incomplete");
+    expect(read.kind("Application")).toBe("incomplete");
+    expect(read.unattributedLoss).toBe(false);
+  });
+
+  it("attributes delivery evidence to the owning machine and keeps slashes in channel names", () => {
+    const read = classifyChannelReads({
+      ...base,
+      remoteMachine: "PC01",
+      channels: [...base.channels, live("Vendor/Operational")],
+      tailCoverage: [
+        { source: "PC01/Vendor/Operational", remoteMachine: "PC01", kind: "tailDiagnosticsCoalesced", coalescedCount: "3", reason: "omitted" },
+        { source: "PC02/System", remoteMachine: "PC02", kind: "tailDelivery", reason: "dropped batch" },
+        { source: "PC01/Setup", remoteMachine: "PC01", kind: "tailStop", reason: "stop failed" },
+      ],
+    });
+    expect(read.kind("Vendor/Operational")).toBe("incomplete");
+    expect(read.kind("System")).toBe("complete");
+    expect(read.kind("Setup")).toBe("complete");
+    expect(read.unattributedLoss).toBe(false);
+  });
+
+  it("keeps gaps unknown when a remote delivery has no verified machine", () => {
+    const read = classifyChannelReads({
+      ...base,
+      remoteMachine: "PC01",
+      tailCoverage: [{ source: "PC01/System", kind: "tailDelivery", reason: "events missing" }],
+    });
+    expect(read.unattributedLoss).toBe(true);
+  });
+
+  it("distinguishes a structured newest-only bound from a missing batch", () => {
+    const bound = { source: "Security", kind: "limitReached" as const, reason: CAP };
+    const read = classifyChannelReads({
+      ...base,
+      coverageDetails: [bound, { source: "System", kind: "limitReached", reason: "missing batch" }],
+      legacyCoverage: [formatCoverageGap(bound)],
+    });
+    expect(read.kind("Security")).toBe("complete");
+    expect(read.kind("System")).toBe("incomplete");
   });
 
   it("calls a manifest gap on the channel's file incomplete", () => {
@@ -909,7 +1017,7 @@ describe("classifyChannelReads", () => {
         "the parser's coalesced <coverage> gap",
         { coverageDetails: [{ source: "<coverage>", kind: "limit" as const, reason: "4,096 more gaps not listed" }] },
       ],
-      ["the tail's coalesced gap", { tailCoverage: ["<live tail coverage>: 12 more gaps not listed"] }],
+      ["an unattributed tail loss", { tailCoverage: [{ source: "<live tail coverage>", kind: "tailDelivery" as const, reason: "events were lost" }] }],
       ["a folder", { manifestCoverage: [{ kind: "invalidPattern" as const, path: "C:/logs/", reason: "bad" }] }],
       ["a gap string with no source", { legacyCoverage: ["events were lost"] }],
     ])("%s makes every channel's empty bins unknown", (_what, gaps) => {

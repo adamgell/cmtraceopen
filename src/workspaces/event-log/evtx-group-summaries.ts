@@ -70,13 +70,9 @@ const LEVEL_RANK: Record<EvtxLevel, number> = {
   Verbose: 4,
 };
 
-/**
- * The event's time in Unix milliseconds, or null when it has none. The backend writes 0 for a
- * timestamp it could not read, and a negative value predates any event log.
- */
 function placedMs(record: EvtxRecord): number | null {
   const epoch = record.timestampEpoch;
-  return Number.isFinite(epoch) && epoch > 0 ? epoch : null;
+  return epoch !== null && Number.isFinite(epoch) ? epoch : null;
 }
 
 // ── Which channels were read, from the coverage the store holds ─────────────
@@ -99,8 +95,8 @@ export interface ChannelReadInput {
   manifestCoverage: readonly EventLogSourceCoverage[];
   /** The store's gap strings (`coverageGaps`), "source: reason". */
   legacyCoverage: readonly string[];
-  /** The live tail's gap strings (`tailCoverageGaps`), "source: reason". */
-  tailCoverage: readonly string[];
+  /** Structured warnings and losses from the live tail. */
+  tailCoverage: readonly EvtxCoverageGap[];
   /**
    * True for the reason a load gives when it stopped at its bound and kept the newest events
    * (`isNewestOnlyGapReason` in `evtx-store.ts`, beside the code that writes it). That note loses
@@ -119,8 +115,10 @@ export interface ChannelReadInput {
  */
 export const MANIFEST_BUDGET_OMITTED_REASON = "later records/files were omitted";
 
-/** Kinds that leave every event in place: an unformatted message, or a source that holds none. */
-const COMPLETE_DESPITE_KINDS: ReadonlySet<EvtxCoverageGapKind> = new Set(["provider", "empty"]);
+/** Watch lifecycle diagnostics do not invalidate the earlier channel read. */
+const COMPLETE_DESPITE_KINDS: ReadonlySet<EvtxCoverageGapKind> = new Set([
+  "provider", "empty", "tailStart", "tailStop", "tailPollingFallback",
+]);
 
 /**
  * Gap strings that do not mean an event was lost: a tail that could not start or fell back to
@@ -129,7 +127,7 @@ const COMPLETE_DESPITE_KINDS: ReadonlySet<EvtxCoverageGapKind> = new Set(["provi
 const NEUTRAL_REASON =
   /\blive tail unavailable\b|polling fallback is active|raw event data is shown instead|provider database lookup failed/i;
 
-interface SourcedReason {
+interface SourcedReason extends Pick<EvtxCoverageGap, "remoteMachine" | "unreadChannel"> {
   source: string;
   reason: string;
   /** Null for a gap string, which carries no kind. */
@@ -217,14 +215,15 @@ export function classifyChannelReads(input: ChannelReadInput): ChannelReads {
 
   const structured: EvtxCoverageGap[] = [
     ...input.coverageDetails,
+    ...input.tailCoverage,
     ...input.manifestCoverage.map(({ path, kind, reason }) => ({ source: path, kind, reason })),
   ];
   // The store also writes each structured gap as a string (`formatCoverageGap`). That twin says
   // nothing new, and read without its kind it would turn a gap that loses no event into a loss.
   const twins = new Set(structured.map(formatCoverageGap));
   const gaps: SourcedReason[] = [
-    ...structured.map(({ source, kind, reason }) => ({ source, kind, reason })),
-    ...[...input.legacyCoverage, ...input.tailCoverage]
+    ...structured,
+    ...input.legacyCoverage
       .filter((text) => !twins.has(text.trim()))
       .map(parseGapString),
   ];
@@ -232,11 +231,25 @@ export function classifyChannelReads(input: ChannelReadInput): ChannelReads {
   const incomplete = new Set<string>();
   let unattributedLoss = false;
   for (const gap of gaps) {
-    const loss =
-      gap.kind !== null
-        ? !COMPLETE_DESPITE_KINDS.has(gap.kind)
-        : !input.isNewestOnlyReason(gap.reason) && !NEUTRAL_REASON.test(gap.reason);
+    if (gap.remoteMachine !== undefined && gap.remoteMachine !== input.remoteMachine) continue;
+    const loss = gap.kind === null
+      ? !input.isNewestOnlyReason(gap.reason) && !NEUTRAL_REASON.test(gap.reason)
+      : !COMPLETE_DESPITE_KINDS.has(gap.kind) &&
+        !(gap.kind === "limitReached" && input.isNewestOnlyReason(gap.reason));
     if (!loss) continue;
+    if (gap.remoteMachine !== undefined || gap.unreadChannel !== undefined ||
+        gap.kind === "tailDelivery" || gap.kind === "tailReceiptMissing" ||
+        gap.kind === "tailDiagnosticsCoalesced") {
+      const prefix = gap.remoteMachine === undefined ? "" : `${gap.remoteMachine}/`;
+      const channel = gap.unreadChannel ?? gap.source.slice(prefix.length);
+      if (gap.source !== prefix + channel || !channelNames.has(channel) ||
+          (gap.remoteMachine ?? null) !== input.remoteMachine) {
+        unattributedLoss = true;
+      } else {
+        incomplete.add(channel);
+      }
+      continue;
+    }
     if (gap.kind === "limit" && gap.reason.endsWith(MANIFEST_BUDGET_OMITTED_REASON)) {
       unattributedLoss = true;
       continue;
@@ -609,12 +622,32 @@ function compareValues(field: EvtxGroupField, a: string, b: string): number {
  * severe level), then count descending, then last seen (latest first), then the key, so the order
  * is total and stable.
  */
-export function buildGroupSummaries(input: GroupSummariesInput): GroupSummariesResult {
+export function buildGroupSummaries(source: GroupSummariesInput): GroupSummariesResult {
+  const windowsOnly = (rows: readonly EvtxRecord[]) => rows.some((row) => row.originKind === "log")
+    ? rows.filter((row) => row.originKind !== "log")
+    : rows;
+  const records = windowsOnly(source.records);
+  const input = {
+    ...source,
+    records,
+    loadedRecords: source.loadedRecords === source.records ? records : windowsOnly(source.loadedRecords),
+  };
   const span = trendSpan(input);
   let readBins: ReadBins | null = null;
   if (span !== null) {
     const spansOf = channelReadSpans(input, span);
     const scope = new Set(input.scopeChannels);
+    if (source.sourceMode === "files" && input.loadedRecords.length < source.loadedRecords.length) {
+      // Use the whole load. A filter can hide the only Windows event sharing a text channel's name.
+      const textOnly = new Set<string>();
+      for (const row of source.loadedRecords) {
+        if (row.originKind === "log") textOnly.add(row.channel);
+      }
+      for (const row of input.loadedRecords) textOnly.delete(row.channel);
+      for (const channel of textOnly) {
+        if (input.channelReads.kind(channel) === "complete") scope.delete(channel);
+      }
+    }
     const none = input.channelReads.unattributedLoss;
     readBins = {
       span,

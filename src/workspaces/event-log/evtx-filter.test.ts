@@ -52,6 +52,22 @@ const visible = (
   });
 
 describe("Event ID selectors", () => {
+  it("keeps archived text out of the Show all target for a genuine Windows Event 0", () => {
+    const event = record({ originKind: "event", eventId: 0 });
+    const text = record({ originKind: "log", id: 2, eventId: 0 });
+    const rows = [event, text];
+    expect(selectVisibleRecords({
+      records: rows,
+      selectedChannels: new Set(["Application"]),
+      filterLevels: new Set(["Information"]),
+      filterEventIds: "0",
+      filterSearch: "",
+    })).toEqual([event]);
+    expect(visible(quick({ mode: "eventIds", query: "0" }), rows)).toEqual([event]);
+    expect(visible(quick({ mode: "eventIds", query: "0", action: "hide" }), rows)).toEqual([text]);
+    expect(visible(quick(), rows)).toEqual(rows);
+  });
+
   it("returns no selectors for an empty filter", () => {
     expect(parseEventIdSelectors("   ")).toEqual({ selectors: [], invalid: false });
   });

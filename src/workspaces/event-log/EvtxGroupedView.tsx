@@ -538,7 +538,6 @@ export function EvtxGroupedTable({
   }, [activeKey, indexByKey]);
 
   const keyLabel = keyColumnLabel(field);
-  const zoneLabel = timeZoneLabel(timeZoneMode);
   const virtualRows = virtualizer.getVirtualItems();
   // The one tab stop must be in the DOM. When the active row has scrolled out of the rendered
   // window, the first rendered row takes it, so Tab never skips the view.
@@ -694,7 +693,7 @@ export function EvtxGroupedTable({
           title={
             summary.lastSeenMs === null
               ? undefined
-              : `${formatEventTime(summary.lastSeenMs, timeZoneMode)} ${zoneLabel}`
+              : `${formatEventTime(summary.lastSeenMs, timeZoneMode)} ${timeZoneLabel(timeZoneMode, summary.lastSeenMs)}`
           }
           style={{
             ...numeric,
@@ -785,7 +784,7 @@ export function EvtxGroupedTable({
             color: secondary,
           }}
         >
-          {record.timestampEpoch > 0
+          {record.timestampEpoch !== null && Number.isFinite(record.timestampEpoch)
             ? formatEventTime(record.timestampEpoch, timeZoneMode, record.timestamp)
             : "No timestamp"}
         </span>
@@ -1052,12 +1051,13 @@ export function EvtxGroupedView({ records, nowEpoch }: EvtxGroupedViewProps) {
   if (isLoading) return status("Loading events...");
   if (loadedRecords.length === 0) return status("No event log records loaded.");
   if (records.length === 0) return status("No records match the current filters.");
+  if (result.summaries.length === 0) return status("No Windows events match the current filters.");
 
   return (
     <EvtxGroupedTable
       result={result}
-      windowLabel={trendWindowLabel(timeWindow)}
-      timeZoneMode={timeZoneMode}
+      windowLabel={trendWindowLabel(settled.timeWindow)}
+      timeZoneMode={settled.timeZoneMode}
       metrics={metrics}
       theme={theme}
       onShowAll={showAll}
