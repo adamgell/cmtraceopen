@@ -4,9 +4,60 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-### Added
+### Fixed
 
-- **Insertion-string columns (#664)**: Show native insertion values as optional String 1–10 columns. Empty insertion positions and shorter records remain blank; records without positional data show “Unavailable”. Arranged columns remain available to hide and re-enable after loading narrower records or restoring a column configuration.
+- **Bounded session reads and narrower frontend file grants (#681)**: Session restore reads UTF-8 `.cmtrace` files through an asynchronous backend command with a 16 MiB precheck, opened-file validation, and a limit during reading. Final symbolic links, multiply linked files, and Windows reparse points are refused; parent directory aliases remain supported. Windows cloud-placeholder/reparse files require an ordinary non-reparse copy. JSON and session-shape validation stay in the frontend. The current Open Session menu still uses a picker; stored recent-session paths have no UI consumer yet. Broad frontend read/write command grants are replaced by text-file grants, preserving the dialog-provided path scope.
+- **Tailing around comparisons**: The comparison uses a fixed snapshot while the source log continues to receive live rows. Closing the comparison shows the updated log. Late tail events cannot refill a closed merged view.
+
+- **Merged tabs update live**: A tab made with Merge tabs now tails every one of its source files, starting where each file's tab had read to, and slots new lines into time order without re-sorting the whole timeline. Previously it was a snapshot of the moment it was created and kept tailing only the file that had been open. Pause, close, truncation/rotation and multi-line record amendments apply per source, and a source hidden in the merge legend keeps accumulating lines. Windows Firewall sources in a merged tab remain a snapshot.
+
+- **Verified Windows rollover history**: When a merged tab can verify that the old file was renamed, it keeps the preceding generation and any complete rows read from its archive. A buffered final line is included when the archive reaches a readable end. The replacement starts at line one. If a merged log misses a batch or replayed rows disagree with the displayed history, the tab shows **Partial coverage**. Live updates for that source pause across watcher restarts until a complete replacement arrives. Merging a log after truncation uses its current rows. Opening a log from macOS diagnostics stops the previous merged view from overwriting it.
+
+- **Untimestamped lines in merged tabs**: Lines with no timestamp of their own, such as stack-trace frames in timestamped text logs, now stay under the record above them in the same file instead of collecting at the end of the merged timeline. Their Date/Time column stays empty. Files with no timestamps at all are still placed after every timestamped entry, and correlated-entry lookup accounts for the new ordering.
+
+### Security
+
+- The webview now restricts production scripts to local assets and allows Tauri IPC for native commands (#681). The splash screen uses a linked stylesheet so the app can apply its layout and Fluent theme at runtime. Development builds use a separate policy for Vite.
+- Secure Boot elevation passes file paths as literal arguments and preserves PowerShell output and exit codes, including when a path contains spaces, apostrophes or brackets (#682).
+
+### Changed
+
+- **DsRegCmd separates MDM URL presence from confirmed enrollment (#869)**. `DsregcmdDerived` gains two public fields. When no evidence was collected, add `mdm_urls_present: None` and `confirmed_enrollment_count: None` to struct literals. See the [migration notes](crates/cmtraceopen-parser/README.md#versioning).
+  - `mdm_enrolled` is `Some(true)` when a registry entry has a reconciled `EnrollmentState` of 1 and a matching EnterpriseMgmt task GUID. `Some(false)` requires a readable Enrollments export with no entries and an empty EnterpriseMgmt task list with `querySucceeded` set to `true`. Missing task evidence or a nonempty query with no usable GUIDs leaves enrollment unknown (`None`).
+  - The verdict summary uses `mdmEnrolled`. The MDM Signals card uses `mdmUrlsPresent` for URL presence. It shows “Not enrolled” for a negative verdict and “Registry only” for confirmed enrollment without URLs. Only a negative verdict on an Entra-joined device raises `enrollment-missing-on-joined`.
+- **Find match contrast (#890)** now uses an outline so the severity text keeps its original background and contrast.
+
+### Fixed
+
+- **DsRegCmd short-identity exports (#646)**: Scrub classified identifiers from four bytes in exported narrative, including raw text that resembles a replacement token, while preserving tokens generated during that export. Tenant display names retain the six-byte floor.
+- **DsRegCmd blank fields (#646).** A blank `TenantId` or `DeviceId` stays blank when the next line starts with a recognized label. The next field keeps its own redaction rules.
+- **Diagnostic error codes (#909)**: Match whole error codes in Intune event links and DsRegCmd rules. Keep distinct Intune diagnostics linked to the same event when each cites the code.
+- **DsRegCmd enrollment evidence (#869, #883)**: Recognize braced and unbraced registry GUIDs and collect matching task GUIDs from the Windows Task Scheduler. Failed collections remain missing evidence. DsRegCmd leaves enrollment unknown when an Enrollments export with a UTF-16 byte order mark contains malformed or incomplete text. The Facts panel shows distinct registry GUIDs and confirmed enrollments separately. The multiple-enrollments finding requires two distinct registry entries with reconciled state 1 and matching task GUIDs.
+- **Windows nightly builds** (#1024). Nightly builds now use the signing process shipped in 1.6.4 so the timestamp server check no longer blocks MSI packaging.
+- **Opening logs from Finder** (#1067, #1080). On macOS, CMTrace Open now receives local `.log` files from Finder at launch and forwards later requests to the running window.
+- **DNS logging restoration (#731)**: Disable restores the five diagnostic settings saved before CMTrace Open enabled logging, including settings that were already enabled. Recovery survives restart, remains available after opening logs, and refuses automatic changes when the saved state is invalid or the server configuration conflicts. Logging configured outside the app has no Disable action.
+- Corrected bundled Tauri utility behavior for configuration, Android manifest updates, and resource paths used in Windows and AppImage builds.
+
+## [1.6.4] - 2026-12-16
+
+### Fixed
+
+- **Windows installer signing** (#1024). Release builds now sign each MSI after packaging to avoid failures when the packaging tool checks the timestamp server.
+- **Jump to log line** (#1053). Opening a deployment error or following a link into a merged log now selects the line in the correct file, even when several files share that line number. A rollover in another file no longer cancels the jump.
+- **Log selection and filters** (#1053). Reopening a live Windows Firewall log restores file order. Rolling over a file clears selections that pointed to replaced rows. Returning to a cached filter restores its results without showing errors or late results from another file.
+- **Timestamps and event recovery** (#1044). Preserve leap seconds and long fractional timestamps in Intune logs, keep ESP elapsed-time checks accurate across leap seconds, and report gaps when recovering Windows event records.
+
+### Changed
+
+- **DsRegCmd** (#917). A source card and section links replace the Analysis and Event Logs tabs. The sidebar shows capture time for live sources, marks capped channel counts as lower bounds, and restores your place when you return from Event Logs.
+- **Rust timestamps** (#1044). Migrated from Chrono to Jiff. Parser consumers using typed timestamps should update their imports and constructors. See the [parser notes](crates/cmtraceopen-parser/README.md#versioning).
+- **Builds and packaging** (#1044, #1049). Updated UUID, frontend tools, download metrics dependencies and pinned GitHub Actions. Linux builds now refresh Expat and check the versioned `linuxdeploy` file used to build AppImages.
+
+### Security
+
+- Removed Chrono from the Rust lockfile by limiting Tauri’s `serde_with` dependency to its macros. Updated Tokio to 1.54.1 to fix a timer race (#1044).
+- Updated the EVTX reader, ZIP archive reader, bundled SQLite library, and dependencies for cookies, JSON, and URLs to address security advisories.
+- GitHub Actions checkouts no longer save credentials. Only steps that need authenticated Git access receive them (#1048).
 
 ## [1.6.3] - 2026-10-20
 
@@ -47,7 +98,7 @@ All notable changes to this project will be documented in this file.
 
 - **DsRegCmd live capture reports evidence-write failures (#760)**: Connectivity, event-log, and scheduled-task evidence now report directory creation, serialization, and file-write errors instead of returning a successful capture with missing evidence.
 
-## [1.6.2]
+## [1.6.2] - 2026-10-05
 
 This release carries forward all product changes from the unpublished 1.6.1 draft: every commit from `v1.6.0` through `beeace2168fd9f6b00d654f5a892045a694d5e67` and the #786 product changes at `d0045359705a25ae1b7c1c903e857610f447b09e`. It also includes the exporter and Windows release-verification fixes below.
 
@@ -732,9 +783,11 @@ First stable release. Since v0.5.0, CMTrace Open has received a complete UX over
 - `font-kit` added for cross-platform system font enumeration.
 - picomatch bumped 4.0.3 → 4.0.4.
 
-## [0.6.0] - 2026-03-24
+## [0.6.0] - 2026-03-25
 
 ### Highlights
+
+This prerelease added an inline Find bar (Ctrl+F) with a match count, previous and next buttons, and case-sensitive search (#31). The desktop version was aligned to `0.6.0` for MSI packaging.
 
 Major UX overhaul and parser expansion. The log viewer now has dynamic columns derived from the detected parser, a severity icon column, resizable and reorderable columns, a collapsible sidebar, workspace dropdown, multi-file tabs, and a font family picker. Five new log parsers added. The Software Deployment workspace now analyzes folders for MSI/PSADT/Burn deployment outcomes.
 
@@ -781,6 +834,29 @@ Major UX overhaul and parser expansion. The log viewer now has dynamic columns d
 - Tab strip overflow dropdown now works (was clipped by `overflow: hidden`).
 - Sidebar routing for deployment and macOS workspaces (was falling through to DSRegCmd).
 
+## [0.6.0-pre1] - 2026-03-24
+
+- Previewed the workspace picker, dynamic columns, five new parsers, the Deployment workspace and system fonts. The 0.6.0 entry above covers these changes in detail. [Preview commits](https://github.com/adamgell/cmtraceopen/compare/v0.5.1...v0.6.0-pre1)
+
+## [0.5.1] - 2026-03-22
+
+- Added signing and notarization for macOS releases. Corrected the HTML entry filename so Vite could build the app. [Release commits](https://github.com/adamgell/cmtraceopen/compare/v0.5.0...v0.5.1)
+
+## [0.5.0] - 2026-03-21
+
+- Added macOS Diagnostics with five tabs, including installed packages, simplified Intune unified logs and configuration profiles that can be read without root access.
+- Added eight themes, a toolbar theme picker, a splash screen and the campfire icon. [Release commits](https://github.com/adamgell/cmtraceopen/compare/v0.4.0...v0.5.0)
+
+## [0.4.0] - 2026-03-16
+
+- Expanded DSRegCmd with join diagnostics, registry evidence, endpoint connectivity tests and events from five Windows channels (#15, #16).
+- Extended text sizing across workspaces and fixed the accessible color palette resetting after a restart (#11). [Release notes](https://github.com/adamgell/cmtraceopen/releases/tag/v0.4.0)
+
+## [0.3.1] - 2026-03-14
+
+- Added separate text sizes for the log list and details pane, menu and keyboard controls for adjusting text, and a choice of severity colors.
+- Fixed a Linux build check by limiting a Windows import to Windows builds (#10). [Prerelease notes](https://github.com/adamgell/cmtraceopen/releases/tag/0.3.1)
+
 ## [0.3.0] - 2026-03-13
 
 ### Highlights
@@ -819,3 +895,9 @@ The DSRegCmd workspace main view.
 - Existing log-viewing and Intune analysis workflows remain intact.
 - Windows users opening `.log` or `.lo_` files through Explorer can now route those files directly into CMTrace Open after association is enabled.
 - DSRegCmd troubleshooting is most effective when using live capture or a complete evidence bundle that includes registry artifacts.
+
+## [0.2.0] - 2026-03-12
+
+- The [initial beta](https://github.com/adamgell/cmtraceopen/tree/v0.2.0) detected CCM, simple and plain-text logs and supported live tailing, search, filtering, highlighting and error lookup.
+- Intune Management Extension analysis showed an event timeline, a summary dashboard and download statistics.
+- Signed Windows executables and MSI installers were available for x64 and ARM64.
