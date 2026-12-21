@@ -167,6 +167,22 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_window_state::Builder::default().build());
 
+    #[cfg(feature = "event-log")]
+    let builder = builder.on_page_load(|webview, payload| {
+        use tauri::Manager as _;
+
+        let state = webview.state::<AppState>();
+        let Ok(mut registry) = state.event_log_query_cancels.lock() else {
+            log::error!("event log cancel registry lock was poisoned during navigation");
+            return;
+        };
+        event_log::commands::handle_query_page_load(
+            &mut registry,
+            webview.label(),
+            payload.event(),
+        );
+    });
+
     let app = builder
         // Persistent file logging (issue #193): the backend already uses the
         // `log` facade throughout, but no logger backend was ever registered so
@@ -454,6 +470,8 @@ pub fn run() {
             event_log::commands::evtx_query_remote_channels,
             #[cfg(feature = "event-log")]
             event_log::commands::evtx_cancel_channel_query,
+            #[cfg(feature = "event-log")]
+            event_log::commands::evtx_comparison_page_epoch,
             #[cfg(feature = "event-log")]
             event_log::commands::evtx_register_channel_query,
             #[cfg(feature = "event-log")]

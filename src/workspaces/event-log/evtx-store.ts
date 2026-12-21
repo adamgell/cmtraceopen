@@ -3563,9 +3563,16 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
   };
   const request = { requestId: session.requestId };
   const projection = comparisonProjection(visibility);
+  let registered = false;
   const pool = (async () => {
     try {
-      await invoke("evtx_register_channel_query", request);
+      const pageEpoch = await invoke<unknown>("evtx_comparison_page_epoch");
+      if (!session.isActive()) return;
+      if (typeof pageEpoch !== "number" || !Number.isInteger(pageEpoch) || pageEpoch <= 0 || pageEpoch >= 0xffff_ffff) {
+        throw new Error("Invalid comparison page epoch.");
+      }
+      await invoke("evtx_register_channel_query", { ...request, pageEpoch });
+      registered = true;
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       for (const channel of channels) session.failed(channel, reason);
@@ -3595,6 +3602,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
       session.replied(channel, result);
     });
   })().finally(async () => {
+    if (!registered) return;
     // Keep the shared flag until all issued workers have settled, even when the UI returns early.
     try {
       await invoke("evtx_release_channel_query", request);

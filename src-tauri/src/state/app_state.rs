@@ -57,6 +57,14 @@ pub(crate) struct EventLogQueryCancel {
     pub in_flight: AtomicUsize,
 }
 
+#[cfg(feature = "event-log")]
+#[derive(Default)]
+pub(crate) struct EventLogQueryRegistry {
+    pub requests: HashMap<String, Arc<EventLogQueryCancel>>,
+    pub page_epoch: u32,
+    pub loading: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum TailSessionLease {
     Ordinary(u64),
@@ -132,14 +140,9 @@ pub struct AppState {
     /// Backend-owned, bounded-transport GUI export sessions keyed by opaque session id.
     #[cfg(feature = "event-log")]
     pub(crate) event_log_export_sessions: Arc<Mutex<EventLogExportSessionRegistry>>,
-    /// Cancellation flags for in-flight live channel queries, keyed by request id.
-    ///
-    /// A query registers its flag before the read starts and removes it when the read settles, so
-    /// the registry holds at most one entry per in-flight request. Held behind an `Arc` like the
-    /// session registries so a command can take a cheap handle into a blocking task and still
-    /// clean its entry up afterwards.
+    /// Page ownership and channel registration change under the same lock.
     #[cfg(feature = "event-log")]
-    pub(crate) event_log_query_cancels: Arc<Mutex<HashMap<String, Arc<EventLogQueryCancel>>>>,
+    pub(crate) event_log_query_cancels: Arc<Mutex<EventLogQueryRegistry>>,
 }
 
 impl AppState {
@@ -187,7 +190,7 @@ impl AppState {
             #[cfg(feature = "event-log")]
             event_log_export_sessions: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "event-log")]
-            event_log_query_cancels: Arc::new(Mutex::new(HashMap::new())),
+            event_log_query_cancels: Arc::new(Mutex::new(EventLogQueryRegistry::default())),
         }
     }
 

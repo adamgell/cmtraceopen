@@ -80,10 +80,13 @@ interface PendingQuery {
 
 let queries: PendingQuery[] = [];
 
+const PAGE_EPOCH = 37;
+
 function installBridge(): void {
   queries = [];
   invoke.mockReset();
   invoke.mockImplementation((name: string, rawArgs: unknown) => {
+    if (name === "evtx_comparison_page_epoch") return Promise.resolve(PAGE_EPOCH);
     if (name === "evtx_query_channels" || name === "evtx_query_remote_channels") {
       return new Promise((resolve, reject) =>
         queries.push({ name, args: rawArgs as QueryArgs, resolve, reject })
@@ -252,11 +255,17 @@ function streamedReply(args: QueryArgs, rows: EvtxRecord[], coverageGaps: unknow
  */
 async function loadLive(names: string[]): Promise<void> {
   const previous = invoke.getMockImplementation();
-  invoke.mockImplementation(async (_name: string, rawArgs: unknown) =>
-    streamedReply(rawArgs as QueryArgs, [])
+  if (!previous) throw new Error("Expected the Tauri mock bridge before loading channels");
+  invoke.mockImplementation(async (name: string, rawArgs: unknown) =>
+    name === "evtx_query_channels" || name === "evtx_query_remote_channels"
+      ? streamedReply(rawArgs as QueryArgs, [])
+      : previous(name, rawArgs)
   );
-  await withClockRunning(useEvtxStore.getState().queryChannels(names));
-  if (previous) invoke.mockImplementation(previous);
+  try {
+    await withClockRunning(useEvtxStore.getState().queryChannels(names));
+  } finally {
+    invoke.mockImplementation(previous);
+  }
 }
 
 /** Runs a real load with `Date` frozen at `epoch`, which is therefore when each channel was read. */
@@ -313,7 +322,8 @@ async function resetStore(overrides: Record<string, unknown> = {}) {
     selectedRecordId: null,
     ...overrides,
   });
-  // The load that set the view up is not part of what a test observes of the bridge.
+  // A fresh view must not inherit pending-query references or calls from the previous view.
+  queries = [];
   invoke.mockClear();
 }
 
@@ -1659,22 +1669,60 @@ describe("comparing loaded files with their previous period", () => {
 });
 
 describe("a comparison is invalidated by what it compared", () => {
-  it("skips native scans when invalidated during cancellation registration", async () => {
-    let acknowledgeRegistration!: () => void;
-    const acknowledgement = new Promise<void>((resolve) => {
-      acknowledgeRegistration = resolve;
-    });
+  function holdReply(command: string, value: number | undefined) {
     const bridge = invoke.getMockImplementation();
-    if (!bridge) throw new Error("Expected the Tauri mock bridge before cancellation registration");
-    invoke.mockImplementation((name, args) =>
-      name === "evtx_register_channel_query" ? acknowledgement : bridge(name, args)
-    );
+    if (!bridge) throw new Error("Expected the Tauri mock bridge");
+    let reply: (() => void) | undefined;
+    invoke.mockImplementation((name, args) => {
+      if (name !== command) return bridge(name, args);
+      return new Promise<number | undefined>((resolve) => {
+        reply = () => resolve(value);
+      });
+    });
+    return () => {
+      if (!reply) throw new Error(`No pending ${command}`);
+      reply();
+    };
+  }
 
+  it.each([undefined, "37", 0, -1, 1.5, 0xffff_ffff, 0x1_0000_0000, Number.MAX_SAFE_INTEGER + 1])(
+    "refuses malformed comparison page epoch %s before registration",
+    async (epoch) => {
+      invoke.mockResolvedValueOnce(epoch);
+      await startComparison();
+      await nextTick();
+      expect(invoke.mock.calls.map(([name]) => name)).toEqual(["evtx_comparison_page_epoch"]);
+      expect(comparisonQueries()).toHaveLength(0);
+      expect(settled().status).not.toBe("complete");
+    }
+  );
+
+  it("never registers a cancelled comparison after its page epoch arrives", async () => {
+    const answerEpoch = holdReply("evtx_comparison_page_epoch", PAGE_EPOCH);
+    invoke.mockClear();
+    const run = startComparison();
+    expect(getComparisonState().phase).toBe("running");
+    await vi.waitFor(() => expect(invoke.mock.calls.map(([name]) => name)).toEqual(["evtx_comparison_page_epoch"]));
+
+    cancelComparison();
+    await expectReturned(run);
+    answerEpoch();
+    await nextTick();
+
+    expect(invoke.mock.calls.map(([name]) => name)).toEqual(["evtx_comparison_page_epoch"]);
+    expect(comparisonQueries()).toHaveLength(0);
+    expect(getComparisonState()).toEqual({ phase: "idle" });
+  });
+
+  it("skips native scans when invalidated during cancellation registration", async () => {
+    const acknowledgeRegistration = holdReply("evtx_register_channel_query", undefined);
     const run = startComparison();
     const current = getComparisonState();
     if (current.phase !== "running") throw new Error("Expected an active comparison");
     const { requestId } = current;
-    expect(invoke).toHaveBeenCalledWith("evtx_register_channel_query", { requestId });
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("evtx_register_channel_query", { requestId, pageEpoch: PAGE_EPOCH })
+    );
     expect(comparisonQueries()).toHaveLength(0);
 
     cancelComparison();

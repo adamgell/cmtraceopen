@@ -11,7 +11,7 @@ use super::models::{
     EvtxParseResult, EvtxTailStatus, MAX_SAFE_EVENT_RECORD_ID,
 };
 use super::parser::{self, EventLogSourceManifest};
-use crate::state::app_state::{AppState, EventLogQueryCancel};
+use crate::state::app_state::{AppState, EventLogQueryCancel, EventLogQueryRegistry};
 #[cfg(target_os = "windows")]
 use serde::Serialize;
 use std::collections::HashMap;
@@ -303,11 +303,8 @@ async fn query_channels_impl(
         // The frontend invokes this command once per channel with the same request id. All
         // concurrent reads and any caller registration keep the shared flag until they release it.
         let cancel = {
-            let mut registry = state
-                .event_log_query_cancels
-                .lock()
-                .map_err(|_| "event log cancel registry lock was poisoned".to_string())?;
-            acquire_query_cancel(&mut registry, &request_id)
+            let mut registry = lock_query_registry(&state)?;
+            acquire_channel_query(&mut registry, &request_id, comparison_projection.is_some())?
         };
         let cancels = state.event_log_query_cancels.clone();
         let cleanup_request_id = request_id.clone();
@@ -494,7 +491,7 @@ async fn query_channels_impl(
         .await
         .map_err(|error| format!("Task join error: {error}"));
         if let Ok(mut registry) = cancels.lock() {
-            release_query_cancel(&mut registry, &cleanup_request_id);
+            release_query_cancel(&mut registry.requests, &cleanup_request_id);
         }
         outcome?
     }
@@ -572,11 +569,8 @@ pub fn evtx_cancel_channel_query(
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     validate_request_id(&request_id)?;
-    let registry = state
-        .event_log_query_cancels
-        .lock()
-        .map_err(|_| "event log cancel registry lock was poisoned".to_string())?;
-    cancel_registered_query(&registry, &request_id);
+    let registry = lock_query_registry(&state)?;
+    cancel_registered_query(&registry.requests, &request_id);
     Ok(())
 }
 
@@ -586,13 +580,84 @@ fn cancel_registered_query(registry: &HashMap<String, Arc<EventLogQueryCancel>>,
     }
 }
 
-/// Keep a cancellation flag for a group before dispatching its first channel query.
+const COMPARISON_REQUEST_ID_PREFIX: &str = "event-log-compare-";
+
+fn lock_query_registry(
+    state: &AppState,
+) -> Result<std::sync::MutexGuard<'_, EventLogQueryRegistry>, String> {
+    state
+        .event_log_query_cancels
+        .lock()
+        .map_err(|_| "event log cancel registry lock was poisoned".to_string())
+}
+
+pub(crate) fn handle_query_page_load(
+    registry: &mut EventLogQueryRegistry,
+    label: &str,
+    event: tauri::webview::PageLoadEvent,
+) {
+    use tauri::webview::PageLoadEvent;
+
+    if label != "main" {
+        return;
+    }
+    if matches!(event, PageLoadEvent::Started) {
+        registry.loading = true;
+        registry.page_epoch = registry.page_epoch.saturating_add(1);
+        // The departing document can no longer release its registered groups.
+        registry.requests.retain(|id, entry| {
+            if !id.starts_with(COMPARISON_REQUEST_ID_PREFIX) {
+                return true;
+            }
+            entry.flag.store(true, Ordering::Relaxed);
+            entry.registered.store(false, Ordering::Relaxed);
+            entry.in_flight.load(Ordering::Relaxed) != 0
+        });
+    } else if matches!(event, PageLoadEvent::Finished) {
+        registry.loading = false;
+    }
+}
+
+fn comparison_page_epoch(registry: &EventLogQueryRegistry) -> Result<u32, String> {
+    if registry.loading || !(1..u32::MAX).contains(&registry.page_epoch) {
+        return Err("The comparison page is unavailable".into());
+    }
+    Ok(registry.page_epoch)
+}
+
+#[tauri::command]
+pub fn evtx_comparison_page_epoch(state: tauri::State<'_, AppState>) -> Result<u32, String> {
+    let registry = lock_query_registry(&state)?;
+    comparison_page_epoch(&registry)
+}
+
+fn register_comparison_query(
+    registry: &mut EventLogQueryRegistry,
+    request_id: String,
+    page_epoch: u32,
+) -> Result<(), String> {
+    validate_request_id(&request_id)?;
+    if !request_id.starts_with(COMPARISON_REQUEST_ID_PREFIX)
+        || comparison_page_epoch(registry)? != page_epoch
+        || registry
+            .requests
+            .get(&request_id)
+            .is_some_and(|entry| !entry.registered.load(Ordering::Relaxed))
+    {
+        return Err("The comparison request has no current page owner".into());
+    }
+    update_query_registration(&mut registry.requests, request_id, true);
+    Ok(())
+}
+
 #[tauri::command]
 pub fn evtx_register_channel_query(
     request_id: String,
+    page_epoch: u32,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    set_query_registration(&state, request_id, true)
+    let mut registry = lock_query_registry(&state)?;
+    register_comparison_query(&mut registry, request_id, page_epoch)
 }
 
 /// Release the caller's registration. In-flight queries keep the flag until they settle.
@@ -601,21 +666,30 @@ pub fn evtx_release_channel_query(
     request_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    set_query_registration(&state, request_id, false)
+    validate_request_id(&request_id)?;
+    let mut registry = lock_query_registry(&state)?;
+    update_query_registration(&mut registry.requests, request_id, false);
+    Ok(())
 }
 
-fn set_query_registration(
-    state: &AppState,
-    request_id: String,
-    registered: bool,
-) -> Result<(), String> {
-    validate_request_id(&request_id)?;
-    let mut registry = state
-        .event_log_query_cancels
-        .lock()
-        .map_err(|_| "event log cancel registry lock was poisoned".to_string())?;
-    update_query_registration(&mut registry, request_id, registered);
-    Ok(())
+#[cfg(any(target_os = "windows", test))]
+fn acquire_channel_query(
+    registry: &mut EventLogQueryRegistry,
+    request_id: &str,
+    projected: bool,
+) -> Result<Arc<EventLogQueryCancel>, String> {
+    if projected != request_id.starts_with(COMPARISON_REQUEST_ID_PREFIX) {
+        return Err("The query projection does not match its request ID".into());
+    }
+    if projected
+        && !registry
+            .requests
+            .get(request_id)
+            .is_some_and(|entry| entry.registered.load(Ordering::Relaxed))
+    {
+        return Err("The comparison request is no longer registered".into());
+    }
+    Ok(acquire_query_cancel(&mut registry.requests, request_id))
 }
 
 fn update_query_registration(
@@ -1567,6 +1641,10 @@ pub(crate) fn diagnosis_coverage_state(
         EvtxCoverageGapKind::Cancelled => cmtraceopen_parser::diagnosis::CoverageState::Capped,
     }
 }
+
+#[cfg(test)]
+#[path = "tests/comparison_owner.rs"]
+mod comparison_owner;
 
 #[cfg(test)]
 mod tests {
