@@ -1407,7 +1407,7 @@ function isEventLogTailRecord(value: unknown): value is EvtxRecord {
   if (
     !isEvtxRecordResponse(value) || !isNonNegativeCommandCount(value.id) ||
     !isNonNegativeCommandCount(value.eventId) || value.eventId > 0xffff_ffff ||
-    !Number.isSafeInteger(value.timestampEpoch) ||
+    (value.timestampEpoch !== null && !Number.isSafeInteger(value.timestampEpoch)) ||
     !Number.isInteger(value.eventRecordId) || value.eventRecordId < 0
   ) {
     return false;

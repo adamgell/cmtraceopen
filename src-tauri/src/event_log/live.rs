@@ -1982,17 +1982,17 @@ fn subscription_unavailable(error: &Error) -> bool {
     matches!(win32_code(error), 1 | 50 | 120 | 127)
 }
 
-/// Whether a clear that failed with Windows error `code` was refused, as opposed to the channel
-/// being unavailable. Decided apart from the Windows call so it is tested on every platform.
+/// Credential failures apply only to a remote session. Local access and privilege
+/// refusals are meaningful for both Clear and Live Tail.
 #[cfg(any(target_os = "windows", test))]
-fn clear_refused(code: u32, remote: bool) -> bool {
+fn live_access_refused(code: u32, remote: bool) -> bool {
     is_access_refusal(code) || (remote && is_remote_credential_refusal(code))
 }
 
 #[cfg(target_os = "windows")]
 fn clear_error_status(channel: &str, error: &Error, remote: bool) -> EvtxClearResult {
     let detail = format_source_error("EvtClearLog", error, remote);
-    if clear_refused(win32_code(error), remote) {
+    if live_access_refused(win32_code(error), remote) {
         EvtxClearResult {
             channel: channel.to_string(),
             result: EvtxClearStatus::Denied { detail },
@@ -2009,7 +2009,9 @@ fn clear_error_status(channel: &str, error: &Error, remote: bool) -> EvtxClearRe
 /// by its message; a failure without a code, such as an invalid machine name, is unavailable.
 #[cfg(target_os = "windows")]
 fn clear_remote_session_error(channel: &str, error: ChannelQueryError) -> EvtxClearResult {
-    let denied = error.code.is_some_and(|code| clear_refused(code, true));
+    let denied = error
+        .code
+        .is_some_and(|code| live_access_refused(code, true));
     let detail = error.message;
     let result = if denied {
         EvtxClearStatus::Denied { detail }
@@ -2246,11 +2248,17 @@ fn unavailable_tail_start(
     request_id: String,
     channel: String,
     source: &str,
+    remote: bool,
     failure: ChannelQueryError,
 ) -> EvtxTailStatus {
-    let kind = failure.code.map_or(EvtxCoverageGapKind::TailStart, |code| {
-        channel_failure_kind(code, EvtxCoverageGapKind::TailStart)
-    });
+    let kind = if failure
+        .code
+        .is_some_and(|code| live_access_refused(code, remote))
+    {
+        EvtxCoverageGapKind::AccessDenied
+    } else {
+        EvtxCoverageGapKind::TailStart
+    };
     let mut gap = EvtxCoverageGap::new(
         source,
         kind,
@@ -2294,7 +2302,7 @@ pub fn start_channel_tail(
         Err(failure) => {
             let source = live_channel_source(&channel, remote_machine.as_deref());
             return Ok(unavailable_tail_start(
-                request_id, channel, &source, failure,
+                request_id, channel, &source, true, failure,
             ));
         }
     };
@@ -2315,6 +2323,7 @@ pub fn start_channel_tail(
                 request_id,
                 channel,
                 &coverage_source,
+                remote,
                 failure,
             ));
         }
@@ -2415,6 +2424,7 @@ pub fn start_channel_tail(
                 request_id,
                 channel,
                 &coverage_source,
+                remote,
                 failure,
             ))
         }
@@ -3918,31 +3928,46 @@ mod portable_tests {
 
     #[test]
     fn tail_start_refusal_returns_an_inactive_typed_status() {
-        for code in [5, 1314] {
+        for (remote, code, denied) in [
+            (false, 5, true),
+            (false, 1314, true),
+            (true, 5, true),
+            (true, 1314, true),
+            (true, 1326, true),
+            (true, 86, true),
+            (true, 1327, true),
+            (true, 1385, true),
+            (false, 1326, false),
+            (true, 1722, false),
+            (true, 15007, false),
+        ] {
+            let source = if remote {
+                "fixture/Security"
+            } else {
+                "Security"
+            };
             let status = unavailable_tail_start(
                 "request".to_string(),
                 "Security".to_string(),
-                "fixture/Security",
+                source,
+                remote,
                 ChannelQueryError::win32(code, "lecture refusée".to_string()),
             );
             assert!(!status.active);
             assert_eq!(status.next_sequence, 0);
-            let gap = &status.coverage_gaps[0];
-            assert_eq!(gap.kind, EvtxCoverageGapKind::AccessDenied);
-            assert_eq!(gap.unread_channel.as_deref(), Some("Security"));
+            let [gap] = status.coverage_gaps.as_slice() else {
+                panic!("expected one start failure for code {code}");
+            };
+            assert_eq!(gap.source, source);
             assert_eq!(gap.reason, "live tail unavailable (lecture refusée)");
+            if denied {
+                assert_eq!(gap.kind, EvtxCoverageGapKind::AccessDenied, "code {code}");
+                assert_eq!(gap.unread_channel.as_deref(), Some("Security"));
+            } else {
+                assert_eq!(gap.kind, EvtxCoverageGapKind::TailStart, "code {code}");
+                assert_eq!(gap.unread_channel, None);
+            }
         }
-        let unavailable = unavailable_tail_start(
-            "request".to_string(),
-            "Security".to_string(),
-            "fixture/Security",
-            ChannelQueryError::win32(15007, "lease unavailable".to_string()),
-        );
-        assert_eq!(
-            unavailable.coverage_gaps[0].kind,
-            EvtxCoverageGapKind::TailStart
-        );
-        assert_eq!(unavailable.coverage_gaps[0].unread_channel, None);
     }
 
     #[test]
@@ -4086,24 +4111,24 @@ mod portable_tests {
         // The same refusals the query paths report as access denied: running elevated, or with
         // other rights, is what changes the outcome.
         for code in [5, 1314] {
-            assert!(clear_refused(code, false), "local code {code}");
-            assert!(clear_refused(code, true), "remote code {code}");
+            assert!(live_access_refused(code, false), "local code {code}");
+            assert!(live_access_refused(code, true), "remote code {code}");
         }
     }
 
     #[test]
     fn rejected_credentials_deny_only_a_remote_clear() {
         for code in [1326, 86, 1327, 1385] {
-            assert!(clear_refused(code, true), "remote code {code}");
-            assert!(!clear_refused(code, false), "local code {code}");
+            assert!(live_access_refused(code, true), "remote code {code}");
+            assert!(!live_access_refused(code, false), "local code {code}");
         }
     }
 
     #[test]
     fn any_other_clear_failure_is_unavailable() {
         for code in [2, 53, 1722, 15007] {
-            assert!(!clear_refused(code, false), "local code {code}");
-            assert!(!clear_refused(code, true), "remote code {code}");
+            assert!(!live_access_refused(code, false), "local code {code}");
+            assert!(!live_access_refused(code, true), "remote code {code}");
         }
     }
 

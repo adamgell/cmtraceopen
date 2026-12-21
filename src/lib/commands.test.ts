@@ -1364,6 +1364,24 @@ describe("event-log manifest commands", () => {
       records: [validEventRecord], coverageGaps: [delivery, notice, unread],
     };
 
+    it.each(["subscription", "polling"])("accepts an undated sibling in a %s batch", (mode) => {
+      const records = [
+        validEventRecord,
+        { ...validEventRecord, eventRecordId: 43, timestamp: "", timestampEpoch: null },
+        { ...validEventRecord, eventRecordId: 44, timestampEpoch: 0 },
+        { ...validEventRecord, eventRecordId: 45, timestampEpoch: -1 },
+      ];
+      expect(isEventLogTailBatch({ ...batch, mode, records })).toBe(true);
+    });
+
+    it.each([undefined, "0", 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+      "rejects an invalid tail epoch %s",
+      (timestampEpoch) => {
+        const records = [{ ...validEventRecord, timestampEpoch }];
+        expect(isEventLogTailBatch({ ...batch, records })).toBe(false);
+      },
+    );
+
     it("preserves structured diagnostics in a batch and in both status replies", async () => {
       const starting = { ...status, active: true, nextSequence: 0 };
       invokeMock.mockResolvedValueOnce(starting).mockResolvedValueOnce(status);

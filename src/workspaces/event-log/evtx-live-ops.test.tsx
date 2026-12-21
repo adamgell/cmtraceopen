@@ -192,6 +192,27 @@ describe("event-log live operations", () => {
     };
   }
 
+  it("keeps an untimed tail record, its dated sibling and coverage through Stop", async () => {
+    useEvtxStore.setState({ loadedChannels: new Set(["Application"]) });
+    await useEvtxStore.getState().startLiveTail();
+    const requestId = requiredTailId();
+    const notice = tailOmission("Application", 3);
+    requiredListener("evtx-tail-batch")({ payload: {
+      requestId, channel: "Application", sequence: 0, mode: "subscription",
+      records: [
+        tailRecord(21),
+        { ...tailRecord(22), timestamp: "", timestampEpoch: null },
+        { ...tailRecord(23), timestamp: "1970-01-01T00:00:00Z", timestampEpoch: 0 },
+      ],
+      coverageGaps: [notice],
+    } });
+    await useEvtxStore.getState().stopLiveTail();
+    const { records, tailCoverageGaps } = useEvtxStore.getState();
+    expect(records.map(({ eventRecordId, timestampEpoch }) => [eventRecordId, timestampEpoch]))
+      .toEqual([[22, null], [23, 0], [21, 21]]);
+    expect(tailCoverageGaps).toEqual([expect.objectContaining(notice)]);
+  });
+
   it.each(["tail", "query"])("ignores a stale remote %s after a webview reload", async (kind) => {
     const saved = new Map(listeners);
     const channel = "Application";
