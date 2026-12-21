@@ -67,8 +67,8 @@ pub const NAMED_ERROR_CODE: &str = "errorCode";
 /// Update service GUID, as the update client names it. This is the single most
 /// load-bearing field in the leaf: it is what the client *actually scanned*.
 ///
-/// Present only in the v1 templates of events 19, 20, 25, 26, 31, 41, and 44, so
-/// its absence is normal and never treated as a fault.
+/// Among the mapped templates, only version 1 of events 19, 20, 25 and 26
+/// carries this field. Its absence is normal.
 pub const NAMED_SERVICE_GUID: &str = "serviceGuid";
 /// Number of updates a successful detection found, as event 26 names it.
 pub const NAMED_UPDATE_COUNT: &str = "updateCount";
@@ -140,19 +140,19 @@ const UNSPECIFIED_SERVICE_ID: &str = "00000000-0000-0000-0000-000000000000";
 /// discarded: the raw id is the only thing a human has to work from when
 /// Microsoft adds a service.
 pub fn source_for_service_id(raw: &str) -> Option<UpdateSource> {
-    let trimmed = raw.trim().trim_start_matches('{').trim_end_matches('}');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lowered = trimmed.to_ascii_lowercase();
-    if lowered == UNSPECIFIED_SERVICE_ID {
+    let raw = raw.trim();
+    let id = raw
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .unwrap_or(raw);
+    if id.len() != 36 || !guid_re().is_match(id) || id == UNSPECIFIED_SERVICE_ID {
         return None;
     }
     UPDATE_SERVICE_IDS
         .iter()
-        .find(|(id, _)| *id == lowered)
+        .find(|(known, _)| known.eq_ignore_ascii_case(id))
         .map(|(_, source)| source.clone())
-        .or_else(|| Some(UpdateSource::Unknown(raw.trim().to_owned())))
+        .or_else(|| Some(UpdateSource::Unknown(raw.to_owned())))
 }
 
 // ── Event tables ────────────────────────────────────────────────────────────
@@ -745,9 +745,14 @@ pub fn classify_update_client_event(event: &NormalizedWindowsEvent) -> Option<Up
         error,
         activity_id: event.activity_id.clone(),
         event_id: Some(event.event_id),
-        source: named(&event.named_data, NAMED_SERVICE_GUID)
-            .as_deref()
-            .and_then(source_for_service_id),
+        source: match (event.event_version, event.event_id) {
+            (None, _) | (Some(1), 19 | 20 | 25 | 26) => {
+                named(&event.named_data, NAMED_SERVICE_GUID)
+                    .as_deref()
+                    .and_then(source_for_service_id)
+            }
+            _ => None,
+        },
         title: named(&event.named_data, NAMED_UPDATE_TITLE),
         supplemental: None,
         named_data: event.named_data.clone(),
