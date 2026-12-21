@@ -27,13 +27,9 @@ import {
 import { Dismiss12Regular } from "@fluentui/react-icons";
 import type { EvtxQuickFilter, EvtxRecordScope, EvtxRecordScopeKind, EvtxTimeRange } from "./evtx-filter";
 import { describeScopeCounts, formatCount } from "./evtx-insights-data";
-import { useEvtxStore } from "./evtx-store";
-import {
-  formatTimeRange,
-  timeRangeNeedsYear,
-  timeZoneLabel,
-  type EvtxTimeZoneMode,
-} from "./evtx-time";
+import { readStateFor } from "./evtx-status-summary";
+import { retainedTailChannels, useEvtxStore } from "./evtx-store";
+import { formatTimeRange, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
@@ -76,9 +72,8 @@ export interface EvtxFilterChipInput {
   quickFilter: EvtxQuickFilter;
   selectedChannels: ReadonlySet<string>;
   /**
-   * The channels whose records are loaded: every parsed channel in file mode, the loaded channels
-   * in live mode. A channel that is selected but not loaded hides nothing, and a channel the
-   * machine cannot read has no records to hide, so neither belongs in "n of m".
+   * Every parsed channel in file mode, and completed or partially retained channels in live mode.
+   * A channel that was only enumerated has no records to hide and stays outside the chip total.
    */
   heldChannels: ReadonlySet<string>;
   /** The transient time range, when one is set. */
@@ -87,10 +82,8 @@ export interface EvtxFilterChipInput {
   recordScope?: EvtxRecordScope | null;
   /** The zone the range's times are written in. */
   timeZoneMode?: EvtxTimeZoneMode;
-  /** How many events the range hides only because they have no usable timestamp. */
+  /** How many grid rows the range hides only because they have no usable timestamp. */
   untimedHiddenCount?: number;
-  /** The clock the range's years are compared with (its current year); the real one when omitted. */
-  nowMs?: number;
 }
 
 /** "4624,4625  4634" becomes "4624, 4625, 4634", the way the chip and the removal label read it. */
@@ -143,15 +136,13 @@ export function buildFilterChips(input: EvtxFilterChipInput): EvtxFilterChip[] {
   if (input.timeRange) {
     const { startMs, endMs } = input.timeRange;
     const mode = input.timeZoneMode ?? "local";
-    // The year is named when the range is not in the current year, spans two years, or is a year
-    // long, so a range brushed on a multi-year chart reads as the chart's own labels do.
-    const withYear = timeRangeNeedsYear(startMs, endMs, mode, input.nowMs ?? Date.now());
-    const label = `Time: brushed ${formatTimeRange(startMs, endMs, mode, withYear)}`;
+    const label = `Time: brushed ${formatTimeRange(startMs, endMs, mode)}`;
     const untimed = input.untimedHiddenCount ?? 0;
-    const lines = [`${label} (${timeZoneLabel(mode, startMs)})`];
+    const startZone = timeZoneLabel(mode, startMs);
+    const lines = [startZone === timeZoneLabel(mode, endMs) ? `${label} (${startZone})` : label];
     if (untimed > 0) {
       lines.push(
-        `${formatCount(untimed)} ${untimed === 1 ? "event without a timestamp is" : "events without a timestamp are"} hidden by this range`,
+        `${formatCount(untimed)} ${untimed === 1 ? "row without a timestamp is" : "rows without a timestamp are"} hidden by this range`,
       );
     }
     chips.push({
@@ -202,10 +193,12 @@ export function useFilterChips(untimedHiddenCount = 0): {
   const sourceMode = useEvtxStore((s) => s.sourceMode);
   const isLoading = useEvtxStore((s) => s.isLoading);
 
+  const records = useEvtxStore((s) => s.records);
   const currentHeld = useMemo(
-    () =>
-      sourceMode === "live" ? loadedChannels : new Set(channels.map((channel) => channel.name)),
-    [sourceMode, loadedChannels, channels],
+    () => sourceMode === "live"
+      ? retainedTailChannels({ loadedChannels, records })
+      : new Set(channels.map((channel) => channel.name)),
+    [sourceMode, loadedChannels, records, channels],
   );
   // A live refetch empties `loadedChannels` for its whole duration, though the selection has not
   // changed. The rows stay mounted through it, so the channel chip (and the More filters number)
@@ -336,8 +329,10 @@ interface EvtxFilterChipsProps {
   visibleCount: number;
   /** How many events are loaded. */
   loadedCount: number;
-  /** How many events the time range hides only because they have no usable timestamp. */
+  /** How many grid rows the time range hides only because they have no usable timestamp. */
   untimedHiddenCount?: number;
+  /** Separately opened log entries excluded from the range because they lack usable timestamps. */
+  untimedLogCount?: number;
 }
 
 /** A chip's remove button, or the search box. The search chip has its own id, so the box is not a string. */
@@ -350,6 +345,7 @@ export function EvtxFilterChips({
   visibleCount,
   loadedCount,
   untimedHiddenCount = 0,
+  untimedLogCount = 0,
 }: EvtxFilterChipsProps) {
   const styles = useStyles();
   const { selection } = useEvtxVisualTokens();
@@ -372,6 +368,13 @@ export function EvtxFilterChips({
   const setRecordScope = useEvtxStore((s) => s.setRecordScope);
   const isLoading = useEvtxStore((s) => s.isLoading);
   const { chips, heldChannels } = useFilterChips(untimedHiddenCount);
+  const sourceMode = useEvtxStore((s) => s.sourceMode);
+  const loadedChannelCount = useEvtxStore((s) => s.loadedChannels.size);
+  const records = useEvtxStore((s) => s.records);
+  const readState = useMemo(
+    () => readStateFor({ sourceMode, loadedChannelCount, records }),
+    [sourceMode, loadedChannelCount, records],
+  );
 
   // A chip, the Clear all link or the whole row can unmount while focus is inside it, and then the
   // browser puts focus on the body. That happens by a click on a remove button (below), by Escape on
@@ -535,10 +538,17 @@ export function EvtxFilterChips({
           Clear all
         </Link>
       )}
+      {untimedLogCount > 0 && chips.some((chip) => chip.id === "timeRange") && (
+        <span role="status" style={{ color: tokens.colorNeutralForeground2 }}>
+          {`${formatCount(untimedLogCount)} open log ${untimedLogCount === 1 ? "entry without a timestamp is" : "entries without a timestamp are"} hidden by this range.`}
+        </span>
+      )}
       <span className={styles.readout} data-evtx-filter-count>
         {isLoading
           ? "Loading events..."
-          : `Showing ${visibleCount.toLocaleString()} of ${loadedCount.toLocaleString()}`}
+          : loadedCount === 0 && readState !== "events"
+            ? "Count not available"
+            : `Showing ${visibleCount.toLocaleString()} of ${loadedCount.toLocaleString()}${readState === "textLogsOnly" ? " log entries" : ""}`}
       </span>
     </div>
   );
