@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { remoteHostKey } from "../../lib/event-log-machine";
+import { eventContent, sameEventContent } from "./evtx-record-identity";
 import {
   assertParseResultShape,
   formatCoverageGap,
@@ -137,46 +138,60 @@ function compareStoredRecords(a: EvtxRecord, b: EvtxRecord): number {
 function recordKey(record: EvtxRecord): string | null {
   const identity = decimalIdParts(record);
   if (!identity.valid) return null;
-  return `${record.sourceLabel}\u0000${record.channel}\u0000decimal:${identity.digits}`;
+  return JSON.stringify([record.sourceLabel, record.computer, record.channel, identity.digits]);
 }
 
-/**
- * Producer-less records cannot be deduplicated safely: two events can have the same visible
- * fields. Selection still needs a refresh-local address, so use a full row fingerprint plus its
- * occurrence among equivalent rows. The occurrence makes identical rows distinct without turning
- * this fallback into a canonical deduplication key.
- */
-const producerlessFingerprintCache = new WeakMap<EvtxRecord, string>();
+const recordFingerprintCache = new WeakMap<EvtxRecord, string>();
 
-function producerlessFingerprint(record: EvtxRecord): string {
-  const cached = producerlessFingerprintCache.get(record);
+function recordFingerprint(record: EvtxRecord): string {
+  const cached = recordFingerprintCache.get(record);
   if (cached !== undefined) return cached;
 
-  const fingerprint = JSON.stringify([
-    record.sourceLabel,
-    record.channel,
-    record.timestampEpoch,
-    record.provider,
-    record.eventId,
-    record.level,
-    record.computer,
-    record.message,
-    record.eventData.map((field) => [field.name, field.value]),
-    record.rawXml,
-  ]);
-  producerlessFingerprintCache.set(record, fingerprint);
+  const fingerprint = eventContent(record);
+  recordFingerprintCache.set(record, fingerprint);
   return fingerprint;
+}
+
+type NumberedRecordIndex = Map<string, EvtxRecord | Map<string, EvtxRecord>>;
+
+/** Keep a direct reference for the common case and compare content only for a reused key. */
+function indexNumberedRecord(
+  index: NumberedRecordIndex,
+  key: string,
+  record: EvtxRecord,
+): EvtxRecord | undefined {
+  const bucket = index.get(key);
+  if (bucket === undefined) {
+    index.set(key, record);
+    return undefined;
+  }
+  if (bucket === record || (!(bucket instanceof Map) && sameEventContent(bucket, record))) {
+    return bucket;
+  }
+  const fingerprint = recordFingerprint(record);
+  if (bucket instanceof Map) {
+    const existing = bucket.get(fingerprint);
+    if (existing) return existing;
+    bucket.set(fingerprint, record);
+  } else {
+    const existingFingerprint = recordFingerprint(bucket);
+    if (existingFingerprint === fingerprint) return bucket;
+    index.set(key, new Map([[existingFingerprint, bucket], [fingerprint, record]]));
+  }
+  return undefined;
 }
 
 function selectionKeyForIndex(records: EvtxRecord[], index: number): string | null {
   const record = records[index];
   if (!record) return null;
   const stableKey = recordKey(record);
-  if (stableKey !== null) return `stable:${stableKey}`;
-  const fingerprint = producerlessFingerprint(record);
+  const fingerprint = recordFingerprint(record);
+  if (stableKey !== null) return `stable:${stableKey}\u0000${fingerprint}`;
+  // Producer-less records can have identical content. Give selection a local occurrence.
   let occurrence = 0;
   for (let current = 0; current < index; current++) {
-    if (producerlessFingerprint(records[current]) === fingerprint) occurrence++;
+    const previous = records[current];
+    if (recordKey(previous) === null && recordFingerprint(previous) === fingerprint) occurrence++;
   }
   return `transient:${fingerprint}\u0000${occurrence}`;
 }
@@ -187,10 +202,11 @@ function findSelectionIndex(records: EvtxRecord[], key: string): number {
     const record = records[index];
     const stableKey = recordKey(record);
     if (stableKey !== null) {
-      if (`stable:${stableKey}` === key) return index;
+      const prefix = `stable:${stableKey}\u0000`;
+      if (key.startsWith(prefix) && key.slice(prefix.length) === recordFingerprint(record)) return index;
       continue;
     }
-    const fingerprint = producerlessFingerprint(record);
+    const fingerprint = recordFingerprint(record);
     const occurrence = occurrences.get(fingerprint) ?? 0;
     occurrences.set(fingerprint, occurrence + 1);
     if (`transient:${fingerprint}\u0000${occurrence}` === key) return index;
@@ -203,17 +219,18 @@ function appendUniqueRecords(
   incoming: EvtxRecord[],
   options: { deduplicateProducerless?: boolean } = {}
 ): { records: EvtxRecord[]; droppedAgainstExisting: number } {
-  const existingKeys = new Set(
-    existing.map(recordKey).filter((key): key is string => key !== null)
-  );
-  const keys = new Set(existingKeys);
+  const numberedRecords: NumberedRecordIndex = new Map();
+  for (const record of existing) {
+    const key = recordKey(record);
+    if (key !== null) indexNumberedRecord(numberedRecords, key, record);
+  }
   const existingRecordSet = new Set(existing);
   const seenRecords = new Set(existing);
   const existingProducerlessFingerprints = options.deduplicateProducerless
     ? new Set(
         existing
           .filter((record) => recordKey(record) === null)
-          .map(producerlessFingerprint)
+          .map(recordFingerprint)
       )
     : null;
   const producerlessFingerprints = existingProducerlessFingerprints
@@ -232,7 +249,7 @@ function appendUniqueRecords(
         continue;
       }
       if (producerlessFingerprints !== null) {
-        const fingerprint = producerlessFingerprint(record);
+        const fingerprint = recordFingerprint(record);
         if (producerlessFingerprints.has(fingerprint)) {
           if (existingProducerlessFingerprints?.has(fingerprint)) {
             droppedAgainstExisting++;
@@ -245,11 +262,11 @@ function appendUniqueRecords(
       unique.push(record);
       continue;
     }
-    if (keys.has(key)) {
-      if (existingKeys.has(key)) droppedAgainstExisting++;
+    const existingCopy = indexNumberedRecord(numberedRecords, key, record);
+    if (existingCopy) {
+      if (existingRecordSet.has(existingCopy)) droppedAgainstExisting++;
       continue;
     }
-    keys.add(key);
     unique.push(record);
   }
   return {
@@ -924,6 +941,7 @@ function beginRequest(
   }
   useEvtxStore.setState({
     tailMode: null,
+    tailStartFailed: false,
     ...(kind !== "liveQuery" ? { deferredClearError: null } : {}),
     tailRequestId: null,
     tailChannels: new Set<string>(),
@@ -1167,8 +1185,6 @@ interface EvtxState {
   isLoading: boolean;
   loadingChannel: string | null;
   loadingProgress: number | null;
-  loadStartTime: number | null;
-  loadElapsedMs: number | null;
   loadError: string | null;
   coverageGaps: string[];
   sourceManifest: EventLogSourceManifest | null;
@@ -1196,6 +1212,8 @@ interface EvtxState {
   selectedRecordId: number | null;
 loadGeneration: number;
   tailMode: EvtxLiveMode | null;
+  /** The current source's latest tail start completed without an active channel. */
+  tailStartFailed: boolean;
   tailRequestId: string | null;
   tailChannels: Set<string>;
   clearingMachines: Map<string | null, Promise<void>>;
@@ -1317,6 +1335,7 @@ function applyParseResult(
     selectedChannels: channelNames,
     selectedRecordId: null,
     tailMode: null,
+    tailStartFailed: false,
     tailRequestId: null,
     tailChannels: new Set<string>(),
     tailCoverageGaps: [],
@@ -1401,8 +1420,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   loadError: null,
   loadingChannel: null,
   loadingProgress: null,
-  loadStartTime: null,
-  loadElapsedMs: null,
   loadGeneration: 0,
   coverageGaps: [],
   coverageDetails: [],
@@ -1423,6 +1440,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   sortDirection: "asc",
   selectedRecordId: null,
   tailMode: null,
+  tailStartFailed: false,
   tailRequestId: null,
   tailChannels: new Set<string>(),
   tailCoverageGaps: [],
@@ -1633,7 +1651,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
 
         // Show channels immediately, then load events in parallel
         const selectedNames = new Set(availableCore);
-        const startTime = performance.now();
         captureSelectedRecord(get().records, get().selectedRecordId);
         set({
           channels: updatedChannels,
@@ -1644,10 +1661,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           isLoading: true,
           loadError: null,
           coverageGaps: emptyRemoteGaps.map(formatCoverageGap),
-          loadStartTime: startTime,
           coverageDetails: emptyRemoteGaps,
           archiveMembers: [],
-          loadElapsedMs: null,
           selectedChannels: selectedNames,
           loadedChannels: new Set<string>(),
           records: [],
@@ -1664,7 +1679,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           const merged = mergeRecordsPreservingSelection(
             state.records,
             state.selectedRecordId,
-            records
+            records,
+            { preserveMissingSelection: true }
           );
 
           const countMap = new Map(result.channels.map((c) => [c.name, c.eventCount]));
@@ -1687,7 +1703,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             ...merged,
             channels: newChannels,
             loadedChannels: newLoaded,
-            loadElapsedMs: performance.now() - startTime,
             // Channels load one at a time and each may report its own gaps, so they accumulate
             // rather than replace. Deduplicated because re-querying a channel would otherwise
             // repeat the same line.
@@ -1754,6 +1769,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         );
         const stopped = liveQueryStop && await liveQueryStop;
         if (!isCurrentRequest(requestId)) return;
+        preservedSelectedRecordKey = null;
         const finalState = get();
         const cancelled = finalState.coverageDetails.some((gap) => gap.kind === "cancelled");
         if (!stopped && cancelled) discardQueuedRefresh();
@@ -1770,13 +1786,13 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           isLoading: false,
           loadingChannel: null,
           loadingProgress: null,
-          loadElapsedMs: performance.now() - startTime,
           loadError: finalState.loadError ?? loadError,
         });
         if (refreshRequested) refreshBeforeLoad();
       } catch (error) {
         if (!isCurrentRequest(requestId)) return;
         if (activeLiveQueryRequestId !== requestId && get().loadGeneration !== generation) return;
+        preservedSelectedRecordKey = null;
         activeLiveQueryRequestId = null;
         let kind: EvtxCoverageGap["kind"] = "record";
         let message: string;
@@ -2142,7 +2158,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     }
     const generation = state.loadGeneration + 1;
     const remoteMachine = state.remoteMachine;
-    const startTime = performance.now();
     captureSelectedRecord(get().records, get().selectedRecordId);
     invalidateAllStreamedRecords(requestId);
     // Only a committed full refresh replaces the rows and retires their coverage.
@@ -2155,8 +2170,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadGeneration: generation,
       isLoading: true,
       loadError: mode === preserveSourceOpenError ? state.loadError : null,
-      loadStartTime: startTime,
-      loadElapsedMs: null,
       coverageGaps: [],
       coverageDetails: [],
       tailCoverageGaps: current.tailCoverageGaps.filter((gap) => gap.kind === "tailStop"),
@@ -2309,7 +2322,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadError: finalState.loadError ?? loadError,
       loadingChannel: null,
       loadingProgress: null,
-      loadElapsedMs: performance.now() - startTime,
     });
     if (isCurrentRequest(requestId) && refreshRequested) refreshBeforeLoad();
   },
@@ -2321,7 +2333,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const sourceRequestId = activeRequestId;
     const generation = tailGeneration;
     const remoteMachine = state.remoteMachine;
-    set(carryLoadedTailCoverage(state));
+    set({ ...carryLoadedTailCoverage(state), tailStartFailed: false });
     // Store subscribers can synchronously clear this source or start a newer request.
     if (!isCurrentRequest(sourceRequestId) || generation !== tailGeneration || isEventLogSourceClearing(get())) {
       return [];
@@ -2427,6 +2439,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     pruneTailWatch(requestId);
     set((current) => ({
       tailMode: aggregateTailMode([...activeTailModes.values()]),
+      tailStartFailed: currentTailChannels.size === 0,
       tailRequestId: activeTailRequestId,
       tailChannels: new Set(currentTailChannels),
       tailCoverageGaps: mergeTailCoverageDelivery(current.tailCoverageGaps, gaps),
@@ -2493,6 +2506,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     set((current) => ({
       tailMode: remainingChannels.size > 0 ? aggregateTailMode([...activeTailModes.values()]) : null,
       tailRequestId: remainingChannels.size > 0 ? requestId : null,
+      tailStartFailed: false,
       tailChannels: remainingChannels,
       tailCoverageGaps: completedStops.reduce(
         mergeTailStopCoverage,
@@ -2620,6 +2634,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         set((current) => ({
           records: current.records.filter((record) => record.channel !== channel),
           loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
+          tailStartFailed: current.tailStartFailed && [...current.loadedChannels].some((name) => name !== channel),
           channels: current.channels.map((info) =>
             info.name === channel ? { ...info, eventCount: 0 } : info
           ),
@@ -2704,6 +2719,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         set((current) => ({
           tailChannels,
           tailRequestId: tailChannels.size > 0 ? requestId : null,
+          tailStartFailed: tailChannels.size === 0,
           tailMode: tailChannels.size > 0 ? aggregateTailMode([...activeTailModes.values()]) : null,
           tailCoverageGaps: mergeTailCoverageDelivery(current.tailCoverageGaps, gaps),
         }));
@@ -2818,7 +2834,10 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
   setSortField: (field) => set({ sortField: field }),
   setSortDirection: (direction) => set({ sortDirection: direction }),
-  setSelectedRecordId: (id) => set({ selectedRecordId: id }),
+  setSelectedRecordId: (id) => {
+    preservedSelectedRecordKey = null;
+    set({ selectedRecordId: id });
+  },
 
   reset: () => {
     discardQueuedRefresh();
@@ -2841,8 +2860,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadedChannels: new Set<string>(),
       loadingChannel: null,
       loadingProgress: null,
-      loadStartTime: null,
-      loadElapsedMs: null,
       loadGeneration,
       filterLevels: new Set<EvtxLevel>(ALL_LEVELS),
       filterEventIds: "",
@@ -2864,6 +2881,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       sortDirection: "asc",
       selectedRecordId: null,
       tailMode: null,
+      tailStartFailed: false,
       tailRequestId: null,
       tailChannels: new Set<string>(),
       tailCoverageGaps: [],
@@ -2893,7 +2911,7 @@ interface PendingStream {
   channel: string;
   requestId: string;
   records: EvtxRecord[];
-  stableRecordKeys: Set<string>;
+  numberedRecords: NumberedRecordIndex;
   producerlessRecords: Set<EvtxRecord>;
   receivedRecordCount: number;
   sequences: Set<number>;
@@ -3024,7 +3042,7 @@ function createPendingStream(channel: string, requestId: string): PendingStream 
     channel,
     requestId,
     records: [],
-    stableRecordKeys: new Set<string>(),
+    numberedRecords: new Map(),
     producerlessRecords: new Set<EvtxRecord>(),
     receivedRecordCount: 0,
     sequences: new Set<number>(),
@@ -3049,8 +3067,7 @@ function appendPendingStreamRecords(
       if (pending.producerlessRecords.has(record)) continue;
       pending.producerlessRecords.add(record);
     } else {
-      if (pending.stableRecordKeys.has(key)) continue;
-      pending.stableRecordKeys.add(key);
+      if (indexNumberedRecord(pending.numberedRecords, key, record)) continue;
     }
     pending.records.push(record);
     appended.push(record);

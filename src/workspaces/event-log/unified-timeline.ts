@@ -99,6 +99,7 @@ export interface TimelineItem {
   timestampMs: number;
   severity: TimelineSeverity;
   message: string;
+  messageProjected?: boolean;
   origin: TimelineOrigin;
 }
 
@@ -409,6 +410,10 @@ function decodeTimelineEdge(
 
 function decodeTimelineItem(value: unknown, path: string): TimelineItem {
   const item = timelineRecord(value, path);
+  const messageProjected = item.messageProjected;
+  if (messageProjected !== undefined && typeof messageProjected !== "boolean") {
+    throw new Error(`Invalid unified timeline: ${path}.messageProjected`);
+  }
   return {
     timestampMs: timelineNumber(item.timestampMs, `${path}.timestampMs`),
     severity: timelineEnum(
@@ -417,6 +422,7 @@ function decodeTimelineItem(value: unknown, path: string): TimelineItem {
       TIMELINE_SEVERITIES,
     ),
     message: timelineString(item.message, `${path}.message`),
+    ...(messageProjected === undefined ? {} : { messageProjected }),
     origin: decodeTimelineOrigin(item.origin, `${path}.origin`),
   };
 }
