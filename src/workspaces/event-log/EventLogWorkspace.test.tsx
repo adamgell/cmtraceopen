@@ -1740,8 +1740,10 @@ describe("EventLogWorkspace fixtures", () => {
     useEvtxStore.setState({ filterSearch: "no event says this" });
     render(<EventLogWorkspace />);
 
-    const filterRow = document.querySelector("[data-evtx-region='filter-row']")!;
-    const chipRow = document.querySelector("[data-evtx-region='chip-row']")!;
+    const filterRow = document.querySelector("[data-evtx-region='filter-row']");
+    const chipRow = document.querySelector("[data-evtx-region='chip-row']");
+    if (!filterRow) throw new Error("Missing filter-row region");
+    if (!chipRow) throw new Error("Missing chip-row region");
     expect(screen.getByRole("button", { name: "Remove Search: no event says this" })).toBeInTheDocument();
     // Directly after the filter row, above the body.
     expect(filterRow.nextElementSibling).toBe(chipRow);
