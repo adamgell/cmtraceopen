@@ -25,7 +25,7 @@ import {
   quickFilterAfterEventIdClick,
   soleQuickFilterEventId,
 } from "./EvtxInsightsRail";
-import { DEFAULT_QUICK_FILTER, type EvtxQuickFilter } from "./evtx-filter";
+import { DEFAULT_QUICK_FILTER, selectVisibleRecords, type EvtxQuickFilter } from "./evtx-filter";
 import { evtxRailPanelId, sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
@@ -58,6 +58,7 @@ const SUMMARY: DiagnosisSummary = {
       title: "Enrollment failed",
       summary: "The provider reported a failure.",
       evidence: [],
+      evidenceOmitted: 0,
       coverageGaps: [],
       recommendedChecks: [],
     },
@@ -141,7 +142,7 @@ describe("EvtxInsightsRail", () => {
     expect(tab("Event 1000")).toHaveAttribute("aria-controls", panel.id);
   });
 
-  it('labels the Details tab "Event {id}" while a record is selected', () => {
+  it('labels the Details tab "Event {id}" while a Windows event is selected', () => {
     render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
     expect(tab("Details")).toBeInTheDocument();
 
@@ -199,6 +200,122 @@ describe("EvtxInsightsRail", () => {
     expect(screen.getByText("Select a record to view details.")).toBeInTheDocument();
   });
 
+  describe("archived text rows", () => {
+    const text: EvtxRecord = {
+      ...RECORD,
+      id: 2,
+      originKind: "log",
+      sourceLabel: "ime.log",
+      channel: "ime.log",
+      level: "Information",
+    };
+    const mixed = [RECORD, text];
+
+    it("shows only the Windows event when Top event IDs selects zero", () => {
+      const event = { ...RECORD, eventId: 0 };
+      const log = { ...text, eventId: 0 };
+      const records = [event, log];
+      useEvtxStore.setState({
+        sourceMode: "files",
+        records,
+        selectedChannels: new Set(records.map((row) => row.channel)),
+        timeWindow: "all",
+      });
+      render(<EvtxInsightsRail summary={SUMMARY} records={records} />);
+      const button = screen.getByRole("button", { name: "Event ID 0, 1 event" });
+      const visible = () => {
+        const state = useEvtxStore.getState();
+        return selectVisibleRecords({ ...state, scopeRecords: state.recordScope?.records ?? null });
+      };
+      expect(visible()).toEqual(records);
+      fireEvent.click(button);
+      expect(useEvtxStore.getState().quickFilter).toMatchObject({ mode: "eventIds", query: "0", action: "show" });
+      expect(visible()).toEqual([event]);
+      fireEvent.click(button);
+      expect(visible()).toEqual(records);
+    });
+
+    it.each([
+      ["log", "Jul 29 09:15:32", "Log entry", "Jul 29 09:15:32"],
+      ["log", "", "Log entry", "Time unavailable"],
+      ["event", "raw-timestamp-only", "Event 0", "Time unavailable"],
+    ] as const)("labels a selected %s row with source stamp '%s'", (originKind, timestamp, label, time) => {
+      const row: EvtxRecord = {
+        ...(originKind === "log" ? text : RECORD),
+        originKind,
+        eventId: 0,
+        timestamp,
+        timestampEpoch: null,
+      };
+      useEvtxStore.setState({ sourceMode: "files", records: [row], selectedRecordId: row.id, timeZoneMode: "utc" });
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      render(<EvtxInsightsRail summary={SUMMARY} records={[row]} />);
+      const details = within(screen.getByRole("region", { name: "Event log details" }));
+      expect.soft(screen.queryByRole("tab", { name: label })).toHaveAttribute("aria-selected", "true");
+      expect.soft(details.queryByText(label)).toBeVisible();
+      expect.soft(details.queryByText(time)).toBeVisible();
+      if (originKind === "log") expect(details.queryByText("Event 0")).toBeNull();
+    });
+
+    it("counts text separately and keeps only events in the level mix and top IDs", () => {
+      useEvtxStore.setState({ sourceMode: "files", records: mixed });
+      render(<EvtxInsightsRail summary={SUMMARY} records={mixed} />);
+
+      const diagnosis = screen.getByLabelText("Operational diagnosis");
+      expect.soft(diagnosis).toHaveTextContent("Scoped to 1 visible event");
+      expect.soft(diagnosis).toHaveTextContent(/1 (?:visible )?text row/);
+      const mix = screen.getByRole("region", { name: "Level mix" });
+      expect.soft(within(mix).getByRole("img")).toHaveAccessibleName("Error 1");
+      const ids = screen.getByRole("region", { name: "Top event IDs" });
+      const row = within(ids).getByRole("listitem");
+      expect(row).toHaveAttribute("data-event-id", "1000");
+      expect(within(row).getByRole("button", { name: "Event ID 1000, 1 event" })).toBeVisible();
+    });
+
+    it("keeps the diagnosis scope for events, archived text and open logs until a rebuild completes", () => {
+      useEvtxStore.setState({ sourceMode: "files", records: mixed });
+      const { rerender } = render(
+        <EvtxInsightsRail summary={SUMMARY} records={mixed} scopeLogCount={2} />,
+      );
+      const diagnosis = screen.getByLabelText("Operational diagnosis");
+      const scope = "Scoped to 1 visible event, 1 visible text row, 2 open log entries";
+      expect.soft(diagnosis).toHaveTextContent(scope);
+
+      act(() => useEvtxStore.setState({ sourceMode: null, records: [] }));
+      rerender(<EvtxInsightsRail summary={null} records={[]} scopeLogCount={1} pending />);
+      expect.soft(diagnosis).toHaveTextContent(scope);
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={[]} scopeLogCount={1} />);
+      expect.soft(diagnosis).toHaveTextContent("Scoped to 1 open log entry");
+      expect(diagnosis).not.toHaveTextContent(/visible events?|visible text rows?/);
+    });
+
+    it("distinguishes unavailable event counts from a filter hiding every loaded event", () => {
+      useEvtxStore.setState({ sourceMode: "files", records: [text] });
+      const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={[text]} />);
+      const diagnosis = screen.getByLabelText("Operational diagnosis");
+      expect.soft(diagnosis).toHaveTextContent(/1 (?:visible )?text row/);
+      expect.soft(diagnosis).not.toHaveTextContent(/\d+ visible events?/);
+      expect.soft(screen.queryByRole("region", { name: "Level mix" })).toBeNull();
+      expect.soft(screen.queryByRole("region", { name: "Top event IDs" })).toBeNull();
+
+      act(() => useEvtxStore.setState({ records: mixed }));
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={[text]} />);
+      expect(diagnosis).toHaveTextContent("Scoped to 0 visible events");
+      expect(diagnosis).toHaveTextContent(/1 (?:visible )?text row/);
+    });
+
+    it("excludes a matching text row from Same ID and omits the card for text selections", () => {
+      useEvtxStore.setState({ sourceMode: "files", records: mixed, selectedRecordId: RECORD.id });
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      render(<EvtxInsightsRail summary={SUMMARY} records={mixed} />);
+
+      expect.soft(screen.getByRole("group", { name: "Same ID" })).toHaveTextContent(/1 occurrence\b/);
+      act(() => useEvtxStore.setState({ selectedRecordId: text.id }));
+      expect(screen.getByRole("region", { name: "Event log details" })).toBeVisible();
+      expect(screen.queryByRole("group", { name: "Same ID" })).toBeNull();
+    });
+  });
+
   describe("restart, rebuilds and cost", () => {
     const withGap: DiagnosisSummary = {
       ...SUMMARY,
@@ -207,6 +324,29 @@ describe("EvtxInsightsRail", () => {
       ],
       overview: { ...SUMMARY.overview, coverageGapCount: 1 },
     };
+
+    it("keeps the diagnosis scope unknown after a failed read and shows zero after filtering", () => {
+      const coverageOnly: DiagnosisSummary = {
+        ...withGap,
+        findings: [],
+        overview: {
+          ...withGap.overview,
+          outcome: "insufficientEvidence",
+          headline: "The log was not captured.",
+          findingCount: 0,
+          actionableFindingCount: 0,
+        },
+      };
+      useEvtxStore.setState({ sourceMode: "files", records: [] });
+      const { rerender } = render(<EvtxInsightsRail summary={coverageOnly} records={[]} />);
+      const diagnosis = screen.getByLabelText("Operational diagnosis");
+      expect.soft(diagnosis).not.toHaveTextContent("Scoped to 0 visible events");
+      expect.soft(diagnosis).toHaveTextContent(/event count unknown/i);
+
+      act(() => useEvtxStore.setState({ records: [RECORD] }));
+      rerender(<EvtxInsightsRail summary={{ ...coverageOnly }} records={[]} />);
+      expect(diagnosis).toHaveTextContent("Scoped to 0 visible events");
+    });
 
     it("opens on Insights after a restart that left the tab on Details with nothing selected", () => {
       useEvtxLayoutStore.setState({ railTab: "details" });
@@ -239,31 +379,15 @@ describe("EvtxInsightsRail", () => {
     });
 
     it("states the scope the shown build was made from while a rebuild is pending", () => {
-      const one = { visibleCount: 1, loadedCount: 1, textLogCount: 0 };
-      const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} scope={one} />);
+      const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
       const three = [RECORD, { ...RECORD, id: 2 }, { ...RECORD, id: 3 }];
-      // The newer session's scope arrives while its summary is still being built: the shown build
-      // keeps the scope it was made with.
-      rerender(
-        <EvtxInsightsRail
-          summary={null}
-          records={three}
-          scope={{ visibleCount: 3, loadedCount: 3, textLogCount: 0 }}
-          pending
-        />,
-      );
+      rerender(<EvtxInsightsRail summary={null} records={three} pending />);
 
       const section = screen.getByLabelText("Operational diagnosis");
       expect(section).toHaveTextContent("Scoped to 1 visible event");
       expect(section).not.toHaveTextContent("Scoped to 3");
 
-      rerender(
-        <EvtxInsightsRail
-          summary={{ ...SUMMARY }}
-          records={three}
-          scope={{ visibleCount: 3, loadedCount: 3, textLogCount: 0 }}
-        />,
-      );
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={three} />);
       expect(screen.getByLabelText("Operational diagnosis")).toHaveTextContent(
         "Scoped to 3 visible events",
       );
@@ -350,6 +474,59 @@ describe("EvtxInsightsRail", () => {
       expect(screen.getByRole("status")).toHaveTextContent(
         "There are no events or text logs to diagnose.",
       );
+    });
+
+    it("clears record cards immediately without flashing the old set on refill", () => {
+      vi.useFakeTimers();
+      try {
+        const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
+        const level = () => screen.queryByRole("region", { name: "Level mix" });
+        const ids = () => screen.queryByRole("region", { name: "Top event IDs" });
+        expect(level()).toHaveTextContent("Error 1");
+        expect(ids()).toHaveTextContent("1000");
+
+        rerender(<EvtxInsightsRail summary={null} records={[RECORD, { ...RECORD, id: 2 }]} pending />);
+        act(() => void vi.advanceTimersByTime(20));
+        rerender(<EvtxInsightsRail summary={null} records={[]} />);
+        expect.soft(level()).toBeNull();
+        expect.soft(ids()).toBeNull();
+
+        const replacement: EvtxRecord = { ...RECORD, id: 3, level: "Warning", eventId: 42 };
+        rerender(<EvtxInsightsRail summary={null} records={[replacement]} pending />);
+        expect(level()?.textContent ?? "").not.toContain("Error");
+        expect(ids()?.textContent ?? "").not.toContain("1000");
+        act(() => void vi.advanceTimersByTime(75));
+        expect(level()).toHaveTextContent("Warning 1");
+        expect(ids()).toHaveTextContent("42");
+        expect(ids()).not.toHaveTextContent("1000");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      ["Previous event", 0],
+      ["Next event", 4],
+    ] as const)("uses the current visible rows for %s before the cards update", (name, expectedId) => {
+      vi.useFakeTimers();
+      try {
+        const records = Array.from({ length: 5 }, (_, id) => ({
+          ...RECORD,
+          id,
+          eventRecordId: RECORD.eventRecordId + id,
+          timestampEpoch: RECORD.timestampEpoch! + id * 1000,
+        }));
+        useEvtxStore.setState({ records, selectedRecordId: 2, timeWindow: "all" });
+        useEvtxLayoutStore.setState({ railTab: "details" });
+        const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={records} />);
+
+        const visible = [records[0], records[2], records[4]];
+        rerender(<EvtxInsightsRail summary={null} records={visible} pending />);
+        fireEvent.click(screen.getByRole("button", { name }));
+        expect(useEvtxStore.getState().selectedRecordId).toBe(expectedId);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("debounces the record-derived cards by 75 ms", () => {
@@ -660,71 +837,51 @@ describe("EvtxInsightsRail filter actions", () => {
 
   describe("text logs", () => {
     const panelText = () => screen.getByLabelText("Operational diagnosis");
-    /** What the workspace gives for a session: the counts read when it was published. */
-    const scopeOf = (visibleCount: number, loadedCount: number, textLogCount: number) => ({
-      visibleCount,
-      loadedCount,
-      textLogCount,
-    });
 
     it("says they are not scoped when the visible events are fewer than the loaded ones", () => {
-      render(<EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} scope={scopeOf(2, 4, 2)} />);
+      render(<EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} scopeLogCount={2} />);
       expect(panelText()).toHaveTextContent("Scoped to 2 visible events");
       expect(panelText()).toHaveTextContent("Text logs are not scoped.");
     });
 
     it("says nothing when every loaded event is visible, text logs or not", () => {
-      render(<EvtxInsightsRail summary={SUMMARY} records={loaded} scope={scopeOf(4, 4, 2)} />);
+      render(<EvtxInsightsRail summary={SUMMARY} records={loaded} scopeLogCount={2} />);
       expect(panelText()).toHaveTextContent("Scoped to 4 visible events");
       expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
     });
 
-    it("uses the session's text log scope when a time range was applied", () => {
-      render(
-        <EvtxInsightsRail
-          summary={SUMMARY}
-          records={[loaded[1]]}
-          scope={{ ...scopeOf(1, 4, 1), textLogsTimeScoped: true }}
-        />,
+    it("keeps the open-log scope warning tied to the completed diagnosis across a brush change", () => {
+      const narrowed = [loaded[1]];
+      const { rerender } = render(
+        <EvtxInsightsRail summary={SUMMARY} records={narrowed} scopeLogCount={2} />,
       );
-      expect(panelText()).toHaveTextContent("Scoped to 1 visible event");
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+      act(() => useEvtxStore.setState({ timeRange: { startMs: 2000, endMs: 3000 } }));
+      rerender(<EvtxInsightsRail summary={null} records={narrowed} scopeLogCount={1} pending />);
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+      const brushed = { ...SUMMARY };
+      rerender(<EvtxInsightsRail summary={brushed} records={narrowed} scopeLogCount={1} />);
+      expect(panelText()).toHaveTextContent("Scoped to 1 visible event, 1 open log entry");
       expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
-    });
-
-    it("states no scope at all when it is given none, rather than counting the records it was handed", () => {
-      render(<EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} />);
-      expect(panelText()).not.toHaveTextContent("Scoped to");
+      act(() => useEvtxStore.setState({ timeRange: null }));
+      rerender(<EvtxInsightsRail summary={null} records={narrowed} scopeLogCount={2} pending />);
       expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={narrowed} scopeLogCount={2} />);
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
     });
 
     it("states, with the build it came from, what the session held and how many events were loaded", () => {
       const { rerender } = render(
-        <EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} scope={scopeOf(2, 4, 2)} />,
+        <EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} scopeLogCount={2} />,
       );
       expect(panelText()).toHaveTextContent("Text logs are not scoped.");
-      // The counts belong to the build, as the scope count does: another scope with the same summary
-      // does not rewrite what that build was given.
+      // The counts belong to the build, as the scope count does: new counts with the same summary do
+      // not rewrite what that build was given.
       act(() => useEvtxStore.setState({ records: loaded.slice(0, 2) }));
-      rerender(<EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} scope={scopeOf(2, 2, 0)} />);
-      expect(panelText()).toHaveTextContent("Scoped to 2 visible events");
+      rerender(<EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} scopeLogCount={0} />);
       expect(panelText()).toHaveTextContent("Text logs are not scoped.");
       // A new build is made with what is true now: two events loaded, two visible, so nothing narrowed.
-      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={loaded.slice(0, 2)} scope={scopeOf(2, 2, 2)} />);
-      expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
-    });
-
-    it("reads the loaded count from the session's scope, not from the records loaded now (V1)", () => {
-      // Four events are loaded in the store, but the session was published with two loaded: it is
-      // not narrowed, whatever the store holds by the time the summary is drawn.
-      render(<EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} scope={scopeOf(2, 2, 3)} />);
-      expect(useEvtxStore.getState().records.length).toBe(4);
-      expect(panelText()).toHaveTextContent("Scoped to 2 visible events");
-      expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
-    });
-
-    it("reads the text-log count from the session's scope, not from a prop of its own", () => {
-      render(<EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} scope={scopeOf(2, 4, 0)} />);
-      expect(panelText()).toHaveTextContent("Scoped to 2 visible events");
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={loaded.slice(0, 2)} scopeLogCount={2} />);
       expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
     });
   });

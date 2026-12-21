@@ -6,15 +6,8 @@ import { getAllThemes, getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import { DETAIL_RENDER_CAP, OUTCOME_LABELS, EventDiagnosisPanel } from "./EventDiagnosisPanel";
-import { useEvtxCorrelationStore } from "./evtx-correlation-store";
-import { fixtureEdges, makeData, type DataOptions } from "./evtx-correlation-test-fixtures";
-import { useEvtxLayoutStore } from "./evtx-layout-store";
-import {
-  EvtxCorrelationProvider,
-  UNAVAILABLE_CORRELATION,
-  type EvtxCorrelationData,
-} from "./useEvtxCorrelation";
 import type {
+  DiagnosisCorrelationEdge,
   DiagnosisCoverageGap,
   DiagnosisFinding,
   DiagnosisSummary,
@@ -88,6 +81,7 @@ const finding = {
       },
     },
   ],
+  evidenceOmitted: 0,
   coverageGaps: [],
   recommendedChecks: ["Inspect the provider record."],
 };
@@ -103,6 +97,7 @@ const summary: DiagnosisSummary = {
       title: "IME coverage gap",
       summary: "The log was not captured.",
       evidence: [],
+      evidenceOmitted: 0,
       coverageGaps: [coverageGap],
       recommendedChecks: [],
     },
@@ -250,8 +245,9 @@ describe("EventDiagnosisPanel", () => {
     expect(screen.getByTestId("overview-counts")).toHaveTextContent(
       "1 actionable finding, 1 source coverage gap",
     );
-    // The Correlations card reads the shared model, which this render does not provide.
-    expect(screen.queryByRole("region", { name: "Correlations" })).toBeNull();
+    expect(screen.getByRole("region", { name: "Correlations" })).toHaveTextContent(
+      "1 correlation",
+    );
     expect(screen.getByText("Issues detected")).toBeTruthy();
     expect(screen.getByText("Evidence contains confirmed operational failure(s).")).toBeTruthy();
   });
@@ -285,6 +281,37 @@ describe("EventDiagnosisPanel", () => {
       }
     },
   );
+
+  it("wraps long provider and path text without widening the shared Insights column", () => {
+    const provider = "Provider".repeat(16);
+    const path = `C:\\${coverageGap.source.repeat(5)}`;
+    const severities: DiagnosisFinding["severity"][] = ["critical", "error", "warning", "info"];
+    const longSummary: DiagnosisSummary = {
+      ...summary,
+      overview: { ...summary.overview, findingCount: 4, actionableFindingCount: 4 },
+      findings: severities.map((severity) => ({
+        ...actionable(severity, severity, "high"),
+        summary: `${provider} reported access denied.`,
+      })),
+      coverageGaps: [{ ...coverageGap, source: path }],
+    };
+    render(
+      <div style={{ width: "280px" }}>
+        <EventDiagnosisPanel summary={longSummary} records={[record(1, 100, "Error")]} />
+      </div>,
+    );
+    const grid = screen.getByLabelText("Operational diagnosis");
+    for (const severity of severities) {
+      const card = within(grid).getByRole("article", { name: `Finding ${severity}` });
+      expect(card).toHaveTextContent(provider);
+      expect(within(card).getByText(severity)).toHaveStyle({ whiteSpace: "nowrap" });
+    }
+    expect(expand(/Coverage gaps/)).toHaveTextContent(path);
+    expect(within(grid).getByRole("region", { name: "Level mix" })).toBeVisible();
+    expect(within(grid).getByRole("region", { name: "Top event IDs" })).toBeVisible();
+    // jsdom does not lay out grid tracks. Check the shared column and inherited wrapping rule.
+    expect(grid).toHaveStyle({ gridTemplateColumns: "minmax(0, 1fr)", overflowWrap: "anywhere" });
+  });
 
   describe("finding cards", () => {
     it("shows one card per actionable finding and none for coverage-gap findings", () => {
@@ -398,6 +425,38 @@ describe("EventDiagnosisPanel", () => {
     });
   });
 
+  it.each([
+    [0, []],
+    [1, ["1 evidence reference omitted."]],
+    [7, ["7 evidence references omitted."]],
+  ] as const)(
+    "discloses %i omitted evidence references for a finding with four retained",
+    (evidenceOmitted, expected) => {
+      const source = finding.evidence[0];
+      const evidence = [12, 13, 14, 15].map((recordId) => ({
+        ...source,
+        value: { ...source.value, recordId },
+      }));
+      const bounded = { ...finding, evidence, evidenceOmitted };
+      render(
+        <EventDiagnosisPanel
+          summary={{ ...summary, findings: [bounded, summary.findings[1]] }}
+        />,
+      );
+      const row = screen.getByRole("article");
+      fireEvent.click(within(row).getByRole("button", { name: "+1 more" }));
+      expect(within(row).getAllByText(/record \d+$/).map((item) => item.textContent)).toEqual(
+        [12, 13, 14, 15].map((id) => `75 \u00b7 Provider \u00b7 record ${id}`),
+      );
+      const disclosures = screen.queryAllByText(/evidence references? omitted/i);
+      expect(disclosures.map((item) => item.textContent)).toEqual(expected);
+      for (const item of disclosures) {
+        expect(row).toContainElement(item);
+        expect(item.closest("a, button, [role='button'], [role='link']")).toBeNull();
+      }
+    },
+  );
+
   describe("coverage disclosure", () => {
     it("is collapsed, counts the authoritative total and groups identical gaps", () => {
       const groupedSummary: DiagnosisSummary = {
@@ -471,35 +530,12 @@ describe("EventDiagnosisPanel", () => {
       expect(screen.queryByText(/ordinary\.evtx/)).toBeNull();
     });
 
-    it("lists no correlation row and no correlation count, whatever the summary carries (#838 ruling 1)", () => {
-      // The summary previews one candidate edge and counts 849 relations of every status. Neither
-      // is a correlation count the UI may show: the Correlations card and the Correlation view,
-      // built from the timeline's edges, are the only correlation surfaces.
-      render(
-        <EventDiagnosisPanel
-          summary={{ ...summary, overview: { ...summary.overview, correlationCount: 849 } }}
-        />,
-      );
+    it("keeps the per-edge correlation rows reachable", () => {
+      render(<EventDiagnosisPanel summary={summary} />);
       expand("Show diagnosis details");
-      const details = disclosure("Show diagnosis details");
-      expect(details).toHaveAttribute("open");
-      expect(details.textContent).not.toMatch(/Correlation:|Correlation evidence|correlations? omitted|848|849/);
-      expect(screen.queryByText(/event-1 activityId=activity-1/)).toBeNull();
-      // And nowhere else in the panel either.
-      expect(document.body.textContent).not.toMatch(/848 correlations|849 correlations|Correlation: candidate/);
-    });
 
-    it("offers the disclosure only when there is an error-token event to show", () => {
-      render(
-        <EventDiagnosisPanel
-          summary={{
-            ...summary,
-            events: [],
-            overview: { ...summary.overview, correlationCount: 849, errorTokenEventCount: 0 },
-          }}
-        />,
-      );
-      expect(screen.queryByText("Show diagnosis details")).toBeNull();
+      expect(screen.getByText(/Correlation: candidate \(candidateIdentifier\) event-1/)).toBeTruthy();
+      expect(screen.getByText(/event-1 activityId=activity-1/)).toBeTruthy();
     });
   });
 
@@ -527,7 +563,10 @@ describe("EventDiagnosisPanel", () => {
     expand("Coverage gaps (4,228)");
     expect(screen.getByText("4,227 coverage gaps omitted.")).toBeTruthy();
     expand("Show diagnosis details");
-    expect(screen.queryByText(/correlations omitted/)).toBeNull();
+    expect(screen.queryByText(/correlations? omitted/i)).toBeNull();
+    expect(
+      screen.getByText("Correlation evidence: event-1 activityId=activity-1"),
+    ).toBeTruthy();
     expect(
       screen.getByText("206 error-token event details omitted."),
     ).toBeTruthy();
@@ -613,118 +652,44 @@ describe("EventDiagnosisPanel", () => {
     });
   });
 
-  describe("correlation summary (the shared edges-only model)", () => {
-    /** Counts-only data as the hook stores it: the real chain model over these edges, no items. */
-    const counted = (extra: Partial<DataOptions> = {}): EvtxCorrelationData =>
-      makeData({
-        edges: fixtureEdges("pairAndGroupDisjoint"),
-        items: [],
-        hasItems: false,
-        stage: "edgesOnly",
-        ...extra,
-      });
-    const renderCard = (data: EvtxCorrelationData, props: { updating?: boolean; summary?: DiagnosisSummary } = {}) =>
+  describe("correlation summary", () => {
+    it("reports the authoritative total with a per-status breakdown of the preview", () => {
+      render(<EventDiagnosisPanel summary={summary} />);
+      const card = screen.getByRole("region", { name: "Correlations" });
+      expect(card).toHaveTextContent("1 correlation");
+      expect(card).toHaveTextContent("0 exact \u00b7 1 candidate \u00b7 0 ambiguous");
+    });
+
+    it("says when the breakdown covers only a preview and states no correlation total", () => {
       render(
-        <EvtxCorrelationProvider value={data}>
-          <EventDiagnosisPanel summary={props.summary ?? summary} updating={props.updating} />
-        </EvtxCorrelationProvider>,
+        <EventDiagnosisPanel
+          summary={{ ...summary, overview: { ...summary.overview, correlationCount: 849 } }}
+        />,
       );
-    const card = () => screen.getByRole("region", { name: "Correlations" });
-
-    beforeEach(() => {
-      useEvtxLayoutStore.setState({ activeView: "table", railTab: "insights" });
-      useEvtxCorrelationStore.setState({ selectedChainId: null });
+      const card = screen.getByRole("region", { name: "Correlations" });
+      expect(card).toHaveTextContent("Showing the first 1 of 849 relations");
+      expect(card).not.toHaveTextContent(/849 correlations/);
     });
 
-    it("counts chains by strength from the model, not from the diagnosis summary", () => {
-      // The summary says 849 relations and previews one candidate edge; the model has an exact pair
-      // and an ambiguous group. The card shows the model.
-      renderCard(counted(), {
-        summary: { ...summary, overview: { ...summary.overview, correlationCount: 849 } },
+    it("never counts a coverage-blocked relation as a correlation", () => {
+      const edge = (status: DiagnosisCorrelationEdge["status"], id: string) => ({
+        ...summary.correlations[0],
+        status,
+        left: id,
       });
-      expect(card()).toHaveTextContent("2 chains");
-      expect(card()).toHaveTextContent("1 exact \u00b7 0 candidate \u00b7 1 ambiguous");
-      expect(card()).not.toHaveTextContent(/849|Showing the first/);
-    });
-
-    it("reads 'unknown' while the model is not in, never 0", () => {
-      renderCard({ ...UNAVAILABLE_CORRELATION, stage: "pending" });
-      expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent("unknown");
-      expect(card().textContent).not.toMatch(/\b0\b/);
-    });
-
-    it.each([
-      ["not a number", Number.NaN],
-      ["negative", -1],
-    ])("reads 'unknown' when the session's edge total is %s, with the paged-and-bounded sentence", (_why, total) => {
-      renderCard(counted({ totalEdges: total }));
-      expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent("unknown");
-      expect(card()).toHaveTextContent("the number of correlation edges in this session is not known");
-      expect(card().textContent).not.toMatch(/\b0 chains|\b0 exact/);
-    });
-
-    it("states the paged-and-bounded shortfall when edges were not all loaded", () => {
-      renderCard(counted({ totalEdges: 12 }));
-      expect(card()).toHaveTextContent(
-        "Correlation details are paged and bounded: 8 correlation edges were not loaded, so chains may be incomplete.",
+      render(
+        <EventDiagnosisPanel
+          summary={{
+            ...summary,
+            correlations: [edge("exact", "a"), edge("coverageBlocked", "b"), edge("coverageBlocked", "c")],
+            overview: { ...summary.overview, correlationCount: 3 },
+          }}
+        />,
       );
-      expect(card()).toHaveTextContent("2 chains");
-    });
-
-    it("counts a coverage blocked row apart, never as a chain", () => {
-      renderCard(counted({ edges: fixtureEdges("gappedPair") }));
-      expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent("0 chains");
-      expect(card()).toHaveTextContent("1 coverage blocked");
-      expect(card()).not.toHaveTextContent("exact");
-    });
-
-    it("has no card without a session, nor for a session known to hold no edge", () => {
-      renderCard(UNAVAILABLE_CORRELATION);
-      expect(screen.queryByRole("region", { name: "Correlations" })).toBeNull();
-      cleanup();
-      renderCard(counted({ edges: [], totalEdges: 0 }));
-      expect(screen.queryByRole("region", { name: "Correlations" })).toBeNull();
-    });
-
-    it("still shows a card for a session with no loaded edge but more in it", () => {
-      renderCard(counted({ edges: [], totalEdges: 5 }));
-      expect(card()).toHaveTextContent("0 chains");
-      expect(card()).toHaveTextContent("5 correlation edges were not loaded");
-    });
-
-    it("opens the Correlation view from its link, and leaves the rail tab alone (acceptance 21)", () => {
-      useEvtxLayoutStore.setState({ railTab: "insights" });
-      useEvtxCorrelationStore.setState({ selectedChainId: "keep" });
-      renderCard(counted());
-      fireEvent.click(within(card()).getByRole("button", { name: "Open correlation view" }));
-      expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
-      expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
-      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe("keep");
-    });
-
-    it("keeps the link in an unknown state, where the view says what is being read", () => {
-      renderCard({ ...UNAVAILABLE_CORRELATION, stage: "pending" });
-      expect(within(card()).getByRole("button", { name: "Open correlation view" })).toBeInTheDocument();
-    });
-
-    it("dims for a newer session's counts and for a rebuilding diagnosis", () => {
-      const data = counted({ updating: true });
-      const view = renderCard(data);
-      expect(card()).toHaveAttribute("aria-busy", "true");
-      expect(card()).toHaveStyle({ opacity: "0.6" });
-      view.unmount();
-      renderCard(counted(), { updating: true });
-      expect(card()).toHaveAttribute("aria-busy", "true");
-      cleanup();
-      renderCard(counted());
-      expect(card()).not.toHaveAttribute("aria-busy");
-    });
-
-    it("builds no item to count: a model without items is enough", () => {
-      const data = counted();
-      expect(data.hasItems).toBe(false);
-      renderCard(data);
-      expect(card()).toHaveTextContent("2 chains");
+      const card = screen.getByRole("region", { name: "Correlations" });
+      expect(card).toHaveTextContent(/^Correlations1 correlation1 exact/);
+      expect(card).toHaveTextContent("2 coverage blocked");
+      expect(card).not.toHaveTextContent("3 correlations");
     });
   });
 
@@ -912,12 +877,14 @@ describe("EventDiagnosisPanel", () => {
     it("dims every one of them and clears the marks when the build lands", () => {
       const { rerender } = render(<EventDiagnosisPanel summary={bounded} updating />);
       busy(screen.getByText(/Coverage gaps/, { selector: "summary" }).closest("details"));
+      busy(screen.getByRole("region", { name: "Correlations" }));
       busy(screen.getByText("2 actionable findings omitted."));
       busy(screen.getByText(/Show diagnosis details/, { selector: "summary" }).closest("details"));
 
       rerender(<EventDiagnosisPanel summary={bounded} />);
       for (const element of [
         screen.getByText(/Coverage gaps/, { selector: "summary" }).closest("details"),
+        screen.getByRole("region", { name: "Correlations" }),
         screen.getByText("2 actionable findings omitted."),
       ]) {
         expect(element).not.toHaveAttribute("aria-busy");
@@ -946,11 +913,14 @@ describe("EventDiagnosisPanel", () => {
       ]) {
         expect(effectiveOpacity(screen.getByText(text)), text).toBeCloseTo(0.6, 5);
       }
+      const card = screen.getByRole("region", { name: "Correlations" });
+      const preview = within(card).getByText(
+        (_, el) => el?.textContent?.replace(/\s+/g, " ").trim() === "Showing the first 1 of 5 relations",
+      );
+      expect(effectiveOpacity(preview)).toBeCloseTo(0.6, 5);
       // The rows inside a stale disclosure carry no dimming of their own.
       expect(screen.getByText("3 coverage gaps omitted.").style.opacity).toBe("");
       expect(screen.getByText("2 actionable findings omitted.").style.opacity).toBe("0.6");
-      // The summary also counts 5 relations; the panel does not turn that into an omitted line.
-      expect(screen.queryByText(/correlations? omitted/)).toBeNull();
     });
 
     it("dims 'No actionable findings.'", () => {
@@ -1230,38 +1200,39 @@ describe("the scope line and text logs", () => {
   const panel = () => screen.getByLabelText("Operational diagnosis");
 
   it("adds a muted line that text logs are not scoped when the events are narrowed and the session holds some", () => {
-    render(<EventDiagnosisPanel summary={summary} records={records} textLogCount={3} loadedCount={5} />);
+    render(<EventDiagnosisPanel summary={summary} records={records} scopeLogCount={3} loadedCount={5} />);
     expect(panel()).toHaveTextContent("Scoped to 1 visible event");
     expect(panel()).toHaveTextContent("Text logs are not scoped.");
   });
 
   it("leaves the line out when nothing is narrowed: every loaded event is visible", () => {
-    render(<EventDiagnosisPanel summary={summary} records={records} textLogCount={3} loadedCount={1} />);
+    render(<EventDiagnosisPanel summary={summary} records={records} scopeLogCount={3} loadedCount={1} />);
     expect(panel()).toHaveTextContent("Scoped to 1 visible event");
     expect(panel()).not.toHaveTextContent("Text logs are not scoped.");
   });
 
   it("follows the counts the shown build was made with, not the records now in view", () => {
     render(
-      <EventDiagnosisPanel summary={summary} records={records} scopeCount={2} textLogCount={3} loadedCount={2} />,
+      <EventDiagnosisPanel summary={summary} records={records} scopeCount={2} scopeLogCount={3} loadedCount={2} />,
     );
     expect(panel()).not.toHaveTextContent("Text logs are not scoped.");
   });
 
   it("leaves the line out without text logs, and keeps the scope line's own text unchanged", () => {
-    render(<EventDiagnosisPanel summary={summary} records={records} textLogCount={0} loadedCount={5} />);
+    render(<EventDiagnosisPanel summary={summary} records={records} scopeLogCount={0} loadedCount={5} />);
     expect(panel()).toHaveTextContent("Scoped to 1 visible event");
     expect(panel()).not.toHaveTextContent("Text logs are not scoped.");
   });
 
   it("leaves the line out when the loaded count is not known", () => {
-    render(<EventDiagnosisPanel summary={summary} records={records} textLogCount={3} />);
+    render(<EventDiagnosisPanel summary={summary} records={records} scopeLogCount={3} />);
     expect(panel()).not.toHaveTextContent("Text logs are not scoped.");
   });
 
-  it("leaves the line out where there is no scope line", () => {
-    render(<EventDiagnosisPanel summary={summary} textLogCount={3} loadedCount={5} />);
-    expect(panel()).not.toHaveTextContent("Scoped to");
+  it("reports open log entries without claiming an event count when no event read is available", () => {
+    render(<EventDiagnosisPanel summary={summary} scopeLogCount={3} loadedCount={5} />);
+    expect(panel()).toHaveTextContent("Scoped to 3 open log entries");
+    expect(panel()).not.toHaveTextContent(/visible events?/);
     expect(panel()).not.toHaveTextContent("Text logs are not scoped.");
   });
 });

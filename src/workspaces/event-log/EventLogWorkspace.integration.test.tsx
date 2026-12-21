@@ -1,4 +1,4 @@
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { deferred } from "../../test-utils/deferred";
@@ -11,16 +11,12 @@ const mocks = vi.hoisted(() => ({
   buildAnalysis: vi.fn(),
   closeAnalysis: vi.fn(),
   queryTimeline: vi.fn(),
-  queryEdges: vi.fn(),
   rail: vi.fn(),
 }));
 
 vi.mock("../../lib/commands", () => ({
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
-  queryEventLogAnalysisTimelineOrigins: vi.fn(),
-  // The shared correlation model reads edge pages through the same module.
-  queryEventLogAnalysisEdges: mocks.queryEdges,
 }));
 vi.mock("./event-analysis-session", () => ({
   buildEventLogAnalysisSession: mocks.buildAnalysis,
@@ -41,11 +37,12 @@ vi.mock("./EvtxInsightsRail", () => ({
 }));
 vi.mock("./UnifiedTimelineView", () => ({ UnifiedTimelineView: () => null }));
 
-import { useLogStore } from "../../stores/log-store";
+import { loadSelectedLogFile } from "../../lib/log-source";
+import { setCachedTabSnapshot, useLogStore } from "../../stores/log-store";
+import { useUiStore } from "../../stores/ui-store";
+import type { LogEntry } from "../../types/log";
 import { useEvtxStore } from "./evtx-store";
 import { EventLogWorkspace } from "./EventLogWorkspace";
-import type { LogEntry } from "../../types/log";
-import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import type { EvtxRecord } from "./types";
 
 const RECORD: EvtxRecord = {
@@ -94,7 +91,6 @@ function analysisResult(sessionId = "session-1", eventItems = 1) {
       unplacedPreview: [],
       edgesPreview: [],
       coverageGapsPreview: [],
-      coverageGapSources: { sources: [], totalSources: 0 },
     },
     diagnosis: {},
   };
@@ -173,112 +169,81 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
   });
 
   describe("the text logs the session is given", () => {
-    const logEntry = (n: number, timestamp: number | null = null) => ({
-      id: n, lineNumber: n, message: `log ${n}`, timestamp,
-    }) as LogEntry;
+    const logEntry = (n: number) => textLog(LOG_A, n);
     const lastRailProps = () =>
-      mocks.rail.mock.calls[mocks.rail.mock.calls.length - 1]?.[0] as {
-        scope?: ScopeDisclosureInput | null;
-      };
-    /** The scope reaches the rail with the session that was published, a moment after the build. */
-    const publishedScope = async () => {
-      await waitFor(() => expect(lastRailProps().scope).toBeTruthy());
-      return lastRailProps().scope!;
-    };
+      mocks.rail.mock.calls[mocks.rail.mock.calls.length - 1]?.[0] as { scopeLogCount?: number };
 
-    it("tells the rail how many, so its scope line can say they are not scoped", async () => {
+    it("reports only the active file's analysis entries to the rail", async () => {
       seed([RECORD]);
-      useLogStore.setState({ entries: [logEntry(1), logEntry(2), logEntry(3)], sourceOpenMode: "merged" });
+      const active = [logEntry(1), logEntry(2)];
+      useLogStore.setState({
+        entries: [...active, textLog(LOG_B, 3)],
+        activeSource: { kind: "file", path: LOG_A },
+        sourceOpenMode: "single-file",
+      });
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-      expect(mocks.buildAnalysis).toHaveBeenCalledWith(
-        expect.objectContaining({ entries: expect.arrayContaining([expect.objectContaining({ id: 1 })]) }),
-      );
-      expect((await publishedScope()).textLogCount).toBe(3);
+      expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual(active);
+      expect(lastRailProps().scopeLogCount).toBe(active.length);
     });
 
     it("tells it none when the session holds no text log", async () => {
       seed([RECORD]);
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-      expect(await publishedScope()).toEqual({ visibleCount: 1, loadedCount: 1, textLogCount: 0 });
+      expect(lastRailProps().scopeLogCount).toBe(0);
     });
 
-    it("does not apply event-only criteria to text log lines", async () => {
-      const matching = { ...RECORD, id: 2, eventRecordId: 102, message: "selected event" };
-      seed([RECORD, matching]);
-      const entries = [logEntry(1), logEntry(2, 5_000)];
+    it("keeps merged logs, including untimed lines, through event-only criteria", async () => {
+      seed([RECORD, { ...RECORD, id: 2, eventRecordId: 102, channel: "Security" }]);
+      const entries = [logEntry(1), { ...textLog(LOG_B, 2), timestamp: null }];
       useLogStore.setState({ entries, sourceOpenMode: "merged" });
-      useEvtxStore.getState().setFilterSearch("selected event");
-
+      useEvtxStore.setState({ filterEventIds: "42", filterSearch: "Example event" });
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(
-        expect.objectContaining({ records: [matching], entries }),
-      );
+      expect(mocks.buildAnalysis.mock.calls[0][0]).toMatchObject({ records: [RECORD], entries });
+      expect(lastRailProps().scopeLogCount).toBe(2);
     });
 
-    it("scopes text logs to the same half-open range and discloses missing timestamps", async () => {
-      const event = { ...RECORD, id: 2, eventRecordId: 102, timestampEpoch: 5_000 };
-      seed([RECORD, event]);
-      const before = logEntry(1, 3_999);
-      const start = logEntry(2, 4_000);
-      const within = logEntry(3, 5_999);
-      const end = logEntry(4, 6_000);
-      const missing = logEntry(5);
-      const entries = [before, start, within, end, missing];
-      useLogStore.setState({ entries, sourceOpenMode: "merged" });
-      useEvtxStore.getState().setTimeRange({ startMs: 4_000, endMs: 6_000 });
-
-      const { container } = render(<EventLogWorkspace />);
-      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(
-        expect.objectContaining({ records: [event], entries: [start, within] }),
-      );
-      expect(await publishedScope()).toEqual({ visibleCount: 1, loadedCount: 2, textLogCount: 2, textLogsTimeScoped: true });
-      expect(container.querySelector('[data-evtx-chip="timeRange"] [title]')).toHaveAttribute(
-        "title",
-        expect.stringContaining("1 text log line without a timestamp is excluded"),
-      );
-
-      act(() => useEvtxStore.getState().setTimeRange(null));
-      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
-      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(
-        expect.objectContaining({ entries }),
-      );
-    });
-
-    it("publishes the text scope that belongs to the completed build", async () => {
-      const current = deferred<ReturnType<typeof analysisResult>>();
-      mocks.buildAnalysis.mockImplementationOnce(() => current.promise);
+    it("clips only the active file to [start, end) using real timestamps and restores it on clear", async () => {
       seed([RECORD]);
-      const entries = [logEntry(1, 4_000)];
-      useLogStore.setState({ entries, sourceOpenMode: "merged" });
+      const before = { ...logEntry(1), timestamp: -2 };
+      const start = { ...logEntry(2), timestamp: -1 };
+      const epoch = { ...logEntry(3), timestamp: 0 };
+      const end = { ...logEntry(4), timestamp: 2 };
+      const untimed = { ...logEntry(5), timestamp: null, mergeTimestamp: 0 };
+      const active = [before, start, epoch, end, untimed];
+      useLogStore.setState({
+        activeSource: { kind: "file", path: LOG_A },
+        sourceOpenMode: "single-file",
+        entries: [...active, { ...textLog(LOG_B, 6), timestamp: 0 }, { ...textLog(LOG_B, 7), timestamp: null }],
+      });
+      useEvtxStore.getState().setTimeRange({ startMs: -1, endMs: 2 });
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+      expect(mocks.buildAnalysis.mock.calls[0][0].records).toEqual([RECORD]);
+      expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual([start, epoch]);
+      expect(lastRailProps().scopeLogCount).toBe(2);
 
-      act(() => useEvtxStore.getState().setTimeRange({ startMs: 0, endMs: 10_000 }));
-      expect(mocks.buildAnalysis.mock.calls[0][0].cancelled()).toBe(true);
-      await act(async () => current.resolve(analysisResult("unscoped")));
+      act(() => { useEvtxStore.getState().setTimeRange(null); });
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
-
-      expect(await publishedScope()).toEqual({
-        visibleCount: 1, loadedCount: 1, textLogCount: 1, textLogsTimeScoped: true,
-      });
-      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(
-        expect.objectContaining({ records: [RECORD], entries }),
-      );
+      expect(mocks.buildAnalysis.mock.calls[1][0].entries).toEqual(active);
+      expect(lastRailProps().scopeLogCount).toBe(active.length);
     });
 
-    it("shows the missing timestamp count even when no text line enters the session", () => {
-      useLogStore.setState({ entries: [logEntry(1), logEntry(2)], sourceOpenMode: "merged" });
+    it("keeps the Time chip usable when a log-only source has no matching lines", async () => {
+      const entries = [logEntry(1), { ...logEntry(2), timestamp: null, mergeTimestamp: 5_000 }];
+      useLogStore.setState({ entries, sourceOpenMode: "merged" });
       useEvtxStore.getState().setTimeRange({ startMs: 4_000, endMs: 6_000 });
-      const { container } = render(<EventLogWorkspace />);
-
-      expect(container.querySelector('[data-evtx-chip="timeRange"] [title]')).toHaveAttribute(
-        "title",
-        expect.stringContaining("2 text log lines without a timestamp are excluded"),
-      );
+      const view = render(<EventLogWorkspace />);
+      const remove = view.getByRole("button", { name: /^Remove Time: brushed/ });
+      expect(remove).toBeEnabled();
+      expect(lastRailProps().scopeLogCount).toBe(0);
+      fireEvent.click(remove);
+      expect(useEvtxStore.getState().timeRange).toBeNull();
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+      expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual(entries);
+      expect(lastRailProps().scopeLogCount).toBe(entries.length);
     });
   });
 
@@ -465,5 +430,165 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       await new Promise((resolve) => window.setTimeout(resolve, 150));
     });
     expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2);
+  });
+});
+
+function textLog(filePath: string, line: number): LogEntry {
+  return {
+    id: line,
+    lineNumber: line,
+    message: `line ${line}`,
+    component: null,
+    timestamp: 1_000 + line,
+    timestampDisplay: null,
+    severity: "Info",
+    thread: null,
+    threadDisplay: null,
+    sourceFile: null,
+    format: "Ccm",
+    filePath,
+    timezoneOffset: null,
+  };
+}
+
+const LOG_A = "C:\\logs\\a.log";
+const LOG_B = "C:\\logs\\b.log";
+
+/**
+ * The log store as a text-log open leaves it, in the modes that replace (the other workspace
+ * tests all seed "merged", which never narrows the entries, so none of them can tell a replacing
+ * open from an additive one).
+ */
+function openTextLog(filePath: string, lines: number): void {
+  useLogStore.setState({
+    activeSource: { kind: "file", path: filePath },
+    sourceOpenMode: "single-file",
+    entries: Array.from({ length: lines }, (_, index) => textLog(filePath, index + 1)),
+  });
+}
+
+describe("EventLogWorkspace text-log wiring", () => {
+  beforeEach(() => {
+    useEvtxStore.getState().reset();
+    useUiStore.setState({ currentPlatform: "windows" });
+    useLogStore.setState({
+      entries: [],
+      activeSource: null,
+      sourceOpenMode: null,
+      isLoading: false,
+    });
+    mocks.buildAnalysis.mockReset().mockResolvedValue(analysisResult());
+    mocks.closeAnalysis.mockReset().mockResolvedValue(undefined);
+    mocks.queryTimeline.mockReset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("builds a new session with the entries of a text log opened after mount", async () => {
+    seed([RECORD]);
+    openTextLog(LOG_A, 2);
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+    expect(mocks.buildAnalysis.mock.calls[0][0].entries.map((e: LogEntry) => e.filePath)).toEqual([
+      LOG_A,
+      LOG_A,
+    ]);
+
+    // The next open replaces the first in the store; the session follows the store.
+    act(() => openTextLog(LOG_B, 3));
+
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
+    const entries: LogEntry[] = mocks.buildAnalysis.mock.calls[1][0].entries;
+    expect(entries).toHaveLength(3);
+    expect(entries.every((entry) => entry.filePath === LOG_B)).toBe(true);
+  });
+
+  it("rebuilds with a cached file's entries when it takes over from a load that held the flag", async () => {
+    seed([RECORD]);
+    openTextLog(LOG_A, 2);
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+
+    // A folder load is in flight: the flag is up, and nothing is built from its half state.
+    act(() => useLogStore.setState({ isLoading: true, activeSource: { kind: "folder", path: "C:\\logs" } }));
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 150));
+    });
+    expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
+
+    // The sidebar's click on a file it already parsed supersedes that load. The load's own finally
+    // can no longer clear the flag, so the cache hit does, and the workspace builds again.
+    setCachedTabSnapshot(LOG_B, {
+      entries: Array.from({ length: 3 }, (_, index) => textLog(LOG_B, index + 1)),
+      formatDetected: "Ccm",
+      parserSelection: null,
+      totalLines: 3,
+      byteOffset: 0,
+      selectedSourceFilePath: LOG_B,
+      sourceOpenMode: "single-file",
+      activeColumns: [],
+    });
+    await act(async () => {
+      await loadSelectedLogFile(LOG_B, { kind: "folder", path: "C:\\logs" });
+    });
+
+    expect(useLogStore.getState().isLoading).toBe(false);
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
+    const entries: LogEntry[] = mocks.buildAnalysis.mock.calls[1][0].entries;
+    expect(entries).toHaveLength(3);
+    expect(entries.every((entry) => entry.filePath === LOG_B)).toBe(true);
+  });
+
+  it("holds and then rebuilds when nothing but the log store's loading flag changes", async () => {
+    // Neither the entries nor the source move in this test, so the flag is the only input that can
+    // make the workspace hold and build again. It is the one a dropped dependency would miss.
+    seed([RECORD]);
+    openTextLog(LOG_A, 2);
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+    const entriesBefore = useLogStore.getState().entries;
+
+    act(() => useLogStore.setState({ isLoading: true }));
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 150));
+    });
+    expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
+    // The published session is closed for the length of the load.
+    expect(mocks.closeAnalysis).toHaveBeenCalledWith("session-1");
+
+    act(() => useLogStore.setState({ isLoading: false }));
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
+    expect(useLogStore.getState().entries).toBe(entriesBefore);
+  });
+
+  it("builds no session while the log store is loading, even after the source has moved", async () => {
+    seed([RECORD]);
+    openTextLog(LOG_A, 2);
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+
+    // A folder load moves the source first and keeps the previous entries until the parse ends.
+    // Scoped to the new folder, those entries no longer belong to it.
+    act(() => useLogStore.setState({ isLoading: true }));
+    act(() => useLogStore.setState({ activeSource: { kind: "folder", path: "C:\\other" } }));
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 150));
+    });
+    expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
+
+    act(() =>
+      useLogStore.setState({
+        sourceOpenMode: "aggregate-folder",
+        entries: [textLog("C:\\other\\c.log", 1)],
+        isLoading: false,
+      }),
+    );
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
+    expect(
+      mocks.buildAnalysis.mock.calls[1][0].entries.map((e: LogEntry) => e.filePath),
+    ).toEqual(["C:\\other\\c.log"]);
   });
 });
