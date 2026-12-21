@@ -147,7 +147,7 @@ jobs:
       # Release events submit automatically. Manual runs submit by default and
       # can opt into a rehearsal with submit=false.
       - name: Submit to winget-pkgs
-        if: (github.event_name == 'release' || inputs.submit) && steps.publication.outputs.already_published != 'true'
+        if: (github.event_name == 'release' || inputs.submit) && steps.publication.outputs.already_published == 'false'
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.WINGET_PAT }}

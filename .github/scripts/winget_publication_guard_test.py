@@ -121,13 +121,18 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(publisher.index("Validate published stable release"), publisher.index("Check existing winget version"))
         self.assertLess(publisher.index("Check existing winget version"), publisher.index("Install komac"))
         names = ("Install komac", "Derive version and URLs", "Generate manifests",
-                 "Apply locale metadata", "Show patched manifest", "Submit to winget-pkgs")
+                 "Apply locale metadata", "Show patched manifest")
         for name in names:
             step = next(s for s in steps if s.startswith(name + "\n"))
             condition = next(line for line in step.splitlines() if line.strip().startswith("if:"))
             self.assertIn("steps.publication.outputs.already_published != 'true'", condition, name)
         submit = next(s for s in steps if s.startswith("Submit to winget-pkgs\n"))
-        self.assertIn("github.event_name == 'release' || inputs.submit", submit)
+        condition = next(line.strip() for line in submit.splitlines() if line.strip().startswith("if:"))
+        self.assertEqual(
+            condition,
+            "if: (github.event_name == 'release' || inputs.submit) && steps.publication.outputs.already_published == 'false'",
+            "An empty publication output must never authorize submission",
+        )
         self.assertIn("komac submit $manifest.Directory.FullName --yes", submit)
         self.assertIn("GITHUB_TOKEN: ${{ secrets.WINGET_PAT }}", submit)
 
