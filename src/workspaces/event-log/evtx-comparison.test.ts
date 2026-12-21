@@ -2705,23 +2705,40 @@ describe("a live comparison", () => {
       });
     });
 
-    it("treats a reply that reports a refusal and sent nothing as an unread channel", () => {
+    it.each([
+      { source: "typed and mirrored", coverageGaps: [gap({ source: "Application", kind: "file", reason: "access denied" })] },
+      { source: "error message only", coverageGaps: [] },
+    ])("keeps a refused channel unread with $source evidence", ({ coverageGaps }) => {
       const session = begin();
       terminal(session, "Application", 0, 0);
-      session.replied(
-        "Application",
-        reply(0, {
-          coverageGaps: [gap({ source: "Application", kind: "file", reason: "access denied" })],
-          errorMessages: ["Application: access denied"],
-        })
-      );
+      session.replied("Application", reply(0, { coverageGaps, errorMessages: ["Application: access denied"] }));
       deliver(session, "System", systemEvents(1));
 
       const outcome = settled();
       expect(outcome.status).toBe("partial");
       if (outcome.status !== "partial") return;
       expect(outcome.result.unreadChannels).toEqual(["Application"]);
+      expect(outcome.result.counts.channels.has("Application")).toBe(false);
       expect(outcome.result.gaps).toEqual(["Application: access denied"]);
+    });
+
+    it("keeps an unmatched read error once alongside a mirrored provider diagnostic", () => {
+      const session = begin({ channels: ["System"] });
+      batch(session, "System", 0, systemEvents(2));
+      terminal(session, "System", 1, 2);
+      session.replied(
+        "System",
+        reply(2, {
+          coverageGaps: [gap({ kind: "provider", reason: "message text unavailable" })],
+          errorMessages: ["System: message text unavailable", "System: Read interrupted.", "System: Read interrupted."],
+        })
+      );
+      const outcome = settled();
+      expect(outcome.status).toBe("partial");
+      if (outcome.status !== "partial") return;
+      expect(outcome.result.counts.channels.get("System")).toBe(2);
+      expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+      expect(outcome.result.gaps).toEqual(["System: Read interrupted."]);
     });
 
     it("keeps the events a partly read channel did deliver, and says it is partial", () => {
