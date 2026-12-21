@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { deferred } from "../../test-utils/deferred";
@@ -283,6 +283,16 @@ describe("UnifiedTimelineView", () => {
     expect(screen.queryByText("ambiguous 1")).not.toBeInTheDocument();
     fireEvent.click(screen.getByText("Show correlation details"));
     expect(screen.getByText("Showing the first 2 of 6 correlation edges. 4 omitted.")).toBeInTheDocument();
+    expect(
+      screen.getAllByTestId("correlation-edge").map((row) =>
+        within(row).getAllByText(/^(from|candidate IDs): /).map((label) => label.textContent),
+      ),
+    ).toEqual(
+      group.edges.slice(0, 2).map(({ fromId, toId, candidateIds }) => [
+        `from: ${fromId} → ${toId ?? "unresolved"}`,
+        ...(candidateIds.length ? [`candidate IDs: ${candidateIds.join(", ")}`] : []),
+      ]),
+    );
   });
 
   it("withholds the chain count when the reported total is smaller than the preview", () => {
