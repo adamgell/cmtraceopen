@@ -562,6 +562,15 @@ describe("EVTX marker identity adapter", () => {
     });
   });
 
+  it.each(["token provider:AAD id:12x", "token provider:AAD level:erro"])(
+    "marks no fragments of a semantically invalid field query: %s",
+    (query) => {
+      expect(
+        evtxQuickFilterTerms({ ...DEFAULT_EVTX_QUICK_FILTER, mode: "fieldQuery", query }),
+      ).toEqual({ text: [], columns: {} });
+    },
+  );
+
   it("marks nothing for a field query that does not parse", () => {
     expect(
       evtxQuickFilterTerms({ ...DEFAULT_EVTX_QUICK_FILTER, mode: "fieldQuery", query: 'token "open' }),

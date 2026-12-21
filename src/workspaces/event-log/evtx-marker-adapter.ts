@@ -1,11 +1,12 @@
 import type { Marker } from "../../types/markers";
 import { useMarkerStore } from "../../stores/marker-store";
 import {
+  compileFieldQuery,
   EVTX_STRING_QUERY_SEPARATOR,
   type EvtxQuickFilter,
 } from "./evtx-filter";
 import type { EvtxColumnId } from "./evtx-columns";
-import { parseFieldQuery, type EvtxQueryField } from "./evtx-query-grammar";
+import type { EvtxQueryField } from "./evtx-query-grammar";
 import type { EvtxRecord } from "./types";
 import { eventContent } from "./evtx-record-identity";
 
@@ -282,9 +283,9 @@ function textModeTerms(mode: EvtxQuickFilter["mode"], query: string): string[] {
  */
 function fieldQueryHighlightTerms(query: string): EvtxHighlightTerms {
   const terms: EvtxHighlightTerms = { text: [], columns: {} };
-  const parsed = parseFieldQuery(query);
-  if (!parsed.ok) return terms;
-  for (const term of parsed.query.clauses.flat()) {
+  const compiled = compileFieldQuery(query, false);
+  if (!compiled.ok) return terms;
+  for (const term of compiled.parsed.clauses.flat()) {
     if (term.negated) continue;
     if (term.kind === "text") {
       terms.text.push(term.value);
