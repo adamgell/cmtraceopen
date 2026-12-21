@@ -26,6 +26,7 @@
           }
         ],
         "evidence": [],
+        "evidenceOmitted": 0,
         "findingId": "coverage-gap:event:not available",
         "recommendedChecks": [
           "Collect or grant access to the event evidence source."

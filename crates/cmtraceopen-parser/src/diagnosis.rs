@@ -304,6 +304,8 @@ pub struct DiagnosisFinding {
     pub summary: String,
     #[serde(default)]
     pub evidence: Vec<EvidenceRef>,
+    /// Direct evidence references omitted from this finding during response projection.
+    pub evidence_omitted: usize,
     #[serde(default)]
     pub coverage_gaps: Vec<CoverageGap>,
     #[serde(default)]
@@ -337,6 +339,7 @@ pub fn finding_for_coverage(
         title: format!("{source} evidence coverage is incomplete"),
         summary: detail,
         evidence: Vec::new(),
+        evidence_omitted: 0,
         coverage_gaps: vec![gap],
         recommended_checks: vec![format!(
             "Collect or grant access to the {source} evidence source."
@@ -1698,6 +1701,7 @@ fn rule_finding(
         title,
         summary,
         evidence: vec![evidence.clone()],
+        evidence_omitted: 0,
         coverage_gaps: Vec::new(),
         recommended_checks,
     }
@@ -1726,6 +1730,7 @@ fn rule_coverage_finding(
         title: format!("{family} event evidence is incomplete"),
         summary: detail,
         evidence: vec![evidence.clone()],
+        evidence_omitted: 0,
         coverage_gaps: vec![gap],
         recommended_checks: vec![recommended_check],
     }
@@ -2901,6 +2906,7 @@ fn adapt_event_entry_for_family(
             title: format!("{} event contains contradictory status signals", family_label(family)),
             summary: "The same event contains both success and failure language; no terminal outcome is asserted.".to_string(),
             evidence: vec![evidence.clone()],
+            evidence_omitted: 0,
             coverage_gaps: Vec::new(),
             recommended_checks: vec!["Inspect the provider XML and adjacent records for the authoritative terminal state.".to_string()],
         });
@@ -2918,6 +2924,7 @@ fn adapt_event_entry_for_family(
             title: format!("{} event reports a failure", family_label(family)),
             summary: entry.message.clone(),
             evidence: vec![evidence.clone()],
+            evidence_omitted: 0,
             coverage_gaps: Vec::new(),
             recommended_checks: vec![format!(
                 "Inspect the {} source record and its provider-specific error details.",
@@ -2935,6 +2942,7 @@ fn adapt_event_entry_for_family(
             title: format!("{} event is a warning", family_label(family)),
             summary: entry.message.clone(),
             evidence: vec![evidence.clone()],
+            evidence_omitted: 0,
             coverage_gaps: Vec::new(),
             recommended_checks: vec![
                 "Compare this warning with the surrounding timeline and source coverage."
@@ -3011,6 +3019,7 @@ pub fn adapt_log_entry(entry: LogEntry) -> Option<DiagnosisFinding> {
         },
         summary: entry.message,
         evidence: vec![evidence],
+        evidence_omitted: 0,
         coverage_gaps: Vec::new(),
         recommended_checks: vec![
             "Inspect the source log entry and adjacent records for the terminal operation state."
@@ -3051,6 +3060,7 @@ pub fn adapt_intune_finding(value: &IntuneFinding) -> DiagnosisFinding {
             .cloned()
             .map(EvidenceRef::Intune)
             .collect(),
+        evidence_omitted: 0,
         coverage_gaps: value
             .coverage_gap_ids
             .iter()
@@ -3100,6 +3110,7 @@ pub fn adapt_esp_finding(value: &EspDiagnosticFinding) -> DiagnosisFinding {
             .cloned()
             .map(EvidenceRef::Esp)
             .collect(),
+        evidence_omitted: 0,
         coverage_gaps: value
             .coverage_gap_ids
             .iter()
@@ -3168,6 +3179,7 @@ pub fn adapt_sccm_finding(value: &SccmFinding) -> DiagnosisFinding {
         title: value.title.clone(),
         summary: value.summary.clone(),
         evidence,
+        evidence_omitted: 0,
         coverage_gaps: value
             .coverage_gaps
             .iter()
@@ -3222,6 +3234,7 @@ pub fn adapt_dsregcmd_insight(
             .cloned()
             .map(EvidenceRef::DsregcmdRaw)
             .collect(),
+        evidence_omitted: 0,
         coverage_gaps: Vec::new(),
         recommended_checks: value.next_checks.clone(),
     }
@@ -4217,6 +4230,7 @@ mod tests {
             title: "Enrollment failed".into(),
             summary: "jane.doe@example.invalid failed with PASSWORD=hunter2 <Password>xml-secret</Password>".into(),
             evidence: vec![evidence.clone()],
+            evidence_omitted: 0,
             coverage_gaps: vec![super::CoverageGap {
                 id: format!("coverage:{source}"),
                 source: source.clone(),
