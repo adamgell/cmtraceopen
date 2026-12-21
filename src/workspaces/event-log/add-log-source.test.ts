@@ -227,6 +227,52 @@ describe("the Log workspace's filter", () => {
     expect(useFilterStore.getState().clauses).toHaveLength(1);
   };
 
+  it.each(["selection", "error"])("cancels a stale picker %s when a newer tab takes over", async (reply) => {
+    setCachedTabSnapshot(B, {
+      ...parsed(B),
+      selectedSourceFilePath: B,
+      sourceOpenMode: "single-file",
+      activeColumns: [],
+    });
+    const picker = deferred<string[]>();
+    dialog.open.mockReturnValueOnce(picker.promise);
+    const pending = addLogSource("file");
+    expect(dialog.open).toHaveBeenCalledOnce();
+
+    await switchToTab(B, null);
+    useLogStore.getState().selectEntry(2);
+    withFilter();
+    const clauses = useFilterStore.getState().clauses;
+    if (reply === "selection") picker.resolve([A]);
+    else picker.reject(new Error("Dialog unavailable"));
+
+    const outcome = await pending;
+    expect(commands.openLogSourceFile).not.toHaveBeenCalled();
+    expect(outcome).toEqual({ status: "cancelled" });
+    expect(useLogStore.getState().openFilePath).toBe(B);
+    expect(useLogStore.getState().selectedId).toBe(2);
+    expect(commands.stopTail).not.toHaveBeenCalled();
+    expect(correlated().map((source) => source.path)).toEqual([B]);
+    expect(useFilterStore.getState().clauses).toEqual(clauses);
+  });
+
+  it("does not supersede an open in progress when the picker is cancelled", async () => {
+    const started = deferred<void>();
+    const read = deferred<ParseResult>();
+    dialog.open.mockResolvedValueOnce([B]).mockResolvedValueOnce(null);
+    commands.openLogSourceFile.mockImplementationOnce(() => {
+      started.resolve();
+      return read.promise;
+    });
+    const pending = addLogSource("file");
+    await started.promise;
+    expect(await addLogSource("folder")).toEqual({ status: "cancelled" });
+    read.resolve(parsed(B));
+    await pending;
+    expect(useLogStore.getState().openFilePath).toBe(B);
+    expect(correlated().map((source) => source.path)).toEqual([B]);
+  });
+
   it("is cleared after an add that took, as every other open does", async () => {
     withFilter();
     dialog.open.mockResolvedValue([A]);

@@ -89,6 +89,12 @@ function isCurrentTabSwitch(generation: number): boolean {
   return generation === tabSwitchGeneration;
 }
 
+/** Observe later activations without superseding an in-flight load while a dialog is open. */
+export function captureLogSourceGeneration(): () => boolean {
+  const generation = tabSwitchGeneration;
+  return () => isCurrentTabSwitch(generation);
+}
+
 export interface KnownSourceCatalogActionIds {
   sourceId?: string | null;
   presetMenuId?: string | null;

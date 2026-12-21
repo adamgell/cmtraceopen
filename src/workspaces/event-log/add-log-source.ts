@@ -22,6 +22,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { stopTail } from "../../lib/commands";
 import { getBaseName } from "../../lib/file-paths";
 import {
+  captureLogSourceGeneration,
   classifySourceError,
   getLogSourcePath,
   loadFilesAsLogSource,
@@ -221,14 +222,16 @@ function failed(request: string, reason: string, coverage: readonly string[] = [
  * Never throws: a failure is an outcome. The caller disables its control while this runs.
  */
 export async function addLogSource(kind: AddLogSourceKind): Promise<AddLogSourceOutcome> {
+  const isCurrent = captureLogSourceGeneration();
   let paths: string[];
   try {
     paths = await pickPaths(kind);
   } catch (error) {
+    if (!isCurrent()) return { status: "cancelled" };
     const reason = error instanceof Error ? error.message : String(error);
     return { status: "failed", message: `Could not open the file dialog: ${sentence(reason)}` };
   }
-  if (paths.length === 0) return { status: "cancelled" };
+  if (!isCurrent() || paths.length === 0) return { status: "cancelled" };
 
   const refusal = refusalFor(paths);
   if (refusal !== null) return { status: "rejected", message: refusal };
