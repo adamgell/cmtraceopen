@@ -16,6 +16,7 @@ import { tokens } from "@fluentui/react-components";
 import { contrastRatio } from "../../lib/color-contrast";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { getAllThemes } from "../../lib/themes";
+import { deferred } from "../../test-utils/deferred";
 import type { CMTraceTheme } from "../../lib/themes/types";
 import type { LogEntry } from "../../types/log";
 import type {
@@ -29,6 +30,10 @@ import type {
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(() => Promise.resolve(() => {})),
 }));
+
+// The helper has its own tests against the real loaders; the pane's tests need only what it says.
+const addLogSourceMock = vi.hoisted(() => vi.fn());
+vi.mock("./add-log-source", () => ({ addLogSource: addLogSourceMock }));
 
 // The store subscribes to backend events at module scope, so it is imported after the mock that
 // stands in for that bridge; a static import would be evaluated first.
@@ -651,7 +656,7 @@ describe("channels that could not be read are coverage gaps", () => {
     expect(useEvtxStore.getState().selectedChannels.has("Security")).toBe(false);
   });
 
-  it("recognizes the live refusal the backend files as a record gap", () => {
+  it("keeps a record gap unread when its message and display copy mention access denial", () => {
     const refusal =
       "the Event Log service refused the channel query (Windows error 5: Access is denied)";
     resetPane({
@@ -661,7 +666,9 @@ describe("channels that could not be read are coverage gaps", () => {
       coverageGaps: [`Security: ${refusal}`],
     });
     render(<ChannelPicker />);
-    expect(paneRow("Security")).toHaveTextContent("needs elevation");
+    expect(paneRow("Security")).toHaveAttribute("data-channel-state", "notRead");
+    expect(paneRow("Security")).not.toHaveTextContent("needs elevation");
+    expect(rowDescription("Security")).toContain(refusal);
     expect(paneRow("System")).toHaveAttribute("data-channel-state", "read");
   });
 
@@ -669,9 +676,7 @@ describe("channels that could not be read are coverage gaps", () => {
     resetPane({
       remoteMachine: "SRV01",
       channels: [channel("Security", "enabled")],
-      coverageGaps: [
-        "SRV01/Security: the Event Log service refused the channel query (Windows error 5: Access is denied)",
-      ],
+      coverageDetails: [gapRecord("SRV01/Security", "accessDenied", "Accès refusé")],
     });
     render(<ChannelPicker />);
     expect(paneRow("Security")).toHaveTextContent("access denied");
@@ -710,9 +715,14 @@ describe("the Also correlating section", () => {
   });
   afterEach(cleanup);
 
-  it("is absent when no text log is open", () => {
+  it("renders with no text log open: the eyebrow and the link, no rows and no note", () => {
+    // The Add log source link lives here, so the section cannot wait for a first source.
     render(<ChannelPicker />);
-    expect(screen.queryByText("Also correlating")).not.toBeInTheDocument();
+    const section = screen.getByRole("region", { name: "Also correlating" });
+    expect(within(section).getByText("Also correlating")).toBeInTheDocument();
+    expect(within(section).getByRole("button", { name: "Add log source\u2026" })).toBeInTheDocument();
+    expect(within(section).queryByText(/entr/)).not.toBeInTheDocument();
+    expect(within(section).queryByText(/^Correlating:/)).not.toBeInTheDocument();
   });
 
   it("lists each open text log by file with its entry count", () => {
@@ -758,10 +768,431 @@ describe("the Also correlating section", () => {
     expect(within(section).getByText("and 3 more")).toBeInTheDocument();
   });
 
-  it("has no Add log source link yet (Phase 19)", () => {
+  it("ends the list with the Add log source link", () => {
     useLogStore.setState({ sourceOpenMode: "merged", entries: [textLog("C:\\logs\\a.log", 1)] });
     render(<ChannelPicker />);
-    expect(screen.queryByText(/add log source/i)).not.toBeInTheDocument();
+    const section = screen.getByRole("region", { name: "Also correlating" });
+    const link = within(section).getByRole("button", { name: "Add log source\u2026" });
+    const row = within(section).getByText("a.log");
+    expect(row.compareDocumentPosition(link) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  describe("the note says what the session is given, from the live mode", () => {
+    const FILE = "C:\\logs\\a.log";
+    const scoped = (mode: "single-file" | "aggregate-folder" | "diff") => {
+      useUiStore.setState({ currentPlatform: "windows" });
+      useLogStore.setState({
+        sourceOpenMode: mode,
+        activeSource: { kind: "file", path: FILE },
+        entries: [textLog(FILE, 1)],
+      });
+    };
+
+    it.each(["single-file", "aggregate-folder", "diff"] as const)(
+      "says only the active source is correlated in %s mode",
+      (mode) => {
+        scoped(mode);
+        render(<ChannelPicker />);
+        expect(screen.getByText("Correlating: active log source only")).toBeInTheDocument();
+        expect(screen.queryByText("Correlating: all open logs")).not.toBeInTheDocument();
+      },
+    );
+
+    it("distinguishes a selected merge from all open text logs as tabs change", () => {
+      const { openTabs, activeTabIndex, currentPlatform } = useUiStore.getState();
+      const tab = (fileName: string, fileKind: "log" | "registry" = "log") => ({
+        id: fileName,
+        filePath: `c:/LOGS/${fileName}`,
+        fileName,
+        fileKind,
+        scrollPosition: 0,
+        selectedLineId: null,
+        sourceContext: null,
+      });
+      const tabs = [tab("a.log"), tab("b.log"), tab("policy.reg", "registry"), tab("c.log")];
+      try {
+        useUiStore.setState({ currentPlatform: "windows", openTabs: tabs, activeTabIndex: 0 });
+        useLogStore.setState({
+          sourceOpenMode: "merged",
+          entries: [textLog(FILE, 1), textLog("C:\\logs\\b.log", 2)],
+        });
+        render(<ChannelPicker />);
+        const note = () => screen.getByText(/^Correlating:/).textContent;
+        expect(note()).toBe("Correlating: selected logs only");
+        act(() => useUiStore.getState().switchTab(3));
+        expect(note()).toBe("Correlating: selected logs only");
+        act(() => useUiStore.setState({ openTabs: tabs.slice(0, 3), activeTabIndex: 0 }));
+        expect(note()).toBe("Correlating: all open logs");
+      } finally {
+        act(() => useUiStore.setState({ openTabs, activeTabIndex, currentPlatform }));
+      }
+    });
+
+    it("says every open log is correlated in merged mode", () => {
+      useLogStore.setState({ sourceOpenMode: "merged", entries: [textLog(FILE, 1)] });
+      render(<ChannelPicker />);
+      expect(screen.getByText("Correlating: all open logs")).toBeInTheDocument();
+      expect(screen.queryByText("Correlating: active log source only")).not.toBeInTheDocument();
+    });
+
+    it("follows the mode as it changes, without a remount", () => {
+      scoped("single-file");
+      render(<ChannelPicker />);
+      expect(screen.getByText("Correlating: active log source only")).toBeInTheDocument();
+
+      act(() => useLogStore.setState({ sourceOpenMode: "merged" }));
+      expect(screen.getByText("Correlating: all open logs")).toBeInTheDocument();
+
+      act(() => useLogStore.setState({ sourceOpenMode: "single-file" }));
+      expect(screen.getByText("Correlating: active log source only")).toBeInTheDocument();
+    });
+
+    it("is not shown while no source is listed, whatever the mode", () => {
+      useLogStore.setState({ sourceOpenMode: "merged", entries: [] });
+      render(<ChannelPicker />);
+      expect(screen.queryByText(/^Correlating:/)).not.toBeInTheDocument();
+    });
+  });
+});
+
+describe("the Add log source link", () => {
+  const link = () => screen.getByRole("button", { name: "Add log source\u2026" });
+  const openMenu = () => fireEvent.click(link());
+
+  beforeEach(() => {
+    resetPane({ channels: [channel("System", "enabled")] });
+    addLogSourceMock.mockReset().mockResolvedValue({ status: "cancelled" });
+  });
+  afterEach(cleanup);
+
+  it("offers a file and a folder, each labelled with the spec's ellipsis", () => {
+    render(<ChannelPicker />);
+    openMenu();
+    expect(screen.getByRole("menuitem", { name: "Add log file\u2026" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Add log folder\u2026" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["Add log file\u2026", "file"],
+    ["Add log folder\u2026", "folder"],
+  ])("runs the helper for %s", async (label, kind) => {
+    render(<ChannelPicker />);
+    openMenu();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: label }));
+    });
+    expect(addLogSourceMock).toHaveBeenCalledTimes(1);
+    expect(addLogSourceMock).toHaveBeenCalledWith(kind);
+  });
+
+  it("is disabled while an add runs, so a second one cannot start, and gives focus back after", async () => {
+    const pending = deferred<{ status: "cancelled" }>();
+    addLogSourceMock.mockReturnValue(pending.promise);
+    render(<ChannelPicker />);
+    openMenu();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Add log file\u2026" }));
+    });
+
+    expect(link()).toHaveAttribute("aria-disabled", "true");
+    // A click on the disabled link opens no menu, so no second add can be chosen.
+    fireEvent.click(link());
+    expect(screen.queryByRole("menuitem", { name: "Add log file\u2026" })).not.toBeInTheDocument();
+    expect(addLogSourceMock).toHaveBeenCalledTimes(1);
+
+    // The native dialog and the menu item are gone by the time the add finishes: focus has fallen
+    // to the page, and has to be put back on the link.
+    (document.activeElement as HTMLElement).blur();
+    expect(document.body).toHaveFocus();
+
+    await act(async () => {
+      pending.resolve({ status: "cancelled" });
+      await pending.promise;
+    });
+    expect(link()).not.toHaveAttribute("aria-disabled", "true");
+    expect(link()).toHaveFocus();
+  });
+
+  it("leaves focus where the user moved it while the add ran", async () => {
+    const pending = deferred<{ status: "cancelled" }>();
+    addLogSourceMock.mockReturnValue(pending.promise);
+    render(
+      <>
+        <ChannelPicker />
+        <button type="button">elsewhere</button>
+      </>,
+    );
+    openMenu();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Add log file\u2026" }));
+    });
+
+    screen.getByRole("button", { name: "elsewhere" }).focus();
+    await act(async () => {
+      pending.resolve({ status: "cancelled" });
+      await pending.promise;
+    });
+
+    expect(screen.getByRole("button", { name: "elsewhere" })).toHaveFocus();
+    expect(link()).not.toHaveFocus();
+  });
+
+  const section = () => screen.getByRole("region", { name: "Also correlating" });
+  const alertRegion = () => within(section()).getByRole("alert");
+  const statusRegion = () => within(section()).getByRole("status");
+  const addFile = async () => {
+    openMenu();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Add log file\u2026" }));
+    });
+  };
+
+  describe("the report's live regions", () => {
+    it("are mounted before any add, empty, and Dismiss is not there yet", () => {
+      render(<ChannelPicker />);
+      expect(statusRegion()).toBeEmptyDOMElement();
+      expect(alertRegion()).toBeEmptyDOMElement();
+      expect(screen.queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
+    });
+
+    it("are the same elements when the text arrives, so it is a change and not an insertion", async () => {
+      addLogSourceMock.mockResolvedValue({ status: "failed", message: "Could not add b.log: boom." });
+      render(<ChannelPicker />);
+      const alert = alertRegion();
+      const status = statusRegion();
+
+      await addFile();
+
+      expect(alertRegion()).toBe(alert);
+      expect(statusRegion()).toBe(status);
+      expect(alert).toHaveTextContent("Could not add b.log: boom.");
+    });
+
+    it("keep Dismiss outside, so it is not read out as part of the message", async () => {
+      addLogSourceMock.mockResolvedValue({ status: "failed", message: "Could not add b.log: boom." });
+      render(<ChannelPicker />);
+      await addFile();
+
+      const dismiss = screen.getByRole("button", { name: "Dismiss" });
+      expect(alertRegion()).not.toContainElement(dismiss);
+      expect(statusRegion()).not.toContainElement(dismiss);
+      expect(alertRegion()).not.toHaveTextContent("Dismiss");
+    });
+
+    it("are emptied by Dismiss, not removed, and focus returns to the link", async () => {
+      addLogSourceMock.mockResolvedValue({ status: "failed", message: "Could not add b.log: boom." });
+      render(<ChannelPicker />);
+      await addFile();
+      const alert = alertRegion();
+
+      // Focus is on Dismiss when it is pressed; it leaves with the button, so it has to be put back.
+      const dismiss = screen.getByRole("button", { name: "Dismiss" });
+      dismiss.focus();
+      expect(dismiss).toHaveFocus();
+      fireEvent.click(dismiss);
+
+      expect(alertRegion()).toBe(alert);
+      expect(alert).toBeEmptyDOMElement();
+      expect(statusRegion()).toBeEmptyDOMElement();
+      expect(screen.queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
+      expect(link()).toHaveFocus();
+    });
+  });
+
+  it.each([
+    ["failed", "Could not add b.log: The file is locked."],
+    ["rejected", "Not added: x.reg is a registry file, which opens in the Log workspace."],
+    ["notAdded", "Not added: b.log holds no entries."],
+  ] as const)("alerts for a %s add and reports the count politely", async (status, message) => {
+    addLogSourceMock.mockResolvedValue({ status, message });
+    render(<ChannelPicker />);
+
+    await addFile();
+
+    expect(alertRegion().textContent).toBe(message);
+    expect(statusRegion().textContent).toBe("No text log is now correlated.");
+    expect(link()).toHaveFocus();
+  });
+
+  it("shows what a successful add could not cover as a status, not an alert", async () => {
+    addLogSourceMock.mockResolvedValue({ status: "added", notice: "Not read: b.log." });
+    useLogStore.setState({ sourceOpenMode: "merged", entries: [textLog("C:\\logs\\a.log", 1)] });
+    render(<ChannelPicker />);
+
+    await addFile();
+
+    expect(statusRegion()).toHaveTextContent("Not read: b.log. 1 text log is now correlated.");
+    expect(alertRegion()).toBeEmptyDOMElement();
+  });
+
+  it.each([
+    [{ status: "cancelled" }],
+    [{ status: "added", notice: null }],
+  ])("says nothing for %o", async (outcome) => {
+    addLogSourceMock.mockResolvedValue(outcome);
+    render(<ChannelPicker />);
+
+    await addFile();
+
+    expect(alertRegion()).toBeEmptyDOMElement();
+    expect(statusRegion()).toBeEmptyDOMElement();
+    expect(screen.queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
+  });
+
+  it("keeps later source counts in the original polite status region after a failure", async () => {
+    const message = "Could not add b.log: boom.";
+    addLogSourceMock.mockResolvedValue({ status: "failed", message });
+    render(<ChannelPicker />);
+    const status = statusRegion();
+    await addFile();
+    expect(alertRegion().textContent).toBe(message);
+    expect(status.textContent).toBe("No text log is now correlated.");
+
+    act(() =>
+      useLogStore.setState({ sourceOpenMode: "merged", entries: [textLog("C:\\logs\\a.log", 1)] }),
+    );
+    expect(alertRegion().textContent).toBe(message);
+    expect(status.textContent).toBe("1 text log is now correlated.");
+
+    act(() =>
+      useLogStore.setState({
+        sourceOpenMode: "merged",
+        entries: [textLog("C:\\logs\\a.log", 1), textLog("C:\\logs\\c.log", 2)],
+      }),
+    );
+    expect(statusRegion()).toBe(status);
+    expect(status.textContent).toBe("2 text logs are now correlated.");
+    expect(alertRegion().textContent).toBe(message);
+  });
+
+  describe("the state sentence is its own node in a region that is not atomic", () => {
+    afterEach(() => {
+      useLogStore.setState({ isLoading: false });
+    });
+
+    const failedAdd = async () => {
+      addLogSourceMock.mockResolvedValue({ status: "failed", message: "Could not add b.log: boom." });
+      render(<ChannelPicker />);
+      await addFile();
+    };
+    const sourcesInStore = (...files: string[]) =>
+      useLogStore.setState({
+        sourceOpenMode: "merged",
+        entries: files.map((file, index) => textLog(file, index + 1)),
+      });
+
+    it("marks both regions aria-atomic false, before and after a report", async () => {
+      render(<ChannelPicker />);
+      expect(statusRegion()).toHaveAttribute("aria-atomic", "false");
+      expect(alertRegion()).toHaveAttribute("aria-atomic", "false");
+      cleanup();
+
+      await failedAdd();
+      expect(statusRegion()).toHaveAttribute("aria-atomic", "false");
+      expect(alertRegion()).toHaveAttribute("aria-atomic", "false");
+    });
+
+    it("keeps the sentence in a node of its own, apart from the message", async () => {
+      await failedAdd();
+
+      const message = within(alertRegion()).getByText("Could not add b.log: boom.");
+      const sentence = within(statusRegion()).getByText("No text log is now correlated.");
+      expect(sentence).not.toBe(message);
+      expect(sentence.textContent).toBe("No text log is now correlated.");
+      expect(message.textContent).toBe("Could not add b.log: boom.");
+      expect(sentence.parentElement).toBe(statusRegion());
+      expect(message.parentElement).toBe(alertRegion());
+    });
+
+    it("changes only the sentence node when the count really changes", async () => {
+      await failedAdd();
+      const message = within(alertRegion()).getByText("Could not add b.log: boom.");
+      const sentence = within(statusRegion()).getByText("No text log is now correlated.");
+      const observer = new MutationObserver(() => undefined);
+      for (const region of [alertRegion(), statusRegion()]) {
+        observer.observe(region, { subtree: true, childList: true, characterData: true });
+      }
+
+      act(() => sourcesInStore("C:\\logs\\a.log"));
+
+      const records = observer.takeRecords();
+      observer.disconnect();
+      expect(records.length).toBeGreaterThan(0);
+      // Everything that moved is inside the sentence; the message was not touched, so a screen
+      // reader that announces changes announces the sentence once and not the report again.
+      expect(records.every((record) => sentence.contains(record.target))).toBe(true);
+      expect(message.textContent).toBe("Could not add b.log: boom.");
+      expect(within(statusRegion()).getByText("1 text log is now correlated.")).toBe(sentence);
+    });
+
+    it("holds the count at its last settled value while the log store loads, and then shows the settled one", async () => {
+      await failedAdd();
+      const sentence = within(statusRegion()).getByText("No text log is now correlated.");
+      const observer = new MutationObserver(() => undefined);
+      for (const region of [alertRegion(), statusRegion()]) {
+        observer.observe(region, { subtree: true, childList: true, characterData: true });
+      }
+
+      // A folder load moves the source first and the entries last: the list passes through values
+      // that no load settled on.
+      act(() => useLogStore.setState({ isLoading: true }));
+      act(() => sourcesInStore("C:\\logs\\a.log", "C:\\logs\\b.log", "C:\\logs\\c.log"));
+      act(() => sourcesInStore("C:\\logs\\a.log"));
+      act(() => sourcesInStore());
+
+      expect(sentence).toHaveTextContent("No text log is now correlated.");
+      expect(observer.takeRecords()).toEqual([]);
+
+      act(() => {
+        sourcesInStore("C:\\logs\\a.log", "C:\\logs\\b.log");
+        useLogStore.setState({ isLoading: false });
+      });
+      observer.disconnect();
+      expect(sentence).toHaveTextContent("2 text logs are now correlated.");
+    });
+
+    it("shows a real change at once when nothing is loading", async () => {
+      await failedAdd();
+      act(() => sourcesInStore("C:\\logs\\a.log", "C:\\logs\\b.log"));
+      expect(alertRegion().textContent).toBe("Could not add b.log: boom.");
+      expect(statusRegion().textContent).toBe("2 text logs are now correlated.");
+    });
+  });
+
+  it("clears an earlier report when the next add starts", async () => {
+    addLogSourceMock.mockResolvedValueOnce({ status: "failed", message: "Could not add b.log: boom." });
+    render(<ChannelPicker />);
+    await addFile();
+    expect(alertRegion()).not.toBeEmptyDOMElement();
+
+    const pending = deferred<{ status: "cancelled" }>();
+    addLogSourceMock.mockReturnValue(pending.promise);
+    openMenu();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Add log folder\u2026" }));
+    });
+    expect(alertRegion()).toBeEmptyDOMElement();
+    expect(statusRegion()).toBeEmptyDOMElement();
+    await act(async () => {
+      pending.resolve({ status: "cancelled" });
+      await pending.promise;
+    });
+    expect(alertRegion()).toBeEmptyDOMElement();
+    expect(statusRegion()).toBeEmptyDOMElement();
+  });
+
+  it("takes its text sizes from the pane, which takes them from the list font size", async () => {
+    addLogSourceMock.mockResolvedValue({ status: "failed", message: "Could not add b.log: boom." });
+    useUiStore.setState({ logListFontSize: 20 });
+    render(<ChannelPicker />);
+    await addFile();
+
+    const fontSize = getLogListMetrics(20).fontSize;
+    expect(link().style.fontSize).toBe(`${Math.max(10, fontSize - 2)}px`);
+    expect(alertRegion().style.fontSize).toBe(`${Math.max(10, fontSize - 3)}px`);
+    expect(screen.getByRole("button", { name: "Dismiss" }).style.fontSize).toBe(
+      `${Math.max(10, fontSize - 3)}px`,
+    );
   });
 });
 
@@ -1638,7 +2069,7 @@ describe("contrast of everything the pane renders", () => {
         evtxRecord("Microsoft-Windows-AAD/Operational", NOW - 3 * HOUR, "Error"),
       ],
       coverageDetails: [
-        gapRecord("Security", "record", refusal),
+        gapRecord("Security", "accessDenied", refusal),
         gapRecord("Application", "record", "record 7 could not be decoded"),
       ],
       tailMode: "subscription",
@@ -1666,6 +2097,8 @@ describe("contrast of everything the pane renders", () => {
       expect(pairs.some((pair) => pair.what.startsWith('text "needs elevation"'))).toBe(true);
       expect(pairs.some((pair) => pair.what.startsWith("sparkline bar"))).toBe(true);
       expect(pairs.some((pair) => pair.what.startsWith("swatch outline"))).toBe(true);
+      // The Also correlating note (merged mode here) is measured like every other inline text.
+      expect(pairs.some((pair) => pair.what === 'text "Correlating: all open logs"')).toBe(true);
 
       const failures = pairs.filter((pair) => pair.ratio < pair.minimum);
       expect(
@@ -1742,6 +2175,73 @@ describe("contrast of everything the pane renders", () => {
       expect(
         failures.map((pair) => `${pair.what}: ${pair.ratio.toFixed(2)}:1 (needs ${pair.minimum})`),
       ).toEqual([]);
+    },
+  );
+
+  it.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
+    "meets the same floors for the Add log source link and a failed add's report in %s",
+    async (_id, theme) => {
+      const reported = "Could not add b.log: The file is locked.";
+      const count = "No text log is now correlated.";
+      resetPane({ channels: [channel("System", "enabled")] });
+      useUiStore.setState({ themeId: theme.id });
+      addLogSourceMock.mockReset().mockResolvedValue({ status: "failed", message: reported });
+      const { container } = render(<ChannelPicker />);
+      fireEvent.click(screen.getByRole("button", { name: "Add log source\u2026" }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("menuitem", { name: "Add log file\u2026" }));
+      });
+      expect(screen.getByRole("alert").textContent).toBe(reported);
+      const section = screen.getByRole("region", { name: "Also correlating" });
+      expect(within(section).getByRole("status").textContent).toBe(count);
+
+      // The report's text sets its own color, so the harness reads it: the message and the state
+      // sentence are separate nodes, each measured.
+      const pairs = measurePane(container, theme);
+      expect(pairs.some((pair) => pair.what === `text "${reported}"`)).toBe(true);
+      expect(pairs.some((pair) => pair.what === 'text "No text log is now correlated."')).toBe(true);
+      const failures = pairs.filter((pair) => pair.ratio < pair.minimum);
+      expect(
+        failures.map((pair) => `${pair.what}: ${pair.ratio.toFixed(2)}:1 (needs ${pair.minimum})`),
+      ).toEqual([]);
+
+      // Both links take Fluent's link color from their class, the pair the footer's link is
+      // measured with, so neither may override it inline.
+      const surface = resolveToken(tokens.colorNeutralBackground2, theme);
+      expect(
+        contrastRatio(resolveToken(tokens.colorBrandForegroundLink, theme), surface),
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(screen.getByRole("button", { name: "Add log source\u2026" }).style.color).toBe("");
+      expect(screen.getByRole("button", { name: "Dismiss" }).style.color).toBe("");
+    },
+  );
+
+  it.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
+    "keeps the Add log source menu legible in %s",
+    (_id, theme) => {
+      // Fluent draws a menu item in Foreground2 on the popover's Background1, and in the Hover and
+      // Pressed variants of both. The items set only their font size inline, so these are the pairs
+      // that reach the screen; the harness above cannot read class-based colors.
+      const ratio = (foreground: string, background: string) =>
+        contrastRatio(resolveToken(foreground, theme), resolveToken(background, theme));
+      expect(
+        ratio(tokens.colorNeutralForeground2, tokens.colorNeutralBackground1),
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        ratio(tokens.colorNeutralForeground2Hover, tokens.colorNeutralBackground1Hover),
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        ratio(tokens.colorNeutralForeground2Pressed, tokens.colorNeutralBackground1Pressed),
+      ).toBeGreaterThanOrEqual(4.5);
+
+      resetPane({ channels: [channel("System", "enabled")] });
+      useUiStore.setState({ themeId: theme.id });
+      render(<ChannelPicker />);
+      fireEvent.click(screen.getByRole("button", { name: "Add log source\u2026" }));
+      for (const item of screen.getAllByRole("menuitem")) {
+        expect(item.style.color).toBe("");
+        expect(item.style.backgroundColor).toBe("");
+      }
     },
   );
 

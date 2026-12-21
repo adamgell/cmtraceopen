@@ -1,5 +1,4 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
@@ -269,14 +268,6 @@ fn ordinary_tail_seed(
     .map(Some)
 }
 
-fn remember_firewall_source(files: &mut HashMap<PathBuf, OpenFile>, opened: OpenFile) {
-    if opened.firewall.is_some() {
-        files.insert(opened.path.clone(), opened);
-    } else {
-        files.remove(&opened.path);
-    }
-}
-
 // ── Tauri Commands ──────────────────────────────────────────────────────
 
 /// Open and parse a log file, auto-detecting its format.
@@ -293,6 +284,7 @@ pub(super) fn open_log_file_impl(
     path: &str,
     state: &AppState,
 ) -> Result<NativeParseResult, crate::error::AppError> {
+    let read = state.begin_log_read();
     let artifacts = parser::parse_file_with_artifacts(path)
         .map_err(|reason| classify_open_failure(path, reason))?;
     let (mut result, opened, next_line) = prepare_open_result(artifacts);
@@ -302,7 +294,7 @@ pub(super) fn open_log_file_impl(
         .open_files
         .lock()
         .map_err(|e| crate::error::AppError::State(e.to_string()))?;
-    remember_firewall_source(&mut files, opened);
+    read.record_open_file(&mut files, opened);
     Ok(result)
 }
 
@@ -335,6 +327,7 @@ pub fn parse_files_batch(
     app: AppHandle,
 ) -> Result<Vec<NativeParseResult>, crate::error::AppError> {
     use rayon::prelude::*;
+    let read = state.begin_log_read();
 
     let total = paths.len() as u32;
     log::info!("event=parse_files_batch_start file_count={total}");
@@ -438,7 +431,7 @@ pub fn parse_files_batch(
                 let (mut result, opened, next_line) = prepare_open_result(artifacts);
                 result.ordinary_tail_seed =
                     ordinary_tail_seed(&opened, next_record_id(&result.entries), next_line)?;
-                remember_firewall_source(&mut open_files, opened);
+                read.record_open_file(&mut open_files, opened);
                 parse_results.push(result);
             }
             Err(_) => {
@@ -477,6 +470,7 @@ fn open_log_folder_aggregate_impl(
     path: String,
     state: &AppState,
 ) -> Result<NativeAggregateParseResult, crate::error::AppError> {
+    let read = state.begin_log_read();
     let listing = list_log_folder(path.clone())?;
     let file_entries: Vec<&FolderEntry> = listing
         .entries
@@ -573,7 +567,7 @@ fn open_log_folder_aggregate_impl(
                     });
             }
             file.ordinary_tail_seed = ordinary_tail_seed(&opened, next_id, next_line)?;
-            remember_firewall_source(&mut open_files, opened);
+            read.record_open_file(&mut open_files, opened);
         }
     }
 
@@ -1797,7 +1791,62 @@ mod tests {
 #[cfg(test)]
 mod firewall_wire_tests {
     use super::*;
+    use crate::watcher::firewall::{FirewallControlToken, StartAdmission};
     const SYNTHETIC: &str = "#Software: Microsoft Windows Firewall\n#Time Format: Local\n#Fields: date time action protocol src-ip dst-ip src-port dst-port size tcpflags tcpsyn tcpack tcpwin icmptype icmpcode info path pid\n2042-04-05 06:07:09 ALLOW TCP 192.0.2.11 203.0.113.21 54001 443 60 S - - - - - - SEND 8801\n";
+    #[test]
+    fn late_read_cannot_overwrite_the_newer_firewall_owner() {
+        let ordinary = "ordinary text\n";
+        for (first, second) in [
+            (SYNTHETIC, SYNTHETIC),
+            (ordinary, SYNTHETIC),
+            (SYNTHETIC, ordinary),
+            (SYNTHETIC, ""),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("invented.log");
+            let name = path.to_str().unwrap();
+            let state = AppState::new(vec![]);
+            let older = state.begin_log_read();
+            std::fs::write(&path, first).unwrap();
+            let (_, late, _) =
+                prepare_open_result(parser::parse_file_with_artifacts(name).unwrap());
+            assert_eq!(late.firewall.is_some(), first == SYNTHETIC);
+            std::fs::write(&path, second).unwrap();
+            let response = open_log_file_impl(name, &state).unwrap();
+            let mut files = state.open_files.lock().unwrap();
+            if second == SYNTHETIC {
+                let control = FirewallControlToken {
+                    source_session_id: response.firewall_session_id.unwrap(),
+                    watch_epoch: 1,
+                };
+                let owner = files.get_mut(&path).unwrap().firewall.as_mut().unwrap();
+                assert_eq!(owner.start(Some(&control)), StartAdmission::Started);
+                older.record_open_file(&mut files, late);
+                let owner = files[&path].firewall.as_ref().unwrap();
+                assert!(owner.request(&control).is_some());
+            } else {
+                older.record_open_file(&mut files, late);
+                assert!(files.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn failed_newer_read_does_not_block_an_older_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invented.log");
+        let name = path.to_str().unwrap();
+        let state = AppState::new(vec![]);
+        let older = state.begin_log_read();
+        std::fs::write(&path, SYNTHETIC).unwrap();
+        let (_, late, _) = prepare_open_result(parser::parse_file_with_artifacts(name).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(open_log_file_impl(name, &state).is_err());
+        let mut files = state.open_files.lock().unwrap();
+        older.record_open_file(&mut files, late);
+        assert!(files[&path].firewall.is_some());
+    }
+
     #[test]
     fn firewall_aggregate_open_owns_each_source_and_exposes_sessions() {
         let dir = tempfile::tempdir().unwrap();
@@ -1846,8 +1895,8 @@ mod firewall_wire_tests {
             1
         );
         std::fs::write(&path, "ordinary text\n").unwrap();
-        let (response, opened, _) =
-            prepare_open_result(parser::parse_file_with_artifacts(path.to_str().unwrap()).unwrap());
+        let a = parser::parse_file_with_artifacts(path.to_str().unwrap()).unwrap();
+        let (response, opened, _) = prepare_open_result(a);
         let wire = serde_json::to_value(&response).unwrap();
         assert!(wire.get("firewallSessionId").is_none());
         assert!(wire.get("firewallDecoding").is_none());

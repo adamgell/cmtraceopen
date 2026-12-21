@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 #[cfg(feature = "event-log")]
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -80,10 +80,67 @@ pub(crate) struct TailSessionSlot {
     pub(crate) active: Option<(TailSessionLease, TailSession)>,
 }
 
+// Keep successful path orders only while an earlier read could still replace their owner.
+#[derive(Default)]
+struct LogReads {
+    next: u64,
+    active: BTreeSet<u64>,
+    latest: HashMap<PathBuf, u64>,
+}
+
+pub(crate) struct LogRead<'a> {
+    reads: &'a Mutex<LogReads>,
+    order: u64,
+}
+
+impl LogRead<'_> {
+    // The caller holds open_files across the order check and the owner change.
+    pub(crate) fn record_open_file(
+        &self,
+        files: &mut HashMap<PathBuf, OpenFile>,
+        opened: OpenFile,
+    ) {
+        {
+            let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+            if reads
+                .latest
+                .get(&opened.path)
+                .is_some_and(|&n| n > self.order)
+            {
+                return;
+            }
+            if reads.active.first().is_some_and(|&n| n < self.order) {
+                reads.latest.insert(opened.path.clone(), self.order);
+            }
+        }
+        if opened.firewall.is_some() {
+            files.insert(opened.path.clone(), opened);
+        } else {
+            files.remove(&opened.path);
+        }
+    }
+}
+
+impl Drop for LogRead<'_> {
+    fn drop(&mut self) {
+        let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = reads.active.first() == Some(&self.order);
+        reads.active.remove(&self.order);
+        if oldest {
+            if let Some(&first) = reads.active.first() {
+                reads.latest.retain(|_, order| *order > first);
+            } else {
+                *reads = LogReads::default();
+            }
+        }
+    }
+}
+
 /// Application-wide managed state.
 pub struct AppState {
     /// Stateful firewall sources. Ordinary parse seeds travel with their results.
     pub open_files: Mutex<HashMap<PathBuf, OpenFile>>,
+    log_reads: Mutex<LogReads>,
     /// Workers and watcher epoch watermarks keyed by file path.
     pub(crate) tail_sessions: Mutex<HashMap<PathBuf, TailSessionSlot>>,
     tail_watch_epoch: AtomicU64,
@@ -154,6 +211,17 @@ impl AppState {
         (1..=self.tail_watch_epoch.load(Ordering::Relaxed)).contains(&epoch)
     }
 
+    pub(crate) fn begin_log_read(&self) -> LogRead<'_> {
+        let mut reads = self.log_reads.lock().unwrap_or_else(|e| e.into_inner());
+        let order = reads.next;
+        reads.next += 1;
+        reads.active.insert(order);
+        LogRead {
+            reads: &self.log_reads,
+            order,
+        }
+    }
+
     pub fn new(initial_file_paths: Vec<String>) -> Self {
         Self::with_initial_launch(initial_file_paths, None, None)
     }
@@ -165,6 +233,7 @@ impl AppState {
     ) -> Self {
         Self {
             open_files: Mutex::new(HashMap::new()),
+            log_reads: Mutex::default(),
             tail_sessions: Mutex::new(HashMap::new()),
             tail_watch_epoch: AtomicU64::new(0),
             initial_file_paths: Mutex::new(Some(initial_file_paths)),

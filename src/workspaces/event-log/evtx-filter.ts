@@ -15,6 +15,7 @@ import {
 import {
   availableColumns,
   columnValue,
+  discoverInsertionStrings,
   discoverMappedProperties,
   type EvtxColumnId,
 } from "./evtx-columns";
@@ -268,7 +269,10 @@ function searchableValues(
     scope === "visibleColumns" && visibleColumns
       ? visibleColumns
       : discoveredColumns ??
-        availableColumns(discoverMappedProperties([record])).map((column) => column.id);
+        availableColumns(
+          discoverMappedProperties([record]),
+          discoverInsertionStrings([record])
+        ).map((column) => column.id);
   const values = columns.map((id) => columnValue(record, id, timeZoneMode));
   if (scope === "allColumns") {
     for (const field of record.eventData ?? []) values.push(field.value);
@@ -411,7 +415,10 @@ export function selectVisibleRecords<T extends EvtxFilterRecord>(input: VisibleR
     input.quickFilter?.query.trim() &&
     input.quickFilter.mode !== "eventIds" &&
     (input.quickFilter.scope === "allColumns" || input.visibleColumns === undefined)
-      ? availableColumns(discoverMappedProperties(input.records)).map((column) => column.id)
+      ? availableColumns(
+          discoverMappedProperties(input.records),
+          discoverInsertionStrings(input.records)
+        ).map((column) => column.id)
       : undefined;
   const predicateInput = {
     ...input,

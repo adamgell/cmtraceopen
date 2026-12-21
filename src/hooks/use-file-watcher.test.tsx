@@ -7,7 +7,7 @@ import { useMacosDiagStore } from "../workspaces/macos-diag/macos-diag-store";
 import { MergeLegendBar } from "../components/log-view/MergeLegendBar";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { allocateTailWatchEpoch, listLogSourceFolder, openLogFile, openLogSourceFile, parseFilesBatch, startTail, stopTail, pauseTail, resumeTail, type TailWatchStart } from "../lib/commands";
-import { loadFilesAsLogSource, loadLogSource, switchToTab } from "../lib/log-source";
+import { loadFilesAsLogSource, loadLogSource, prepareFirewallReread, switchToTab } from "../lib/log-source";
 import { deferred } from "../test-utils/deferred";
 import { getSelectedLogEntry, useLogStore } from "../stores/log-store";
 import type {
@@ -799,6 +799,56 @@ describe("firewall watch epochs", () => {
     useLogStore.setState({ openFilePath: snapshot.filePath, sourceOpenMode: "single-file", formatDetected: "Timestamped", entries: snapshot.entries });
     return snapshot;
   }
+  it.each(["epoch", "listener"] as const)(
+    "skips a displaced Firewall session when its %s arrives after a rejected reread",
+    async (pending) => {
+      const a = firewallSnapshot("/synthetic/pending-a.log");
+      const b = firewallSnapshot("/synthetic/pending-b.log");
+      vi.mocked(parseFilesBatch).mockResolvedValueOnce([a, b]);
+      await loadFilesAsLogSource([a.filePath, b.filePath]);
+      const prior = useLogStore.getState().entries;
+      const ready = deferred<void>();
+      if (pending === "epoch") {
+        vi.mocked(allocateTailWatchEpoch).mockImplementationOnce(async () => {
+          const epoch = ++nextNativeEpoch;
+          await ready.promise;
+          return epoch;
+        });
+      } else {
+        eventMocks.listen.mockImplementationOnce(async (_event, listener) => {
+          await ready.promise;
+          eventMocks.tailListener = listener;
+          return eventMocks.unlisten;
+        });
+      }
+      renderHook(() => useFileWatcher());
+      expect(allocateTailWatchEpoch).toHaveBeenCalledOnce();
+      expect(startTailMock).not.toHaveBeenCalled();
+
+      vi.mocked(openLogSourceFile).mockResolvedValueOnce({
+        ...a, entries: [], totalLines: 0, firewallSessionId: "replacement-session",
+      });
+      await act(async () => {
+        const result = await loadLogSource({ kind: "file", path: a.filePath }, {
+          staged: {
+            beforeRead: (paths) => prepareFirewallReread(paths, new Map()),
+            accept: (_source, files) => files.some((file) => file.entries.length > 0),
+          },
+        });
+        expect(result?.parseResult?.firewallSessionId).toBe("replacement-session");
+      });
+      await act(async () => { ready.resolve(); });
+
+      const retained = useLogStore.getState();
+      expect(retained.entries).toBe(prior);
+      expect.soft(retained.firewallSources[a.filePath]?.active).not.toBe(true);
+      expect(retained.firewallSources[b.filePath]).toMatchObject({
+        sessionId: b.firewallSessionId, active: true,
+      });
+      expect(startTailMock.mock.calls.map(([path]) => path)).toEqual([b.filePath]);
+    },
+  );
+
   it("passes the current token through pause/resume and ignores a delayed cancelled start", async () => {
     const snapshot = install();
     let finish!: () => void;
@@ -1151,7 +1201,9 @@ describe("merged tab live tailing", () => {
     const origin = "verified IME reset seed";
     try {
       vi.mocked(parseFilesBatch).mockResolvedValueOnce([parsed(AGENT, "agent start\n"), initial]);
-      expect(await loadFilesAsLogSource([AGENT, IME])).toBe(true);
+      expect(await loadFilesAsLogSource([AGENT, IME])).toMatchObject({
+        files: [{ filePath: AGENT }, initial],
+      });
       if (mode === "merged") useLogStore.getState().createMergedTab([IME, AGENT]);
       const hook = renderHook(() => useFileWatcher());
       await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2));

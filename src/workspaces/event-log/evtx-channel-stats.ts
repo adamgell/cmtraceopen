@@ -205,30 +205,6 @@ function isSelectionGap(gap: ChannelGap): boolean {
 }
 
 /**
- * Kinds that mean the whole source could not be read. The rest leave part of a source readable.
- */
-const BLOCKING_KINDS: ReadonlySet<EvtxCoverageGapKind> = new Set([
-  "accessDenied",
-  "missing",
-  "unsupported",
-  "file",
-  "invalidPattern",
-]);
-
-/**
- * The backend files a live refusal as kind "record" (`absorb_scan` in commands.rs), not as
- * accessDenied, so for a live channel the reason is the only place the refusal is named. These are
- * the exact phrases `describe_query_status` in live.rs writes for Windows error 5 ("Access is
- * denied") and 1314 ("A required privilege is not held by the client"). A follow-up should let
- * the backend send accessDenied for both.
- */
-const DENIED_REASON = /\baccess (?:is )?denied\b|\bprivilege is not held\b/i;
-
-function isDenied(gap: ChannelGap): boolean {
-  return gap.kind === "accessDenied" || DENIED_REASON.test(gap.reason);
-}
-
-/**
  * Kinds that leave every event in place, so they do not make a read partial. `provider` is a
  * message that could not be formatted (the record is kept and its raw data is shown), which is
  * common on a real machine with missing publisher metadata; `empty` says the source holds nothing,
@@ -239,11 +215,6 @@ const COMPLETE_DESPITE_KINDS: ReadonlySet<EvtxCoverageGapKind> = new Set(["provi
 
 function isIncomplete(gap: ChannelGap): boolean {
   return gap.kind === null || !COMPLETE_DESPITE_KINDS.has(gap.kind);
-}
-
-function isBlocking(gap: ChannelGap): boolean {
-  if (gap.kind === null) return /\bnot read\b/i.test(gap.reason) || isDenied(gap);
-  return BLOCKING_KINDS.has(gap.kind) || isDenied(gap);
 }
 
 /**
@@ -427,8 +398,9 @@ function classify(
 ): ChannelReadState {
   if (switchedOff && !acquired) return "disabled";
   const kept = stats.total > 0;
-  if (!kept && gaps.some(isDenied)) return remote ? "accessDenied" : "needsElevation";
-  if (!kept && gaps.some(isBlocking)) return "notRead";
+  if (!kept && gaps.some((gap) => gap.kind === "accessDenied")) {
+    return remote ? "accessDenied" : "needsElevation";
+  }
   // A gap with nothing kept is a channel that could not be read, however it was acquired: zero
   // here is not a count of events but the absence of any.
   if (gaps.length > 0) return kept ? "partial" : "notRead";
@@ -689,6 +661,15 @@ export function summarizeLogSources(
       entries: count,
     }))
     .sort((a, b) => a.label.localeCompare(b.label) || a.path.localeCompare(b.path));
+}
+
+/**
+ * How many text logs the session is given, as the sentence that ends a report of an add. It is
+ * computed from the list the pane shows, so a report that stays on screen stays true.
+ */
+export function describeCorrelatedState(count: number): string {
+  if (count === 0) return "No text log is now correlated.";
+  return `${count} text ${count === 1 ? "log is" : "logs are"} now correlated.`;
 }
 
 // ── Which groups start open ─────────────────────────────────────────────────

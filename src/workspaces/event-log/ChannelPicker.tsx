@@ -36,9 +36,10 @@ import {
   type TextLogRowModel,
 } from "./evtx-channel-stats";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
+import { AddLogSourceControl } from "./AddLogSourceControl";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
-import { scopeLogEntries } from "./unified-timeline";
+import { normalizeLogPath, scopeLogEntries } from "./unified-timeline";
 import type { EvtxChannelInfo, EvtxTimeWindow } from "./types";
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -233,6 +234,8 @@ export function ChannelPicker() {
   const logEntries = useLogStore((s) => s.entries);
   const activeLogSource = useLogStore((s) => s.activeSource);
   const logSourceOpenMode = useLogStore((s) => s.sourceOpenMode);
+  // A text-log load moves the source before the entries, so the list is not settled while it runs.
+  const logStoreLoading = useLogStore((s) => s.isLoading);
   const currentPlatform = useUiStore((s) => s.currentPlatform);
 
   const [search, setSearch] = useState("");
@@ -649,14 +652,15 @@ export function ChannelPicker() {
               No channels match filter
             </div>
           )}
-          {correlatingSources.length > 0 && (
-            <AlsoCorrelating
-              sources={correlatingSources}
-              metrics={rowMetrics}
-              primaryText={primaryText}
-              mutedText={mutedText}
-            />
-          )}
+          {/* Always rendered, even with no text log: the Add log source link lives here. */}
+          <AlsoCorrelating
+            sources={correlatingSources}
+            merged={logSourceOpenMode === "merged"}
+            logStoreLoading={logStoreLoading}
+            metrics={rowMetrics}
+            primaryText={primaryText}
+            mutedText={mutedText}
+          />
         </div>
 
         {sourceMode === "live" && loadedChannels.size > 0 && (
@@ -1360,15 +1364,32 @@ function TreeNodeView({
 
 function AlsoCorrelating({
   sources,
+  merged,
+  logStoreLoading,
   metrics,
   primaryText,
   mutedText,
 }: {
   sources: ReturnType<typeof summarizeLogSources>;
+  /** A merge can include a subset of the open text logs. */
+  merged: boolean;
+  /** The log store is loading, so `sources` may not have settled. */
+  logStoreLoading: boolean;
   metrics: RowMetrics;
   primaryText: string;
   mutedText: string;
 }) {
+  const openTabs = useUiStore((s) => s.openTabs);
+  const platform = useUiStore((s) => s.currentPlatform);
+  const scopeNote = useMemo(() => {
+    if (!merged) return "Correlating: active log source only";
+    const represented = new Set(sources.map(({ path }) => normalizeLogPath(path, platform)));
+    const missing = openTabs.some(
+      ({ filePath, fileKind }) =>
+        filePath && fileKind !== "registry" && !represented.has(normalizeLogPath(filePath, platform)),
+    );
+    return missing ? "Correlating: selected logs only" : "Correlating: all open logs";
+  }, [merged, openTabs, platform, sources]);
   const shown = sources.slice(0, MAX_CORRELATING_SOURCES);
   const omitted = sources.length - shown.length;
   return (
@@ -1376,6 +1397,17 @@ function AlsoCorrelating({
       <div style={{ ...eyebrowStyle(metrics.captionFontSize, mutedText), padding: "0 12px 4px" }}>
         Also correlating
       </div>
+      {sources.length > 0 && (
+        <div
+          style={{
+            padding: "0 12px 4px",
+            fontSize: `${metrics.captionFontSize}px`,
+            color: mutedText,
+          }}
+        >
+          {scopeNote}
+        </div>
+      )}
       {shown.map((source) => (
         <div
           key={source.path}
@@ -1416,6 +1448,13 @@ function AlsoCorrelating({
           {`and ${omitted} more`}
         </div>
       )}
+      <AddLogSourceControl
+        primaryText={primaryText}
+        groupFontSize={metrics.groupFontSize}
+        captionFontSize={metrics.captionFontSize}
+        correlatedCount={sources.length}
+        logStoreLoading={logStoreLoading}
+      />
     </section>
   );
 }
