@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   migratePersistedSavedFilters,
   useSavedFilterStore,
@@ -20,7 +20,29 @@ beforeEach(() => {
   localStorage.clear();
 });
 
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 describe("useSavedFilterStore", () => {
+  it("allocates one platform UUID when a filter is created and keeps it on update", () => {
+    const id = "11111111-2222-4333-8444-555555555555";
+    const randomUUID = vi.fn(() => id);
+    vi.stubGlobal("crypto", { randomUUID });
+
+    expect(saveNamed("Boot").id).toBe(id);
+    expect(saveNamed("boot").id).toBe(id);
+    expect(randomUUID).toHaveBeenCalledOnce();
+  });
+
+  it("leaves the library and persisted storage untouched without randomUUID", () => {
+    vi.stubGlobal("crypto", {});
+
+    expect(() => useSavedFilterStore.getState().save("Boot", criteria())).toThrow();
+    expect(useSavedFilterStore.getState().savedFilters).toEqual([]);
+    expect(localStorage.getItem("cmtraceopen-evtx-saved-filters")).toBeNull();
+  });
+
   it("saves a filter and stamps it as used", () => {
     const saved = saveNamed("Boot errors");
     expect(saved.name).toBe("Boot errors");

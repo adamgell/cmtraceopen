@@ -19,21 +19,23 @@ describe("createUuidRequestId", () => {
     expect(randomUUID).toHaveBeenCalledOnce();
   });
 
-  it("formats getRandomValues bytes as an RFC 4122 version 4 UUID", () => {
-    const getRandomValues = vi.fn((bytes: Uint8Array) => {
-      bytes.set(Array.from({ length: 16 }, (_, index) => index));
-      return bytes;
-    });
-    vi.stubGlobal("crypto", { getRandomValues });
-
-    expect(createUuidRequestId()).toBe("00010203-0405-4607-8809-0a0b0c0d0e0f");
-    expect(getRandomValues).toHaveBeenCalledOnce();
+  it("returns a native-compatible version 4 UUID", () => {
+    expect(createUuidRequestId()).toMatch(UUID_V4);
   });
 
-  it("retains a native-valid UUID shape without Web Crypto", () => {
-    vi.stubGlobal("crypto", undefined);
-    vi.spyOn(Math, "random").mockReturnValue(0);
+  it("does not construct a request ID from random bytes when randomUUID is missing", () => {
+    const getRandomValues = vi.fn();
+    vi.stubGlobal("crypto", { getRandomValues });
 
-    expect(createUuidRequestId()).toMatch(UUID_V4);
+    expect(() => createUuidRequestId()).toThrow();
+    expect(getRandomValues).not.toHaveBeenCalled();
+  });
+
+  it("does not manufacture a request ID without Web Crypto", () => {
+    vi.stubGlobal("crypto", undefined);
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+
+    expect(() => createUuidRequestId()).toThrow();
+    expect(random).not.toHaveBeenCalled();
   });
 });

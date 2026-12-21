@@ -47,15 +47,6 @@ export function migratePersistedSavedFilters(
   return { savedFilters };
 }
 
-
-function newId(): string {
-  // crypto.randomUUID is unavailable in some webviews, so fall back rather than throwing.
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-  return `filter-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
 export const useSavedFilterStore = create<SavedFilterState>()(
   persist(
     (set, get) => ({
@@ -73,7 +64,7 @@ export const useSavedFilterStore = create<SavedFilterState>()(
         // Saving under an existing name updates it rather than creating a second entry, which is
         // what "save" means when the name already exists in the list the operator is looking at.
         const filter: EvtxSavedFilter = {
-          id: existing?.id ?? newId(),
+          id: existing?.id ?? crypto.randomUUID(),
           name: trimmed,
           favorite: existing?.favorite ?? false,
           tags: existing?.tags ?? [],
