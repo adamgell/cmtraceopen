@@ -1110,12 +1110,8 @@ impl EventDiagnosisAccumulator {
         }
 
         self.stats.relevant_event_count += 1;
-        let mut diagnosis = adapt_event_entry_for_family(entry, event_data, raw_xml, family);
-        if let (Some(record_id_text), Some(EvidenceRef::Event(evidence))) =
-            (record_id_text, diagnosis.evidence.first_mut())
-        {
-            evidence.record_id_text = Some(record_id_text.to_string());
-        }
+        let diagnosis =
+            adapt_event_entry_for_family(entry, event_data, raw_xml, family, record_id_text);
         let serialized_bytes = serde_json::to_vec(&diagnosis)
             .expect("event diagnosis serialization is infallible")
             .len();
@@ -2646,7 +2642,7 @@ pub fn adapt_event_entry_with_data_and_raw_xml(
     raw_xml: &str,
 ) -> EventDiagnosis {
     let family = event_family(&entry);
-    adapt_event_entry_for_family(entry, event_data, raw_xml, family)
+    adapt_event_entry_for_family(entry, event_data, raw_xml, family, None)
 }
 
 fn adapt_event_entry_for_family(
@@ -2654,13 +2650,16 @@ fn adapt_event_entry_for_family(
     event_data: &[String],
     raw_xml: &str,
     family: EventFamily,
+    record_id_text: Option<&str>,
 ) -> EventDiagnosis {
     let evidence = EvidenceRef::Event(EventEvidenceRef {
         source: entry.source_file.clone(),
         provider: entry.provider.clone(),
         event_id: entry.event_id,
         record_id: entry.id,
-        record_id_text: (entry.id != 0).then(|| entry.id.to_string()),
+        record_id_text: record_id_text
+            .map(str::to_owned)
+            .or_else(|| (entry.id != 0).then(|| entry.id.to_string())),
         fallback_identity: (entry.id == 0)
             .then(|| event_fallback_identity(&entry, event_data, raw_xml)),
         machine: entry.computer.clone(),

@@ -167,6 +167,22 @@ fn neutral_timeline_labels_survive_an_unrelated_numeric_machine() {
 }
 
 #[test]
+fn zero_record_warning_counts_its_source_only_once() {
+    let mut event = mdm_success_record(0);
+    event.level = EvtxLevel::Warning;
+    let summary = finalized_session(vec![event])
+        .diagnosis_snapshot()
+        .unwrap()
+        .event_projection
+        .into_summary(Vec::new(), Vec::new());
+    assert_eq!(summary.events.len(), 1);
+    assert!(!summary.findings.is_empty());
+    assert_eq!(summary.evidence.len(), 1);
+    assert_eq!(summary.overview.evidence_count, 1);
+    assert_eq!(summary.evidence, summary.events[0].evidence);
+}
+
+#[test]
 fn reused_record_number_keeps_both_activity_references_across_chunks() {
     let mut first = mdm_success_record(17);
     first.activity_id = Some("{00000001-0000-0000-0000-000000000000}".into());
