@@ -243,6 +243,9 @@ pub fn load_proxy_evidence(bundle_path: &Path) -> Option<DsregcmdProxyEvidence> 
 pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollmentEvidence> {
     let path = registry_file_path(bundle_path, ENROLLMENTS_FILE)?;
     let content = read_registry_export(&path, true)?;
+    static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^"(?:\\.|[^"\\])*"$"#).expect("valid registry string")
+    });
     let mut continuing_hex = false;
     if !reg_key_headers(&content)
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
@@ -264,9 +267,16 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 return !HEX_ROW.is_match(line);
             }
             if let Some(path) = reg_key_header(line) {
+                // A lost line break can make two key headers look like one path.
+                static JOINED_HEADER: std::sync::LazyLock<regex::Regex> =
+                    std::sync::LazyLock::new(|| {
+                        regex::Regex::new(r"(?i)\]\s*(?:\[\s*)?HKEY_")
+                            .expect("valid joined key boundary")
+                    });
                 let mut components = path.split('\\');
                 let hive = components.next().unwrap_or_default();
-                return components.any(str::is_empty)
+                return JOINED_HEADER.is_match(path)
+                    || components.any(str::is_empty)
                     || ![
                         "HKEY_LOCAL_MACHINE",
                         "HKEY_CURRENT_USER",
@@ -287,16 +297,23 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             }
             let (name, value) = reg_field_or_damaged_name(line);
             if let Some(value) = value {
+                // A lost newline can join the next key header to this value.
+                // Brackets are data only within a complete quoted string.
+                if value.contains(['[', ']']) && !QUOTED.is_match(value) {
+                    return true;
+                }
                 continuing_hex = value.ends_with('\\')
                     && value
                         .get(..3)
                         .is_some_and(|s| s.eq_ignore_ascii_case("hex"));
                 return false;
             }
-            // Let reg_named_values record a damaged tracked name as an unknown vote.
-            !["EnrollmentState", "UPN", "ProviderID"]
-                .iter()
-                .any(|known| name.eq_ignore_ascii_case(known))
+            // A damaged tracked name can cast an unknown vote only if it has
+            // not swallowed the next key header after its closing quote.
+            line.contains(['[', ']'])
+                || !["EnrollmentState", "UPN", "ProviderID"]
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known))
         })
         || continuing_hex
     {
@@ -362,9 +379,6 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 });
             record_vote(&mut fields.state, state);
         } else if name.eq_ignore_ascii_case("UPN") || name.eq_ignore_ascii_case("ProviderID") {
-            static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-                regex::Regex::new(r#"^"(?:\\.|[^"\\])*"$"#).expect("valid registry string")
-            });
             let text = value
                 .filter(|raw| QUOTED.is_match(raw))
                 .and_then(parse_registry_value)

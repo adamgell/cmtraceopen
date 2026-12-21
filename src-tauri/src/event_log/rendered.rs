@@ -197,15 +197,7 @@ pub fn build_event_data_summary(fields: &[EvtxField]) -> String {
         .iter()
         .take(5)
         .map(|f| {
-            let val = if f.value.chars().count() > 80 {
-                // Sliced by character rather than by byte. A value whose 78th byte lands inside a
-                // multi-byte character panics on a byte slice, and event fields carry paths and
-                // user names that are routinely not ASCII.
-                let head: String = f.value.chars().take(77).collect();
-                format!("{head}...")
-            } else {
-                f.value.clone()
-            };
+            let val = cmtraceopen_parser::diagnosis::event_data_summary_value(&f.value);
             format!("{}: {val}", f.name)
         })
         .collect::<Vec<_>>()
