@@ -1,10 +1,6 @@
 /**
  * Event Logs screenshot captures (`npm run screenshots -- -g event-logs`).
  *
- * Kept apart from capture.spec.ts so the two files can change independently. The `outPath` and
- * `dismissSplash` helpers below are copies of the ones there; consolidate them once both files
- * settle.
- *
  * Data path
  * ---------
  * The workspace is driven the way the source picker opens several files: `openEventLogSources`
@@ -29,27 +25,15 @@
  *
  * These captures are the baseline of the CURRENT Event Logs UI.
  */
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { test, expect } from "../fixtures";
-import { assertNoHostPaths } from "../fixtures/host-path-guard";
+import { captureScreenshot, dismissSplash, expect, test } from "./helpers";
 import {
+  EVENT_LOG_FIXTURE_NOW_EPOCH_MS,
   buildParseResult,
   buildSourceManifest,
   buildSourceSelections,
   engineInputSha256,
   loadEngineReplies,
 } from "../fixtures/event-log-data";
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const OUT_DIR = path.resolve(HERE, "..", "..", "screenshots");
-const outPath = (name: string) => path.join(OUT_DIR, name);
-
-async function dismissSplash(
-  page: import("@playwright/test").Page,
-): Promise<void> {
-  await page.waitForSelector("#splash", { state: "detached", timeout: 15_000 });
-}
 
 // Timestamps render in local time; pin the zone and locale so the PNGs do not depend on the host.
 test.use({ timezoneId: "UTC", locale: "en-US" });
@@ -68,14 +52,9 @@ test.describe("event-logs screenshots", () => {
     }
     timelineGridName = `Event log timeline - ${parseResult.records.length} records`;
 
-    // Same guard as e2e/fixtures/index.ts: nothing here may talk to a running backend.
-    await page.route("http://127.0.0.1:1422/**", (route) =>
-      route.abort("connectionrefused"),
-    );
-
     await page.addInitScript(
       ({ parseResult, replies, selections, manifest }) => {
-        const overrides = window.__e2e_ipc_overrides__;
+        const overrides = (window.__e2e_ipc_overrides__ ??= {});
         const same = (a: unknown, b: unknown): boolean =>
           JSON.stringify(a) === JSON.stringify(b);
         const stale = (command: string, detail: string): Error =>
@@ -188,6 +167,17 @@ test.describe("event-logs screenshots", () => {
       },
     );
 
+    // The status bar's "Updated {time}" reads the page clock, which would put the capture time
+    // into the PNG. Pin it to the fixture's own instant; timers keep running. The zone is
+    // pinned above, so the printed time and zone label are the same on every host.
+    //
+    // Do not add a LIVE-stream capture to this block. A live query settles through the stream
+    // grace in evtx-store.ts (settlePendingStream and acknowledgeStreamedRecords), which compares
+    // a deadline with Date.now(). Under a fixed clock the time remaining never shrinks, the timer
+    // re-arms itself, and the load never leaves isLoading: the capture times out at 15 s with
+    // nothing pointing at this pin. These captures load files, which do not stream.
+    await page.clock.setFixedTime(EVENT_LOG_FIXTURE_NOW_EPOCH_MS);
+
     await page.goto("/");
     await dismissSplash(page);
 
@@ -201,8 +191,9 @@ test.describe("event-logs screenshots", () => {
     }, buildSourceSelections());
 
     // A guard failure above surfaces in the UI as the diagnosis-error alert. Report its text
-    // instead of letting the waits below time out blind.
-    const alert = page.getByRole("alert");
+    // instead of letting the waits below time out blind. The channel pane keeps an empty alert
+    // region mounted for the Add log source report, so only an alert with text is an error.
+    const alert = page.getByRole("alert").filter({ hasText: /\S/ });
     await expect(
       page.getByLabel("Operational diagnosis").or(alert).first(),
     ).toBeVisible({ timeout: 15_000 });
@@ -212,15 +203,17 @@ test.describe("event-logs screenshots", () => {
       );
     }
 
-    // The grid, the diagnosis card and a loaded unified-timeline row all depend on the full
-    // parse and analysis round trip, so together they mean the workspace has settled.
+    // Both the unified analysis timeline and the record grid are visible in these captures.
     await expect(page.getByRole("grid", { name: timelineGridName })).toBeVisible({
       timeout: 15_000,
     });
     await expect(page.getByLabel("Operational diagnosis")).toBeVisible({
       timeout: 15_000,
     });
-    await expect(page.getByText("Loading timeline row")).toHaveCount(0);
+    await expect(page.getByTitle("Windows event", { exact: true }).first()).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByText("Loading timeline row…", { exact: true })).toHaveCount(0);
 
     // Newest first, through the sort control in the More filters popover, so the table opens on
     // the Warning rows instead of the early-morning run of Information rows. The first Error is
@@ -244,68 +237,46 @@ test.describe("event-logs screenshots", () => {
     await expect(moreFiltersButton).not.toBeFocused();
   });
 
+  for (const [width, height] of [[1280, 720], [1366, 768]] as const) {
+    test(`record grid remains usable at ${width}×${height} with the source pill`, async ({ page }) => {
+      await page.setViewportSize({ width, height });
+      await expect(page.getByText("Files · 4 sources", { exact: true })).toBeVisible();
+      const grid = page.getByRole("grid", { name: timelineGridName });
+      const rows = grid.getByRole("row").filter({ has: page.getByRole("gridcell") });
+      const thirdRow = rows.nth(2);
+      await expect(thirdRow).toBeInViewport({ ratio: 1 });
+      await rows.first().click();
+      const details = page.getByRole("region", { name: "Event log details" });
+      await expect(details).toBeInViewport({ ratio: 1 });
+      await expect(details.getByText("Event 1098", { exact: true })).toBeVisible();
+      await expect(thirdRow).toBeInViewport({ ratio: 1 });
+    });
+  }
+
   test("event-logs table", async ({ page }) => {
     await expect(page.getByRole("region", { name: "Event log details" })).toHaveCount(0);
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-table.png"),
-      animations: "disabled",
+    const grid = page.getByRole("grid", { name: timelineGridName });
+    await captureScreenshot(page, "event-logs-table.png", {
+      ready: grid.getByRole("row").filter({ has: page.getByRole("gridcell") }).first(),
     });
   });
 
   test("event-logs selected record", async ({ page }) => {
-    // Select a record that IS finding evidence, so the Details callout shows: the DeviceManagement
-    // 404 at record 89131, the first piece of evidence of the top finding. The engine's evidence is
-    // the redacted display projection (machine as a [host:...] token, source as the file path), and
-    // the callout matches on event ID, provider, channel and record ID, so this record matches
-    // uniquely. A real row click drives it into Details: newest first, this record is row 1026 of
-    // 1331, below the fold of a virtualized list, so scroll it into the rendered window first (the
-    // way the Phase 2 capture did), then click it.
     const grid = page.getByRole("grid", { name: timelineGridName });
+    // Newest first, the first Error record (MsiInstaller 11708) is the 39th row, below the fold of
+    // a virtualized list, so scroll it into the rendered window before clicking.
     await grid.evaluate((el) => {
-      // Rows are not a fixed height (the level badge column varies), so scale by the list's own
-      // height: a few rows above row 1026 of 1331.
-      el.scrollTop = Math.floor((el.scrollHeight * 1022) / 1331);
+      el.scrollTop = 36 * 36;
     });
     const row = grid
       .getByRole("row")
-      .filter({ hasText: "15:43:23" })
-      .filter({ hasText: "MDM Configurati" })
+      .filter({ hasText: "Installation failed." })
       .first();
-    await expect(row).toBeVisible();
     await row.click();
-    const detail = page.getByRole("region", { name: "Event log details" });
-    await expect(detail).toContainText("Command failure status");
-    await expect(detail.getByRole("button", { name: /Part of finding/ })).toBeVisible();
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-selected.png"),
-      animations: "disabled",
-    });
-  });
-
-  test("event-logs insights lower cards", async ({ page }) => {
-    // The finding cards fill the top of the rail; scroll the panel to its end so the coverage
-    // disclosure, level mix and top event IDs are reviewable. The correlation summary card does
-    // not appear here: this fixture yields no correlation edges, so it waits for Phase 10's
-    // fixture edges (#839).
-    const panel = page.locator("#evtx-rail-panel-insights");
-    await expect(panel).toBeVisible();
-    await panel.evaluate((el) => {
-      el.scrollTop = el.scrollHeight;
-    });
-    const rail = await page.locator('[data-evtx-region="rail"]').boundingBox();
-    // The rail is 340 px wide at its default (spec 5.2).
-    expect(Math.round(rail?.width ?? 0)).toBe(340);
-    // And the channel pane is 250 px including its 1 px border (spec 5.2).
-    // Measure the pane itself (the wrapper's child), not the wrapper around it.
-    const channels = await page.locator('[data-evtx-region="channels"] > *').first().boundingBox();
-    expect(Math.round(channels?.width ?? 0)).toBe(250);
-    await expect(page.getByRole("region", { name: "Level mix" })).toBeVisible();
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-insights.png"),
-      animations: "disabled",
+    await captureScreenshot(page, "event-logs-selected.png", {
+      ready: page
+        .getByRole("region", { name: "Event log details" })
+        .filter({ hasText: "Installation failed." }),
     });
   });
 });
