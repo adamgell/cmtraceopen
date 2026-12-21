@@ -444,8 +444,11 @@ describe("hours and unplaced events", () => {
         channelOrder: ["System"],
       }),
     );
-    const index = (d: typeof only) =>
-      d.channels.find((c) => c.channel === "B.evtx")!.colorIndex;
+    const index = (d: typeof only) => {
+      const bar = d.channels.find((c) => c.channel === "B.evtx");
+      if (!bar) throw new Error("Missing channel bar for B.evtx");
+      return bar.colorIndex;
+    };
     expect(index(only)).toBe(index(both));
     expect(index(only)).toBeGreaterThanOrEqual(1);
   });
@@ -459,7 +462,8 @@ describe("hours and unplaced events", () => {
         record({ channel: "B", hour: 1 }),
       ]),
     );
-    const a = data.heatMap.rows.find((r) => r.channel === "A")!;
+    const a = data.heatMap.rows.find((r) => r.channel === "A");
+    if (!a) throw new Error("Missing heat map row for channel A");
     expect(a.counts[1]).toBe(2);
     expect(a.counts[23]).toBe(1);
     expect(a.counts.reduce((x, y) => x + y, 0)).toBe(3);

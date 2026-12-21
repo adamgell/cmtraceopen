@@ -42,7 +42,7 @@ import {
   type EvtxChartInput,
   type EvtxChartKpi,
 } from "./evtx-chart-data";
-import { timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
+import type { EvtxTimeZoneMode } from "./evtx-time";
 import type { EvtxVisualTokens } from "./evtx-visual-tokens";
 
 export interface EvtxChartsViewProps {
@@ -374,6 +374,10 @@ function unplacedErrorWarningNote(count: number): string | null {
     : `${count.toLocaleString()} errors and warnings have no timestamp and are not placed`;
 }
 
+// A local hour can include events from different UTC offsets.
+const hourCaption = (mode: EvtxTimeZoneMode) =>
+  mode === "utc" ? "hour of day, UTC" : "hour of day, local time";
+
 const HEAT_LABEL_WIDTH = 120;
 
 function HeatMapFigure({
@@ -389,7 +393,7 @@ function HeatMapFigure({
 }) {
   const f = metrics.fontSize;
   const small = Math.max(10, f - 3);
-  const qualifier = [`hour of day, ${timeZoneLabel(timeZoneMode)}`, unplacedNote(data.unplacedEventCount)]
+  const qualifier = [hourCaption(timeZoneMode), unplacedNote(data.unplacedEventCount)]
     .filter(Boolean)
     .join(" · ");
   return (
@@ -487,7 +491,7 @@ function HourlyFigure({
   const max = data.hourly.reduce((m, b) => Math.max(m, b.errors + b.warnings), 0);
   const scale = (n: number) =>
     n === 0 || max === 0 ? 0 : Math.max(MIN_SEGMENT, Math.round((n / max) * COLUMN_HEIGHT));
-  const qualifier = [`hour of day, ${timeZoneLabel(timeZoneMode)}`, unplacedErrorWarningNote(data.unplacedErrorWarningCount)]
+  const qualifier = [hourCaption(timeZoneMode), unplacedErrorWarningNote(data.unplacedErrorWarningCount)]
     .filter(Boolean)
     .join(" · ");
   const swatch = (color: string): CSSProperties => ({

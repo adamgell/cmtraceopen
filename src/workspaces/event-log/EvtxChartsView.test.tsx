@@ -7,6 +7,7 @@ import { getAllThemes } from "../../lib/themes";
 import type { CMTraceTheme } from "../../lib/themes/types";
 import type { EvtxChartRecord } from "./evtx-chart-data";
 import { DEFAULT_QUICK_FILTER } from "./evtx-filter";
+import { requireElement, requireSelector } from "./evtx-test-dom";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import EvtxChartsViewDefault, {
   EvtxChartsView,
@@ -43,6 +44,12 @@ const records: EvtxChartRecord[] = [
   rec({ channel: "Application", level: "Information", hour: 14 }),
   rec({ channel: "Application", level: "Error", eventId: 1000, provider: "App", timestampEpoch: null, timestamp: "" }),
 ];
+
+function filledCellStep(cell: HTMLElement): number {
+  const value = cell.dataset.cell;
+  if (!value || !/^step-[0-5]$/.test(value)) throw new Error(`Expected a filled heat cell, got ${value}`);
+  return Number(value.slice(5));
+}
 
 /** What jsdom reads back after assigning a CSS color, so hex and rgb() compare equal. */
 function css(color: string): string {
@@ -254,7 +261,7 @@ describe("EvtxChartsView", () => {
     expect(cells[2]).toBe("3");
     expect(cells[0]).toBe("0");
     // The cell grid is decorative for assistive tech; the table carries the values.
-    expect(document.querySelector('[data-cell]')!.closest('[aria-hidden="true"]')).not.toBeNull();
+    expect(requireSelector("[data-cell]").closest('[aria-hidden="true"]')).not.toBeNull();
   });
 
   it("says unplaced events are not placed in an hour", () => {
@@ -376,8 +383,6 @@ describe("EvtxChartsView", () => {
     };
     const eventsValue = () => screen.getByTestId("kpi-value-events").textContent;
     const rows = (n: number) => Array.from({ length: n }, (_, i) => rec({ eventId: 1000 + i, hour: 4 }));
-    const utcQualifier = /hour of day, UTC(?![+-])/;
-    const localQualifier = /hour of day, UTC[+-]\d\d:\d\d/;
 
     it("says it is loading, not that there are no events, while a load runs", () => {
       vi.useFakeTimers();
@@ -466,26 +471,45 @@ describe("EvtxChartsView", () => {
       }
     });
 
-    it("keeps the previous clock in both qualifiers until the hour buckets change with it", () => {
+    it("settles both hourly captions and buckets together across a local clock rollback", () => {
       vi.useFakeTimers();
+      vi.setSystemTime(Date.UTC(2026, 11, 1));
+      const rollback = Date.UTC(2026, 10, 1, 6);
+      const offset = vi.spyOn(Date.prototype, "getTimezoneOffset").mockImplementation(function (this: Date) {
+        return this.getTime() < rollback ? 240 : 300;
+      });
+      const hours = vi.spyOn(Date.prototype, "getHours").mockImplementation(function (this: Date) {
+        return new Date(this.getTime() - this.getTimezoneOffset() * 60_000).getUTCHours();
+      });
       try {
-        // Every other prop is the same object after the flip, so only the clock changes.
-        const base = props({ timeZoneMode: "utc" });
+        const base = props({
+          records: [rollback - 3_600_000, rollback].map((timestampEpoch) =>
+            rec({ level: "Error", timestampEpoch, timestamp: new Date(timestampEpoch).toISOString() }),
+          ),
+        });
         const { rerender } = render(<EvtxChartsView {...base} />);
-        const heat = () => screen.getByRole("figure", { name: /heat map/ });
-        const hourly = () => screen.getByRole("figure", { name: /^Errors and warnings per hour/ });
-        expect(heat()).toHaveTextContent(utcQualifier);
-        expect(hourly()).toHaveTextContent(utcQualifier);
+        const check = (caption: string, expected: string[]) => {
+          const heat = screen.getByRole("figure", { name: /heat map/ });
+          const hourly = screen.getByRole("figure", { name: /^Errors and warnings per hour/ });
+          const cells = within(heat).getAllByRole("cell");
+          const rows = within(hourly).getAllByRole("row");
+          const indices = [1, 5, 6];
+          expect(indices.map((i) => cells[i].textContent)).toEqual(expected);
+          expect(indices.map((i) => within(rows[i + 1]).getAllByRole("cell")[0].textContent)).toEqual(expected);
+          for (const figure of [heat, hourly]) {
+            expect.soft(figure.querySelector("figcaption span:last-child")?.textContent).toBe(caption);
+          }
+        };
+        check("hour of day, UTC", ["0", "1", "1"]);
         rerender(<EvtxChartsView {...base} timeZoneMode="local" />);
-        expect(heat()).toHaveTextContent(utcQualifier);
-        expect(hourly()).toHaveTextContent(utcQualifier);
+        check("hour of day, UTC", ["0", "1", "1"]);
         advance(CHART_DATA_THROTTLE_MS - 1);
-        expect(heat()).toHaveTextContent(utcQualifier);
-        expect(hourly()).toHaveTextContent(utcQualifier);
+        check("hour of day, UTC", ["0", "1", "1"]);
         advance(1);
-        expect(heat()).toHaveTextContent(localQualifier);
-        expect(hourly()).toHaveTextContent(localQualifier);
+        check("hour of day, local time", ["2", "0", "0"]);
       } finally {
+        hours.mockRestore();
+        offset.mockRestore();
         vi.useRealTimers();
       }
     });
@@ -526,9 +550,9 @@ describe("EvtxChartsView", () => {
     for (const bar of container.querySelectorAll<HTMLElement>('[data-bar="top-id"]')) {
       expect(bar.style.background).toBe(css(lightTokens.singleSeries));
     }
-    const errorSegment = container.querySelector<HTMLElement>('[data-segment="error"]')!;
+    const errorSegment = requireElement(container.querySelector<HTMLElement>('[data-segment="error"]'), "the error segment");
     expect(errorSegment.style.background).toBe(css(lightTokens.levels.Error.barColor));
-    const warningSegment = container.querySelector<HTMLElement>('[data-segment="warning"]')!;
+    const warningSegment = requireElement(container.querySelector<HTMLElement>('[data-segment="warning"]'), "the warning segment");
     expect(warningSegment.style.background).toBe(css(lightTokens.levels.Warning.barColor));
   });
 
@@ -540,7 +564,7 @@ describe("EvtxChartsView", () => {
     expect(filled.length).toBe(2);
     expect(empty.length).toBe(cells.length - 2);
     for (const cell of filled) {
-      const step = Number(cell.dataset.cell!.replace("step-", ""));
+      const step = filledCellStep(cell);
       // Guards the comparison: an unparsed color would read back as "" on both sides.
       expect(css(lightTokens.heatSteps[step])).not.toBe("");
       expect(cell.style.background).toBe(css(lightTokens.heatSteps[step]));
@@ -601,8 +625,8 @@ describe("heat map empty cell (Adam's acceptance criterion, all themes)", () => 
     (_id, theme) => {
       const visual = buildEvtxVisualTokens(theme);
       const { container } = render(<EvtxChartsView {...props({ visualTokens: visual })} />);
-      const filled = container.querySelector<HTMLElement>('[data-cell^="step-"]')!;
-      const step = Number(filled.dataset.cell!.replace("step-", ""));
+      const filled = requireElement(container.querySelector<HTMLElement>('[data-cell^="step-"]'), "a filled heat cell");
+      const step = filledCellStep(filled);
       expect(css(visual.heatSteps[step])).not.toBe("");
       expect(filled.style.background).toBe(css(visual.heatSteps[step]));
       expect(visual.heatSteps).toHaveLength(6);

@@ -400,7 +400,7 @@ describe("EventLogWorkspace Charts view wiring", () => {
   const eventsTile = async () => {
     render(<EventLogWorkspace />);
     await screen.findByTestId("evtx-charts-view", {}, { timeout: 10_000 });
-    return document.querySelector<HTMLElement>('[data-kpi="events"]')!;
+    return requireElement(document.querySelector<HTMLElement>('[data-kpi="events"]'), "the Events KPI");
   };
 
   const logLine = (filePath: string) => ({ filePath }) as unknown as LogEntry;

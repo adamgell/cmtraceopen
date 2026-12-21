@@ -438,11 +438,11 @@ export function buildEvtxChartData(input: EvtxChartInput): EvtxChartData {
   const channels = ranked.slice(0, CHANNEL_ROW_LIMIT);
   const omitted = ranked.slice(CHANNEL_ROW_LIMIT);
 
-  const heatRows = channels.map((bar) => ({
-    channel: bar.channel,
-    colorIndex: bar.colorIndex,
-    counts: perChannel.get(bar.channel)!.hours,
-  }));
+  const heatRows = channels.map(({ channel, colorIndex }) => {
+    const tally = perChannel.get(channel);
+    if (!tally) throw new Error(`Missing hourly counts for channel ${channel}`);
+    return { channel, colorIndex, counts: tally.hours };
+  });
   const maxCount = heatRows.reduce(
     (max, row) => Math.max(max, ...row.counts),
     0,
