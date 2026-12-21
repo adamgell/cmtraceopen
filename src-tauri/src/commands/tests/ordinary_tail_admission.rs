@@ -34,6 +34,22 @@ fn start_controlled(state: &AppState, path: &Path, epoch: u64, seed: &str) -> Ar
 }
 
 #[test]
+fn ordinary_reads_release_native_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(vec![]);
+    for index in 0..32 {
+        let path = dir.path().join(format!("ordinary-{index}.log"));
+        let text = if index == 0 { "" } else { "first row\n" };
+        std::fs::write(&path, text).unwrap();
+        let parsed = open_log_file_impl(path.to_str().unwrap(), &state).unwrap();
+        if !text.is_empty() {
+            assert!(parsed.ordinary_tail_seed.is_some());
+        }
+    }
+    assert_eq!(state.open_files.lock().unwrap().len(), 0);
+}
+
+#[test]
 fn ordinary_ime_tail_keeps_the_opening_physical_line_until_its_lf() {
     use std::io::Write;
 
