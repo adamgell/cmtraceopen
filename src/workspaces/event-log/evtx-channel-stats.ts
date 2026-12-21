@@ -572,12 +572,14 @@ export function buildChannelPaneModel(input: ChannelPaneInput): ChannelPaneModel
     else candidates.push({ source, stem });
   }
   candidates.sort((a, b) => (a.source < b.source ? -1 : a.source > b.source ? 1 : 0));
-  const takenNames = new Set([...listed.keys()].map((name) => name.toLowerCase()));
+  const takenNames = new Set(input.channels.map((channel) => channel.name.toLowerCase()));
   const unopened: EvtxChannelInfo[] = [];
   for (const { source, stem } of candidates) {
-    // The file's own name when that is free; otherwise its path, which is unique, so two files
-    // called Security.evtx (or one called System.evtx beside the System channel) stay two rows.
-    const name = takenNames.has(stem.toLowerCase()) ? source : stem;
+    // A relative path can itself be a listed name or the stem of another rotation.
+    let name = takenNames.has(stem.toLowerCase()) ? source : stem;
+    for (let suffix = 2; takenNames.has(name.toLowerCase()); suffix++) {
+      name = `${source} (${suffix})`;
+    }
     takenNames.add(name.toLowerCase());
     unopened.push({ name, eventCount: 0, sourceType: { file: { path: source } } });
   }

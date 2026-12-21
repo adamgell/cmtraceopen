@@ -765,6 +765,41 @@ describe("files mode: a gap belongs to the file a channel was read from", () => 
     }
   });
 
+  it.each([false, true])("preserves colliding rotation rows with a listed channel: %s", (listed) => {
+    const absolute = gap("D:\\a\\Security.evtx.1", "file", "corrupt");
+    const relative = gap("Security.evtx.1", "accessDenied", "denied");
+    for (const coverageDetails of [[absolute, relative], [relative, absolute]]) {
+      const model = buildChannelPaneModel(
+        filesInput({
+          channels: listed ? [file(relative.source, "C:\\exports\\one.evtx")] : [],
+          records: listed ? [record(relative.source, NOW - HOUR)] : [],
+          coverageDetails,
+        }),
+      );
+      const count = listed ? 3 : 2;
+      expect(model.channels).toHaveLength(count);
+      expect(model.rows.size).toBe(count);
+      expect(model.readCount).toBe(listed ? 1 : 0);
+      if (listed) {
+        expect(model.rows.get(relative.source)).toMatchObject({
+          state: "read", selectable: true, reasons: [], stats: { total: 1 },
+        });
+      }
+      for (const detail of coverageDetails) {
+        const channel = model.channels.find(({ sourceType }) =>
+          typeof sourceType === "object" && "file" in sourceType && sourceType.file.path === detail.source,
+        );
+        if (!channel) throw new Error(`Missing channel for ${detail.source}`);
+        expect(model.rows.get(channel.name)).toMatchObject({
+          state: detail === absolute ? "notRead" : "needsElevation",
+          selectable: false,
+          reasons: [detail.reason],
+          stats: { total: 0 },
+        });
+      }
+    }
+  });
+
   it("attributes a gap to a file that is not named after its channel", () => {
     const exported = "C:\\exports\\PC01-System-2026.evtx";
     const model = buildChannelPaneModel(
