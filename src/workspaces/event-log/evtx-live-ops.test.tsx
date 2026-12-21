@@ -16,6 +16,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 const { useEvtxStore } = await import("./evtx-store");
 const { ChannelPicker } = await import("./ChannelPicker");
+const { EvtxToolbarAction } = await import("./EvtxToolbarAction");
 const { EvtxCoverageBanner } = await import("./EvtxCoverageBanner");
 const { AboutDialog } = await import("../../components/dialogs/AboutDialog");
 const { useUiStore } = await import("../../stores/ui-store");
@@ -1670,7 +1671,6 @@ describe("event-log live operations", () => {
   });
 
   it("distinguishes a failed tail start from idle while keeping retry available", async () => {
-    const { EvtxToolbarAction } = await import("./EvtxToolbarAction");
     useEvtxStore.setState({ remoteMachine: "lab-host" });
     const view = render(<><EvtxToolbarAction /><ChannelPicker /></>);
     const label = () => view.getByTestId("evtx-source-pill-label").textContent;

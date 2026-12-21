@@ -462,7 +462,13 @@ describe("StatusBar Event Logs content", () => {
         loadedChannels: new Set(["Application"]),
         records,
         coverageGaps: ["Security: access denied"],
-        tailCoverageGaps: ["System: live tail batch 3 was not received"],
+        tailCoverageGaps: [{
+          source: "System",
+          kind: "tailReceiptMissing",
+          reason: "live tail batch 3 was not received",
+          tailWatchGeneration: 1,
+          tailSequence: 3,
+        }],
       });
       publishRows(records);
       render(<StatusBar />);
