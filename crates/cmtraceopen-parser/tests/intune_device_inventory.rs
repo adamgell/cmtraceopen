@@ -312,6 +312,8 @@ fn rotation_dispatch_rejects_unrelated_phrases_and_stale_exception_context() {
         "Device Inventory log rollover succeeded.\nSystem.IO.IOException: config missing",
         "Device Inventory API key rotation failed.\nSystem.InvalidOperationException: key unavailable",
         "Log rotation succeeded but loading configuration failed.\nSystem.IO.IOException: config missing",
+        "Successfully completed Device Inventory log rotation.\nSystem.IO.IOException: config missing",
+        "Rotated all logs successfully, 0 failed to rotate.",
         "Failed to roll back transaction.",
         "Failed to roll out update.",
         "Log rotation succeeded. Failed to load config.\n---> System.IO.IOException: File in use",

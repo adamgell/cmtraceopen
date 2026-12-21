@@ -432,7 +432,7 @@ fn rotation_header_states_failure(message: &str) -> bool {
     let failure = FAILURE.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)(?:(?:^|\binventory\s+)rotation|\blogs?\s+(?:rotation|rollover))\s+failed\b",
-            r"|\bfailed to (?:rotate|roll)\b(?:\s*(?:$|[.,:;!?])",
+            r"|(?:^|[.:;!?]\s+)failed to (?:rotate|roll)\b(?:\s*(?:$|[.,:;!?])",
             r#"|\s+(?:"[^"]+\.log_?"|\S+\.log_?\b)"#,
             r"|\s+(?:(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?|rotation|before archive)\b)",
         ))
@@ -489,9 +489,10 @@ fn has_rotation_failure_signature(content: &str) -> bool {
     static CONTEXT: OnceLock<Regex> = OnceLock::new();
     let context = CONTEXT.get_or_init(|| {
         Regex::new(concat!(
-            r"(?i)\b(?:inventory\s+rotation|logs?\s+(?:rotation|rollover)",
-            r"|(?:rotat(?:e|ing)|roll(?:ing)?)\s+(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?(?:\s+over)?)[.!?:;]?$",
-            r"|\bcould\s+not\s+roll\s+(?:the\s+)?(?:device\s+)?inventory\s+logs?\s+over[,:]",
+            r"(?i)^(?:(?:starting\s+(?:scheduled\s+)?)?(?:device\s+)?inventory\s+rotation",
+            r"|(?:(?:device\s+)?inventory\s+)?logs?\s+(?:rotation|rollover)",
+            r"|(?:could\s+not\s+)?(?:rotat(?:e|ing)|roll(?:ing)?)\s+(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?(?:\s+over)?)[.!?:;]?$",
+            r"|^could\s+not\s+roll\s+(?:the\s+)?(?:device\s+)?inventory\s+logs?\s+over[,:]",
         ))
         .expect("Device Inventory rotation context regex must compile")
     });
@@ -513,7 +514,7 @@ fn has_rotation_failure_signature(content: &str) -> bool {
                 .map(|(index, mark)| &message[index + mark.len()..])
                 .find(|suffix| suffix.starts_with([' ', '\t']))
                 .unwrap_or(message);
-            relevant_header = (states_failure || context.is_match(last_clause))
+            relevant_header = (states_failure || context.is_match(last_clause.trim_start()))
                 && crate::timestamp::parse_rfc3339_zoned(&captures["timestamp"]).is_ok();
             if relevant_header && states_failure {
                 return true;
