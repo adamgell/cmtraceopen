@@ -1420,6 +1420,55 @@ fn simultaneous_install_conflict_requires_a_later_decisive_reading() {
 }
 
 #[test]
+fn simultaneous_install_success_keeps_the_pending_restart_signal() {
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle
+        .events
+        .retain(|event| matches!(event.event_id, 19 | 21));
+    let [install, restart] = bundle.events.as_mut_slice() else {
+        panic!("the fixture supplies one install and one restart");
+    };
+    assert_eq!((install.event_id, restart.event_id), (19, 21));
+    restart.context.source_timestamp = install.context.source_timestamp.clone();
+
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&bundle);
+        let tx = &snapshot.update_chain.transactions[0];
+        assert_eq!(tx.evidence.len(), 2);
+        assert!(tx.readings_are_placed);
+        assert_eq!(snapshot.update_chain.reboot_pending, Some(true));
+        assert!(reboot_confidence(&snapshot).is_some());
+        bundle.events.reverse();
+    }
+}
+
+#[test]
+fn simultaneous_install_conflict_cannot_establish_a_service_mismatch() {
+    let scenario = "local-success-stale-service-report";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 19);
+    assert_eq!(bundle.events.len(), 1);
+    let mut failure = bundle.events[0].clone();
+    failure.event_id = 20;
+    failure.message = None;
+    failure.context.evidence_ref.evidence_id = "wu-failed".into();
+    bundle.events.push(failure);
+
+    let snapshot = analyze_update_bundle(&bundle);
+    let tx = &snapshot.update_chain.transactions[0];
+    assert_eq!(tx.state, UpdateTransactionState::InsufficientEvidence);
+    assert!(tx.service_state.is_some());
+    assert_eq!(tx.service_evidence.len(), 1);
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|finding| finding.finding_id.contains("reporting-mismatch")));
+}
+
+#[test]
 fn an_install_failure_without_usable_time_does_not_decide_the_update() {
     let scenario = "install-failure-with-servicing-corroboration";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
