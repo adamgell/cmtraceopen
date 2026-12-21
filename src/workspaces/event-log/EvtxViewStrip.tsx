@@ -71,6 +71,7 @@ const NEW_VIEW_ID = "__new-view__";
 const useStyles = makeStyles({
   card: {
     display: "inline-flex",
+    flexShrink: 0,
     alignItems: "center",
     columnGap: "6px",
     boxSizing: "border-box",
@@ -412,7 +413,19 @@ export function EvtxViewStrip() {
         role="toolbar"
         aria-label="Views"
         onKeyDown={onToolbarKeyDown}
-        style={{ display: "flex", flexWrap: "wrap", alignItems: "center", columnGap: "6px", rowGap: "4px" }}
+        style={{
+          display: "flex",
+          flex: "1 1 160px",
+          minWidth: "0px",
+          flexWrap: "nowrap",
+          overflowX: "auto",
+          alignItems: "center",
+          columnGap: "6px",
+          // Keep focus outlines inside the scrollport without adding to the strip height.
+          padding: "2px",
+          margin: "-2px",
+          scrollPaddingInline: "2px",
+        }}
       >
         {views.map((view) => {
           const active = activeIds.has(view.id);

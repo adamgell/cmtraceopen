@@ -175,7 +175,9 @@ describe("the built-in Enrollment triage view", () => {
   const IDS = [5, 72, 75, 76, 404, 813, 1014, 1098, 7036];
   const sources: Array<[string, string]> = [
     [DMEDP, DMEDP_PROVIDER],
+    [DMEDP, DNS_PROVIDER],
     [AAD, "Microsoft-Windows-AAD"],
+    [AAD, DNS_PROVIDER],
     ["System", DNS_PROVIDER],
     ["System", "Service Control Manager"],
     ["Application", "MsiInstaller"],
@@ -215,20 +217,18 @@ describe("the built-in Enrollment triage view", () => {
     expect(shownBy(ENROLLMENT_TRIAGE_QUERY, [r]).has(r)).toBe(shown);
   });
 
-  /**
-   * The one place the 4-clause query and the union differ, pinned so a change to it is deliberate.
-   * The query reads each clause as "not this source, or its rule", which equals the union only for a
-   * record that belongs to one source. A record in the DeviceManagement or AAD channel whose
-   * provider is DNS-Client belongs to two, and does not occur: DNS-Client does not log to them.
-   */
-  it("differs from the union only for a record in two sources at once (known, documented)", () => {
+  it("keeps DNS-Client rows that match either the channel rule or ID 1014", () => {
     const rows = [
       record({ channel: DMEDP, provider: DNS_PROVIDER, eventId: 75, level: "Information" }),
+      record({ channel: DMEDP, provider: DNS_PROVIDER, eventId: 76, level: "Error" }),
       record({ channel: AAD, provider: DNS_PROVIDER, eventId: 5, level: "Warning" }),
+      record({ channel: DMEDP, provider: DNS_PROVIDER, eventId: 1014, level: "Information" }),
+      record({ channel: AAD, provider: DNS_PROVIDER, eventId: 1014, level: "Information" }),
+      record({ channel: DMEDP, provider: DNS_PROVIDER, eventId: 404, level: "Error" }),
+      record({ channel: AAD, provider: DNS_PROVIDER, eventId: 75, level: "Information" }),
     ];
-    const shown = shownBy(ENROLLMENT_TRIAGE_QUERY, rows);
-    expect(rows.map((r) => union(r))).toEqual([true, true]);
-    expect(rows.map((r) => shown.has(r))).toEqual([false, false]);
+    const shown = shownBy(triage.criteria.onLoad.search, rows);
+    expect(rows.map((r) => shown.has(r))).toEqual([true, true, true, true, true, false, false]);
   });
 
   it("holds the same selections when the DeviceManagement channel has no Microsoft-Windows prefix", () => {
@@ -519,6 +519,17 @@ describe("sanitizeViewBody", () => {
       expect(result.ok && result.views).toHaveLength(1);
       expect(JSON.stringify(result)).not.toMatch(TRANSIENT);
       if (result.ok) expect(buildViewExport(result.views)).not.toMatch(TRANSIENT);
+    });
+
+    it("rejects an entire export if one view cannot be represented", () => {
+      expect(() => buildViewExport([body(), { ...body(), name: "" }])).toThrow();
+    });
+
+    it("drops transient fields nested in criteria and layout on direct export", () => {
+      const view: EvtxViewBody = { ...body(), ...hostile() };
+      const text = buildViewExport([view]);
+      expect(text).not.toMatch(TRANSIENT);
+      expect(JSON.parse(text)).toEqual({ schema: SAVED_VIEW_SCHEMA, views: [body()] });
     });
 
     it("drops them from the persisted list", () => {

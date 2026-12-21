@@ -65,10 +65,6 @@ All notable changes to this project will be documented in this file.
 - Updated the EVTX reader, ZIP archive reader, bundled SQLite library, and dependencies for cookies, JSON, and URLs to address security advisories.
 - GitHub Actions checkouts no longer save credentials. Only steps that need authenticated Git access receive them (#1048).
 
-### Fixed
-
-- **Desktop webview IDs (#963):** Open log tabs, save Event Log filters and views, and start ESP diagnostics on supported webviews that only provide Web Crypto's random byte generator.
-
 ## [1.6.3] - 2026-10-20
 
 ### Removed

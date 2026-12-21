@@ -10,7 +10,6 @@ import {
 } from "../lib/log-accessibility";
 import type { ThemeId } from "../lib/themes/types";
 import { DEFAULT_THEME_ID, getAllThemes } from "../lib/themes";
-import { createUuidV4 } from "../lib/uuid";
 import { useLogStore } from "./log-store";
 import { clearAllTabSnapshots, clearCachedTabSnapshot } from "../lib/tab-snapshot-cache";
 import { useFilterStore } from "./filter-store";
@@ -775,7 +774,7 @@ export const useUiStore = create<UiState>()(
           return;
         }
         const newTab: TabState = {
-          id: createUuidV4(),
+          id: crypto.randomUUID(),
           filePath,
           fileName,
           scrollPosition: 0,

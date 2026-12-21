@@ -16,8 +16,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-import { createUuidV4 } from "../../lib/uuid";
-
 import type { EvtxFilterCriteria } from "./evtx-saved-filters";
 import {
   cleanViewName,
@@ -74,7 +72,7 @@ export function readPersistedViews(persisted: unknown): EvtxStoredView[] {
     typeof persisted === "object" && persisted !== null
       ? (persisted as { views?: unknown }).views
       : undefined;
-  return sanitizeStoredViews(list, createUuidV4).views;
+  return sanitizeStoredViews(list, () => crypto.randomUUID()).views;
 }
 
 export const useEvtxViewStore = create<EvtxViewState>()(
@@ -100,7 +98,7 @@ export const useEvtxViewStore = create<EvtxViewState>()(
           if (!result.ok) return result;
           if (viewNameTaken(result.body.name, views)) return { ok: false, reason: "name-taken" };
           if (views.length >= MAX_CUSTOM_VIEWS) return { ok: false, reason: "library-full" };
-          const view: EvtxStoredView = { id: createUuidV4(), ...result.body };
+          const view: EvtxStoredView = { id: crypto.randomUUID(), ...result.body };
           set({ views: [...views, view] });
           return { ok: true, view };
         },
@@ -140,7 +138,7 @@ export const useEvtxViewStore = create<EvtxViewState>()(
           const wanted = `${source.name} copy`.slice(0, MAX_VIEW_NAME_LENGTH).trimEnd();
           const result = checked({ ...source, name: uniqueViewName(wanted, views) });
           if (!result.ok) return result;
-          const view: EvtxStoredView = { id: createUuidV4(), ...result.body };
+          const view: EvtxStoredView = { id: crypto.randomUUID(), ...result.body };
           set({ views: [...views, view] });
           return { ok: true, view };
         },
@@ -155,7 +153,7 @@ export const useEvtxViewStore = create<EvtxViewState>()(
             const result = checked(body);
             if (result.ok) readable.push(result.body);
           }
-          const merged = mergeViews(get().views, readable, createUuidV4);
+          const merged = mergeViews(get().views, readable, () => crypto.randomUUID());
           set({ views: merged.views });
           return { ...merged, skipped: merged.skipped + imported.length - readable.length };
         },

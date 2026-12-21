@@ -19,6 +19,7 @@ import { useUiStore } from "../../stores/ui-store";
 import { deferred } from "../../test-utils/deferred";
 import { viewImportSummary } from "./EvtxViewDialogs";
 import { EvtxViewStrip, exportFileStem } from "./EvtxViewStrip";
+import { requireElement, requireSelector } from "./evtx-test-dom";
 import { pickRailTextColors } from "./evtx-rail-text";
 import { DEFAULT_QUICK_FILTER } from "./evtx-filter";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
@@ -31,6 +32,7 @@ import {
   listViews,
   MAX_CUSTOM_VIEWS,
   MAX_VIEW_FILE_LENGTH,
+  MAX_VIEW_NAME_LENGTH,
   parseViewExport,
   type EvtxViewBody,
 } from "./evtx-views";
@@ -125,6 +127,27 @@ describe("EvtxViewStrip", () => {
       expect(screen.getByText("Filters")).toBeInTheDocument();
     });
 
+    it("keeps a full library in a scrollable row with keyboard access to both ends", () => {
+      const names = Array.from({ length: MAX_CUSTOM_VIEWS }, (_, i) => String(i).padStart(MAX_VIEW_NAME_LENGTH, "W"));
+      for (const name of names) makeView(name);
+      render(<EvtxViewStrip />);
+      const toolbar = screen.getByRole("toolbar", { name: "Views" });
+      const buttons = within(toolbar).getAllByRole("button");
+      expect(buttons).toHaveLength(MAX_CUSTOM_VIEWS + 2);
+      const first = card("Enrollment triage");
+      const last = card(names[MAX_CUSTOM_VIEWS - 1]);
+      const create = card("New view");
+      first.focus();
+      fireEvent.keyDown(first, { key: "End" });
+      expect(create).toHaveFocus();
+      fireEvent.keyDown(create, { key: "ArrowLeft" });
+      expect(last).toHaveFocus();
+      expect(buttons.filter((b) => b.tabIndex === 0)).toEqual([last]);
+      fireEvent.keyDown(last, { key: "Home" });
+      expect(first).toHaveFocus();
+      expect(toolbar).toHaveStyle({ flexWrap: "nowrap", overflowX: "auto", minWidth: "0px" });
+    });
+
     it("shows the eyebrow in the 7.1 treatment, hidden from assistive technology", () => {
       render(<EvtxViewStrip />);
       const eyebrow = screen.getByText("Views", { selector: "span" });
@@ -136,7 +159,7 @@ describe("EvtxViewStrip", () => {
 
     it("has the strip padding of 5.1 and card text at f - 2 on one line", () => {
       render(<EvtxViewStrip />);
-      const strip = document.querySelector<HTMLElement>("[data-evtx-region='view-strip']")!;
+      const strip = requireSelector<HTMLElement>("[data-evtx-region='view-strip']");
       expect(strip).toHaveStyle({ padding: "6px 12px 0px", columnGap: "6px", fontSize: "11px" });
       const triage = card("Enrollment triage");
       const [name, subtitle] = Array.from(triage.querySelectorAll("span"));
@@ -145,15 +168,18 @@ describe("EvtxViewStrip", () => {
       expect(subtitle.textContent).toBe("Built-in, 3 filters");
       const style = getComputedStyle(triage);
       expect(style.padding).toBe("4px 10px");
-      expect(style.display).toBe("inline-flex");
+      // Flex items compute inline-flex as flex. Verify the rendered layout of both levels.
+      expect(getComputedStyle(requireElement(triage.parentElement, "the view card container")).display).toBe("flex");
+      expect(style.display).toBe("flex");
+      expect(style.alignItems).toBe("center");
       expect(style.whiteSpace).toBe("nowrap");
     });
 
     it("makes every item the same height: the New view icon takes the line height, not its own 16 px (T4)", () => {
       makeView("Mine");
       const { unmount } = render(<EvtxViewStrip />);
-      const strip = document.querySelector<HTMLElement>("[data-evtx-region='view-strip']")!;
-      const icon = () => document.querySelector<SVGElement>("[data-evtx-new-view-icon]")!;
+      const strip = requireSelector<HTMLElement>("[data-evtx-region='view-strip']");
+      const icon = () => requireSelector<SVGElement>("[data-evtx-new-view-icon]");
       // A card is 4 + 4 padding, 2 border and one line; the button is the same with the icon as its line.
       expect(strip.style.lineHeight).toBe("14px");
       expect(icon().style.width).toBe("14px");
@@ -172,7 +198,7 @@ describe("EvtxViewStrip", () => {
       // It follows the font size: the icon is the line, whatever the line is.
       useUiStore.setState({ logListFontSize: 20 });
       render(<EvtxViewStrip />);
-      const bigLine = document.querySelector<HTMLElement>("[data-evtx-region='view-strip']")!.style.lineHeight;
+      const bigLine = requireSelector<HTMLElement>("[data-evtx-region='view-strip']").style.lineHeight;
       expect(bigLine).toBe("23px");
       expect(icon().style.width).toBe(bigLine);
       expect(icon().style.height).toBe(bigLine);
@@ -181,7 +207,7 @@ describe("EvtxViewStrip", () => {
     it("sizes its text from the log list font size", () => {
       useUiStore.setState({ logListFontSize: 20 });
       render(<EvtxViewStrip />);
-      const strip = document.querySelector<HTMLElement>("[data-evtx-region='view-strip']")!;
+      const strip = requireSelector<HTMLElement>("[data-evtx-region='view-strip']");
       expect(strip.style.fontSize).toBe("18px");
       expect(screen.getByText("Views", { selector: "span" }).style.fontSize).toBe("17px");
     });
@@ -191,11 +217,11 @@ describe("EvtxViewStrip", () => {
       expect(document.querySelector("[data-evtx-view-source]")).toBeNull();
       SELECTION_FILES();
       rerender(<EvtxViewStrip />);
-      const source = document.querySelector<HTMLElement>("[data-evtx-view-source]")!;
+      const source = requireSelector<HTMLElement>("[data-evtx-view-source]");
       expect(source.textContent).toBe("Source: CONTOSO-PC01 · files");
       expect(source).toHaveStyle({ marginLeft: "auto" });
       act(() => useEvtxStore.setState({ sourceMode: "live", remoteMachine: "SERVER01" }));
-      expect(document.querySelector("[data-evtx-view-source]")!.textContent).toBe("Source: SERVER01 · live");
+      expect(requireSelector("[data-evtx-view-source]").textContent).toBe("Source: SERVER01 · live");
     });
   });
 
@@ -1257,7 +1283,7 @@ describe("the strip's colors in all seven themes", () => {
       const expected = pickRailTextColors(theme).cardSecondary;
       expect(screen.getByText("Views", { selector: "span" }).style.color).toBe(expected);
       expect(screen.getByText("Built-in, 3 filters").style.color).toBe(expected);
-      expect(document.querySelector<HTMLElement>("[data-evtx-view-source]")!.style.color).toBe(expected);
+      expect(requireSelector<HTMLElement>("[data-evtx-view-source]").style.color).toBe(expected);
       useUiStore.setState({ themeId: "light" });
     });
   });

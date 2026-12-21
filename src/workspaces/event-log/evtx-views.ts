@@ -102,41 +102,22 @@ const AAD_CHANNEL = "Microsoft-Windows-AAD/Operational";
 const SYSTEM_CHANNEL = "System";
 
 /**
- * "Enrollment triage" as one field query (spec 8.15, Q-12). Three separate selections, joined by
- * "or":
+ * Enrollment triage (spec 8.15, Q-12) accepts a match on both predicates of any pair.
+ * The field grammar ANDs clauses and ORs terms within each clause. Distribute the
+ * three pairs into eight clauses by taking one predicate from each pair. This also
+ * keeps rows that match a channel and the DNS-Client provider at the same time.
  *
- *   DeviceManagement Admin and Event ID 75 or 76,
- *   AAD Operational and level Warning, Error or Critical,
- *   provider DNS-Client and Event ID 1014.
- *
- * The before-load criteria cannot say this: `levels` and `eventIds` are one global set each,
- * applied to every selected channel, so "Warning and above in AAD only" has no form there, and the
- * query is the only place a per-channel rule can live. The field grammar is an AND of clauses with
- * OR inside a clause, so the union is written as one clause that names the three sources and one
- * clause per source that says "not this source, or its rule":
- *
- *   in one of the three sources
- *   and (not DeviceManagement Admin, or Event ID 75/76)
- *   and (not AAD Operational, or Warning and above)
- *   and (not provider DNS-Client, or Event ID 1014)
- *
- * That equals the union whenever a record belongs to at most one of the three sources, which every
- * real record does: the one exception would be a record in the DeviceManagement or AAD channel whose
- * provider is DNS-Client, and DNS-Client does not log to those channels. The test pins that row as
- * a known difference rather than leaving it unsaid. (The exact expansion into an AND of OR clauses
- * is 8 clauses and 659 characters.)
- *
- * It is the search text, not the quick filter: a Top IDs click replaces the quick filter, and a
- * quick filter that matches also marks every row. The search is ANDed with such a click instead.
- * Nothing here can be pushed to the service, so a live source reads the three whole channels in the
- * window and filters them locally.
+ * Use search so a Top IDs click can apply its quick filter alongside this view.
  */
-export const ENROLLMENT_TRIAGE_QUERY = [
-  "channel:DeviceManagement-Enterprise-Diagnostics-Provider/Admin OR channel:AAD/Operational OR provider:DNS-Client",
-  "-channel:DeviceManagement-Enterprise-Diagnostics-Provider/Admin OR id:75,76",
-  "-channel:AAD/Operational OR level:warning,error,critical",
-  "-provider:DNS-Client OR id:1014",
-].join(" ");
+const deviceManagement = ["channel:DeviceManagement-Enterprise-Diagnostics-Provider/Admin", "id:75,76"];
+const aad = ["channel:AAD/Operational", "level:warning,error,critical"];
+const dns = ["provider:DNS-Client", "id:1014"];
+
+export const ENROLLMENT_TRIAGE_QUERY = deviceManagement
+  .flatMap((deviceTerm) =>
+    aad.flatMap((aadTerm) => dns.map((dnsTerm) => `${deviceTerm} OR ${aadTerm} OR ${dnsTerm}`)),
+  )
+  .join(" ");
 
 export const ENROLLMENT_TRIAGE_ID = "builtin:enrollment-triage";
 
@@ -364,6 +345,12 @@ export function sanitizeViewBody(input: unknown): EvtxViewBody | null {
   return JSON.stringify(body).length > MAX_VIEW_JSON_LENGTH ? null : body;
 }
 
+function prepareViewAddition(body: EvtxViewBody | null, views: readonly EvtxStoredView[]): EvtxViewBody | null {
+  if (body === null || views.length >= MAX_CUSTOM_VIEWS) return null;
+  const name = uniqueViewName(body.name, views);
+  return name === body.name ? body : sanitizeViewBody({ ...body, name });
+}
+
 /**
  * Reads the persisted list. Entries that cannot be read are skipped; an id that is missing, not a
  * UUID, taken or one of ours is made anew, and a name that is taken is made unique. At most `MAX_CUSTOM_VIEWS`.
@@ -377,15 +364,15 @@ export function sanitizeStoredViews(
   const ids = new Set<string>(EVTX_BUILT_IN_VIEWS.map((view) => view.id));
   let skipped = 0;
   for (const entry of list) {
-    const body = sanitizeViewBody(entry);
-    if (body === null || views.length >= MAX_CUSTOM_VIEWS) {
+    const body = prepareViewAddition(sanitizeViewBody(entry), views);
+    if (body === null) {
       skipped += 1;
       continue;
     }
     const wanted = isRecord(entry) && typeof entry.id === "string" ? entry.id : "";
     const id = VIEW_ID_PATTERN.test(wanted) && !ids.has(wanted) ? wanted : makeId();
     ids.add(id);
-    views.push({ id, ...body, name: uniqueViewName(body.name, views) });
+    views.push({ id, ...body });
   }
   return { views, skipped };
 }
@@ -403,7 +390,11 @@ export interface EvtxViewExport {
 export function buildViewExport(views: readonly EvtxViewBody[]): string {
   const payload: EvtxViewExport = {
     schema: SAVED_VIEW_SCHEMA,
-    views: views.map(({ name, criteria, layout }) => ({ name, criteria, layout })),
+    views: views.map((view) => {
+      const body = sanitizeViewBody(view);
+      if (body === null) throw new Error("The view cannot be saved in the current file format.");
+      return body;
+    }),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -478,10 +469,13 @@ export function mergeViews(
     if (at >= 0) {
       views[at] = { ...body, id: views[at].id };
       replaced += 1;
-    } else if (views.length >= MAX_CUSTOM_VIEWS) {
-      skipped += 1;
     } else {
-      views.push({ ...body, id: makeId(), name: uniqueViewName(body.name, views) });
+      const addition = prepareViewAddition(body, views);
+      if (addition === null) {
+        skipped += 1;
+        continue;
+      }
+      views.push({ ...addition, id: makeId() });
       added += 1;
     }
   }

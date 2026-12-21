@@ -5,7 +5,7 @@ import {
   graphCancelEspDiagnostics,
   graphFetchEspDiagnostics,
 } from "../../lib/commands";
-import { createUuidV4 } from "../../lib/uuid";
+import { createUuidRequestId } from "../../lib/uuid-request-id";
 import { useUiStore } from "../../stores/ui-store";
 import {
   createEspGraphOwnershipLease,
@@ -379,6 +379,10 @@ function getEvidenceWindow(
   };
 }
 
+function createRequestId(): string {
+  return createUuidRequestId();
+}
+
 export interface EspGraphCoordinatorDependencies {
   fetchGraph(request: EspGraphRequest): Promise<EspGraphOverlay>;
   cancelGraph(requestId: string): Promise<void>;
@@ -403,7 +407,7 @@ export function createEspGraphCoordinator(
 ): EspGraphCoordinator {
   const fetchGraph = dependencies.fetchGraph ?? graphFetchEspDiagnostics;
   const cancelGraph = dependencies.cancelGraph ?? graphCancelEspDiagnostics;
-  const nextRequestId = dependencies.createRequestId ?? createUuidV4;
+  const nextRequestId = dependencies.createRequestId ?? createRequestId;
   let disposed = false;
   let started = false;
   let operationGeneration = 0;

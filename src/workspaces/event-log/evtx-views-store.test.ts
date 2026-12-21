@@ -13,11 +13,14 @@ import {
   EVTX_BUILT_IN_VIEWS,
   listViews,
   MAX_CUSTOM_VIEWS,
+  MAX_VIEW_JSON_LENGTH,
   MAX_VIEW_NAME_LENGTH,
+  sanitizeStoredViews,
+  sanitizeViewBody,
   type EvtxViewBody,
   type EvtxViewLayout,
 } from "./evtx-views";
-import { EVTX_VIEWS_STORAGE_KEY, useEvtxViewStore } from "./evtx-views-store";
+import { EVTX_VIEWS_STORAGE_KEY, readPersistedViews, useEvtxViewStore } from "./evtx-views-store";
 
 const TRANSIENT = /timeRange|startMs|endMs|recordScope|scopeRecord/i;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -157,15 +160,53 @@ describe("the view library", () => {
       vi.unstubAllGlobals();
     });
 
-    function useGetRandomValuesOnly() {
-      let calls = 0;
-      vi.stubGlobal("crypto", {
-        getRandomValues: (bytes: Uint8Array) => bytes.fill(++calls),
-      });
+    function stubRandomUUID() {
+      const randomUUID = vi.fn()
+        .mockReturnValueOnce("01010101-0101-4101-8101-010101010101")
+        .mockReturnValueOnce("02020202-0202-4202-8202-020202020202")
+        .mockReturnValueOnce("03030303-0303-4303-8303-030303030303");
+      vi.stubGlobal("crypto", { randomUUID });
+      return randomUUID;
     }
 
-    it("regenerates malformed stored IDs with getRandomValues and preserves valid IDs", async () => {
-      useGetRandomValuesOnly();
+    describe("the view size limit after naming", () => {
+      function atLimit(room = 0): EvtxViewBody {
+        const criteria = { ...CRITERIA, onLoad: { ...CRITERIA.onLoad, search: "" } };
+        const view = { name: "Enrollment triage", criteria, layout: null };
+        criteria.onLoad.search = "x".repeat(MAX_VIEW_JSON_LENGTH - room - JSON.stringify(view).length);
+        expect(sanitizeViewBody(view)).toEqual(view);
+        return view;
+      }
+
+      it("skips only the oversized import and keeps the next view across reload", async () => {
+        const randomUUID = stubRandomUUID();
+        const merged = state().importViews([atLimit(), atLimit(" (2)".length)]);
+        expect(merged).toMatchObject({ added: 1, replaced: 0, skipped: 1 });
+        expect(merged.views.map((view) => view.name)).toEqual(["Enrollment triage (2)"]);
+        await useEvtxViewStore.persist.rehydrate();
+        expect(state().views).toEqual(merged.views);
+        expect(randomUUID).toHaveBeenCalledTimes(1);
+      });
+
+      it("counts the oversized stored entry before allocating an ID", () => {
+        const randomUUID = stubRandomUUID();
+        const { views, skipped } = sanitizeStoredViews([atLimit(), atLimit(" (2)".length)], () => crypto.randomUUID());
+        expect(skipped).toBe(1);
+        expect(views.map((view) => view.name)).toEqual(["Enrollment triage (2)"]);
+        expect(readPersistedViews({ views })).toEqual(views);
+        expect(randomUUID).toHaveBeenCalledTimes(1);
+      });
+
+      it("refuses an oversized duplicate before allocating an ID", () => {
+        const randomUUID = stubRandomUUID();
+        expect(state().duplicate(atLimit())).toEqual({ ok: false, reason: "unreadable" });
+        expect(state().views).toEqual([]);
+        expect(randomUUID).not.toHaveBeenCalled();
+      });
+    });
+
+    it("calls randomUUID only for malformed stored IDs and preserves valid IDs", async () => {
+      const randomUUID = stubRandomUUID();
       const uuid = "0b3d3a58-6a34-4c8e-9f0b-2c1d7e5a9b01";
       const view = { name: "Fine", criteria: CRITERIA, layout: null };
       await rehydrateFrom({
@@ -181,13 +222,15 @@ describe("the view library", () => {
         "01010101-0101-4101-8101-010101010101",
         "02020202-0202-4202-8202-020202020202",
       ]);
+      expect(randomUUID).toHaveBeenCalledTimes(2);
       // The next write does not carry the megabyte.
       state().create("Another", CRITERIA, null);
-      expect(localStorage.getItem(EVTX_VIEWS_STORAGE_KEY)!.length).toBeLessThan(20_000);
+      expect(randomUUID).toHaveBeenCalledTimes(3);
+      expect(localStorage.getItem(EVTX_VIEWS_STORAGE_KEY)?.length).toBeLessThan(20_000);
     });
 
-    it("generates distinct UUIDs with getRandomValues for new, copied, and imported views", () => {
-      useGetRandomValuesOnly();
+    it("calls randomUUID once each for new, copied, and imported views", () => {
+      const randomUUID = stubRandomUUID();
       const made = state().create("One", CRITERIA, null);
       const copy = state().duplicate(state().views[0]);
       const merged = state().importViews([{ name: "Two", criteria: CRITERIA, layout: null }]);
@@ -198,6 +241,23 @@ describe("the view library", () => {
         "02020202-0202-4202-8202-020202020202",
         "03030303-0303-4303-8303-030303030303",
       ]);
+      expect(randomUUID).toHaveBeenCalledTimes(3);
+    });
+
+    it("preserves valid IDs but refuses new IDs when randomUUID is unavailable", () => {
+      const getRandomValues = vi.fn((bytes: Uint8Array) => bytes.fill(1));
+      vi.stubGlobal("crypto", { getRandomValues });
+      const view = { name: "Fine", criteria: CRITERIA, layout: null };
+      const id = "0b3d3a58-6a34-4c8e-9f0b-2c1d7e5a9b01";
+      const before = localStorage.getItem(EVTX_VIEWS_STORAGE_KEY);
+      expect(readPersistedViews({ views: [{ ...view, id }] })[0].id).toBe(id);
+      expect(() => readPersistedViews({ views: [{ ...view, id: "a b" }] })).toThrow();
+      expect(() => state().create("One", CRITERIA, null)).toThrow();
+      expect(() => state().duplicate(EVTX_BUILT_IN_VIEWS[0])).toThrow();
+      expect(() => state().importViews([view])).toThrow();
+      expect(getRandomValues).not.toHaveBeenCalled();
+      expect(state().views).toEqual([]);
+      expect(localStorage.getItem(EVTX_VIEWS_STORAGE_KEY)).toBe(before);
     });
 
     it("keeps at most the limit from storage", async () => {
