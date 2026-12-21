@@ -39,7 +39,7 @@ import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens
 import { AddLogSourceControl } from "./AddLogSourceControl";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
-import { scopeLogEntries } from "./unified-timeline";
+import { normalizeLogPath, scopeLogEntries } from "./unified-timeline";
 import type { EvtxChannelInfo, EvtxTimeWindow } from "./types";
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -1371,7 +1371,7 @@ function AlsoCorrelating({
   mutedText,
 }: {
   sources: ReturnType<typeof summarizeLogSources>;
-  /** The log store is in "merged" mode, the only mode that correlates every open log. */
+  /** A merge can include a subset of the open text logs. */
   merged: boolean;
   /** The log store is loading, so `sources` may not have settled. */
   logStoreLoading: boolean;
@@ -1379,6 +1379,17 @@ function AlsoCorrelating({
   primaryText: string;
   mutedText: string;
 }) {
+  const openTabs = useUiStore((s) => s.openTabs);
+  const platform = useUiStore((s) => s.currentPlatform);
+  const scopeNote = useMemo(() => {
+    if (!merged) return "Correlating: active log source only";
+    const represented = new Set(sources.map(({ path }) => normalizeLogPath(path, platform)));
+    const missing = openTabs.some(
+      ({ filePath, fileKind }) =>
+        filePath && fileKind !== "registry" && !represented.has(normalizeLogPath(filePath, platform)),
+    );
+    return missing ? "Correlating: selected logs only" : "Correlating: all open logs";
+  }, [merged, openTabs, platform, sources]);
   const shown = sources.slice(0, MAX_CORRELATING_SOURCES);
   const omitted = sources.length - shown.length;
   return (
@@ -1386,7 +1397,6 @@ function AlsoCorrelating({
       <div style={{ ...eyebrowStyle(metrics.captionFontSize, mutedText), padding: "0 12px 4px" }}>
         Also correlating
       </div>
-      {/* Read from the live mode, so it always says what the session is being given (spec 8.19). */}
       {sources.length > 0 && (
         <div
           style={{
@@ -1395,7 +1405,7 @@ function AlsoCorrelating({
             color: mutedText,
           }}
         >
-          {merged ? "Correlating: all open logs" : "Correlating: active log source only"}
+          {scopeNote}
         </div>
       )}
       {shown.map((source) => (
