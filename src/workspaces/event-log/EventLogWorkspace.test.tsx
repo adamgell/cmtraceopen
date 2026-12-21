@@ -996,7 +996,7 @@ describe("EventLogWorkspace fixtures", () => {
     });
 
     expect(screen.getByText("Loading event logs...")).toBeVisible();
-    const alert = screen.getByRole("alert");
+    const alert = screen.getByText(message, { selector: '[role="alert"]' });
     expect(alert).toHaveTextContent(message);
     expect(alert).toBeVisible();
     const stop = screen.getByRole("button", { name: "Stop load" });
@@ -1025,7 +1025,7 @@ describe("EventLogWorkspace fixtures", () => {
 
     expect(useEvtxStore.getState().isLoading).toBe(false);
     expect(screen.queryByRole("button", { name: "Stop load" })).not.toBeInTheDocument();
-    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByText(message, { selector: '[role="alert"]' })).toBeVisible();
   });
 
   it("offers CSV, TSV, JSON, and Event XML export of visible events", () => {

@@ -69,28 +69,6 @@ export function describeRestoreTarget(target: RestoreTarget): string {
   }
 }
 
-/**
- * The workspaces the backend accepts in a restore ticket: `AppWorkspace` in
- * src-tauri/src/elevation/mod.rs. `WorkspaceId` has one more, "sccm", and a ticket that names it is
- * refused at the backend boundary, so no ticket may. A test reads the Rust enum and fails if this
- * list drifts from it.
- */
-export const BACKEND_ELEVATION_WORKSPACES: readonly WorkspaceId[] = [
-  "log",
-  "intune",
-  "new-intune",
-  "dsregcmd",
-  "macos-diag",
-  "macos-jamf",
-  "deployment",
-  "event-log",
-  "esp-diagnostics",
-  "secureboot",
-  "sysmon",
-  "timeline",
-  "dns-dhcp",
-];
-
 /** A file, or a known source that is one file: what a text-log handler can reopen as a text log. */
 function isTextLogFile(source: LogSource | null): boolean {
   if (source === null) return false;
@@ -106,8 +84,7 @@ function isTextLogFile(source: LogSource | null): boolean {
  * workspace, or it says its handler reopens text-log files (the Intune workspaces load a file
  * through the log store before they analyze it) and this source is a file. Every other workspace,
  * and an Intune folder, names the Log workspace, whose restore is the text-log load the user asked
- * for. That includes the workspaces with no handler at all: a workspace the backend does not accept
- * (SCCM) can never be named.
+ * for. This includes SCCM, which does not reopen text-log files.
  */
 export function textLogRestoreWorkspace(
   active: WorkspaceId,

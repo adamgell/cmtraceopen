@@ -24,6 +24,7 @@ vi.mock("../../lib/commands", async (importOriginal) => {
     openLogSourceFile: vi.fn(),
     parseFilesBatch: vi.fn(),
     parseRegistryFile: vi.fn(),
+    allocateTailWatchEpoch: vi.fn(),
     startTail: vi.fn().mockResolvedValue(undefined),
     stopTail: vi.fn().mockResolvedValue(undefined),
     pauseTail: vi.fn().mockResolvedValue(undefined),
@@ -61,6 +62,7 @@ import { addLogSource } from "../../workspaces/event-log/add-log-source";
 function entry(filePath: string, line: number): LogEntry {
   return {
     id: line,
+    sourceRecordId: line,
     lineNumber: line,
     message: `line ${line}`,
     component: null,
@@ -114,9 +116,12 @@ describe("adding a text log from the Event Logs channel pane", () => {
     clearAllTabSnapshots();
     useUiStore.setState(useUiStore.getInitialState(), true);
     useUiStore.setState({ currentPlatform: "macos" });
-    commands.overrides.openLogSourceFile.mockImplementation(async (source: { path: string }) =>
-      parsed(source.path),
-    );
+    let epoch = 40;
+    commands.overrides.allocateTailWatchEpoch.mockImplementation(async () => ++epoch);
+    commands.overrides.openLogSourceFile.mockImplementation(async (source: { path: string }) => ({
+      ...parsed(source.path),
+      ordinaryTailSeed: `seed:${source.path}`,
+    }));
     commands.overrides.parseFilesBatch.mockImplementation(async (paths: string[]) =>
       paths.map(parsed),
     );
@@ -168,9 +173,11 @@ describe("adding a text log from the Event Logs channel pane", () => {
       await addLogSource("file");
     });
     await waitFor(() =>
-      expect(commands.overrides.startTail).toHaveBeenCalledWith(LOG_A, "Ccm", 0, 3, 3),
+      expect(commands.overrides.startTail).toHaveBeenCalledWith(LOG_A, {
+        ordinaryWatchEpoch: 41,
+        ordinaryTailSeed: `seed:${LOG_A}`,
+      }),
     );
-    commands.overrides.stopTail.mockClear();
     commands.overrides.openLogSourceFile.mockRejectedValueOnce(new Error("The file is locked."));
 
     await act(async () => {
@@ -178,10 +185,13 @@ describe("adding a text log from the Event Logs channel pane", () => {
     });
     const onTail = vi.mocked(listen).mock.calls.find(([name]) => name === "tail-new-entries")?.[1];
     expect(onTail).toBeDefined();
-    act(() => onTail?.({
+    expect(useLogStore.getState().ordinaryWatchEpochs.get(LOG_A)).toBe(41);
+    const emit = (ordinaryWatchEpoch: number) => act(() => onTail?.({
       event: "tail-new-entries",
       id: 1,
       payload: {
+        ordinaryWatchEpoch,
+        ordinaryTailSequence: 1,
         entries: [entry(LOG_A, 3)],
         amendments: [],
         filePath: LOG_A,
@@ -190,27 +200,35 @@ describe("adding a text log from the Event Logs channel pane", () => {
         reset: false,
       },
     }));
-
+    emit(40);
+    expect(useLogStore.getState().entries).toEqual([entry(LOG_A, 1), entry(LOG_A, 2)]);
+    emit(41);
     expect(useLogStore.getState().entries).toEqual([1, 2, 3].map((line) => entry(LOG_A, line)));
-    expect(commands.overrides.stopTail).not.toHaveBeenCalledWith(LOG_A);
+    expect(commands.overrides.startTail).toHaveBeenCalledTimes(1);
+    expect(commands.overrides.stopTail).not.toHaveBeenCalled();
   });
 
   it("hands a successful replacement to the file watcher once", async () => {
     useUiStore.getState().setActiveWorkspace("event-log");
-    render(<AppShell />);
+    const { unmount } = render(<AppShell />);
     dialog.open.mockResolvedValueOnce([LOG_A]).mockResolvedValueOnce([LOG_B]);
     await act(async () => {
       await addLogSource("file");
     });
+    await waitFor(() => expect(commands.overrides.startTail).toHaveBeenCalledTimes(1));
     await act(async () => {
       await addLogSource("file");
     });
 
-    expect(commands.overrides.stopTail.mock.calls).toEqual([[LOG_A]]);
-    expect(commands.overrides.startTail.mock.calls).toEqual([
-      [LOG_A, "Ccm", 0, 3, 3],
-      [LOG_B, "Ccm", 0, 3, 3],
-    ]);
+    await waitFor(() => expect(commands.overrides.startTail.mock.calls).toEqual([
+      [LOG_A, { ordinaryWatchEpoch: 41, ordinaryTailSeed: `seed:${LOG_A}` }],
+      [LOG_B, { ordinaryWatchEpoch: 42, ordinaryTailSeed: `seed:${LOG_B}` }],
+    ]));
+    expect(commands.overrides.stopTail.mock.calls).toEqual([[LOG_A, 41]]);
+    expect([...useLogStore.getState().ordinaryWatchEpochs]).toEqual([[LOG_B, 42]]);
+    unmount();
+    expect(commands.overrides.stopTail.mock.calls).toEqual([[LOG_A, 41], [LOG_B, 42]]);
+    expect(useLogStore.getState().ordinaryWatchEpochs.size).toBe(0);
   });
 
   it("shows a stopped Firewall tail and reparses the log when its tab is reopened", async () => {
@@ -219,10 +237,13 @@ describe("adding a text log from the Event Logs channel pane", () => {
       .mockResolvedValueOnce({ ...parsed(LOG_A), firewallSessionId: "current-firewall" })
       .mockResolvedValueOnce({ ...parsed(LOG_A), entries: [], firewallSessionId: "discarded" });
     dialog.open.mockResolvedValueOnce([LOG_A]).mockResolvedValueOnce([LOG_A]).mockResolvedValueOnce([LOG_B]);
-    render(<AppShell />);
+    const { unmount } = render(<AppShell />);
     await act(async () => {
       await addLogSource("file");
     });
+    await waitFor(() => expect(commands.overrides.startTail).toHaveBeenCalledWith(LOG_A, {
+      firewallControl: { sourceSessionId: "current-firewall", watchEpoch: 41 },
+    }));
     await act(async () => {
       expect(await addLogSource("file")).toMatchObject({
         status: "notAdded",
@@ -235,6 +256,10 @@ describe("adding a text log from the Event Logs channel pane", () => {
     await act(async () => {
       await addLogSource("file");
     });
+    await waitFor(() => expect(commands.overrides.startTail).toHaveBeenLastCalledWith(LOG_B, {
+      ordinaryWatchEpoch: 42,
+      ordinaryTailSeed: `seed:${LOG_B}`,
+    }));
     commands.overrides.openLogFile.mockResolvedValueOnce({
       ...parsed(LOG_A),
       firewallSessionId: "reopened-firewall",
@@ -242,9 +267,13 @@ describe("adding a text log from the Event Logs channel pane", () => {
     act(() => useUiStore.getState().switchTab(0));
 
     await waitFor(() => expect(commands.overrides.openLogFile).toHaveBeenCalledWith(LOG_A));
+    const reopened = { sourceSessionId: "reopened-firewall", watchEpoch: 43 };
     await waitFor(() => expect(commands.overrides.startTail).toHaveBeenLastCalledWith(
-      LOG_A, "Ccm", 0, 3, 3, { sourceSessionId: "reopened-firewall", watchEpoch: 1 },
+      LOG_A, { firewallControl: reopened },
     ));
+    expect(commands.overrides.stopTail).toHaveBeenCalledWith(LOG_B, 42);
+    unmount();
+    expect(commands.overrides.stopTail).toHaveBeenLastCalledWith(LOG_A, reopened);
   });
 
   it("reports a failed open in the Log workspace sidebar", async () => {

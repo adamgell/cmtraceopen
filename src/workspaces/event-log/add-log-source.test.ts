@@ -560,6 +560,100 @@ describe("a folder", () => {
     };
   }
 
+  describe.each(["events.evtx.bundle", "Policy.reg"])("a selection named %s", (name) => {
+    const path = `C:\\logs\\${name}`;
+
+    it("correlates the text log inside the selected directory", async () => {
+      const child = `${path}\\one.log`;
+      const source = { kind: "folder", path };
+      commands.listLogSourceFolder.mockResolvedValueOnce({ ...listing([child]), source });
+      dialog.open.mockResolvedValueOnce(path);
+
+      expect(await addLogSource("folder")).toEqual({ status: "added", notice: null });
+      expect(commands.listLogSourceFolder).toHaveBeenCalledWith(source);
+      expect(useLogStore.getState()).toMatchObject({
+        activeSource: source, sourceOpenMode: "aggregate-folder",
+      });
+      expect(correlated().map((item) => item.path)).toEqual([child]);
+    });
+
+    it("refuses the same name when selected as a file before any read", async () => {
+      dialog.open.mockResolvedValueOnce([path]);
+
+      expect(await addLogSource("file")).toMatchObject({
+        status: "rejected", message: expect.stringContaining(name),
+      });
+      expect(commands.listLogSourceFolder).not.toHaveBeenCalled();
+      expect(commands.openLogSourceFile).not.toHaveBeenCalled();
+      expect(commands.parseFilesBatch).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each(["folder", "file"] as const)("clears stale registry identity after a %s batch rereads text", async (kind) => {
+    const path = `${folder}\\policy.txt`;
+    const batch = [files[0], path];
+    const { getCachedRegistry, clearCachedRegistry } = await import("../../stores/registry-store");
+    dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce([path])
+      .mockResolvedValueOnce(kind === "folder" ? folder : batch);
+    commands.listLogSourceFolder.mockResolvedValueOnce(listing(batch));
+    await addLogSource("file");
+    commands.openLogSourceFile.mockResolvedValueOnce(registryExport(path));
+    commands.parseRegistryFile.mockResolvedValueOnce({
+      keys: [], filePath: path, fileSize: 1, totalKeys: 0, totalValues: 0, parseErrors: 0,
+    });
+    try {
+      expect((await addLogSource("file")).status).toBe("notAdded");
+      expect(getCachedRegistry(path)).toBeDefined();
+      expect((await addLogSource(kind)).status).toBe("added");
+      expect(getCachedTabSnapshot(path)?.entries).toHaveLength(2);
+      expect(useUiStore.getState().openTabs.find((tab) => tab.filePath === path)?.fileKind).toBe("log");
+      expect(getCachedRegistry(path)).toBeUndefined();
+      await switchToTab(A, null);
+      await switchToTab(path, null);
+      expect(correlated()).toEqual([{ path, label: "policy.txt", entries: 2 }]);
+    } finally {
+      clearCachedRegistry(path);
+    }
+  });
+
+  it("skips EVTX children before stopping watches or parsing a mixed folder", async () => {
+    const skipped = ["Dns.EVTX", "Security.evtx.bak", "System.evtx~"].map(
+      (name) => `${folder}\\${name}`,
+    );
+    const watched = skipped[1];
+    useLogStore.getState().registerFirewallSource({
+      ...parsed(watched), firewallSessionId: "current-firewall",
+    });
+    expect(useLogStore.getState().beginFirewallWatch(watched, 1)).toBeDefined();
+    commands.listLogSourceFolder.mockResolvedValueOnce(listing([files[0], ...skipped]));
+    dialog.open.mockResolvedValueOnce(folder);
+
+    const outcome = await addLogSource("folder");
+
+    expect(commands.stopTail).not.toHaveBeenCalled();
+    expect(useLogStore.getState().firewallSources[watched]?.active).toBe(true);
+    expect(commands.parseFilesBatch.mock.calls.map(([paths]) => paths)).toEqual([[files[0]]]);
+    expect(commands.openLogSourceFile).not.toHaveBeenCalled();
+    expect(correlated().map((item) => item.path)).toEqual([files[0]]);
+    expect(outcome).toEqual({
+      status: "added", notice: "Not read: Dns.EVTX, Security.evtx.bak, System.evtx~.",
+    });
+  });
+
+  it("keeps the previous log and names the skipped EVTX when no text file remains", async () => {
+    dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce(folder);
+    expect((await addLogSource("file")).status).toBe("added");
+    commands.listLogSourceFolder.mockResolvedValueOnce(listing([`${folder}\\Dns.evtx`]));
+
+    const outcome = await addLogSource("folder");
+
+    expect(commands.parseFilesBatch).not.toHaveBeenCalled();
+    expect(commands.openLogSourceFile).toHaveBeenCalledTimes(1);
+    expect(commands.stopTail).not.toHaveBeenCalled();
+    expect(correlated().map((item) => item.path)).toEqual([A]);
+    expect(outcome).toMatchObject({ status: "failed", message: expect.stringContaining("Dns.evtx") });
+  });
+
   it("loads every readable file as one aggregate source", async () => {
     commands.listLogSourceFolder.mockResolvedValue(listing(files));
     dialog.open.mockResolvedValue(folder);
@@ -903,7 +997,7 @@ describe("a failed load", () => {
       firewallSessionId: "initial-firewall",
     });
     expect((await addLogSource("file")).status).toBe("added");
-    const control = useLogStore.getState().beginFirewallWatch(A);
+    const control = useLogStore.getState().beginFirewallWatch(A, 1);
     expect(control).toBeDefined();
 
     const stopStarted = deferred<void>();
@@ -929,12 +1023,49 @@ describe("a failed load", () => {
     expect(getCachedTabSnapshot(A)).toBe(winningSnapshot);
   });
 
+  it.each([false, true])(
+    "reports a stopped Firewall watch when the current tab interrupts a reread (batch: %s)",
+    async (batch) => {
+      const firewall = { ...parsed(A), firewallSessionId: "current-firewall" };
+      commands.openLogSourceFile.mockResolvedValueOnce(firewall);
+      dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce(batch ? [A, B] : [A]);
+      expect((await addLogSource("file")).status).toBe("added");
+      const control = useLogStore.getState().beginFirewallWatch(A, 1);
+      expect(control).toBeDefined();
+      const stopStarted = deferred<void>();
+      const pendingStop = deferred<void>();
+      commands.stopTail.mockImplementationOnce(() => {
+        stopStarted.resolve();
+        return pendingStop.promise;
+      });
+
+      const pending = addLogSource("file");
+      await stopStarted.promise;
+      await switchToTab(A, null);
+      pendingStop.resolve();
+      const outcome = await pending;
+
+      expect(commands.stopTail).toHaveBeenCalledWith(A, control);
+      expect(commands.openLogSourceFile).toHaveBeenCalledTimes(1);
+      expect(commands.parseFilesBatch).not.toHaveBeenCalled();
+      expect(correlated().map((source) => source.path)).toEqual([A]);
+      expect(useLogStore.getState().firewallSources[A]).toMatchObject({
+        sessionId: firewall.firewallSessionId,
+        active: false,
+      });
+      expect(outcome).toMatchObject({
+        status: "notAdded",
+        message: expect.stringContaining("Live updates stopped for a.log. Reopen the log to resume."),
+      });
+    },
+  );
+
   it("discloses when rereading an active Firewall path stops the prior tail", async () => {
     const firewall = { ...parsed(A), firewallSessionId: "current-firewall" };
     commands.openLogSourceFile.mockResolvedValueOnce(firewall);
     dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce([A]);
     await addLogSource("file");
-    const control = useLogStore.getState().beginFirewallWatch(A);
+    const control = useLogStore.getState().beginFirewallWatch(A, 1);
     expect(control).toBeDefined();
     commands.openLogSourceFile.mockResolvedValueOnce({
       ...parsed(A, 0),
@@ -962,7 +1093,7 @@ describe("a failed load", () => {
     });
     dialog.open.mockResolvedValueOnce([A]).mockResolvedValueOnce("C:\\logs");
     await addLogSource("file");
-    const control = useLogStore.getState().beginFirewallWatch(A);
+    const control = useLogStore.getState().beginFirewallWatch(A, 1);
     commands.listLogSourceFolder.mockResolvedValueOnce({
       entries: [{ path: "C:\\logs\\.\\A.log", name: "A.log", isDir: false }],
     });
@@ -1005,6 +1136,36 @@ describe("a failed load", () => {
     expect(await pending).toEqual({ status: "cancelled" });
     expect(commands.openLogFile).toHaveBeenCalledWith(A);
     expect(useLogStore.getState().firewallSources[A]?.sessionId).toBe("reopened-firewall");
+  });
+
+  it("keeps the ordinary watch and comparison when adding another file fails", async () => {
+    const failedPath = "C:\\logs\\c.log";
+    dialog.open.mockResolvedValueOnce([B]).mockResolvedValueOnce([A]).mockResolvedValueOnce([failedPath]);
+    await addLogSource("file");
+    commands.openLogSourceFile.mockResolvedValueOnce({ ...parsed(A), ordinaryTailSeed: A });
+    await addLogSource("file");
+    useLogStore.getState().beginOrdinaryWatches(new Map([[A, 1]]));
+    useLogStore.getState().createDiff(
+      { filePath: A, label: "a.log" },
+      { filePath: B, label: "b.log" },
+    );
+    const previous = useLogStore.getState();
+    expect(previous.diffState).not.toBeNull();
+    expect(previous.ordinaryWatchEpochs.get(A)).toBe(1);
+    commands.stopTail.mockClear();
+    commands.openLogSourceFile.mockRejectedValueOnce(new Error("The file is locked."));
+
+    expect(await addLogSource("file")).toEqual({
+      status: "failed",
+      message: "Could not add c.log: The file is locked.",
+    });
+    const current = useLogStore.getState();
+    expect(current.sourceOpenMode).toBe("diff");
+    expect(current.diffState).toBe(previous.diffState);
+    expect(current.openFilePath).toBe(A);
+    expect(current.ordinaryWatchEpochs.get(A)).toBe(1);
+    expect(current.sourceStatus).toEqual(previous.sourceStatus);
+    expect(commands.stopTail).not.toHaveBeenCalled();
   });
 
   it("names the failed file and keeps the earlier log and its tail", async () => {
@@ -1135,6 +1296,33 @@ describe("an add that leaves none of its files correlated", () => {
     ]));
     expect(correlated().map((source) => source.path)).toEqual([A]);
     expect(commands.stopTail).not.toHaveBeenCalled();
+  });
+
+  it("replaces a background registry tab when the same path becomes a text log", async () => {
+    const path = "C:\\exports\\policy.txt";
+    const { getCachedRegistry, clearCachedRegistry } = await import("../../stores/registry-store");
+    dialog.open.mockResolvedValueOnce([A]).mockResolvedValue([path]);
+    await addLogSource("file");
+    commands.openLogSourceFile.mockResolvedValueOnce(registryExport(path));
+    commands.parseRegistryFile.mockResolvedValueOnce({
+      keys: [], filePath: path, fileSize: 1, totalKeys: 0, totalValues: 0, parseErrors: 0,
+    });
+    try {
+      expect((await addLogSource("file")).status).toBe("notAdded");
+      expect(getCachedRegistry(path)).toBeDefined();
+      expect(correlated().map((source) => source.path)).toEqual([A]);
+
+      expect((await addLogSource("file")).status).toBe("added");
+      const { openTabs, activeTabIndex } = useUiStore.getState();
+      expect(openTabs[activeTabIndex]).toMatchObject({ filePath: path, fileKind: "log" });
+      expect(getCachedRegistry(path)).toBeUndefined();
+      await switchToTab(A, null);
+      await switchToTab(path, null);
+      expect(correlated()).toEqual([{ path, label: "policy.txt", entries: 2 }]);
+      expect(commands.parseRegistryFile).toHaveBeenCalledTimes(1);
+    } finally {
+      clearCachedRegistry(path);
+    }
   });
 
   it("names a registry export in a multi-file add that still correlated something", async () => {

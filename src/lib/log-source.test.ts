@@ -128,6 +128,21 @@ describe("Device Inventory known-source routing", () => {
     expect(commands.openLogSourceFile).not.toHaveBeenCalled();
   });
 
+  it("carries the child errors of a known folder on its result", async () => {
+    const childErrors = [{ path: deviceInventoryFolder.defaultPath, reason: "entry is not readable" }];
+    commands.listLogSourceFolder.mockResolvedValue({
+      sourceKind: "known",
+      source: deviceInventoryFolder,
+      entries: folderEntries,
+      childErrors,
+      bundleMetadata: null,
+    });
+
+    const result = await loadLogSource(deviceInventoryFolder);
+
+    expect(result?.childErrors).toEqual(childErrors);
+  });
+
   it.each(deviceInventoryFiles)(
     "opens direct Device Inventory file source $sourceId",
     async (source) => {
@@ -485,6 +500,99 @@ describe("switchToTab", () => {
     expect(useLogStore.getState().sourceEntries).toEqual([]);
     expect(useLogStore.getState().bundleMetadata).toBeNull();
   });
+  it.each(["uncached", "cached"] as const)(
+    "keeps the displayed source consistent when a failed staged add interrupts an %s folder tab restore",
+    async (mode) => {
+      const metadata = evidenceBundleMetadata();
+      const active: LogSource = { kind: "folder", path: "C:/Evidence" };
+      const activePath = "C:/Evidence/evidence/ime.log";
+      const activeListing = [{ ...folderEntries[0], name: "ime.log", path: activePath }];
+      const activeRows = [makeEntry(1, activePath, "initial line")];
+      commands.listLogSourceFolder.mockResolvedValueOnce({
+        sourceKind: "folder", source: active, entries: activeListing, bundleMetadata: metadata,
+      });
+      commands.openLogFile.mockResolvedValueOnce({
+        ...parseResult, filePath: activePath, entries: activeRows, totalLines: 1,
+      });
+      await loadLogSource(active, { selectedFilePath: activePath });
+      const activeTab = () => {
+        const { openTabs, activeTabIndex } = useUiStore.getState();
+        return openTabs[activeTabIndex];
+      };
+      expect(activeTab()?.filePath).toBe(activePath);
+      const before = useLogStore.getState();
+      expect(before).toMatchObject({
+        activeSource: active, entries: activeRows, sourceEntries: activeListing,
+        bundleMetadata: metadata, sourceStatus: { kind: "loaded" },
+      });
+
+      const cached = mode === "cached";
+      const target = snapshotFor(fileB, "CIAgent line");
+      const context = {
+        sourceKind: "folder" as const, sourcePath: folderSource.path, source: folderSource,
+      };
+      const targetListing: FolderListingResult = {
+        sourceKind: "folder", source: folderSource, bundleMetadata: null,
+        entries: [{ ...folderEntries[0], name: "CIAgent.log", path: fileB }],
+      };
+      const listing = deferred<FolderListingResult>();
+      const read = deferred<ParseResult>();
+      if (cached) {
+        setCachedTabSnapshot(fileB, target);
+        commands.listLogSourceFolder.mockReturnValueOnce(listing.promise);
+      } else {
+        commands.listLogSourceFolder.mockResolvedValueOnce(targetListing);
+        commands.openLogFile.mockReturnValueOnce(read.promise);
+      }
+      // Cached rows display immediately. The uncached request starts with A still selected.
+      useUiStore.getState().openTab(fileB, "CIAgent.log", context, undefined, { activate: cached });
+      const switching = switchToTab(fileB, context);
+      await vi.waitFor(() => {
+        expect(commands.listLogSourceFolder).toHaveBeenCalledWith(folderSource);
+        if (!cached) expect(commands.openLogFile).toHaveBeenCalledWith(fileB);
+      });
+      const displayedPath = cached ? fileB : activePath;
+      const displayed = {
+        activeSource: cached ? folderSource : active,
+        openFilePath: displayedPath,
+        selectedSourceFilePath: displayedPath,
+        sourceOpenMode: "single-file",
+        entries: cached ? target.entries : activeRows,
+        sourceEntries: cached ? [] : activeListing,
+        bundleMetadata: cached ? null : metadata,
+        sourceStatus: cached
+          ? { kind: "loaded", message: expect.stringContaining("CIAgent.log") }
+          : before.sourceStatus,
+      };
+      const checkDisplayed = () => {
+        expect.soft(activeTab()).toMatchObject({
+          filePath: displayedPath, sourceContext: { source: displayed.activeSource },
+        });
+        expect.soft(useLogStore.getState()).toMatchObject(displayed);
+      };
+      checkDisplayed();
+
+      commands.openLogSourceFile.mockRejectedValueOnce(new Error("staged read failed"));
+      await expect(loadLogSource(
+        { kind: "file", path: "C:/b/two.log" },
+        { staged: { beforeRead: async () => {}, accept: () => true } },
+      )).rejects.toThrow("staged read failed");
+      const checkSettled = () => {
+        checkDisplayed();
+        expect.soft(useLogStore.getState()).toMatchObject({
+          isLoading: false, folderLoadProgress: null, folderLoadRequestId: null,
+        });
+      };
+      checkSettled();
+
+      if (cached) listing.resolve(targetListing);
+      else read.resolve({ ...parseResult, filePath: fileB, entries: target.entries, totalLines: 1 });
+      await switching;
+      checkSettled();
+      if (cached) expect(commands.openLogFile).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("swaps the list to the cached file before folder restore finishes", async () => {
     setCachedTabSnapshot(fileA, snapshotFor(fileA, "AppEnforce line"));
     setCachedTabSnapshot(fileB, snapshotFor(fileB, "CIAgent line"));
@@ -726,6 +834,69 @@ describe("switchToTab", () => {
     expect(useLogStore.getState().entries[0]?.message).toBe("CIAgent line");
     expect(useLogStore.getState().activeSource).toEqual(fileSource);
   });
+  it.each(["standalone", "migrated", "known"] as const)(
+    "clears the previous bundle before activation reenters an uncached %s file switch",
+    async (kind) => {
+      const metadata = evidenceBundleMetadata();
+      const bundle: LogSource = { kind: "folder", path: "C:/Evidence" };
+      const activePath = "C:/Evidence/evidence/ime.log";
+      const listing = [{ ...folderEntries[0], name: "ime.log", path: activePath }];
+      commands.listLogSourceFolder.mockResolvedValueOnce({
+        sourceKind: "folder", source: bundle, entries: listing, bundleMetadata: metadata,
+      });
+      commands.openLogFile.mockResolvedValueOnce({
+        ...parseResult, filePath: activePath, entries: [makeEntry(1, activePath, "initial line")], totalLines: 1,
+      });
+      await loadLogSource(bundle, { selectedFilePath: activePath });
+      expect(useLogStore.getState()).toMatchObject({
+        activeSource: bundle, openFilePath: activePath, sourceEntries: listing, bundleMetadata: metadata,
+      });
+
+      const target: LogSource = kind === "known"
+        ? { kind: "known", sourceId: "known-target", defaultPath: fileB, pathKind: "file" }
+        : { kind: "file", path: fileB };
+      const context = kind === "migrated" ? null : {
+        sourceKind: target.kind, sourcePath: fileB, source: target,
+      };
+      const rows = [makeEntry(2, fileB, "CIAgent line")];
+      commands.openLogFile.mockResolvedValueOnce({
+        ...parseResult, filePath: fileB, entries: rows, totalLines: 1,
+      });
+      const activations: ReturnType<typeof useLogStore.getState>[] = [];
+      const reentries: Promise<void>[] = [];
+      const unsubscribe = useUiStore.subscribe(({ openTabs, activeTabIndex }, previous) => {
+        const active = openTabs[activeTabIndex];
+        if (active?.filePath === fileB && previous.activeTabIndex !== activeTabIndex) {
+          activations.push(useLogStore.getState());
+          reentries.push(switchToTab(active.filePath, active.sourceContext));
+        }
+      });
+      try {
+        await switchToTab(fileB, context);
+        await Promise.all(reentries);
+      } finally {
+        unsubscribe();
+      }
+
+      expect(activations).toHaveLength(1);
+      expect(commands.openLogFile).toHaveBeenLastCalledWith(fileB);
+      expect(commands.listLogSourceFolder).toHaveBeenCalledTimes(1);
+      for (const state of [activations[0], useLogStore.getState()]) {
+        expect.soft(state).toMatchObject({
+          activeSource: target,
+          openFilePath: fileB,
+          selectedSourceFilePath: fileB,
+          sourceOpenMode: "single-file",
+          entries: rows,
+          sourceEntries: [],
+          bundleMetadata: null,
+          sourceStatus: { kind: "loaded" },
+        });
+      }
+      expect(useLogStore.getState().isLoading).toBe(false);
+    },
+  );
+
   it("clears folder context after an uncached standalone switch", async () => {
     const fileSourceB: LogSource = { kind: "file", path: fileB };
     useLogStore.setState({
@@ -1062,14 +1233,194 @@ describe("source loading progress ownership", () => {
     expect(useLogStore.getState().openFilePath).toBe(targetPath);
   });
 
-  it("clears progress when a progressive source load fails", async () => {
+  describe.each(["folder", "multi-file"] as const)("ordinary %s batch", (mode) => {
+    const paths = [sourceEntries[0].path, "C:/Windows/CCM/Logs/CIAgent.log"];
+
+    function openBatch() {
+      if (mode === "multi-file") return loadFilesAsLogSource(paths);
+      commands.listLogSourceFolder.mockResolvedValueOnce({
+        sourceKind: "folder",
+        source: folderSource,
+        entries: [sourceEntries[0], { ...sourceEntries[0], name: "CIAgent.log", path: paths[1] }],
+      });
+      return loadLogSource(folderSource);
+    }
+
+    it.each(["ordinary", "Firewall"] as const)(
+      "keeps the displayed %s watch when a failed staged add supersedes the batch",
+      async (watch) => {
+        const currentPath = "C:/a/one.log";
+        const current = watch === "Firewall"
+          ? firewallSnapshot(currentPath)
+          : { ...parseResult, filePath: currentPath, ordinaryTailSeed: "accepted-current" };
+        commands.openLogSourceFile.mockResolvedValueOnce(current);
+        await loadLogSource({ kind: "file", path: currentPath });
+        const state = useLogStore.getState();
+        if (watch === "Firewall") {
+          expect(state.beginFirewallWatch(currentPath, 1)).toBeDefined();
+        } else {
+          state.beginOrdinaryWatches(new Map([[currentPath, 1]]));
+        }
+        const expectCurrentWatch = () => {
+          const active = useLogStore.getState();
+          expect.soft(active.openFilePath).toBe(currentPath);
+          if (watch === "Firewall") {
+            expect.soft(active.firewallSources[currentPath]).toMatchObject({
+              sessionId: current.firewallSessionId,
+              watchEpoch: 1,
+              active: true,
+            });
+          } else {
+            expect.soft(active.ordinaryWatchEpochs.get(currentPath)).toBe(1);
+          }
+        };
+        expectCurrentWatch();
+        commands.stopTail.mockClear();
+
+        const pendingBatch = deferred<ParseResult[]>();
+        commands.parseFilesBatch.mockReturnValueOnce(pendingBatch.promise);
+        const opening = openBatch();
+        await vi.waitFor(() => expect(commands.parseFilesBatch).toHaveBeenCalled());
+        expectCurrentWatch();
+
+        commands.openLogSourceFile.mockRejectedValueOnce(new Error("staged read failed"));
+        await expect(loadLogSource(
+          { kind: "file", path: "C:/b/two.log" },
+          { staged: { beforeRead: async () => {}, accept: () => true } },
+        )).rejects.toThrow("staged read failed");
+        pendingBatch.resolve([{ ...parseResult, filePath: paths[0] }]);
+        await expect(opening).resolves.toBeNull();
+
+        expectCurrentWatch();
+        expect(commands.stopTail).not.toHaveBeenCalled();
+      },
+    );
+
+    it("reports stopped live updates when a failed staged add interrupts a Firewall reread", async () => {
+      const currentPath = paths[0];
+      const current = firewallSnapshot(currentPath);
+      commands.openLogSourceFile.mockResolvedValueOnce(current);
+      await loadLogSource({ kind: "file", path: currentPath });
+      const control = useLogStore.getState().beginFirewallWatch(currentPath, 1);
+      expect(control).toBeDefined();
+      const priorEntries = useLogStore.getState().entries;
+      commands.stopTail.mockClear();
+
+      const pendingBatch = deferred<ParseResult[]>();
+      commands.parseFilesBatch.mockReturnValueOnce(pendingBatch.promise);
+      const opening = openBatch();
+      await vi.waitFor(() => expect(commands.parseFilesBatch).toHaveBeenCalled());
+      expect(commands.stopTail.mock.calls).toEqual([[currentPath, control]]);
+      expect(commands.stopTail.mock.invocationCallOrder[0])
+        .toBeLessThan(commands.parseFilesBatch.mock.invocationCallOrder[0]);
+
+      commands.openLogSourceFile.mockRejectedValueOnce(new Error("staged read failed"));
+      await expect(loadLogSource(
+        { kind: "file", path: "C:/b/two.log" },
+        { staged: { beforeRead: async () => {}, accept: () => true } },
+      )).rejects.toThrow("staged read failed");
+      pendingBatch.resolve([{ ...current, firewallSessionId: "discarded-reread" }]);
+      await expect(opening).resolves.toBeNull();
+
+      const retained = useLogStore.getState();
+      expect(retained.openFilePath).toBe(currentPath);
+      expect(retained.entries).toBe(priorEntries);
+      expect(retained.firewallSources[currentPath]).toMatchObject({
+        sessionId: current.firewallSessionId, watchEpoch: 1, active: false,
+      });
+      const notice = [retained.sourceStatus.message, retained.sourceStatus.detail].join(" ");
+      expect(notice).toContain(sourceEntries[0].name);
+      expect(notice).toMatch(/live updates stopped/i);
+    });
+
+    it("reports an error when none of the requested files could be read", async () => {
+      commands.parseFilesBatch.mockResolvedValueOnce([]);
+      await openBatch();
+
+      expect(commands.parseFilesBatch).toHaveBeenCalledWith(paths, expect.any(Number), 0);
+      expect(useLogStore.getState()).toMatchObject({
+        isLoading: false,
+        folderLoadProgress: null,
+        sourceStatus: { kind: "error", message: expect.stringMatching(/\S/) },
+      });
+    });
+
+    it("retains a successfully parsed empty file when its sibling cannot be read", async () => {
+      commands.parseFilesBatch.mockResolvedValueOnce([{ ...parseResult, filePath: paths[0] }]);
+      await openBatch();
+
+      expect(useLogStore.getState()).toMatchObject({
+        isLoading: false,
+        folderLoadProgress: null,
+        aggregateFiles: [{ filePath: paths[0] }],
+        sourceStatus: { kind: "loaded" },
+      });
+    });
+  });
+
+  it("shows the multi-file batch error after parsing rejects", async () => {
+    commands.parseFilesBatch.mockRejectedValueOnce(new Error("batch failed"));
+    await expect(loadFilesAsLogSource([
+      sourceEntries[0].path,
+      "C:/Windows/CCM/Logs/CIAgent.log",
+    ])).rejects.toThrow("batch failed");
+
+    expect(useLogStore.getState()).toMatchObject({
+      isLoading: false,
+      folderLoadProgress: null,
+      sourceStatus: { kind: "error", detail: "batch failed" },
+    });
+  });
+
+  it("shows the attempted source's error when a regular progressive open fails", async () => {
+    useLogStore.getState().setActiveSource({ kind: "file", path: sourceEntries[0].path });
     commands.parseFilesBatch.mockRejectedValueOnce(new Error("batch failed"));
 
     await expect(loadLogSource(folderSource)).rejects.toThrow("batch failed");
 
-    expect(useLogStore.getState().folderLoadProgress).toBeNull();
-    expect(useLogStore.getState().sourceStatus.kind).toBe("error");
+    expect(useLogStore.getState()).toMatchObject({
+      activeSource: folderSource,
+      sourceEntries: [],
+      folderLoadProgress: null,
+      sourceStatus: { kind: "error", detail: "batch failed" },
+    });
   });
+  it("commits selected-file recovery before a pending watch stop can be superseded", async () => {
+    const currentPath = "C:/a/one.log";
+    commands.openLogSourceFile.mockResolvedValueOnce({
+      ...parseResult, filePath: currentPath, ordinaryTailSeed: "accepted-current",
+    });
+    await loadLogSource({ kind: "file", path: currentPath });
+    useLogStore.getState().beginOrdinaryWatches(new Map([[currentPath, 1]]));
+
+    const pendingStop = deferred<void>();
+    commands.stopTail.mockReturnValueOnce(pendingStop.promise);
+    commands.openLogFile.mockRejectedValueOnce(new Error("selected file failed"));
+    const recovery = loadLogSource(folderSource, { selectedFilePath: sourceEntries[0].path });
+    const expectRecovered = () => {
+      const state = useLogStore.getState();
+      expect.soft(state.activeSource).toEqual(folderSource);
+      expect.soft(state.sourceEntries).toEqual(sourceEntries);
+      expect.soft(state.sourceStatus.kind).toBe("awaiting-file-selection");
+      expect.soft(state.openFilePath).not.toBe(currentPath);
+      expect.soft(state.ordinaryWatchEpochs.has(currentPath)).toBe(false);
+    };
+    try {
+      await vi.waitFor(() => expect(commands.stopTail).toHaveBeenCalledWith(currentPath, 1));
+      expectRecovered();
+      commands.openLogSourceFile.mockRejectedValueOnce(new Error("staged read failed"));
+      await expect(loadLogSource(
+        { kind: "file", path: "C:/b/two.log" },
+        { staged: { beforeRead: async () => {}, accept: () => true } },
+      )).rejects.toThrow("staged read failed");
+      expectRecovered();
+    } finally {
+      pendingStop.resolve();
+      await recovery;
+    }
+    expectRecovered();
+  });
+
   it("returns null when selected-file recovery becomes stale", async () => {
     const selectedPath = sourceEntries[0].path;
     const currentPath = "C:/Windows/CCM/Logs/Current.log";
@@ -1125,6 +1476,126 @@ describe("source loading progress ownership", () => {
     expect(commands.openLogSourceFile).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["selected folder file", "single file"] as const)(
+    "preserves the active bundle when a failed staged add interrupts an ordinary %s read",
+    async (kind) => {
+      const metadata = evidenceBundleMetadata();
+      if (metadata.evidenceRoot !== "C:/Evidence") {
+        throw new Error("Expected the active bundle fixture to be rooted at C:/Evidence");
+      }
+      const active: LogSource = { kind: "folder", path: metadata.evidenceRoot };
+      const activePath = "C:/Evidence/evidence/ime.log";
+      const listing = [{ ...sourceEntries[0], name: "ime.log", path: activePath }];
+      const rows = [makeEntry(1, activePath, "initial line")];
+      commands.listLogSourceFolder.mockResolvedValueOnce({
+        sourceKind: "folder",
+        source: active,
+        entries: listing,
+        bundleMetadata: metadata,
+      });
+      commands.openLogFile.mockResolvedValueOnce({
+        ...parseResult, filePath: activePath, entries: rows, totalLines: 1,
+      });
+      await loadLogSource(active, { selectedFilePath: activePath });
+      const activeFile = {
+        activeSource: active,
+        openFilePath: activePath,
+        selectedSourceFilePath: activePath,
+        sourceOpenMode: "single-file",
+        sourceEntries: listing,
+        bundleMetadata: metadata,
+        entries: rows,
+      };
+      const before = useLogStore.getState();
+      expect(before).toMatchObject({ ...activeFile, sourceStatus: { kind: "loaded" } });
+
+      const pending = deferred<ParseResult>();
+      const targetPath = sourceEntries[0].path;
+      const target: LogSource = { kind: "file", path: targetPath };
+      const selected = kind === "selected folder file";
+      const read = selected ? commands.openLogFile : commands.openLogSourceFile;
+      read.mockReturnValueOnce(pending.promise);
+      const opening = selected
+        ? loadLogSource(folderSource, { selectedFilePath: targetPath })
+        : loadLogSource(target);
+      await vi.waitFor(() => expect(read).toHaveBeenCalledWith(selected ? targetPath : target));
+      const duringRead = useLogStore.getState();
+
+      commands.openLogSourceFile.mockRejectedValueOnce(new Error("staged read failed"));
+      await expect(loadLogSource(
+        { kind: "file", path: "C:/b/two.log" },
+        { staged: { beforeRead: async () => {}, accept: () => true } },
+      )).rejects.toThrow("staged read failed");
+      const afterFailure = useLogStore.getState();
+
+      pending.resolve({ ...parseResult, filePath: targetPath });
+      await expect(opening).resolves.toBeNull();
+      expect.soft(duringRead).toMatchObject(activeFile);
+      for (const state of [afterFailure, useLogStore.getState()]) {
+        expect.soft(state).toMatchObject({
+          ...activeFile,
+          sourceStatus: before.sourceStatus,
+          isLoading: false,
+          folderLoadProgress: null,
+          folderLoadRequestId: null,
+        });
+      }
+    },
+  );
+
+  it("keeps the active file when a failed staged add interrupts an ordinary folder parse", async () => {
+    const activePath = "C:/a/one.log";
+    const active: LogSource = { kind: "file", path: activePath };
+    commands.openLogSourceFile.mockResolvedValueOnce({
+      ...parseResult,
+      filePath: activePath,
+      entries: [{ ...makeEntry(0, activePath, "initial line"), lineNumber: 1 }],
+      totalLines: 1,
+    });
+    await loadLogSource(active);
+    const before = useLogStore.getState();
+    expect(before.entries).toHaveLength(1);
+    expect(before.sourceStatus).toMatchObject({ kind: "loaded" });
+
+    const pendingBatch = deferred<ParseResult[]>();
+    commands.parseFilesBatch.mockReturnValueOnce(pendingBatch.promise);
+    const folderLoad = loadLogSource(folderSource);
+    await vi.waitFor(() => {
+      expect(commands.parseFilesBatch).toHaveBeenCalledWith(
+        [sourceEntries[0].path], expect.any(Number), 0,
+      );
+    });
+    const duringParse = useLogStore.getState();
+
+    commands.openLogSourceFile.mockRejectedValueOnce(new Error("staged read failed"));
+    await expect(loadLogSource(
+      { kind: "file", path: "C:/b/two.log" },
+      { staged: { beforeRead: async () => {}, accept: () => true } },
+    )).rejects.toThrow("staged read failed");
+    const afterFailure = useLogStore.getState();
+
+    pendingBatch.resolve([{ ...parseResult, filePath: sourceEntries[0].path }]);
+    await expect(folderLoad).resolves.toBeNull();
+
+    const activeFile = {
+      activeSource: active,
+      openFilePath: activePath,
+      selectedSourceFilePath: activePath,
+      sourceEntries: before.sourceEntries,
+      entries: before.entries,
+    };
+    expect.soft(duringParse).toMatchObject(activeFile);
+    for (const state of [afterFailure, useLogStore.getState()]) {
+      expect.soft(state).toMatchObject({
+        ...activeFile,
+        sourceStatus: before.sourceStatus,
+        isLoading: false,
+        folderLoadProgress: null,
+        folderLoadRequestId: null,
+      });
+    }
+  });
+
   it("returns null when a progressive folder load is superseded", async () => {
     const pendingBatch = deferred<ParseResult[]>();
     commands.parseFilesBatch.mockReturnValueOnce(pendingBatch.promise);
@@ -1149,6 +1620,85 @@ describe("source loading progress ownership", () => {
 
     pendingBatch.resolve([]);
     await expect(staleFolderLoad).resolves.toBeNull();
+  });
+
+  it("carries the folder listing's child errors on the result of a folder load", async () => {
+    // The store keeps nothing of them, and a caller that reports coverage needs them.
+    const childErrors = [
+      { path: folderSource.path, reason: "folder listing reached the 4096-entry limit" },
+      { path: "C:/Windows/CCM/Logs/locked", reason: "entry is not readable" },
+    ];
+    commands.listLogSourceFolder.mockResolvedValue({
+      sourceKind: "folder",
+      source: folderSource,
+      entries: sourceEntries,
+      childErrors,
+      bundleMetadata: null,
+    });
+    commands.parseFilesBatch.mockResolvedValue([]);
+
+    const result = await loadLogSource(folderSource);
+
+    expect(result?.childErrors).toEqual(childErrors);
+  });
+
+  it("leaves the loading flag false when a cached file takes over from a folder load", async () => {
+    // The sidebar's click: loadSelectedLogFile with no generation of its own, so it claims one
+    // and supersedes the folder load. That load's finally clears the flag only while it is still
+    // current, so the cache hit has to leave it false itself.
+    const cachedPath = sourceEntries[0].path;
+    setCachedTabSnapshot(cachedPath, snapshotFor(cachedPath, "cached line"));
+    const pendingBatch = deferred<ParseResult[]>();
+    commands.parseFilesBatch.mockReturnValueOnce(pendingBatch.promise);
+
+    const staleFolderLoad = loadLogSource(folderSource);
+    await vi.waitFor(() => expect(commands.parseFilesBatch).toHaveBeenCalled());
+    expect(useLogStore.getState().isLoading).toBe(true);
+
+    await loadSelectedLogFile(cachedPath, folderSource);
+
+    expect(useLogStore.getState().isLoading).toBe(false);
+    expect(useLogStore.getState().entries[0]?.message).toBe("cached line");
+    const afterTakeover = {
+      entries: useLogStore.getState().entries,
+      activeSource: useLogStore.getState().activeSource,
+      sourceOpenMode: useLogStore.getState().sourceOpenMode,
+    };
+
+    // The superseded load finishes with a parse of its own and writes none of it: not the
+    // entries, not the source, not the mode, and it does not touch the flag.
+    pendingBatch.resolve([
+      {
+        ...parseResult,
+        filePath: cachedPath,
+        entries: [makeEntry(7, cachedPath, "stale folder line")],
+      },
+    ]);
+    await expect(staleFolderLoad).resolves.toBeNull();
+
+    expect(useLogStore.getState().isLoading).toBe(false);
+    expect(useLogStore.getState().entries).toBe(afterTakeover.entries);
+    expect(useLogStore.getState().activeSource).toBe(afterTakeover.activeSource);
+    expect(useLogStore.getState().sourceOpenMode).toBe(afterTakeover.sourceOpenMode);
+  });
+
+  it("leaves the loading flag false when a cached file takes over from a multi-file load", async () => {
+    const cachedPath = sourceEntries[0].path;
+    setCachedTabSnapshot(cachedPath, snapshotFor(cachedPath, "cached line"));
+    const pendingBatch = deferred<ParseResult[]>();
+    commands.parseFilesBatch.mockReturnValueOnce(pendingBatch.promise);
+
+    const staleLoad = loadFilesAsLogSource(["C:/a/one.log", "C:/b/two.log"]);
+    await vi.waitFor(() => expect(commands.parseFilesBatch).toHaveBeenCalled());
+    expect(useLogStore.getState().isLoading).toBe(true);
+
+    await loadSelectedLogFile(cachedPath, folderSource);
+    expect(useLogStore.getState().isLoading).toBe(false);
+
+    pendingBatch.resolve([]);
+    await expect(staleLoad).resolves.toBeNull();
+    expect(useLogStore.getState().isLoading).toBe(false);
+    expect(useLogStore.getState().entries[0]?.message).toBe("cached line");
   });
 
   it("falls back to the folder lane after a current file load fails", async () => {
@@ -1264,7 +1814,7 @@ describe("source loading progress ownership", () => {
     await loadLogSource({ kind: "file", path: currentPath });
 
     pendingBatch.resolve([]);
-    await expect(staleLoad).resolves.toBe(false);
+    await expect(staleLoad).resolves.toBeNull();
   });
 
   it("keeps the live watch when tab switches supersede a pending direct open", async () => {
@@ -1307,6 +1857,54 @@ describe("firewall source ownership ingestion", () => {
     vi.resetAllMocks(); useLogStore.getState().clear(); useUiStore.getState().clearTabs(); clearAllTabSnapshots();
     commands.stopTail.mockResolvedValue(undefined);
   });
+  it.each(["direct", "uncached selection"] as const)(
+    "stops the old Firewall watch and reports an interrupted same-path %s reread",
+    async (mode) => {
+      const current = firewallSnapshot("/synthetic/a.log");
+      const path = current.filePath;
+      const source = { kind: "file", path } as const;
+      commands.openLogSourceFile.mockResolvedValueOnce(current);
+      await loadLogSource(source);
+      const prior = useLogStore.getState();
+      const control = prior.beginFirewallWatch(path, 1);
+      expect(control).toBeDefined();
+      if (mode === "uncached selection") clearAllTabSnapshots();
+
+      const nativeRead = mode === "direct" ? commands.openLogSourceFile : commands.openLogFile;
+      const stop = deferred<void>();
+      const read = deferred<ParseResult>();
+      commands.stopTail.mockClear().mockReturnValueOnce(stop.promise);
+      nativeRead.mockClear().mockReturnValueOnce(read.promise);
+      const opening = mode === "direct"
+        ? loadLogSource(source)
+        : loadSelectedLogFile(path, { kind: "folder", path: "/synthetic" });
+      await vi.waitFor(() => expect(commands.stopTail.mock.calls.length + nativeRead.mock.calls.length).toBeGreaterThan(0));
+      expect.soft(commands.stopTail.mock.calls).toEqual([[path, control]]);
+      expect.soft(nativeRead).not.toHaveBeenCalled();
+      stop.resolve();
+      await vi.waitFor(() => expect(nativeRead).toHaveBeenCalledTimes(1));
+      expect.soft(useLogStore.getState().firewallSources[path]?.active).toBe(false);
+
+      commands.openLogSourceFile.mockRejectedValueOnce(new Error("staged read failed"));
+      await expect(loadLogSource(
+        { kind: "file", path: "/other/b.log" },
+        { staged: { beforeRead: async () => {}, accept: () => true } },
+      )).rejects.toThrow("staged read failed");
+      read.resolve({ ...current, firewallSessionId: "discarded-reread" });
+      await expect(opening).resolves.toBeNull();
+
+      const retained = useLogStore.getState();
+      expect(retained.openFilePath).toBe(path);
+      expect(retained.entries).toBe(prior.entries);
+      expect.soft(retained.firewallSources[path]).toMatchObject({
+        sessionId: current.firewallSessionId, watchEpoch: 1, active: false,
+      });
+      const notice = [retained.sourceStatus.message, retained.sourceStatus.detail].join(" ");
+      expect(notice).toContain("a.log");
+      expect(notice).toMatch(/live updates stopped/i);
+    },
+  );
+
   it("installs the native session for a single file and stops that session on navigation", async () => {
     const snapshot = firewallSnapshot();
     commands.openLogSourceFile.mockResolvedValueOnce(snapshot);
@@ -1318,6 +1916,49 @@ describe("firewall source ownership ingestion", () => {
     await loadLogSource({ kind: "file", path: next });
     expect(commands.stopTail).toHaveBeenCalledWith(snapshot.filePath, token);
   });
+  it.each([0, 1])("retains both stopped Firewall names when stale batch %i finishes first", async (first) => {
+    const sources = [firewallSnapshot("/synthetic/a.log"), firewallSnapshot("/synthetic/b.log")];
+    commands.parseFilesBatch.mockResolvedValueOnce(sources);
+    await loadFilesAsLogSource(sources.map((source) => source.filePath));
+    const prior = useLogStore.getState();
+    const controls = sources.map(({ filePath }) => prior.beginFirewallWatch(filePath, 1));
+    controls.forEach((control) => expect(control).toBeDefined());
+    commands.parseFilesBatch.mockClear();
+    commands.stopTail.mockClear();
+
+    const pending = [deferred<ParseResult[]>(), deferred<ParseResult[]>()];
+    const openings = [];
+    for (const [index, source] of sources.entries()) {
+      commands.parseFilesBatch.mockReturnValueOnce(pending[index].promise);
+      openings.push(loadFilesAsLogSource([source.filePath, `/other/${index}.log`]));
+      await vi.waitFor(() => expect(commands.parseFilesBatch).toHaveBeenCalledTimes(index + 1));
+    }
+    expect(commands.stopTail.mock.calls).toEqual(sources.map(({ filePath }, i) => [filePath, controls[i]]));
+
+    commands.openLogSourceFile.mockRejectedValueOnce(new Error("staged read failed"));
+    await expect(loadLogSource(
+      { kind: "file", path: "/other/failed.log" },
+      { staged: { beforeRead: async () => {}, accept: () => true } },
+    )).rejects.toThrow("staged read failed");
+    for (const index of [first, 1 - first]) {
+      pending[index].resolve([{ ...sources[index], firewallSessionId: `discarded-${index}` }]);
+      await expect(openings[index]).resolves.toBeNull();
+    }
+
+    const retained = useLogStore.getState();
+    expect(retained.sourceOpenMode).toBe("aggregate-folder");
+    expect(retained.entries).toBe(prior.entries);
+    for (const source of sources) {
+      expect(retained.firewallSources[source.filePath]).toMatchObject({
+        sessionId: source.firewallSessionId, watchEpoch: 1, active: false,
+      });
+    }
+    const notice = [retained.sourceStatus.message, retained.sourceStatus.detail].join(" ");
+    expect(notice).toMatch(/live updates stopped/i);
+    expect(notice).toContain("a.log");
+    expect(notice).toContain("b.log");
+  });
+
   it("captures native source IDs before assigning aggregate display IDs", async () => {
     const sources = [firewallSnapshot("/synthetic/a.log"), firewallSnapshot("/synthetic/b.log")];
     commands.parseFilesBatch.mockResolvedValueOnce(sources);
@@ -1331,7 +1972,9 @@ describe("firewall source ownership ingestion", () => {
     const source = firewallSnapshot("/synthetic/a.log");
     const other = firewallSnapshot("/synthetic/b.log");
     commands.parseFilesBatch.mockResolvedValueOnce([source, other]);
-    await expect(loadFilesAsLogSource([source.filePath, other.filePath])).resolves.toBe(true);
+    await expect(loadFilesAsLogSource([source.filePath, other.filePath])).resolves.toMatchObject({
+      files: [source, other],
+    });
 
     const state = useLogStore.getState();
     const untouched = state.entries.find((entry) => entry.filePath === other.filePath);

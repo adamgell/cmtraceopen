@@ -320,11 +320,13 @@ export function StatusBar() {
   const firewallTailStopped = useLogStore((s) => {
     const isStopped = (path: string) => {
       const owner = s.firewallSources[path];
-      return owner !== undefined && owner.watchEpoch > 0 && !owner.active;
+      return owner !== undefined && !owner.active && (owner.watchEpoch > 0 || owner.displaced === true);
     };
     return s.sourceOpenMode === "aggregate-folder"
-      ? s.aggregateFiles.some((file) => isStopped(file.filePath))
-      : s.openFilePath !== null && isStopped(s.openFilePath);
+      ? s.aggregateFiles.some((file) => file.firewallSessionId != null &&
+          file.firewallSessionId === s.firewallSources[file.filePath]?.sessionId && isStopped(file.filePath))
+      : s.sourceOpenMode === "single-file" && s.openFilePath !== null &&
+          s.ordinaryTailSeed === undefined && isStopped(s.openFilePath);
   });
   const sourceStatus = useLogStore((s) => s.sourceStatus);
   const folderLoadProgress = useLogStore((s) => s.folderLoadProgress);

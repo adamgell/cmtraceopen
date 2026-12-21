@@ -19,7 +19,6 @@
  * The Log workspace's filter is cleared after the add correlates at least one new log.
  */
 import { open } from "@tauri-apps/plugin-dialog";
-import { stopTail } from "../../lib/commands";
 import { getBaseName } from "../../lib/file-paths";
 import {
   captureLogSourceGeneration,
@@ -27,10 +26,11 @@ import {
   getLogSourcePath,
   loadFilesAsLogSource,
   loadPathAsLogSource,
+  prepareFirewallReread,
   type LoadLogSourceOptions,
   type LoadLogSourceResult,
+  type StoppedWatches,
 } from "../../lib/log-source";
-import { clearCachedTabSnapshot } from "../../lib/tab-snapshot-cache";
 import { useFilterStore } from "../../stores/filter-store";
 import { sameFirewallControl } from "../../stores/firewall-state";
 import { useLogStore } from "../../stores/log-store";
@@ -46,7 +46,7 @@ export type AddLogSourceKind = "file" | "folder";
  * correlated, because that changes under a report that stays on screen.
  */
 export type AddLogSourceOutcome =
-  /** The dialog was dismissed, or a newer load superseded this one. Nothing is reported. */
+  /** The dialog was dismissed or the read was superseded without leaving a stopped watch. */
   | { status: "cancelled" }
   /** The selection was refused before anything was loaded; the store is untouched. */
   | { status: "rejected"; message: string }
@@ -55,7 +55,7 @@ export type AddLogSourceOutcome =
    * covered, when anything was not.
    */
   | { status: "added"; notice: string | null }
-  /** The add loaded, and none of its files is correlated: a log with no entries, a registry export. */
+  /** No files were correlated, or an interrupted reread left a retained watch stopped. */
   | { status: "notAdded"; message: string }
   /** The load failed, or read nothing. */
   | { status: "failed"; message: string };
@@ -233,42 +233,10 @@ export async function addLogSource(kind: AddLogSourceKind): Promise<AddLogSource
   }
   if (!isCurrent() || paths.length === 0) return { status: "cancelled" };
 
-  const refusal = refusalFor(paths);
+  const refusal = kind === "file" ? refusalFor(paths) : null;
   if (refusal !== null) return { status: "rejected", message: refusal };
 
   return loadAndReport(kind, paths);
-}
-
-async function prepareFirewallReread(
-  paths: readonly string[],
-  keyOf: (path: string) => string,
-  stopped: Set<string>,
-): Promise<void> {
-  const state = useLogStore.getState();
-  // Native parsing replaces the Firewall owner recorded under the parsed path,
-  // even when the result has no rows. Stop that owner's exact watch before rereading.
-  const watchKey = (path: string) => keyOf(path).replace(/\/\.(?=\/|$)/g, "");
-  const requested = new Set(paths.map(watchKey));
-  const results = await Promise.allSettled(Object.entries(state.firewallSources).map(async ([path, owner]) => {
-    if (!requested.has(watchKey(path))) return;
-    if (owner.active) {
-      const control = { sourceSessionId: owner.sessionId, watchEpoch: owner.watchEpoch };
-      try {
-        await stopTail(path, control);
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        throw new Error(`Could not stop live updates for ${getBaseName(path)} (${reason})`);
-      }
-      state.endFirewallWatch(path, control);
-      // A newer read can install its owner and cache while this stop is pending.
-      if (!sameFirewallControl(useLogStore.getState().firewallSources[path], control)) return;
-      stopped.add(path);
-    }
-    // A later tab switch must reopen the file and obtain the new native owner.
-    clearCachedTabSnapshot(path);
-  }));
-  const failedStop = results.find((result) => result.status === "rejected");
-  if (failedStop) throw failedStop.reason;
 }
 
 /** Loads the selection and reports its correlation and coverage. */
@@ -279,14 +247,28 @@ async function loadAndReport(
   const request = describeRequest(kind, paths);
   const platform = useUiStore.getState().currentPlatform;
   const keyOf = (path: string) => normalizeLogPath(path, platform);
-  const stopped = new Set<string>();
+  const stopped: StoppedWatches = new Map();
   const staged: NonNullable<LoadLogSourceOptions["staged"]> = {
-    beforeRead: (readPaths) => prepareFirewallReread(readPaths, keyOf, stopped),
+    skipFolderFile: isEventLogFile,
+    beforeRead: (readPaths) => prepareFirewallReread(readPaths, stopped, platform),
     accept: (source, files) => files.some((file) => hasCorrelatedRows(file, source, platform)),
   };
-  const stoppedNotice = () => stopped.size > 0
-    ? [`Live updates stopped for ${nameFiles([...stopped].sort())}. Reopen ${stopped.size === 1 ? "the log" : "the affected logs"} to resume.`]
-    : [];
+  const stoppedNotice = (): string[] => {
+    const { firewallSources } = useLogStore.getState();
+    const affected = [...stopped].flatMap(([path, control]) => {
+      const owner = firewallSources[path];
+      return owner && !owner.active && sameFirewallControl(owner, control) ? [path] : [];
+    });
+    return affected.length > 0
+      ? [`Live updates stopped for ${nameFiles(affected.sort())}. Reopen ${affected.length === 1 ? "the log" : "the affected logs"} to resume.`]
+      : [];
+  };
+  const interrupted = (): AddLogSourceOutcome => {
+    const [notice] = stoppedNotice();
+    return notice
+      ? { status: "notAdded", message: `Not added: the read was interrupted. ${notice}` }
+      : { status: "cancelled" };
+  };
   let pathResult: LoadLogSourceResult | null = null;
   let source: LogSource;
   let files: ParseResult[];
@@ -297,12 +279,12 @@ async function loadAndReport(
         fallbackToFolder: kind === "folder",
         staged,
       });
-      if (pathResult === null) return { status: "cancelled" };
+      if (pathResult === null) return interrupted();
       source = pathResult.source;
       files = pathResult.folderRead?.files ?? (pathResult.parseResult ? [pathResult.parseResult] : []);
     } else {
       const result = await loadFilesAsLogSource([...paths], { staged });
-      if (result === null) return { status: "cancelled" };
+      if (result === null) return interrupted();
       source = result.source;
       files = result.files;
     }
@@ -313,19 +295,22 @@ async function loadAndReport(
   const coverage = pathResult?.folderRead
     ? folderCoverage(pathResult, pathResult.folderRead.isEvidenceBundle, keyOf)
     : [];
-  if (files.length === 0) {
-    return failed(
-      request,
-      kind === "folder" ? "no readable log file was found" : "no text log could be read",
-      [...coverage, ...stoppedNotice()],
-    );
-  }
-
   const loadedKeys = new Set(files.map((file) => keyOf(file.filePath)));
   const expected = pathResult?.folderRead
     ? pathResult.entries.filter((entry) => !entry.isDir).map((entry) => entry.path)
     : paths;
   const notRead = expected.filter((path) => !loadedKeys.has(keyOf(path)));
+  const parts: string[] = [];
+  if (notRead.length > 0 && (kind === "folder" || files.length > 0)) {
+    parts.push(`Not read: ${nameFiles(notRead)}.`);
+  }
+  if (files.length === 0) {
+    return failed(
+      request,
+      kind === "folder" ? "no readable log file was found" : "no text log could be read",
+      [...parts, ...coverage, ...stoppedNotice()],
+    );
+  }
 
   const unlisted = files.filter((file) => !hasCorrelatedRows(file, source, platform));
   const registryExports = unlisted
@@ -335,8 +320,6 @@ async function loadAndReport(
     .filter((file) => file.parserSelection.parser !== "registry")
     .map((file) => file.filePath);
 
-  const parts: string[] = [];
-  if (notRead.length > 0) parts.push(`Not read: ${nameFiles(notRead)}.`);
   if (registryExports.length > 0) {
     parts.push(
       `${nameFiles(registryExports)} ${plural(

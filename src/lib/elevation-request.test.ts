@@ -4,7 +4,6 @@ import backendElevationSource from "../../src-tauri/src/elevation/mod.rs?raw";
 import { workspaceRegistry } from "../workspaces/registry";
 import type { LogSource, WorkspaceId } from "../types/log";
 import {
-  BACKEND_ELEVATION_WORKSPACES,
   buildElevationRequest,
   buildRestoreTarget,
   describeElevationPrompt,
@@ -159,7 +158,7 @@ describe("textLogRestoreWorkspace", () => {
       expect(
         textLogRestoreWorkspace("event-log", { capabilities: { reopensTextLogFiles: false } }, source),
       ).toBe("log");
-      // A workspace with no handler at all is no exception: SCCM is not even in the backend's list.
+      // SCCM accepts workspace restoration but routes text logs to Log.
       expect(textLogRestoreWorkspace("sccm", {}, source)).toBe("log");
       expect(textLogRestoreWorkspace("macos-jamf", {}, source)).toBe("log");
     }
@@ -196,34 +195,19 @@ describe("textLogRestoreWorkspace", () => {
     expect([...workspaceRegistry.keys()].sort()).toEqual(Object.keys(EXPECTED_FOR_A_FILE).sort());
   });
 
-  it("never names a workspace the backend's allowlist rejects, for any workspace or target", () => {
-    for (const workspace of workspaceRegistry.values()) {
-      for (const source of [FILE, FOLDER, KNOWN_FILE, KNOWN_FOLDER, null]) {
-        expect(BACKEND_ELEVATION_WORKSPACES).toContain(
-          textLogRestoreWorkspace(workspace.id, workspace, source),
-        );
-      }
-    }
-  });
-});
-
-describe("BACKEND_ELEVATION_WORKSPACES", () => {
-  it("is the AppWorkspace enum in the backend, which it mirrors", () => {
+  it("supports every registered workspace and text-log restore target in AppWorkspace", () => {
     const body = /pub enum AppWorkspace \{([^}]*)\}/.exec(backendElevationSource)?.[1];
     expect(body, "pub enum AppWorkspace was not found in elevation/mod.rs").toBeDefined();
-    // serde(rename_all = "kebab-case"): MacosDiag is "macos-diag", DnsDhcp is "dns-dhcp".
     const variants = body!
       .split(",")
       .map((variant) => variant.trim())
       .filter((variant) => /^[A-Z]\w*$/.test(variant))
       .map((variant) => variant.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase());
-    expect([...BACKEND_ELEVATION_WORKSPACES].sort()).toEqual(variants.sort());
-  });
-
-  it("leaves out exactly the frontend workspaces the backend does not know", () => {
-    const missing = [...workspaceRegistry.keys()].filter(
-      (id) => !BACKEND_ELEVATION_WORKSPACES.includes(id),
-    );
-    expect(missing).toEqual(["sccm"]);
+    expect([...workspaceRegistry.keys()].sort()).toEqual(variants.sort());
+    for (const workspace of workspaceRegistry.values()) {
+      for (const source of [FILE, FOLDER, KNOWN_FILE, KNOWN_FOLDER, null]) {
+        expect(variants).toContain(textLogRestoreWorkspace(workspace.id, workspace, source));
+      }
+    }
   });
 });
