@@ -20,7 +20,7 @@ fn assert_sibling_refusal_is_redacted(path: &str) {
     )
     .unwrap();
     let mut scan = scan_with(0, Vec::new());
-    append_query_status_gaps(&mut scan, &QueryStatusInspection::Available(statuses));
+    append_query_status_gaps(true, &mut scan, &QueryStatusInspection::Available(statuses));
     let mut aggregation = QueryAggregation::default();
     aggregation.absorb_scan("Application", "HOST-A/Application", scan);
     assert_eq!(aggregation.coverage_gaps.len(), 1);
@@ -67,6 +67,7 @@ fn failed_terminal(
 fn terminal_emit_failure_preserves_the_unread_security_channel() {
     let mut scan = scan_with(0, Vec::new());
     append_query_status_gaps(
+        true,
         &mut scan,
         &QueryStatusInspection::Available(vec![QueryPathStatus {
             path: "HOST-A/Security".to_string(),

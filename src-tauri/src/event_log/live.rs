@@ -36,7 +36,9 @@ use super::parser::DescriptionOutcome;
 use super::provider_db::ProviderStore;
 use super::query_failure::ChannelQueryError;
 #[cfg(any(target_os = "windows", test))]
-use super::query_failure::{channel_failure_kind, is_access_refusal, is_remote_credential_refusal};
+use super::query_failure::{
+    channel_failure_kind, is_access_refusal, is_remote_credential_refusal, live_access_refused,
+};
 #[cfg(target_os = "windows")]
 use cmtraceopen_parser::event_query::build_query;
 use cmtraceopen_parser::event_query::EventQueryFilter;
@@ -147,11 +149,9 @@ impl ScanGap {
     /// A read the service stopped partway. A refusal reports as one; any other failure, or one
     /// without a code, is a record gap.
     #[cfg(any(target_os = "windows", test))]
-    pub fn read_stopped(failure: ChannelQueryError, source: &str) -> Self {
+    pub fn read_stopped(failure: ChannelQueryError, source: &str, remote: bool) -> Self {
         Self {
-            kind: failure.code.map_or(EvtxCoverageGapKind::Record, |code| {
-                channel_failure_kind(code, EvtxCoverageGapKind::Record)
-            }),
+            kind: failure.coverage_kind(remote, EvtxCoverageGapKind::Record),
             read_failure_path: failure.code.map(|_| source.to_string()),
             message: failure.message,
             coalesced_count: 0,
@@ -197,14 +197,22 @@ pub(super) enum QueryStatusInspection {
 }
 
 #[cfg(any(target_os = "windows", test))]
-pub(super) fn append_query_status_gaps(scan: &mut ChannelScan, inspection: &QueryStatusInspection) {
+pub(super) fn append_query_status_gaps(
+    remote: bool,
+    scan: &mut ChannelScan,
+    inspection: &QueryStatusInspection,
+) {
     match inspection {
         QueryStatusInspection::Available(statuses) => {
             for status in statuses.iter().filter(|status| status.status != 0) {
                 push_bounded_scan_gap(
                     &mut scan.gaps,
                     ScanGap {
-                        kind: channel_failure_kind(status.status, EvtxCoverageGapKind::Record),
+                        kind: channel_failure_kind(
+                            status.status,
+                            remote,
+                            EvtxCoverageGapKind::Record,
+                        ),
                         read_failure_path: Some(status.path.clone()),
                         message: format!(
                             "{}: the Event Log service {}",
@@ -1143,7 +1151,7 @@ fn query_channel_inner(
     on_progress: impl Fn(usize, Option<usize>),
     mut on_batch: impl FnMut(&mut Vec<EvtxRecord>) -> Result<(), String>,
 ) -> Result<ChannelScan, ChannelQueryError> {
-    let remote = source_label.starts_with("Remote:");
+    let remote = session.is_some();
     let coverage_channel = live_channel_source(channel, source_label.strip_prefix("Remote: "));
     let limit = max_events.map(|n| n as usize).unwrap_or(usize::MAX);
     let channel_hstring = HSTRING::from(channel);
@@ -1256,6 +1264,7 @@ fn query_channel_inner(
                                 ),
                             ),
                             &coverage_channel,
+                            remote,
                         ),
                     );
                     break;
@@ -1426,7 +1435,7 @@ fn query_channel_inner(
         provider_gaps,
         cancelled,
     };
-    append_query_status_gaps(&mut scan, &query_statuses);
+    append_query_status_gaps(remote, &mut scan, &query_statuses);
     log::info!(
         "event=evtx_live_query_done channel=\"{channel}\" records={} unparsable={unparsable} unrenderable={unrenderable} record_gaps={} provider_gaps={}",
         scan.records.len(),
@@ -1921,13 +1930,8 @@ fn render_tail_xml<Metadata>(
 
 #[cfg(target_os = "windows")]
 fn render_tail_event(context: &TailContext, event: EVT_HANDLE) -> Result<TailDelivery, String> {
-    let xml = render_event_xml(event).map_err(|error| {
-        format_source_error(
-            "EvtRender",
-            &error,
-            context.source_label.starts_with("Remote:"),
-        )
-    })?;
+    let xml = render_event_xml(event)
+        .map_err(|error| format_source_error("EvtRender", &error, context.session.is_some()))?;
     render_tail_xml(
         &xml,
         TailRenderState {
@@ -1968,7 +1972,11 @@ unsafe extern "system" fn evt_subscribe_callback(
         // The event argument of this callback action contains a Win32 status.
         let code = event.0 as u32;
         context.batcher.push_gap(
-            channel_failure_kind(code, EvtxCoverageGapKind::TailDelivery),
+            channel_failure_kind(
+                code,
+                context.session.is_some(),
+                EvtxCoverageGapKind::TailDelivery,
+            ),
             "subscription callback reported an error".to_string(),
         );
     }
@@ -1980,13 +1988,6 @@ fn subscription_unavailable(error: &Error) -> bool {
     // These are platform/service capability failures. Access denied and missing channels are
     // returned to the operator instead of silently changing acquisition semantics.
     matches!(win32_code(error), 1 | 50 | 120 | 127)
-}
-
-/// Credential failures apply only to a remote session. Local access and privilege
-/// refusals are meaningful for both Clear and Live Tail.
-#[cfg(any(target_os = "windows", test))]
-fn live_access_refused(code: u32, remote: bool) -> bool {
-    is_access_refusal(code) || (remote && is_remote_credential_refusal(code))
 }
 
 #[cfg(target_os = "windows")]
@@ -2180,7 +2181,7 @@ fn start_polling_tail(
                     let sequence_number = worker_sequence.fetch_add(1, Ordering::AcqRel);
                     let mut gap = EvtxCoverageGap::new(
                         &coverage_source,
-                        error.coverage_kind(),
+                        error.coverage_kind(worker_session.is_some(), EvtxCoverageGapKind::File),
                         error.message,
                     );
                     if error.code.is_some() {
@@ -2251,14 +2252,7 @@ fn unavailable_tail_start(
     remote: bool,
     failure: ChannelQueryError,
 ) -> EvtxTailStatus {
-    let kind = if failure
-        .code
-        .is_some_and(|code| live_access_refused(code, remote))
-    {
-        EvtxCoverageGapKind::AccessDenied
-    } else {
-        EvtxCoverageGapKind::TailStart
-    };
+    let kind = failure.coverage_kind(remote, EvtxCoverageGapKind::TailStart);
     let mut gap = EvtxCoverageGap::new(
         source,
         kind,
@@ -2859,6 +2853,10 @@ fn is_insufficient_buffer(error: &Error) -> bool {
 
 // `ERROR_NO_MORE_ITEMS` and `RPC_S_INVALID_BOUND` are recognised in `super::fetch`, which owns the
 // decision they feed and is tested on every platform rather than only on this one.
+
+#[cfg(test)]
+#[path = "tests/remote_refusal.rs"]
+mod remote_refusal;
 
 #[cfg(test)]
 mod portable_tests {
@@ -3573,6 +3571,7 @@ mod portable_tests {
         };
 
         append_query_status_gaps(
+            false,
             &mut scan,
             &QueryStatusInspection::Available(vec![QueryPathStatus {
                 path: "Security".to_string(),
@@ -3602,6 +3601,7 @@ mod portable_tests {
         };
 
         append_query_status_gaps(
+            false,
             &mut scan,
             &QueryStatusInspection::Available(vec![
                 QueryPathStatus {
@@ -3649,6 +3649,7 @@ mod portable_tests {
         };
 
         append_query_status_gaps(
+            false,
             &mut scan,
             &QueryStatusInspection::Available(vec![QueryPathStatus {
                 path: "Application".to_string(),
@@ -3671,6 +3672,7 @@ mod portable_tests {
         };
 
         append_query_status_gaps(
+            false,
             &mut scan,
             &QueryStatusInspection::Unavailable {
                 path: "Application".to_string(),
@@ -3701,6 +3703,7 @@ mod portable_tests {
         };
 
         append_query_status_gaps(
+            false,
             &mut scan,
             &QueryStatusInspection::Unavailable {
                 path: "Application".to_string(),
@@ -3729,6 +3732,7 @@ mod portable_tests {
         };
 
         append_query_status_gaps(
+            false,
             &mut scan,
             &QueryStatusInspection::Available(vec![QueryPathStatus {
                 path: "Security".to_string(),
@@ -3759,7 +3763,7 @@ mod portable_tests {
             cancelled: false,
         };
 
-        append_query_status_gaps(&mut scan, &inspection);
+        append_query_status_gaps(false, &mut scan, &inspection);
 
         assert_eq!(scan.records.len(), 1);
         assert_eq!(scan.records[0].message, "kept record");
@@ -3790,6 +3794,7 @@ mod portable_tests {
         };
 
         append_query_status_gaps(
+            false,
             &mut scan,
             &QueryStatusInspection::Unavailable {
                 path: "Security".to_string(),
@@ -3874,6 +3879,7 @@ mod portable_tests {
         };
 
         append_query_status_gaps(
+            true,
             &mut scan,
             &QueryStatusInspection::Available(vec![QueryPathStatus {
                 path: "HOST-A/Security".to_string(),
@@ -3901,6 +3907,7 @@ mod portable_tests {
             cancelled: false,
         };
         append_query_status_gaps(
+            false,
             &mut scan,
             &QueryStatusInspection::Available(vec![QueryPathStatus {
                 path: "Security".to_string(),
@@ -3981,6 +3988,7 @@ mod portable_tests {
                 cancelled: false,
             };
             append_query_status_gaps(
+                true,
                 &mut scan,
                 &QueryStatusInspection::Available(vec![QueryPathStatus {
                     path: "fixture/Security".to_string(),
@@ -4138,6 +4146,7 @@ mod portable_tests {
             let gap = ScanGap::read_stopped(
                 ChannelQueryError::win32(code, "Security: stopped after 3 events".to_string()),
                 "Security",
+                false,
             );
             assert_eq!(gap.kind, EvtxCoverageGapKind::AccessDenied, "code {code}");
             assert_eq!(gap.message, "Security: stopped after 3 events");
@@ -4147,7 +4156,7 @@ mod portable_tests {
             ChannelQueryError::from("Security: stopped after 3 events".to_string()),
         ] {
             assert_eq!(
-                ScanGap::read_stopped(failure, "Security").kind,
+                ScanGap::read_stopped(failure, "Security", false).kind,
                 EvtxCoverageGapKind::Record
             );
         }
@@ -4374,6 +4383,7 @@ mod tests {
             cancelled: false,
         };
         append_query_status_gaps(
+            true,
             &mut scan,
             &QueryStatusInspection::Available(vec![QueryPathStatus {
                 path: source.to_string(),

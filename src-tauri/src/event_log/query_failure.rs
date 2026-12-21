@@ -22,15 +22,18 @@ pub fn is_access_refusal(win32_code: u32) -> bool {
     matches!(win32_code, ACCESS_DENIED | PRIVILEGE_NOT_HELD)
 }
 
-/// The coverage kind for a live channel read that failed with Windows error `win32_code`.
-///
-/// Both access refusals are `AccessDenied`. Any other code keeps `otherwise`, the kind the failing
-/// site reports for a failure that is not a refusal.
+/// A credential refusal is meaningful only for a remote session.
+pub(super) fn live_access_refused(code: u32, remote: bool) -> bool {
+    is_access_refusal(code) || (remote && is_remote_credential_refusal(code))
+}
+
+/// Keep the failing site's coverage kind unless the service refused this read.
 pub fn channel_failure_kind(
     win32_code: u32,
+    remote: bool,
     otherwise: EvtxCoverageGapKind,
 ) -> EvtxCoverageGapKind {
-    if is_access_refusal(win32_code) {
+    if live_access_refused(win32_code, remote) {
         EvtxCoverageGapKind::AccessDenied
     } else {
         otherwise
@@ -65,15 +68,8 @@ pub struct RemoteEnumerationFailure {
 impl ChannelQueryError {
     /// Classify the native code before sending the original explanation to the operator.
     pub fn into_remote_enumeration_failure(self) -> RemoteEnumerationFailure {
-        let denied = self
-            .code
-            .is_some_and(|code| is_access_refusal(code) || is_remote_credential_refusal(code));
         RemoteEnumerationFailure {
-            kind: if denied {
-                EvtxCoverageGapKind::AccessDenied
-            } else {
-                EvtxCoverageGapKind::Record
-            },
+            kind: self.coverage_kind(true, EvtxCoverageGapKind::Record),
             reason: self.message,
         }
     }
@@ -86,11 +82,14 @@ impl ChannelQueryError {
         }
     }
 
-    /// The coverage kind this failure reports for the channel. A channel that could not be queried
-    /// at all is a file-level gap unless the service refused access to it.
-    pub fn coverage_kind(&self) -> EvtxCoverageGapKind {
-        self.code.map_or(EvtxCoverageGapKind::File, |code| {
-            channel_failure_kind(code, EvtxCoverageGapKind::File)
+    /// Preserve the site's failure kind when no native code establishes refusal.
+    pub fn coverage_kind(
+        &self,
+        remote: bool,
+        otherwise: EvtxCoverageGapKind,
+    ) -> EvtxCoverageGapKind {
+        self.code.map_or(otherwise, |code| {
+            channel_failure_kind(code, remote, otherwise)
         })
     }
 }
@@ -127,7 +126,7 @@ mod tests {
     #[test]
     fn access_denied_is_an_access_refusal() {
         assert_eq!(
-            channel_failure_kind(5, EvtxCoverageGapKind::Record),
+            channel_failure_kind(5, false, EvtxCoverageGapKind::Record),
             EvtxCoverageGapKind::AccessDenied
         );
     }
@@ -135,7 +134,7 @@ mod tests {
     #[test]
     fn a_missing_privilege_is_an_access_refusal() {
         assert_eq!(
-            channel_failure_kind(1314, EvtxCoverageGapKind::Record),
+            channel_failure_kind(1314, false, EvtxCoverageGapKind::Record),
             EvtxCoverageGapKind::AccessDenied
         );
     }
@@ -147,7 +146,7 @@ mod tests {
         for code in [0, 2, 15007, 1734, 1326] {
             for otherwise in [EvtxCoverageGapKind::Record, EvtxCoverageGapKind::File] {
                 assert_eq!(
-                    channel_failure_kind(code, otherwise),
+                    channel_failure_kind(code, false, otherwise),
                     otherwise,
                     "code {code}"
                 );
@@ -161,7 +160,7 @@ mod tests {
             let error =
                 ChannelQueryError::win32(code, "EvtQuery(Security): Access is denied.".to_string());
             assert_eq!(
-                error.coverage_kind(),
+                error.coverage_kind(false, EvtxCoverageGapKind::File),
                 EvtxCoverageGapKind::AccessDenied,
                 "code {code}"
             );
@@ -175,7 +174,10 @@ mod tests {
             15007,
             "EvtQuery(Missing): The specified channel could not be found.".to_string(),
         );
-        assert_eq!(error.coverage_kind(), EvtxCoverageGapKind::File);
+        assert_eq!(
+            error.coverage_kind(false, EvtxCoverageGapKind::File),
+            EvtxCoverageGapKind::File
+        );
     }
 
     #[test]
@@ -184,6 +186,9 @@ mod tests {
         let error =
             ChannelQueryError::from("cannot compile event query for Security: denied".to_string());
         assert_eq!(error.code, None);
-        assert_eq!(error.coverage_kind(), EvtxCoverageGapKind::File);
+        assert_eq!(
+            error.coverage_kind(false, EvtxCoverageGapKind::File),
+            EvtxCoverageGapKind::File
+        );
     }
 }

@@ -122,6 +122,7 @@ fn validate_request_id(request_id: &str) -> Result<(), String> {
 #[cfg(any(target_os = "windows", test))]
 #[derive(Default)]
 struct QueryAggregation {
+    remote: bool,
     records: Vec<super::models::EvtxRecord>,
     parse_errors: u32,
     error_messages: Vec<String>,
@@ -229,7 +230,7 @@ impl QueryAggregation {
         coverage_source: &str,
         failure: super::query_failure::ChannelQueryError,
     ) {
-        let kind = failure.coverage_kind();
+        let kind = failure.coverage_kind(self.remote, EvtxCoverageGapKind::File);
         self.error_messages
             .push(format!("{coverage_source}: {}", failure.message));
         let mut coverage = EvtxCoverageGap::new(coverage_source, kind, failure.message);
@@ -459,7 +460,10 @@ async fn query_channels_impl(
                 })
                 .collect();
 
-            let mut aggregation = QueryAggregation::default();
+            let mut aggregation = QueryAggregation {
+                remote: remote_machine.is_some(),
+                ..QueryAggregation::default()
+            };
             let mut channel_infos = Vec::new();
             let mut streamed = 0usize;
 
@@ -1925,6 +1929,7 @@ mod tests {
             cancelled: false,
         };
         super::super::live::append_query_status_gaps(
+            false,
             &mut scan,
             &super::super::live::QueryStatusInspection::Available(vec![
                 super::super::live::QueryPathStatus {
@@ -2004,6 +2009,32 @@ mod tests {
     }
 
     #[test]
+    fn credential_refusal_preserves_the_requested_channel_and_scope() {
+        use super::super::query_failure::ChannelQueryError;
+        use super::EvtxCoverageGapKind::{AccessDenied, File};
+
+        for (remote, channel, expected) in [
+            (false, "fixture/Security", File),
+            (true, "Security", AccessDenied),
+        ] {
+            let mut aggregation = super::QueryAggregation {
+                remote,
+                ..Default::default()
+            };
+            let failure = ChannelQueryError::win32(1326, "lecture refusée".into());
+            aggregation.absorb_channel(channel, "fixture/Security", Err(failure), Ok(()));
+            let result = aggregation.finish(Vec::new(), 0).result;
+            assert_eq!(result.parse_errors, 1);
+            assert_eq!(result.coverage_gaps.len(), 1);
+            let gap = &result.coverage_gaps[0];
+            assert_eq!(gap.kind, expected);
+            assert_eq!(gap.unread_channel.as_deref(), Some(channel));
+            assert_eq!(gap.source, "fixture/Security");
+            assert_eq!(gap.reason, "lecture refusée");
+        }
+    }
+
+    #[test]
     fn a_channel_the_service_will_not_open_is_reported_as_access_denied() {
         // EvtQuery itself can refuse the channel, so no scan exists at all. The refusal is the
         // channel's gap and must keep its kind and the service's text.
@@ -2080,6 +2111,7 @@ mod tests {
         for status in [5, 1314, 15007] {
             let mut scan = scan_with(0, Vec::new());
             super::super::live::append_query_status_gaps(
+                false,
                 &mut scan,
                 &super::super::live::QueryStatusInspection::Available(vec![
                     super::super::live::QueryPathStatus {
@@ -2130,6 +2162,7 @@ mod tests {
         )
         .is_err());
         super::super::live::append_query_status_gaps(
+            true,
             &mut unread,
             &QueryStatusInspection::Available(statuses),
         );
@@ -2151,6 +2184,7 @@ mod tests {
             vec![ScanGap::read_stopped(
                 ChannelQueryError::win32(5, reason),
                 source,
+                true,
             )],
         );
         aggregation.absorb_scan(channel, source, scan);
@@ -2227,6 +2261,7 @@ mod tests {
         .expect("one path and one status decode");
         let mut scan = scan_with(0, Vec::new());
         super::super::live::append_query_status_gaps(
+            true,
             &mut scan,
             &super::super::live::QueryStatusInspection::Available(statuses),
         );
@@ -2291,6 +2326,7 @@ mod tests {
                     "Security: stopped after 3 events".to_string(),
                 ),
                 "Security",
+                false,
             );
             assert_eq!(stopped.kind, stopped_kind, "code {code}");
         }
