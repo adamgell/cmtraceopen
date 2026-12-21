@@ -384,18 +384,18 @@ export function sourcesText(sourceCount: number, complete: boolean): string {
 }
 
 interface DockSubtitleInput {
-  eventId: number;
-  /** The event's time, formatted by the caller in the operator's time zone. */
+  selectionLabel: string;
+  /** The selected record's time in the operator's time zone. */
   timeText: string;
   halfWidthMs: number;
   /** Null when the window was not read (the dock is collapsed, or the read has not finished). */
   sources: string | null;
 }
 
-/** The header line (spec 8.12): "around Event {id} · {time} · window ±{w} · {n} sources". */
+/** The dock header names the selected Windows event or archive log entry. */
 export function dockSubtitle(input: DockSubtitleInput): string {
   return [
-    `around Event ${input.eventId}`,
+    `around ${input.selectionLabel}`,
     input.timeText,
     `window ${windowWidthLabel(input.halfWidthMs)}`,
     input.sources,

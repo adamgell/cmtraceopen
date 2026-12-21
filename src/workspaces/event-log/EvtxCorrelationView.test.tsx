@@ -44,7 +44,7 @@ import { useUiStore } from "../../stores/ui-store";
 import EvtxCorrelationView, { CORRELATION_ANNOUNCE_MS, scopeFailureText } from "./EvtxCorrelationView";
 import viewSource from "./EvtxCorrelationView.tsx?raw";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
-import { openUnplacedList, useEvtxCorrelationStore } from "./evtx-correlation-store";
+import { openCorrelationView, openUnplacedList, useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { pickRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
@@ -69,7 +69,7 @@ import {
 } from "./evtx-correlation-test-fixtures";
 import type { TimeWindow } from "./evtx-correlation-view-model";
 import type { EvtxRecord } from "./types";
-import type { TimelineCorrelationEdge, TimelineItem, UnplacedItem } from "./unified-timeline";
+import { timelineOriginId, type TimelineCorrelationEdge, type TimelineItem, type UnplacedItem } from "./unified-timeline";
 
 const NO_UNPROVEN_CLAIM = /not placed|no timeline position|without a timeline position|no timestamp/i;
 
@@ -264,6 +264,125 @@ describe("the chain list (spec 8.11)", () => {
     const notices = screen.getByTestId("correlation-notices").textContent ?? "";
     expect(notices).toContain("Showing the first 100 of 120; 20 omitted.");
     expect(notices).not.toMatch(/paged and bounded/);
+  });
+
+  describe("a selected row the cap dropped (#842, ruling 3)", () => {
+    function manyData(extra: Partial<DataOptions> = {}, without: ReadonlySet<string> = new Set()) {
+      const edges: TimelineCorrelationEdge[] = [];
+      const items: TimelineItem[] = [];
+      for (let i = 0; i < 120; i += 1) {
+        const pair = [eventItem(1 + i * 2, T0 + i * 1_000), eventItem(2 + i * 2, T0 + i * 1_000 + 500)];
+        if (pair.some((item) => without.has(timelineOriginId(item.origin)))) continue;
+        edges.push(synthetic(`e${i}`, rid(1 + i * 2), rid(2 + i * 2)));
+        items.push(...pair);
+      }
+      const data = makeData({ items, edges, ...extra });
+      const shown = new Set((data.model?.chains ?? []).map((row) => row.id));
+      const pastCap = [...(data.model?.rowsByMember.values() ?? [])]
+        .map((list) => list[0]!)
+        .find((row) => !shown.has(row.id));
+      return { data, pastCap: pastCap as NonNullable<typeof pastCap> };
+    }
+    const chainRows = () => Array.from(document.querySelectorAll<HTMLElement>("[data-chain-id]"));
+    const notPlacedOption = () => document.querySelector<HTMLElement>("[data-unplaced-option]")!;
+    const notes = () => screen.getByTestId("correlation-notices").textContent ?? "";
+
+    it("lists it after the 100, selected, and says why it is there", () => {
+      const { data, pastCap } = manyData();
+      useEvtxCorrelationStore.setState({ selectedChainId: pastCap.id });
+      show(data);
+      expect(rows()).toHaveLength(101);
+      const last = rows()[100]!;
+      expect(last).toHaveAttribute("data-chain-id", pastCap.id);
+      expect(last).toHaveAttribute("aria-selected", "true");
+      expect(rows().filter((row) => row.getAttribute("aria-selected") === "true")).toHaveLength(1);
+      expect(notes()).toContain("The selected chain is past the first 100 rows, so it is listed after them.");
+      expect(notes()).toContain("Showing the first 100 of 120; 20 omitted.");
+      // Not read as lost: no loss notice, and the store still holds the id it was given.
+      expect(notes()).not.toContain("no longer present");
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(pastCap.id);
+      expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(pastCap.title ?? "");
+    });
+
+    it("leaves the first 100 rows where they were", () => {
+      const { data, pastCap } = manyData();
+      show(data);
+      const before = rowTitles();
+      cleanup();
+      useEvtxCorrelationStore.setState({ selectedChainId: pastCap.id });
+      show(data);
+      expect(rowTitles().slice(0, 100)).toEqual(before.slice(0, 100));
+    });
+
+    it("drops the extra row again when the selection moves back among the 100", () => {
+      const { data, pastCap } = manyData();
+      useEvtxCorrelationStore.setState({ selectedChainId: pastCap.id });
+      show(data);
+      fireEvent.keyDown(screen.getByRole("listbox"), { key: "ArrowUp" });
+      expect(rows()).toHaveLength(100);
+      expect(rows()[99]).toHaveAttribute("aria-selected", "true");
+      expect(notes()).not.toContain("past the first");
+    });
+
+    it("says nothing about it when the selection is among the 100, or an id no row has is selected", () => {
+      const { data } = manyData();
+      useEvtxCorrelationStore.setState({ selectedChainId: data.model!.chains[5]!.id });
+      show(data);
+      expect(rows()).toHaveLength(100);
+      expect(notes()).not.toContain("past the first");
+      cleanup();
+      useEvtxCorrelationStore.setState({ selectedChainId: "chain-that-never-was" });
+      show(data);
+      expect(rows()).toHaveLength(100);
+      expect(notes()).not.toContain("past the first");
+    });
+
+    it("puts the Not placed option one past the listed rows, with an id of its own, and walks to it", () => {
+      const { data, pastCap } = manyData({ unplacedList: { items: unplacedItems(3), total: 3 } });
+      useEvtxCorrelationStore.setState({ selectedChainId: pastCap.id });
+      show(data);
+      const listbox = screen.getByRole("listbox");
+      expect(chainRows()).toHaveLength(101);
+      expect(rows()).toHaveLength(102);
+      const ids = rows().map((row) => row.id);
+      // The option after row 100 (the dropped one) is not row 100's id again.
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(rows()[101]).toBe(notPlacedOption());
+      expect(listbox.getAttribute("aria-activedescendant")).toBe(rows()[100]!.id);
+      fireEvent.keyDown(listbox, { key: "End" });
+      expect(notPlacedOption()).toHaveAttribute("aria-selected", "true");
+      expect(listbox.getAttribute("aria-activedescendant")).toBe(notPlacedOption().id);
+      expect(document.getElementById(listbox.getAttribute("aria-activedescendant")!)).toBe(notPlacedOption());
+      // Up returns to the listed row, which the cap had dropped, and closes the pane.
+      fireEvent.keyDown(listbox, { key: "ArrowUp" });
+      expect(useEvtxCorrelationStore.getState().unplacedOpen).toBe(false);
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(pastCap.id);
+      expect(chainRows()[100]).toHaveAttribute("aria-selected", "true");
+    });
+
+    it("draws the dropped row in the overview strip, selected, with the others", () => {
+      const { data, pastCap } = manyData();
+      useEvtxCorrelationStore.setState({ selectedChainId: pastCap.id });
+      show(data);
+      expect(document.querySelectorAll("[data-bar]")).toHaveLength(101);
+      expect(document.querySelectorAll('[data-bar][data-selected="true"]')).toHaveLength(1);
+    });
+
+    it("stops saying a chain is lost once an outside selection brings it back as a dropped row", () => {
+      const full = manyData();
+      const missing = new Set([...full.pastCap.memberIds, ...full.pastCap.unresolvedMemberIds]);
+      const without = manyData({}, missing);
+      expect(without.data.model?.rowsByMember.has([...missing][0]!)).toBe(false);
+      useEvtxCorrelationStore.setState({ selectedChainId: full.pastCap.id });
+      const view = show(without.data);
+      expect(notes()).toContain("The chain that was selected is no longer present.");
+      // The chain is back in the data, past the cap. The operator has not selected it: still said.
+      view.update(full.data);
+      expect(notes()).toContain("The chain that was selected is no longer present.");
+      act(() => useEvtxCorrelationStore.getState().selectChain(full.pastCap.id));
+      expect(chainRows()[100]).toHaveAttribute("aria-selected", "true");
+      expect(notes()).not.toContain("no longer present");
+    });
   });
 
   it("keeps the cap line and the paged-and-bounded line apart when both apply", () => {
@@ -771,6 +890,83 @@ describe("the evidence index (P8)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
     expect(indexBuilds).toHaveBeenCalledTimes(1);
     expect([...(useEvtxStore.getState().recordScope?.records ?? [])].map((r) => r.eventRecordId).sort()).toEqual([1, 2]);
+  });
+});
+
+describe("selecting a log entry's record from the plot (F3, an archive text row is a grid record)", () => {
+  const FILE = "C:\\Logs\\AppEnforce.log";
+  const archiveRow = (line: number, overrides: Partial<EvtxRecord> = {}): EvtxRecord => ({
+    ...recordFor(7),
+    id: 900 + line,
+    eventRecordId: line,
+    eventRecordIdText: String(line),
+    originKind: "log",
+    eventId: 0,
+    sourceLabel: FILE,
+    channel: FILE,
+    provider: "CcmExec",
+    computer: "",
+    ...overrides,
+  });
+  /** A chain of the event (1) and the log entry (line 4) of `file`, linked by an exact edge. */
+  function chainWithLog(file = FILE): EvtxCorrelationData {
+    const log: TimelineItem = {
+      timestampMs: T0 + 3_000,
+      severity: "info",
+      message: "log line 4",
+      origin: { kind: "log", file, component: "CcmExec", line: 4, source: file, machine: null, bundle: null, recordId: 4 },
+    };
+    return makeData({
+      items: [eventItem(1, T0, "error", "first failed"), log],
+      edges: [synthetic("l", rid(1), timelineOriginId(log.origin))],
+    });
+  }
+  const logMarker = () => document.querySelector<HTMLElement>('button[data-kind="log"]')!;
+
+  it("selects the archive row when exactly one loaded row matches, and opens Details", () => {
+    seedStore([recordFor(1), archiveRow(3), archiveRow(4)]);
+    useEvtxLayoutStore.setState({ railTab: "insights" });
+    show(chainWithLog());
+    fireEvent.click(logMarker());
+    expect(useEvtxStore.getState().selectedRecordId).toBe(archiveRow(4).id);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+  });
+
+  it("selects nothing and says several rows match when two identical archive rows do", () => {
+    seedStore([recordFor(1), archiveRow(4), archiveRow(4, { id: 999 })]);
+    show(chainWithLog());
+    fireEvent.click(logMarker());
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(status()).toHaveTextContent("More than one loaded log record matches this entry, so none is selected.");
+  });
+
+  it("selects nothing and says no loaded record matches when the file's rows are loaded but not this line's", () => {
+    seedStore([recordFor(1), archiveRow(9)]);
+    show(chainWithLog());
+    fireEvent.click(logMarker());
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(status()).toHaveTextContent("No loaded log record matches this entry, so no record is selected.");
+  });
+
+  it("says a line of a Log Viewer file has no record in the grid, and does not call it something it is not", () => {
+    seedStore([recordFor(1), archiveRow(4)]);
+    show(chainWithLog("C:\\Logs\\FromTheLogViewer.log"));
+    fireEvent.click(logMarker());
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(status()).toHaveTextContent("This is a line of a log file with no record in the grid, so no record is selected.");
+    expect(status().textContent).not.toMatch(/not an event record/);
+  });
+
+  it("shares the dock's resolver rather than keeping a matcher of its own", () => {
+    expect(viewSource).toMatch(/resolveMarkerClick\(item\.origin, useEvtxStore\.getState\(\)\.records\)/);
+    expect(viewSource).not.toMatch(/logOriginNamesRecord/);
+  });
+
+  it("leaves the event branch as it was: an event entry still names its record through the origin join", () => {
+    seedStore([recordFor(1), archiveRow(4)]);
+    show(chainWithLog());
+    fireEvent.click(document.querySelector(`[data-marker="${rid(1)}"]`)!);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(1);
   });
 });
 
@@ -1902,6 +2098,94 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       settle();
       expect(announcer().textContent).not.toContain(CHAIN_GONE);
       expect(document.body.textContent).not.toContain(GONE_VISIBLE);
+    });
+
+    describe("and a chain opened from outside, the dock's Open (#842)", () => {
+      it("drops the loss before it was spoken: the notice is gone and the sentence is never said", () => {
+        vi.useFakeTimers();
+        useEvtxCorrelationStore.setState({ selectedChainId: "gone" });
+        const data = mixedData();
+        show(data);
+        expect(notice()).toContain(GONE_VISIBLE);
+        const opened = data.model!.chains[1]!.id;
+        act(() => openCorrelationView(opened));
+        settle();
+        expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(opened);
+        expect(notice()).not.toContain(GONE_VISIBLE);
+        expect(announcer().textContent).not.toContain(CHAIN_GONE);
+        expect(document.body.textContent).not.toContain("no longer present");
+        // Nor on any later publication.
+        act(() => {
+          vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS * 4);
+        });
+        expect(announcer().textContent).not.toContain(CHAIN_GONE);
+      });
+
+      it("drops the notice of a loss that was already spoken, which stays until a pick", () => {
+        vi.useFakeTimers();
+        useEvtxCorrelationStore.setState({ selectedChainId: "gone" });
+        const data = mixedData();
+        show(data);
+        settle();
+        expect(announcer().textContent).toContain(CHAIN_GONE);
+        expect(notice()).toContain(GONE_VISIBLE);
+        act(() => openCorrelationView(data.model!.chains[1]!.id));
+        settle();
+        expect(notice()).not.toContain(GONE_VISIBLE);
+        expect(announcer().textContent).not.toContain(CHAIN_GONE);
+      });
+
+      it("does not make a loss of a row the model on show does not have yet (an older model, updating)", () => {
+        vi.useFakeTimers();
+        const newer = mixedData({ builtFor: "session:2" });
+        const arriving = newer.model!.chains[2]!.id;
+        const older = pairData({ builtFor: "session:1", updating: true });
+        expect(older.model!.chains.some((row) => row.id === arriving)).toBe(false);
+        const view = show(older);
+        settle();
+        act(() => openCorrelationView(arriving));
+        settle();
+        // The view shows its older model's first chain meanwhile, and says nothing was lost.
+        expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(arriving);
+        expect(announcer().textContent).not.toContain(CHAIN_GONE);
+        expect(document.body.textContent).not.toContain("no longer present");
+        view.update(newer);
+        settle();
+        expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(arriving);
+        expect(rows().find((row) => row.getAttribute("aria-selected") === "true")).toHaveAttribute(
+          "data-chain-id",
+          arriving,
+        );
+        expect(announcer().textContent).not.toContain(CHAIN_GONE);
+        expect(document.body.textContent).not.toContain("no longer present");
+      });
+
+      it("makes no loss of an opened id the current model lacks either: nothing was lost, so nothing is said", () => {
+        vi.useFakeTimers();
+        show(mixedData());
+        act(() => openCorrelationView("a-row-no-model-has"));
+        settle();
+        expect(announcer().textContent).not.toContain(CHAIN_GONE);
+        expect(document.body.textContent).not.toContain("no longer present");
+        // The view falls back to its first chain, as it does for any selection it cannot show.
+        expect(rows()[0]).toHaveAttribute("aria-selected", "true");
+      });
+
+      it("still says a loss that happens after the open", () => {
+        vi.useFakeTimers();
+        const data = mixedData();
+        const opened = data.model!.chains[1]!.id;
+        expect(pairData().model!.chains.some((row) => row.id === opened)).toBe(false);
+        const view = show(data);
+        act(() => openCorrelationView(opened));
+        settle();
+        expect(notice()).not.toContain(GONE_VISIBLE);
+        // A later session no longer has the chain the operator opened.
+        view.update(pairData({ builtFor: "session:2" }));
+        settle();
+        expect(notice()).toContain(GONE_VISIBLE);
+        expect(announcer().textContent).toContain(CHAIN_GONE);
+      });
     });
 
     it("is gone when a later session has the chain again", () => {

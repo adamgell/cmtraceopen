@@ -220,6 +220,11 @@ describe("the header (spec 8.12)", () => {
     expect(options).toEqual(["±30 s", "±75 s", "±2 min", "±5 min"]);
     fireEvent.click(screen.getByRole("option", { name: "±2 min" }));
     expect(useEvtxLayoutStore.getState().dockWindowMs).toBe(120_000);
+    expect(screen.queryByRole("figure")).toBeNull();
+    expect(markers()).toHaveLength(0);
+    expect(screen.getByTestId("correlation-dock-message")).toHaveTextContent(READING_WINDOW_TEXT);
+    expect(screen.getByTestId("correlation-dock-subtitle")).toHaveTextContent("window ±2 min");
+    await ready();
     await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(2));
     expect(queryWindow.mock.calls[1]).toEqual([STATUS.sessionId, T - 120_000, T + 120_000, 1000]);
     await waitFor(() =>
@@ -239,7 +244,7 @@ describe("what it says before there is a window to draw", () => {
   });
 
   it("says an event with no timestamp cannot be placed, and reads nothing", async () => {
-    seedRecords([{ ...recordFor(1), timestampEpoch: 0 }], 1);
+    seedRecords([{ ...recordFor(1), timestampEpoch: null }], 1);
     const { queryWindow } = renderDock();
     expect(screen.getByTestId("correlation-dock-message")).toHaveTextContent(UNTIMED_TEXT);
     await idle();
@@ -288,7 +293,7 @@ describe("what it says before there is a window to draw", () => {
       expect(message()).toHaveTextContent(NO_SELECTION_TEXT);
       expect(dock()).not.toHaveAttribute("aria-busy");
       cleanup();
-      seedRecords([{ ...recordFor(1), timestampEpoch: 0 }], 1);
+      seedRecords([{ ...recordFor(1), timestampEpoch: null }], 1);
       renderDock({ status: null, data: pending });
       expect(message()).toHaveTextContent(UNTIMED_TEXT);
       expect(dock()).not.toHaveAttribute("aria-busy");
@@ -352,6 +357,37 @@ describe("what it says before there is a window to draw", () => {
 });
 
 describe("where it gets the session and the unread sources", () => {
+  it("removes the prior window when analysis becomes unavailable at the same center", async () => {
+    const { rerender } = renderDock();
+    await ready();
+    rerender({ status: null, data: makeData({ items: [], edges: [], unplacedList: null }) });
+    expect(screen.queryByRole("figure")).toBeNull();
+    expect(markers()).toHaveLength(0);
+    expect(screen.getByTestId("correlation-dock-message")).toHaveTextContent(NO_SESSION_TEXT);
+    expect(screen.getByRole("button", { name: "Open in Correlation view" })).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("keeps the refreshing prior pair only until newer counts replace it", async () => {
+    const { rerender } = renderDock({ sessionSettle: 500 });
+    await ready();
+    const status = { ...STATUS, revision: 2 };
+    rerender({ status, data: makeData({ items: scene(), edges: sceneEdges(), builtFor: "session:1", updating: true }) });
+    expect(screen.getByRole("figure")).toBeInTheDocument();
+    expect(screen.getByTestId("correlation-dock-updating")).toHaveTextContent("Updating correlation...");
+    const open = screen.getByRole("button", { name: "Open in Correlation view" });
+    expect(open).toHaveAttribute("aria-disabled", "true");
+    expect(markerFor(9)).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(open);
+    fireEvent.click(markerFor(9));
+    expect(useEvtxCorrelationStore.getState().openedCount).toBe(0);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(1);
+    rerender({ data: makeData({ items: scene(), edges: sceneEdges(), builtFor: "session:2" }) });
+    expect(screen.queryByRole("figure")).toBeNull();
+    expect(markers()).toHaveLength(0);
+    expect(screen.getByTestId("correlation-dock-message")).toHaveTextContent(READING_WINDOW_TEXT);
+    expect(dock()).toHaveAttribute("aria-busy", "true");
+  });
+
   it("reads the session from the workspace's provider: a new revision is a new read, after the settle", async () => {
     vi.useFakeTimers();
     const { queryWindow, rerender } = renderDock({ settle: 150, sessionSettle: 500 });
@@ -743,6 +779,33 @@ describe("a click on the marker of a log entry (F0)", () => {
   });
   const logMarker = () => document.querySelector<HTMLButtonElement>('button[data-kind="log"]')!;
 
+  it("distinguishes a selected archive log line from Windows Event 0 at the same instant", async () => {
+    const event = { ...recordFor(3), eventId: 0 };
+    const item = eventItem(3, T + 2_000);
+    if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+    item.origin.eventId = 0;
+    const line = archiveRow(4);
+    seedRecords([...allRecords(), event, line], event.id);
+    const { queryWindow } = renderDock({ items: [...scene(), item, logItem(4)] });
+    await ready();
+    const subtitle = () => screen.getByTestId("correlation-dock-subtitle");
+    const expectEventZero = () => {
+      expect(subtitle()).toHaveTextContent(/around Event 0 ·/);
+      expect(screen.getByRole("figure")).toHaveAccessibleName(/around Event 0:/);
+      expect(markerFor(3)).toHaveAccessibleName(/the selected event$/);
+    };
+    expectEventZero();
+    fireEvent.click(logMarker());
+    expect(useEvtxStore.getState().selectedRecordId).toBe(line.id);
+    expect.soft(subtitle()).toHaveTextContent(/around log line 4 ·/i);
+    expect.soft(screen.getByRole("figure")).toHaveAccessibleName(/around log line 4:/i);
+    expect.soft(logMarker()).toHaveAccessibleName(/the selected log line$/);
+    fireEvent.click(markerFor(3));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(event.id);
+    expectEventZero();
+    expect(queryWindow).toHaveBeenCalledTimes(1);
+  });
+
   it("names the marker by what activating it does, not as something that cannot be selected", async () => {
     seedRecords([...allRecords(), archiveRow(4)], 1);
     renderDock({ items: [...scene(), logItem(4)] });
@@ -796,7 +859,7 @@ describe("no live region of its own (R7)", () => {
   it("has no role=status in any state it can be in", async () => {
     const states: (() => void)[] = [
       () => seedRecords(allRecords(), null),
-      () => seedRecords([{ ...recordFor(1), timestampEpoch: 0 }], 1),
+      () => seedRecords([{ ...recordFor(1), timestampEpoch: null }], 1),
       () => seedRecords(allRecords(), 1),
     ];
     for (const seed of states) {

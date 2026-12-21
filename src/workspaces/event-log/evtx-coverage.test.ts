@@ -746,16 +746,23 @@ describe("unreadSourcesFrom: the store's coverage state, merged as the diagnosis
   it("reads the legacy string gaps by what they say", () => {
     expect(unreadSourcesFrom({ ...none, coverageGaps: ["Security: access denied"] })).toBe(true);
     expect(unreadSourcesFrom({ ...none, coverageGaps: ["System: stopped at 100000 events"] })).toBe(true);
-    expect(unreadSourcesFrom({ ...none, coverageGaps: ["Setup: no events"] })).toBe(false);
+    expect(unreadSourcesFrom({ ...none, coverageGaps: ["Setup: no events"] })).toBe(true);
   });
 
   it("reads the live-tail gaps", () => {
-    expect(unreadSourcesFrom({ ...none, tailCoverageGaps: ["Application: not delivered"] })).toBe(true);
-    expect(unreadSourcesFrom({ ...none, tailCoverageGaps: ["Setup: no events"] })).toBe(false);
+    expect(unreadSourcesFrom({ ...none, tailCoverageGaps: [
+      { source: "Application", kind: "tailDelivery", reason: "not delivered" },
+    ] })).toBe(true);
+    expect(unreadSourcesFrom({ ...none, tailCoverageGaps: [
+      { source: "Setup", kind: "empty", reason: "no events" },
+    ] })).toBe(false);
   });
 
   it("is true when so many gaps were merged that the list was bounded, which is itself a gap", () => {
-    const many = Array.from({ length: 300 }, (_, i) => `Channel${i}: no events`);
-    expect(unreadSourcesFrom({ ...none, coverageGaps: many })).toBe(true);
+    const many = Array.from({ length: 300 }, (_, i) => ({
+      source: `Channel${i}`, kind: "empty" as const, reason: "no events",
+    }));
+    expect(unreadSourcesFrom({ ...none, coverageDetails: many.slice(0, 1) })).toBe(false);
+    expect(unreadSourcesFrom({ ...none, coverageDetails: many })).toBe(true);
   });
 });

@@ -106,7 +106,7 @@ export function eventItem(
 }
 
 /** The loaded record the origin of `eventItem(n)` names, field for field. */
-export function recordFor(n: number): EvtxRecord {
+export function recordFor(n: number): EvtxRecord & { timestampEpoch: number } {
   return {
     id: n,
     eventRecordId: n,
@@ -185,12 +185,13 @@ function knownEdgeTotal(total: number): number | null {
  * only for a run, so an unplaced list of null (no run) is refused by the type: it must not become a
  * counted zero here. `makeData` gives no counts for it.
  */
-function makeCounts(
+export function makeCounts(
   options: Omit<DataOptions, "unplacedList"> & {
     unplacedList?: NonNullable<DataOptions["unplacedList"]>;
   },
 ): NonNullable<EvtxCorrelationData["counts"]> {
   const total = options.totalEdges ?? options.edges.length;
+  const unplacedList = options.unplacedList ?? EMPTY_UNPLACED_LIST;
   const model = buildCorrelationChains({
     items: [],
     timelineEdges: options.edges,
@@ -208,7 +209,10 @@ function makeCounts(
       ...options.edgeState,
     },
     linkPartners: linkPartnerCounts(model.linkedPairs),
-    unplacedList: options.unplacedList === undefined ? EMPTY_UNPLACED_LIST : options.unplacedList,
+    gaps: options.gaps ?? CLEAR_GAPS,
+    scope: options.scope === undefined ? UNNARROWED_SCOPE : options.scope,
+    unplacedList,
+    unplacedListComplete: unplacedList.total !== null && unplacedList.items.length === unplacedList.total,
     updating: options.updating ?? false,
   };
 }

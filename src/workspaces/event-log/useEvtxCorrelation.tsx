@@ -57,6 +57,7 @@ import {
   loadAnalysisEdges,
   loadLinkedItems,
   modelEdgeTotal,
+  sessionKeyOf,
   type CorrelationLoadDeps,
   type LoadedEdges,
   type LoadedLinkedItems,
@@ -170,10 +171,24 @@ export interface CorrelationCounts {
   edges: CorrelationEdgeState;
   linkPartners: ReadonlyMap<string, number>;
   /**
+   * The engine's correlation coverage gaps of the session `model` was built from: the same run, the
+   * same first reply. A reader that pairs this model with anything else about its session (the
+   * dock pairs it with a window of that session's items) must read the gaps here, never from
+   * `EvtxCorrelationData.gaps`, which belongs to the full model and can be an older session's.
+   */
+  gaps: CorrelationGaps;
+  /**
+   * What the session `model` was built from, from the same run, for the same reason as `gaps`.
+   * Null when the caller did not know it.
+   */
+  scope: ScopeDisclosureInput | null;
+  /**
    * The newest session's unplaced list and count: a counts-only consumer (the Insights card)
    * reads them here, never from the model-side field, which may belong to an earlier session.
    */
   unplacedList: UnplacedListData;
+  /** The preview length and both totals agree for this counts run. */
+  unplacedListComplete: boolean;
   /** An earlier session's counts, shown while the newest is loaded. */
   updating: boolean;
 }
@@ -356,10 +371,6 @@ export interface UseEvtxCorrelationOptions {
   needItems: boolean;
   settleMs?: number;
   deps?: Partial<CorrelationLoadDeps>;
-}
-
-function sessionKeyOf(status: EventLogAnalysisSessionStatus | null): string | null {
-  return status === null ? null : `${status.sessionId}:${status.revision}`;
 }
 
 export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorrelationData {
@@ -618,7 +629,10 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
               builtFor: run.counts.builtFor,
               edges: run.counts.edges,
               linkPartners: run.counts.linkPartners,
+              gaps: run.counts.gaps,
+              scope: run.counts.scope,
               unplacedList: run.counts.unplacedList,
+              unplacedListComplete: run.counts.unplaced.unplacedListComplete,
               updating: run.counts.builtFor !== key,
             },
       updating: primary !== null && primary.builtFor !== key,

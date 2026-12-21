@@ -33,7 +33,7 @@
  *   held by record OBJECT and resolved at use time.
  */
 import { boundUtf8WithDigest, trimUnicodeWhitespace } from "../../lib/bounded-utf8";
-import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
+import { analysisRecordInput, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
 import { bundleOfSource } from "./evtx-collector-bundle";
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import { countScopeReferences, type EvtxRecordScopeCounts } from "./evtx-filter";
@@ -162,42 +162,32 @@ function fieldsAgree(origin: EventOrigin, record: EvtxRecord): boolean {
 /** The largest line number a log origin carries (`u32::MAX`): a larger record id is clamped to it. */
 const LOG_LINE_MAX = 4_294_967_295;
 
-/**
- * Whether a log origin's bundle is the one the engine derived from the record's source label
- * (`bundle_from_source`, then `compact_timeline_origin`). The engine derives it from the label it
- * RECEIVED: the whole label for a record it received whole, and the transport's bounded label for
- * one the transport projected (over 8 MiB), whose file the engine then holds in that bounded form.
- * Which of the two applies is read off the origin's own file, so the bundle is judged against one
- * label and not against whichever agrees. A label with no bundle is the empty value, which agrees
- * only with an origin that has none; a bundle id the engine compacted is compared as it left it.
- */
-function bundleAgrees(origin: Extract<TimelineOrigin, { kind: "log" }>, sourceLabel: string): boolean {
-  const bounded = boundUtf8WithDigest(sourceLabel, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
-  const received = bounded !== sourceLabel && origin.file === bounded ? bounded : sourceLabel;
-  return provenanceAgrees(origin.bundle, bundleOfSource(received) ?? "");
+/** Native log identities preserve case except for the machine digest. */
+function compactLogIdentity(value: string | null, foldAscii = false): string | null {
+  return value === null ? null : boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, foldAscii);
 }
 
-/**
- * Whether a log origin is the one the engine built from an archive text row (`originKind` "log"):
- * `origin_of` in src-tauri/src/event_log/timeline.rs sets file and source to the record's source
- * label, the line to its EventRecordID clamped to a u32, the record id to the EventRecordID, the
- * machine and component to the normalized computer and provider, and the bundle from the source;
- * `compact_timeline_origin` then compacts every text over 256 bytes.
- * EVERY one of them must agree, each through the matcher that reproduces what the engine did:
- * `timelineTextMatches` for file and source, `provenanceAgrees` (normalize first, then compare) for
- * machine, component and bundle. A record id that is not a safe non-negative integer matches nothing.
- */
+/** Match the fields produced by origin_of followed by compact_timeline_origin. */
 export function logOriginNamesRecord(origin: TimelineOrigin, record: EvtxRecord): boolean {
   if (origin.kind !== "log" || record.originKind !== "log") return false;
   const id = record.eventRecordId;
   if (!Number.isSafeInteger(id) || id < 0) return false;
   if (origin.recordId !== id) return false;
   if (origin.line !== Math.min(id, LOG_LINE_MAX)) return false;
-  if (!timelineTextMatches(origin.file, record.sourceLabel)) return false;
-  if (!timelineTextMatches(origin.source, record.sourceLabel)) return false;
-  if (!provenanceAgrees(origin.machine, record.computer)) return false;
-  if (!provenanceAgrees(origin.component, record.provider)) return false;
-  return bundleAgrees(origin, record.sourceLabel);
+  const file = boundUtf8WithDigest(record.sourceLabel, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+  if (origin.file !== file || origin.source !== file) return false;
+
+  const bundle = bundleOfSource(record.sourceLabel);
+  // Projection can truncate the bundle path or bound a field before normalization.
+  const checkProjection =
+    (file !== record.sourceLabel && bundleOfSource(file) !== bundle) ||
+    compactLogIdentity(record.provider, true) !== record.provider ||
+    compactLogIdentity(record.computer, true) !== record.computer;
+  const received = checkProjection ? analysisRecordInput(record).input.record : record;
+  if (origin.machine !== compactLogIdentity(normalizedProvenance(received.computer), true)) return false;
+  if (origin.component !== compactLogIdentity(normalizedProvenance(received.provider))) return false;
+  const receivedBundle = received.sourceLabel === record.sourceLabel ? bundle : bundleOfSource(received.sourceLabel);
+  return origin.bundle === compactLogIdentity(receivedBundle);
 }
 
 /**

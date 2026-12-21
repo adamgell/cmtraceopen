@@ -257,6 +257,22 @@ describe("event-viewer shared font metrics", () => {
     cleanup();
   });
 
+  it("shows provenance when the archive contains only inventory", () => {
+    useEvtxStore.setState({
+      sourceMode: "files",
+      sourcePaths: ["bundle.zip"],
+      archiveMembers: [
+        { path: "bundle.zip::inventory", kind: "directory", outcome: "inventoryOnly" },
+      ],
+    });
+
+    render(<EventLogWorkspace />);
+
+    expect(screen.getByText("1 archive member in this view")).toBeVisible();
+    expect(screen.getByText("Archive member provenance (1)")).toBeVisible();
+    expect(screen.getByText("bundle.zip::inventory: directory inventory only")).toBeInTheDocument();
+  });
+
   it("uses valid grid ownership for flat and grouped rows with interactive marker controls", () => {
     seedEventLog();
     useEvtxStore.setState({ groupBy: ["level"] });

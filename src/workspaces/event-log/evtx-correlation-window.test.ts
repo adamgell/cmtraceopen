@@ -126,6 +126,7 @@ class FakeEngine {
       unplacedPreview: [],
       edgesPreview: [],
       coverageGapsPreview: [],
+      coverageGapSources: offset === 0 ? { sources: [], totalSources: 0 } : null,
       serializedBytes: this.bytesPerReply,
     };
   }
@@ -442,6 +443,20 @@ describe("a reply for a session that is not the one asked about", () => {
       items: [itemAt(998, CENTER - 4_000_000), ...reply.items.slice(1)],
     }));
     dropped(await engine.load({ halfWidthMs: 5_000_000 }));
+  });
+
+  it("drops an initial window that exceeds the requested row limit", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(3) });
+    engine.tamperWindow.set(0, ({ startMs, endMs }) => engine.window(startMs, endMs, 3));
+    dropped(await engine.load({ limit: 2 }));
+    expect(engine.pageCalls).toEqual([]);
+  });
+
+  it("drops a continuation whose session total contradicts the initial window", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(3), replyCap: 2 });
+    const changed = new FakeEngine({ timestamps: everySecond(4) });
+    engine.tamperPage.set(0, ({ offset }) => changed.page(offset, 1));
+    dropped(await engine.load());
   });
 
   it("drops everything read when a page carries more rows than were asked for", async () => {

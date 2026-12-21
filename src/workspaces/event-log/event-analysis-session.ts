@@ -345,7 +345,7 @@ function projectEntryForAnalysis(entry: LogEntry): LogEntry {
   };
 }
 
-function analysisRecordInput(record: EvtxRecord): {
+export function analysisRecordInput(record: EvtxRecord): {
   input: EventLogAnalysisRecordInput;
   serializedBytes: number;
 } {

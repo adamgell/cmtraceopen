@@ -25,7 +25,13 @@
  * - Every cap says how much it left out: nothing is hidden silently, and an unknown count is never
  *   shown as 0.
  */
-import { buildEvidenceIndex, timelineTextMatches } from "./evtx-insights-data";
+import {
+  buildEvidenceIndex,
+  engineTimelineRecordIdentity,
+  isWindowsEvent,
+  recordDetailsLabel,
+  timelineTextMatches,
+} from "./evtx-insights-data";
 import {
   compareStrings,
   derivedTitle,
@@ -97,7 +103,7 @@ const DOCK_NEARBY_LINE_CAP = 4;
 /** The part of the counts-only model the dock reads: one session's rows, partners, gaps and scope. */
 export type DockCounts = Pick<
   CorrelationCounts,
-  "model" | "builtFor" | "linkPartners" | "gaps" | "scope" | "unplacedList" | "updating"
+  "model" | "builtFor" | "linkPartners" | "gaps" | "scope" | "unplacedList" | "unplacedListComplete" | "updating"
 >;
 
 interface DockModelInput {
@@ -192,7 +198,7 @@ interface MarkerFacts {
 
 export interface DockReady {
   kind: "ready";
-  eventId: number;
+  selectionLabel: string;
   centerMs: number;
   halfWidthMs: number;
   /** The session and revision the window was read from. */
@@ -253,6 +259,12 @@ function reasonOfLabel(label: string | null): NearbyReason {
   return "noLoadedLink";
 }
 
+export function dockSelectionLabel(record: EvtxRecord): string {
+  if (isWindowsEvent(record)) return recordDetailsLabel(record);
+  const line = engineTimelineRecordIdentity(record);
+  return line === null ? "log entry" : `log line ${line}`;
+}
+
 /**
  * The origin ids of the window's items that name `record`, found with the origin join's own
  * matchers: an event record against an index of that one record, an archive text row (`originKind`
@@ -308,9 +320,10 @@ export function dockCenterMs(record: EvtxRecord | null): number | null {
 export function buildDockModel(input: DockModelInput): DockModel {
   const { record, window, counts } = input;
   if (record === null) return { kind: "noSelection" };
-  if (dockCenterMs(record) === null) return { kind: "untimed" };
+  const centerMs = dockCenterMs(record);
+  if (centerMs === null) return { kind: "untimed" };
   // A window answers one center. Another selection's window is never shown under this record.
-  if (window === null || window.centerMs !== record.timestampEpoch) return { kind: "unread" };
+  if (window === null || window.centerMs !== centerMs) return { kind: "unread" };
   if (window.windowItems === null) return { kind: "failed", error: window.error };
 
   const paired = counts !== null && counts.builtFor === window.sessionKey;
@@ -396,7 +409,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
 
   // ---- context: everything else in the window, nearest the selected event first ----
   const byDistance = (a: TimelineItem, b: TimelineItem) =>
-    Math.abs(a.timestampMs - record.timestampEpoch) - Math.abs(b.timestampMs - record.timestampEpoch) ||
+    Math.abs(a.timestampMs - centerMs) - Math.abs(b.timestampMs - centerMs) ||
     compareStrings(timelineOriginId(a.origin), timelineOriginId(b.origin));
   const context = drawable
     .filter((item) => !readMembers.has(timelineOriginId(item.origin)))
@@ -419,6 +432,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
     nearby: drawnContext,
     linkPartners: pairedCounts === null ? undefined : pairedCounts.linkPartners,
     selectionIdentified: identified,
+    selectedMemberId: originId,
   });
 
   // ---- entries the selected event shares a non-linking row with are named for it ----
@@ -437,14 +451,14 @@ export function buildDockModel(input: DockModelInput): DockModel {
   const nearby: DockNearbyEntry[] = [...plot.nearby]
     .sort(
       (a, b) =>
-        Math.abs(a.timestampMs - record.timestampEpoch) - Math.abs(b.timestampMs - record.timestampEpoch) ||
+        Math.abs(a.timestampMs - centerMs) - Math.abs(b.timestampMs - centerMs) ||
         compareStrings(a.id, b.id),
     )
     .slice(0, DOCK_NEARBY_LINE_CAP)
     .map((marker) => ({
       id: marker.id,
       entry: marker.entry,
-      deltaMs: marker.timestampMs - record.timestampEpoch,
+      deltaMs: marker.timestampMs - centerMs,
       reason: reasonFor(marker),
     }));
 
@@ -556,22 +570,26 @@ export function buildDockModel(input: DockModelInput): DockModel {
           narrowed: scopeNarrowed,
           unreadSources: input.unreadSources,
           updating,
-          // The same run's own count, from the paired counts only; unpaired is not known.
-          unplacedTotal: pairedCounts === null ? null : pairedCounts.unplacedList.total,
+          // A zero proves absence only when the preview and session status agree.
+          unplacedTotal: pairedCounts === null ||
+            (pairedCounts.unplacedList.total === 0 && !pairedCounts.unplacedListComplete)
+            ? null
+            : pairedCounts.unplacedList.total,
         })
       : null;
 
   const moreSteps = Math.max(0, readMembers.size - steps.length);
   const moreNearby = Math.max(0, allContextCount - nearby.length);
 
-  const open: DockReady["open"] =
-    dockRow !== null
+  const open: DockReady["open"] = updating
+    ? { disabled: "loading" }
+    : dockRow !== null
       ? { rowId: dockRow.id }
       : { disabled: openDisabledReason(selected, paired) };
 
   return {
     kind: "ready",
-    eventId: record.eventId,
+    selectionLabel: dockSelectionLabel(record),
     centerMs: window.centerMs,
     halfWidthMs: window.halfWidthMs,
     sessionKey: window.sessionKey,
@@ -602,7 +620,7 @@ function withArticle(noun: string): string {
 }
 
 /** What activating a marker did or can do, in the words that end its accessible name. */
-function selectabilityPhrase(selectability: MarkerSelectability): string {
+function selectabilityPhrase(selectability: MarkerSelectability, kind: PlotMarker["kind"]): string {
   switch (selectability) {
     case "event":
       return "activate to select this event";
@@ -611,7 +629,7 @@ function selectabilityPhrase(selectability: MarkerSelectability): string {
     case "log":
       return "it is a line of a log file with no record in the grid, so activating it selects nothing";
     case "selected":
-      return "the selected event";
+      return kind === "log" ? "the selected log line" : "the selected event";
     case "ambiguous":
       return "more than one loaded record matches, so activating it selects nothing";
     case "notLoaded":
@@ -669,7 +687,7 @@ export function resolveMarkerClick(origin: TimelineOrigin, records: readonly Evt
  * only a click can settle (does exactly one loaded record match?): pass what the click found.
  */
 export function dockMarkerName(
-  model: Pick<DockReady, "facts" | "plot">,
+  model: Pick<DockReady, "facts" | "plot" | "updating">,
   marker: PlotMarker,
   timeZoneMode: EvtxTimeZoneMode,
   selectability?: MarkerSelectability,
@@ -698,7 +716,7 @@ export function dockMarkerName(
     formatClock(marker.timestampMs, timeZoneMode, true),
     head === "" ? null : head,
     relation,
-    selectabilityPhrase(selectability ?? facts?.selectability ?? "event"),
+    model.updating ? "selection unavailable while updating" : selectabilityPhrase(selectability ?? facts?.selectability ?? "event", marker.kind),
   ]
     .filter((part): part is string => part !== undefined && part !== null)
     .join(", ");

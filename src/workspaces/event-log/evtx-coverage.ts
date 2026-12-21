@@ -428,7 +428,7 @@ interface CoverageState {
   coverageDetails: readonly EvtxCoverageGap[];
   manifestCoverage: readonly EventLogSourceCoverage[];
   coverageGaps: readonly string[];
-  tailCoverageGaps: readonly string[];
+  tailCoverageGaps: readonly EvtxCoverageGap[];
 }
 
 /** `hasUnreadSources` over the store's coverage state, structured, manifest, legacy and live-tail. */
