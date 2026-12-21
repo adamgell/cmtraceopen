@@ -441,9 +441,10 @@ fn rotation_header_states_failure(message: &str) -> bool {
     let failure = FAILURE.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)(?:(?:^|\binventory\s+)rotation|\blogs?\s+(?:rotation|rollover))\s+failed\b",
-            r"|(?:^|[.:;!?]\s+)failed to (?:rotate|roll)\b(?:\s*(?:$|[.,:;!?])",
-            r#"|\s+(?:"[^"]+\.log_?"|(?:(?:[a-z]:[\\/]|\\\\)[^"<>:|?*\r\n]+|\S+)\.log_?\b)"#,
-            r"|\s+(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?\s*(?:$|[.,:;!?])",
+            r"|(?:^|[.:;!?]\s+)failed to (?:rotate|roll)\b(?:",
+            r#"(?:\s+(?:"[^"]+\.log_?"|(?:(?:[a-z]:[\\/]|\\\\)[^"<>:|?*\r\n]+|\S+)\.log_?"#,
+            r"|(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?(?:\s+over)?))?",
+            r"\s*(?:$|[.,:;!?](?:\s|$))",
             r"|\s+(?:rotation|before archive)\b)",
         ))
         .expect("Device Inventory rotation failure regex must compile")
