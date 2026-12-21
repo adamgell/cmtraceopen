@@ -120,7 +120,9 @@ function mappedColumnSpec(id: EvtxMappedColumnId): EvtxColumnSpec {
  * A record set where one event carries twelve values and the rest carry two would otherwise offer
  * ten columns that are empty for almost every row.
  */
-export function discoverInsertionStrings(records: readonly EvtxRecord[]): number {
+export function discoverInsertionStrings(
+  records: readonly Pick<EvtxFilterRecord, "insertionStrings">[]
+): number {
   let widest = 0;
   for (const record of records) {
     widest = Math.max(widest, record.insertionStrings?.length ?? 0);
@@ -207,6 +209,10 @@ export const EVTX_COLUMNS: EvtxColumnSpec[] = [
 
 const COLUMN_IDS = new Set<string>(EVTX_COLUMNS.map((column) => column.id));
 
+export function isFixedColumnId(candidate: string): candidate is EvtxFixedColumnId {
+  return COLUMN_IDS.has(candidate);
+}
+
 /**
  * Fixed columns keyed by id.
  *
@@ -226,7 +232,7 @@ const FIXED_COLUMNS_BY_ID = new Map<string, EvtxColumnSpec>(
  * empty, exactly as an event that the map did not match already does.
  */
 function isKnownColumnId(candidate: string): boolean {
-  if (COLUMN_IDS.has(candidate)) return true;
+  if (isFixedColumnId(candidate)) return true;
   if (stringColumnPosition(candidate) !== null) return true;
   const property = mappedColumnProperty(candidate);
   return property !== null && property.length > 0;

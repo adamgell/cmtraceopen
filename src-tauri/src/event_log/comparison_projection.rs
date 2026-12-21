@@ -23,6 +23,8 @@ pub struct ComparisonProjection {
     pub mapped_properties: HashSet<String>,
     pub all_mapped: bool,
     pub event_data: bool,
+    #[serde(default)]
+    pub insertion_positions: HashSet<usize>,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -74,10 +76,21 @@ pub(super) struct ComparisonRecord<'a> {
     mapped: Vec<&'a MappedColumn>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     event_data: Vec<ComparisonEventValue<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    insertion_strings: Option<Vec<&'a str>>,
 }
 
 #[cfg(any(target_os = "windows", test))]
 impl ComparisonProjection {
+    fn last_insertion_position(&self) -> Option<usize> {
+        if self.insertion_positions.is_empty() {
+            return None;
+        }
+        (1..=10)
+            .rev()
+            .find(|position| self.insertion_positions.contains(position))
+    }
+
     pub(super) fn record<'a>(&self, record: &'a EvtxRecord) -> ComparisonRecord<'a> {
         use ComparisonField as Field;
 
@@ -109,6 +122,23 @@ impl ComparisonProjection {
             } else {
                 Vec::new()
             },
+            insertion_strings: self
+                .last_insertion_position()
+                .zip(record.insertion_strings.as_deref())
+                .map(|(last, slots)| {
+                    slots
+                        .iter()
+                        .take(last)
+                        .enumerate()
+                        .map(|(index, value)| {
+                            if self.insertion_positions.contains(&(index + 1)) {
+                                value.as_str()
+                            } else {
+                                ""
+                            }
+                        })
+                        .collect()
+                }),
             event_data: if self.event_data {
                 record
                     .event_data
@@ -162,6 +192,7 @@ impl QueryBatch {
                 && projection.mapped_properties.is_empty()
                 && !projection.all_mapped
                 && !projection.event_data
+                && projection.last_insertion_position().is_none()
         }) {
             let header = take_record_header(&mut system);
             self.counts.push(ComparisonCountRecord {
@@ -191,6 +222,70 @@ impl QueryBatch {
 mod tests {
     use super::*;
     use serde_json::{json, to_value, to_vec};
+
+    fn insertion_projection(positions: &[usize]) -> ComparisonProjection {
+        serde_json::from_value(json!({
+            "fields": [], "mappedProperties": [], "allMapped": false, "eventData": false,
+            "insertionPositions": positions,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn selected_insertions_preserve_offsets_and_hide_unrequested_text() {
+        let mut sample = record();
+        let counts = ComparisonProjection::default();
+        let mut expected = to_value(counts.record(&sample)).unwrap();
+        let projection = insertion_projection(&[1, 3, 10]);
+        assert_eq!(to_value(projection.record(&sample)).unwrap(), expected);
+
+        let mut slots = vec!["hidden".to_string(); 11];
+        slots[0] = "alpha".into();
+        slots[2] = "gamma".into();
+        slots[9] = "tenth".into();
+        sample.insertion_strings = Some(slots);
+        assert_eq!(to_value(counts.record(&sample)).unwrap(), expected);
+        expected["insertionStrings"] =
+            json!(["alpha", "", "gamma", "", "", "", "", "", "", "tenth"]);
+        assert_eq!(to_value(projection.record(&sample)).unwrap(), expected);
+
+        sample.insertion_strings = Some(Vec::new());
+        expected["insertionStrings"] = json!([]);
+        assert_eq!(to_value(projection.record(&sample)).unwrap(), expected);
+    }
+
+    #[test]
+    fn insertion_only_live_comparison_builds_a_record_without_resolving_text() {
+        use super::super::{event_node::parse_event_xml, rendered};
+        use cmtraceopen_parser::eventmap::MapRegistry;
+
+        let xml = "<Event><EventData><Data>alpha</Data><Data></Data><Data>gamma</Data></EventData></Event>";
+        let parsed = parse_event_xml(xml).unwrap();
+        let projection = insertion_projection(&[3]);
+        let maps = MapRegistry::new();
+        let mut batch = QueryBatch::default();
+        batch.push_event(
+            Some(&projection),
+            &parsed,
+            "Application",
+            |_, _| panic!("insertion-only comparison resolved a message"),
+            |system, fields, message| {
+                rendered::record_from_parts(
+                    &parsed,
+                    system,
+                    fields,
+                    xml,
+                    "Application",
+                    &maps,
+                    message,
+                )
+            },
+        );
+        assert!(batch.counts.is_empty());
+        assert_eq!(batch.records.len(), 1);
+        let payload = to_value(projection.record(&batch.records[0])).unwrap();
+        assert_eq!(payload["insertionStrings"], json!(["", "", "gamma"]));
+    }
 
     fn record() -> EvtxRecord {
         serde_json::from_value(json!({

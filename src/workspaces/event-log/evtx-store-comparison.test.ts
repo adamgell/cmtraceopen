@@ -25,6 +25,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   beginLiveComparison,
   cancelComparison,
+  comparisonProjection,
   countCurrentPeriod,
   getComparisonState,
   isComparisonRequestId,
@@ -355,6 +356,41 @@ describe("routing comparison batches", () => {
     quickFilter: DEFAULT_QUICK_FILTER,
   };
 
+  it("projects only valid visible insertion positions once alongside fixed and mapped fields", () => {
+    expect(comparisonProjection({
+      ...sharedVisibility,
+      quickFilter: { ...DEFAULT_QUICK_FILTER, query: "target", scope: "visibleColumns" },
+      visibleColumns: ["computer", "string:3", "mapped:RemoteHost", "string:3", "string:10", "string:0", "string:11"],
+    })).toStrictEqual({
+      fields: ["computer"],
+      mappedProperties: ["RemoteHost"],
+      insertionPositions: [3, 10],
+      allMapped: false,
+      eventData: false,
+    });
+  });
+
+  it("projects all insertion positions when visible columns are unspecified", () => {
+    expect(comparisonProjection({
+      ...sharedVisibility,
+      quickFilter: { ...DEFAULT_QUICK_FILTER, query: "target", scope: "visibleColumns" },
+    })).toMatchObject({
+      insertionPositions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+      allMapped: true,
+      eventData: false,
+    });
+  });
+
+  it("omits insertion positions for blank and event ID quick filters", () => {
+    for (const quickFilter of [
+      { ...DEFAULT_QUICK_FILTER, query: "  " },
+      { ...DEFAULT_QUICK_FILTER, query: "42", mode: "eventIds" as const },
+    ]) {
+      expect(comparisonProjection({ ...sharedVisibility, quickFilter, visibleColumns: ["string:3"] }))
+        .toStrictEqual({ fields: [], mappedProperties: [], allMapped: false, eventData: false });
+    }
+  });
+
   it("rejects a remote comparison batch from before a webview reload", async () => {
     const originalListeners = new Map(listeners);
     const input = {
@@ -617,6 +653,7 @@ describe("comparing a live source with its previous period", () => {
     expect(comparisonQueries()[0].args).toHaveProperty("comparisonProjection", {
       fields: expect.arrayContaining(["timestamp", "recordId", "computer", "message"]),
       mappedProperties: [],
+      insertionPositions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
       allMapped: true,
       eventData: true,
     });

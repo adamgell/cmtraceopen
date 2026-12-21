@@ -16,7 +16,14 @@
  */
 
 import { create } from "zustand";
-import { EVTX_COLUMNS, mappedColumnProperty, type EvtxFixedColumnId } from "./evtx-columns";
+import {
+  availableColumns,
+  isFixedColumnId,
+  mappedColumnProperty,
+  MAX_INSERTION_STRING_COLUMNS,
+  stringColumnPosition,
+  type EvtxFixedColumnId,
+} from "./evtx-columns";
 import { assertParseResultShape, formatCoverageGap, mergeCoverageGaps, unmatchedReadErrors } from "./evtx-coverage";
 import { isEventRecord, selectVisibleRecords, type VisibleRecordsInput } from "./evtx-filter";
 import {
@@ -692,6 +699,7 @@ type ComparisonField = Exclude<EvtxFixedColumnId, "provider" | "channel" | "even
 export interface ComparisonProjection {
   fields: ComparisonField[];
   mappedProperties: string[];
+  insertionPositions?: number[];
   allMapped: boolean;
   eventData: boolean;
 }
@@ -705,22 +713,31 @@ export function comparisonProjection(visibility: ComparisonVisibility): Comparis
     textQuick !== undefined &&
     (textQuick.scope === "allColumns" || visibility.visibleColumns === undefined);
   const columns = textQuick
-    ? (allMapped ? EVTX_COLUMNS.map((column) => column.id) : visibility.visibleColumns ?? [])
+    ? allMapped
+      ? availableColumns([], MAX_INSERTION_STRING_COLUMNS).map((column) => column.id)
+      : visibility.visibleColumns ?? []
     : [];
   const fields = new Set<ComparisonField>();
   const mappedProperties = new Set<string>();
+  const insertionPositions = new Set<number>();
   if (messageTextCriterionActive(visibility)) fields.add("message");
   for (const column of columns) {
     if (column === "provider" || column === "channel" || column === "eventId" || column === "level") {
       continue;
     }
+    const position = stringColumnPosition(column);
+    if (position !== null) {
+      insertionPositions.add(position);
+      continue;
+    }
     const property = mappedColumnProperty(column);
     if (property !== null) mappedProperties.add(property);
-    else fields.add(column as ComparisonField);
+    else if (isFixedColumnId(column)) fields.add(column);
   }
   return {
     fields: [...fields],
     mappedProperties: [...mappedProperties],
+    ...(insertionPositions.size > 0 ? { insertionPositions: [...insertionPositions] } : {}),
     allMapped,
     eventData: textQuick?.scope === "allColumns",
   };
