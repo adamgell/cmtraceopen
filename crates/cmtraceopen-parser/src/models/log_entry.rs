@@ -182,7 +182,7 @@ pub struct LogEntry {
     pub component: Option<String>,
     /// Unix timestamp in milliseconds (for sorting/merging)
     pub timestamp: Option<i64>,
-    /// Formatted display string: "MM-dd-yyyy HH:mm:ss.fff"
+    /// Display timestamp, which can be present without an absolute instant.
     pub timestamp_display: Option<String>,
     /// Severity level
     pub severity: Severity,

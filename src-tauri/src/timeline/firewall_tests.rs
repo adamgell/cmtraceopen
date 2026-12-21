@@ -29,7 +29,7 @@ fn firewall_timeline_excludes_unplaced_before_counts() {
     )
     .unwrap();
     assert_eq!(timeline.bundle.total_entries, 0);
-    assert_eq!(timeline.bundle.sources[0].firewall_excluded, Some(1));
+    assert_eq!(timeline.bundle.sources[0].timestamp_excluded, Some(1));
     let mixed = format!(
         "{text}#Time Format: UTC\n{}\n{}\n#Time Format: unexpected\n{ROW}\n",
         ROW.replace("2042-04-05 06:07:09", "1970-01-01 00:00:00"),

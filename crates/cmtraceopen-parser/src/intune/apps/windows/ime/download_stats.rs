@@ -226,7 +226,7 @@ pub fn extract_downloads(
 
     for line in lines {
         let msg = &line.message;
-        let timestamp = line.timestamp_utc.as_deref().or(line.timestamp.as_deref());
+        let timestamp = line.evidence_timestamp();
         let timestamp_owned = timestamp.map(|value| value.to_string());
         let Some(analysis) = DownloadLineAnalysis::from_message(msg) else {
             continue;
@@ -641,10 +641,8 @@ fn finalize_download(
         raw_name
     };
 
-    let ts = timestamp
-        .map(|value| value.to_string())
-        .or(partial.last_timestamp)
-        .or(partial.start_time);
+    // A terminal observation cannot inherit the start of the transfer.
+    let ts = timestamp.map(str::to_owned);
 
     Some(DownloadStat {
         content_id: resolved_content_id,

@@ -196,7 +196,7 @@ function xmlEscape(value: string): string {
  * - `sourceLabel`: the manifest entry's path, written by `append_parsed_file`
  *   (`record.source_label = source_path`, parser.rs:1784-1787).
  */
-function toRecord(e: GeneratedEvent): EvtxRecord {
+function toRecord(e: GeneratedEvent): EvtxRecord & { timestampEpoch: number } {
   const channel = CHANNELS[e.chKey].name;
   const epoch = BASE_EPOCH_MS + e.s * 1000;
   const timestamp = new Date(epoch).toISOString();

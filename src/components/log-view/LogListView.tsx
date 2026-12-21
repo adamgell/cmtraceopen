@@ -1,4 +1,5 @@
 import { compareEntryTimes } from "../../lib/firewall-fields";
+import { effectiveTimestamps } from "../../lib/merge-entries";
 import { getBaseName } from "../../lib/file-paths";
 import { FirewallCoverageNotice } from "./FirewallCoverageNotice";
 import {
@@ -131,6 +132,19 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
     [correlatedEntries]
   );
 
+  // A filtered-out header still owns its continuation lines. Keep sort keys
+  // separate from the timestamps shown in the grid.
+  const singleFileTimes = useMemo(() => {
+    if (sortColumn !== "dateTime" || dataSource || sourceOpenMode !== "single-file") return null;
+    if (!entries.some((entry) => entry.timestamp == null) || entries.some((entry) => entry.firewall)) return null;
+    const times = effectiveTimestamps(entries);
+    const keys = new Map<number, number | null>();
+    entries.forEach((entry, index) => {
+      if (entry.timestamp == null) keys.set(entry.id, times[index]);
+    });
+    return keys;
+  }, [entries, dataSource, sourceOpenMode, sortColumn]);
+
   const displayEntries = useMemo(() => {
     let result = entries;
     if (externalFilterRange) {
@@ -146,7 +160,12 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
       const col = getColumnDef(sortColumn);
       const sorted = [...result].sort((a, b) => {
         let cmp: number;
-        if (sortColumn === "dateTime") {
+        if (sortColumn === "dateTime" && singleFileTimes) {
+          const left = a.timestamp ?? singleFileTimes.get(a.id);
+          const right = b.timestamp ?? singleFileTimes.get(b.id);
+          if (left == null || right == null) return Number(left == null) - Number(right == null);
+          cmp = left - right;
+        } else if (sortColumn === "dateTime") {
           // Keep unplaced merged rows last in source order in either direction.
           const leftUndated = a.mergeTimestamp === null;
           const rightUndated = b.mergeTimestamp === null;
@@ -175,7 +194,7 @@ export function LogListView({ dataSource }: { dataSource?: LogListDataSource } =
       return sorted;
     }
     return result;
-  }, [entries, externalFilterRange, filteredIds, sortColumn, sortDir]);
+  }, [entries, externalFilterRange, filteredIds, sortColumn, sortDir, singleFileTimes]);
 
   const selectedEntryIndex = useMemo(
     () => displayEntries.findIndex((entry) => entry.id === selectedId),

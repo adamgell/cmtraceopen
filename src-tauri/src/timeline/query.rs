@@ -439,7 +439,7 @@ mod tests_buckets {
             display_name: format!("src{idx}"),
             color: "#000".into(),
             entry_count: 0,
-            firewall_excluded: None,
+            timestamp_excluded: None,
         }
     }
 

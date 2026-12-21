@@ -2,6 +2,7 @@ import { afterEach, assert, describe, expect, it, vi } from "vitest";
 import {
   formatDisplayDateTime,
   formatDisplayTime,
+  formatLogEntryTimestamp,
   parseDisplayDateTime,
   parseDisplayDateTimeValue,
 } from "./date-time-format";
@@ -65,6 +66,13 @@ describe("parseDisplayDateTime", () => {
 });
 
 describe("display formatting", () => {
+  it.each(["Jul 29 09:15:32", "Jan  1 00:00:00", "09:15:33.250"])(
+    "preserves timestamp text when the epoch is absent (%s)",
+    (timestampDisplay) => {
+      expect(formatLogEntryTimestamp({ timestamp: null, timestampDisplay })).toBe(timestampDisplay);
+    },
+  );
+
   it("formats a parseable value and returns null for an unparseable one", () => {
     expect(formatDisplayDateTime("2026-03-09T14:22:31Z")).toBeTruthy();
     expect(formatDisplayDateTime("not a timestamp")).toBeNull();

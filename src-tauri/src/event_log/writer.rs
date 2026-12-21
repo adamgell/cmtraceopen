@@ -941,7 +941,7 @@ fn record(message: &str) -> EvtxRecord {
         event_record_id: 42,
         event_record_id_text: Some("42".into()),
         timestamp: "2026-08-09T12:00:00Z".into(),
-        timestamp_epoch: 0,
+        timestamp_epoch: Some(1_786_276_800_000),
         provider: "Provider".into(),
         channel: "Application".into(),
         event_id: 326,

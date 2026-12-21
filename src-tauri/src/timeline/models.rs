@@ -79,7 +79,7 @@ pub struct TimelineSourceMeta {
     pub color: String,
     pub entry_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub firewall_excluded: Option<u32>,
+    pub timestamp_excluded: Option<u32>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

@@ -18,6 +18,14 @@
 /** Which clock event times are shown in. */
 export type EvtxTimeZoneMode = "local" | "utc";
 
+/** Match native Option ordering and keep unplaced rows separate from epoch zero. */
+export function compareEventTimes(a: number | null, b: number | null): number {
+  if (a === b) return 0;
+  if (a === null) return -1;
+  if (b === null) return 1;
+  return a - b;
+}
+
 const pad = (value: number, width = 2) => String(value).padStart(width, "0");
 
 /**

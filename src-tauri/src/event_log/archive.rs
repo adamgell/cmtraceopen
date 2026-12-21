@@ -854,7 +854,7 @@ fn text_entry_to_record(entry: LogEntry, source_label: &str) -> EvtxRecord {
         event_record_id,
         event_record_id_text: Some(event_record_id.to_string()),
         timestamp: entry.timestamp_display.unwrap_or_default(),
-        timestamp_epoch: entry.timestamp.unwrap_or_default(),
+        timestamp_epoch: entry.timestamp,
         provider,
         channel,
         event_id: 0,

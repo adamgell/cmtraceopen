@@ -666,7 +666,7 @@ mod tests {
             event_record_id: id,
             event_record_id_text: Some(id.to_string()),
             timestamp: "2026-08-30T12:00:00.000Z".to_string(),
-            timestamp_epoch: i64::try_from(id).unwrap_or(i64::MAX),
+            timestamp_epoch: Some(i64::try_from(id).unwrap_or(i64::MAX)),
             provider: "Provider".to_string(),
             channel: "Application".to_string(),
             event_id: 100,

@@ -83,6 +83,7 @@ fn timeline_event(line_number: u32, timestamp: &str) -> IntuneEvent {
         end_time_epoch: None,
         script_body: None,
         parent_app_guid: None,
+        origin: Default::default(),
     }
 }
 

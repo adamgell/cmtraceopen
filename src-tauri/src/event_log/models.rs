@@ -128,7 +128,8 @@ pub struct EvtxRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_record_id_text: Option<String>,
     pub timestamp: String,
-    pub timestamp_epoch: i64,
+    /// Absolute milliseconds when known. A real Unix epoch timestamp is Some(0).
+    pub timestamp_epoch: Option<i64>,
     pub provider: String,
     pub channel: String,
     pub event_id: u32,

@@ -178,7 +178,9 @@ fn missing_record_digest(record: &EvtxRecord) -> String {
             second = (second ^ u32::from(byte ^ 0xa5)).wrapping_mul(16_777_619);
         }
     };
-    feed(record.timestamp_epoch.to_string().as_bytes());
+    if let Some(epoch) = record.timestamp_epoch {
+        feed(epoch.to_string().as_bytes());
+    }
     feed(b"|");
     feed(record.event_id.to_string().as_bytes());
     feed(b"|");
@@ -345,14 +347,10 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
 }
 
 fn parsed_timestamp_epoch(record: &EvtxRecord) -> Option<i64> {
-    if record.timestamp_epoch != 0 {
-        return Some(record.timestamp_epoch);
+    if record.origin_kind == EvtxOriginKind::Log || record.timestamp_epoch.is_some() {
+        return record.timestamp_epoch;
     }
-    let timestamp = record.timestamp.trim();
-    if timestamp.is_empty() {
-        return None;
-    }
-    crate::parser::windows_event_millis(timestamp)
+    crate::parser::windows_event_millis(record.timestamp.trim())
 }
 
 /// Converts one event, or reports why it has no position.
@@ -418,7 +416,7 @@ fn ordered_records(records: &[EvtxRecord]) -> Vec<OrderedRecord<'_>> {
         .iter()
         .map(|record| {
             let origin = origin_of(record, 0);
-            let timestamp = parsed_timestamp_epoch(record).unwrap_or(0);
+            let timestamp = parsed_timestamp_epoch(record);
             let severity = severity_of(record.level);
             (record, origin, timestamp, severity)
         })
@@ -552,7 +550,7 @@ enum PendingEventItem {
 }
 
 struct PendingEvent {
-    sort_timestamp: i64,
+    sort_timestamp: Option<i64>,
     sort_severity: TimelineSeverity,
     missing_record_base: Option<String>,
     item: PendingEventItem,
@@ -665,7 +663,7 @@ impl TimelineBuilder {
         let mut origin = origin_of(record, 0);
         let origin_was_compacted = compact_timeline_origin(&mut origin);
         let parsed_timestamp = parsed_timestamp_epoch(record);
-        let sort_timestamp = parsed_timestamp.unwrap_or(0);
+        let sort_timestamp = parsed_timestamp;
         let sort_severity = severity_of(record.level);
         let missing_record_base = (matches!(record.origin_kind, EvtxOriginKind::Event)
             && usable_record_id_text(record).is_none()
@@ -861,14 +859,18 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[E
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn record(timestamp_epoch: i64, message: &str, level: EvtxLevel) -> EvtxRecord {
+    fn record(
+        timestamp_epoch: impl Into<Option<i64>>,
+        message: &str,
+        level: EvtxLevel,
+    ) -> EvtxRecord {
         EvtxRecord {
             id: 0,
             // Distinct from event_id below, so a test cannot pass while reading the wrong one.
             event_record_id: 1234,
             event_record_id_text: None,
             timestamp: String::new(),
-            timestamp_epoch,
+            timestamp_epoch: timestamp_epoch.into(),
             provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider"
                 .to_string(),
             channel: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
@@ -959,7 +961,7 @@ mod tests {
     #[test]
     fn an_event_with_no_parsed_timestamp_is_unplaced_rather_than_dated_to_1970() {
         // Epoch zero would put it at the far left of every timeline and imply it happened first.
-        let timeline = build(&[], &[record(0, "undated", EvtxLevel::Error)]);
+        let timeline = build(&[], &[record(None, "undated", EvtxLevel::Error)]);
         assert!(timeline.items.is_empty());
         assert_eq!(timeline.unplaced.len(), 1);
         assert_eq!(
@@ -979,8 +981,8 @@ mod tests {
     }
 
     #[test]
-    fn epoch_zero_uses_non_epoch_text_timestamp_for_placement_and_order() {
-        let mut text_timestamp = record(0, "text timestamp", EvtxLevel::Information);
+    fn missing_epoch_uses_valid_windows_timestamp_for_placement_and_order() {
+        let mut text_timestamp = record(None, "text timestamp", EvtxLevel::Information);
         text_timestamp.timestamp = "2026-08-09T12:00:00.000Z".to_string();
         let earlier = record(2_000, "earlier", EvtxLevel::Information);
 
@@ -999,7 +1001,7 @@ mod tests {
 
     #[test]
     fn an_unplaced_event_still_identifies_itself() {
-        let timeline = build(&[], &[record(0, "undated", EvtxLevel::Error)]);
+        let timeline = build(&[], &[record(None, "undated", EvtxLevel::Error)]);
         match &timeline.unplaced[0].origin {
             TimelineOrigin::Event {
                 channel,
@@ -1020,7 +1022,7 @@ mod tests {
     fn unplaced_items_from_both_sides_are_collected_together() {
         let timeline = build(
             &[entry(None, "continuation line")],
-            &[record(0, "undated event", EvtxLevel::Information)],
+            &[record(None, "undated event", EvtxLevel::Information)],
         );
         assert_eq!(timeline.unplaced.len(), 2);
         assert!(!timeline.is_complete());
@@ -1170,9 +1172,9 @@ mod tests {
         let mut later = record(3_000, "same", EvtxLevel::Information);
         later.event_record_id = 0;
         let mut earlier = later.clone();
-        earlier.timestamp_epoch = 1_000;
+        earlier.timestamp_epoch = Some(1_000);
         let mut middle = later.clone();
-        middle.timestamp_epoch = 2_000;
+        middle.timestamp_epoch = Some(2_000);
         let records = vec![later, earlier, middle];
         let entries = vec![entry(Some(1_500), "log")];
 
@@ -1264,7 +1266,7 @@ mod tests {
 
         for index in 0..RECORD_COUNT {
             let record_id = index as u64 + 1;
-            event.timestamp_epoch = index as i64 + 1;
+            event.timestamp_epoch = Some(index as i64 + 1);
             event.event_record_id = record_id;
             event.event_record_id_text = Some(record_id.to_string());
             builder.push_event_record(&event);
@@ -1658,7 +1660,7 @@ mod tests {
             &[],
             &[
                 record(1_000, "first", EvtxLevel::Information),
-                record(0, "undated", EvtxLevel::Warning),
+                record(None, "undated", EvtxLevel::Warning),
             ],
         );
 
