@@ -1299,6 +1299,54 @@ fn an_unplaceable_reading_never_states_the_verdict() {
 }
 
 #[test]
+fn simultaneous_install_outcomes_cannot_be_ordered_by_evidence_id() {
+    let scenario = "install-failure-with-servicing-corroboration";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle
+        .events
+        .retain(|event| event.context.evidence_ref.evidence_id == "wu-20");
+    assert_eq!(bundle.events.len(), 1);
+    let mut copy = bundle.events[0].clone();
+    copy.context.evidence_ref.evidence_id = "wu-19".into();
+    bundle.events.push(copy);
+    assert_eq!(
+        analyze_update_bundle(&bundle).update_chain.state,
+        UpdateChainState::InstallFailed
+    );
+
+    let success = &mut bundle.events[1];
+    success.event_id = 19;
+    success.message = None;
+    success
+        .named_data
+        .retain(|field| !field.name.eq_ignore_ascii_case("errorCode"));
+    for id in ["wu-19", "wu-21"] {
+        bundle.events[1].context.evidence_ref.evidence_id = id.into();
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            let [tx] = snapshot.update_chain.transactions.as_slice() else {
+                panic!("both outcomes refer to the same update");
+            };
+            assert_eq!(tx.evidence.len(), 2);
+            assert!(tx.readings_are_placed);
+            assert_eq!(tx.state, UpdateTransactionState::InsufficientEvidence);
+            assert_eq!(tx.confidence, IntuneFindingConfidence::Low);
+            assert!(tx.error.is_none());
+            assert_eq!(
+                snapshot.update_chain.state,
+                UpdateChainState::InsufficientEvidence
+            );
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|finding| finding.finding_id.contains("install-failed")));
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
 fn an_install_failure_without_usable_time_does_not_decide_the_update() {
     let scenario = "install-failure-with-servicing-corroboration";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
