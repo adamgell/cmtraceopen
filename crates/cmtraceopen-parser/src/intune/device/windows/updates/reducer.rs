@@ -711,6 +711,7 @@ fn build_transaction(
 fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionState {
     let mut state = UpdateTransactionState::InsufficientEvidence;
     let mut latest = None;
+    let mut reboot_completed = false;
     for observation in observations.iter().rev() {
         if !observation.is_update_client_evidence() {
             continue;
@@ -738,7 +739,10 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
             (UpdatePhase::Install, UpdateOutcome::Failed) => UpdateTransactionState::InstallFailed,
             (UpdatePhase::Install, UpdateOutcome::Succeeded) => UpdateTransactionState::Installed,
             (UpdatePhase::Reboot, UpdateOutcome::Pending) => UpdateTransactionState::RebootPending,
-            (UpdatePhase::Reboot, UpdateOutcome::Succeeded) => UpdateTransactionState::Installed,
+            (UpdatePhase::Reboot, UpdateOutcome::Succeeded) => {
+                reboot_completed = true;
+                UpdateTransactionState::Installed
+            }
             (UpdatePhase::Download, UpdateOutcome::Succeeded)
             | (_, UpdateOutcome::Started)
             | (_, UpdateOutcome::Pending) => UpdateTransactionState::InProgress,
@@ -746,6 +750,19 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
         };
         // Evidence pointers give tied records a stable display order only.
         if latest.is_some() && state != next {
+            use UpdateTransactionState::{Installed, RebootPending};
+
+            // A successful install can still require a restart. A completed
+            // restart and a pending one at the same instant disagree.
+            if !reboot_completed
+                && matches!(
+                    (state, next),
+                    (Installed, RebootPending) | (RebootPending, Installed)
+                )
+            {
+                state = RebootPending;
+                continue;
+            }
             return UpdateTransactionState::InsufficientEvidence;
         }
         latest = instant;
@@ -953,7 +970,12 @@ fn reboot_pending_flag(
     if transactions.is_empty() && !signals.client_evidence_present {
         return None;
     }
-    if client_capture_is_incomplete(coverage) {
+    if client_capture_is_incomplete(coverage)
+        || transactions.iter().any(|transaction| {
+            !transaction.evidence.is_empty()
+                && transaction.state == UpdateTransactionState::InsufficientEvidence
+        })
+    {
         return None;
     }
     Some(false)

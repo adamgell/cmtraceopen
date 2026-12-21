@@ -685,7 +685,10 @@ fn push_reporting_mismatch(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneF
         let Some(service_state) = &transaction.service_state else {
             continue;
         };
-        if transaction.evidence.is_empty() || transaction.service_evidence.is_empty() {
+        if transaction.state == UpdateTransactionState::InsufficientEvidence
+            || transaction.evidence.is_empty()
+            || transaction.service_evidence.is_empty()
+        {
             continue;
         }
         let agrees = match (transaction.state, service_state) {
