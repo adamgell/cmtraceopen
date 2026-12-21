@@ -41,9 +41,15 @@ const { useEvtxStore } = await import("./evtx-store");
 const { ChannelPicker } = await import("./ChannelPicker");
 const { buildEvtxVisualTokens, resolveToken } = await import("./evtx-visual-tokens");
 const { orderChannelNames } = await import("./evtx-channel-order");
-const { WILDCARD_MISSING_REASON } = await import("./evtx-channel-stats");
 const { useLogStore } = await import("../../stores/log-store");
 const { useUiStore } = await import("../../stores/ui-store");
+
+const WILDCARD_MISSING_REASON = "wildcard did not match any filesystem path";
+
+function requireFixture<T>(value: T | null | undefined): T {
+  if (value == null) throw new Error("Missing channel pane fixture");
+  return value;
+}
 
 function channel(
   name: string,
@@ -168,7 +174,7 @@ const DASH = "\u2014";
 
 function evtxRecord(
   channel: string,
-  timestampEpoch: number,
+  timestampEpoch: EvtxRecord["timestampEpoch"],
   level: EvtxLevel = "Information",
 ): EvtxRecord {
   return {
@@ -249,7 +255,7 @@ function rowSparkline(name: string): SVGElement {
 /** What a screen reader gets for a row: the text the checkbox is described by. */
 function rowDescription(name: string): string {
   const box = within(paneRow(name)).getByRole("checkbox");
-  return document.getElementById(box.getAttribute("aria-describedby")!)!.textContent ?? "";
+  return requireFixture(document.getElementById(requireFixture(box.getAttribute("aria-describedby")))).textContent ?? "";
 }
 
 function plottedBins(name: string): number[] {
@@ -281,6 +287,27 @@ describe("the channel pane header and rows", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+  });
+
+  it("keeps other channels visible when a row is missing from the tree or search results", async () => {
+    const stats = await import("./evtx-channel-stats");
+    const build = stats.buildChannelPaneModel;
+    const spy = vi.spyOn(stats, "buildChannelPaneModel").mockImplementation((input) => {
+      const model = build(input);
+      const rows = new Map(model.rows);
+      rows.delete("System");
+      return { ...model, rows };
+    });
+    try {
+      render(<ChannelPicker />);
+      expect(paneRow("Setup")).toBeInTheDocument();
+      expect(document.querySelector('[data-channel-row="System"]')).toBeNull();
+      fireEvent.change(screen.getByPlaceholderText("Filter channels..."), { target: { value: "s" } });
+      expect(paneRow("Setup")).toBeInTheDocument();
+      expect(document.querySelector('[data-channel-row="System"]')).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("reads '{read} of {total} read' with the activity window", () => {
@@ -327,14 +354,14 @@ describe("the channel pane header and rows", () => {
 
   it("hides the visible counts line from assistive technology, since the description says it once", () => {
     render(<ChannelPicker />);
-    const counts = within(paneRow("System")).getByText("2 err").parentElement!;
+    const counts = requireFixture(within(paneRow("System")).getByText("2 err").parentElement);
     expect(counts).toHaveAttribute("aria-hidden", "true");
   });
 
   it("says how many events the sparkline leaves out, and never draws them in bin 0", () => {
     useEvtxStore.setState({
       records: [
-        evtxRecord("System", 0, "Error"),
+        evtxRecord("System", null, "Error"),
         evtxRecord("System", NOW - 48 * HOUR),
         evtxRecord("System", NOW - HOUR),
       ],
@@ -375,7 +402,7 @@ describe("the channel pane header and rows", () => {
   it("describes the checkbox by the row's counts so the numbers reach a screen reader", () => {
     render(<ChannelPicker />);
     const box = within(paneRow("System")).getByRole("checkbox", { name: "Select System" });
-    const description = document.getElementById(box.getAttribute("aria-describedby")!)!;
+    const description = requireFixture(document.getElementById(requireFixture(box.getAttribute("aria-describedby"))));
     expect(description).toHaveTextContent("2 err");
     expect(description).toHaveTextContent("1 warn");
   });
@@ -388,7 +415,7 @@ describe("the channel pane header and rows", () => {
   });
 
   it("does not let a tail gap change what was read", () => {
-    useEvtxStore.setState({ tailCoverageGaps: ["System: live tail unavailable (not supported)"] });
+    useEvtxStore.setState({ tailCoverageGaps: [gapRecord("System", "tailStart", "live tail unavailable (not supported)")] });
     render(<ChannelPicker />);
     expect(paneRow("System")).toHaveAttribute("data-channel-state", "read");
   });
@@ -399,7 +426,7 @@ describe("the channel pane header and rows", () => {
     expect(selected.style.backgroundColor).toBe(tokens.colorPaletteBlueBackground2);
     expect(selected.style.boxShadow).toContain(tokens.colorPaletteBlueBorderActive);
     expect(selected.style.boxShadow).toContain("inset 3px 0 0");
-    const selectedBar = selected.querySelector<SVGElement>("rect[data-bin]")!;
+    const selectedBar = requireFixture(selected.querySelector<SVGElement>("rect[data-bin]"));
     expect(selectedBar.style.fill).toBe(tokens.colorPaletteBlueForeground2);
 
     const plain = paneRow("Application");
@@ -413,7 +440,7 @@ describe("the channel pane header and rows", () => {
     });
     render(<ChannelPicker />);
     const swatch = (name: string) =>
-      paneRow(name).querySelector<HTMLElement>('span[aria-hidden="true"][style*="border-radius"]')!;
+      requireFixture(paneRow(name).querySelector<HTMLElement>('span[aria-hidden="true"][style*="border-radius"]'));
     const inTree = swatch("System").style.backgroundColor;
     expect(inTree).not.toBe("");
     // Application and System are Windows Logs 0 and 2, so their colors differ.
@@ -450,11 +477,11 @@ describe("the channel pane header and rows", () => {
       useUiStore.setState({ logListFontSize: size });
       const metrics = getLogListMetrics(size);
       render(<ChannelPicker />);
-      const label = paneRow("System").querySelector("label")!;
+      const label = requireFixture(paneRow("System").querySelector("label"));
       expect(label.style.height).toBe(`${metrics.rowHeight}px`);
-      expect(label.parentElement!.style.fontSize).toBe(`${metrics.fontSize}px`);
+      expect(requireFixture(label.parentElement).style.fontSize).toBe(`${metrics.fontSize}px`);
       expect(screen.getByText("2 err").style.color).not.toBe("");
-      expect(screen.getByText("2 err").parentElement!.style.fontSize).toBe(
+      expect(requireFixture(screen.getByText("2 err").parentElement).style.fontSize).toBe(
         `${Math.max(10, metrics.fontSize - 3)}px`,
       );
       expect(screen.getByText("Windows Logs").style.fontSize).toBe(
@@ -465,7 +492,7 @@ describe("the channel pane header and rows", () => {
 
   it("keeps the pane exactly as wide as the layout sets it, with its border and resize handle", () => {
     render(<ChannelPicker />);
-    const pane = document.getElementById("evtx-channel-pane")!;
+    const pane = requireFixture(document.getElementById("evtx-channel-pane"));
     expect(pane.style.width).toBe("250px");
     expect(pane.style.borderRight).toBe(`1px solid ${tokens.colorNeutralStroke2}`);
     expect(screen.getByRole("separator", { name: "Resize channel pane" })).toBeInTheDocument();
@@ -512,6 +539,32 @@ describe("which groups start open", () => {
       screen.getByRole("button", { name: "Expand Applications and Services Logs" }),
     ).toBeInTheDocument();
     expect(rowExists("Contoso-AAD/Operational")).toBe(false);
+  });
+
+  it("collapses the AppServices folder independently of Applications and Services Logs", () => {
+    const names = ["AppServices/Admin", "AppServices/Operational", "Other/Admin"];
+    resetPane({
+      channels: names.map((name) => channel(name, "enabled")),
+      loadedChannels: new Set(names),
+      records: [evtxRecord("AppServices/Admin", NOW - HOUR), evtxRecord("Other/Admin", NOW)],
+    });
+    render(<ChannelPicker />);
+
+    // Both populated folders start open. Close and reopen their common parent.
+    const parent = () => screen.getByRole("button", { name: "Collapse Applications and Services Logs" });
+    fireEvent.click(parent());
+    revealServiceChannels();
+    for (const name of names) expect(rowExists(name)).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse AppServices" }));
+    expect(parent()).toHaveAttribute("aria-expanded", "true");
+    expect(rowExists("Other/Admin")).toBe(true);
+    expect(rowExists("AppServices/Admin")).toBe(false);
+    expect(rowExists("AppServices/Operational")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand AppServices" }));
+    expect(parent()).toHaveAttribute("aria-expanded", "true");
+    for (const name of names) expect(rowExists(name)).toBe(true);
   });
 
   it("opens a group when its first events arrive, but not one the operator closed", () => {
@@ -1125,7 +1178,7 @@ describe("a row that is not complete says why in text", () => {
     expect(description).toContain("Partial: some events may be missing");
     expect(description).toContain("Why: record 7 could not be decoded; chunk 2 was zero-filled");
     // The tooltip says the same, but it is not the only carrier.
-    expect(paneRow("System").querySelector("label")!.getAttribute("title")).toContain(
+    expect(requireFixture(paneRow("System").querySelector("label")).getAttribute("title")).toContain(
       "record 7 could not be decoded",
     );
   });
@@ -1161,11 +1214,11 @@ describe("the description is read once, and reads cleanly", () => {
     });
     render(<ChannelPicker />);
     const box = within(paneRow("System")).getByRole("checkbox");
-    const node = document.getElementById(box.getAttribute("aria-describedby")!)!;
+    const node = requireFixture(document.getElementById(requireFixture(box.getAttribute("aria-describedby"))));
     expect(node).toHaveAttribute("aria-hidden", "true");
     expect(node.textContent).toMatch(/^1 event, 0 errors, 0 warnings\./);
     // aria-describedby still names it, so the checkbox is described by it.
-    expect(box).toHaveAccessibleDescription(node.textContent!);
+    expect(box).toHaveAccessibleDescription(requireFixture(node.textContent));
   });
 
   it("does not speak a sha256 digest, but keeps it in the tooltip", () => {
@@ -1184,15 +1237,15 @@ describe("the description is read once, and reads cleanly", () => {
     render(<ChannelPicker />);
     // A service-tree row sits in a group that starts closed: nothing in it holds events.
     fireEvent.click(screen.getByRole("button", { name: "Expand Applications and Services Logs" }));
-    const description = document
+    const description = requireFixture(requireFixture(document
       .getElementById(
-        within(paneRow("Corrupt")).getByRole("checkbox").getAttribute("aria-describedby")!,
-      )!
-      .textContent!;
+        requireFixture(within(paneRow("Corrupt")).getByRole("checkbox").getAttribute("aria-describedby")),
+      ))
+      .textContent);
     expect(description).toContain("Why: member could not be parsed");
     expect(description).not.toContain("sha256");
     expect(description).not.toContain(digest);
-    expect(paneRow("Corrupt").querySelector("label")!.getAttribute("title")).toContain(digest);
+    expect(requireFixture(paneRow("Corrupt").querySelector("label")).getAttribute("title")).toContain(digest);
   });
 });
 
@@ -1225,7 +1278,7 @@ describe("gaps that reach no row", () => {
     useEvtxStore.setState({
       coverageDetails: [
         gapRecord("<coverage>", "limit", "4096 further coverage gaps were coalesced"),
-        gapRecord("C:\\logs\\Sys*.evtx", "missing", WILDCARD_MISSING_REASON),
+        gapRecord("C:\\logs\\Sys*.evtx", "unmatchedWildcard", WILDCARD_MISSING_REASON),
       ],
     });
     render(<ChannelPicker />);
@@ -1243,7 +1296,7 @@ describe("gaps that reach no row", () => {
   it("counts a repeated gap once, and lists at most five reasons before 'and N more'", () => {
     useEvtxStore.setState({
       coverageGaps: Array.from({ length: 7 }, (_, i) => `Elsewhere${i}: not read (gone)`),
-      tailCoverageGaps: ["Elsewhere0: not read (gone)"],
+      tailCoverageGaps: [gapRecord("Elsewhere0", "tailDelivery", "not read (gone)")],
     });
     render(<ChannelPicker />);
     expect(screen.getByText("1 channel \u00B7 7 not attributed to a channel")).toBeInTheDocument();
@@ -1329,7 +1382,7 @@ describe("live tail gaps", () => {
     vi.useRealTimers();
   });
 
-  const tailing = (tailCoverageGaps: string[]) =>
+  const tailing = (tailCoverageGaps: EvtxCoverageGap[]) =>
     resetPane({
       channels: [channel("System", "enabled")],
       loadedChannels: new Set(["System"]),
@@ -1344,7 +1397,7 @@ describe("live tail gaps", () => {
     "System: subscription callback reported an error",
     "System: 3 events could not be read and are missing from this view",
   ])("marks the row partial for %s", (gapText) => {
-    tailing([gapText]);
+    tailing([gapRecord("System", "tailDelivery", gapText.replace("System: ", ""))]);
     render(<ChannelPicker />);
     expect(paneRow("System")).toHaveAttribute("data-channel-state", "partial");
     expect(paneRow("System")).toHaveTextContent("partial");
@@ -1352,7 +1405,7 @@ describe("live tail gaps", () => {
   });
 
   it("leaves the row read for a tail that was unavailable, not one that lost events", () => {
-    tailing(["System: live tail unavailable (not supported)"]);
+    tailing([gapRecord("System", "tailStart", "live tail unavailable (not supported)")]);
     render(<ChannelPicker />);
     expect(paneRow("System")).toHaveAttribute("data-channel-state", "read");
   });
@@ -1405,7 +1458,7 @@ describe("text logs from archives", () => {
 
   it("shows an entry count and none of an event channel's marks", () => {
     render(<ChannelPicker />);
-    const row = textLogRow()!;
+    const row = requireFixture(textLogRow());
     expect(row).toHaveTextContent("2 entries");
     // No swatch, no sparkline, no error or warning counts, no read state.
     expect(row.querySelector("svg")).toBeNull();
@@ -1421,12 +1474,12 @@ describe("text logs from archives", () => {
 
   it("keeps its checkbox, which gates whether the records are shown", () => {
     render(<ChannelPicker />);
-    const box = within(textLogRow()!).getByRole("checkbox", { name: `Select ${MEMBER}` });
+    const box = within(requireFixture(textLogRow())).getByRole("checkbox", { name: `Select ${MEMBER}` });
     expect(box).toBeChecked();
     fireEvent.click(box);
     expect(useEvtxStore.getState().selectedChannels.has(MEMBER)).toBe(false);
     expect(useEvtxStore.getState().selectedChannels.has("System")).toBe(true);
-    expect(document.getElementById(box.getAttribute("aria-describedby")!)).toHaveTextContent(
+    expect(document.getElementById(requireFixture(box.getAttribute("aria-describedby")))).toHaveTextContent(
       "2 entries. A text log from an archive, not an event channel.",
     );
   });
@@ -1451,7 +1504,7 @@ describe("text logs from archives", () => {
       sourceType: { file: { path: "C:\\cases\\bundle.zip::logs/AAD.evtx" } },
     };
     const swatch = (name: string) =>
-      paneRow(name).querySelector<HTMLElement>('span[aria-hidden="true"][style*="border-radius"]')!;
+      requireFixture(paneRow(name).querySelector<HTMLElement>('span[aria-hidden="true"][style*="border-radius"]'));
     const channels = (extra: EvtxChannelInfo[]) => [
       {
         name: "System",
@@ -1503,13 +1556,13 @@ describe("text-log members carry their coverage", () => {
     originKind: "log" as const,
   });
   const textLogRow = () =>
-    [...document.querySelectorAll<HTMLElement>("[data-text-log-row]")].find(
+    requireFixture([...document.querySelectorAll<HTMLElement>("[data-text-log-row]")].find(
       (row) => row.getAttribute("data-text-log-row") === MEMBER,
-    )!;
+    ));
   const describedBy = (row: HTMLElement) =>
-    document.getElementById(
-      row.querySelector('input[type="checkbox"]')!.getAttribute("aria-describedby")!,
-    )!;
+    requireFixture(document.getElementById(
+      requireFixture(requireFixture(row.querySelector('input[type="checkbox"]')).getAttribute("aria-describedby")),
+    ));
 
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -1535,10 +1588,10 @@ describe("text-log members carry their coverage", () => {
     expect(row).toHaveAttribute("data-text-log-state", "partial");
     expect(row).toHaveTextContent("partial");
     expect(row).toHaveTextContent("2 entries");
-    const description = describedBy(row).textContent!;
+    const description = requireFixture(describedBy(row).textContent);
     expect(description).toContain("Partial: some entries may be missing");
     expect(description).toContain(`Why: ${reason}`);
-    expect(row.querySelector("label")!.getAttribute("title")).toContain(reason);
+    expect(requireFixture(row.querySelector("label")).getAttribute("title")).toContain(reason);
   });
 
   it("shows a member nothing was kept from as not read, with a dash and no zero", () => {
@@ -1613,12 +1666,12 @@ describe("the pane's rows follow orderChannelNames", () => {
 
   it("draws each row's swatch in channelColor(i) for its place in that order", () => {
     render(<ChannelPicker />);
-    const light = getAllThemes().find((theme) => theme.id === "light")!;
+    const light = requireFixture(getAllThemes().find((theme) => theme.id === "light"));
     const visual = buildEvtxVisualTokens(light);
     orderChannelNames(NAMES).forEach((name, index) => {
-      const swatch = paneRow(name).querySelector<HTMLElement>(
+      const swatch = requireFixture(paneRow(name).querySelector<HTMLElement>(
         'span[aria-hidden="true"][style*="border-radius"]',
-      )!;
+      ));
       expect(toHex(swatch.style.backgroundColor)).toBe(visual.channelColor(index));
     });
   });
@@ -1648,8 +1701,8 @@ describe("the dim cue and the eyebrow keep the designed color where it reads", (
   const colors = () => ({
     eyebrow: screen.getByText("Channels").style.color,
     headerCount: screen.getByText(/ read \u00B7 /).style.color,
-    unavailableName: paneRow("Security").querySelector("label")!.style.color,
-    name: paneRow("System").querySelector("label")!.style.color,
+    unavailableName: requireFixture(paneRow("Security").querySelector("label")).style.color,
+    name: requireFixture(paneRow("System").querySelector("label")).style.color,
   });
 
   it("uses Foreground3 for the eyebrow, the header count and an unavailable name where it passes 4.5:1", () => {
@@ -1732,6 +1785,30 @@ describe("the live tail footer", () => {
     render(<ChannelPicker />);
     expect(screen.queryByRole("button", { name: /start live tail|stop live tail/i })).toBeNull();
     expect(screen.getAllByRole("button", { name: /live tail/i })).toHaveLength(1);
+  });
+
+  it("blocks conflicting actions only while the displayed source is clearing", () => {
+    const previous = useEvtxStore.getState().clearingMachines;
+    useEvtxStore.setState({
+      selectedChannels: new Set(["System", "Application"]),
+      loadedChannels: new Set(["System"]),
+      clearingMachines: new Map(),
+    });
+    try {
+      render(<ChannelPicker />);
+      const select = screen.getByLabelText("Channel to clear");
+      fireEvent.change(select, { target: { value: "System" } });
+      const controls = [select, ...["Load 1", "Refresh", "Resume live tail", "Clear"].map(
+        (name) => screen.getByRole("button", { name }),
+      )];
+      for (const control of controls) expect(control).toBeEnabled();
+      act(() => useEvtxStore.setState({ clearingMachines: new Map([[null, Promise.resolve()]]) }));
+      for (const control of controls) expect.soft(control).toBeDisabled();
+      act(() => useEvtxStore.setState({ clearingMachines: new Map([["other-host", Promise.resolve()]]) }));
+      for (const control of controls) expect(control).toBeEnabled();
+    } finally {
+      act(() => useEvtxStore.setState({ clearingMachines: previous }));
+    }
   });
 
   it("is disabled while a load runs", () => {
@@ -1880,7 +1957,7 @@ function measurePane(container: HTMLElement, theme: CMTraceTheme): MeasuredPair[
     'span[aria-hidden="true"][style*="border-radius"]',
   )) {
     const background = swatch.style.backgroundColor;
-    const onto = surface(swatch.parentElement!);
+    const onto = surface(requireFixture(swatch.parentElement));
     if (background === "" || background === "transparent") {
       // A hollow mark (the idle live-tail ring) is drawn by its border alone.
       const ring = /solid (.+)$/.exec(swatch.style.border)?.[1];
@@ -1910,7 +1987,7 @@ function measurePane(container: HTMLElement, theme: CMTraceTheme): MeasuredPair[
   for (const bar of container.querySelectorAll<SVGElement>("rect[data-bin]")) {
     pairs.push({
       what: `sparkline bar ${bar.style.fill}`,
-      ratio: contrastRatio(resolve(bar.style.fill), surface(bar.parentElement!)),
+      ratio: contrastRatio(resolve(bar.style.fill), surface(requireFixture(bar.parentElement))),
       minimum: 3,
     });
   }

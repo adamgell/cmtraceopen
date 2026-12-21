@@ -1,5 +1,3 @@
-use chrono::{NaiveDateTime, Timelike};
-
 pub(super) fn is_canonical_rotation_number(value: u32) -> bool {
     value != 0
 }
@@ -19,8 +17,6 @@ pub(super) fn parse_canonical_rotation_number(value: &str) -> Option<u32> {
 /// Timestamped rotations use exactly `YYYYMMDD-HHMMSS`.
 pub(super) fn is_canonical_rotation_timestamp(value: &str) -> bool {
     value.len() == "YYYYMMDD-HHMMSS".len()
-        && NaiveDateTime::parse_from_str(value, "%Y%m%d-%H%M%S").is_ok_and(|timestamp| {
-            timestamp.nanosecond() < 1_000_000_000
-                && timestamp.format("%Y%m%d-%H%M%S").to_string() == value
-        })
+        && jiff::civil::DateTime::strptime("%Y%m%d-%H%M%S", value)
+            .is_ok_and(|timestamp| timestamp.strftime("%Y%m%d-%H%M%S").to_string() == value)
 }

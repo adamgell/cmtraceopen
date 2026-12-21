@@ -97,6 +97,7 @@ const REJECTED_COMMANDS = [
 
 /** Native-only operations that a browser run must never report as successful. */
 const BROWSER_UNAVAILABLE_COMMANDS = [
+  "graph_authenticate_app_registration",
   "register_log_file_handler",
   "open_windows_default_apps",
 ];
@@ -106,7 +107,7 @@ export const TAURI_SHIM_SCRIPT = `
 (function () {
   if (window.__TAURI_INTERNALS__) return; // Already set by a real Tauri WebView
 
-  window.__e2e_ipc_overrides__ = {};
+  window.__e2e_ipc_overrides__ ??= {};
 
   const defaults = ${JSON.stringify(DEFAULT_RESPONSES)};
   const rejectedCommands = new Set(${JSON.stringify(REJECTED_COMMANDS)});

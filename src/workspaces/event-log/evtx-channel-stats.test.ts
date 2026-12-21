@@ -7,10 +7,11 @@ import {
   describeCorrelatedState,
   recordTimestampMs,
   scaleActivityBars,
+  serviceGroupKey,
   summarizeLogSources,
-  WILDCARD_MISSING_REASON,
   type ChannelPaneInput,
 } from "./evtx-channel-stats";
+import { formatCoverageGap } from "./evtx-coverage";
 import type {
   EvtxChannelInfo,
   EvtxCoverageGap,
@@ -18,6 +19,12 @@ import type {
   EvtxRecord,
 } from "./types";
 
+const WILDCARD_MISSING_REASON = "wildcard did not match any filesystem path";
+
+function requireFixture<T>(value: T | undefined): T {
+  if (value === undefined) throw new Error("Missing channel statistics fixture");
+  return value;
+}
 const HOUR = 60 * 60 * 1000;
 const NOW = Date.UTC(2026, 9, 10, 12, 0, 0);
 const DAY_START = NOW - 24 * HOUR;
@@ -25,7 +32,7 @@ const BIN_MS = HOUR; // 24 h over 24 bins
 
 function record(
   channel: string,
-  timestampEpoch: number,
+  timestampEpoch: EvtxRecord["timestampEpoch"],
   level: EvtxLevel = "Information",
 ): EvtxRecord {
   return {
@@ -59,14 +66,16 @@ function file(name: string, path = `C:\\logs\\${name.replace(/\//g, "%4")}.evtx`
 }
 
 describe("recordTimestampMs", () => {
-  it("returns a positive finite epoch and nothing else", () => {
+  it("preserves signed Unix milliseconds and leaves missing or invalid epochs unplaced", () => {
     expect(recordTimestampMs(record("A", NOW))).toBe(NOW);
-    // 0 is the backend's "no timestamp" sentinel (parsed_timestamp_epoch in timeline.rs).
-    expect(recordTimestampMs(record("A", 0))).toBeNull();
+    expect(recordTimestampMs(record("A", 0))).toBe(0);
+    expect(recordTimestampMs(record("A", -11_644_473_600_000))).toBe(-11_644_473_600_000);
+    const missing = { ...record("A", null), timestamp: new Date(NOW).toISOString() };
+    expect(recordTimestampMs(missing)).toBeNull();
     expect(recordTimestampMs(record("A", Number.NaN))).toBeNull();
     expect(recordTimestampMs(record("A", Number.POSITIVE_INFINITY))).toBeNull();
-    // A FILETIME zero converted to Unix milliseconds predates any event log.
-    expect(recordTimestampMs(record("A", -11_644_473_600_000))).toBeNull();
+    expect(recordTimestampMs(record("A", 0.5))).toBeNull();
+    expect(recordTimestampMs(record("A", Number.MAX_SAFE_INTEGER + 1))).toBeNull();
   });
 });
 
@@ -93,7 +102,7 @@ describe("computeChannelStats", () => {
   it("anchors a finite window at now and splits it into 24 equal bins", () => {
     const result = computeChannelStats([record("System", NOW - 30 * 60 * 1000)], options);
     expect(result.span).toEqual({ startMs: DAY_START, endMs: NOW });
-    const bins = result.byChannel.get("System")!.bins;
+    const bins = requireFixture(result.byChannel.get("System")).bins;
     expect(bins).toHaveLength(CHANNEL_ACTIVITY_BINS);
     expect(CHANNEL_ACTIVITY_BINS).toBe(24);
     expect(bins.filter((count) => count > 0)).toHaveLength(1);
@@ -110,7 +119,7 @@ describe("computeChannelStats", () => {
       ],
       options,
     );
-    const bins = byChannel.get("A")!.bins;
+    const bins = requireFixture(byChannel.get("A")).bins;
     expect(bins[0]).toBe(1);
     expect(bins[4]).toBe(1);
     expect(bins[5]).toBe(1);
@@ -118,23 +127,19 @@ describe("computeChannelStats", () => {
     expect(bins.reduce((sum, count) => sum + count, 0)).toBe(4);
   });
 
-  it("does not place an event without a timestamp in any bin, least of all bin 0", () => {
+  it("separates missing timestamps from valid instants outside the window", () => {
     const { byChannel } = computeChannelStats(
       [
-        record("A", 0, "Error"),
+        record("A", null, "Error"),
         record("A", Number.NaN, "Warning"),
         record("A", -1),
+        record("A", 0),
         record("A", NOW - 2 * HOUR),
       ],
       options,
     );
-    const stats = byChannel.get("A")!;
-    // They are events the channel holds, so they still count in the totals ...
-    expect(stats.total).toBe(4);
-    expect(stats.errors).toBe(1);
-    expect(stats.warnings).toBe(1);
-    // ... but they are not plotted anywhere, and the pane can say how many.
-    expect(stats.unplaced).toBe(3);
+    const stats = requireFixture(byChannel.get("A"));
+    expect(stats).toMatchObject({ total: 5, errors: 1, warnings: 1, unplaced: 2, outsideSpan: 2 });
     expect(stats.bins[0]).toBe(0);
     expect(stats.bins.reduce((sum, count) => sum + count, 0)).toBe(1);
   });
@@ -144,7 +149,7 @@ describe("computeChannelStats", () => {
       [record("A", DAY_START - 1), record("A", NOW + 1), record("A", NOW - HOUR)],
       options,
     );
-    const stats = byChannel.get("A")!;
+    const stats = requireFixture(byChannel.get("A"));
     expect(stats.total).toBe(3);
     expect(stats.outsideSpan).toBe(2);
     expect(stats.unplaced).toBe(0);
@@ -152,26 +157,25 @@ describe("computeChannelStats", () => {
     expect(stats.bins.reduce((sum, count) => sum + count, 0)).toBe(1);
   });
 
-  it("spans earliest to latest placed record for All time, shared by every channel", () => {
-    const first = NOW - 10 * HOUR;
-    const last = NOW - HOUR;
+  it("places negative, zero and positive epochs in the shared All time bins", () => {
     const result = computeChannelStats(
-      [record("A", first), record("B", last), record("B", 0), record("A", (first + last) / 2)],
+      [record("A", -HOUR), record("B", HOUR), record("B", null), record("A", 0)],
       { nowMs: NOW, timeWindow: "all" },
     );
-    expect(result.span).toEqual({ startMs: first, endMs: last });
-    expect(result.byChannel.get("A")!.bins[0]).toBe(1);
-    expect(result.byChannel.get("B")!.bins[23]).toBe(1);
-    expect(result.byChannel.get("B")!.unplaced).toBe(1);
+    expect(result.span).toEqual({ startMs: -HOUR, endMs: HOUR });
+    expect(requireFixture(result.byChannel.get("A")).bins[0]).toBe(1);
+    expect(requireFixture(result.byChannel.get("A")).bins[12]).toBe(1);
+    expect(requireFixture(result.byChannel.get("B")).bins[23]).toBe(1);
+    expect(requireFixture(result.byChannel.get("B")).unplaced).toBe(1);
   });
 
   it("has no span, and flat bins, when All time holds no placed record", () => {
-    const result = computeChannelStats([record("A", 0), record("A", Number.NaN)], {
+    const result = computeChannelStats([record("A", null), record("A", Number.NaN)], {
       nowMs: NOW,
       timeWindow: "all",
     });
     expect(result.span).toBeNull();
-    const stats = result.byChannel.get("A")!;
+    const stats = requireFixture(result.byChannel.get("A"));
     expect(stats.total).toBe(2);
     expect(stats.unplaced).toBe(2);
     expect(stats.bins.every((count) => count === 0)).toBe(true);
@@ -183,7 +187,7 @@ describe("computeChannelStats", () => {
       timeWindow: "all",
     });
     expect(result.span).toEqual({ startMs: NOW, endMs: NOW + 1 });
-    expect(result.byChannel.get("A")!.bins[0]).toBe(2);
+    expect(requireFixture(result.byChannel.get("A")).bins[0]).toBe(2);
   });
 
   it("returns an empty result for no records", () => {
@@ -308,6 +312,58 @@ describe("buildChannelPaneModel", () => {
       }),
     );
     expect(model.rows.get("Security")?.state).toBe("accessDenied");
+  });
+
+  it("keeps the remote denial on Security when every core query failed and the mode cleared", () => {
+    const detail = {
+      ...gap("SRV01/Security", "record", `not read (${SECURITY_REFUSAL})`),
+      remoteMachine: "SRV01",
+    };
+    const model = buildChannelPaneModel(
+      paneInput({
+        sourceMode: null,
+        remoteMachine: "SRV01",
+        channels: [live("Security"), live("Microsoft-Windows-TaskScheduler/Operational")],
+        coverageDetails: [detail],
+        legacyCoverage: [formatCoverageGap(detail)],
+      }),
+    );
+    expect(model.rows.get("Security")).toMatchObject({
+      state: "accessDenied",
+      reasons: [detail.reason],
+    });
+    expect(model.rows.get("Microsoft-Windows-TaskScheduler/Operational")).toMatchObject({
+      state: "notLoaded",
+      reasons: [],
+    });
+    expect(model.readCount).toBe(0);
+    expect(model.totalCount).toBe(2);
+    expect(model.unattributed).toEqual({ count: 0, reasons: [] });
+  });
+
+  it("keeps a local denial on its bare channel when no mode is set", () => {
+    const model = buildChannelPaneModel(
+      paneInput({
+        sourceMode: null,
+        channels: [live("Security")],
+        coverageDetails: [gap("Security", "record", SECURITY_REFUSAL)],
+      }),
+    );
+    expect(model.rows.get("Security")?.state).toBe("needsElevation");
+    expect(model.unattributed.count).toBe(0);
+  });
+
+  it("does not assign a remote refusal to an exported channel with the same name", () => {
+    const model = buildChannelPaneModel(
+      paneInput({
+        sourceMode: "files",
+        remoteMachine: "SRV01",
+        channels: [file("Security")],
+        coverageDetails: [gap("SRV01/Security", "record", SECURITY_REFUSAL)],
+      }),
+    );
+    expect(model.rows.get("Security")?.state).toBe("read");
+    expect(model.unattributed).toEqual({ count: 1, reasons: [`SRV01/Security: ${SECURITY_REFUSAL}`] });
   });
 
   it("attributes a gap that only the legacy string carries (a thrown query)", () => {
@@ -518,7 +574,7 @@ describe("buildChannelPaneModel", () => {
     });
 
     it("never gives it numbers", () => {
-      const row = buildChannelPaneModel(input).rows.get("Security")!;
+      const row = requireFixture(buildChannelPaneModel(input).rows.get("Security"));
       expect(row.state).not.toBe("read");
       expect(row.stats.bins.every((count) => count === 0)).toBe(true);
     });
@@ -613,9 +669,9 @@ describe("defaultExpandedGroups", () => {
     expect(open.has("Windows Logs")).toBe(true);
     expect(open.has("AppServices")).toBe(true);
     // The folder that holds the channel with records is open ...
-    expect(open.has("Contoso-AAD")).toBe(true);
+    expect(open.has(serviceGroupKey("Contoso-AAD"))).toBe(true);
     // ... a sibling folder whose channel was loaded but holds nothing is not.
-    expect(open.has("Fabrikam-Other")).toBe(false);
+    expect(open.has(serviceGroupKey("Fabrikam-Other"))).toBe(false);
   });
 
   it("does not open a group for a channel that is loaded and empty, or not read", () => {
@@ -626,7 +682,7 @@ describe("defaultExpandedGroups", () => {
       }),
     );
     expect(open.has("AppServices")).toBe(false);
-    expect(open.has("Contoso-AAD")).toBe(false);
+    expect(open.has(serviceGroupKey("Contoso-AAD"))).toBe(false);
   });
 
   it("does not open a group for a row that shows no numbers, whatever records the store holds", () => {
@@ -650,7 +706,7 @@ describe("defaultExpandedGroups", () => {
         coverageDetails: [gap("Contoso-AAD/Admin", "record", "record 7 could not be decoded")],
       }),
     );
-    expect(open.has("Contoso-AAD")).toBe(true);
+    expect(open.has(serviceGroupKey("Contoso-AAD"))).toBe(true);
   });
 });
 
@@ -683,6 +739,66 @@ describe("files mode: a gap belongs to the file a channel was read from", () => 
       }),
     );
     expect(model.rows.get("System")?.state).toBe("notRead");
+  });
+
+  it("keeps a relative folder gap separate from a file channel with the same name", () => {
+    const model = buildChannelPaneModel(
+      filesInput({
+        channels: [file("System")],
+        records: [record("System", NOW - HOUR)],
+        coverageDetails: [gap("System", "accessDenied", "source metadata access was denied")],
+      }),
+    );
+    expect(model.rows.get("System")).toMatchObject({ state: "read", reasons: [] });
+    expect(model.unattributed).toEqual({
+      count: 1,
+      reasons: ["System: source metadata access was denied"],
+    });
+  });
+
+  it("keeps unopened files with the same stem attached to stable row names in either gap order", () => {
+    const a = gap("D:\\a\\Security.evtx", "accessDenied", "source metadata access was denied");
+    const b = gap("D:\\b\\Security.evtx", "accessDenied", "access was denied");
+    for (const coverageDetails of [[a, b], [b, a]]) {
+      const model = buildChannelPaneModel(filesInput({ coverageDetails }));
+      expect(model.rows.get("Security")?.reasons).toEqual([a.reason]);
+      expect(model.rows.get(b.source)?.reasons).toEqual([b.reason]);
+    }
+  });
+
+  it.each([false, true])("preserves colliding rotation rows with a listed channel: %s", (listed) => {
+    const absolute = gap("D:\\a\\Security.evtx.1", "file", "corrupt");
+    const relative = gap("Security.evtx.1", "accessDenied", "denied");
+    for (const coverageDetails of [[absolute, relative], [relative, absolute]]) {
+      const model = buildChannelPaneModel(
+        filesInput({
+          channels: listed ? [file(relative.source, "C:\\exports\\one.evtx")] : [],
+          records: listed ? [record(relative.source, NOW - HOUR)] : [],
+          coverageDetails,
+        }),
+      );
+      const count = listed ? 3 : 2;
+      expect(model.channels).toHaveLength(count);
+      expect(model.rows.size).toBe(count);
+      expect(model.readCount).toBe(listed ? 1 : 0);
+      if (listed) {
+        expect(model.rows.get(relative.source)).toMatchObject({
+          state: "read", selectable: true, reasons: [], stats: { total: 1 },
+        });
+      }
+      for (const detail of coverageDetails) {
+        const channel = model.channels.find(({ sourceType }) =>
+          typeof sourceType === "object" && "file" in sourceType && sourceType.file.path === detail.source,
+        );
+        if (!channel) throw new Error(`Missing channel for ${detail.source}`);
+        expect(model.rows.get(channel.name)).toMatchObject({
+          state: detail === absolute ? "notRead" : "needsElevation",
+          selectable: false,
+          reasons: [detail.reason],
+          stats: { total: 0 },
+        });
+      }
+    }
   });
 
   it("attributes a gap to a file that is not named after its channel", () => {
@@ -803,7 +919,7 @@ describe("what counts as acquired", () => {
 });
 
 describe("live tail gaps", () => {
-  const withTail = (tailCoverage: string[]) =>
+  const withTail = (tailCoverage: EvtxCoverageGap[]) =>
     buildChannelPaneModel(
       paneInput({
         channels: [live("System")],
@@ -814,33 +930,22 @@ describe("live tail gaps", () => {
     ).rows.get("System")?.state;
 
   it.each([
-    ["a batch that was not received", "System: live tail batch 12 was not received"],
-    ["a batch the backend could not deliver", "System: live tail batch 4 was not delivered (channel closed)"],
-    ["a subscription callback error", "System: subscription callback reported an error"],
-    [
-      "a stop that failed, after which the tail's check for missing batches never ran",
-      "System: live tail stop failed (channel not found)",
-    ],
-    [
-      "a gap carried by a tail batch's payload",
-      "System: 3 events could not be read and are missing from this view",
-    ],
-  ])("makes the row partial for %s", (_name, gapText) => {
-    expect(withTail([gapText])).toBe("partial");
+    gap("System", "tailReceiptMissing", "live tail batch 12 was not received"),
+    gap("System", "tailDelivery", "live tail batch 4 was not delivered (channel closed)"),
+    gap("System", "tailDelivery", "subscription callback reported an error"),
+    gap("System", "tailStop", "live tail stop failed (channel not found)"),
+    gap("System", "record", "3 events could not be read and are missing from this view"),
+    gap("System", "tailDelivery", "live tail unavailable after a batch was lost"),
+  ])("makes the row partial for $reason", (detail) => {
+    expect(withTail([detail])).toBe("partial");
   });
 
   it.each([
-    ["a tail that could not start", "System: live tail unavailable (not supported)"],
-    [
-      "a subscription that fell back to polling",
-      "System: EvtSubscribe unavailable; polling fallback is active (Windows error 87)",
-    ],
-    [
-      "a provider message that could not be formatted",
-      "System: provider message for Contoso could not be rendered at EvtFormatMessage (Windows error 15027); raw event data is shown instead",
-    ],
-  ])("leaves the row read for %s", (_name, gapText) => {
-    expect(withTail([gapText])).toBe("read");
+    gap("System", "tailStart", "could not start"),
+    gap("System", "tailPollingFallback", "polling active"),
+    gap("System", "provider", "could not format the provider message"),
+  ])("leaves the row read for $reason", (detail) => {
+    expect(withTail([detail])).toBe("read");
   });
 
   it("does not attribute a tail gap to another channel", () => {
@@ -849,7 +954,7 @@ describe("live tail gaps", () => {
         channels: [live("System"), live("Application")],
         loadedChannels: new Set(["System", "Application"]),
         records: [record("System", NOW - HOUR), record("Application", NOW - HOUR)],
-        tailCoverage: ["System: live tail batch 12 was not received"],
+        tailCoverage: [gap("System", "tailReceiptMissing", "live tail batch 12 was not received")],
       }),
     );
     expect(model.rows.get("Application")?.state).toBe("read");
@@ -1139,8 +1244,8 @@ describe("sources no listed channel came from", () => {
     const built = buildChannelPaneModel(
       filesInput({
         manifestCoverage: [
-          { kind: "missing", path: "C:\\logs\\Sys*.evtx", reason: WILDCARD_MISSING_REASON },
-          { kind: "missing", path: "C:\\logs\\Sec?rity.evtx", reason: WILDCARD_MISSING_REASON },
+          { kind: "unmatchedWildcard", path: "C:\\logs\\Sys*.evtx", reason: WILDCARD_MISSING_REASON },
+          { kind: "unmatchedWildcard", path: "C:\\logs\\Sec?rity.evtx", reason: WILDCARD_MISSING_REASON },
         ],
       }),
     );
@@ -1148,6 +1253,55 @@ describe("sources no listed channel came from", () => {
     expect(built.channels.map((channel) => channel.name)).toEqual(["System"]);
     expect(built.unattributed.count).toBe(2);
     expect(built.unattributed.reasons[0]).toBe(`C:\\logs\\Sys*.evtx: ${WILDCARD_MISSING_REASON}`);
+  });
+
+  it.each(["wildcardAccessDenied", "wildcardUnsupported"] as const)(
+    "discloses %s once without inventing an unopened file row",
+    (kind) => {
+      const path = "C:\\logs\\Archive-*.evtx";
+      const reason = kind === "wildcardAccessDenied"
+        ? "archived event-log sources require an elevated process"
+        : "archived event-log sources are only available on Windows";
+      const detail = gap(path, kind, reason);
+      const built = buildChannelPaneModel(filesInput({
+        manifestCoverage: [{ kind, path, reason }],
+        coverageDetails: [detail],
+        legacyCoverage: [formatCoverageGap(detail)],
+      }));
+      expect(built.channels.map((channel) => channel.name)).toEqual(["System"]);
+      expect(built.unattributed).toEqual({ count: 1, reasons: [formatCoverageGap(detail)] });
+    },
+  );
+
+  it("attributes gaps only to concrete paths even when a pattern has the same spelling", () => {
+    const literalGap = gap("C:\\logs\\Security[copy].evtx", "missing", WILDCARD_MISSING_REASON);
+    const built = buildChannelPaneModel(
+      filesInput({
+        coverageDetails: [
+          gap("C:\\logs\\System.evtx", "wildcardAccessDenied", "pattern was blocked"),
+          gap(literalGap.source, "unmatchedWildcard", literalGap.reason),
+          literalGap,
+        ],
+      }),
+    );
+
+    expect(built.rows.get("System")?.state).toBe("read");
+    expect(built.rows.get("Security[copy]")?.state).toBe("notRead");
+    expect(built.unattributed.count).toBe(2);
+  });
+
+  it("discards a legacy pattern twin before splitting a path containing a colon", () => {
+    const pattern = gap("/logs/report.evtx: staging/*.evtx", "unmatchedWildcard", WILDCARD_MISSING_REASON);
+    const built = buildChannelPaneModel(
+      filesInput({
+        channels: [file("System", "/logs/report.evtx")],
+        coverageDetails: [pattern],
+        legacyCoverage: [formatCoverageGap(pattern)],
+      }),
+    );
+
+    expect(built.rows.get("System")?.state).toBe("read");
+    expect(built.unattributed.reasons).toEqual([formatCoverageGap(pattern)]);
   });
 
   it("discloses a gap on a folder, a gap with no source and a gap from a source nobody listed", () => {
@@ -1177,6 +1331,31 @@ describe("sources no listed channel came from", () => {
       }),
     );
     expect(built.unattributed).toEqual({ count: 0, reasons: [] });
+  });
+
+  it("attributes a qualified source only to its remote channel", () => {
+    const model = buildChannelPaneModel(paneInput({
+      remoteMachine: "Lab",
+      channels: [live("System"), live("Lab/System")],
+      loadedChannels: new Set(["System", "Lab/System"]),
+      records: [record("System", NOW - HOUR), record("Lab/System", NOW - HOUR)],
+      tailCoverage: [gap("Lab/System", "tailDelivery", "event lost")],
+    }));
+    expect(model.rows.get("System")?.state).toBe("partial");
+    expect(model.rows.get("Lab/System")?.state).toBe("read");
+    expect(model.unattributed.count).toBe(0);
+  });
+
+  it("discloses a foreign source even when the two host names have the same length", () => {
+    const model = buildChannelPaneModel(paneInput({
+      remoteMachine: "Lab",
+      channels: [live("System")],
+      loadedChannels: new Set(["System"]),
+      records: [record("System", NOW - HOUR)],
+      legacyCoverage: ["XYZ/System: not read (gone)"],
+    }));
+    expect(model.rows.get("System")?.state).toBe("read");
+    expect(model.unattributed.reasons).toEqual(["XYZ/System: not read (gone)"]);
   });
 
   it("matches a remote gap to its channel by its Machine/Channel source", () => {
@@ -1242,8 +1421,10 @@ describe("sources the backend accepts, mirrored", () => {
         manifestCoverage: [
           { kind: "invalidPattern", path: "C:\\logs\\Sys[t.evtx", reason: "the pattern is not valid" },
         ],
-        coverageDetails: [gap("\\\\?\\C:\\logs\\Sys*.evtx", "missing", WILDCARD_MISSING_REASON)],
-        // A legacy string has no kind, so the reason is all there is to match.
+        coverageDetails: [
+          gap("\\\\?\\C:\\logs\\Sys*.evtx", "unmatchedWildcard", WILDCARD_MISSING_REASON),
+          gap("C:\\logs\\Sec?rity.evtx", "unmatchedWildcard", WILDCARD_MISSING_REASON),
+        ],
         legacyCoverage: [`C:\\logs\\Sec?rity.evtx: ${WILDCARD_MISSING_REASON}`],
       }),
     );
@@ -1268,7 +1449,7 @@ describe("sources the backend accepts, mirrored", () => {
     expect(built.totalCount).toBe(3);
   });
 
-  it("lists a file that does not exist as not read: only the wildcard wording makes a missing gap a pattern", () => {
+  it("lists a concrete missing file as not read", () => {
     const built = buildChannelPaneModel(
       filesInput({
         manifestCoverage: [
@@ -1398,7 +1579,7 @@ describe("what the header counts as unattributed", () => {
           "<coverage>: 4096 further coverage gaps were coalesced",
           "<live tail coverage>: 40 tail coverage gaps were coalesced",
         ],
-        tailCoverage: ["<live tail coverage>: 40 tail coverage gaps were coalesced"],
+        tailCoverage: [gap("<live tail coverage>", "tailDiagnosticsCoalesced", "40 tail coverage gaps were coalesced")],
       }),
     );
     expect(built.unattributed.count).toBe(2);

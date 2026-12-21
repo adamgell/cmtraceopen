@@ -77,8 +77,8 @@ export interface WorkspaceDefinition {
   fileFilters?: DialogFilter[];
   /** Labels for toolbar open-file/folder buttons. */
   actionLabels?: WorkspaceActionLabels;
-  /** Handler for opening a source in this workspace. */
-  onOpenSource?: (source: LogSource, trigger: string) => Promise<void>;
+  /** Open a source. Return false if a newer request superseded it before publication. */
+  onOpenSource?: (source: LogSource, trigger: string) => Promise<void | false>;
   /** Handler for opening a path directly (drag-and-drop, file association). */
-  onOpenPath?: (path: string) => Promise<void>;
+  onOpenPath?: (path: string, trigger?: string) => Promise<void>;
 }
