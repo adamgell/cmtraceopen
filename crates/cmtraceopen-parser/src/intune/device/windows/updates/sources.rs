@@ -746,11 +746,9 @@ pub fn classify_update_client_event(event: &NormalizedWindowsEvent) -> Option<Up
         activity_id: event.activity_id.clone(),
         event_id: Some(event.event_id),
         source: match (event.event_version, event.event_id) {
-            (None, _) | (Some(1), 19 | 20 | 25 | 26) => {
-                named(&event.named_data, NAMED_SERVICE_GUID)
-                    .as_deref()
-                    .and_then(source_for_service_id)
-            }
+            (None | Some(1), 19 | 20 | 25 | 26) => named(&event.named_data, NAMED_SERVICE_GUID)
+                .as_deref()
+                .and_then(source_for_service_id),
             _ => None,
         },
         title: named(&event.named_data, NAMED_UPDATE_TITLE),
