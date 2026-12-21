@@ -1,4 +1,4 @@
-import { Fragment, memo, forwardRef, type CSSProperties } from "react";
+import { Fragment, memo, forwardRef, useId, type CSSProperties } from "react";
 import { tokens } from "@fluentui/react-components";
 import {
   ChevronDown12Regular,
@@ -35,13 +35,13 @@ import { buildEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-toke
 const ROW_SLOT_PX = 4;
 const ROW_PADDING_X = 12;
 const ROW_GAP_PX = 10;
+const DESCRIPTION_MIN_WIDTH_PX = 120;
 /** The selection inset (spec 6.2). */
 const SELECTION_INSET_PX = 3;
 
 /**
- * The narrowest a row can be without its columns overlapping: the insets, every column that has a
- * width, and the gaps. The description has none while it absorbs the remaining space, so it counts
- * as zero here.
+ * The row minimum includes the insets, column widths and gaps. A flexible Description column
+ * reserves enough space to remain readable when the other columns fill the grid.
  *
  * A row is at least this wide so that its tint, or the selection, still sits behind every column
  * when the grid is narrower and scrolls sideways. Without it the background stopped at the grid's
@@ -53,7 +53,7 @@ export function evtxRowMinWidth(
 ): number {
   let width =
     ROW_SLOT_PX + ROW_PADDING_X * 2 + ROW_GAP_PX * Math.max(0, columns.length - 1);
-  for (const column of columns) width += columnWidth(config, column) ?? 0;
+  for (const column of columns) width += columnWidth(config, column) ?? DESCRIPTION_MIN_WIDTH_PX;
   return width;
 }
 
@@ -361,7 +361,17 @@ export function columnCellBox(
   const width = columnWidth(config, column);
   return width != null
     ? { width: `${width}px`, flexShrink: 0, boxSizing: "border-box" }
-    : { flex: 1, minWidth: 0, boxSizing: "border-box" };
+    : { flex: 1, minWidth: DESCRIPTION_MIN_WIDTH_PX, boxSizing: "border-box" };
+}
+
+// When Level is hidden, move half the right padding to the left for its 12 px icon.
+// The total inset is unchanged, including on marked rows.
+function rowInsets(columns: readonly EvtxColumnSpec[], marked: boolean) {
+  const shift = columns.some((column) => column.id === "level") ? 0 : ROW_PADDING_X / 2;
+  return {
+    paddingLeft: `${ROW_PADDING_X + shift + (marked ? 0 : ROW_SLOT_PX)}px`,
+    paddingRight: `${ROW_PADDING_X - shift}px`,
+  };
 }
 
 export interface EvtxTimelineRowProps {
@@ -455,6 +465,23 @@ export const EvtxTimelineRow = memo(
     ].filter(Boolean).join("; ");
     const markStyle = highlightStyle(palette.highlight);
     const LevelIcon = visual.levels[record.level].GridIcon;
+    const rowId = useId();
+    const hiddenLevel = !columns.some((column) => column.id === "level");
+    const levelCue = hiddenLevel && (
+      <>
+        <span hidden id={`${rowId}-level`}>Level: {record.level}</span>
+        <LevelIcon
+          aria-label={record.level}
+          style={{
+            position: "absolute",
+            left: `${(marker ? 0 : ROW_SLOT_PX) + SELECTION_INSET_PX}px`,
+            top: "50%",
+            transform: "translateY(-50%)",
+            color: palette.icon,
+          }}
+        />
+      </>
+    );
     const hasLinks = linkCount !== undefined && Number.isInteger(linkCount) && linkCount > 0;
     return (
       <div
@@ -469,6 +496,9 @@ export const EvtxTimelineRow = memo(
         onFocus={onFocus}
         role="row"
         aria-rowindex={dataIndex + 2}
+        aria-labelledby={hiddenLevel
+          ? [`${rowId}-level`, ...columns.map((_, index) => `${rowId}-${index}`)].join(" ")
+          : undefined}
         aria-level={grouped ? depth + 1 : undefined}
         aria-selected={isSelected}
         aria-description={ariaDescription}
@@ -503,8 +533,7 @@ export const EvtxTimelineRow = memo(
           alignItems: "center",
           // The 4 px left slot belongs to the marker color. An unmarked row keeps its content at
           // the same x through padding, so the selection inset below sits flush with the edge.
-          paddingLeft: `${marker ? ROW_PADDING_X : ROW_PADDING_X + ROW_SLOT_PX}px`,
-          paddingRight: `${ROW_PADDING_X}px`,
+          ...rowInsets(columns, Boolean(marker)),
           cursor: "pointer",
           // Severity is the row-wide tint (D3). A marker no longer tints the row: its color is a
           // user value whose text contrast cannot be measured, so it is the left slot only.
@@ -528,6 +557,7 @@ export const EvtxTimelineRow = memo(
           const value = columnValue(record, column.id, timeZoneMode);
           const common = {
             role: "gridcell",
+            id: hiddenLevel ? `${rowId}-${columnIndex}` : undefined,
             "aria-colindex": columnIndex + 1,
             "aria-label": `${column.label}: ${value || "Empty"}`,
           } as const;
@@ -584,6 +614,7 @@ export const EvtxTimelineRow = memo(
                   color: palette.link,
                 }}
               >
+                {columnIndex === 0 && levelCue}
                 {hasLinks && (
                   <>
                     <Link12Regular aria-hidden="true" />
@@ -610,6 +641,7 @@ export const EvtxTimelineRow = memo(
                   color: palette.ink,
                 }}
               >
+                {columnIndex === 0 && levelCue}
                 {channelIndex !== undefined && (
                   <span
                     aria-hidden="true"
@@ -681,6 +713,7 @@ export const EvtxTimelineRow = memo(
               style={{ ...box, ...TRUNCATE, ...cellStyle }}
               title={value}
             >
+              {columnIndex === 0 && levelCue}
               {text(value)}
             </div>
           );
@@ -749,8 +782,7 @@ export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderP
           flexShrink: 0,
           boxSizing: "border-box",
           height: `${headerLineHeight + 2}px`,
-          paddingLeft: `${ROW_PADDING_X + ROW_SLOT_PX}px`,
-          paddingRight: `${ROW_PADDING_X}px`,
+          ...rowInsets(columns, false),
           gap: `${ROW_GAP_PX}px`,
           backgroundColor: tokens.colorNeutralBackground3,
           borderBottom: `1px solid ${tokens.colorNeutralStroke1}`,

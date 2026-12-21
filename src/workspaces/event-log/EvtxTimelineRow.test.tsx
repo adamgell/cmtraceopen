@@ -595,8 +595,7 @@ describe.each(THEMES)("EvtxTimelineRow rendering in the %s theme", (_id, theme) 
           // Inside the mark's box, so a cell's clipping cannot cut off the left edge of a match
           // that starts the cell. An outline takes no layout space.
           expect(mark.style.outlineOffset, `${role} highlight outline offset`).toBe("-1px");
-          // The outline shorthand is reported as written, not normalized to rgb().
-          expect(outlineColor(mark), `${role} highlight outline`).toBe(palette.highlight);
+          expect(asStyle(outlineColor(mark)), `${role} highlight outline`).toBe(asStyle(palette.highlight));
           expect(mark.getAttribute("style"), `${role} highlight underline`).toMatch(
             /text-decoration-line:\s*underline/,
           );
@@ -805,6 +804,7 @@ describe("EvtxTimelineRow layout and typography (spec D1, D4, 8.7)", () => {
       const element = styleOf(cell(new RegExp(`^${column.label}:`)));
       if (column.label === "Description") {
         expect(element.flexGrow).toBe("1");
+        expect(element.minWidth).toBe("120px");
       } else {
         expect(element.width).toBe(widths[column.label]);
         expect(element.flexShrink).toBe("0");
@@ -816,9 +816,8 @@ describe("EvtxTimelineRow layout and typography (spec D1, D4, 8.7)", () => {
 describe("EvtxTimelineRow minimum width", () => {
   it("is the insets, every column with a width, and the gaps", () => {
     const config = defaultColumnConfig();
-    // 4 + 12 + 12 insets, 32 + 154 + 52 + 120 + 162 + 44 widths (the description has none), and 6
-    // gaps of 10 between the 7 cells. There is no marker cell.
-    expect(evtxRowMinWidth(config, visibleColumns(config))).toBe(28 + 564 + 60);
+    // Insets, six fixed columns, the flexible Description minimum and six gaps.
+    expect(evtxRowMinWidth(config, visibleColumns(config))).toBe(28 + 564 + 120 + 60);
   });
 
   it("follows the widths a configuration sets and the columns it shows", () => {
@@ -839,6 +838,20 @@ describe("EvtxTimelineRow minimum width", () => {
 });
 
 describe("EvtxTimelineRow level cell (spec D13, 7.3)", () => {
+  it.each(LEVELS)("keeps %s visible and in the row name when Level is hidden", (level) => {
+    const columnConfig = sanitizeColumnConfig({ order: ["eventId", "message"], widths: {} });
+    const columns = visibleColumns(columnConfig);
+    renderRow({ record: levelRecord(level), columnConfig, columns });
+
+    const row = screen.getByRole("row");
+    expect(screen.getAllByRole("gridcell")).toHaveLength(2);
+    expect(cell(/^Event ID:/)).toHaveAccessibleName("Event ID: 100");
+    expect(cell(/^Description:/)).toHaveAccessibleName("Description: setup failure happened");
+    expect.soft(row).toHaveAccessibleName(new RegExp(`Level: ${level}`));
+    expect.soft(row).toHaveAccessibleName(/Event ID: 100.*Description: setup failure happened/);
+    expect(screen.getByRole("img", { name: level })).toBeVisible();
+  });
+
   it.each(LEVELS)("shows %s as an icon with an accessible name, not as colored text", (level) => {
     renderRow({ record: levelRecord(level) });
     const levelCell = cell(/^Level:/);
@@ -1077,13 +1090,14 @@ describe("EvtxTimelineRow channel cell (spec 8.7)", () => {
     setTheme("light");
     const light = buildEvtxVisualTokens(THEMES[0][1]);
     renderRow({ record: levelRecord("Error"), channelIndex: 8 });
-    const tinted = styleOf(document.querySelector("[data-evtx-channel-swatch]")!);
+    const swatch = document.querySelector<HTMLElement>("[data-evtx-channel-swatch]")!;
+    const tinted = styleOf(swatch);
     expect(tinted.width).toBe("7px");
     expect(tinted.height).toBe("7px");
     expect(tinted.borderRadius).toBe("2px");
     // Index 8 wraps to the third of six, as the token map cycles every six.
     expect(tinted.backgroundColor).toBe(asStyle(light.channelColor(2)));
-    expect(tinted.outline).toBe(`1px solid ${light.markOutline("Error")}`);
+    expect(asStyle(outlineColor(swatch))).toBe(asStyle(light.markOutline("Error")));
     cleanup();
     renderRow({ record: levelRecord("Information"), channelIndex: 8 });
     expect(styleOf(document.querySelector("[data-evtx-channel-swatch]")!).outline).toBe("");
@@ -1278,6 +1292,19 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
       expect(headCell.flexGrow, `${column.id} flex-grow`).toBe(rowCell.flexGrow);
     }
     expect(styleOf(headerCell("channel")).width).toBe("133px");
+    expect(styleOf(headerCell("message")).minWidth).toBe("120px");
+  });
+
+  it("honors an explicit Description width below the flexible minimum", () => {
+    const config = sanitizeColumnConfig({ order: ["message"], widths: { message: 80 } });
+    renderHeader({ columnConfig: config });
+    renderRow({ columnConfig: config, columns: visibleColumns(config) });
+    expect(evtxRowMinWidth(config, visibleColumns(config))).toBe(28 + 80);
+    for (const element of [headerCell("message"), cell(/^Description:/)]) {
+      expect(styleOf(element).width).toBe("80px");
+      expect(styleOf(element).minWidth).toBe("");
+      expect(styleOf(element).flexShrink).toBe("0");
+    }
   });
 
   it("shows the sort direction on the time header when sorted by time", () => {

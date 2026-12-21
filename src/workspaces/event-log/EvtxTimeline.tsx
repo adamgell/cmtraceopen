@@ -24,6 +24,7 @@ import {
 import type { EvtxRecord, EvtxLevel } from "./types";
 import { compareEventTimes } from "./evtx-time";
 import { visibleColumns } from "./evtx-columns";
+import { channelColorIndices, textLogChannelNames } from "./evtx-channel-order";
 import { evtxRowMinWidth, EvtxTimelineHeader, EvtxTimelineRow } from "./EvtxTimelineRow";
 
 const LEVEL_ORDER: Record<EvtxLevel, number> = {
@@ -81,6 +82,16 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
     return () => window.clearInterval(timer);
   }, [nowEpoch]);
   const records = useEvtxStore((s) => s.records);
+  const channels = useEvtxStore((s) => s.channels);
+  const archiveMembers = useEvtxStore((s) => s.archiveMembers);
+  // Live batches contain only events. Their arrival does not change the channel order.
+  const fileRecords = useEvtxStore((s) => s.sourceMode) === "live" ? null : records;
+  const channelIndices = useMemo(() => {
+    const names = channels.map((channel) => channel.name);
+    if (fileRecords === null) return channelColorIndices(names);
+    const textLogs = textLogChannelNames(fileRecords, { channels: names, archiveMembers });
+    return channelColorIndices(names.filter((name) => !textLogs.has(name)));
+  }, [channels, fileRecords, archiveMembers]);
   const selectedChannels = useEvtxStore((s) => s.selectedChannels);
   const filterLevels = useEvtxStore((s) => s.filterLevels);
   const filterEventIds = useEvtxStore((s) => s.filterEventIds);
@@ -498,6 +509,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
                 key={uiRowKeys[virtualRow.index] ?? virtualRow.key}
                 ref={measureRow}
                 record={record}
+                channelIndex={record.originKind === "log" ? undefined : channelIndices.get(record.channel)}
                 dataIndex={virtualRow.index}
                 isSelected={selectedRecordId === record.id}
                 fontSize={fontSize}
