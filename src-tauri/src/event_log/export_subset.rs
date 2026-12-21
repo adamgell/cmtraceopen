@@ -247,10 +247,8 @@ mod engine {
 
     /// Where an event was logged, the two parts of its identity beside the `EventRecordID`.
     ///
-    /// One definition serves the three places that must agree on what "the same event" means: the
-    /// planner's groups, the names the query carries and the comparison with the written file. A
-    /// part that is `None` is not named: in a group the query leaves it out and the group selects
-    /// any value, in a record it is an event whose XML carried none.
+    /// A query can only constrain names present in the source. Read-back still requires exact
+    /// identity, including absent names, so a different origin cannot replace a missing event.
     #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
     pub(super) struct EventOrigin {
         pub(super) computer: Option<String>,
@@ -258,16 +256,6 @@ mod engine {
     }
 
     impl EventOrigin {
-        /// True when a group with this origin selects an event logged at `found`: every part the
-        /// group names must be the event's, exactly as written.
-        fn selects(&self, found: &EventOrigin) -> bool {
-            let part_selects = |wanted: &Option<String>, actual: &Option<String>| {
-                wanted.is_none() || wanted == actual
-            };
-            part_selects(&self.computer, &found.computer)
-                && part_selects(&self.channel, &found.channel)
-        }
-
         /// True when one event could be selected by both groups, so the file could not say which
         /// of the two it was requested for.
         fn overlaps(&self, other: &EventOrigin) -> bool {
@@ -304,7 +292,7 @@ mod engine {
         }
 
         fn contains(&self, found: &EventOrigin, id: u64) -> bool {
-            self.origin.selects(found)
+            self.origin == *found
                 && self
                     .ranges
                     .binary_search_by(|range| {
@@ -362,21 +350,6 @@ mod engine {
         }
     }
 
-    /// Whether a group's channel is named in the query. The log being queried holds only events of
-    /// its own channel, so naming it adds nothing there (Windows compares channel names without
-    /// regard to case). Any other channel means the log collects events, and the term is what keeps
-    /// one source log's event from selecting another's. A file has no log name of its own, so it
-    /// always names the channel.
-    ///
-    /// Assumes a collector log never holds events that name the collector as their channel; lab
-    /// item (g) is where that is confirmed.
-    fn names_channel_in_query(kind: EvtxSubsetSourceKind, path: &str, channel: &str) -> bool {
-        match kind {
-            EvtxSubsetSourceKind::Channel => !channel.eq_ignore_ascii_case(path),
-            EvtxSubsetSourceKind::File => true,
-        }
-    }
-
     /// The XPath literals a group's query names beside its record ids. Each one is a comparison
     /// that counts toward the limit in every `<Select>` that carries it.
     struct GroupTerms {
@@ -390,11 +363,7 @@ mod engine {
         }
     }
 
-    fn group_terms(
-        kind: EvtxSubsetSourceKind,
-        path: &str,
-        origin: &EventOrigin,
-    ) -> Result<GroupTerms, String> {
+    fn group_terms(path: &str, origin: &EventOrigin) -> Result<GroupTerms, String> {
         let literal = |what: &str, name: &str| {
             xpath_literal(name).ok_or_else(|| {
                 format!("{path}: the {what} name {name:?} cannot be written in a query")
@@ -409,7 +378,6 @@ mod engine {
             channel: origin
                 .channel
                 .as_deref()
-                .filter(|name| names_channel_in_query(kind, path, name))
                 .map(|name| literal("channel", name))
                 .transpose()?,
         })
@@ -418,18 +386,8 @@ mod engine {
     /// The predicate for one origin's ranges. With a computer and a channel it is
     /// `Computer='X' and Channel='Y' and (EventRecordID=1 or ...)`, so another machine's event, or
     /// another log's, that happens to carry the same EventRecordID is never selected.
-    ///
-    /// Decision (routed at verification 1; kept by Main pending the maintainer's sign-off,
-    /// conditioned on lab item (a)): the computer is named whenever it is known, not only when one
-    /// source's visible events span several machines. A view filtered to one machine over a log
-    /// that also holds another's (ForwardedEvents) would otherwise still select, and write
-    /// unredacted, the other machine's event with the same EventRecordID; the read-back would
-    /// report it only after the write. The price is that the Computer term is a dependency of every
-    /// export. It is unverified against the service and covered by the Windows lab tests:
-    /// `Computer='X'` and `Computer="X"` inside `System[...]`, for a channel and for a file.
-    /// Under-matching shows as missing events and over-matching as unrequested ones, never
-    /// silently. The Channel term follows the same rule (see `names_channel_in_query`) and adds
-    /// lab items (g) and (h).
+    /// Always include known names. A collector can hold events from another channel with the
+    /// same ID, even when the selected event names the collector itself.
     fn unit_predicate(terms: &GroupTerms, ranges: &[RecordIdRange]) -> String {
         let ids: Vec<String> = ranges.iter().map(range_term).collect();
         let mut conditions: Vec<String> = Vec::new();
@@ -509,7 +467,7 @@ mod engine {
         }
         let terms: Vec<GroupTerms> = groups
             .iter()
-            .map(|group| group_terms(kind, path, &group.origin))
+            .map(|group| group_terms(path, &group.origin))
             .collect::<Result<_, _>>()?;
 
         let total_cost: usize = groups
@@ -765,8 +723,6 @@ mod engine {
         pub(super) folder: PathBuf,
         /// One entry per requested source, in request order.
         pub(super) entries: Vec<PlanEntry>,
-        /// Set when archiving must be skipped for the whole request, with the reason.
-        pub(super) archive_blocked: Option<String>,
     }
 
     /// True when `path` names anything at all, including a directory or a dangling link: none of
@@ -779,19 +735,15 @@ mod engine {
     /// `wevtutil al` documentation warns that it overwrites files there and that the location must
     /// not hold untrusted links. A link in that spot could redirect those writes, so archiving is
     /// skipped (and reported) rather than followed.
-    fn locale_metadata_block_reason(folder: &Path) -> Option<String> {
-        let locale_dir = folder.join(LOCALE_METADATA_DIR);
-        match fs::symlink_metadata(&locale_dir) {
-            Ok(metadata) if metadata.file_type().is_symlink() => Some(format!(
-                "{} is a link, so the localized messages were not archived into it",
-                locale_dir.display()
-            )),
-            Ok(metadata) if !metadata.is_dir() => Some(format!(
-                "{} exists and is not a folder, so the localized messages were not archived",
-                locale_dir.display()
-            )),
-            _ => None,
+    fn is_directory_link(metadata: &fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // Include junctions and other reparse points as well as symbolic links.
+            metadata.file_attributes() & 0x400 != 0
         }
+        #[cfg(not(windows))]
+        metadata.file_type().is_symlink()
     }
 
     /// `EvtArchiveExportedLog` overwrites what it finds in `LocaleMetaData`, so a file whose name
@@ -810,6 +762,23 @@ mod engine {
                 locale_dir.display()
             ))
         };
+        match fs::symlink_metadata(&locale_dir) {
+            Ok(metadata) if is_directory_link(&metadata) => {
+                return Some(format!(
+                    "{} is a link, so the localized messages were not archived into it",
+                    locale_dir.display()
+                ))
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Some(format!(
+                    "{} exists and is not a folder, so the localized messages were not archived",
+                    locale_dir.display()
+                ))
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => return unreadable(error),
+        }
         let entries = match fs::read_dir(&locale_dir) {
             Ok(entries) => entries,
             // Nothing has been archived here yet.
@@ -876,12 +845,22 @@ mod engine {
                 None => merged.push((origin, ids)),
             }
         }
-        // Two groups that could select the same event cannot be told apart by the query, and the
-        // file could not say which of them an event was requested for.
-        let blurred = merged.iter().enumerate().any(|(index, (origin, _))| {
-            merged[index + 1..]
-                .iter()
-                .any(|(other, _)| origin.overlaps(other))
+        let groups: Vec<EventGroup> = merged
+            .into_iter()
+            .map(|(origin, ids)| EventGroup {
+                origin,
+                ranges: coalesce_record_ids(&ids),
+            })
+            .collect();
+        // Only an ID shared by two overlapping origins makes a selection ambiguous.
+        let blurred = groups.iter().enumerate().any(|(index, group)| {
+            groups[index + 1..].iter().any(|other| {
+                group.origin.overlaps(&other.origin)
+                    && group.ranges.iter().any(|range| {
+                        let i = other.ranges.partition_point(|r| r.end < range.start);
+                        other.ranges.get(i).is_some_and(|r| r.start <= range.end)
+                    })
+            })
         });
         if blurred {
             return Err(format!(
@@ -891,13 +870,6 @@ mod engine {
                 source.path
             ));
         }
-        let groups: Vec<EventGroup> = merged
-            .into_iter()
-            .map(|(origin, ids)| EventGroup {
-                origin,
-                ranges: coalesce_record_ids(&ids),
-            })
-            .collect();
         let requested = groups.iter().map(EventGroup::distinct_records).sum();
         let query = build_subset_query(source.kind, &source.path, &groups)?;
         Ok(PreparedSource {
@@ -915,7 +887,7 @@ mod engine {
             for text in &group.record_ids {
                 if text.bytes().all(|byte| byte.is_ascii_digit()) {
                     if let Ok(id) = text.parse::<u64>() {
-                        if id > 0 && id <= MAX_SAFE_EVENT_RECORD_ID {
+                        if id > 0 {
                             seen.insert((group.computer.as_deref(), group.channel.as_deref(), id));
                         }
                     }
@@ -999,12 +971,7 @@ mod engine {
             ));
         }
 
-        let archive_blocked = locale_metadata_block_reason(&folder);
-        Ok(SubsetPlan {
-            folder,
-            entries,
-            archive_blocked,
-        })
+        Ok(SubsetPlan { folder, entries })
     }
 
     // ---- execution --------------------------------------------------------------------------
@@ -1050,6 +1017,19 @@ mod engine {
         matches!(code, 80 | 183)
     }
 
+    // EventRecordID in System is the query key. The file header can have a different number.
+    pub(super) fn read_back_record(xml: &str) -> Option<ReadBackRecord> {
+        let root = parse_event_xml(xml).ok()?;
+        let system = extract_system_fields(&root);
+        Some(ReadBackRecord {
+            id: system.event_record_id.filter(|id| *id > 0)?,
+            origin: EventOrigin {
+                computer: system.computer,
+                channel: system.channel,
+            },
+        })
+    }
+
     /// Reads the written file back: every event's `System/EventRecordID`, `System/Computer` and
     /// `System/Channel`. An unreadable record makes the answer unknown rather than short, so it is
     /// an error, not a smaller list.
@@ -1063,21 +1043,9 @@ mod engine {
                 unreadable += 1;
                 continue;
             };
-            let header_id = record.event_record_id;
-            match parse_event_xml(&record.data) {
-                Ok(root) => {
-                    let system = extract_system_fields(&root);
-                    records.push(ReadBackRecord {
-                        // The XML is what the query matched against; the record header is only the
-                        // fallback for an event whose XML carries no EventRecordID.
-                        id: system.event_record_id.unwrap_or(header_id),
-                        origin: EventOrigin {
-                            computer: system.computer,
-                            channel: system.channel,
-                        },
-                    });
-                }
-                Err(_) => unreadable += 1,
+            match read_back_record(&record.data) {
+                Some(event) => records.push(event),
+                None => unreadable += 1,
             }
         }
         if unreadable > 0 {
@@ -1190,13 +1158,9 @@ mod engine {
     /// The other way the query may have gone wrong for a group that came back empty: it names a
     /// computer or a channel, and the name it used may not be the one the events carry. `None` for
     /// a group the query names nothing for, which has no such cause.
-    fn unmatched_group_clause(export: &PlannedExport, group: &EventGroup) -> Option<String> {
+    fn unmatched_group_clause(group: &EventGroup) -> Option<String> {
         let computer = group.origin.computer.as_deref();
-        let channel = group
-            .origin
-            .channel
-            .as_deref()
-            .filter(|name| names_channel_in_query(export.kind, &export.source_path, name));
+        let channel = group.origin.channel.as_deref();
         let (who, which) = match (computer, channel) {
             (None, None) => return None,
             (Some(computer), None) => (format!("from {computer}"), "computer"),
@@ -1243,26 +1207,13 @@ mod engine {
         };
         for (group, &group_missing) in export.groups.iter().zip(&comparison.missing_by_group) {
             if group_missing == group.distinct_records() {
-                if let Some(clause) = unmatched_group_clause(export, group) {
+                if let Some(clause) = unmatched_group_clause(group) {
                     warning.push_str("; ");
                     warning.push_str(&clause);
                 }
             }
         }
         warning
-    }
-
-    fn remove_partial_output(export: &PlannedExport) -> Option<String> {
-        if !path_is_taken(&export.target) {
-            return None;
-        }
-        match fs::remove_file(&export.target) {
-            Ok(()) => None,
-            Err(error) => Some(format!(
-                "a partial file may remain at {}: {error}",
-                export.target.display()
-            )),
-        }
     }
 
     pub(super) fn run_plan(plan: &SubsetPlan, backend: &dyn SubsetBackend) -> EvtxSubsetResult {
@@ -1328,9 +1279,7 @@ mod engine {
             export.requested,
         );
 
-        // Checked again immediately before the call: the plan was made earlier, and a file may
-        // have appeared since. The service refuses to overwrite as well; this keeps the message
-        // clear and guarantees the cleanup below only ever removes a file this call created.
+        // A file may have appeared since planning. The service also refuses to overwrite.
         if path_is_taken(&export.target) {
             result.error = Some(format!(
                 "{} already exists and is never overwritten",
@@ -1347,10 +1296,10 @@ mod engine {
         );
         if let Err(error) = backend.export_log(export) {
             let mut message = error.message;
-            if !error.already_exists {
-                if let Some(note) = remove_partial_output(export) {
-                    message = format!("{message} ({note})");
-                }
+            // The service may have failed before creating anything. A file that appeared
+            // during the call could belong to another writer, so never delete it.
+            if !error.already_exists && path_is_taken(&export.target) {
+                message.push_str(" (a file appeared at the destination and may be partial)");
             }
             result.error = Some(message);
             return result;
@@ -1359,10 +1308,7 @@ mod engine {
 
         // The folder is looked at here, immediately before the call, not when the plan was made: an
         // earlier export of this request or another process may have written there since.
-        let archive_skipped = plan
-            .archive_blocked
-            .clone()
-            .or_else(|| locale_entry_block_reason(&plan.folder, &export.file_name));
+        let archive_skipped = locale_entry_block_reason(&plan.folder, &export.file_name);
         match archive_skipped {
             Some(reason) => result.warnings.push(reason),
             None => match backend.archive_log(&export.target) {
@@ -1935,7 +1881,7 @@ mod tests {
     }
 
     #[test]
-    fn the_channel_is_named_unless_it_is_the_log_being_queried() {
+    fn the_query_names_the_channel_even_when_it_matches_the_log() {
         let one_event = |kind, path: &str, group: EventGroup| {
             build_subset_query(kind, path, &[group]).unwrap().text
         };
@@ -1943,15 +1889,14 @@ mod tests {
             origin: origin(computer, Some(channel)),
             ranges: vec![range(1, 1)],
         };
-        // Naming the log being queried says nothing the query does not already say, whatever case
-        // the event spells it in.
+        // A collector may also hold an event with this ID from a different channel.
         assert_eq!(
             one_event(
                 EvtxSubsetSourceKind::Channel,
                 "System",
                 single(Some("HOST-A"), "system")
             ),
-            "*[System[Computer='HOST-A' and EventRecordID=1]]"
+            "*[System[Computer='HOST-A' and Channel='system' and EventRecordID=1]]"
         );
         // Any other channel is named: this is a collector holding another log's events.
         assert_eq!(
@@ -2351,7 +2296,6 @@ mod tests {
         }
         assert_eq!(exports[0].requested, 4);
         assert_eq!(exports[1].requested, 2);
-        assert!(plan.archive_blocked.is_none());
     }
 
     #[test]
@@ -2480,7 +2424,7 @@ mod tests {
             channel_with("Controls", vec![group(Some("a\nb"), &[1])]),
             channel_with(
                 "Mixed",
-                vec![group(Some("HOST-A"), &[1]), group(None, &[2])],
+                vec![group(Some("HOST-A"), &[1]), group(None, &[1])],
             ),
             channel("Application", &[7]),
         ];
@@ -2667,6 +2611,10 @@ mod tests {
             group_of(Some("HOST-A"), None, &[1]),
             group_in("HOST-A", "System", &[1]),
         ]));
+        assert!(!refused(vec![
+            group_in("HOST-A", "Security", &[1]),
+            group_of(Some("HOST-A"), None, &[2, 3, 4]),
+        ]));
         // Groups that differ where both name a value are told apart by the query.
         assert!(!refused(vec![
             group_of(None, Some("System"), &[1]),
@@ -2703,6 +2651,24 @@ mod tests {
     }
 
     #[test]
+    fn failed_source_counts_large_unsigned_ids_without_querying_them() {
+        let out = tempfile::tempdir().unwrap();
+        let large = MAX_SAFE_EVENT_RECORD_ID_FOR_TEST + 1;
+        let source = channel_with(
+            "ForwardedEvents",
+            vec![
+                group_in("HOST-A", "System", &[large, large, u64::MAX]),
+                group_in("HOST-A", "Security", &[large]),
+            ],
+        );
+        let plan = plan_for(&out, &[source]);
+        let failed = failure(&plan, 0);
+        assert!(failed.error.contains("cannot match exactly"));
+        assert_eq!(failed.requested, 3);
+        assert!(ready(&plan).is_empty());
+    }
+
+    #[test]
     fn a_group_deserializes_from_the_shape_the_frontend_sends() {
         let group: EvtxSubsetRecordGroup = serde_json::from_str(
             r#"{"computer":"HOST-A","channel":"System","recordIds":["1","2"]}"#,
@@ -2725,8 +2691,8 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), out.path().join(LOCALE_METADATA_DIR)).unwrap();
-        let plan = plan_subset_export(&folder_str(&out), &[channel("System", &[1])]).unwrap();
-        let reason = plan.archive_blocked.expect("archiving is blocked");
+        let reason = locale_entry_block_reason(out.path(), "System-subset.evtx")
+            .expect("archiving is blocked");
         assert!(reason.contains("is a link"), "{reason}");
     }
 
@@ -2734,8 +2700,7 @@ mod tests {
     fn a_real_locale_folder_does_not_block_archiving() {
         let out = tempfile::tempdir().unwrap();
         fs::create_dir(out.path().join(LOCALE_METADATA_DIR)).unwrap();
-        let plan = plan_subset_export(&folder_str(&out), &[channel("System", &[1])]).unwrap();
-        assert!(plan.archive_blocked.is_none());
+        assert!(locale_entry_block_reason(out.path(), "System-subset.evtx").is_none());
     }
 
     // ---- execution with a fake backend ------------------------------------------------------
@@ -2875,7 +2840,7 @@ mod tests {
     }
 
     #[test]
-    fn one_source_failing_does_not_stop_the_others_and_leaves_no_partial_file() {
+    fn one_source_failing_reports_possible_partial_output_and_continues() {
         let out = tempfile::tempdir().unwrap();
         let plan = plan_for(
             &out,
@@ -2901,7 +2866,15 @@ mod tests {
             .unwrap()
             .contains("access denied"));
         assert_eq!(result.files[0].exported_records, None);
-        assert!(!out.path().join("Security-subset.evtx").exists());
+        assert!(result.files[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("partial"));
+        assert_eq!(
+            fs::read(out.path().join("Security-subset.evtx")).unwrap(),
+            b"partial"
+        );
         assert_eq!(result.files[1].status, EvtxSubsetFileStatus::Exported);
         assert!(out.path().join("System-subset.evtx").exists());
     }
@@ -2980,13 +2953,7 @@ mod tests {
     }
 
     #[test]
-    fn when_the_service_reports_the_target_exists_the_existing_file_is_kept() {
-        let out = tempfile::tempdir().unwrap();
-        let plan = plan_for(&out, &[channel("System", &[1])]);
-        let mut backend = FakeBackend::default();
-        backend
-            .export_failures
-            .insert("System".into(), ("EvtExportLog: exists".into(), true));
+    fn a_failed_export_never_removes_a_racing_writers_file() {
         // The file appears between the in-process check and the service call.
         struct Racing(FakeBackend);
         impl SubsetBackend for Racing {
@@ -3001,13 +2968,32 @@ mod tests {
                 self.0.read_back(target)
             }
         }
-        let result = run_plan(&plan, &Racing(backend));
-        assert_eq!(result.files[0].status, EvtxSubsetFileStatus::Failed);
-        assert_eq!(
-            fs::read(out.path().join("System-subset.evtx")).unwrap(),
-            b"raced in",
-            "a file the service said already existed is not ours to delete"
-        );
+        for (error, exists) in [("exists", true), ("access denied", false)] {
+            let out = tempfile::tempdir().unwrap();
+            let plan = plan_for(&out, &[channel("System", &[1])]);
+            let mut backend = FakeBackend::default();
+            backend
+                .export_failures
+                .insert("System".into(), (error.into(), exists));
+            let result = run_plan(&plan, &Racing(backend));
+            assert_eq!(result.files[0].status, EvtxSubsetFileStatus::Failed);
+            assert_eq!(
+                fs::read(out.path().join("System-subset.evtx")).unwrap(),
+                b"raced in",
+                "an export error cannot prove ownership"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_rechecks_the_directory_after_planning() {
+        let out = tempfile::tempdir().unwrap();
+        let plan = plan_for(&out, &[channel("System", &[1])]);
+        fs::write(out.path().join(LOCALE_METADATA_DIR), b"not a folder").unwrap();
+        let backend = FakeBackend::default();
+        let file = &run_plan(&plan, &backend).files[0];
+        assert!(file.warnings.iter().any(|w| w.contains("not a folder")));
+        assert!(!file.messages_archived);
     }
 
     #[test]
@@ -3032,8 +3018,8 @@ mod tests {
     fn a_blocked_locale_folder_skips_the_archive_call_and_says_so() {
         let out = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(elsewhere.path(), out.path().join(LOCALE_METADATA_DIR)).unwrap();
         let plan = plan_for(&out, &[channel("System", &[1])]);
+        std::os::unix::fs::symlink(elsewhere.path(), out.path().join(LOCALE_METADATA_DIR)).unwrap();
         let backend = FakeBackend {
             reads: reads(vec![("System-subset.evtx", found(&[1]))]),
             ..Default::default()
@@ -3117,12 +3103,10 @@ mod tests {
     #[test]
     fn a_locale_folder_that_cannot_be_read_skips_archiving_instead_of_guessing() {
         let out = tempfile::tempdir().unwrap();
-        // A file where the folder should be cannot be listed. (The plan blocks that case as a
-        // whole; this is the check on its own.)
         fs::write(out.path().join(LOCALE_METADATA_DIR), b"not a folder").unwrap();
         let reason = locale_entry_block_reason(out.path(), "System-subset.evtx")
             .expect("an unreadable folder is not proof that nothing would be overwritten");
-        assert!(reason.contains("could not be read"), "{reason}");
+        assert!(reason.contains("not a folder"), "{reason}");
         // No folder yet is a different thing: nothing has been archived here.
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(
@@ -3306,7 +3290,7 @@ mod tests {
             "{warning}"
         );
         assert!(!warning.contains("computer"), "{warning}");
-        // The log being queried is not named in its own query, so its name cannot be the cause.
+        // The query also names the channel for events from the log itself.
         let own_log = exported_file(
             &[channel_with(
                 "System",
@@ -3316,10 +3300,10 @@ mod tests {
         );
         let warning = own_log.warnings.join(" | ");
         assert!(
-            warning.contains("no event from HOST-A matched"),
+            warning.contains("no event from HOST-A in System matched"),
             "{warning}"
         );
-        assert!(!warning.contains("channel name"), "{warning}");
+        assert!(warning.contains("computer or channel name"), "{warning}");
     }
 
     #[test]
@@ -3491,11 +3475,21 @@ mod tests {
     }
 
     #[test]
-    fn events_without_a_computer_group_are_matched_on_the_id_alone() {
-        let file = exported_file(&[channel("System", &[5])], Ok(found_on("ANY-HOST", &[5])));
-        assert_eq!(file.missing, none_missing());
-        assert_eq!(file.unrequested, none_missing());
-        assert!(file.warnings.is_empty());
+    fn a_named_origin_cannot_replace_a_missing_origin_during_read_back() {
+        let files = [
+            exported_file(&[channel("System", &[5])], Ok(found_on("ANY-HOST", &[5]))),
+            exported_file(
+                &[channel_with(
+                    "ForwardedEvents",
+                    vec![group_of(Some("A"), None, &[5])],
+                )],
+                Ok(found_in("A", "Security", &[5])),
+            ),
+        ];
+        for file in files {
+            assert_eq!(file.missing.unwrap().count, 1);
+            assert_eq!(file.unrequested.unwrap().count, 1);
+        }
     }
 
     #[test]
@@ -3521,6 +3515,25 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("and 10 more"), "{warning}");
+    }
+
+    #[test]
+    fn read_back_requires_a_positive_xml_record_id() {
+        let read = |field: &str| {
+            read_back_record(&format!(
+                "<Event><System><EventID>4624</EventID>{field}<Channel>Security</Channel>\
+                 <Computer>HOST-A</Computer></System></Event>"
+            ))
+        };
+        assert_eq!(read(""), None);
+        assert_eq!(read("<EventRecordID>0</EventRecordID>"), None);
+        assert_eq!(
+            read("<EventRecordID>4242</EventRecordID>"),
+            Some(ReadBackRecord {
+                id: 4242,
+                origin: origin(Some("HOST-A"), Some("Security")),
+            })
+        );
     }
 
     #[test]
@@ -3838,8 +3851,7 @@ mod windows_lab_tests {
         let query = query_of(out.path(), &request);
         assert!(!query.structured);
         assert!(query.text.contains("Computer="), "{}", query.text);
-        // The queried log is the event's own channel, so the Channel term is left out.
-        assert!(!query.text.contains("Channel="), "{}", query.text);
+        assert!(query.text.contains("Channel="), "{}", query.text);
         let file = run_one_source(out.path(), request);
         assert_exported_exactly(&file, &wanted);
         assert_archived_cleanly(&file);
@@ -3898,14 +3910,9 @@ mod windows_lab_tests {
     #[test]
     #[ignore = "requires a Windows Event Log service"]
     fn the_names_count_toward_the_limit_exactly_at_the_boundary() {
-        // A channel source names the computer (one comparison) and a file source also names the
-        // channel (two). Ids up to 20 minus those are one XPath, one more is structured. The
-        // service must accept both forms, and the limit is the one assumed.
+        // Both the computer and the channel cost one comparison for either source kind.
         for kind in BOTH_KINDS {
-            let at_limit = match kind {
-                EvtxSubsetSourceKind::Channel => 19usize,
-                EvtxSubsetSourceKind::File => 18usize,
-            };
+            let at_limit = 18usize;
             for (count, structured) in [(at_limit, false), (at_limit + 1, true)] {
                 let work = tempfile::tempdir().unwrap();
                 let out = tempfile::tempdir().unwrap();
@@ -4011,9 +4018,7 @@ mod windows_lab_tests {
         .unwrap_err();
         assert!(error.contains("never overwritten"), "{error}");
 
-        // Straight at the service, bypassing our own check: it refuses too, and with a code that
-        // `win32_already_exists` recognises, which is what keeps the cleanup from deleting a file
-        // that is not ours.
+        // Confirm the service itself also refuses to overwrite the destination.
         let export = planned(
             EvtxSubsetSourceKind::Channel,
             "System",

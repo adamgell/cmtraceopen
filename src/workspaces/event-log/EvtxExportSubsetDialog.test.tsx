@@ -184,7 +184,8 @@ describe("EvtxExportSubsetDialog", () => {
     const onFinished = vi.fn();
     renderDialog(
       [
-        record({ channel: "System", eventRecordId: 2 ** 53, eventRecordIdText: "9007199254740991" }),
+        record({ channel: "System", eventRecordId: 10 }),
+        record({ channel: "System", eventRecordId: Number.MAX_SAFE_INTEGER, eventRecordIdText: "9007199254740991" }),
         record({ channel: "Application", eventRecordId: 3 }),
       ],
       { onFinished },
@@ -207,7 +208,7 @@ describe("EvtxExportSubsetDialog", () => {
           kind: "channel",
           path: "System",
           recordGroups: [
-            { computer: "HOST", channel: "System", recordIds: ["9007199254740991"] },
+            { computer: "HOST", channel: "System", recordIds: ["10", "9007199254740991"] },
           ],
         },
       ],
@@ -269,7 +270,13 @@ describe("EvtxExportSubsetDialog", () => {
       .mockRejectedValueOnce(
         "These files already exist in C:\\out and are never overwritten: System-subset.evtx.",
       )
-      .mockResolvedValueOnce(SUCCESS);
+      .mockResolvedValueOnce({
+        folder: "D:\\elsewhere",
+        files: SUCCESS.files.map((file) => ({
+          ...file,
+          outputPath: "D:\\elsewhere\\" + file.fileName,
+        })),
+      });
     renderDialog();
     await chooseFolder("C:\\out");
     await act(async () => {
@@ -351,7 +358,12 @@ describe("EvtxExportSubsetDialog", () => {
         }),
       ],
     });
-    renderDialog();
+    renderDialog([
+      record({ channel: "Application", eventRecordId: 1 }),
+      record({ channel: "Application", eventRecordId: 2 }),
+      record({ channel: "Application", eventRecordId: 3 }),
+      record({ channel: "System", eventRecordId: 10 }),
+    ]);
     await chooseFolder();
     await act(async () => {
       fireEvent.click(exportButton());

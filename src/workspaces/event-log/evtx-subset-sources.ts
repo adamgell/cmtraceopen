@@ -80,17 +80,18 @@ export interface EvtxSubsetPlan {
 }
 
 /**
- * The decimal `EventRecordID` of a record, by the same rule the store sorts and identifies records
- * with: lossless text when it is a non-zero decimal (leading zeros stripped), else the number when
- * the record carries no text. All-zero text, and zero with no text, are the live path's "the XML
- * had no EventRecordID" default, not an identity.
+ * EvtExportLog matches System/EventRecordID. A file's numeric header ID can differ
+ * from that XML value. Live events have no file header.
  */
 export function eventRecordIdText(record: EvtxRecord): string | null {
+  const live = record.sourceLabel === LIVE_SOURCE_LABEL;
   const rawText = record.eventRecordIdText?.trim() ?? "";
   if (/^\d+$/.test(rawText) && !/^0+$/.test(rawText)) {
-    return rawText.replace(/^0+(?=\d)/, "");
+    const id = rawText.replace(/^0+(?=\d)/, "");
+    if (live && !Number.isSafeInteger(record.eventRecordId) && !exceedsExactRange(id)) return null;
+    return id;
   }
-  if (!rawText && Number.isSafeInteger(record.eventRecordId) && record.eventRecordId > 0) {
+  if (live && !rawText && Number.isSafeInteger(record.eventRecordId) && record.eventRecordId > 0) {
     return String(record.eventRecordId);
   }
   return null;

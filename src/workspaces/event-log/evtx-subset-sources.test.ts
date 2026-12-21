@@ -41,6 +41,7 @@ describe("eventRecordIdText", () => {
     expect(eventRecordIdText(record({ eventRecordId: 0 }))).toBeNull();
     expect(eventRecordIdText(record({ eventRecordId: Number.NaN }))).toBeNull();
     expect(eventRecordIdText(record({ eventRecordId: 2 ** 60 }))).toBeNull();
+    expect(eventRecordIdText(record({ eventRecordId: 2 ** 60, eventRecordIdText: "7" }))).toBeNull();
   });
 
   it("follows the store's rule: all-zero text is no identity, leading zeros are stripped", () => {
@@ -80,6 +81,18 @@ describe("planEvtxSubsetSources", () => {
     ]);
     expect(plan.exportableRecords).toBe(3);
     expect(plan.skipped).toEqual([]);
+  });
+
+  it("selects only XML IDs in a forwarded file, independent of header IDs", () => {
+    const sourceLabel = "C:\\logs\\Forwarded.evtx";
+    const plan = planEvtxSubsetSources([
+      record({ sourceLabel, eventRecordId: 7 }),
+      record({ sourceLabel, eventRecordId: 8, eventRecordIdText: null }),
+      record({ sourceLabel, eventRecordId: 9, eventRecordIdText: " " }),
+      record({ sourceLabel, eventRecordId: 2 ** 60, eventRecordIdText: "00042" }),
+    ]);
+    expect(plan.sources[0].recordGroups).toEqual([{ computer: "HOST", channel: "System", recordIds: ["42"] }]);
+    expect(plan.skipped).toEqual([{ reason: "noRecordId", records: 3 }]);
   });
 
   it("groups file records by their .evtx path and sends the XML record id", () => {
@@ -192,10 +205,10 @@ describe("planEvtxSubsetSources", () => {
   it("keeps the source log of a file's events, and sends none for events that name none", () => {
     const path = "C:\\logs\\Forwarded.evtx";
     const plan = planEvtxSubsetSources([
-      record({ sourceLabel: path, channel: "Security", eventChannel: "Security", eventRecordId: 1 }),
-      record({ sourceLabel: path, channel: "Unknown", eventChannel: null, eventRecordId: 2 }),
-      record({ sourceLabel: path, channel: "Unknown", eventChannel: "  ", eventRecordId: 3 }),
-      record({ sourceLabel: path, channel: "Unknown", eventChannel: undefined, eventRecordId: 4 }),
+      record({ sourceLabel: path, channel: "Security", eventChannel: "Security", eventRecordId: 1, eventRecordIdText: "1" }),
+      record({ sourceLabel: path, channel: "Unknown", eventChannel: null, eventRecordId: 2, eventRecordIdText: "2" }),
+      record({ sourceLabel: path, channel: "Unknown", eventChannel: "  ", eventRecordId: 3, eventRecordIdText: "3" }),
+      record({ sourceLabel: path, channel: "Unknown", eventChannel: undefined, eventRecordId: 4, eventRecordIdText: "4" }),
     ]);
     expect(plan.sources[0].recordGroups).toEqual([
       { computer: "HOST", channel: "Security", recordIds: ["1"] },
@@ -242,7 +255,7 @@ describe("planEvtxSubsetSources", () => {
 
   it("accepts an upper-case .EVTX extension", () => {
     const plan = planEvtxSubsetSources([
-      record({ sourceLabel: "C:\\logs\\System.EVTX", eventRecordId: 1 }),
+      record({ sourceLabel: "C:\\logs\\System.EVTX", eventRecordId: 1, eventRecordIdText: "1" }),
     ]);
     expect(plan.sources.map((source) => source.kind)).toEqual(["file"]);
   });
