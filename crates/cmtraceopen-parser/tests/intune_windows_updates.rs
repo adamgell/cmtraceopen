@@ -1013,6 +1013,32 @@ fn unreadable_records_and_unmapped_records_are_not_pooled() {
     );
 }
 
+#[test]
+fn conflicting_service_reports_do_not_choose_a_winner_by_input_order() {
+    use cmtraceopen_parser::intune::device::windows::updates::ServiceReportedState;
+
+    let scenario = "local-success-stale-service-report";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let mut installed = bundle.service_reports[0].clone();
+    installed.context.evidence_ref.evidence_id = "service-installed".into();
+    installed.state = ServiceReportedState::Installed;
+    bundle.service_reports.push(installed);
+
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&bundle);
+        let tx = &snapshot.update_chain.transactions[0];
+        assert_eq!(tx.state, UpdateTransactionState::Installed);
+        assert_eq!(tx.service_evidence.len(), 2);
+        assert_eq!(tx.service_state, None);
+        assert!(!snapshot
+            .findings
+            .iter()
+            .any(|finding| finding.finding_id.contains("reporting-mismatch")));
+        bundle.service_reports.reverse();
+    }
+}
+
 /// No collection times are compared, so the mismatch must not say which reading
 /// is current. This is the guard against the sentence that used to claim the
 /// local record was the more recent of the two.
