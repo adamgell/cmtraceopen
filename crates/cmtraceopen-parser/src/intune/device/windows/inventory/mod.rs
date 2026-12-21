@@ -442,12 +442,22 @@ fn rotation_header_states_failure(message: &str) -> bool {
         Regex::new(concat!(
             r"(?i)(?:(?:^|\binventory\s+)rotation|\blogs?\s+(?:rotation|rollover))\s+failed\b",
             r"|(?:^|[.:;!?]\s+)failed to (?:rotate|roll)\b(?:\s*(?:$|[.,:;!?])",
-            r#"|\s+(?:"[^"]+\.log_?"|\S+\.log_?\b)"#,
-            r"|\s+(?:(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?|rotation|before archive)\b)",
+            r#"|\s+(?:"[^"]+\.log_?"|(?:(?:[a-z]:[\\/]|\\\\)[^"<>:|?*\r\n]+|\S+)\.log_?\b)"#,
+            r"|\s+(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?\s*(?:$|[.,:;!?])",
+            r"|\s+(?:rotation|before archive)\b)",
         ))
         .expect("Device Inventory rotation failure regex must compile")
     });
-    failure.is_match(message.trim_start())
+    failure.is_match(strip_rotation_error_label(message.trim_start()))
+}
+
+fn strip_rotation_error_label(message: &str) -> &str {
+    message
+        .split_once(':')
+        .filter(|(label, rest)| {
+            label.trim_end().eq_ignore_ascii_case("error") && rest.starts_with([' ', '\t'])
+        })
+        .map_or(message, |(_, rest)| rest.trim_start())
 }
 
 /// Whether a continuation line is .NET exception evidence: either a namespaced
@@ -524,13 +534,7 @@ fn has_rotation_failure_signature(content: &str) -> bool {
                 .find(|suffix| suffix.starts_with([' ', '\t']))
                 .unwrap_or(message)
                 .trim_start();
-            // Strip only the leading severity label. Paths and causes can contain colons.
-            let operation = last_clause
-                .split_once(':')
-                .filter(|(label, rest)| {
-                    label.trim_end().eq_ignore_ascii_case("error") && rest.starts_with([' ', '\t'])
-                })
-                .map_or(last_clause, |(_, rest)| rest.trim_start());
+            let operation = strip_rotation_error_label(last_clause);
             relevant_header = (states_failure || context.is_match(operation))
                 && crate::timestamp::parse_rfc3339_zoned(&captures["timestamp"]).is_ok();
             if relevant_header && states_failure {

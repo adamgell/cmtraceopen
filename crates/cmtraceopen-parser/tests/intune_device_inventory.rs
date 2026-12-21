@@ -347,6 +347,8 @@ fn rotation_dispatch_rejects_unrelated_phrases_and_stale_exception_context() {
         "KeyRotation failed.",
         "Key rotation failed.",
         "Failed to rotate Device Inventory API key.",
+        "Failed to rotate Device Inventory log signing key.",
+        "Failed to rotate Device Inventory log signing key.\nSystem.IO.IOException: File in use.",
         "Device Inventory API key rollover failed.\nSystem.IO.IOException: File in use",
         "Device Inventory log rollover succeeded.\nSystem.IO.IOException: config missing",
         "Device Inventory API key rotation failed.\nSystem.InvalidOperationException: key unavailable",
@@ -441,6 +443,7 @@ fn rotation_dispatch_preserves_context_across_a_log_extension() {
 #[test]
 fn rotation_dispatch_recognizes_log_targets_and_rollover_failures() {
     assert_rotation_dispatch("Failed to rotate the Device Inventory log.");
+    assert_rotation_dispatch("Error: Rotation failed.");
     assert_rotation_dispatch(
         "Device Inventory log rollover failed.\nSystem.IO.IOException: File in use",
     );
@@ -449,6 +452,7 @@ fn rotation_dispatch_recognizes_log_targets_and_rollover_failures() {
 #[test]
 fn rotation_dispatch_recognizes_a_windows_log_path_as_the_rotation_target() {
     assert_rotation_dispatch(r"Failed to rotate C:\Logs\InventoryAdaptor.log.");
+    assert_rotation_dispatch(r"Failed to rotate C:\Program Files\InventoryAdaptor.log.");
 }
 
 #[test]
