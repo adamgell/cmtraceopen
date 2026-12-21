@@ -1347,6 +1347,79 @@ fn simultaneous_install_outcomes_cannot_be_ordered_by_evidence_id() {
 }
 
 #[test]
+fn simultaneous_install_failures_require_agreement_on_the_error() {
+    let scenario = "install-failure-with-servicing-corroboration";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 20);
+    assert_eq!(bundle.events.len(), 1);
+    let mut copy = bundle.events[0].clone();
+    copy.context.evidence_ref.evidence_id = "wu-20-copy".into();
+    bundle.events.push(copy);
+    let agreed = analyze_update_bundle(&bundle);
+    let error = agreed.update_chain.transactions[0].error.as_ref().unwrap();
+    let other = if error.hex.as_deref() == Some("0x80240022") {
+        "0x82B00003"
+    } else {
+        "0x80240022"
+    };
+    bundle.events[1]
+        .named_data
+        .iter_mut()
+        .find(|field| field.name.eq_ignore_ascii_case("errorCode"))
+        .unwrap()
+        .value = other.into();
+    let snapshot = analyze_update_bundle(&bundle);
+    let tx = &snapshot.update_chain.transactions[0];
+    assert_eq!(tx.state, UpdateTransactionState::InstallFailed);
+    assert_eq!(tx.evidence.len(), 2);
+    assert!(tx.error.is_none());
+}
+
+#[test]
+fn simultaneous_install_conflict_requires_a_later_decisive_reading() {
+    let scenario = "install-failure-with-servicing-corroboration";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let earlier = bundle
+        .events
+        .iter()
+        .find(|event| event.context.evidence_ref.evidence_id == "wu-43")
+        .unwrap()
+        .context
+        .source_timestamp
+        .clone();
+    bundle.events.retain(|event| event.event_id == 20);
+    assert_eq!(bundle.events.len(), 1);
+    let failure = &mut bundle.events[0];
+    let later = failure.context.source_timestamp.replace(earlier.unwrap());
+    let mut success = failure.clone();
+    success.event_id = 19;
+    success.message = None;
+    success
+        .named_data
+        .retain(|field| !field.name.eq_ignore_ascii_case("errorCode"));
+    for id in ["wu-19", "wu-21"] {
+        success.context.evidence_ref.evidence_id = id.into();
+        bundle.events.push(success.clone());
+    }
+    let tied = analyze_update_bundle(&bundle);
+    let tx = &tied.update_chain.transactions[0];
+    assert_eq!(tx.evidence.len(), 3);
+    assert_eq!(tx.state, UpdateTransactionState::InsufficientEvidence);
+    assert!(tx.error.is_none());
+
+    success.context.evidence_ref.evidence_id = "wu-18".into();
+    success.context.source_timestamp = later;
+    bundle.events.push(success);
+    let resolved = analyze_update_bundle(&bundle);
+    let tx = &resolved.update_chain.transactions[0];
+    assert_eq!(tx.evidence.len(), 4);
+    assert_eq!(tx.state, UpdateTransactionState::Installed);
+    assert!(tx.error.is_none());
+}
+
+#[test]
 fn an_install_failure_without_usable_time_does_not_decide_the_update() {
     let scenario = "install-failure-with-servicing-corroboration";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
