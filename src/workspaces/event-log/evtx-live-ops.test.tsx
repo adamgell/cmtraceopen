@@ -16,6 +16,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 const { useEvtxStore } = await import("./evtx-store");
 const { ChannelPicker } = await import("./ChannelPicker");
+const { EvtxToolbarAction } = await import("./EvtxToolbarAction");
 const { EvtxCoverageBanner } = await import("./EvtxCoverageBanner");
 const { AboutDialog } = await import("../../components/dialogs/AboutDialog");
 const { useUiStore } = await import("../../stores/ui-store");
@@ -1667,6 +1668,28 @@ describe("event-log live operations", () => {
       confirmed: true,
       remoteMachine: null,
     });
+  });
+
+  it("distinguishes a failed tail start from idle while keeping retry available", async () => {
+    useEvtxStore.setState({ remoteMachine: "lab-host" });
+    const view = render(<><EvtxToolbarAction /><ChannelPicker /></>);
+    const label = () => view.getByTestId("evtx-source-pill-label").textContent;
+    expect(label()).toBe("Live · lab-host");
+    invoke
+      .mockRejectedValueOnce(new Error("Application tail unavailable"))
+      .mockRejectedValueOnce(new Error("System tail unavailable"));
+    await act(async () => {
+      const statuses = await useEvtxStore.getState().startLiveTail();
+      expect(statuses.map((status) => status.mode)).toEqual(["unsupported", "unsupported"]);
+    });
+    expect(useEvtxStore.getState().tailMode).toBeNull();
+    expect(view.getByRole("button", { name: "Start live tail" })).not.toBeDisabled();
+    expect(label()).toBe("Live · lab-host · not tailing");
+    await act(async () => { await useEvtxStore.getState().startLiveTail(); });
+    expect(label()).toBe("Live · lab-host · tailing");
+    await act(async () => { await useEvtxStore.getState().stopLiveTail(); });
+    expect(label()).toBe("Live · lab-host");
+    view.unmount();
   });
 
   it("allows consecutive clears after all live tail starts reject", async () => {
