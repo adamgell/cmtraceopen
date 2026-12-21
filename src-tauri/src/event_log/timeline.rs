@@ -862,31 +862,37 @@ fn refresh_correlations_with_limit(
     }
     // Keep only a small reason on each surviving row. The display budget and
     // active projection can both fill independently on successive appends.
-    let warnings: HashMap<_, _> = prior_gaps
+    let mut warnings = HashMap::<_, TimelineOmission>::new();
+    for gap in prior_gaps
         .iter()
         .copied()
         .chain(gaps.iter())
         .chain(&omission_witnesses)
-        .filter_map(|gap| {
-            Some((
-                gap.source.as_str(),
-                TimelineOmission::from_reason(&gap.reason)?,
-            ))
-        })
-        .collect();
+    {
+        if let Some(reason) = TimelineOmission::from_reason(&gap.reason) {
+            warnings
+                .entry(gap.source.as_str())
+                .and_modify(|saved| *saved = (*saved).min(reason))
+                .or_insert(reason);
+        }
+    }
     drop(restored_copies);
     if !warnings.is_empty() {
         // Expand the representative's warning only to equivalent rows. The
         // same duplicate_of ID can occur on different restored activities.
         let reasons: Vec<_> = {
-            let groups: HashMap<_, _> = all_origins()
-                .filter_map(|origin| {
-                    let TimelineOrigin::Event { stable_id, .. } = origin else {
-                        return None;
-                    };
-                    Some((event_copy_key(origin), *warnings.get(stable_id.as_str())?))
-                })
-                .collect();
+            let mut groups = HashMap::<_, TimelineOmission>::new();
+            for origin in all_origins() {
+                let TimelineOrigin::Event { stable_id, .. } = origin else {
+                    continue;
+                };
+                if let Some(&reason) = warnings.get(stable_id.as_str()) {
+                    groups
+                        .entry(event_copy_key(origin))
+                        .and_modify(|saved| *saved = (*saved).min(reason))
+                        .or_insert(reason);
+                }
+            }
             all_origins()
                 .map(|origin| groups.get(&event_copy_key(origin)).copied())
                 .collect()
@@ -897,7 +903,7 @@ fn refresh_correlations_with_limit(
             .map(|row| &mut row.omission)
             .chain(timeline.unplaced.iter_mut().map(|row| &mut row.omission));
         for (row, reason) in rows.zip(reasons) {
-            *row = reason.or(*row);
+            *row = reason.into_iter().chain(*row).min();
         }
     }
     timeline.edges = edges;

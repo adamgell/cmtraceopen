@@ -949,7 +949,8 @@ const TRANSPORT_PROJECTED_PEER_REASON: &str =
     "transport projection removed evidence needed to distinguish event identities";
 
 /// A row can outlive both its visible gap and the correlation projection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Strongest evidence sorts first, so merging witnesses takes the minimum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TimelineOmission {
     ConflictingId,
@@ -998,10 +999,13 @@ pub fn retained_omissions<'a>(
                     gap.source == edge.from_id || edge.to_id.as_ref() == Some(&gap.source)
                 })
         });
-    let mut pending = BTreeMap::new();
+    let mut pending = BTreeMap::<_, TimelineOmission>::new();
     for gap in gaps.iter().take(MAX_CORRELATION_GAPS).chain(edge_gaps) {
         if let Some(reason) = TimelineOmission::from_reason(&gap.reason) {
-            pending.entry(gap.source.as_str()).or_insert(reason);
+            pending
+                .entry(gap.source.as_str())
+                .and_modify(|saved| *saved = (*saved).min(reason))
+                .or_insert(reason);
         }
     }
     // A saved copy link is only one part of the observation identity. A
@@ -1010,10 +1014,11 @@ pub fn retained_omissions<'a>(
     for (origin, omission) in retained.clone() {
         if let TimelineOrigin::Event { stable_id, .. } = origin {
             let visible = pending.remove(stable_id.as_str());
-            if let Some(reason) = omission.or(visible) {
-                groups
+            if let Some(reason) = omission.into_iter().chain(visible).min() {
+                let group = groups
                     .entry(event_copy_key(origin))
                     .or_insert((reason, origin));
+                group.0 = group.0.min(reason);
             }
         }
     }
@@ -1027,7 +1032,10 @@ pub fn retained_omissions<'a>(
         // Only a removed original can leave an unbound gap for a copy.
         let key = event_copy_key(origin);
         let group = match duplicate_of.as_deref().and_then(|id| pending.get(id)) {
-            Some(reason) => groups.entry(key).or_insert((*reason, origin)),
+            Some(&reason) => groups
+                .entry(key)
+                .and_modify(|group| group.0 = group.0.min(reason))
+                .or_insert((reason, origin)),
             None => {
                 let Some(group) = groups.get_mut(&key) else {
                     continue;
@@ -1203,13 +1211,16 @@ fn correlate_observations_inner<'a>(
     // Omitted observations can disprove uniqueness, but must not participate in
     // pairing. Retain at most one witness per retained group, never the omitted rows.
     let mut groups_with_omitted_peers = BTreeSet::new();
-    let mut origins_with_omitted_peers = BTreeMap::new();
+    let mut origins_with_omitted_peers = BTreeMap::<_, TimelineOmission>::new();
     // Only admitted rows can take part in a relation. Displaced rows keep
     // their own reason until a later selection brings them back into scope.
     for gap in prior_gaps {
         if let Some(reason) = TimelineOmission::from_reason(&gap.reason) {
             if let Some((id, _)) = by_id.get_key_value(&gap.source) {
-                origins_with_omitted_peers.insert(id.as_str(), reason.reason());
+                origins_with_omitted_peers
+                    .entry(id.as_str())
+                    .and_modify(|saved| *saved = (*saved).min(reason))
+                    .or_insert(reason);
             }
         }
     }
@@ -1224,13 +1235,15 @@ fn correlate_observations_inner<'a>(
         // After replay and copy filtering, even a projected row can conflict
         // with a retained navigation ID across different activities.
         if let Some((id, _)) = by_id.get_key_value(&observation.origin_id) {
-            if projected {
-                origins_with_omitted_peers
-                    .entry(id.as_str())
-                    .or_insert(TRANSPORT_PROJECTED_PEER_REASON);
+            let reason = if projected {
+                TimelineOmission::ProjectedPeer
             } else {
-                origins_with_omitted_peers.insert(id.as_str(), CORRELATION_INPUT_ID_REASON);
-            }
+                TimelineOmission::ConflictingId
+            };
+            origins_with_omitted_peers
+                .entry(id.as_str())
+                .and_modify(|saved| *saved = (*saved).min(reason))
+                .or_insert(reason);
         }
         let Some(machine) = observation.machine else {
             continue;
@@ -1256,13 +1269,16 @@ fn correlate_observations_inner<'a>(
                     continue;
                 };
                 if groups_with_omitted_peers.insert((group, projected)) {
+                    let reason = if projected {
+                        TimelineOmission::ProjectedPeer
+                    } else {
+                        TimelineOmission::MissingPeer
+                    };
                     for member in members.keys() {
-                        let reason = origins_with_omitted_peers
+                        origins_with_omitted_peers
                             .entry(member.as_str())
-                            .or_insert(TRANSPORT_PROJECTED_PEER_REASON);
-                        if !projected && *reason != CORRELATION_INPUT_ID_REASON {
-                            *reason = CORRELATION_INPUT_PEER_REASON;
-                        }
+                            .and_modify(|saved| *saved = (*saved).min(reason))
+                            .or_insert(reason);
                     }
                 }
             }
@@ -1451,7 +1467,8 @@ fn correlate_observations_inner<'a>(
                     .get(source)
                     .map(|&reason| (source, reason))
             })
-            .min_by_key(|&(_, reason)| reason == TRANSPORT_PROJECTED_PEER_REASON);
+            .min_by_key(|&(_, reason)| reason)
+            .map(|(source, reason)| (source, reason.reason()));
         let ambiguous = exact
             && (!conflicting_candidates.is_empty()
                 || skipped_partner.is_some()
@@ -1553,7 +1570,7 @@ fn correlate_observations_inner<'a>(
             let reason = origins_with_omitted_peers.get(other.as_str())?;
             Some(TimelineCoverageGap {
                 source: other.clone(),
-                reason: (*reason).to_owned(),
+                reason: reason.reason().to_owned(),
             })
         });
         let coverage = coverage_gap
@@ -1619,7 +1636,7 @@ fn correlate_observations_inner<'a>(
     gap_set.extend(
         origins_with_omitted_peers
             .into_iter()
-            .map(|(id, reason)| (id.to_string(), reason.to_string())),
+            .map(|(id, reason)| (id.to_string(), reason.reason().to_owned())),
     );
     if reused_record_key {
         let gap = event_record_reuse_gap();
