@@ -1347,6 +1347,137 @@ describe("compareLoadedFiles", () => {
     ];
   }
 
+  describe("rotated EVTX coverage", () => {
+    const prior = priorFor();
+    const firstEnd = prior.fromMs + 8 * HOUR;
+    const secondEnd = prior.fromMs + 16 * HOUR;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const archive = (end: number) =>
+      `host-a/Archive-System-${iso(end).replace(/[T:.]/g, "-").slice(0, -1)}.evtx`;
+    const span = (sourceLabel: string, start: number, end: number, computer = "HOST") =>
+      [start, end].map((timestampEpoch) =>
+        record({ sourceLabel, computer, timestampEpoch, timestamp: iso(timestampEpoch) })
+      );
+    const rotation = (middleStart = firstEnd, middleEnd = secondEnd, lastStart = secondEnd - HOUR, end = ANCHOR) => [
+      ...span(archive(firstEnd), prior.fromMs, firstEnd),
+      ...span(archive(middleEnd), middleStart, middleEnd),
+      ...span("host-a/System.evtx", lastStart, end),
+    ];
+
+    it("accepts three touching and overlapping files in any load order without false anchor gaps", () => {
+      const records = rotation().reverse();
+      expect(checkFilesCoverage(records, new Set(["System"]), prior).covered).toBe(true);
+      expect(compareLoadedFiles(input(records))).toMatchObject({
+        status: "complete", result: { counts: { total: 5 }, gaps: [], channelsWithGaps: [] },
+      });
+    });
+
+    it("joins adjacent numeric rotations within one archive member directory", () => {
+      const base = "capture.zip::logs/System.evtx";
+      expect(compareLoadedFiles(input([
+        ...span(base + ".002", prior.fromMs, firstEnd),
+        ...span(base + ".001", firstEnd + 1, secondEnd),
+        ...span(base, secondEnd + 1, ANCHOR),
+      ])).status).toBe("complete");
+    });
+
+    it("names a one millisecond prior gap and refuses to invent a zero when the filter matches nothing", () => {
+      const criteria = visibility({ quickFilter: { ...DEFAULT_QUICK_FILTER, query: "absent" } });
+      const outcome = compareLoadedFiles(input(rotation(firstEnd + 2), { visibility: criteria }));
+      expect(outcome.status).toBe("partial");
+      if (outcome.status !== "partial") return;
+      expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+      expect(outcome.result.counts.channels.has("System")).toBe(false);
+      expect(outcome.result.gaps).toHaveLength(1);
+      expect(outcome.result.gaps[0]).toContain("System");
+      expect(outcome.result.gaps[0]).toContain(iso(firstEnd + 1));
+    });
+
+    it("names an internal current-period hole even when the final file reaches the anchor", () => {
+      const left = ANCHOR - 6 * HOUR;
+      const right = ANCHOR - 5 * HOUR;
+      const outcome = compareLoadedFiles(input(rotation(firstEnd, left, right)));
+      expect(outcome.status).toBe("partial");
+      if (outcome.status !== "partial") return;
+      expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+      expect(outcome.result.gaps).toHaveLength(1);
+      expect(outcome.result.gaps[0]).toContain(iso(left + 1));
+      expect(outcome.result.gaps[0]).toContain(iso(right - 1));
+    });
+
+    it("reports only the final shortfall when the rotation ends before the anchor", () => {
+      const outcome = compareLoadedFiles(input(rotation(firstEnd, secondEnd, secondEnd - HOUR, ANCHOR - 2 * HOUR)));
+      expect(outcome.status).toBe("partial");
+      if (outcome.status !== "partial") return;
+      expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+      expect(outcome.result.gaps).toHaveLength(1);
+      expect(outcome.result.gaps[0]).toContain("the last 2 h of the current period");
+    });
+
+    it.each([
+      ["host-b/System.evtx", "HOST"],
+      ["host-a/other.evtx", "HOST"],
+      ["host-a/System.evtx", "OTHER"],
+      ["host-a/System.evtx", "Unknown"],
+      ["host-a/System.evtx", ""],
+    ])("does not pool independent sources for %s on %s", (path, computer) => {
+      const records = [
+        ...span("host-a/System.evtx.1", prior.fromMs, firstEnd),
+        ...span(path, firstEnd, ANCHOR, computer),
+      ];
+      expect(compareLoadedFiles(input(records)).status).toBe("unavailable");
+    });
+
+    it.each([false, true])("keeps unmarked files separate with a numbered sibling present %s", (numbered) => {
+      const records = [
+        ...span("host-a/x.EVTX", prior.fromMs, firstEnd),
+        ...span("host-a/x.evtx", firstEnd, ANCHOR),
+        ...(numbered ? span("host-a/x.evtx.1", prior.fromMs, firstEnd) : []),
+      ];
+      expect(compareLoadedFiles(input(records)).status).toBe("unavailable");
+    });
+
+    it.each([
+      ["host-a/Archive-System-2026-99-08-20-00-00-000.evtx", "host-a/System.evtx"],
+      ["host-a/Archive-System-2026-02-30-20-00-00.evtx", "host-a/System.evtx"],
+      ["a.zip::logs/System.evtx.1", "b.zip::logs/System.evtx"],
+    ])("does not use %s to complete %s", (first, last) => {
+      const records = [...span(first, prior.fromMs, firstEnd), ...span(last, firstEnd, ANCHOR)];
+      expect(compareLoadedFiles(input(records)).status).toBe("unavailable");
+    });
+
+    it.each([
+      ["", "HOST"], ["  ", "HOST"], [" UnKnOwN ", "HOST"],
+      ["System", ""], ["System", "  "], ["System", " UnKnOwN "],
+    ])("requires a known channel %j and computer %j on both numeric fragments", (channel, computer) => {
+      const records = [
+        ...span("host-a/System.evtx.2", prior.fromMs, firstEnd, computer),
+        ...span("host-a/System.evtx.1", firstEnd, ANCHOR, computer),
+      ].map((row) => ({ ...row, channel }));
+      expect(checkFilesCoverage(records, new Set([channel]), prior)).toMatchObject({
+        covered: false, reason: "priorPeriodNotSpanned",
+      });
+    });
+
+    it("refuses a prior period entirely between two disconnected rotations", () => {
+      const records = [
+        ...span("host-a/System.evtx.1", prior.fromMs - HOUR, prior.fromMs - 1),
+        ...span("host-a/System.evtx", prior.toMs + 1, ANCHOR),
+      ];
+      expect(compareLoadedFiles(input(records))).toMatchObject({
+        status: "unavailable", reason: "priorPeriodNotSpanned",
+      });
+    });
+
+    it("does not let a second computer supply the end of one export", () => {
+      const records = [
+        ...span("System.evtx", prior.fromMs, firstEnd, "HOST-A"),
+        ...span("System.evtx", firstEnd, ANCHOR, "HOST-B"),
+      ];
+      expect(compareLoadedFiles(input(records)).status).toBe("unavailable");
+    });
+  });
+
   it("aggregates only the previous period and reports it complete", () => {
     const prior = priorFor();
     const inCurrent = record({ timestampEpoch: prior.toMs + 1, level: "Critical" });
