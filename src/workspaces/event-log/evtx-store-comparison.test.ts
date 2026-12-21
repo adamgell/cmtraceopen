@@ -355,6 +355,45 @@ describe("routing comparison batches", () => {
     quickFilter: DEFAULT_QUICK_FILTER,
   };
 
+  it("rejects a remote comparison batch from before a webview reload", async () => {
+    const originalListeners = new Map(listeners);
+    const input = {
+      window: "24h" as const,
+      anchorEpoch: ANCHOR,
+      channels: ["System"],
+      visibility: sharedVisibility,
+      notes: [],
+      currentPeriodGaps: [],
+      currentPeriodHoleChannels: [],
+      cancelQuery: vi.fn(),
+    };
+    vi.resetModules();
+    const previous = await import("./evtx-comparison");
+    const remote = previous.beginLiveComparison({ ...input, remote: true });
+    vi.resetModules();
+    const current = await import("./evtx-comparison");
+    try {
+      await import("./evtx-store");
+      const local = current.beginLiveComparison({ ...input, remote: false });
+      if (!remote || !local) throw new Error("expected both comparisons to start");
+      expect.soft(local.requestId).not.toBe(remote.requestId);
+      deliver("System", 0, [priorEvent("System", { computer: "REMOTE" })], remote.requestId);
+      deliver("System", 0, [priorEvent("System", { level: "Information" })], local.requestId);
+      complete("System", 1, 1, local.requestId);
+      local.replied("System", reply(1));
+      const state = current.getComparisonState();
+      if (state.phase !== "settled" || state.outcome.status !== "complete") {
+        throw new Error("expected a complete local comparison");
+      }
+      expect(state.outcome.result.counts.levels).toMatchObject({ Error: 0, Information: 1 });
+    } finally {
+      previous.cancelComparison();
+      current.cancelComparison();
+      listeners.clear();
+      for (const [name, handler] of originalListeners) listeners.set(name, handler);
+    }
+  });
+
   /** A load reading System, and a comparison reading the same channel at the same time. */
   async function loadAndCompareSystem() {
     await resetStore({ selectedChannels: new Set(["System"]), loadedChannels: new Set<string>() });

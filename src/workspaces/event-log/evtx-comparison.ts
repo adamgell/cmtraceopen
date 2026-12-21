@@ -1043,7 +1043,6 @@ interface ActiveSession {
 }
 
 let activeSession: ActiveSession | null = null;
-let comparisonGeneration = 0;
 
 function endActiveSession(): void {
   const session = activeSession;
@@ -1262,7 +1261,7 @@ export function beginLiveComparison(input: LiveComparisonInput): LiveComparisonS
   }
 
   const { prior } = windowResult;
-  const requestId = `${COMPARISON_REQUEST_ID_PREFIX}${++comparisonGeneration}`;
+  const requestId = `${COMPARISON_REQUEST_ID_PREFIX}${crypto.randomUUID()}`;
   let resolveDone: () => void = () => {};
   const done = new Promise<void>((resolve) => {
     resolveDone = resolve;
