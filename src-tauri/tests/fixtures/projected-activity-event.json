@@ -1,0 +1,21 @@
+{
+  "originalSerializedBytes": 12582912,
+  "record": {
+    "id": 2,
+    "eventRecordId": 2,
+    "eventRecordIdText": "2",
+    "timestamp": "2026-08-30T12:00:02.000Z",
+    "timestampEpoch": 2,
+    "provider": "Ordinary.Application.Provider",
+    "channel": "Application",
+    "eventId": 100,
+    "level": "Information",
+    "computer": "TESTHOST",
+    "message": "ordinary informational event",
+    "sourceLabel": "Live/Application",
+    "originKind": "event",
+    "activityId": "{00000001-0000-0000-0000-000000000000}",
+    "eventData": [],
+    "rawXml": ""
+  }
+}

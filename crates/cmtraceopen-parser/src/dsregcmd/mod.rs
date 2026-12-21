@@ -67,7 +67,7 @@ pub fn analyze_text_with_evidence(
     result.diagnostics.append(&mut extended);
     event_links::link_event_log_entries(&mut result);
 
-    Ok(redaction::redacted_analysis(&result))
+    Ok(redaction::redacted_capture_analysis(&result, input))
 }
 
 /// Parse and evaluate without projecting anything.

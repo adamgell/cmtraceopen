@@ -10,7 +10,6 @@ import { useMarkerStore } from "../../stores/marker-store";
 import {
   evtxMarkerKey,
   getEvtxMarker,
-  isEvtxMarkerAddressable,
   loadEvtxMarkers,
   toggleEvtxBookmark,
   toggleEvtxTag,
@@ -23,6 +22,7 @@ import {
   type EvtxRow,
 } from "./evtx-filter";
 import type { EvtxRecord, EvtxLevel } from "./types";
+import { compareEventTimes } from "./evtx-time";
 import { visibleColumns } from "./evtx-columns";
 import { EvtxTimelineRow } from "./EvtxTimelineRow";
 
@@ -34,8 +34,6 @@ const LEVEL_ORDER: Record<EvtxLevel, number> = {
   Verbose: 4,
 };
 
-const evtxRecordRowKeyCache = new WeakMap<EvtxRecord, string>();
-
 function compareRecords(
   a: EvtxRecord,
   b: EvtxRecord,
@@ -45,7 +43,7 @@ function compareRecords(
   let cmp = 0;
   switch (field) {
     case "time":
-      cmp = a.timestampEpoch - b.timestampEpoch;
+      cmp = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
       break;
     case "eventId":
       cmp = a.eventId - b.eventId;
@@ -63,22 +61,12 @@ function compareRecords(
   return direction === "asc" ? cmp : -cmp;
 }
 
-function cachedEventRowKey(record: EvtxRecord): string {
-  const cached = evtxRecordRowKeyCache.get(record);
-  if (cached) return cached;
-
-  const key = `event:${evtxMarkerKey(record)}`;
-  evtxRecordRowKeyCache.set(record, key);
-  return key;
-}
-
 function evtxRowKeys(rows: readonly EvtxRow[]): string[] {
   const occurrencesByFingerprint = new Map<string, number>();
   return rows.map((row) => {
     if (row.kind === "group") return `group:${row.key}`;
-    const key = cachedEventRowKey(row.record);
-    if (isEvtxMarkerAddressable(row.record)) return key;
-
+    const key = `event:${evtxMarkerKey(row.record)}`;
+    // Identical copies share a bookmark but each needs its own keyboard stop.
     const occurrence = occurrencesByFingerprint.get(key) ?? 0;
     occurrencesByFingerprint.set(key, occurrence + 1);
     return `${key}:occurrence:${occurrence}`;

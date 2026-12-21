@@ -19,7 +19,8 @@ import {
 } from "@fluentui/react-components";
 import { Dismiss12Regular } from "@fluentui/react-icons";
 import type { EvtxQuickFilter } from "./evtx-filter";
-import { useEvtxStore } from "./evtx-store";
+import { readStateFor } from "./evtx-status-summary";
+import { retainedTailChannels, useEvtxStore } from "./evtx-store";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
 
@@ -45,9 +46,8 @@ export interface EvtxFilterChipInput {
   quickFilter: EvtxQuickFilter;
   selectedChannels: ReadonlySet<string>;
   /**
-   * The channels whose records are loaded: every parsed channel in file mode, the loaded channels
-   * in live mode. A channel that is selected but not loaded hides nothing, and a channel the
-   * machine cannot read has no records to hide, so neither belongs in "n of m".
+   * Every parsed channel in file mode, and completed or partially retained channels in live mode.
+   * A channel that was only enumerated has no records to hide and stays outside the chip total.
    */
   heldChannels: ReadonlySet<string>;
 }
@@ -119,10 +119,12 @@ export function useFilterChips(): {
   const sourceMode = useEvtxStore((s) => s.sourceMode);
   const isLoading = useEvtxStore((s) => s.isLoading);
 
+  const records = useEvtxStore((s) => s.records);
   const currentHeld = useMemo(
-    () =>
-      sourceMode === "live" ? loadedChannels : new Set(channels.map((channel) => channel.name)),
-    [sourceMode, loadedChannels, channels],
+    () => sourceMode === "live"
+      ? retainedTailChannels({ loadedChannels, records })
+      : new Set(channels.map((channel) => channel.name)),
+    [sourceMode, loadedChannels, records, channels],
   );
   // A live refetch empties `loadedChannels` for its whole duration, though the selection has not
   // changed. The rows stay mounted through it, so the channel chip (and the More filters number)
@@ -255,6 +257,13 @@ export function EvtxFilterChips({ visibleCount, loadedCount }: EvtxFilterChipsPr
   const setSelectedChannels = useEvtxStore((s) => s.setSelectedChannels);
   const isLoading = useEvtxStore((s) => s.isLoading);
   const { chips, heldChannels } = useFilterChips();
+  const sourceMode = useEvtxStore((s) => s.sourceMode);
+  const loadedChannelCount = useEvtxStore((s) => s.loadedChannels.size);
+  const records = useEvtxStore((s) => s.records);
+  const readState = useMemo(
+    () => readStateFor({ sourceMode, loadedChannelCount, records }),
+    [sourceMode, loadedChannelCount, records],
+  );
 
   // Removing a chip unmounts the button that had focus, and removing the last one unmounts the
   // whole row. Focus is handed on after the re-render: to the next chip's remove button, else the
@@ -342,7 +351,9 @@ export function EvtxFilterChips({ visibleCount, loadedCount }: EvtxFilterChipsPr
       <span className={styles.readout} data-evtx-filter-count>
         {isLoading
           ? "Loading events..."
-          : `Showing ${visibleCount.toLocaleString()} of ${loadedCount.toLocaleString()}`}
+          : loadedCount === 0 && readState !== "events"
+            ? "Count not available"
+            : `Showing ${visibleCount.toLocaleString()} of ${loadedCount.toLocaleString()}${readState === "textLogsOnly" ? " log entries" : ""}`}
       </span>
     </div>
   );

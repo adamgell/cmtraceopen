@@ -1,9 +1,10 @@
 //! Microsoft Graph API integration.
 //!
-//! Portable models compile on every platform. The existing WAM token cache and
-//! concrete HTTP implementation remain Windows-only and user-opt-in.
+//! Portable models compile on every platform. The token cache and concrete HTTP
+//! implementation are Windows-only and user-opt-in.
 
 pub mod client;
+pub mod client_credentials;
 #[cfg(feature = "esp-diagnostics")]
 pub mod correlation;
 #[cfg(feature = "esp-diagnostics")]
@@ -356,6 +357,7 @@ mod windows_impl {
         GraphClientError, GraphClientErrorKind, GraphTransport, GraphTransportFailure,
         MAX_GRAPH_RESPONSE_BYTES,
     };
+    use super::client_credentials::{acquire_client_credentials_token, ClientCredentialsError};
     #[cfg(feature = "esp-diagnostics")]
     use super::esp::{
         EspGraphClientProvider, EspGraphEndpoint, EspGraphOperation, EspGraphOperationError,
@@ -1331,6 +1333,142 @@ mod windows_impl {
         }
     }
 
+    fn publish_authentication(
+        state: &GraphAuthState,
+        lease: &GraphInteractiveOperationLease,
+        expected_generation: u64,
+        token: CachedToken,
+        capability: GraphHostCapability,
+    ) -> GraphAuthAttemptResult {
+        let status = token.status.clone();
+        match lease.publish_if_active(|| state.set_token_if_generation(expected_generation, token))
+        {
+            Some(true) => GraphAuthAttemptResult {
+                outcome: GraphAuthAttemptOutcome::Connected,
+                status,
+                capability,
+                message: None,
+            },
+            None => retained_auth_attempt(
+                state,
+                expected_generation,
+                GraphAuthAttemptOutcome::Cancelled,
+                capability,
+                Some(GRAPH_AUTH_CANCELLED_MESSAGE),
+            ),
+            Some(false) => retained_auth_attempt(
+                state,
+                expected_generation,
+                GraphAuthAttemptOutcome::Stale,
+                capability,
+                Some(GRAPH_AUTH_STALE_MESSAGE),
+            ),
+        }
+    }
+
+    pub(crate) fn authenticate_app_registration(
+        state: &GraphAuthState,
+        lease: &GraphInteractiveOperationLease,
+        expected_generation: u64,
+        tenant_id: &str,
+        client_id: &str,
+        client_secret: &str,
+    ) -> GraphAuthAttemptResult {
+        authenticate_app_registration_with(state, lease, expected_generation, || {
+            let tenant_id = uuid::Uuid::parse_str(tenant_id.trim())
+                .map_err(|_| ClientCredentialsError::InvalidCredentials)?;
+            let client_id = uuid::Uuid::parse_str(client_id.trim())
+                .map_err(|_| ClientCredentialsError::InvalidCredentials)?;
+            let token =
+                acquire_client_credentials_token(tenant_id, client_id, client_secret, unix_now())?;
+            let (token, expires_at) = token.into_parts();
+            Ok(CachedToken {
+                token,
+                status: GraphAuthStatus {
+                    is_authenticated: true,
+                    user_principal_name: None,
+                    object_id: None,
+                    tenant_id: Some(tenant_id.to_string()),
+                    app_registration_client_id: Some(client_id.to_string()),
+                    granted_scopes: Vec::new(),
+                    missing_scopes: Vec::new(),
+                    expires_at: Some(expires_at),
+                    capabilities: Default::default(),
+                },
+            })
+        })
+    }
+
+    pub(crate) fn prepare_app_registration_authentication(
+        state: &GraphAuthState,
+    ) -> Result<u64, Box<GraphAuthAttemptResult>> {
+        match state.claim_authentication() {
+            Err(generation) => Ok(generation),
+            Ok(cached) => Err(Box::new(GraphAuthAttemptResult {
+                outcome: GraphAuthAttemptOutcome::Failed,
+                status: cached.status,
+                capability: GraphHostCapability::new(GraphHostCapabilityKind::Unknown),
+                message: Some("Sign out of the current Microsoft Graph connection first.".into()),
+            })),
+        }
+    }
+
+    fn authenticate_app_registration_with(
+        state: &GraphAuthState,
+        lease: &GraphInteractiveOperationLease,
+        expected_generation: u64,
+        acquire: impl FnOnce() -> Result<CachedToken, ClientCredentialsError>,
+    ) -> GraphAuthAttemptResult {
+        let capability = GraphHostCapability::new(GraphHostCapabilityKind::Unknown);
+        if state.get_valid_token_snapshot().1 != expected_generation {
+            return retained_auth_attempt(
+                state,
+                expected_generation,
+                GraphAuthAttemptOutcome::Stale,
+                capability,
+                Some(GRAPH_AUTH_STALE_MESSAGE),
+            );
+        }
+        let cancelled = || {
+            lease
+                .cancellation_flag()
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+        if cancelled() {
+            return retained_auth_attempt(
+                state,
+                expected_generation,
+                GraphAuthAttemptOutcome::Cancelled,
+                capability,
+                Some(GRAPH_AUTH_CANCELLED_MESSAGE),
+            );
+        }
+        match acquire() {
+            Ok(token) => {
+                publish_authentication(state, lease, expected_generation, token, capability)
+            }
+            Err(error) => {
+                let (outcome, message) = if cancelled() {
+                    (
+                        GraphAuthAttemptOutcome::Cancelled,
+                        GRAPH_AUTH_CANCELLED_MESSAGE,
+                    )
+                } else if error == ClientCredentialsError::TimedOut {
+                    (GraphAuthAttemptOutcome::TimedOut, error.message())
+                } else {
+                    (GraphAuthAttemptOutcome::Failed, error.message())
+                };
+                retained_auth_attempt(
+                    state,
+                    expected_generation,
+                    outcome,
+                    capability,
+                    Some(message),
+                )
+            }
+        }
+    }
+
     fn unavailable_message(kind: GraphHostCapabilityKind) -> Option<&'static str> {
         match kind {
             GraphHostCapabilityKind::PersonalAccountOnly => Some(
@@ -1400,31 +1538,7 @@ mod windows_impl {
 
         match wam::acquire_token(hwnd_raw, deadline, lease) {
             Ok(token) => {
-                let status = token.status.clone();
-                match lease
-                    .publish_if_active(|| state.set_token_if_generation(expected_generation, token))
-                {
-                    Some(true) => GraphAuthAttemptResult {
-                        outcome: GraphAuthAttemptOutcome::Connected,
-                        status,
-                        capability,
-                        message: None,
-                    },
-                    None => retained_auth_attempt(
-                        state,
-                        expected_generation,
-                        GraphAuthAttemptOutcome::Cancelled,
-                        capability,
-                        Some(GRAPH_AUTH_CANCELLED_MESSAGE),
-                    ),
-                    Some(false) => retained_auth_attempt(
-                        state,
-                        expected_generation,
-                        GraphAuthAttemptOutcome::Stale,
-                        capability,
-                        Some(GRAPH_AUTH_STALE_MESSAGE),
-                    ),
-                }
+                publish_authentication(state, lease, expected_generation, token, capability)
             }
             Err(WamAcquisitionFailure::Cancelled) => retained_auth_attempt(
                 state,
@@ -1760,6 +1874,7 @@ mod windows_impl {
                 // signal instead.
                 object_id: Some("00000000-0000-0000-0000-0000000000a1".to_string()),
                 tenant_id: tenant.map(str::to_string),
+                app_registration_client_id: None,
                 granted_scopes: granted_scopes
                     .iter()
                     .map(|scope| (*scope).to_string())
@@ -1797,6 +1912,94 @@ mod windows_impl {
                 ),
             ));
             state
+        }
+
+        #[test]
+        fn cancelling_app_registration_during_exchange_discards_the_token() {
+            let state = GraphAuthState::new();
+            let ticket = state
+                .reserve_interactive_operation(GraphInteractiveOperationKind::Authentication)
+                .expect("authentication ticket");
+            let lease = state
+                .claim_interactive_operation(
+                    &ticket.attempt_id,
+                    GraphInteractiveOperationKind::Authentication,
+                )
+                .expect("authentication lease");
+
+            let generation = prepare_app_registration_authentication(&state).unwrap();
+            let result = authenticate_app_registration_with(&state, &lease, generation, || {
+                assert!(state.cancel_interactive_operation(&ticket.attempt_id));
+                Ok(token(CANDIDATE_TOKEN, "", "tenant-a", &[]))
+            });
+
+            assert_eq!(result.outcome, GraphAuthAttemptOutcome::Cancelled);
+            assert_eq!(result.status, GraphAuthStatus::disconnected());
+            assert!(state.get_valid_token().is_none());
+        }
+
+        #[test]
+        fn invalid_app_registration_ids_fail_before_exchange() {
+            let state = GraphAuthState::new();
+            let ticket = state
+                .reserve_interactive_operation(GraphInteractiveOperationKind::Authentication)
+                .expect("authentication ticket");
+            let lease = state
+                .claim_interactive_operation(
+                    &ticket.attempt_id,
+                    GraphInteractiveOperationKind::Authentication,
+                )
+                .expect("authentication lease");
+            let generation = prepare_app_registration_authentication(&state).unwrap();
+            let result = authenticate_app_registration(
+                &state,
+                &lease,
+                generation,
+                "not-a-directory-id",
+                "00000000-0000-4000-8000-000000000002",
+                "synthetic-secret",
+            );
+
+            assert_eq!(result.outcome, GraphAuthAttemptOutcome::Failed);
+            assert_eq!(
+                result.message.as_deref(),
+                Some(ClientCredentialsError::InvalidCredentials.message())
+            );
+            assert!(state.get_valid_token().is_none());
+        }
+
+        #[test]
+        fn app_registration_rejects_an_active_delegated_session() {
+            let state = seed_partial_state();
+            let before = stored_token_and_generation(&state);
+            let result = prepare_app_registration_authentication(&state)
+                .expect_err("an active connection must block the exchange");
+
+            assert_eq!(result.outcome, GraphAuthAttemptOutcome::Failed);
+            assert_eq!(stored_token_and_generation(&state), before);
+        }
+
+        #[test]
+        fn app_registration_cannot_start_a_queued_exchange_after_sign_out() {
+            let state = GraphAuthState::new();
+            let ticket = state
+                .reserve_interactive_operation(GraphInteractiveOperationKind::Authentication)
+                .unwrap();
+            let lease = state
+                .claim_interactive_operation(
+                    &ticket.attempt_id,
+                    GraphInteractiveOperationKind::Authentication,
+                )
+                .unwrap();
+
+            let generation = prepare_app_registration_authentication(&state).unwrap();
+            sign_out(&state);
+            let result = authenticate_app_registration_with(&state, &lease, generation, || {
+                panic!("a stale request must not start the exchange")
+            });
+
+            assert_eq!(result.outcome, GraphAuthAttemptOutcome::Stale);
+            assert!(state.get_valid_token().is_none());
         }
 
         fn request_missing_permissions_for_test<F>(
@@ -2265,6 +2468,7 @@ mod windows_impl {
                     user_principal_name: Some("user@contoso.example".to_string()),
                     object_id: Some("00000000-0000-0000-0000-0000000000a1".to_string()),
                     tenant_id: Some("tenant-a".to_string()),
+                    app_registration_client_id: None,
                     granted_scopes: Vec::new(),
                     missing_scopes: Vec::new(),
                     expires_at: Some(unix_now() + 3_600),
