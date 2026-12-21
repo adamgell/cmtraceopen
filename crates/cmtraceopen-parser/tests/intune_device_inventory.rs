@@ -56,7 +56,10 @@ fn inventory_dialects_preserve_a_recorded_leap_second() {
     }
 }
 
-const PARTIAL_ROTATION_FAILURE_HEADERS: [&str; 5] = [
+const PARTIAL_ROTATION_FAILURE_HEADERS: [&str; 8] = [
+    r#"2026-07-30T13:05:01.1234567-04:00 Successfully opened "C:\Logs\Device. Failed to rotate log. 2026.txt"."#,
+    r#"2026-07-30T13:05:01.1234567-04:00 Successfully opened "C:\Logs\Log rollover failed.log"."#,
+    "2026-07-30T13:05:01.1234567-04:00 No log rollover failed.",
     "2026-07-30T13:05:01.1234567-04:00 Failed to rollback transaction.",
     "2026-07-30T13:05:01.1234567-04:00 Rotation failedover to backup.",
     "2026-07-30T13:05:01.1234567-04:00 Failed to rotateCredentials.",
@@ -350,6 +353,7 @@ fn rotation_dispatch_rejects_unrelated_phrases_and_stale_exception_context() {
         "Key rotation failed.",
         "Failed to rotate Device Inventory API key.",
         "Failed to rotate Device Inventory log signing key.",
+        "Could not roll the inventory log over: \"C:\\Logs\\Device. Sample.log\". Failed to load config.\nSystem.IO.IOException: File in use.",
         "Failed to rotate Device Inventory log signing key.\nSystem.IO.IOException: File in use.",
         r"Failed to rotate C:\Program Files\InventoryAdaptor.log.key.",
         r"Failed to rotate C:\Logs\InventoryAdaptor.log.key.",
@@ -411,7 +415,32 @@ fn rotation_dispatch_accepts_win32_exception_codes() {
 }
 
 #[test]
+fn rotation_dispatch_accepts_a_windows_code_after_the_log_target() {
+    assert_rotation_dispatch("Failed to rotate Device Inventory log (0x80070005).");
+}
+
+#[test]
+fn rotation_dispatch_accepts_a_constructor_frame_after_an_unqualified_exception() {
+    assert_rotation_dispatch(
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at System.IO.FileStream..ctor(String path)",
+    );
+}
+
+#[test]
+fn rotation_dispatch_preserves_a_quoted_target_with_internal_punctuation() {
+    assert_rotation_dispatch(
+        "Could not roll the inventory log over: \"C:\\Logs\\Device. Sample.log\".\nSystem.IO.IOException: File in use.",
+    );
+}
+
+#[test]
 fn rotation_dispatch_keeps_exception_context_after_a_trailing_cause() {
+    assert_rotation_dispatch(
+        "Failed to rotate Device Inventory log because the file was in use.\nSystem.UnauthorizedAccessException: Access to the path is denied.\n   at Synthetic.Inventory.Rotate()",
+    );
+    assert_rotation_dispatch(
+        "Failed to rotate Device Inventory log due to a sharing violation.\nSystem.IO.IOException: File in use.\n   at Synthetic.Inventory.Rotate()",
+    );
     assert_rotation_dispatch(
         "Could not roll the inventory log over, access denied, retry pending.\nSystem.IO.IOException: File in use",
     );
@@ -459,6 +488,7 @@ fn rotation_dispatch_recognizes_log_targets_and_rollover_failures() {
 
 #[test]
 fn rotation_dispatch_recognizes_a_windows_log_path_as_the_rotation_target() {
+    assert_rotation_dispatch(r#"Opened "C:\Logs\Device. Sample.log". Failed to rotate log."#);
     assert_rotation_dispatch(r"Failed to rotate C:\Logs\InventoryAdaptor.log.");
     assert_rotation_dispatch(r"Failed to rotate C:\Program Files\InventoryAdaptor.log.");
     assert_rotation_dispatch(r#"Failed to rotate "C:\Program Files\InventoryAdaptor.log"."#);
