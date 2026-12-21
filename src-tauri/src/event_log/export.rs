@@ -1306,7 +1306,7 @@ mod tests {
             event_record_id: 42,
             event_record_id_text: None,
             timestamp: "2026-08-09 12:00:00".into(),
-            timestamp_epoch: 0,
+            timestamp_epoch: Some(1_786_276_800_000),
             provider: "ESENT".into(),
             channel: "Application".into(),
             event_id: 326,
