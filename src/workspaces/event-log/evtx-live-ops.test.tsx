@@ -1683,7 +1683,7 @@ describe("event-log live operations", () => {
       expect(statuses.map((status) => status.mode)).toEqual(["unsupported", "unsupported"]);
     });
     expect(useEvtxStore.getState().tailMode).toBeNull();
-    expect(view.getByRole("button", { name: "Start live tail" })).not.toBeDisabled();
+    expect(view.getByRole("button", { name: "Resume live tail" })).not.toBeDisabled();
     expect(label()).toBe("Live · lab-host · not tailing");
     await act(async () => { await useEvtxStore.getState().startLiveTail(); });
     expect(label()).toBe("Live · lab-host · tailing");
