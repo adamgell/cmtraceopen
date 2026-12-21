@@ -331,6 +331,8 @@ interface EvtxFilterChipsProps {
   loadedCount: number;
   /** How many grid rows the time range hides only because they have no usable timestamp. */
   untimedHiddenCount?: number;
+  /** Separately opened log entries excluded from the range because they lack usable timestamps. */
+  untimedLogCount?: number;
 }
 
 /** A chip's remove button, or the search box. The search chip has its own id, so the box is not a string. */
@@ -343,6 +345,7 @@ export function EvtxFilterChips({
   visibleCount,
   loadedCount,
   untimedHiddenCount = 0,
+  untimedLogCount = 0,
 }: EvtxFilterChipsProps) {
   const styles = useStyles();
   const { selection } = useEvtxVisualTokens();
@@ -534,6 +537,11 @@ export function EvtxFilterChips({
         >
           Clear all
         </Link>
+      )}
+      {untimedLogCount > 0 && chips.some((chip) => chip.id === "timeRange") && (
+        <span role="status" style={{ color: tokens.colorNeutralForeground2 }}>
+          {`${formatCount(untimedLogCount)} open log ${untimedLogCount === 1 ? "entry without a timestamp is" : "entries without a timestamp are"} hidden by this range.`}
+        </span>
       )}
       <span className={styles.readout} data-evtx-filter-count>
         {isLoading

@@ -1,4 +1,4 @@
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { deferred } from "../../test-utils/deferred";
@@ -194,19 +194,56 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       expect(lastRailProps().scopeLogCount).toBe(0);
     });
 
-    it("does not narrow them when an event criterion is set", async () => {
-      seed([RECORD, { ...RECORD, id: 2, eventRecordId: 102, timestampEpoch: 5_000 }]);
-      useLogStore.setState({ entries: [logEntry(1), logEntry(2)], sourceOpenMode: "merged" });
-      useEvtxStore.getState().setTimeRange({ startMs: 4_000, endMs: 6_000 });
+    it("keeps merged logs, including untimed lines, through event-only criteria", async () => {
+      seed([RECORD, { ...RECORD, id: 2, eventRecordId: 102, channel: "Security" }]);
+      const entries = [logEntry(1), { ...textLog(LOG_B, 2), timestamp: null }];
+      useLogStore.setState({ entries, sourceOpenMode: "merged" });
+      useEvtxStore.setState({ filterEventIds: "42", filterSearch: "Example event" });
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-      expect(mocks.buildAnalysis).toHaveBeenCalledWith(
-        expect.objectContaining({
-          records: [expect.objectContaining({ id: 2 })],
-          entries: [expect.objectContaining({ id: 1 }), expect.objectContaining({ id: 2 })],
-        }),
-      );
+      expect(mocks.buildAnalysis.mock.calls[0][0]).toMatchObject({ records: [RECORD], entries });
       expect(lastRailProps().scopeLogCount).toBe(2);
+    });
+
+    it("clips only the active file to [start, end) using real timestamps and restores it on clear", async () => {
+      seed([RECORD]);
+      const before = { ...logEntry(1), timestamp: -2 };
+      const start = { ...logEntry(2), timestamp: -1 };
+      const epoch = { ...logEntry(3), timestamp: 0 };
+      const end = { ...logEntry(4), timestamp: 2 };
+      const untimed = { ...logEntry(5), timestamp: null, mergeTimestamp: 0 };
+      const active = [before, start, epoch, end, untimed];
+      useLogStore.setState({
+        activeSource: { kind: "file", path: LOG_A },
+        sourceOpenMode: "single-file",
+        entries: [...active, { ...textLog(LOG_B, 6), timestamp: 0 }, { ...textLog(LOG_B, 7), timestamp: null }],
+      });
+      useEvtxStore.getState().setTimeRange({ startMs: -1, endMs: 2 });
+      render(<EventLogWorkspace />);
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+      expect(mocks.buildAnalysis.mock.calls[0][0].records).toEqual([RECORD]);
+      expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual([start, epoch]);
+      expect(lastRailProps().scopeLogCount).toBe(2);
+
+      act(() => { useEvtxStore.getState().setTimeRange(null); });
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
+      expect(mocks.buildAnalysis.mock.calls[1][0].entries).toEqual(active);
+      expect(lastRailProps().scopeLogCount).toBe(active.length);
+    });
+
+    it("keeps the Time chip usable when a log-only source has no matching lines", async () => {
+      const entries = [logEntry(1), { ...logEntry(2), timestamp: null, mergeTimestamp: 5_000 }];
+      useLogStore.setState({ entries, sourceOpenMode: "merged" });
+      useEvtxStore.getState().setTimeRange({ startMs: 4_000, endMs: 6_000 });
+      const view = render(<EventLogWorkspace />);
+      const remove = view.getByRole("button", { name: /^Remove Time: brushed/ });
+      expect(remove).toBeEnabled();
+      expect(lastRailProps().scopeLogCount).toBe(0);
+      fireEvent.click(remove);
+      expect(useEvtxStore.getState().timeRange).toBeNull();
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+      expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual(entries);
+      expect(lastRailProps().scopeLogCount).toBe(entries.length);
     });
   });
 

@@ -108,7 +108,7 @@ interface EventDiagnosisPanelProps {
   scopeTextCount?: number;
   /** Separately opened log entries included in the same diagnosis build. */
   scopeLogCount?: number;
-  /** Windows events loaded when the shown diagnosis was built, excluding archived text. */
+  /** Loaded event count for comparison when only event criteria narrowed the diagnosis. */
   loadedCount?: number;
   /** Narrow the view to the loaded events named by a finding. */
   onFilterToFinding?: (finding: DiagnosisFinding, scope: FindingScope) => void;
@@ -574,9 +574,8 @@ function OverviewBlock({
           scopeLogCount > 0 &&
           loadedCount !== undefined &&
           scopeCount < loadedCount && (
-          // The event criteria (levels, search, a time range, a record scope) never narrow the text
-          // logs the session was given, so a narrowed diagnosis mixes a scoped set of events with
-          // all of them. With nothing narrowed there is nothing they were left out of.
+          // Event-only filters leave independently opened logs intact. A time range clips both,
+          // so the rail omits this comparison for a brushed diagnosis.
           <div style={{ fontSize: `${sizes.caption}px`, color: railText.secondary }}>
             Text logs are not scoped.
           </div>

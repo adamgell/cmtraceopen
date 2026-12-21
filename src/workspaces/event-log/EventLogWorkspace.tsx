@@ -270,6 +270,23 @@ export function EventLogWorkspace() {
   const filterSearch = useEvtxStore((s) => s.filterSearch);
   const quickFilter = useEvtxStore((s) => s.quickFilter);
   const timeRange = useEvtxStore((s) => s.timeRange);
+  const { analysisLogEntries, untimedLogCount } = useMemo(() => {
+    if (timeRange === null || scopedLogEntries.length === 0) {
+      return { analysisLogEntries: scopedLogEntries, untimedLogCount: 0 };
+    }
+    const analysisLogEntries: LogEntry[] = [];
+    let untimedLogCount = 0;
+    for (const entry of scopedLogEntries) {
+      // A merge timestamp can come from a neighbouring line. Only the line's own clock places it.
+      const { timestamp } = entry;
+      if (timestamp === null || !Number.isFinite(timestamp)) {
+        untimedLogCount += 1;
+      } else if (timestamp >= timeRange.startMs && timestamp < timeRange.endMs) {
+        analysisLogEntries.push(entry);
+      }
+    }
+    return { analysisLogEntries, untimedLogCount };
+  }, [scopedLogEntries, timeRange]);
   const recordScope = useEvtxStore((s) => s.recordScope);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
@@ -478,7 +495,7 @@ export function EventLogWorkspace() {
 
     if (
       analysisRecords.length === 0 &&
-      scopedLogEntries.length === 0 &&
+      analysisLogEntries.length === 0 &&
       diagnosisCoverageGaps.length === 0
     ) {
       setTimelinePending(false);
@@ -491,7 +508,7 @@ export function EventLogWorkspace() {
       generation: useEvtxStore.getState().loadGeneration,
       readyAt: Date.now() + DIAGNOSIS_DEBOUNCE_MS,
       records: analysisRecords,
-      entries: scopedLogEntries,
+      entries: analysisLogEntries,
       coverageGaps: diagnosisCoverageGaps,
     };
 
@@ -566,7 +583,7 @@ export function EventLogWorkspace() {
   }, [
     analysisRecords,
     diagnosisCoverageGaps,
-    scopedLogEntries,
+    analysisLogEntries,
     isLoading,
     logStoreLoading,
   ]);
@@ -722,6 +739,7 @@ export function EventLogWorkspace() {
         visibleCount={visibleRecords.length}
         loadedCount={records.length}
         untimedHiddenCount={untimedHiddenCount}
+        untimedLogCount={logStoreLoading ? 0 : untimedLogCount}
       />
       <EvtxCoverageBanner />
 
@@ -854,7 +872,7 @@ export function EventLogWorkspace() {
             <EvtxInsightsRail
               summary={diagnosis}
               records={analysisRecords}
-              scopeLogCount={scopedLogEntries.length}
+              scopeLogCount={analysisLogEntries.length}
               pending={timelinePending}
               error={diagnosisError}
             />

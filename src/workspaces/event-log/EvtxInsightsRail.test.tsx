@@ -850,8 +850,23 @@ describe("EvtxInsightsRail filter actions", () => {
       expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
     });
 
-    it("counts a narrowing by a time range or a record scope as well as by a filter", () => {
-      render(<EvtxInsightsRail summary={SUMMARY} records={[loaded[1]]} scopeLogCount={1} />);
+    it("keeps the open-log scope warning tied to the completed diagnosis across a brush change", () => {
+      const narrowed = [loaded[1]];
+      const { rerender } = render(
+        <EvtxInsightsRail summary={SUMMARY} records={narrowed} scopeLogCount={2} />,
+      );
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+      act(() => useEvtxStore.setState({ timeRange: { startMs: 2000, endMs: 3000 } }));
+      rerender(<EvtxInsightsRail summary={null} records={narrowed} scopeLogCount={1} pending />);
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+      const brushed = { ...SUMMARY };
+      rerender(<EvtxInsightsRail summary={brushed} records={narrowed} scopeLogCount={1} />);
+      expect(panelText()).toHaveTextContent("Scoped to 1 visible event, 1 open log entry");
+      expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
+      act(() => useEvtxStore.setState({ timeRange: null }));
+      rerender(<EvtxInsightsRail summary={null} records={narrowed} scopeLogCount={2} pending />);
+      expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={narrowed} scopeLogCount={2} />);
       expect(panelText()).toHaveTextContent("Text logs are not scoped.");
     });
 

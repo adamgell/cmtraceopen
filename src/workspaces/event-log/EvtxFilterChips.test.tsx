@@ -841,6 +841,22 @@ describe("EvtxFilterChips with the transient criteria", () => {
     );
   });
 
+  it("discloses untimed open log entries even when the brush leaves no rows", () => {
+    seedWithTransient({ timeRange: RANGE }, { timeZoneMode: "utc" });
+    const { rerender } = render(
+      <EvtxFilterChips visibleCount={0} loadedCount={0} untimedLogCount={1} />,
+    );
+    expect(screen.getByText("1 open log entry without a timestamp is hidden by this range.")).toBeVisible();
+    rerender(<EvtxFilterChips visibleCount={0} loadedCount={2} untimedHiddenCount={2} untimedLogCount={3} />);
+    expect(screen.getByText("3 open log entries without a timestamp are hidden by this range.")).toBeVisible();
+    expect(screen.getByText(`Time: brushed 09:00${SEP}09:45`)).toHaveAttribute(
+      "title",
+      `Time: brushed 09:00${SEP}09:45 (UTC)\n2 rows without a timestamp are hidden by this range`,
+    );
+    rerender(<EvtxFilterChips visibleCount={0} loadedCount={2} untimedLogCount={0} />);
+    expect(screen.queryByText(/open log entr.*without a timestamp/)).toBeNull();
+  });
+
   it("removes the time range alone, and the scope alone", () => {
     arm();
     render(<EvtxFilterChips visibleCount={3} loadedCount={9} />);

@@ -183,9 +183,10 @@ export function EvtxInsightsRail({
     scopeTextCount: number;
     scopeLogCount: number;
     loadedCount: number;
+    timeScoped: boolean;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
-    const { sourceMode, loadedChannels } = useEvtxStore.getState();
+    const { sourceMode, loadedChannels, timeRange } = useEvtxStore.getState();
     let scopeTextCount = 0;
     let loadedCount = storeRecords.length;
     if (sourceMode !== "live") {
@@ -210,6 +211,7 @@ export function EvtxInsightsRail({
       scopeTextCount,
       scopeLogCount,
       loadedCount,
+      timeScoped: timeRange !== null,
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
@@ -333,7 +335,7 @@ export function EvtxInsightsRail({
           scopeCount={shown?.scopeCount ?? null}
           scopeTextCount={shown?.scopeTextCount ?? 0}
           scopeLogCount={shown?.scopeLogCount ?? 0}
-          loadedCount={shown?.loadedCount}
+          loadedCount={shown?.timeScoped ? undefined : shown?.loadedCount}
           onFilterToFinding={filterToFinding}
           onFilterToEventId={filterToEventId}
           activeEventId={activeEventId}
