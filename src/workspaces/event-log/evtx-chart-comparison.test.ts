@@ -311,7 +311,7 @@ describe("withheld, when the current period has entries that could not be placed
 describe("partial", () => {
   function partial(): ComparisonOutcome {
     // An event with no usable timestamp may belong to either period, so the counts are not whole.
-    const outcome = filesOutcome([record({ timestampEpoch: 0 })]);
+    const outcome = filesOutcome([record({ timestampEpoch: null })]);
     expect(outcome.status).toBe("partial");
     return outcome;
   }
@@ -420,7 +420,7 @@ describe("out of date", () => {
   });
 
   it("takes precedence over a partial result, and a stale one is never shown as current", () => {
-    const outcome = filesOutcome([record({ timestampEpoch: 0 })]);
+    const outcome = filesOutcome([record({ timestampEpoch: null })]);
     const view = buildComparisonPresentation(
       input({ state: settledState(outcome), snapshotEpoch: ANCHOR + 3 * HOUR }),
     );
@@ -443,7 +443,7 @@ describe("out of date", () => {
 
 describe("every state", () => {
   const complete = filesOutcome();
-  const partial = filesOutcome([record({ timestampEpoch: 0 })]);
+  const partial = filesOutcome([record({ timestampEpoch: null })]);
   const states: Array<[string, Partial<ComparisonPresentationInput>]> = [
     ["off", {}],
     ["off, disabled", { availability: { available: false, detail: "All time has no previous period." } }],

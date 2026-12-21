@@ -18,7 +18,13 @@ import {
   resolveFilesPrior,
   useComparisonStore,
 } from "./evtx-comparison";
-import { comparePreviousPeriod, comparisonVisibility, useEvtxStore } from "./evtx-store";
+import {
+  comparePreviousPeriod,
+  comparisonInputsChanged,
+  comparisonVisibility,
+  isEventLogSourceClearing,
+  useEvtxStore,
+} from "./evtx-store";
 import type { EvtxChartsComparisonProps } from "./EvtxChartsView";
 
 /**
@@ -48,6 +54,10 @@ export function useEvtxChartComparison(
   // (the state just goes idle). When that happens without the operator asking, say so once.
   const [cleared, setCleared] = useState(false);
   const quiet = useRef(false);
+  const pendingRefresh = useRef<symbol | null>(null);
+  useEffect(() => () => {
+    pendingRefresh.current = null;
+  }, [active]);
   useEffect(
     () =>
       useComparisonStore.subscribe((next, previous) => {
@@ -64,6 +74,7 @@ export function useEvtxChartComparison(
 
   // The operator's own Clear is not an announcement: the notice is for a comparison the store ended.
   const onClear = useCallback(() => {
+    pendingRefresh.current = null;
     quiet.current = true;
     try {
       cancelComparison();
@@ -73,25 +84,38 @@ export function useEvtxChartComparison(
   }, []);
 
   const onRecompare = useCallback(() => {
-    quiet.current = true;
     const run = async () => {
-      if (useEvtxStore.getState().sourceMode === "live") {
-        // A live comparison keeps the anchor of the load it was made from, so comparing again alone
-        // would describe the same period. The channels are read again first (which cancels the old
-        // comparison, so nothing of it is on show while they load), then compared from the clock.
-        await useEvtxStore.getState().refreshLoadedChannels();
-        await comparePreviousPeriod(Date.now());
-      } else {
-        await comparePreviousPeriod(nowEpoch);
-      }
-    };
-    void run()
-      .catch((error: unknown) => {
-        console.warn("[evtx] Refresh and compare again failed:", error);
-      })
-      .finally(() => {
+      const before = useEvtxStore.getState();
+      if (before.isLoading || getComparisonState().phase === "running") return;
+      if (before.sourceMode === "files") return comparePreviousPeriod(nowEpoch);
+      if (before.sourceMode !== "live") return;
+
+      // A committed refresh advances the generation and clears the old result synchronously.
+      const request = Symbol();
+      pendingRefresh.current = request;
+      let refresh: Promise<number | null>;
+      quiet.current = true;
+      try {
+        refresh = before.refreshLoadedChannels();
+      } finally {
         quiet.current = false;
-      });
+      }
+      const idle = getComparisonState();
+      const generation = await refresh;
+      const current = useEvtxStore.getState();
+      if (
+        pendingRefresh.current !== request ||
+        generation === null || current.loadGeneration !== generation ||
+        current.isLoading || isEventLogSourceClearing(current) ||
+        current.coverageDetails.some((gap) => gap.kind === "cancelled") ||
+        comparisonInputsChanged(current, before) ||
+        idle.phase !== "idle" || getComparisonState() !== idle
+      ) return;
+      await comparePreviousPeriod(Date.now());
+    };
+    void run().catch((error: unknown) => {
+      console.warn("[evtx] Refresh and compare again failed:", error);
+    });
   }, [nowEpoch]);
 
   const availability = useMemo<ComparisonAvailability>(() => {

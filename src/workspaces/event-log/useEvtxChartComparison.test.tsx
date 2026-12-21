@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../../test-utils/deferred";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -212,7 +213,7 @@ describe("useEvtxChartComparison", () => {
       },
       {
         name: "a capture has no timed entry",
-        records: () => [fileRecord({ timestampEpoch: 0 })],
+        records: () => [fileRecord({ timestampEpoch: null })],
         selected: ["System"],
         reason: "noTimedRecords",
       },
@@ -432,6 +433,7 @@ describe("useEvtxChartComparison", () => {
       const refresh = vi.fn(async () => {
         order.push("refresh");
         useEvtxStore.setState({ loadGeneration: useEvtxStore.getState().loadGeneration + 1 });
+        return useEvtxStore.getState().loadGeneration;
       });
       useEvtxStore.setState({ refreshLoadedChannels: refresh });
       compareSpy.mockImplementation(async () => {
@@ -457,6 +459,7 @@ describe("useEvtxChartComparison", () => {
         refreshLoadedChannels: async () => {
           useEvtxStore.setState({ loadGeneration: useEvtxStore.getState().loadGeneration + 1 });
           await pending;
+          return useEvtxStore.getState().loadGeneration;
         },
       });
       compareSpy.mockImplementation(async () => undefined);
@@ -474,6 +477,72 @@ describe("useEvtxChartComparison", () => {
       expect(errorsSublabel()).toBeNull();
     });
 
+    it.each(["files", "live", "criteria", "refused", "stop", "late stop", "leave charts", "new comparison"] as const)(
+      "does not resume a stale refresh after %s",
+      async (takeover) => {
+        staleLive();
+        const pending = deferred<void>();
+        const refresh = vi.fn(async () => {
+          if (takeover === "refused") return null;
+          const generation = useEvtxStore.getState().loadGeneration + 1;
+          useEvtxStore.setState({ loadGeneration: generation });
+          await pending.promise;
+          return takeover === "late stop" ? null : generation;
+        });
+        useEvtxStore.setState({ refreshLoadedChannels: refresh });
+        compareSpy.mockResolvedValue(undefined);
+        const { result, unmount } = renderHook(() => useEvtxChartComparison(true, ANCHOR + 3 * HOUR));
+        act(() => result.current?.onRecompare());
+        expect(refresh).toHaveBeenCalledTimes(1);
+        expect(result.current?.input.cleared).toBe(false);
+        if (takeover === "leave charts") unmount();
+        act(() => {
+          if (takeover === "stop") {
+            useEvtxStore.setState({
+              coverageDetails: [{ source: "System", kind: "cancelled", reason: "operator stopped the load" }],
+            });
+          }
+          if (takeover === "criteria") useEvtxStore.getState().setFilterSearch("changed");
+          if (takeover === "files" || takeover === "live") {
+            setFiles(coveringRecords(), { sourceMode: takeover });
+          }
+          if (takeover === "new comparison") {
+            useComparisonStore.setState({ state: { phase: "settled", outcome: liveOutcome() } });
+          }
+        });
+        await act(async () => pending.resolve());
+        expect(compareSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it("announces automatic cancellation while the replacement scan is pending", async () => {
+      staleLive();
+      useEvtxStore.setState({
+        refreshLoadedChannels: async () => {
+          useEvtxStore.setState((s) => ({ loadGeneration: s.loadGeneration + 1 }));
+          return useEvtxStore.getState().loadGeneration;
+        },
+      });
+      const pending = deferred<void>();
+      compareSpy.mockImplementation(async () => {
+        useComparisonStore.setState({
+          state: {
+            phase: "running", mode: "live", requestId: "event-log-compare-10",
+            prior: priorFor(), channels: ["System"], scanned: 0,
+          },
+        });
+        await pending.promise;
+      });
+      const { result } = renderHook(() => useEvtxChartComparison(true, ANCHOR + 3 * HOUR));
+      await act(async () => result.current?.onRecompare());
+      expect(getComparisonState().phase).toBe("running");
+      act(() => useEvtxStore.getState().setFilterSearch("changed"));
+      expect(getComparisonState().phase).toBe("idle");
+      const cleared = result.current?.input.cleared;
+      await act(async () => pending.resolve());
+      expect(cleared).toBe(true);
+    });
+
     it("shows the refusal the comparison gives after the reload, such as the cap", async () => {
       staleLive();
       const detail =
@@ -481,6 +550,7 @@ describe("useEvtxChartComparison", () => {
       useEvtxStore.setState({
         refreshLoadedChannels: async () => {
           useEvtxStore.setState({ loadGeneration: useEvtxStore.getState().loadGeneration + 1 });
+          return useEvtxStore.getState().loadGeneration;
         },
       });
       compareSpy.mockImplementation(async () => {
@@ -496,7 +566,7 @@ describe("useEvtxChartComparison", () => {
 
     it("does not reload for a files comparison", async () => {
       setFiles(coveringRecords());
-      const refresh = vi.fn(async () => undefined);
+      const refresh = vi.fn(async () => null);
       useEvtxStore.setState({ refreshLoadedChannels: refresh });
       const { rerender } = render(<Harness nowEpoch={ANCHOR} />);
       fireEvent.click(compareButton()!);
@@ -557,7 +627,7 @@ describe("useEvtxChartComparison", () => {
       });
       // One more entry has no usable timestamp: the count placed it nowhere.
       useEvtxStore.setState({
-        records: [...useEvtxStore.getState().records, fileRecord({ timestampEpoch: 0 })],
+        records: [...useEvtxStore.getState().records, fileRecord({ timestampEpoch: null })],
       });
       render(<Harness />);
       await flush();
