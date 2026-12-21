@@ -1191,6 +1191,105 @@ fn unreadable_records_and_unmapped_records_are_not_pooled() {
 }
 
 #[test]
+fn update_identity_bridges_only_unambiguous_partial_readings() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
+    };
+
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let template = bundle
+        .events
+        .iter()
+        .find(|event| event.event_id == 19)
+        .expect("the fixture supplies the installed event")
+        .clone();
+    let first = "{aaaaaaaa-0000-0000-0000-000000000001}";
+    let second = "{bbbbbbbb-0000-0000-0000-000000000002}";
+    let kb = "KB5000001";
+    let reading = |minute: u8, id: &str, guid: Option<&str>, article: Option<&str>| {
+        let mut event = template.clone();
+        event.context.evidence_ref.evidence_id = id.into();
+        event
+            .context
+            .source_timestamp
+            .as_mut()
+            .unwrap()
+            .normalized_utc = Some(format!("2026-01-01T00:{minute:02}:00Z"));
+        event.message = None;
+        event.named_data = [
+            (NAMED_UPDATE_REVISION, Some("1")),
+            (NAMED_UPDATE_GUID, guid),
+            (NAMED_KB_ARTICLE_IDS, article),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| {
+            Some(IntuneNamedValue {
+                name: name.into(),
+                value: value?.into(),
+            })
+        })
+        .collect();
+        event
+    };
+    bundle.events = vec![
+        reading(1, "guid", Some(first), None),
+        reading(2, "kb", None, Some(kb)),
+        reading(3, "both", Some(first), Some(kb)),
+    ];
+    let snapshot = analyze_update_bundle(&bundle);
+    let transactions = &snapshot.update_chain.transactions;
+    assert_eq!(
+        transactions.len(),
+        1,
+        "the later pair resolves both readings"
+    );
+    let tx = &transactions[0];
+    assert_eq!(tx.key.update_id.as_deref(), Some(first));
+    assert_eq!(tx.key.kb_article.as_deref(), Some(kb));
+    assert_eq!(tx.key.revision.as_deref(), Some("1"));
+    assert_eq!(
+        tx.phases
+            .iter()
+            .map(|phase| phase.evidence.evidence_id.as_str())
+            .collect::<Vec<_>>(),
+        ["guid", "kb", "both"]
+    );
+
+    // A later second GUID makes the KB-only reading ambiguous, even when the
+    // first pair was already available when that partial reading arrived.
+    for minute in [2, 5] {
+        bundle.events[1] = reading(minute, "kb", None, Some(kb));
+        bundle.events.truncate(3);
+        bundle
+            .events
+            .push(reading(4, "other", Some(second), Some(kb)));
+        let snapshot = analyze_update_bundle(&bundle);
+        let transactions = &snapshot.update_chain.transactions;
+        assert_eq!(transactions.len(), 3);
+        for (guid, ids) in [
+            (Some(first), &["guid", "both"][..]),
+            (Some(second), &["other"][..]),
+            (None, &["kb"][..]),
+        ] {
+            let tx = transactions
+                .iter()
+                .find(|tx| tx.key.update_id.as_deref() == guid)
+                .expect("each distinct identity keeps its own evidence");
+            assert_eq!(tx.key.kb_article.as_deref(), Some(kb));
+            assert_eq!(
+                tx.phases
+                    .iter()
+                    .map(|phase| phase.evidence.evidence_id.as_str())
+                    .collect::<Vec<_>>(),
+                ids
+            );
+        }
+    }
+}
+
+#[test]
 fn conflicting_service_reports_do_not_choose_a_winner_by_input_order() {
     use cmtraceopen_parser::intune::device::windows::updates::ServiceReportedState;
 
