@@ -51,12 +51,13 @@ import {
   type LevelToggleStateVisual,
 } from "./evtx-level-toggle";
 import { buildEvtxVisualTokens } from "./evtx-visual-tokens";
-import { EVTX_SEARCH_INPUT_ID } from "./EvtxFilterChips";
+import { EVTX_SEARCH_INPUT_ID, useFilterChips } from "./EvtxFilterChips";
 import { EvtxMoreFilters } from "./EvtxMoreFilters";
 import { notAppliedMessage, useSettledQueryError } from "./evtx-query-error";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
+import { readStateFor } from "./evtx-status-summary";
 import { serverFilterKey, useEvtxStore } from "./evtx-store";
 import type { EvtxLevel, EvtxTimeWindow } from "./types";
 import { EVTX_TIME_WINDOW_LABELS } from "./types";
@@ -281,6 +282,7 @@ export function EvtxFilterBar({ nowEpoch }: EvtxFilterBarProps) {
   const setTimeWindow = useEvtxStore((s) => s.setTimeWindow);
   const filterEventIds = useEvtxStore((s) => s.filterEventIds);
   const loadedChannels = useEvtxStore((s) => s.loadedChannels);
+  const { heldChannels } = useFilterChips();
   const sourceMode = useEvtxStore((s) => s.sourceMode);
   const isLoading = useEvtxStore((s) => s.isLoading);
 
@@ -303,22 +305,23 @@ export function EvtxFilterBar({ nowEpoch }: EvtxFilterBarProps) {
   const levelCounts = useMemo(() => countByLevel(records), [records]);
 
   const live = sourceMode === "live";
-  // Why the typed search is not applied, once the typing has settled. Secondary-label size (spec
-  // 7.1, f - 2), with the chip row's line height, in the Warning text color spec 8.3 names.
+  const eventsRead = useMemo(
+    () => readStateFor({ sourceMode, loadedChannelCount: loadedChannels.size, records }) === "events",
+    [sourceMode, loadedChannels.size, records],
+  );
   const searchError = useSettledQueryError(searchText);
   const searchErrorColor = visual.levels.Warning.textColor;
   const searchErrorFontPx = Math.max(10, metrics.fontSize - 2);
 
-  // A level the live query leaves out is not loaded, so its count is unknown rather than zero.
   const leftOutAtSource = live && levelsFilteredAtSource(filterLevels);
   const countIsKnown = (level: EvtxLevel) =>
-    !isLoading && (!leftOutAtSource || filterLevels.has(level));
+    !isLoading && eventsRead && (!leftOutAtSource || filterLevels.has(level));
   // A toggle reloads the loaded channels only when it changes what the service is asked for. The
   // store makes the same comparison (`serverFilterKey`) before it refetches.
   const currentServerKey = serverFilterKey(timeWindow, filterEventIds, filterLevels);
   const reloadsOnToggle = (level: EvtxLevel) =>
     live &&
-    loadedChannels.size > 0 &&
+    heldChannels.size > 0 &&
     serverFilterKey(timeWindow, filterEventIds, levelsAfterToggle(filterLevels, level)) !==
       currentServerKey;
 
@@ -380,7 +383,9 @@ export function EvtxFilterBar({ nowEpoch }: EvtxFilterBarProps) {
             // Why the count is not available, for a sighted operator's tooltip.
             const unknownReason = isLoading
               ? "Events are loading"
-              : `The live query leaves out ${level} events while this level is hidden`;
+              : !eventsRead
+                ? "No completed event read is available"
+                : `The live query leaves out ${level} events while this level is hidden`;
             const reloads = reloadsOnToggle(level);
             return (
               <button

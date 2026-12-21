@@ -11,14 +11,11 @@
 //! visibly mention the same user. The projection is idempotent: replacement
 //! tokens cannot themselves match a rule.
 //!
-//! A parenthesized placeholder is never a value. Every analyzer in this crate
-//! renders an absent value as a parenthesized word -- `(missing)`, `(unknown)`,
-//! `(none)`, `(no UPN)` -- and those renders are prose about the absence, not
-//! text the capture contained. The labelled-field rules therefore do not let a
-//! value begin with `(`: masking `TenantId: (missing)` mints an identity the
-//! capture never held, and the dsregcmd export printed `TenantId: [tenant:...]`
-//! as the evidence *for* its "TenantId is missing" diagnostic. No Windows
-//! identifier begins with `(`, so the guard costs no real value.
+//! Diagnostic renderers use parenthesized words such as `(missing)` for absent
+//! data. Rules for those diagnostic fields exclude the placeholders so the
+//! projection cannot assign an identity to an absent value. Raw Security logon
+//! names can start with a parenthesis, so the Security rule masks those names.
+//! It preserves exact absence markers for the source IP address field.
 //!
 //! A value branch's first character class excludes whitespace for the same
 //! reason: the `\s*` before it is optional, so a class that allowed whitespace
@@ -26,15 +23,201 @@
 //! guard. The leading whitespace still belongs to the field, which the greedy
 //! `\s*` consumes first.
 
-const REMOVED_OVERSIZE: &str = "[redacted: oversized text omitted]";
-const MAX_REDACTION_INPUT_BYTES: usize = 256 * 1024;
+/// The marker for text that exceeds the redaction size limit.
+pub const REDACTION_OVERSIZE_MARKER: &str = "[redacted: oversized text omitted]";
+/// The maximum number of bytes accepted or returned by the text redactor.
+pub const MAX_REDACTION_TEXT_BYTES: usize = 256 * 1024;
 // Ten bytes cover every decimal `u32` value and an `x` plus every hexadecimal
 // `u32` value. Longer numeric prefixes cannot decode to a Unicode scalar and
 // must not make each `&#` scan an unbounded remainder for a distant semicolon.
 const MAX_NUMERIC_ENTITY_BODY_BYTES: usize = 10;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use regex::Regex;
+
+/// Text plus the occurrences emitted by this invocation. Input spelling never
+/// grants provenance, even when it is identical to a replacement token.
+#[derive(Default)]
+pub(crate) struct RedactedText {
+    text: String,
+    generated: Vec<GeneratedSpan>,
+}
+
+#[derive(Clone, Copy)]
+struct GeneratedSpan {
+    start: usize,
+    end: usize,
+    // Source characters bordering the untouched text on either side.
+    first: Option<char>,
+    last: Option<char>,
+}
+
+impl RedactedText {
+    pub(crate) fn into_text(self) -> String {
+        self.text
+    }
+
+    fn source(value: &str) -> Self {
+        Self {
+            text: value.to_owned(),
+            generated: Vec::new(),
+        }
+    }
+
+    fn generated(value: &str, original: &str) -> Self {
+        let mut output = Self::default();
+        output.push_generated(value, original);
+        output
+    }
+
+    fn masked(kind: &str, original: &str) -> Self {
+        Self::generated(&stable_token(kind, original), original)
+    }
+
+    fn push_generated(&mut self, value: &str, original: &str) {
+        let start = self.text.len();
+        self.text.push_str(value);
+        self.record_generated(GeneratedSpan {
+            start,
+            end: self.text.len(),
+            first: original.chars().next(),
+            last: original.chars().next_back(),
+        });
+    }
+
+    fn record_generated(&mut self, span: GeneratedSpan) {
+        if span.start == span.end {
+            return;
+        }
+        if let Some(last) = self.generated.last_mut() {
+            if last.end == span.start {
+                last.end = span.end;
+                last.last = span.last;
+                return;
+            }
+        }
+        self.generated.push(span);
+    }
+
+    fn copy_from(&mut self, source: &Self, range: std::ops::Range<usize>) {
+        let offset = self.text.len();
+        self.text.push_str(&source.text[range.clone()]);
+        let first = source
+            .generated
+            .partition_point(|span| span.end <= range.start);
+        for span in source.generated[first..]
+            .iter()
+            .take_while(|span| span.start < range.end)
+        {
+            self.record_generated(GeneratedSpan {
+                start: offset + span.start.max(range.start) - range.start,
+                end: offset + span.end.min(range.end) - range.start,
+                first: span.first.filter(|_| span.start >= range.start),
+                last: span.last.filter(|_| span.end <= range.end),
+            });
+        }
+    }
+
+    fn slice(&self, range: std::ops::Range<usize>) -> Self {
+        let mut output = Self::default();
+        output.copy_from(self, range);
+        output
+    }
+
+    fn append(&mut self, value: Self) {
+        let offset = self.text.len();
+        self.text.push_str(&value.text);
+        for span in value.generated {
+            self.record_generated(GeneratedSpan {
+                start: offset + span.start,
+                end: offset + span.end,
+                ..span
+            });
+        }
+    }
+
+    /// A decoded/encoded unit is generated only if all its source bytes were.
+    /// Unchanged units use copy_from, retaining even partial-span provenance.
+    fn transform_unit(&mut self, source: &Self, range: std::ops::Range<usize>, value: &str) {
+        let first = source
+            .generated
+            .partition_point(|span| span.end <= range.start);
+        if source
+            .generated
+            .get(first)
+            .is_some_and(|span| span.start <= range.start && span.end >= range.end)
+        {
+            self.push_generated(value, &source.text[range]);
+        } else {
+            self.text.push_str(value);
+        }
+    }
+
+    fn replace_all(
+        self,
+        regex: &Regex,
+        mut replacement: impl FnMut(&Self, &regex::Captures<'_>) -> Self,
+    ) -> Self {
+        let mut captures = regex.captures_iter(&self.text).peekable();
+        if captures.peek().is_none() {
+            return self;
+        }
+        let mut output = Self::default();
+        let mut cursor = 0;
+        for caps in captures {
+            let matched = caps
+                .get(0)
+                .expect("a regex capture includes its full match");
+            output.copy_from(&self, cursor..matched.start());
+            output.append(replacement(&self, &caps));
+            cursor = matched.end();
+        }
+        output.copy_from(&self, cursor..self.text.len());
+        output
+    }
+
+    /// Replace just the captured value, retaining prefixes and delimiters.
+    fn replace_value(
+        &self,
+        caps: &regex::Captures<'_>,
+        name: &str,
+        project: impl FnOnce(Self) -> Self,
+    ) -> Self {
+        let matched = caps
+            .get(0)
+            .expect("a regex capture includes its full match");
+        let value = caps
+            .name(name)
+            .expect("the rule declares its value capture");
+        let mut output = self.slice(matched.start()..value.start());
+        output.append(project(self.slice(value.range())));
+        output.copy_from(self, value.end()..matched.end());
+        output
+    }
+
+    pub(crate) fn map_source_gaps(
+        self,
+        mut scrub: impl FnMut(&str, Option<char>, Option<char>) -> String,
+    ) -> String {
+        let mut output = String::with_capacity(self.text.len());
+        let mut cursor = 0;
+        let mut before = None;
+        for span in self.generated {
+            output.push_str(&scrub(&self.text[cursor..span.start], before, span.first));
+            output.push_str(&self.text[span.start..span.end]);
+            cursor = span.end;
+            before = span.last;
+        }
+        output.push_str(&scrub(&self.text[cursor..], before, None));
+        output
+    }
+
+    #[cfg(test)]
+    fn map_source_text(self, mut scrub: impl FnMut(&str) -> String) -> String {
+        self.map_source_gaps(|value, _, _| scrub(value))
+    }
+}
 
 /// FNV-1a. Stable across runs and platforms, which `DefaultHasher` is not.
 fn stable_token(kind: &str, value: &str) -> String {
@@ -46,11 +229,16 @@ fn stable_token(kind: &str, value: &str) -> String {
     format!("[{kind}:{:016x}]", hash)
 }
 
-fn upn_re() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
+fn upn_patterns() -> &'static (Regex, Regex) {
+    static CELL: OnceLock<(Regex, Regex)> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-            .expect("UPN regex must compile")
+        let local = r"[A-Za-z0-9._%+\-]+@";
+        let domain = r"[A-Za-z0-9.\-]+\.[A-Za-z]{2,}";
+        (
+            Regex::new(&format!("{local}{domain}")).expect("UPN regex must compile"),
+            Regex::new(&format!(r"{local}((?:\r\n?|\n)[ \t]*){domain}"))
+                .expect("wrapped UPN regex must compile"),
+        )
     })
 }
 
@@ -76,7 +264,8 @@ fn user_path_re() -> &'static Regex {
     })
 }
 
-/// A command line or credential value supplied inline after a flag.
+/// Match the switch and separator without consuming its value. A value can
+/// contain a later switch whose own credential starts on the next line.
 ///
 /// Two properties matter here and both were bugs before:
 ///
@@ -97,14 +286,84 @@ fn user_path_re() -> &'static Regex {
 /// The value deliberately runs to the end of the line rather than the next
 /// token: a `-Command` value is multi-token by nature, and over-masking a
 /// trailing switch is safe where under-masking a second secret token is not.
-fn command_line_re() -> &'static Regex {
+fn command_flag_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r"(?i)(?P<flag>[-/](?:Command|EncodedCommand|Password|Secret|ClientSecret|Token|AccessToken|ApiKey|Api[-_]?Key|Credential|Authorization)[\s:=]+)(?P<value>[^\r\n]+)",
+            r"(?i)[-/](?:Command|EncodedCommand|Password|Secret|ClientSecret|Token|AccessToken|ApiKey|Api[-_]?Key|Credential|Authorization)[\s:=]+",
         )
-        .expect("command line regex must compile")
+        .expect("command flag regex must compile")
     })
+}
+
+fn wrapped_command_flags(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
+    command_flag_re().find_iter(text).filter(|flag| {
+        let Some((label, _)) = flag.as_str().split_once(['\r', '\n']) else {
+            return false;
+        };
+        // A URL suffix is not a switch. Preserve explicit assignments, and
+        // consider a switch separated from a preceding URL independently.
+        label.contains([':', '='])
+            || !text[..flag.start()]
+                .rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                .next()
+                .is_some_and(|prefix| prefix.contains("://"))
+    })
+}
+
+fn mask_commands(source: RedactedText, original: &str) -> RedactedText {
+    let mut starts: Vec<_> = command_flag_re()
+        .find_iter(&source.text)
+        .filter(|flag| !flag.as_str().contains(['\r', '\n']))
+        .map(|flag| flag.end())
+        .collect();
+    // Earlier field masks can consume a trailing switch. Locate wrapped
+    // values by their line breaks, which those masks must preserve.
+    if original.contains(['\r', '\n']) {
+        let mut breaks = source.text.match_indices(['\r', '\n']);
+        let mut previous = 0;
+        for flag in wrapped_command_flags(original) {
+            let count = original[previous..flag.end()].matches(['\r', '\n']).count();
+            previous = flag.end();
+            let Some((at, _)) = breaks.nth(count - 1) else {
+                return RedactedText::masked("command", original);
+            };
+            let value = source.text[at + 1..]
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '='));
+            starts.push(source.text.len() - value.len());
+        }
+        if previous != 0 {
+            if breaks.count() != original[previous..].matches(['\r', '\n']).count() {
+                return RedactedText::masked("command", original);
+            }
+            starts.sort_unstable();
+        }
+    }
+    let mut output = RedactedText::default();
+    let mut cursor = 0;
+    for start in starts {
+        if start < cursor {
+            continue;
+        }
+        let rest = &source.text[start..];
+        let end = start + rest.find(['\r', '\n']).unwrap_or(rest.len());
+        if start == end {
+            continue;
+        }
+        output.copy_from(&source, cursor..start);
+        output.append(project_trimmed(
+            source.slice(start..end),
+            "command",
+            false,
+            false,
+        ));
+        cursor = end;
+    }
+    if cursor == 0 {
+        return source;
+    }
+    output.copy_from(&source, cursor..source.text.len());
+    output
 }
 
 /// An MSI-property-style credential: `PASSWORD=hunter2` with no sigil at all.
@@ -117,10 +376,98 @@ fn msi_property_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?P<pre>^|[^\[])(?P<property>(?:\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|ACCESS_TOKEN|ACCESSTOKEN|TOKEN|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*=\s*|\b(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|ACCESS_TOKEN|ACCESSTOKEN|TOKEN|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*))(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>\]]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>\]]*$|\[[a-z]+:[0-9a-f]{16}\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s\r\n(][^\s\r\n]*)"#,
+            r#"(?P<pre>^|[^\[])(?P<property>(?:\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|(?:ACCESS|REFRESH|BEARER)_?TOKEN|TOKEN|(?:SECRET|PRIVATE)_?KEY|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*=\s*|\b(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|(?:ACCESS|REFRESH|BEARER)_?TOKEN|TOKEN|(?:SECRET|PRIVATE)_?KEY|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*))(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>\]]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>\]]*$|\[[a-z]+:[0-9a-f]{16}\]|"(?:\\[^\r\n]|[^"\\\r\n])*["\\]?|'(?:\\[^\r\n]|[^'\\\r\n])*['\\]?|[^\s\r\n(][^\s\r\n]*)"#,
 
         )
         .expect("msi property regex must compile")
+    })
+}
+
+/// Whether this status row supplies a value to the preceding credential label.
+pub(crate) fn wrapped_credential_value(previous: &str, row: &str, value_offset: usize) -> bool {
+    if !previous.ends_with([':', '=']) && !previous.contains(['-', '/']) {
+        return false;
+    }
+    let joined = format!("{previous}\n{row}");
+    // A URL path such as /oauth2/token is not a wrapped switch. A separate
+    // switch after that URL still owns its value on the following line.
+    if wrapped_command_flags(&joined).any(|flag| {
+        flag.start() < previous.len() && flag.end() > previous.len() && flag.end() < joined.len()
+    }) {
+        return true;
+    }
+    [
+        msi_property_re(),
+        bracketed_msi_property_re(),
+        nested_msi_property_re(),
+        credential_data_field_re(),
+    ]
+    .into_iter()
+    .any(|pattern| {
+        pattern.captures_iter(&joined).any(|captures| {
+            captures.get(0).is_some_and(|m| m.start() < previous.len())
+                && captures.name("value").is_some_and(|value| {
+                    // An MSI match covering only the next field name must
+                    // not suppress the independent value after its colon.
+                    value.start() > previous.len()
+                        && value.end() > previous.len() + 1 + value_offset
+                })
+        })
+    })
+}
+
+/// Recognize a leading label even when its value wraps onto another line.
+pub(crate) fn starts_redacted_field(line: &str) -> bool {
+    let switch = line
+        .strip_prefix("--")
+        .or_else(|| line.strip_prefix(['-', '/']));
+    if let Some(body) = switch {
+        let end = body
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '='))
+            .unwrap_or(body.len());
+        let probe = format!("-{} x", &body[..end]);
+        if command_flag_re()
+            .find(&probe)
+            .is_some_and(|m| m.start() == 0)
+        {
+            return true;
+        }
+    }
+
+    let Some((key, _)) = switch.unwrap_or(line).split_once([':', '=']) else {
+        return false;
+    };
+    let fields = [
+        (msi_property_re(), "property"),
+        (account_field_re(), "field"),
+        (host_field_re(), "field"),
+        (tenant_field_re(), "field"),
+        (sensitive_field_re(), "field"),
+    ];
+    if line.starts_with(['{', '[', '"', '\'', '\\', '&'])
+        && (encoded_provider_field_re()
+            .captures_iter(line)
+            .any(|caps| provider_mask(&caps).is_some())
+            || fields.iter().any(|(rule, _)| rule.is_match(line)))
+    {
+        return true;
+    }
+    let key = key
+        .trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '{' | '['))
+        .trim_end()
+        .trim_matches(['"', '\'', '\\']);
+    if !key
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch.is_whitespace())
+    {
+        return false;
+    }
+    // Probe the label alone, even if the actual value starts on another line.
+    let probe = format!("{key}=x");
+    fields.into_iter().any(|(rule, group)| {
+        rule.captures(&probe)
+            .and_then(|caps| caps.name(group))
+            .is_some_and(|label| label.start() == 0)
     })
 }
 
@@ -131,7 +478,7 @@ fn nested_msi_property_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?P<pre>\[)(?P<property>\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|ACCESS_TOKEN|ACCESSTOKEN|TOKEN|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*)(?P<value>[^\r\n]+)"#,
+            r#"(?P<pre>\[)(?P<property>\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|(?:ACCESS|REFRESH|BEARER)_?TOKEN|TOKEN|(?:SECRET|PRIVATE)_?KEY|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*)(?P<value>[^\r\n]+)"#,
         )
         .expect("nested MSI property regex must compile")
     })
@@ -144,8 +491,12 @@ fn nested_msi_property_re() -> &'static Regex {
 fn secret_token_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"(?i)\[secret:[^\]\r\n]+\]?")
-            .expect("secret token lookalike regex must compile")
+        // An unescaped closing quote and member delimiter bound an
+        // unterminated token in JSON. Leave unquoted values fail-closed.
+        Regex::new(
+            r#"(?i)"[ \t\r\n]*:[ \t\r\n]*(?P<quoted>"\[secret:(?:\\[^\r\n]|[^"\\\]\r\n])*")[ \t\r\n]*[,}]|\[secret:[^\]\r\n]+\]?"#,
+        )
+        .expect("secret token lookalike regex must compile")
     })
 }
 
@@ -158,7 +509,7 @@ fn bracketed_msi_property_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?P<pre>^|[^\[])(?P<property>\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|ACCESS_TOKEN|ACCESSTOKEN|TOKEN|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\]\r\n]*|[^"'\]\r\n][^\]\r\n]*)\]"#,
+            r#"(?P<pre>^|[^\[])(?P<property>\[(?i:PASSWORD|PWD|PASSPHRASE|LICENSEKEY|LICENSE_KEY|PRODUCTKEY|PRODUCT_KEY|SERIALKEY|SERIAL|APIKEY|API_KEY|APISECRET|API_SECRET|(?:ACCESS|REFRESH|BEARER)_?TOKEN|TOKEN|(?:SECRET|PRIVATE)_?KEY|SECRET|CLIENTSECRET|CLIENT_SECRET|CREDENTIAL|CREDENTIALS|CREDENTIALDATA)\s*["']?\s*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\]\r\n]*|[^"'\]\r\n][^\]\r\n]*)\]"#,
         )
         .expect("bracketed MSI property regex must compile")
     })
@@ -171,7 +522,7 @@ fn sensitive_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<field>\b(?:serial(?:number)?|device(?:id|serial(?:number)?)|hardware(?:hash|identifier|id|data)|devicehardwaredata|credentialdata)\s*["']?\s*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
+            r#"(?i)(?P<field>\b(?:serial(?:number)?|device(?:id|serial(?:number)?)|hardware(?:hash|identifier|id|data)|devicehardwaredata|credentialdata)[^\S\r\n]*["']?[^\S\r\n]*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|"(?:\\[^\r\n]|[^"\\\r\n])*["\\]?|'(?:\\[^\r\n]|[^'\\\r\n])*['\\]?|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
 
         )
         .expect("sensitive field redaction pattern must compile")
@@ -181,39 +532,22 @@ fn credential_data_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<field>\bCredentialData\s*["']?\s*[:=]\s*)(?P<value>\[[^\]\r\n]*\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]<>(][^\r\n,;}\]<>]*)"#,
+            r#"(?i)(?P<field>\b(?:CredentialData\s*["']?\s*[:=]\s*|Authorization[ \t]*["']?[ \t]*[:=][ \t]*))(?P<value>\[[^\]\r\n]*\]|"(?:\\[^\r\n]|[^"\\\r\n])*["\\]?|'(?:\\[^\r\n]|[^'\\\r\n])*['\\]?|[^\s,;}\]<>(][^\r\n,;}\]<>]*)"#,
         )
         .expect("credential data field regex must compile")
     })
 }
 
-/// JSON properties whose delimiters are HTML entities.
-///
-/// The expression finds only the field and opening delimiter. The value is
-/// scanned below so an escaped `\&quot;` inside it cannot be mistaken for the
-/// closing delimiter.
-fn entity_encoded_field_re() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Regex::new(
-            r#"(?is)&quot;(?P<field>RunAsUser|RunAsAccount|TargetUserName|UserName|UserPrincipalName|LoggedOnUser|Account|UserId|Upn|SubjectUserName|SubjectDomainName|ComputerName|Computer|MachineName|HostName|DeviceName|RemoteHost|Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|SerialKey|Serial|ApiKey|Api_Key|ApiSecret|Api_Secret|AccessToken|Access_Token|Token|Secret|ClientSecret|Client_Secret|Credential|Credentials|CredentialData|Authorization|AADTenantId|TenantId|DeviceId|HardwareHash|DeviceHardwareData)&quot;\s*:\s*&quot;"#,
-        )
-        .expect("entity-encoded field redaction pattern must compile")
-    })
-}
-
-/// JSON properties whose delimiters are escaped with backslashes.
-///
-/// As with entity-encoded fields, only the prefix is matched. A value scanner
-/// distinguishes a one-backslash delimiter from an escaped quote, while also
-/// recognizing a delimiter after a literal backslash at the end of a value.
-fn escaped_json_field_re() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Regex::new(
-            r#"(?is)\\"(?P<field>RunAsUser|RunAsAccount|TargetUserName|UserName|UserPrincipalName|LoggedOnUser|Account|UserId|Upn|SubjectUserName|SubjectDomainName|ComputerName|Computer|MachineName|HostName|DeviceName|RemoteHost|Password|Pwd|Passphrase|LicenseKey|License_Key|ProductKey|Product_Key|SerialKey|Serial|ApiKey|Api_Key|ApiSecret|Api_Secret|AccessToken|Access_Token|Token|Secret|ClientSecret|Client_Secret|Credential|Credentials|CredentialData|Authorization|AADTenantId|TenantId|DeviceId|HardwareHash|DeviceHardwareData)\\"\s*:\s*\\""#,
-        )
-        .expect("escaped JSON field redaction pattern must compile")
+/// Match only the key and opening delimiter. The encoding-specific scanners
+/// distinguish an escaped quote inside the value from its closing delimiter.
+fn encoded_provider_field_re() -> &'static Regex {
+    static FIELD: OnceLock<Regex> = OnceLock::new();
+    FIELD.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?i)&quot;(?P<entity>[\w. \t-]+)&quot;\s*:\s*&quot;"#,
+            r#"|\\"(?P<escaped>[\w. \t-]+)\\"\s*:\s*\\""#,
+        ))
+        .expect("encoded provider field regex")
     })
 }
 
@@ -265,77 +599,89 @@ fn is_escaped_json_boundary(value: &str, start: usize) -> bool {
 }
 
 fn scan_entity_encoded_value(value: &str, start: usize) -> Option<(usize, usize)> {
-    let mut cursor = start;
-    while let Some(relative) = value[cursor..].find("&quot;") {
-        let quote = cursor + relative;
-        let mut slash_count = 0;
-        let mut before = quote;
-        while before > start && value.as_bytes()[before - 1] == b'\\' {
-            slash_count += 1;
-            before -= 1;
+    const QUOTE: &[u8] = b"&quot;";
+    let mut escaped = false;
+    for (offset, window) in value.as_bytes()[start..].windows(QUOTE.len()).enumerate() {
+        if !escaped && window.eq_ignore_ascii_case(QUOTE) {
+            return Some((start + offset, QUOTE.len()));
         }
-        if slash_count == 0 {
-            return Some((quote, "&quot;".len()));
-        }
-        cursor = quote + "&quot;".len();
+        escaped = window[0] == b'\\' && !escaped;
     }
     None
 }
 
-fn decode_json_escaped_value(value: &str) -> String {
-    let mut decoded = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(character) = chars.next() {
+fn decode_json_escaped_tracked(value: &RedactedText) -> RedactedText {
+    let mut decoded = RedactedText::default();
+    let mut chars = value.text.char_indices();
+    while let Some((start, character)) = chars.next() {
         if character != '\\' {
-            decoded.push(character);
+            decoded.copy_from(value, start..start + character.len_utf8());
             continue;
         }
-        match chars.next() {
-            Some('"') => decoded.push('"'),
-            Some('\\') => decoded.push('\\'),
-            Some('/') => decoded.push('/'),
-            Some('b') => decoded.push('\u{0008}'),
-            Some('f') => decoded.push('\u{000c}'),
-            Some('n') => decoded.push('\n'),
-            Some('r') => decoded.push('\r'),
-            Some('t') => decoded.push('\t'),
-            Some(other) => {
-                decoded.push('\\');
-                decoded.push(other);
-            }
-            None => decoded.push('\\'),
+        let Some((next, character)) = chars.next() else {
+            decoded.copy_from(value, start..value.text.len());
+            break;
+        };
+        let end = next + character.len_utf8();
+        let replacement = match character {
+            '"' => Some("\""),
+            '\\' => Some("\\"),
+            '/' => Some("/"),
+            'b' => Some("\u{0008}"),
+            'f' => Some("\u{000c}"),
+            'n' => Some("\n"),
+            'r' => Some("\r"),
+            't' => Some("\t"),
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            decoded.transform_unit(value, start..end, replacement);
+        } else {
+            decoded.copy_from(value, start..end);
         }
     }
     decoded
 }
 
-fn encode_json_escaped_value(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '"' => encoded.push_str(r#"\""#),
-            '\\' => encoded.push_str(r"\\"),
-            '\u{0008}' => encoded.push_str(r"\b"),
-            '\u{000c}' => encoded.push_str(r"\f"),
-            '\n' => encoded.push_str(r"\n"),
-            '\r' => encoded.push_str(r"\r"),
-            '\t' => encoded.push_str(r"\t"),
-            character if character.is_control() => {
-                use std::fmt::Write;
-                write!(&mut encoded, r"\u{:04x}", character as u32)
-                    .expect("writing to a String cannot fail");
-            }
-            character => encoded.push(character),
+fn encode_json_escaped_tracked(value: &RedactedText) -> RedactedText {
+    let mut encoded = RedactedText::default();
+    for (start, character) in value.text.char_indices() {
+        let replacement = match character {
+            '"' => Some(r#"\""#.to_owned()),
+            '\\' => Some(r"\\".to_owned()),
+            '\u{0008}' => Some(r"\b".to_owned()),
+            '\u{000c}' => Some(r"\f".to_owned()),
+            '\n' => Some(r"\n".to_owned()),
+            '\r' => Some(r"\r".to_owned()),
+            '\t' => Some(r"\t".to_owned()),
+            character if character.is_control() => Some(format!(r"\u{:04x}", character as u32)),
+            _ => None,
+        };
+        let range = start..start + character.len_utf8();
+        if let Some(replacement) = replacement {
+            encoded.transform_unit(value, range, &replacement);
+        } else {
+            encoded.copy_from(value, range);
         }
     }
     encoded
 }
 
-fn decode_entity_value(value: &str) -> String {
-    let mut decoded = String::with_capacity(value.len());
+/// Decode a single layer of entities using the same rules as quoted field redaction.
+/// Callers can reserve literal token names before substituting temporary markers.
+pub fn decode_entity_value(value: &str) -> String {
+    decode_entities(value, false)
+}
+
+fn decode_entities(value: &str, xml: bool) -> String {
+    decode_entity_tracked(&RedactedText::source(value), xml).text
+}
+
+fn decode_entity_tracked(value: &RedactedText, xml: bool) -> RedactedText {
+    let mut decoded = RedactedText::default();
     let mut cursor = 0;
-    while cursor < value.len() {
-        let remainder = &value[cursor..];
+    while cursor < value.text.len() {
+        let remainder = &value.text[cursor..];
         let replacement = [
             ("&quot;", '"'),
             ("&apos;", '\''),
@@ -345,20 +691,25 @@ fn decode_entity_value(value: &str) -> String {
         ]
         .into_iter()
         .find_map(|(entity, character)| {
-            remainder.starts_with(entity).then_some((entity, character))
-        });
-        if let Some((entity, character)) = replacement {
-            decoded.push(character);
-            cursor += entity.len();
-            continue;
-        }
-        if let Some((number, consumed)) = remainder.strip_prefix("&#").and_then(|rest| {
-            rest.as_bytes()
-                .iter()
-                .take(MAX_NUMERIC_ENTITY_BODY_BYTES + 1)
-                .position(|byte| *byte == b';')
-                .map(|end| (&rest[..end], end + 3))
-        }) {
+            remainder
+                .starts_with(entity)
+                .then_some((character, entity.len()))
+        })
+        .or_else(|| {
+            let (number, consumed) = remainder.strip_prefix("&#").and_then(|rest| {
+                // XML permits zero padding. Scan only the contiguous zeros and a
+                // bounded numeric body, never the remaining document for each &.
+                let mut limit = MAX_NUMERIC_ENTITY_BODY_BYTES;
+                if xml {
+                    let digits = rest.strip_prefix(['x', 'X']).unwrap_or(rest);
+                    limit += digits.len() - digits.trim_start_matches('0').len();
+                }
+                rest.as_bytes()
+                    .iter()
+                    .take(limit + 1)
+                    .position(|byte| *byte == b';')
+                    .map(|end| (&rest[..end], end + 3))
+            })?;
             let parsed = number
                 .strip_prefix('x')
                 .or_else(|| number.strip_prefix('X'))
@@ -366,96 +717,99 @@ fn decode_entity_value(value: &str) -> String {
                     || number.parse::<u32>().ok(),
                     |hex| u32::from_str_radix(hex, 16).ok(),
                 );
-            if let Some(character) = parsed.and_then(char::from_u32) {
-                decoded.push(character);
-                cursor += consumed;
-                continue;
-            }
+            parsed
+                .and_then(char::from_u32)
+                .map(|character| (character, consumed))
+        });
+        if let Some((character, consumed)) = replacement {
+            decoded.transform_unit(
+                value,
+                cursor..cursor + consumed,
+                character.encode_utf8(&mut [0; 4]),
+            );
+            cursor += consumed;
+        } else {
+            let character = remainder
+                .chars()
+                .next()
+                .expect("cursor is within the string");
+            let end = cursor + character.len_utf8();
+            decoded.copy_from(value, cursor..end);
+            cursor = end;
         }
-        let character = remainder
-            .chars()
-            .next()
-            .expect("cursor is always within the string");
-        decoded.push(character);
-        cursor += character.len_utf8();
     }
     decoded
 }
 
-fn encode_entity_value(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '&' => encoded.push_str("&amp;"),
-            '"' => encoded.push_str("&quot;"),
-            '\'' => encoded.push_str("&apos;"),
-            '<' => encoded.push_str("&lt;"),
-            '>' => encoded.push_str("&gt;"),
-            character => encoded.push(character),
+fn encode_entity_tracked(value: &RedactedText) -> RedactedText {
+    encode_entities_tracked(value, true)
+}
+
+fn encode_entities_tracked(value: &RedactedText, quotes: bool) -> RedactedText {
+    let mut encoded = RedactedText::default();
+    for (start, character) in value.text.char_indices() {
+        let replacement = match character {
+            '&' => Some("&amp;"),
+            '"' if quotes => Some("&quot;"),
+            '\'' if quotes => Some("&apos;"),
+            '<' => Some("&lt;"),
+            '>' => Some("&gt;"),
+            _ => None,
+        };
+        let range = start..start + character.len_utf8();
+        if let Some(replacement) = replacement {
+            encoded.transform_unit(value, range, replacement);
+        } else {
+            encoded.copy_from(value, range);
         }
     }
     encoded
 }
 
-fn redact_escaped_json_fields(value: &str) -> String {
-    let mut output = String::with_capacity(value.len());
-    let mut cursor = 0;
-    while let Some(captures) = escaped_json_field_re().captures_at(value, cursor) {
-        let matched = captures
-            .get(0)
-            .expect("escaped JSON field capture must include the prefix");
-        let value_start = matched.end();
-        output.push_str(&value[cursor..value_start]);
-        let Some((value_end, delimiter_len)) = scan_escaped_json_value(value, value_start) else {
-            let decoded = decode_json_escaped_value(&value[value_start..]);
-            output.push_str(&encode_json_escaped_value(&redact_json_field_value(
-                &captures["field"],
-                &decoded,
-            )));
-            return output;
-        };
-        let decoded = decode_json_escaped_value(&value[value_start..value_end]);
-        output.push_str(&encode_json_escaped_value(&redact_json_field_value(
-            &captures["field"],
-            &decoded,
-        )));
-        output.push_str(&value[value_end..value_end + delimiter_len]);
-        cursor = value_end + delimiter_len;
+fn encoded_value_end(text: &str, start: usize, caps: &regex::Captures<'_>) -> (usize, usize) {
+    if caps.name("escaped").is_some() {
+        scan_escaped_json_value(text, start)
+    } else {
+        scan_entity_encoded_value(text, start)
     }
-    output.push_str(&value[cursor..]);
+    .unwrap_or((text.len(), 0))
+}
+
+fn redact_encoded_fields(value: &RedactedText) -> RedactedText {
+    let mut output = RedactedText::default();
+    let mut cursor = 0;
+    while let Some(caps) = encoded_provider_field_re().captures_at(&value.text, cursor) {
+        let start = caps.get(0).expect("encoded field prefix").end();
+        output.copy_from(value, cursor..start);
+        cursor = start;
+        let Some(mask) = provider_mask(&caps) else {
+            continue;
+        };
+        let (end, delimiter) = encoded_value_end(&value.text, start, &caps);
+        let body = value.slice(start..end);
+        let escaped = caps.name("escaped").is_some();
+        let decoded = if escaped {
+            decode_json_escaped_tracked(&body)
+        } else {
+            decode_entity_tracked(&body, false)
+        };
+        let projected = match mask {
+            ProviderMask::Security { address } => mask_security_value(decoded, address),
+            ProviderMask::Sensitive => project_quoted(&decoded, "sensitive", false),
+        };
+        output.append(if escaped {
+            encode_json_escaped_tracked(&projected)
+        } else {
+            encode_entity_tracked(&projected)
+        });
+        output.copy_from(value, end..end + delimiter);
+        cursor = end + delimiter;
+    }
+    output.copy_from(value, cursor..value.text.len());
     output
 }
 
-fn redact_entity_encoded_fields(value: &str) -> String {
-    let mut output = String::with_capacity(value.len());
-    let mut cursor = 0;
-    while let Some(captures) = entity_encoded_field_re().captures_at(value, cursor) {
-        let matched = captures
-            .get(0)
-            .expect("entity-encoded field capture must include the prefix");
-        let value_start = matched.end();
-        output.push_str(&value[cursor..value_start]);
-        let Some((value_end, delimiter_len)) = scan_entity_encoded_value(value, value_start) else {
-            let decoded = decode_entity_value(&value[value_start..]);
-            output.push_str(&encode_entity_value(&redact_json_field_value(
-                &captures["field"],
-                &decoded,
-            )));
-            return output;
-        };
-        let decoded = decode_entity_value(&value[value_start..value_end]);
-        output.push_str(&encode_entity_value(&redact_json_field_value(
-            &captures["field"],
-            &decoded,
-        )));
-        output.push_str(&value[value_end..value_end + delimiter_len]);
-        cursor = value_end + delimiter_len;
-    }
-    output.push_str(&value[cursor..]);
-    output
-}
-
-fn is_redaction_token(value: &str) -> bool {
+pub(crate) fn is_redaction_token(value: &str) -> bool {
     let value = value.trim_matches(|character| character == '"' || character == '\'');
     value
         .strip_prefix('[')
@@ -463,31 +817,101 @@ fn is_redaction_token(value: &str) -> bool {
         .is_some_and(is_token_body)
 }
 
-fn redact_sensitive_field(value: &str) -> String {
+/// Blank complete masking tokens without shifting byte or UTF-16 offsets.
+pub(crate) fn blank_redaction_tokens(value: &str) -> Cow<'_, str> {
+    let mut start = None;
+    let mut clean = String::new();
+    let mut copied_until = 0;
+    for (offset, bracket) in value.match_indices(['[', ']']) {
+        if bracket == "[" {
+            start = Some(offset);
+        } else if let Some(start) = start.take() {
+            let end = offset + 1;
+            if is_redaction_token(&value[start..end]) {
+                clean.push_str(&value[copied_until..start]);
+                clean.extend(std::iter::repeat_n(' ', end - start));
+                copied_until = end;
+            }
+        }
+    }
+    if copied_until == 0 {
+        return Cow::Borrowed(value);
+    }
+    clean.push_str(&value[copied_until..]);
+    Cow::Owned(clean)
+}
+
+/// Retain the original quote policy, including unmatched opening quotes.
+fn quoted_inner(value: &str) -> (Option<char>, std::ops::Range<usize>) {
     let quote = value
         .chars()
         .next()
         .filter(|character| *character == '"' || *character == '\'');
-    let inner = quote
-        .and_then(|quote| {
-            value
-                .strip_prefix(quote)
-                .and_then(|value| value.strip_suffix(quote))
-        })
-        .unwrap_or(value);
-    let projected = preserve_token_mask_tail(inner, "sensitive")
-        .unwrap_or_else(|| stable_token("sensitive", inner));
-    match quote {
-        Some(quote) => format!("{quote}{projected}{quote}"),
-        None => projected,
-    }
+    let inner = quote.and_then(|quote| {
+        value
+            .strip_prefix(quote)
+            .and_then(|value| value.strip_suffix(quote))
+    });
+    (
+        quote,
+        inner.map_or(0..value.len(), |inner| 1..1 + inner.len()),
+    )
 }
 
-/// Callers invoke this helper only for field names in the sensitive-field
-/// allowlist. Treat the whole value as opaque so identity values containing
-/// spaces cannot leak a tail.
-fn redact_json_field_value(_field: &str, value: &str) -> String {
-    redact_sensitive_field(value)
+fn project_quoted(value: &RedactedText, kind: &str, preserve_whole: bool) -> RedactedText {
+    let (quote, inner_range) = quoted_inner(&value.text);
+    let inner = value.slice(inner_range);
+    let projected = if preserve_whole && already_masked(&inner.text) {
+        inner
+    } else {
+        preserve_token_mask_tail_tracked(&inner, kind)
+            .unwrap_or_else(|| RedactedText::masked(kind, &inner.text))
+    };
+    let mut output = RedactedText::default();
+    if quote.is_some() {
+        output.copy_from(value, 0..1);
+    }
+    output.append(projected);
+    if quote.is_some() {
+        output.copy_from(value, 0..1);
+    }
+    output
+}
+
+fn project_trimmed(
+    value: RedactedText,
+    kind: &str,
+    preserve_whole: bool,
+    keep_trailing: bool,
+) -> RedactedText {
+    let end = value.text.trim_end().len();
+    let inner = value.slice(0..end);
+    let mut output = if preserve_whole && already_masked(&inner.text) {
+        inner
+    } else {
+        preserve_token_mask_tail_tracked(&inner, kind)
+            .unwrap_or_else(|| RedactedText::masked(kind, &inner.text))
+    };
+    if keep_trailing {
+        output.copy_from(&value, end..value.text.len());
+    }
+    output
+}
+
+/// A captured delimiter belongs to the field grammar, not to its value.
+fn project_delimited(
+    value: RedactedText,
+    delimiter: &str,
+    project: impl FnOnce(&RedactedText) -> RedactedText,
+) -> RedactedText {
+    let end = value
+        .text
+        .strip_suffix(delimiter)
+        .unwrap_or(&value.text)
+        .len();
+    let mut output = project(&value.slice(0..end));
+    output.copy_from(&value, end..value.text.len());
+    output
 }
 
 /// An account named in an explicit field.
@@ -505,6 +929,18 @@ fn account_field_re() -> &'static Regex {
             r#"(?i)(?P<pre>^|[^\[])(?P<field>(?:\[(?:RunAsUser|RunAsAccount|TargetUserName|UserName|UserPrincipalName|LoggedOnUser|Account|UserId|Upn|SubjectUserName|SubjectDomainName)\s*["']?\s*=\s*|\b(?:RunAsUser|RunAsAccount|TargetUserName|UserName|UserPrincipalName|LoggedOnUser|Account|UserId|Upn|SubjectUserName|SubjectDomainName)\s*["']?\s*[:=]\s*))(?P<value>\[[A-Za-z]+:[0-9a-fA-F]+[^\r\n,;\x22<>]*|["'][^"\r\n]*["']|[^\s,;\r\n\x22\[(][^,;\r\n\x22<>]*)"#,
         )
         .expect("account field regex must compile")
+    })
+}
+
+/// Rendered Security event labels take one physical line each. Horizontal
+/// whitespace keeps an empty field from capturing the next line's label.
+fn security_event_field_re() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    CELL.get_or_init(|| {
+        Regex::new(
+            r"(?imR)(?P<label>(?:^|[:=;])[ \t]*(?:(?:Network[ \t]+)?Account[ \t]+(?:Name|Domain)|Workstation[ \t]+Name|(?P<address>Source[ \t]+Network[ \t]+Address))[ \t]*:[ \t]*)(?P<value>[^\r\n]*)",
+        )
+        .expect("rendered Security event field regex must compile")
     })
 }
 
@@ -627,10 +1063,10 @@ fn already_masked(value: &str) -> bool {
 /// trailing fragment is safe where under-masking a second identity is not,
 /// the same trade the `-Command` rule makes. A remainder that is itself a
 /// token (a previous pass's tail mask) is left alone for idempotence.
-fn split_leading_token(value: &str) -> Option<(&str, &str)> {
+pub fn split_leading_token(value: &str) -> Option<(&str, &str)> {
     let rest = value.strip_prefix('[')?;
-    let end = rest.find(']')?;
-    if !is_token_body(&rest[..end]) {
+    let end = rest.find(['[', ']'])?;
+    if rest.as_bytes()[end] != b']' || !is_token_body(&rest[..end]) {
         return None;
     }
     // `end` indexes into `rest`, which starts one byte after the `[`, so the
@@ -641,29 +1077,33 @@ fn split_leading_token(value: &str) -> Option<(&str, &str)> {
 /// The preserved-token projection of a field value: keep the leading token,
 /// mask a non-empty tail with `kind`, and leave an already-masked tail alone.
 /// Returns `None` when the value does not begin with a well-formed token.
-fn preserve_token_mask_tail(value: &str, kind: &str) -> Option<String> {
-    let (token, mut rest) = split_leading_token(value)?;
-    let mut projected = String::with_capacity(value.len());
-    projected.push_str(token);
-
+fn preserve_token_mask_tail_tracked(value: &RedactedText, kind: &str) -> Option<RedactedText> {
+    let (token, _) = split_leading_token(&value.text)?;
+    let mut projected = value.slice(0..token.len());
+    let mut cursor = token.len();
     loop {
+        let rest = &value.text[cursor..];
         let rest_trimmed = rest.trim_start();
         if rest_trimmed.is_empty() || already_masked(rest_trimmed) {
-            projected.push_str(rest);
+            projected.copy_from(value, cursor..value.text.len());
             return Some(projected);
         }
-
         let lead_len = rest.len() - rest_trimmed.len();
-        projected.push_str(&rest[..lead_len]);
-        if let Some((next_token, next_rest)) = split_leading_token(rest_trimmed) {
-            projected.push_str(next_token);
-            rest = next_rest;
+        projected.copy_from(value, cursor..cursor + lead_len);
+        cursor += lead_len;
+        if let Some((next_token, _)) = split_leading_token(rest_trimmed) {
+            projected.copy_from(value, cursor..cursor + next_token.len());
+            cursor += next_token.len();
             continue;
         }
-
-        projected.push_str(&stable_token(kind, rest_trimmed));
+        projected.push_generated(&stable_token(kind, rest_trimmed), rest_trimmed);
         return Some(projected);
     }
+}
+
+#[cfg(test)]
+fn preserve_token_mask_tail(value: &str, kind: &str) -> Option<String> {
+    preserve_token_mask_tail_tracked(&RedactedText::source(value), kind).map(|output| output.text)
 }
 
 /// Mask a value that is sensitive because of *which field it is*, not because of
@@ -824,17 +1264,9 @@ fn folded_chars_equal(left: char, right: char) -> bool {
     left == right || left.to_uppercase().eq(right.to_uppercase())
 }
 
-/// Whether two strings are the same text in any case.
-///
-/// The membership convenience both lanes use to decide that two spellings are
-/// one identity -- dsregcmd's classified-identity table and the Autopilot
-/// literal table -- so a table can never hold two entries that
-/// [`find_ignore_case`] would treat as one identity. Expressed over the same
-/// fold: the two folded views must be the same sequence of folded characters,
-/// one folded character per side, so `İ` equals the `i` plus U+0307 it
-/// lowercases to, and a pair whose case mapping changes length (`ß` against
-/// `SS`) is not equal.
-pub(crate) fn caseless_equal(left: &str, right: &str) -> bool {
+/// Independent comparison for checking the identity key against the scrubber.
+#[cfg(test)]
+fn caseless_equal(left: &str, right: &str) -> bool {
     let left = fold_with_offsets(left);
     let right = fold_with_offsets(right);
     left.len() == right.len()
@@ -844,7 +1276,7 @@ pub(crate) fn caseless_equal(left: &str, right: &str) -> bool {
             .all(|(left, right)| folded_chars_equal(left.folded, right.folded))
 }
 
-/// One spelling that exactly the values [`caseless_equal`] calls equal share.
+/// Identity key for the case equivalence used by [`find_ignore_case`].
 ///
 /// A lane that files identities in a map needs a key, and a key that folds
 /// differently from the comparison is how one identity reaches two tokens:
@@ -861,288 +1293,1135 @@ pub(crate) fn caseless_equal(left: &str, right: &str) -> bool {
 /// the comparison is: same number of folded characters, each expanding to the
 /// same uppercase.
 pub(crate) fn caseless_key(value: &str) -> String {
-    /// A control character no case mapping can produce, so it cannot collide
-    /// with an expansion and needs no escaping.
-    const SEPARATOR: char = '\u{1}';
-
     let mut key = String::with_capacity(value.len());
-    for (index, character) in fold_with_offsets(value).into_iter().enumerate() {
-        if index > 0 {
-            key.push(SEPARATOR);
-        }
-        key.extend(character.folded.to_uppercase());
+    for source in value.chars() {
+        append_caseless_char(&mut key, source);
     }
     key
 }
 
+/// Extend the same key one whole source character at a time. A prefix lookup
+/// must never accept just part of a multi-character lowercase expansion.
+pub(crate) fn append_caseless_char(key: &mut String, source: char) {
+    for folded in source.to_lowercase() {
+        if !key.is_empty() {
+            key.push('\u{1}');
+        }
+        key.extend(folded.to_uppercase());
+    }
+}
+
+/// Keep rendered Security labels within each part while retaining the shared text rules.
+pub(crate) fn redact_text_parts(message: &str, fields: &[&str]) -> String {
+    let bytes = fields.iter().fold(message.len(), |bytes, field| {
+        bytes.saturating_add(1).saturating_add(field.len())
+    });
+    if bytes > MAX_REDACTION_TEXT_BYTES {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
+    }
+
+    let mut masked = RedactedText {
+        text: String::with_capacity(bytes),
+        ..Default::default()
+    };
+    for (index, part) in std::iter::once(message)
+        .chain(fields.iter().copied())
+        .enumerate()
+    {
+        // XML quotes close even after a literal backslash. Strip credential attributes
+        // before the assignment matcher can consume the following message and code.
+        let embedded = crate::diagnosis::mask_event_part_markup(part);
+        let Some(projected) = project_xml_fields_tracked(&embedded, None) else {
+            return REDACTION_OVERSIZE_MARKER.to_owned();
+        };
+        if index != 0 {
+            masked.text.push(' ');
+        }
+        if projected.text.contains("</") {
+            append_xml_security_fields(&mut masked, &projected);
+        } else {
+            masked.append(redact_security_event_fields(projected));
+        }
+        if masked.text.len() > MAX_REDACTION_TEXT_BYTES {
+            return REDACTION_OVERSIZE_MARKER.to_owned();
+        }
+    }
+    redact_preprocessed(masked).into_text()
+}
+
 /// Mask the sensitive spans inside a free-text value.
 pub fn redact_text(value: &str) -> String {
-    if value.len() > MAX_REDACTION_INPUT_BYTES {
-        return REMOVED_OVERSIZE.to_owned();
+    redact_rendered_text_with_spans(value).into_text()
+}
+
+pub(crate) fn redact_rendered_text_with_spans(value: &str) -> RedactedText {
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
     }
-    let masked = secret_token_re().replace_all(value, |caps: &regex::Captures<'_>| {
-        let token = caps
-            .get(0)
-            .expect("secret token lookalike capture must include the full match")
-            .as_str();
-        if is_redaction_token(token) {
-            token.to_owned()
+    redact_preprocessed(redact_security_event_fields(RedactedText::source(value)))
+}
+
+fn xml_markup_re() -> &'static Regex {
+    static MARKUP: OnceLock<Regex> = OnceLock::new();
+    MARKUP.get_or_init(|| {
+        Regex::new(
+            r#"(?s)<!\[CDATA\[.*?(?:\]\]>|\z)|<!--.*?-->|<\?.*?\?>|<(?:[^<>"']|"[^"]*"|'[^']*')*>"#,
+        )
+        .expect("XML text boundary regex")
+    })
+}
+
+// Match against the decoded text, but preserve the boundaries outside each
+// replacement. Losing one can turn two separate strings into a new error code.
+fn project_rendered_fields(
+    input: &RedactedText,
+    xml_boundaries: Option<&[usize]>,
+    decoded_entities: bool,
+    blank_repeats: Option<&CredentialMask<'_>>,
+) -> Option<RedactedText> {
+    // A provider may repeat a structured credential across text, entities,
+    // comments and CDATA. Match once on the joined text, keeping byte offsets.
+    let blanked = blank_repeats
+        .and_then(|mask| mask(&input.text))
+        .map(|text| RedactedText {
+            text,
+            ..Default::default()
+        });
+    let source = blanked.as_ref().unwrap_or(input);
+    let text = source.text.as_str();
+    let boundaries = xml_boundaries.unwrap_or_default();
+    let append = |out: &mut RedactedText, value: RedactedText| {
+        if xml_boundaries.is_some() && value.text.contains(['&', '<', '>']) {
+            // These are text nodes. Preserve quotes so a neighboring assignment
+            // still has its original boundaries when shared redaction runs.
+            out.append(encode_entities_tracked(&value, false));
         } else {
-            stable_token("secret", token)
+            out.append(value);
         }
-    });
-    let masked = upn_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        stable_token("upn", &caps[0])
-    });
-    let masked = user_path_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        // Trailing whitespace is not part of the profile name; keeping it out
-        // of the hashed value means `C:\Users\John Doe ` and `C:\Users\John Doe`
-        // still resolve to the same user.
-        let user = caps["user"].trim_end();
-        if already_masked(user) {
-            return caps[0].to_owned();
-        }
-        let trailing = &caps["user"][user.len()..];
-        format!(
-            "{}{}{}",
-            &caps["prefix"],
-            stable_token("user", user),
-            trailing
-        )
-    });
-
-    let masked = tenant_field_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        let delimiter = caps
-            .name("delimiter")
-            .map_or("", |matched| matched.as_str());
-        let captured_value = &caps["value"];
-        let value = captured_value
-            .strip_suffix(delimiter)
-            .unwrap_or(captured_value);
-        let quote = value
-            .chars()
-            .next()
-            .filter(|character| *character == '"' || *character == '\'');
-        let inner = quote
-            .and_then(|quote| {
-                value
-                    .strip_prefix(quote)
-                    .and_then(|value| value.strip_suffix(quote))
+    };
+    // Process matches in source order. CredentialData can span several words
+    // and takes priority over the shorter MSI assignment at the same offset.
+    // Match addresses across markup within this text node, never across sibling fields.
+    let mut matches = [
+        security_event_field_re(),
+        credential_data_field_re(),
+        msi_property_re(),
+        &upn_patterns().0,
+        &upn_patterns().1,
+        quoted_provider_field_re(),
+        numeric_provider_field_re(),
+        encoded_provider_field_re(),
+    ]
+    .map(|pattern| {
+        pattern
+            .captures_iter(text)
+            .filter_map(|caps| {
+                let whole = caps.get(0).expect("field match");
+                let field = caps.name("property").unwrap_or(whole);
+                if caps.name("number").is_some() {
+                    numeric_provider_mask(text, &caps)?;
+                } else if caps.name("key").is_some() {
+                    provider_mask(&caps)?;
+                } else if caps.name("escaped").is_some() || caps.name("entity").is_some() {
+                    provider_mask(&caps)?;
+                    let (end, delimiter) = encoded_value_end(text, whole.end(), &caps);
+                    return Some(field.start()..end + delimiter);
+                }
+                Some(field.start()..whole.end())
             })
-            .unwrap_or(value);
-        if already_masked(inner) {
-            let projected = quote.map_or_else(
-                || inner.to_owned(),
-                |quote| format!("{quote}{inner}{quote}"),
-            );
-            return format!("{}{}{}", &caps["field"], projected, delimiter);
+            .peekable()
+    });
+    let mut cuts = boundaries.iter().copied().peekable();
+    let mut output = RedactedText::default();
+    let mut copied = 0;
+    let mut next_cut = 0;
+    let mut copy_visible = |out: &mut RedactedText, mut start: usize, end: usize| {
+        while let Some(at) = cuts.next_if(|at| *at <= end) {
+            if at >= start && at > 0 && at < text.len() {
+                append(out, source.slice(start..at));
+                out.text.push_str("<![CDATA[]]>");
+                start = at;
+            }
         }
-        let projected = preserve_token_mask_tail(inner, "tenant")
-            .unwrap_or_else(|| stable_token("tenant", inner));
-        let projected = match quote {
-            Some(quote) => format!("{quote}{projected}{quote}"),
-            None => projected,
-        };
-        format!("{}{}{}", &caps["field"], projected, delimiter)
-    });
-
-    let masked = credential_data_field_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        format!(
-            "{}{}",
-            &caps["field"],
-            redact_sensitive_field(&caps["value"])
-        )
-    });
-
-    let masked = sensitive_field_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        let delimiter = caps
-            .name("delimiter")
-            .map_or("", |matched| matched.as_str());
-        let captured_value = &caps["value"];
-        let value = captured_value
-            .strip_suffix(delimiter)
-            .unwrap_or(captured_value);
-        format!(
-            "{}{}{}",
-            &caps["field"],
-            redact_sensitive_field(value),
-            delimiter
-        )
-    });
-
-    let masked = host_field_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        let delimiter = caps
-            .name("delimiter")
-            .map_or("", |matched| matched.as_str());
-        let captured_value = &caps["value"];
-        let value = captured_value
-            .strip_suffix(delimiter)
-            .unwrap_or(captured_value);
-        let quote = value
-            .chars()
-            .next()
-            .filter(|character| *character == '"' || *character == '\'');
-        let inner = quote
-            .and_then(|quote| {
-                value
-                    .strip_prefix(quote)
-                    .and_then(|value| value.strip_suffix(quote))
-            })
-            .unwrap_or(value);
-        if already_masked(inner) {
-            return format!("{}{}{}", &caps["field"], value, delimiter);
+        append(out, source.slice(start..end));
+    };
+    let mut fields = std::iter::from_fn(|| {
+        let (kind, _) = matches
+            .iter_mut()
+            .enumerate()
+            .filter(|(kind, _)| *kind < 3 || xml_boundaries.is_some())
+            .filter_map(|(kind, stream)| stream.peek().map(|span| (kind, span.start)))
+            .min_by_key(|&(_, start)| start)?;
+        Some((kind, matches[kind].next().expect("peeked field")))
+    })
+    .peekable();
+    while let Some((kind, mut span)) = fields.next() {
+        // A rendered label inside a credential must not derive an identity,
+        // even when both values end at the same offset.
+        let mut overlapping = false;
+        while let Some((other, next)) = fields.next_if(|(_, next)| next.start < span.end) {
+            // The MSI rule accepts commas in unquoted command arguments. A numeric
+            // provider member already has a boundary before the next JSON field.
+            if (kind == 1 && other == 2 && next.start == span.start)
+                || (kind == 6 && matches!(other, 1 | 2))
+            {
+                continue;
+            }
+            overlapping |= other == 0 || next.end > span.end;
+            span.end = span.end.max(next.end);
         }
-        let projected =
-            preserve_token_mask_tail(inner, "host").unwrap_or_else(|| stable_token("host", inner));
-        let projected = match quote {
-            Some(quote) => format!("{quote}{projected}{quote}"),
-            None => projected,
-        };
-        format!("{}{}{}", &caps["field"], projected, delimiter)
-    });
-    let masked = nested_account_field_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        let value = caps["value"].trim_end();
-        let trailing = &caps["value"][value.len()..];
-        let projected = preserve_token_mask_tail(value, "account")
-            .unwrap_or_else(|| stable_token("account", value));
-        format!(
-            "{}{}{}{}",
-            &caps["pre"], &caps["field"], projected, trailing
-        )
-    });
-
-    let masked = unc_host_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        format!("{}{}", &caps["prefix"], stable_token("host", &caps["host"]))
-    });
-
-    let masked = account_field_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        let matched = caps
-            .get(0)
-            .expect("account field capture must include the full match")
-            .as_str();
-        if is_redaction_token(matched) {
-            return matched.to_owned();
+        while boundaries.get(next_cut).is_some_and(|&at| at <= span.start) {
+            next_cut += 1;
         }
-        // Trailing whitespace is prose spacing, not part of the account name.
-        let value = caps["value"].trim_end();
-        let trailing = &caps["value"][value.len()..];
-        if already_masked(value) {
-            return format!("{}{}{}{}", &caps["pre"], &caps["field"], value, trailing);
-        }
-        if let Some(projected) = preserve_token_mask_tail(value, "account") {
-            return format!(
-                "{}{}{}{}",
-                &caps["pre"], &caps["field"], projected, trailing
-            );
-        }
-        format!(
-            "{}{}{}{}",
-            &caps["pre"],
-            &caps["field"],
-            stable_token("account", value),
-            trailing
-        )
-    });
-    let masked = nested_msi_property_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        let value = caps["value"].trim_end();
-        let trailing = &caps["value"][value.len()..];
-        let projected = preserve_token_mask_tail(value, "secret")
-            .unwrap_or_else(|| stable_token("secret", value));
-        format!(
-            "{}{}{}{}",
-            &caps["pre"], &caps["property"], projected, trailing
-        )
-    });
-    let masked = bracketed_msi_property_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        let matched = caps
-            .get(0)
-            .expect("bracketed MSI property capture must include the full match")
-            .as_str();
-        if is_redaction_token(matched) {
-            return matched.to_owned();
-        }
-        if caps["property"].eq_ignore_ascii_case("[secret:")
-            && is_token_body(&format!("secret:{}", caps["value"].trim()))
+        let raw = &text[span.clone()];
+        let replacement = if overlapping {
+            RedactedText::generated("restricted", raw)
+        } else if kind == 0 {
+            mask_rendered_labels(source.slice(span.clone()))
+        } else if kind == 6
+            || decoded_entities
+            || boundaries.get(next_cut).is_some_and(|&at| at < span.end)
         {
-            return matched.to_owned();
-        }
-        let captured_value = &caps["value"];
-        let value = captured_value.trim_end();
-        let trailing = &captured_value[value.len()..];
-        let quote = value
-            .chars()
-            .next()
-            .filter(|character| *character == '"' || *character == '\'');
-        let inner = quote
-            .and_then(|quote| {
-                value
-                    .strip_prefix(quote)
-                    .and_then(|value| value.strip_suffix(quote))
-            })
-            .unwrap_or(value);
-        let projected = preserve_token_mask_tail(inner, "secret")
-            .unwrap_or_else(|| stable_token("secret", inner));
-        let projected = match quote {
-            Some(quote) => format!("{quote}{projected}{quote}"),
-            None => projected,
+            redact_text_with_spans(raw)
+        } else {
+            continue;
         };
-        format!(
-            "{}{}{}{}]",
-            &caps["pre"], &caps["property"], projected, trailing
-        )
-    });
-    let source: &str = &masked;
-    let masked = msi_property_re().replace_all(source, |caps: &regex::Captures<'_>| {
+        if replacement.text != raw {
+            copy_visible(&mut output, copied, span.start);
+            append(&mut output, replacement);
+            copied = span.end;
+        }
+    }
+    if copied == 0 && blanked.is_none() {
+        return None;
+    }
+    copy_visible(&mut output, copied, text.len());
+    Some(output)
+}
+
+/// Mask rendered Security fields and credentials split between XML text and CDATA.
+/// Returns None if the input or projected XML exceeds the text limit.
+/// Callers still apply their normal per-node and attribute redaction rules.
+pub fn redact_split_xml_security_fields(value: &str) -> Option<Cow<'_, str>> {
+    project_xml_fields(value, None)
+}
+
+type CredentialMask<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
+pub(crate) fn project_xml_fields<'a>(
+    value: &'a str,
+    blank_repeats: Option<&CredentialMask<'_>>,
+) -> Option<Cow<'a, str>> {
+    let projected = project_xml_fields_tracked(value, blank_repeats)?;
+    Some(if projected.text == value {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(projected.text)
+    })
+}
+
+fn project_xml_fields_tracked(
+    value: &str,
+    blank_repeats: Option<&CredentialMask<'_>>,
+) -> Option<RedactedText> {
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return None;
+    }
+    if blank_repeats.is_none()
+        && (!value.contains('<')
+            || (!value.contains('&')
+                && !value.contains("<![CDATA[")
+                && !value.contains("<!--")
+                && !value.contains("<?")))
+    {
+        return Some(RedactedText::source(value));
+    }
+
+    let mut output = RedactedText::default();
+    let mut copied = 0;
+    let mut joined_text = RedactedText::default();
+    let mut boundaries = Vec::new();
+    let mut decoded_entities = false;
+    let mut start = 0;
+    let mut cursor = 0;
+    let spans = xml_markup_re()
+        .find_iter(value)
+        .map(|span| span.range())
+        .chain(std::iter::once(value.len()..value.len()));
+    for span in spans {
+        let tag = &value[span.clone()];
+        let cdata = tag.strip_prefix("<![CDATA[");
+        let joined = cdata.is_some() || tag.starts_with("<!--") || tag.starts_with("<?");
+        let source = &value[cursor..span.start];
+        if joined
+            || cursor != start
+            || source.contains('&')
+            || (blank_repeats.is_some() && !source.is_empty())
+        {
+            let decoded = decode_entities(source, true);
+            decoded_entities |= decoded.len() != source.len();
+            joined_text.text.push_str(&decoded);
+            if joined {
+                boundaries.push(joined_text.text.len());
+                if let Some(body) = cdata {
+                    joined_text
+                        .text
+                        .push_str(body.strip_suffix("]]>").unwrap_or(body));
+                    boundaries.push(joined_text.text.len());
+                }
+                cursor = span.end;
+                continue;
+            }
+            boundaries.dedup();
+            if let Some(masked) = project_rendered_fields(
+                &joined_text,
+                Some(&boundaries),
+                decoded_entities,
+                blank_repeats,
+            ) {
+                output.text.push_str(&value[copied..start]);
+                output.append(masked);
+                if output.text.len() > MAX_REDACTION_TEXT_BYTES {
+                    return None;
+                }
+                copied = span.start;
+            }
+            joined_text.text.clear();
+            boundaries.clear();
+            decoded_entities = false;
+        }
+        start = span.end;
+        cursor = span.end;
+    }
+    if copied == 0 {
+        return Some(RedactedText::source(value));
+    }
+    output.text.push_str(&value[copied..]);
+    (output.text.len() <= MAX_REDACTION_TEXT_BYTES).then_some(output)
+}
+
+pub(crate) fn redact_xml_text(
+    value: &str,
+    blank_repeats: Option<&CredentialMask<'_>>,
+) -> RedactedText {
+    redact_preprocessed(xml_security_fields(value, blank_repeats))
+}
+
+fn xml_security_fields(value: &str, blank_repeats: Option<&CredentialMask<'_>>) -> RedactedText {
+    let Some(projected) = project_xml_fields_tracked(value, blank_repeats) else {
+        return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
+    };
+    let mut masked = RedactedText::default();
+    append_xml_security_fields(&mut masked, &projected);
+    masked
+}
+
+fn append_xml_security_fields(masked: &mut RedactedText, value: &RedactedText) {
+    let markup = xml_markup_re();
+    let mut start = 0;
+    for span in markup.find_iter(&value.text) {
+        if start < span.start() {
+            masked.append(redact_security_event_fields(
+                value.slice(start..span.start()),
+            ));
+        }
+        if let Some(cdata) = span.as_str().strip_prefix("<![CDATA[") {
+            let body = cdata.strip_suffix("]]>").unwrap_or(cdata);
+            let from = span.start() + "<![CDATA[".len();
+            let to = from + body.len();
+            masked.copy_from(value, span.start()..from);
+            masked.append(redact_security_event_fields(value.slice(from..to)));
+            masked.copy_from(value, to..span.end());
+        } else {
+            masked.copy_from(value, span.range());
+        }
+        start = span.end();
+    }
+    masked.append(redact_security_event_fields(
+        value.slice(start..value.text.len()),
+    ));
+}
+
+fn redact_secret_and_upn_tokens(source: RedactedText) -> RedactedText {
+    let masked = source.replace_all(secret_token_re(), |source, caps| {
+        if caps.name("quoted").is_some() {
+            return source.replace_value(caps, "quoted", |value| {
+                project_quoted(&value, "secret", false)
+            });
+        }
         let matched = caps
             .get(0)
-            .expect("MSI property capture must include the full match")
-            .as_str();
-        if is_redaction_token(matched) {
-            return matched.to_owned();
+            .expect("secret token capture includes the full match");
+        if is_redaction_token(matched.as_str()) {
+            source.slice(matched.range())
+        } else {
+            RedactedText::masked("secret", matched.as_str())
         }
-        let delimiter = caps
-            .name("delimiter")
-            .map_or("", |matched| matched.as_str());
-        let captured_value = &caps["value"];
-        let value = captured_value
-            .strip_suffix(delimiter)
-            .unwrap_or(captured_value);
-        let prefix = format!("{}{}", &caps["pre"], &caps["property"]);
-        if let Some(projected) = preserve_token_mask_tail(value, "secret") {
-            return format!("{prefix}{projected}{delimiter}");
-        }
-        if already_masked(value) {
-            return format!("{prefix}{value}{delimiter}");
-        }
-        format!("{prefix}{}{delimiter}", stable_token("secret", value))
     });
+    // A complete address on the next line owns its local part before a
+    // preceding, incomplete address can mistake it for a domain.
+    let (ordinary, wrapped) = upn_patterns();
+    let masked = masked.replace_all(ordinary, |_, caps| RedactedText::masked("upn", &caps[0]));
+    if !wrapped.is_match(&masked.text) {
+        return masked;
+    }
 
-    let masked = command_line_re().replace_all(&masked, |caps: &regex::Captures<'_>| {
-        let value = caps["value"].trim_end();
-        if let Some(projected) = preserve_token_mask_tail(value, "command") {
-            return format!("{}{}", &caps["flag"], projected);
-        }
-        format!("{}{}", &caps["flag"], stable_token("command", value))
+    // A dotted assignment can look like a domain, even when its value is
+    // outside the shared field grammar. Keep the whole key for native export.
+    static ASSIGNMENT: OnceLock<Regex> = OnceLock::new();
+    let assignment = ASSIGNMENT.get_or_init(|| {
+        Regex::new(r#"\A([\w.-]+)\s*["']?\s*([:=])"#).expect("assignment regex must compile")
     });
+    masked.replace_all(wrapped, |source, caps| {
+        let matched = caps.get(0).expect("whole wrapped UPN match");
+        let wrap = caps.get(1).expect("UPN line break");
+        let line = source.text[wrap.end()..]
+            .split(['\r', '\n'])
+            .next()
+            .unwrap_or_default();
+        let domain_len = matched.end() - wrap.end();
+        let assignment_key = assignment.captures(line).is_some_and(|key| {
+            &key[2] == "=" || crate::diagnosis::canonical_sensitive_label(&key[1]).is_some()
+        });
+        // A separate status field starts after the apparent domain. Only
+        // an overlapping field, such as Auth.Tenant Id, owns these bytes.
+        let overlaps_field = |pattern: &Regex| {
+            pattern
+                .find(line)
+                .is_some_and(|field| field.start() < domain_len)
+        };
+        if assignment_key
+            || overlaps_field(tenant_field_re())
+            || overlaps_field(account_field_re())
+            || overlaps_field(msi_property_re())
+            || overlaps_field(sensitive_field_re())
+            || overlaps_field(host_field_re())
+            || overlaps_field(credential_data_field_re())
+        {
+            let mut token =
+                RedactedText::masked("upn", &source.text[matched.start()..wrap.start()]);
+            token.copy_from(source, wrap.start()..matched.end());
+            return token;
+        }
+        let canonical = matched.as_str().replace(wrap.as_str(), "");
+        let mut token = RedactedText::generated(&stable_token("upn", &canonical), matched.as_str());
+        if matched.end() < source.text.len() {
+            token.copy_from(source, wrap.range());
+        }
+        token
+    })
+}
 
-    let masked = sid_re()
-        .replace_all(&masked, |caps: &regex::Captures<'_>| {
-            // Hashed from the uppercase form. A SID is case-insensitive, so the
-            // two spellings name one identity and must reach one token; hashing
-            // the text as written would hand an analyst two tokens for the same
-            // account and break the correlation these tokens exist to provide.
-            stable_token("sid", &caps[0].to_ascii_uppercase())
+fn redact_security_event_fields(value: RedactedText) -> RedactedText {
+    if !value.text.contains(['"', '\'']) {
+        return mask_rendered_labels(value);
+    }
+    if !security_event_field_re().is_match(&value.text) {
+        return value;
+    }
+    project_rendered_fields(&value, None, false, None).unwrap_or(value)
+}
+
+fn mask_rendered_labels(value: RedactedText) -> RedactedText {
+    value.replace_all(security_event_field_re(), |source, caps| {
+        source.replace_value(caps, "value", |field| {
+            mask_security_value(field, caps.name("address").is_some())
         })
-        .into_owned();
-    let masked = redact_escaped_json_fields(&masked);
-    redact_entity_encoded_fields(&masked)
+    })
+}
+
+fn mask_security_value(field: RedactedText, address: bool) -> RedactedText {
+    let inner = field.text.trim_end();
+    let absent_address = address && matches!(inner, "(missing)" | "(unknown)" | "(none)");
+    if inner.is_empty() || inner == "-" || absent_address || already_masked(inner) {
+        return field;
+    }
+    // Keep the original generated spans of a complete UPN. An unscoped
+    // Security field must not introduce a new cross-capture identifier.
+    let masked = redact_secret_and_upn_tokens(field.slice(0..inner.len()));
+    let mut token = if already_masked(&masked.text) {
+        masked
+    } else {
+        RedactedText::generated("restricted", inner)
+    };
+    token.copy_from(&field, inner.len()..field.text.len());
+    token
+}
+
+fn quoted_provider_field_re() -> &'static Regex {
+    static FIELD: OnceLock<Regex> = OnceLock::new();
+    FIELD.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?P<key>"(?:\\[^\r\n]|[^"\\\r\n])+")\s*:\s*"#,
+            r#"(?P<value>"(?P<body>(?:\\[^\r\n]|[^"\\\r\n])*\\?)"?)"#,
+        ))
+        .expect("quoted provider field regex")
+    })
+}
+
+enum ProviderMask {
+    Security { address: bool },
+    Sensitive,
+}
+
+fn provider_mask(caps: &regex::Captures<'_>) -> Option<ProviderMask> {
+    let key = if let Some(key) = caps.name("key") {
+        Cow::Owned(serde_json::from_str::<String>(key.as_str()).ok()?)
+    } else {
+        Cow::Borrowed(
+            caps.name("escaped")
+                .or_else(|| caps.name("entity"))?
+                .as_str(),
+        )
+    };
+    let label = key.trim();
+    if let Some(security) = security_event_field_re().captures(&format!("{label}:")) {
+        return Some(ProviderMask::Security {
+            address: security.name("address").is_some(),
+        });
+    }
+    (crate::diagnosis::canonical_sensitive_label(label).is_some()
+        || ["LoggedOnUser", "Upn", "SerialKey"]
+            .iter()
+            .any(|alias| label.eq_ignore_ascii_case(alias)))
+    .then_some(ProviderMask::Sensitive)
+}
+
+const PROVIDER_MEMBER_KEY: &str = concat!(
+    r#"(?i)(?:(?P<key>"(?:\\[^\r\n]|[^"\\\r\n])+")"#,
+    r#"|&quot;(?P<entity>[\w. \t-]+)&quot;|\\"(?P<escaped>[\w. \t-]+)\\")\s*:\s*"#,
+);
+
+fn numeric_provider_field_re() -> &'static Regex {
+    static FIELD: OnceLock<Regex> = OnceLock::new();
+    FIELD.get_or_init(|| {
+        Regex::new(&format!(
+            r"{PROVIDER_MEMBER_KEY}(?P<number>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)"
+        ))
+        .expect("numeric provider field regex")
+    })
+}
+
+fn scan_escaped_json_key(value: &str, start: usize) -> Option<(usize, usize)> {
+    // Two JSON layers encode each literal backslash as four backslashes.
+    // A closing quote adds one and an interior quote adds three.
+    let mut slashes = 0usize;
+    for (offset, byte) in value.bytes().enumerate().skip(start) {
+        match byte {
+            b'\\' => slashes += 1,
+            b'"' if slashes % 4 == 1 => return Some((offset - 1, 2)),
+            b'"' if slashes % 4 != 3 => return None,
+            _ => slashes = 0,
+        }
+    }
+    None
+}
+
+fn numeric_provider_mask(text: &str, caps: &regex::Captures<'_>) -> Option<ProviderMask> {
+    let field = caps.get(0)?;
+    let before = text[..field.start()].trim_end();
+    let after = text[field.end()..].trim_start();
+    // Joined XML fields also reach the redactor as isolated key/value pairs.
+    if !before.is_empty() && !before.ends_with(['{', ',']) {
+        return None;
+    }
+    if let Some(next) = after.strip_prefix(',') {
+        // The next key can be any JSON string, including an empty or escaped name.
+        let next = next.trim_start();
+        let end = if next.starts_with('"') {
+            let mut key = serde_json::Deserializer::from_str(next).into_iter::<String>();
+            key.next()?.ok()?;
+            key.byte_offset()
+        } else {
+            let (end, delimiter) = if next.starts_with(r#"\""#) {
+                scan_escaped_json_key(next, r#"\""#.len())?
+            } else if next.get(.."&quot;".len())?.eq_ignore_ascii_case("&quot;") {
+                scan_entity_encoded_value(next, "&quot;".len())?
+            } else {
+                return None;
+            };
+            end + delimiter
+        };
+        if !next[end..].trim_start().starts_with(':') {
+            return None;
+        }
+    } else if !after.is_empty() && !after.starts_with('}') {
+        return None;
+    }
+    provider_mask(caps)
+}
+
+fn mask_numeric_provider_fields(source: RedactedText) -> RedactedText {
+    if !source.text.contains(['"', '&']) {
+        return source;
+    }
+    source.replace_all(numeric_provider_field_re(), |source, caps| {
+        let Some(mask) = numeric_provider_mask(&source.text, caps) else {
+            return source.slice(caps.get(0).expect("whole numeric field").range());
+        };
+        let quote = if caps.name("entity").is_some() {
+            "&quot;"
+        } else if caps.name("escaped").is_some() {
+            r#"\""#
+        } else {
+            "\""
+        };
+        source.replace_value(caps, "number", |field| {
+            let token = match mask {
+                ProviderMask::Security { .. } => "restricted".to_owned(),
+                ProviderMask::Sensitive => stable_token("sensitive", &field.text),
+            };
+            RedactedText::generated(&format!("{quote}{token}{quote}"), &field.text)
+        })
+    })
+}
+
+fn mask_quoted_provider_fields(value: RedactedText) -> RedactedText {
+    if !value.text.contains('"') {
+        return value;
+    }
+    value.replace_all(
+        quoted_provider_field_re(),
+        |source, caps| match provider_mask(caps) {
+            Some(ProviderMask::Security { address }) => {
+                source.replace_value(caps, "body", |field| mask_security_value(field, address))
+            }
+            Some(ProviderMask::Sensitive) => source.replace_value(caps, "value", |field| {
+                project_quoted(&field, "sensitive", true)
+            }),
+            None => source.slice(caps.get(0).expect("whole quoted field").range()),
+        },
+    )
+}
+
+/// A new status assignment after a line break is not a wrapped identifier.
+pub fn starts_event_status_assignment(value: &str) -> bool {
+    static NEXT_FIELD: OnceLock<Regex> = OnceLock::new();
+    NEXT_FIELD
+        .get_or_init(|| {
+            Regex::new(r"(?i)\A(?:ErrorCode|Status|HRESULT|ExitCode)[ \t]*[:=]")
+                .expect("event status field regex")
+        })
+        .is_match(value)
+}
+
+fn redact_preprocessed(source: RedactedText) -> RedactedText {
+    if source.text.len() > MAX_REDACTION_TEXT_BYTES {
+        return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
+    }
+    let original = source.text.clone();
+    redact_tracked(source, &original)
+}
+
+fn redact_text_with_spans(value: &str) -> RedactedText {
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
+    }
+    redact_tracked(RedactedText::source(value), value)
+}
+
+/// Classify ordered, disjoint field ranges after XML and rendered labels have
+/// been masked. Their replacements can change every subsequent byte offset.
+pub(crate) fn redact_text_with_field_spans(
+    value: &str,
+    classify: impl FnOnce(&str) -> Vec<(std::ops::Range<usize>, String)>,
+) -> RedactedText {
+    if value.len() > MAX_REDACTION_TEXT_BYTES {
+        return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
+    }
+    let prepared = if value.contains('<') {
+        xml_security_fields(&crate::diagnosis::mask_sensitive_xml(value), None)
+    } else {
+        redact_security_event_fields(RedactedText::source(value))
+    };
+    if prepared.text.len() > MAX_REDACTION_TEXT_BYTES {
+        return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
+    }
+    let mut source = RedactedText::default();
+    let mut cursor = 0;
+    for (range, token) in classify(&prepared.text) {
+        source.copy_from(&prepared, cursor..range.start);
+        source.push_generated(&token, &prepared.text[range.clone()]);
+        cursor = range.end;
+    }
+    source.copy_from(&prepared, cursor..prepared.text.len());
+    redact_tracked(source, &prepared.text)
+}
+
+fn redact_tracked(source: RedactedText, value: &str) -> RedactedText {
+    // Mask numeric members before an unquoted assignment can consume the next key.
+    let source = mask_numeric_provider_fields(source);
+    let masked = redact_secret_and_upn_tokens(source);
+    let masked = masked.replace_all(credential_data_field_re(), |source, caps| {
+        source.replace_value(caps, "value", |value| {
+            project_quoted(&value, "sensitive", false)
+        })
+    });
+    let masked = masked.replace_all(nested_msi_property_re(), |source, caps| {
+        source.replace_value(caps, "value", |value| {
+            project_trimmed(value, "secret", false, true)
+        })
+    });
+    let masked = masked.replace_all(bracketed_msi_property_re(), |source, caps| {
+        if is_redaction_token(&caps[0])
+            || (caps["property"].eq_ignore_ascii_case("[secret:")
+                && is_token_body(&format!("secret:{}", caps["value"].trim())))
+        {
+            return source.slice(caps.get(0).unwrap().range());
+        }
+        source.replace_value(caps, "value", |value| {
+            let end = value.text.trim_end().len();
+            let mut output = project_quoted(&value.slice(0..end), "secret", false);
+            output.copy_from(&value, end..value.text.len());
+            output
+        })
+    });
+    let masked = masked.replace_all(msi_property_re(), |source, caps| {
+        if is_redaction_token(&caps[0]) {
+            return source.slice(caps.get(0).unwrap().range());
+        }
+        source.replace_value(caps, "value", |value| {
+            project_delimited(
+                value,
+                caps.name("delimiter").map_or("", |m| m.as_str()),
+                |value| {
+                    if let Some(projected) = preserve_token_mask_tail_tracked(value, "secret") {
+                        return projected;
+                    }
+                    if already_masked(&value.text) {
+                        return value.slice(0..value.text.len());
+                    }
+                    let token = RedactedText::masked("secret", &value.text);
+                    if !value.text.starts_with(['\'', '"']) {
+                        return token;
+                    }
+                    let mut output = value.slice(0..1);
+                    output.append(token);
+                    output.copy_from(value, 0..1);
+                    output
+                },
+            )
+        })
+    });
+    let masked = masked.replace_all(user_path_re(), |source, caps| {
+        source.replace_value(caps, "user", |value| {
+            // Keep the existing profile whitespace and whole-token policy.
+            let end = value.text.trim_end().len();
+            if already_masked(&value.text[..end]) {
+                return value;
+            }
+            let mut output = RedactedText::masked("user", &value.text[..end]);
+            output.copy_from(&value, end..value.text.len());
+            output
+        })
+    });
+    let masked = masked.replace_all(tenant_field_re(), |source, caps| {
+        source.replace_value(caps, "value", |value| {
+            project_delimited(
+                value,
+                caps.name("delimiter").map_or("", |m| m.as_str()),
+                |value| project_quoted(value, "tenant", true),
+            )
+        })
+    });
+    let masked = masked.replace_all(sensitive_field_re(), |source, caps| {
+        if caps["field"].contains(['\r', '\n']) {
+            let start = caps.name("value").expect("sensitive value").start();
+            if starts_event_status_assignment(&source.text[start..]) {
+                return source.slice(caps.get(0).expect("whole sensitive field").range());
+            }
+        }
+        source.replace_value(caps, "value", |value| {
+            project_delimited(
+                value,
+                caps.name("delimiter").map_or("", |m| m.as_str()),
+                |value| project_quoted(value, "sensitive", false),
+            )
+        })
+    });
+    let masked = masked.replace_all(host_field_re(), |source, caps| {
+        source.replace_value(caps, "value", |value| {
+            project_delimited(
+                value,
+                caps.name("delimiter").map_or("", |m| m.as_str()),
+                |value| {
+                    let (_, inner) = quoted_inner(&value.text);
+                    if already_masked(&value.text[inner]) {
+                        value.slice(0..value.text.len())
+                    } else {
+                        project_quoted(value, "host", false)
+                    }
+                },
+            )
+        })
+    });
+    let masked = masked.replace_all(nested_account_field_re(), |source, caps| {
+        source.replace_value(caps, "value", |value| {
+            project_trimmed(value, "account", false, true)
+        })
+    });
+    let masked = masked.replace_all(unc_host_re(), |source, caps| {
+        source.replace_value(caps, "host", |value| {
+            RedactedText::masked("host", &value.text)
+        })
+    });
+    let masked = masked.replace_all(account_field_re(), |source, caps| {
+        if is_redaction_token(&caps[0]) {
+            return source.slice(caps.get(0).unwrap().range());
+        }
+        source.replace_value(caps, "value", |value| {
+            project_trimmed(value, "account", true, true)
+        })
+    });
+    let masked = mask_commands(masked, value);
+    let masked = masked.replace_all(sid_re(), |_, caps| {
+        RedactedText::generated(
+            &stable_token("sid", &caps[0].to_ascii_uppercase()),
+            &caps[0],
+        )
+    });
+    let masked = mask_quoted_provider_fields(masked);
+    let masked = redact_encoded_fields(&masked);
+    if masked.text.len() > MAX_REDACTION_TEXT_BYTES {
+        RedactedText::generated(REDACTION_OVERSIZE_MARKER, "")
+    } else {
+        masked
+    }
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn masks_rendered_security_logon_identity_fields() {
+        // Rendered event 4624 field names from Microsoft Learn. Values are
+        // drawn from its public event XML example, with an adjacent boundary.
+        let message = concat!(
+            "New Logon:\r\n",
+            "\tAccount Name:\tAdministrator\r\n",
+            "\tAccount Domain:\tWORKGROUP\r\n",
+            "\tLogon Type:\t2\r\n",
+            "Network Information:\r\n",
+            "\tWorkstation Name:\tWIN-GG82ULGC9GO\r\n",
+            "\tSource Network Address:\t127.0.0.1\r\n",
+            "\tSource Port:\t0\r\n",
+            "\tNetwork Account Name:\t-\r\n",
+            "\tNetwork Account Domain:\t\r\n",
+            "\tAuthentication Package:\tNegotiate\r\n",
+        );
+        let masked = super::redact_text(message);
+        for label in [
+            "Account Name",
+            "Account Domain",
+            "Workstation Name",
+            "Source Network Address",
+        ] {
+            assert!(
+                masked.contains(&format!("\t{label}:\trestricted\r\n")),
+                "{masked}"
+            );
+        }
+        for value in ["Administrator", "WORKGROUP", "WIN-GG82ULGC9GO", "127.0.0.1"] {
+            assert!(!masked.contains(value), "{masked}");
+        }
+        assert!(masked.contains("\tLogon Type:\t2\r\n"));
+        assert!(masked.contains("\tSource Port:\t0\r\n"));
+        assert!(masked.contains("\tNetwork Account Name:\t-\r\n"));
+        assert!(masked
+            .contains("\tNetwork Account Domain:\t\r\n\tAuthentication Package:\tNegotiate\r\n"));
+        assert_eq!(super::redact_text(&masked), masked);
+    }
+
+    #[test]
+    fn security_logon_masks_domains_after_each_line_ending() {
+        for end in ["\r", "\n", "\r\n"] {
+            let message =
+                format!("\tAccount Name:\tAdministrator{end}\tAccount Domain:\tWORKGROUP\r\n");
+            let masked = super::redact_text(&message);
+            assert_eq!(
+                masked,
+                format!("\tAccount Name:\trestricted{end}\tAccount Domain:\trestricted\r\n")
+            );
+            assert_eq!(super::redact_text(&masked), masked);
+        }
+    }
+
+    #[test]
+    fn security_logon_labels_use_the_existing_upn_token() {
+        let upn = "jane.doe@example.invalid";
+        let ordinary = super::redact_text(&format!("UserName: {upn}"));
+        let token = ordinary.strip_prefix("UserName: ").unwrap();
+        assert!(token.starts_with("[upn:"));
+
+        let message = format!(
+            "Account Name:\t{upn} (aka CONTOSO\\jsmith.adm)\r\nLogon Type:\t9\r\nNetwork Account Name:\t{upn}\r\nAuthentication Package:\tNegotiate"
+        );
+        let masked = super::redact_text(&message);
+        assert!(masked.contains("Account Name:\trestricted\r\n"), "{masked}");
+        assert!(
+            masked.contains(&format!("Network Account Name:\t{token}\r\n")),
+            "{masked}"
+        );
+        assert!(masked.contains("\r\nLogon Type:\t9\r\n"));
+        assert!(masked.ends_with("\r\nAuthentication Package:\tNegotiate"));
+        assert!(!masked.contains(upn));
+        assert!(!masked.contains("jsmith.adm"));
+        assert_eq!(super::redact_text(&masked), masked);
+    }
+
+    #[test]
+    fn distinguishes_security_address_placeholders_from_parenthesized_names() {
+        let message = concat!(
+            "Account Name:\t(missing)\r\n",
+            "Workstation Name:\t(unknown)\r\n",
+            "Source Network Address:\t(missing)\r\n",
+            "Source Network Address:\t(unknown)\r\n",
+            "Account Name:\t(Administrator\r\n",
+        );
+        let masked = super::redact_text(message);
+        let lines = masked.lines().collect::<Vec<_>>();
+        assert!(lines[0].ends_with("Account Name:\trestricted"), "{masked}");
+        assert!(
+            lines[1].ends_with("Workstation Name:\trestricted"),
+            "{masked}"
+        );
+        assert_eq!(lines[2], "Source Network Address:\t(missing)");
+        assert_eq!(lines[3], "Source Network Address:\t(unknown)");
+        assert!(lines[4].ends_with("Account Name:\trestricted"), "{masked}");
+        assert!(!masked.contains("Administrator"));
+        assert_eq!(super::redact_text(&masked), masked);
+    }
+
     use super::{
         caseless_equal, caseless_key, decode_entity_value, find_ignore_case, fold_with_offsets,
         preserve_token_mask_tail, redact_field_value, redact_text, sid_occurrences,
     };
+
+    /// Expected bytes are frozen from the original public grammar. Checking
+    /// only the text would miss incorrectly protected labels or copied tokens.
+    #[test]
+    fn every_emission_stage_protects_only_its_replacement() {
+        for (input, expected, protected) in [
+            (
+                r###"[secret:bad]"###,
+                r###"[secret:b1c41cd9086a8e7a]"###,
+                r###"[secret:b1c41cd9086a8e7a]"###,
+            ),
+            (
+                r###"é alice@contoso.example τέλος"###,
+                r###"é [upn:71502daf0141f764] τέλος"###,
+                r###"[upn:71502daf0141f764]"###,
+            ),
+            (
+                r###"C:\Users\Alice\file"###,
+                r###"C:\Users\[user:123909cb9f15d167]\file"###,
+                r###"[user:123909cb9f15d167]"###,
+            ),
+            (
+                r###"TenantId=12345678-1234-1234-1234-123456789abc"###,
+                r###"TenantId=[tenant:0e1e983e8bf87390]"###,
+                r###"[tenant:0e1e983e8bf87390]"###,
+            ),
+            (
+                r###"CredentialData=Alice Smith"###,
+                r###"CredentialData=[sensitive:36878a8811449af0]"###,
+                r###"[sensitive:36878a8811449af0]"###,
+            ),
+            (
+                r###"DeviceId=Alice"###,
+                r###"DeviceId=[sensitive:123909cb9f15d167]"###,
+                r###"[sensitive:123909cb9f15d167]"###,
+            ),
+            (
+                r###"ComputerName=Alice"###,
+                r###"ComputerName=[host:123909cb9f15d167]"###,
+                r###"[host:123909cb9f15d167]"###,
+            ),
+            (
+                r###"[[RunAsUser=CONTOSO\John Doe]]"###,
+                r###"[[RunAsUser=[account:fef9409d3601d86b]"###,
+                r###"[account:fef9409d3601d86b]"###,
+            ),
+            (
+                r###"\\server\share"###,
+                r###"\\[host:7294d77db181ded2]\share"###,
+                r###"[host:7294d77db181ded2]"###,
+            ),
+            (
+                r###"RunAsUser=CONTOSO\John Doe"###,
+                r###"RunAsUser=[account:15e34cec04c912a1]"###,
+                r###"[account:15e34cec04c912a1]"###,
+            ),
+            (
+                r###"[[PASSWORD=Alice Smith]]"###,
+                r###"[[PASSWORD=[secret:26439aa3ce7da9de]"###,
+                r###"[secret:26439aa3ce7da9de]"###,
+            ),
+            (
+                r###"[PASSWORD=Alice Smith]"###,
+                r###"[PASSWORD=[secret:36878a8811449af0]]"###,
+                r###"[secret:36878a8811449af0]"###,
+            ),
+            (
+                r###"PASSWORD=Alice"###,
+                r###"PASSWORD=[secret:123909cb9f15d167]"###,
+                r###"[secret:123909cb9f15d167]"###,
+            ),
+            (
+                r###"-Command Alice  "###,
+                r###"-Command [command:123909cb9f15d167]"###,
+                r###"[command:123909cb9f15d167]"###,
+            ),
+            (
+                r###"S-1-5-21-123-456-789-500"###,
+                r###"[sid:292eafd3a77d55a6]"###,
+                r###"[sid:292eafd3a77d55a6]"###,
+            ),
+            (
+                r###"{\"UserName\":\"Alice\"}"###,
+                r###"{\"UserName\":\"[sensitive:123909cb9f15d167]\"}"###,
+                r###"[sensitive:123909cb9f15d167]"###,
+            ),
+            (
+                r###"{&quot;UserName&quot;:&quot;Alice&quot;}"###,
+                r###"{&quot;UserName&quot;:&quot;[sensitive:123909cb9f15d167]&quot;}"###,
+                r###"[sensitive:123909cb9f15d167]"###,
+            ),
+            (
+                r###"C:\Users\display alice@contoso.example\file"###,
+                r###"C:\Users\[user:1ede829e51746e9f]\file"###,
+                r###"[user:1ede829e51746e9f]"###,
+            ),
+        ] {
+            let output = super::redact_text_with_spans(input);
+            assert_eq!(output.text, expected, "{input}");
+            assert_eq!(
+                output.map_source_text(|_| String::new()),
+                protected,
+                "{input}"
+            );
+            // The same bytes supplied as input have no generated provenance.
+            let copied = super::redact_text_with_spans(expected);
+            assert_eq!(copied.text, expected);
+            assert_eq!(copied.map_source_text(|_| String::new()), "", "{expected}");
+        }
+    }
+
+    #[test]
+    fn encoded_values_preserve_occurrence_origin_across_decoding() {
+        const TOKEN: &str = "[upn:71502daf0141f764]";
+        for (input, expected) in [
+            (
+                r#"{\"UserName\":\"[upn:71502daf0141f764]\",\"Account\":\"alice@contoso.example\"}"#,
+                r#"{\"UserName\":\"[RAW:71502daf0141f764]\",\"Account\":\"[upn:71502daf0141f764]\"}"#,
+            ),
+            (
+                r#"{&quot;UserName&quot;:&quot;[&#117;pn:71502daf0141f764]&quot;,&quot;Account&quot;:&quot;alice@contoso.example&quot;}"#,
+                r#"{&quot;UserName&quot;:&quot;[RAW:71502daf0141f764]&quot;,&quot;Account&quot;:&quot;[upn:71502daf0141f764]&quot;}"#,
+            ),
+            // No closing delimiter; existing scanner termination is retained.
+            (
+                r#"{\"UserName\":\"[upn:71502daf0141f764] alice@contoso.example"#,
+                r#"{\"UserName\":\"[RAW:71502daf0141f764] [upn:71502daf0141f764]"#,
+            ),
+        ] {
+            let tracked = super::redact_text_with_spans(input);
+            assert_eq!(
+                tracked.map_source_text(|raw| raw.replace("upn", "RAW")),
+                expected
+            );
+            assert_eq!(
+                super::redact_text_with_spans(input).map_source_text(|_| String::new()),
+                TOKEN
+            );
+        }
+    }
+
+    #[test]
+    fn replace_all_miss_reuses_text_and_generated_spans() {
+        let input = super::RedactedText::masked("upn", "alice@contoso.example");
+        assert_eq!(input.generated.len(), 1);
+        let buffers = (input.text.as_ptr(), input.generated.as_ptr());
+        let output = input.replace_all(&super::upn_patterns().0, |_, _| {
+            panic!("unexpected UPN match")
+        });
+        assert_eq!((output.text.as_ptr(), output.generated.as_ptr()), buffers);
+        assert_eq!(output.text, "[upn:71502daf0141f764]");
+    }
+
+    #[test]
+    fn raw_token_chains_stay_source_when_only_the_tail_is_generated() {
+        let input =
+            "RunAsUser=[account:0123456789abcdef] [account:fedcba9876543210] private tail; end";
+        let tracked = super::redact_text_with_spans(input);
+        let expected = tracked
+            .text
+            .replace("[account:0123456789abcdef]", "[RAW:0123456789abcdef]")
+            .replace("[account:fedcba9876543210]", "[RAW:fedcba9876543210]");
+        assert_eq!(
+            tracked.map_source_text(|raw| raw.replace("account", "RAW")),
+            expected
+        );
+        let protected = super::redact_text_with_spans(input).map_source_text(|_| String::new());
+        assert!(protected.starts_with("[account:"));
+        assert_eq!(protected.matches('[').count(), 1);
+        assert!(!protected.contains("0123456789abcdef"));
+        assert!(!protected.contains("fedcba9876543210"));
+    }
+
+    #[test]
+    fn source_matches_cannot_cross_generated_boundaries() {
+        let input = "é alice@contoso.example τέλος";
+        let tracked = super::redact_text_with_spans(input);
+        let expected = "é [upn:71502daf0141f764] τέλος";
+        assert_eq!(
+            tracked.map_source_text(|raw| raw.replace("é [upn", "BAD").replace("764] τέ", "BAD")),
+            expected
+        );
+    }
+
+    #[test]
+    fn bracket_and_token_rich_fields_keep_ordered_utf8_spans() {
+        let input = "[[é [upn:71502daf0141f764] alice@contoso.example τέλος ".repeat(2048);
+        let tracked = super::redact_text_with_spans(&input);
+        let mut end = 0;
+        for span in &tracked.generated {
+            assert!(end <= span.start && span.start < span.end && span.end <= tracked.text.len());
+            assert!(
+                tracked.text.is_char_boundary(span.start)
+                    && tracked.text.is_char_boundary(span.end)
+            );
+            end = span.end;
+        }
+        assert_eq!(tracked.generated.len(), 2048);
+        let mut calls = 0;
+        let output = tracked.map_source_text(|raw| {
+            calls += 1;
+            raw.replace("upn", "RAW")
+        });
+        assert_eq!(calls, 2049);
+        assert_eq!(output.matches("[RAW:71502daf0141f764]").count(), 2048);
+        assert_eq!(output.matches("[upn:71502daf0141f764]").count(), 2048);
+    }
+
+    #[test]
+    fn only_oversize_input_protects_the_omission_marker() {
+        let cap = super::MAX_REDACTION_TEXT_BYTES;
+        let exact = "é".repeat(cap / 2);
+        let below = format!("{}x", "é".repeat((cap - 2) / 2));
+        for input in [below, exact.clone()] {
+            let tracked = super::redact_text_with_spans(&input);
+            assert_eq!(tracked.text, input);
+            assert_eq!(tracked.map_source_text(|_| String::new()), "");
+        }
+        assert_eq!(
+            super::redact_text_with_spans(&(exact + "x")).map_source_text(|_| String::new()),
+            "[redacted: oversized text omitted]"
+        );
+        assert_eq!(
+            super::redact_text_with_spans("[redacted: oversized text omitted]")
+                .map_source_text(|_| String::new()),
+            ""
+        );
+    }
 
     /// The key agrees with the comparison it stands in for.
     ///
@@ -1258,7 +2537,7 @@ mod tests {
     #[test]
     fn json_escape_preserves_literal_backslashes() {
         assert_eq!(
-            super::encode_json_escaped_value(r"C:\Users\John"),
+            super::encode_json_escaped_tracked(&super::RedactedText::source(r"C:\Users\John")).text,
             r#"C:\\Users\\John"#
         );
     }
@@ -1713,6 +2992,26 @@ mod tests {
         let redacted = redact_text(&input);
         assert!(redacted.contains("[redacted: oversized text omitted]"));
         assert!(!redacted.contains("secret-user@example.com"));
+    }
+
+    #[test]
+    fn rendered_field_expansion_obeys_the_redaction_limit() {
+        let field = "Account Name: fixture";
+        let prefix = "x".repeat(super::MAX_REDACTION_TEXT_BYTES - field.len() - 1);
+        let text = format!("{prefix}\n{field}");
+
+        let whole = redact_text(&text);
+        let parts = super::redact_text_parts(&prefix, &[field]);
+
+        assert_eq!(
+            [
+                whole.as_str() == super::REDACTION_OVERSIZE_MARKER,
+                parts.as_str() == super::REDACTION_OVERSIZE_MARKER,
+            ],
+            [true, true]
+        );
+        assert_eq!(redact_text(&whole), whole);
+        assert_eq!(redact_text(&parts), parts);
     }
 
     #[test]

@@ -142,6 +142,16 @@ describe("quick filter modes", () => {
 });
 
 describe("quick filter semantics", () => {
+  it("excludes an unparsed Windows timestamp from quick filters and keeps the log stamp searchable", () => {
+    const event = record({ originKind: "event", timestamp: "raw-timestamp-only", timestampEpoch: null });
+    const log = record({
+      id: 2, eventRecordId: 3, originKind: "log",
+      timestamp: "Jul 29 09:15:32", timestampEpoch: null,
+    });
+    expect(visible(quick({ query: log.timestamp }), [event, log])).toEqual([log]);
+    expect(visible(quick({ query: event.timestamp }), [event, log])).toEqual([]);
+  });
+
   it("honours case sensitivity", () => {
     expect(visible(quick({ query: "boot" }))).toHaveLength(1);
     expect(visible(quick({ query: "boot", caseSensitive: true }))).toHaveLength(0);
@@ -277,6 +287,9 @@ describe("time-window boundaries", () => {
     expect(isWithinTimeWindow(now - 60 * 60 * 1000, "1h", now)).toBe(true);
     expect(isWithinTimeWindow(now - 60 * 60 * 1000 - 1, "1h", now)).toBe(false);
     expect(isWithinTimeWindow(now - 1, "all", now)).toBe(true);
+    expect(isWithinTimeWindow(null, "all", now)).toBe(true);
+    expect(isWithinTimeWindow(null, "1h", now)).toBe(false);
+    expect(isWithinTimeWindow(0, "1h", now)).toBe(true);
   });
   it("applies the before-load window in the production visible predicate", () => {
     const now = Date.parse("2026-08-18T12:00:00.000Z");
@@ -645,6 +658,42 @@ describe("the fieldQuery quick-filter mode", () => {
     expect(fieldQuick("LEVEL:ERROR", caseOn)).toEqual(["aad", "mdm"]);
   });
 
+  it("matches installer independently of the host locale in search and quick filters", () => {
+    const installer = record({ provider: "MsiInstaller" });
+    const lower = String.prototype.toLocaleLowerCase;
+    const locale = vi.spyOn(String.prototype, "toLocaleLowerCase").mockImplementation(
+      function (this: string, locales?: Intl.LocalesArgument) {
+        return lower.call(this, locales ?? "tr");
+      },
+    );
+    try {
+      for (const query of ["provider:installer", "installer"]) {
+        expect.soft(selectVisibleRecords({
+          records: [installer],
+          selectedChannels: new Set([installer.channel]),
+          filterLevels: new Set(EVTX_LEVELS),
+          filterEventIds: "",
+          filterSearch: query,
+        }), query).toEqual([installer]);
+        expect.soft(matchesQuickFilter(installer, quick({ mode: "fieldQuery", query })), query).toBe(true);
+      }
+      const caseOn = (query: string) => quick({ mode: "fieldQuery", query, caseSensitive: true });
+      expect.soft(matchesQuickFilter(installer, caseOn("provider:installer"))).toBe(true);
+      expect.soft(matchesQuickFilter(installer, caseOn("installer"))).toBe(false);
+    } finally {
+      locale.mockRestore();
+    }
+  });
+
+  it.each([
+    ["ς", "σ"],
+    ["İ", "i"],
+    ["é", "e"],
+  ])("matches provider %s like the row's case-insensitive mark for %s", (provider, needle) => {
+    const filter = quick({ mode: "fieldQuery", query: `provider:${needle}` });
+    expect(matchesQuickFilter(record({ provider }), filter)).toBe(new RegExp(needle, "i").test(provider));
+  });
+
   it("still applies Case to the free text of a query that also has field terms", () => {
     const caseOn = { caseSensitive: true };
     expect(fieldQuick("provider:aad token", caseOn)).toEqual([]);
@@ -698,13 +747,14 @@ describe("the fieldQuery quick-filter mode", () => {
     ).toBe(false);
   });
 
-  it("compiles free text with the Case setting and every field value in lower case", () => {
+  it("compiles literal patterns with Case applied only to free text", () => {
     const compiled = compileFieldQuery("Token provider:AAD data.Error:CAA2", true);
     expect(compiled.ok && compiled.query.clauses).toMatchObject([
-      [{ kind: "text", needle: "Token" }],
-      [{ kind: "textField", field: "provider", needle: "aad" }],
-      [{ kind: "data", name: "error", needle: "caa2" }],
+      [{ kind: "text", pattern: /Token/ }],
+      [{ kind: "textField", field: "provider", pattern: /AAD/i }],
+      [{ kind: "data", name: "error", pattern: /CAA2/i }],
     ]);
+    expect(fieldQuick("provider:A.D")).toEqual([]);
   });
 });
 
