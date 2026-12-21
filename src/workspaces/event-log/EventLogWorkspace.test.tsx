@@ -1217,6 +1217,38 @@ describe("EventLogWorkspace fixtures", () => {
     expect(screen.queryByRole("alert", { name: "Invalid quick Event IDs" })).toBeNull();
   });
 
+  it("keeps Event Time and visible row order synchronized across midnight", () => {
+    seedFixtureEvents();
+    const earlier = fixtureRecord();
+    const timestamp = "2026-01-16T00:05:00.000Z";
+    const later = {
+      ...earlier, id: 1, eventRecordId: 43, timestamp,
+      timestampEpoch: Date.parse(timestamp), message: "After midnight",
+    };
+    useEvtxStore.setState({ records: [later, earlier] });
+    render(<><EvtxFilterBar nowEpoch={Date.now()} /><EvtxTimeline /></>);
+    const grid = screen.getByRole("grid");
+    const header = within(grid).getByRole("columnheader", { name: "Event Time" });
+    const button = screen.getByRole("button", { name: "Change sort direction to descending" });
+    const assertOrder = (direction: string, first: string, second: string) => {
+      expect(header).toHaveAttribute("aria-sort", direction);
+      const rows = recordGridRows(grid);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toHaveTextContent(first);
+      expect(rows[1]).toHaveTextContent(second);
+    };
+    assertOrder("ascending", earlier.message, later.message);
+    expect(button).toBeInstanceOf(HTMLButtonElement);
+    button.focus();
+    expect(button).toHaveFocus();
+    fireEvent.click(button, { detail: 0 });
+    expect(button).toHaveAccessibleName("Change sort direction to ascending");
+    assertOrder("descending", later.message, earlier.message);
+    expect(button).toHaveFocus();
+    fireEvent.click(button, { detail: 0 });
+    assertOrder("ascending", earlier.message, later.message);
+  });
+
   it("names the sort-direction action that the button will perform", () => {
     seedFixtureEvents();
     render(<EvtxFilterBar nowEpoch={Date.now()} />);
