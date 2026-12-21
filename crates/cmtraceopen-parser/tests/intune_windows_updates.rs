@@ -1351,6 +1351,33 @@ fn update_identity_bridges_only_unambiguous_partial_readings() {
             .filter(|o| o.supplemental.is_some())
             .count();
     assert_eq!(retained, 2, "retain the CBS and DISM readings separately");
+
+    // The second GUID still names this KB even though its revision is unresolved.
+    bundle.service_reports[0].key.update_id = None;
+    bundle.events[0] = reading(1, "first", Some(first), Some(kb));
+    bundle.events[2] = reading(3, "second-r1", Some(second), None);
+    let mut later = reading(4, "second-r2", Some(second), None);
+    later
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_REVISION)
+        .unwrap()
+        .value = "2".into();
+    bundle.events.push(later);
+    for (count, expected) in [(4, (0, 0)), (1, (1, 2))] {
+        bundle.events.truncate(count);
+        let chain = analyze_update_bundle(&bundle).update_chain;
+        let tx = chain
+            .transactions
+            .iter()
+            .find(|tx| tx.key.update_id.as_deref() == Some(first))
+            .expect("the first client remains visible");
+        assert_eq!(
+            (tx.service_evidence.len(), tx.corroborating_evidence.len()),
+            expected,
+            "KB-only joins with {count} client readings"
+        );
+    }
 }
 
 #[test]
