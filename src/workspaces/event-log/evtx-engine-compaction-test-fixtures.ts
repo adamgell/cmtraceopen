@@ -33,7 +33,27 @@ export function engineCompactReference(value: string, limit: number, twoLanes: b
   return `${new TextDecoder().decode(bytes.slice(0, end))}${suffix}`;
 }
 
-/** What the engine does to an identity text over 256 bytes (timeline-origin fields). */
+/** Message text and origin identities have distinct formats. */
 export const timelineReference = (value: string) => engineCompactReference(value, TIMELINE_LIMIT, true);
+
+export function identityReference(value: string, fold: boolean): string {
+  const encode = (text: string) => new TextEncoder().encode(text);
+  if (encode(value).length <= TIMELINE_LIMIT) return value;
+  const text = fold ? value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "").replace(/\.+$/, "") : value;
+  if (encode(text).length <= TIMELINE_LIMIT) return text;
+  const hashed = fold ? text.replace(/[A-Z]/g, (c) => c.toLowerCase()) : text;
+  const suffix = `…[truncated:${referenceDigest(encode(hashed), true)}]`;
+  let prefix = "";
+  for (const character of text) {
+    if (encode(prefix + character + suffix).length > TIMELINE_LIMIT) break;
+    prefix += character;
+  }
+  return prefix + suffix;
+}
+
+export function sourceReference(value: string): string {
+  const path = value.replace(/^\p{White_Space}+/u, "");
+  return identityReference(value, /^[a-z]:/i.test(path) || (!path.startsWith("/") && path.includes("\\")));
+}
 /** What the engine does to a diagnosis evidence text over 4096 bytes. */
 export const displayReference = (value: string) => engineCompactReference(value, DISPLAY_LIMIT, false);

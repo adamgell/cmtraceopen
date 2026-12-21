@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   buildAnalysis: vi.fn(),
   closeAnalysis: vi.fn(),
   queryTimeline: vi.fn(),
+  queryOrigins: vi.fn(),
   queryEdges: vi.fn(),
   queryWindow: vi.fn(),
   hook: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock("../../lib/commands", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/commands")>()),
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
+  queryEventLogAnalysisTimelineOrigins: mocks.queryOrigins,
   queryEventLogAnalysisEdges: mocks.queryEdges,
   queryEventLogAnalysisTimelineWindow: mocks.queryWindow,
 }));
@@ -107,7 +109,7 @@ function analysisResult(sessionId: string, eventItems = 2, pageable = false) {
       sessionId,
       revision: status.revision,
       offset: 0,
-      // A page that says more follows makes the member scan go on to read it.
+      // An incomplete first page requires a lookup for the chain endpoints.
       nextOffset: pageable ? 1_000 : null,
       serializedBytes: 1_024,
       totalItems: status.totalItems,
@@ -120,6 +122,7 @@ function analysisResult(sessionId: string, eventItems = 2, pageable = false) {
       unplacedPreview: [],
       edgesPreview: EDGES,
       coverageGapsPreview: [],
+      coverageGapSources: { sources: [], totalSources: 0 },
     },
     diagnosis: {},
   };
@@ -158,6 +161,7 @@ const lastRailScope = (): RailScope => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.queryOrigins.mockReset();
   localStorage.clear();
   mocks.closeAnalysis.mockResolvedValue(undefined);
   let built = 0;
@@ -401,7 +405,7 @@ describe("the Correlation view in the workspace", () => {
     expect(withScope[withScope.length - 1]!.scope).toEqual({ visibleCount: 2, loadedCount: 3, textLogCount: 3 });
     // Every later session says more pages follow, and the page never arrives: its scan cannot
     // finish, so the first session's full model stays on show, marked updating.
-    mocks.queryTimeline.mockReturnValue(new Promise(() => undefined));
+    mocks.queryOrigins.mockReturnValue(new Promise(() => undefined));
     let built = 1;
     mocks.buildAnalysis.mockImplementation(async () => analysisResult(`late-${(built += 1)}`, 2, true));
     const levels = [["Warning"], ["Information", "Warning"], ["Information"], ["Warning"], ["Information", "Warning"]] as const;

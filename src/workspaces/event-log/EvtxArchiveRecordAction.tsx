@@ -9,7 +9,8 @@ type LogOrigin = Extract<TimelineOrigin, { kind: "log" }>;
 
 export interface ArchiveRecordNavigation {
   records: readonly EvtxRecord[];
-  show: (origin: LogOrigin, citedRecord?: EvtxRecord) => void;
+  untimedOnly?: boolean;
+  show: (origin: LogOrigin, citedRecord?: EvtxRecord, untimedOnly?: boolean) => void;
 }
 
 interface EvtxArchiveRecordActionProps {
@@ -22,16 +23,15 @@ interface EvtxArchiveRecordActionProps {
 }
 
 export function EvtxArchiveRecordAction({ origin, label, updating, fontSize, navigation, citedRecord }: EvtxArchiveRecordActionProps) {
-  const { records, show } = navigation;
+  const { records, show, untimedOnly } = navigation;
   const match = useMemo(() => {
-    if (origin === null || (citedRecord !== undefined && !records.includes(citedRecord))) return null;
-    return resolveMarkerClick(origin, records);
-  }, [origin, records, citedRecord]);
+    return origin === null ? null : resolveMarkerClick(origin, records, citedRecord, untimedOnly);
+  }, [origin, records, citedRecord, untimedOnly]);
   const reason = updating
     ? WAIT_FOR_UPDATE_REASON
     : match?.kind === "select"
       ? null
-      : selectabilityPhrase(match?.selectability === "ambiguous" ? "ambiguous" : "notLoaded");
+      : selectabilityPhrase(match?.selectability === "ambiguous" ? "ambiguous" : "notLoaded", "log");
 
   return (
     <Button
@@ -42,7 +42,7 @@ export function EvtxArchiveRecordAction({ origin, label, updating, fontSize, nav
       aria-description={reason ?? undefined}
       title={reason ?? undefined}
       disabledFocusable={reason !== null}
-      onClick={reason === null && origin !== null ? () => show(origin, citedRecord) : undefined}
+      onClick={reason === null && origin !== null ? () => show(origin, citedRecord, untimedOnly) : undefined}
     >
       Show in table
     </Button>

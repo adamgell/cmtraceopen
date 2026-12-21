@@ -179,7 +179,7 @@ pub(crate) fn parse_archive_batches<F>(
     providers: &RwLock<ProviderStore>,
     max_records: usize,
     mut emit: F,
-) -> Result<ArchiveParseResult, EvtxCoverageGap>
+) -> Result<ArchiveParseResult, Box<EvtxCoverageGap>>
 where
     F: FnMut(ArchiveMember) -> bool,
 {
@@ -200,7 +200,7 @@ where
     })?;
     if let Some(info) = directory_info {
         if info.member_count > MAX_ARCHIVE_MEMBERS as u64 {
-            return Err(EvtxCoverageGap::new(
+            return Err(Box::new(EvtxCoverageGap::new(
                 source.clone(),
                 EvtxCoverageGapKind::Limit,
                 format!(
@@ -208,7 +208,7 @@ where
                      archive was not opened",
                     info.member_count
                 ),
-            ));
+            )));
         }
         let file_len = file
             .metadata()
@@ -224,14 +224,14 @@ where
         if info.directory_size > MAX_ARCHIVE_CENTRAL_DIRECTORY_BYTES
             || directory_end.is_none_or(|end| end > file_len)
         {
-            return Err(EvtxCoverageGap::new(
+            return Err(Box::new(EvtxCoverageGap::new(
                 source.clone(),
                 EvtxCoverageGapKind::Limit,
                 format!(
                     "archive central directory exceeds {MAX_ARCHIVE_CENTRAL_DIRECTORY_BYTES} byte \
                      limit or lies outside the archive"
                 ),
-            ));
+            )));
         }
     }
     file.seek(SeekFrom::Start(0)).map_err(|error| {
@@ -293,11 +293,17 @@ where
         } else {
             &raw_name
         };
-        let Some(member_name) = validate_member_name(relative_name) else {
+        let member_name = validate_member_name(relative_name);
+        let member_kind = if is_directory {
+            EvtxArchiveMemberKind::Directory
+        } else {
+            archive_member_kind(member_name.as_deref().unwrap_or(&raw_name))
+        };
+        let Some(member_name) = member_name else {
             push_metadata(
                 &mut result,
                 member_label.clone(),
-                archive_member_kind(&raw_name),
+                member_kind,
                 None,
                 EvtxArchiveMemberOutcome::Unsupported,
             );
@@ -310,15 +316,16 @@ where
             continue;
         };
         let normalized_label = format!("{source}::{member_name}");
-        let member_kind = if is_directory {
-            EvtxArchiveMemberKind::Directory
-        } else {
-            archive_member_kind(&member_name)
-        };
 
-        if crate::zip_entry::stored_unix_mode(&entry)
-            .is_some_and(|mode| (mode & 0o170000) == 0o120000)
-        {
+        let stored_type = crate::zip_entry::stored_unix_mode(&entry).map(|mode| mode & 0o170000);
+        let unsupported = match stored_type {
+            None | Some(0) => None,
+            Some(0o040000) if is_directory => None,
+            Some(0o100000) if !is_directory => None,
+            Some(0o120000) => Some("symbolic-link archive members are not followed"),
+            _ => Some("special or inconsistent archive member type"),
+        };
+        if let Some(reason) = unsupported {
             push_metadata(
                 &mut result,
                 normalized_label.clone(),
@@ -330,7 +337,7 @@ where
                 &mut result,
                 &normalized_label,
                 EvtxCoverageGapKind::Unsupported,
-                "symbolic-link archive members are not followed",
+                reason,
             );
             continue;
         }
@@ -714,7 +721,7 @@ where
                 );
                 gap.reason = format!("{} (sha256:{digest})", gap.reason);
                 result.parse_errors = result.parse_errors.saturating_add(1);
-                push_existing_gap(&mut result, gap);
+                push_existing_gap(&mut result, *gap);
             }
         }
     }
@@ -847,7 +854,7 @@ fn text_entry_to_record(entry: LogEntry, source_label: &str) -> EvtxRecord {
         event_record_id,
         event_record_id_text: Some(event_record_id.to_string()),
         timestamp: entry.timestamp_display.unwrap_or_default(),
-        timestamp_epoch: entry.timestamp.unwrap_or_default(),
+        timestamp_epoch: entry.timestamp,
         provider,
         channel,
         event_id: 0,
@@ -953,6 +960,7 @@ fn push_metadata(
         kind,
         sha256,
         outcome,
+        omitted_count: None,
     });
 }
 
@@ -1177,7 +1185,7 @@ mod tests {
         maps: &RwLock<MapRegistry>,
         providers: &RwLock<super::super::provider_db::ProviderStore>,
         max_records: usize,
-    ) -> Result<(ArchiveParseResult, Vec<ArchiveMember>), EvtxCoverageGap> {
+    ) -> Result<(ArchiveParseResult, Vec<ArchiveMember>), Box<EvtxCoverageGap>> {
         let mut members = Vec::new();
         let parsed = parse_archive_batches(path, maps, providers, max_records, |member| {
             members.push(member);
@@ -1668,6 +1676,7 @@ mod tests {
             kind: EvtxArchiveMemberKind::Text,
             sha256: Some("abc123".into()),
             outcome: EvtxArchiveMemberOutcome::Unsupported,
+            omitted_count: None,
         };
 
         assert_eq!(metadata.path, "logs/app.log");

@@ -1,10 +1,6 @@
 /**
  * Event Logs screenshot captures (`npm run screenshots -- -g event-logs`).
  *
- * Kept apart from capture.spec.ts so the two files can change independently. The `outPath` and
- * `dismissSplash` helpers below are copies of the ones there; consolidate them once both files
- * settle.
- *
  * Data path
  * ---------
  * The workspace is driven the way the source picker opens several files: `openEventLogSources`
@@ -36,42 +32,29 @@
  *
  * These captures are the baseline of the CURRENT Event Logs UI.
  */
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { test, expect } from "../fixtures";
-import { assertNoHostPaths } from "../fixtures/host-path-guard";
+import { timelineOriginId, type TimelineItem } from "../../src/workspaces/event-log/unified-timeline";
+import { captureScreenshot, dismissSplash, expect, test } from "./helpers";
 import {
+  EVENT_LOG_FIXTURE_NOW_EPOCH_MS,
   buildParseResult,
   buildSourceManifest,
   buildSourceSelections,
   BRUSHED_TIME_RANGE,
   buildBrushTextLogs,
-  engineCaptureInputs,
   engineInputSha256,
-  loadEngineReplies,
-  SCOPED_FINDING_RECORD_ID,
+  loadEngineReplays,
   timelineWindowRecord,
-  type EngineCaptureName,
+  type EngineReplies,
 } from "../fixtures/event-log-data";
 
 declare global {
   interface Window {
     /** Every replay-guard message the page raised, in order (see the init script below). */
     __evtxReplayGuardErrors?: string[];
-    __evtxCompletedCaptures?: EngineCaptureName[];
+    __evtxCompletedCaptures?: string[];
     /** Every window query the page made, in order, matched or not (see the override below). */
     __evtxWindowQueries?: { startMs: number; endMs: number; limit: number }[];
   }
-}
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const OUT_DIR = path.resolve(HERE, "..", "..", "screenshots");
-const outPath = (name: string) => path.join(OUT_DIR, name);
-
-async function dismissSplash(
-  page: import("@playwright/test").Page,
-): Promise<void> {
-  await page.waitForSelector("#splash", { state: "detached", timeout: 15_000 });
 }
 
 // Timestamps render in local time; pin the zone and locale so the PNGs do not depend on the host.
@@ -110,7 +93,7 @@ async function selectDeviceManagement404(
  * window was read whole, fits the list, has no repeated entry, and the record is in it once) is
  * checked and named, so a recapture that breaks it fails with the reason and not with a mismatch.
  */
-function selectedContextExpectations(replies: ReturnType<typeof loadEngineReplies>) {
+function selectedContextExpectations(replies: EngineReplies) {
   const captured = replies.timelineWindows.find((entry) => entry.name === "selectedContext");
   if (captured === undefined) throw new Error('[event-logs fixture] no captured window named "selectedContext"');
   const { window: read } = captured;
@@ -154,11 +137,16 @@ function selectedContextExpectations(replies: ReturnType<typeof loadEngineReplie
     throw new Error("[event-logs fixture] the first timeline page does not preview every edge: extend this derivation");
   }
   const linked = new Set<string>();
+  const group = (kind: string) => kind === "relatedActivityId" ? "activityId" : kind;
   for (const edge of firstPage.edgesPreview) {
     if (edge.toId === null || edge.coverage.state !== "covered") continue;
     if (edge.strength !== "exact" && edge.strength !== "candidate") continue;
-    if (edge.fromId === selected) linked.add(edge.toId);
-    if (edge.toId === selected) linked.add(edge.fromId);
+    const partner = edge.fromId === selected ? edge.toId : edge.toId === selected ? edge.fromId : null;
+    if (partner === null || partner === selected || !ids.includes(partner)) continue;
+    if (edge.evidence.some(({ originId, field, value }) =>
+      (originId === selected || originId === partner) &&
+      value === edge.key.value && group(field) === group(edge.key.kind)
+    )) linked.add(partner);
   }
 
   const entries = (count: number) => `${count.toLocaleString("en-US")} ${count === 1 ? "entry" : "entries"}`;
@@ -173,11 +161,11 @@ function selectedContextExpectations(replies: ReturnType<typeof loadEngineReplie
   };
 }
 
-function requestOf({ startMs, endMs, limit }: ReturnType<typeof loadEngineReplies>["timelineWindows"][number]) {
+function requestOf({ startMs, endMs, limit }: EngineReplies["timelineWindows"][number]) {
   return { startMs, endMs, limit };
 }
 
-function contextWindowQueries(replies: ReturnType<typeof loadEngineReplies>, name: string) {
+function contextWindowQueries(replies: EngineReplies, name: string) {
   return [5_000, 30_000, 120_000, 300_000].map((width) => {
     const key = width === 300_000 ? name : `${name}-${width}`;
     const captured = replies.timelineWindows.find((entry) => entry.name === key);
@@ -187,7 +175,7 @@ function contextWindowQueries(replies: ReturnType<typeof loadEngineReplies>, nam
 }
 
 /** The origin id of the record a named window is centered on, read from the window's own entries. */
-function centerOriginIdOf(captured: ReturnType<typeof loadEngineReplies>["timelineWindows"][number]): string {
+function centerOriginIdOf(captured: EngineReplies["timelineWindows"][number]): string {
   const center = captured.centerMs;
   const atCenter = captured.window.items.filter((item) => item.timestampMs === center);
   if (atCenter.length !== 1 || atCenter[0]!.origin.kind !== "event") {
@@ -202,31 +190,31 @@ const RELATIONSHIP_WORDS =
 
 test.describe("event-logs screenshots", () => {
   let timelineGridName: string;
+  let fullReplies: EngineReplies;
 
   test.beforeEach(async ({ page }) => {
     const parseResult = buildParseResult();
-    const captures = Object.entries(engineCaptureInputs(parseResult)).map(([key, input]) => {
-      const name = key as EngineCaptureName;
-      const replies = loadEngineReplies(name);
-      const hash = engineInputSha256(input);
-      if (hash !== replies.provenance.inputSha256) {
-        throw new Error(
-          `[event-logs fixture] ${name} input changed since capture. ` +
-            "Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
-        );
-      }
-      return { name, hash, input, replies };
-    });
+    const replays = loadEngineReplays(parseResult);
+    fullReplies = replays[engineInputSha256(parseResult, "full")].replies;
+    const captures = Object.entries(replays).map(([hash, { name, input, replies }]) => ({ hash, name, input, replies }));
     timelineGridName = `Event log timeline - ${parseResult.records.length} records`;
-
-    // Same guard as e2e/fixtures/index.ts: nothing here may talk to a running backend.
-    await page.route("http://127.0.0.1:1422/**", (route) =>
-      route.abort("connectionrefused"),
-    );
+    const originEntries: Record<string, [string, TimelineItem[]][]> = {};
+    for (const [hash, { replies }] of Object.entries(replays)) {
+      const origins = new Map<string, TimelineItem[]>();
+      for (const { page: timelinePage } of replies.timelinePages) {
+        for (const item of timelinePage.items) {
+          const id = timelineOriginId(item.origin);
+          const rows = origins.get(id);
+          if (rows === undefined) origins.set(id, [item]);
+          else rows.push(item);
+        }
+      }
+      originEntries[hash] = [...origins];
+    }
 
     await page.addInitScript(
-      ({ parseResult, captures, selections, manifest }) => {
-        const overrides = window.__e2e_ipc_overrides__;
+      ({ parseResult, captures, selections, manifest, originEntries }) => {
+        const overrides = (window.__e2e_ipc_overrides__ ??= {});
         // A guard failure reaches the app as a rejected invoke, which the app shows as an alert or
         // only as a notice, depending on the caller, and which no test step need be looking at. So
         // every guard error is also kept here, in the order it was raised, and the afterEach below
@@ -245,6 +233,12 @@ test.describe("event-logs screenshots", () => {
               "Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
           );
         const capturesByHash = new Map(captures.map((capture) => [capture.hash, capture]));
+        const common = captures[0]?.replies;
+        if (!common || captures.some(({ replies }) =>
+          replies.sessionId !== common.sessionId || !same(replies.create, common.create)
+        )) {
+          throw stale("evtx_create_analysis_session", "captures disagree on session creation");
+        }
         const sessions = new Map<string, {
           hash: string | null;
           chunk: number;
@@ -252,7 +246,7 @@ test.describe("event-logs screenshots", () => {
           entries: number;
           finalized: boolean;
         }>();
-        const completedCaptures: EngineCaptureName[] = [];
+        const completedCaptures: string[] = [];
         window.__evtxCompletedCaptures = completedCaptures;
         let sessionNumber = 0;
 
@@ -355,6 +349,40 @@ test.describe("event-logs screenshots", () => {
           }
           return forSession(captured.page, args.sessionId);
         };
+        // Origin lookup belongs to the capture selected by the finalized append sequence.
+        overrides["evtx_query_analysis_timeline_origins"] = (args: {
+          sessionId: string;
+          revision: number;
+          originIds: string[];
+          offset: number;
+          occurrenceOffset: number;
+        }) => {
+          const command = "evtx_query_analysis_timeline_origins";
+          const { replies } = requireFinalized(command, args.sessionId);
+          if (args.revision !== replies.finalize.revision || args.offset !== 0 ||
+              args.occurrenceOffset !== 0 || args.originIds.length > 1_000) {
+            throw stale(command, "unexpected revision or lookup cursor");
+          }
+          const entries = originEntries[replies.provenance.inputSha256];
+          if (!entries) throw stale(command, "missing origin index for finalized capture");
+          const placedOrigins = new Map(entries);
+          const ids = [...new Set(args.originIds)];
+          const items = ids.flatMap((id) => placedOrigins.get(id) ?? []);
+          const notFoundIds = ids.filter((id) => !placedOrigins.has(id));
+          const response = {
+            sessionId: args.sessionId, revision: args.revision, offset: 0,
+            occurrenceOffset: 0, nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+            items, notFoundIds, serializedBytes: 0,
+          };
+          const size = () => new TextEncoder().encode(JSON.stringify(response)).length;
+          response.serializedBytes = size();
+          response.serializedBytes = size();
+          if (items.length + notFoundIds.length > 1_000 ||
+              response.serializedBytes > 8 * 1024 * 1024) {
+            throw stale(command, "fixture requires a bounded continuation");
+          }
+          return response;
+        };
         // The correlation dock's time window. Only the windows the engine capture holds exist
         // (`timelineWindows` of event-log-engine-input.json): a request is matched on its start, end
         // and limit EXACTLY, and any other center or width fails through the guard record, as the
@@ -422,6 +450,7 @@ test.describe("event-logs screenshots", () => {
           return replies.diagnosis;
         };
         overrides["evtx_close_analysis_session"] = ({ sessionId }: { sessionId: string }) => {
+          requireSession("evtx_close_analysis_session", sessionId);
           sessions.delete(sessionId);
           return null;
         };
@@ -433,21 +462,20 @@ test.describe("event-logs screenshots", () => {
         captures,
         selections: buildSourceSelections(),
         manifest: buildSourceManifest(),
+        originEntries,
       },
     );
 
-    // The workspace reads the page clock once per load (`nowEpoch`, for the relative time windows,
-    // the timeline strip and what an export selects), and the fixture is dated 6 and 7 Oct 2026.
-    // `nowEpoch` only resolves the relative time windows, and opening files sets the window to
-    // "all" (`parseManifest`), so no capture here is known to change with the day it is taken; the
-    // pin keeps it that way. This is the instant the histogram captures (#835) pin, with the
-    // timers left running (the splash still goes). It must be set before the page loads and applies
-    // to every test here.
+    // The status bar's "Updated {time}" reads the page clock, which would put the capture time
+    // into the PNG. Pin it to the fixture's own instant; timers keep running. The zone is
+    // pinned above, so the printed time and zone label are the same on every host.
     //
-    // Do not add a LIVE-stream capture to this block. A live query settles through a deadline
-    // compared with Date.now(); under a fixed clock the time left never shrinks and the load
-    // never leaves isLoading. These captures load files, which do not stream.
-    await page.clock.setFixedTime(new Date("2026-10-16T12:00:00.000Z"));
+    // Do not add a LIVE-stream capture to this block. A live query settles through the stream
+    // grace in evtx-store.ts (settlePendingStream and acknowledgeStreamedRecords), which compares
+    // a deadline with Date.now(). Under a fixed clock the time remaining never shrinks, the timer
+    // re-arms itself, and the load never leaves isLoading: the capture times out at 15 s with
+    // nothing pointing at this pin. These captures load files, which do not stream.
+    await page.clock.setFixedTime(EVENT_LOG_FIXTURE_NOW_EPOCH_MS);
 
     await page.goto("/");
     await dismissSplash(page);
@@ -462,8 +490,9 @@ test.describe("event-logs screenshots", () => {
     }, buildSourceSelections());
 
     // A guard failure above surfaces in the UI as the diagnosis-error alert. Report its text
-    // instead of letting the waits below time out blind.
-    const alert = page.getByRole("alert");
+    // instead of letting the waits below time out blind. The channel pane keeps an empty alert
+    // region mounted for the Add log source report, so only an alert with text is an error.
+    const alert = page.getByRole("alert").filter({ hasText: /\S/ });
     await expect(
       page.getByLabel("Operational diagnosis").or(alert).first(),
     ).toBeVisible({ timeout: 15_000 });
@@ -483,7 +512,10 @@ test.describe("event-logs screenshots", () => {
     await expect(page.getByLabel("Operational diagnosis")).toBeVisible({
       timeout: 15_000,
     });
-    await expect(page.getByText("Loading timeline row")).toHaveCount(0);
+    await expect(page.getByTitle("Windows event", { exact: true }).first()).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByText("Loading timeline row…", { exact: true })).toHaveCount(0);
 
     // Newest first, through the sort control in the More filters popover, so the table opens on
     // the Warning rows instead of the early-morning run of Information rows. The first Error is
@@ -520,12 +552,28 @@ test.describe("event-logs screenshots", () => {
     expect(trips, `a replay guard tripped:\n${trips.join("\n")}`).toEqual([]);
   });
 
+  for (const [width, height] of [[1280, 720], [1366, 768]] as const) {
+    test(`record grid remains usable at ${width}×${height} with the source pill`, async ({ page }) => {
+      await page.setViewportSize({ width, height });
+      await expect(page.getByText("Files · 4 sources", { exact: true })).toBeVisible();
+      const grid = page.getByRole("grid", { name: timelineGridName });
+      const rows = grid.getByRole("row").filter({ has: page.getByRole("gridcell") });
+      const thirdRow = rows.nth(2);
+      await expect(thirdRow).toBeInViewport({ ratio: 1 });
+      await rows.first().click();
+      const details = page.getByRole("region", { name: "Event log details" });
+      await expect(details).toBeInViewport({ ratio: 1 });
+      await expect(details.getByText("Event 1098", { exact: true })).toBeVisible();
+      await expect(thirdRow).toBeInViewport({ ratio: 1 });
+    });
+  }
+
   test("event-logs table", async ({ page }) => {
     await expect(page.getByRole("region", { name: "Event log details" })).toHaveCount(0);
     // The histogram (spec 5.1 and 8.5): between the chip row and the body, a 56 px bar area, an 84 px
     // legend column and a 16 px axis, to within the spec's 2 px (section 2.2). The fixture spans 24
-    // hours, so it is 72 buckets of 20 minutes. Nothing here is brushed: a brush would hand the analysis
-    // pump a subset the captured engine replies cannot answer (see the stale-capture guard above).
+    // hours, so it is 72 buckets of 20 minutes. This baseline uses the full capture. The brushed
+    // and finding screenshots below require separate captures of their exact visible events.
     const histogram = page.locator('[data-evtx-region="histogram"]');
     await expect(histogram).toBeVisible();
     // The store's default zone mode is local and this file pins the browser's zone to UTC, so the zone
@@ -544,10 +592,9 @@ test.describe("event-logs screenshots", () => {
     const histogramBox = await histogram.boundingBox();
     const mainBox = await page.locator('[data-evtx-region="main"]').boundingBox();
     expect((histogramBox?.y ?? 0) + (histogramBox?.height ?? 0)).toBeLessThanOrEqual((mainBox?.y ?? 0) + 1);
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-table.png"),
-      animations: "disabled",
+    const grid = page.getByRole("grid", { name: timelineGridName });
+    await captureScreenshot(page, "event-logs-table.png", {
+      ready: grid.getByRole("row").filter({ has: page.getByRole("gridcell") }).first(),
     });
 
     // The unified timeline strip is a fixed-height column: a header, the correlation details, and
@@ -584,6 +631,108 @@ test.describe("event-logs screenshots", () => {
     await expect(region).toBeHidden();
   });
 
+  test("event-logs histogram resizes both applied edges", async ({ page }) => {
+    const plot = page.getByRole("slider", { name: "Time range" });
+    const bounds = async () => {
+      const box = await plot.boundingBox();
+      if (box === null) throw new Error("The histogram plot is not visible");
+      return box;
+    };
+    const wash = plot.locator('[data-evtx-layer="wash"]');
+    const location = (side: "start" | "end") =>
+      plot.locator(`[data-evtx-edge="${side}"]`).evaluate((el) => parseFloat((el as HTMLElement).style.left));
+
+    const initial = await bounds();
+    const count = await plot.locator("[data-evtx-bucket]").count();
+    const width = initial.width / count;
+    const y = initial.y + initial.height / 2;
+    await page.mouse.click(initial.x + width * 16.5, y);
+    await expect(wash).toHaveAttribute("data-evtx-draft", "false");
+    await expectScope(page, 23);
+
+    for (const side of ["start", "end"] as const) {
+      const opposite = side === "start" ? "end" : "start";
+      const before = await location(side);
+      const fixed = await location(opposite);
+      // Applying the range can add a chip row, so read the plot's current bounds before each drag.
+      const box = await bounds();
+      const x = box.x + box.width * before / 100;
+      const centerY = box.y + box.height / 2;
+      const direction = side === "start" ? -1 : 1;
+      await page.mouse.move(x, centerY);
+      await expect.poll(() => plot.evaluate((el) => getComputedStyle(el).cursor)).toBe("ew-resize");
+      await page.mouse.down();
+      await page.mouse.move(x + direction * box.width / count, centerY);
+      await expect(wash).toHaveAttribute("data-evtx-draft", "true");
+      await page.mouse.up();
+      await expect(wash).toHaveAttribute("data-evtx-draft", "false");
+      expect(await location(opposite)).toBeCloseTo(fixed);
+      expect((await location(side) - before) * direction).toBeGreaterThan(0);
+      await expectScope(page, side === "start" ? 44 : 62);
+    }
+  });
+
+  async function expectScope(page: import("@playwright/test").Page, count: number) {
+    const grid = page.getByRole("grid", { name: new RegExp(`^Event log timeline - ${count} records?$`) });
+    await expect(grid).toBeVisible();
+    const diagnosis = page.getByLabel("Operational diagnosis", { exact: true });
+    const alerts = page.getByRole("alert").filter({ hasText: /\S/ });
+    const scope = `Scoped to ${count} visible ${count === 1 ? "event" : "events"}`;
+    await expect(diagnosis.filter({ hasText: scope }).or(alerts).first()).toBeVisible({ timeout: 15_000 });
+    await expect(alerts).toHaveCount(0);
+    await expect(diagnosis).toContainText(scope);
+    await expect(diagnosis).not.toHaveAttribute("aria-busy", "true");
+    return diagnosis;
+  }
+
+  async function captureScope(page: import("@playwright/test").Page, count: number, name: string) {
+    const diagnosis = await expectScope(page, count);
+    const counts = diagnosis.getByTestId("overview-counts");
+    await expect(counts).toBeVisible();
+    await expect(counts).toHaveText(
+      count === 23
+        ? "1 actionable finding, 2 source coverage gaps"
+        : "1 actionable finding, 1 source coverage gap",
+    );
+    const finding = diagnosis.getByRole("article");
+    await expect(finding).toHaveCount(1);
+    await expect(finding).toHaveAccessibleName("MDM enrollment status reports failure");
+    await expect(finding.getByText(
+      "404 · Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin · record 89131",
+      { exact: true },
+    )).toBeVisible();
+    await expect(page.getByText("Loading timeline row…", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("alert").filter({ hasText: /\S/ })).toHaveCount(0);
+    await captureScreenshot(page, name, { ready: counts });
+  }
+
+  test("event-logs brushed histogram bucket", async ({ page }) => {
+    const plot = page.getByRole("slider", { name: "Time range" });
+    await expect(plot.locator("[data-evtx-bucket]")).toHaveCount(72);
+    await plot.press("Home");
+    for (let i = 0; i < 16; i++) await plot.press("ArrowRight");
+    await expect(plot).toHaveAttribute("aria-valuenow", "16");
+    await expect(plot).toHaveAttribute("aria-valuetext", /15:40.16:00/);
+    await plot.press("Enter");
+    await expect(plot.locator('[data-evtx-layer="wash"]')).toHaveAttribute("data-evtx-draft", "false");
+    await expect(page.locator('[data-evtx-chip="timeRange"]')).toContainText(/Time: brushed .*15:40.16:00/);
+    await captureScope(page, 23, "event-logs-brushed.png");
+  });
+
+  test("event-logs scoped to the first MDM finding", async ({ page }) => {
+    const finding = page.getByLabel("Operational diagnosis", { exact: true }).getByRole("article").first();
+    await expect(finding).toContainText("record 89131");
+    const title = await finding.getAttribute("aria-label");
+    expect(title).toBeTruthy();
+    await finding.getByRole("button", { name: "Filter to 1 event", exact: true }).click();
+    await expect(page.locator('[data-evtx-chip="recordScope"]')).toContainText(`Finding: ${title}`);
+    const row = page.getByRole("grid", { name: /^Event log timeline - 1 records?$/ }).getByRole("row").filter({ hasText: "MDM Configurati" });
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText("15:43:23");
+    await expect.poll(() => page.evaluate(() => window.__evtxCompletedCaptures?.at(-1))).toBe("finding");
+    await captureScope(page, 1, "event-logs-finding-scope.png");
+  });
+
   test("event-logs selected record", async ({ page }) => {
     // Select a record that IS finding evidence, so the Details callout shows: the DeviceManagement
     // 404 at record 89131, the first piece of evidence of the top finding. The engine's evidence is
@@ -597,7 +746,7 @@ test.describe("event-logs screenshots", () => {
 
     // The "Context +/-5 min" section (#843) reads the captured +/-300 s window around this record.
     // Everything it must show is derived from that reply (see selectedContextExpectations).
-    const expected = selectedContextExpectations(loadEngineReplies());
+    const expected = selectedContextExpectations(fullReplies);
     const section = detail.getByRole("group", { name: expected.title });
     await expect(section).toBeVisible({ timeout: 15_000 });
     await expect(section.locator('[data-evtx-ctx="eyebrow"]')).toHaveText(expected.title);
@@ -647,10 +796,8 @@ test.describe("event-logs screenshots", () => {
     await expect
       .poll(() => page.evaluate(() => window.__evtxWindowQueries ?? []))
       .toEqual(expected.queries);
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-selected.png"),
-      animations: "disabled",
+    await captureScreenshot(page, "event-logs-selected.png", {
+      ready: detail,
     });
 
     // "Open full correlation timeline" switches the main view to Correlation and moves focus to its
@@ -670,7 +817,7 @@ test.describe("event-logs screenshots", () => {
     // A row click would show the panel again (spec section 9: it selects, switches the rail to
     // Details and shows the rail), so the record is selected the way a selection that must not
     // reopen the rail is: through the store, with the rail on Details.
-    const expected = selectedContextExpectations(loadEngineReplies());
+    const expected = selectedContextExpectations(fullReplies);
     const record = timelineWindowRecord(buildParseResult(), "selectedContext");
     const insights = page.getByRole("button", { name: "Insights", exact: true });
     await expect(insights).toHaveAttribute("aria-pressed", "true");
@@ -722,7 +869,7 @@ test.describe("event-logs screenshots", () => {
     // layout specs use, with the Details tab open on the record whose section is the tallest.
     await page.setViewportSize({ width: 1440, height: 700 });
     await selectDeviceManagement404(page, timelineGridName);
-    const expected = selectedContextExpectations(loadEngineReplies());
+    const expected = selectedContextExpectations(fullReplies);
     const section = page
       .getByRole("region", { name: "Event log details" })
       .getByRole("group", { name: expected.title });
@@ -854,10 +1001,8 @@ test.describe("event-logs screenshots", () => {
     const channels = await page.locator('[data-evtx-region="channels"] > *').first().boundingBox();
     expect(Math.round(channels?.width ?? 0)).toBe(250);
     await expect(page.getByRole("region", { name: "Level mix" })).toBeVisible();
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-insights.png"),
-      animations: "disabled",
+    await captureScreenshot(page, "event-logs-insights.png", {
+      ready: page.getByRole("region", { name: "Level mix" }),
     });
   });
 
@@ -873,40 +1018,25 @@ test.describe("event-logs screenshots", () => {
     await expect(histogram.locator('[data-evtx-layer="wash"]')).toHaveAttribute("data-evtx-draft", "false");
     const chip = page.getByText(/^Time: brushed /).first();
     await expect(chip).toHaveAttribute("title", /1 text log line without a timestamp is excluded/);
-    await expect.poll(() => page.evaluate(() => window.__evtxCompletedCaptures?.at(-1))).toBe("brushed");
-    const count = engineCaptureInputs(buildParseResult()).brushed.records.length;
-    const diagnosis = page.getByLabel("Operational diagnosis");
-    await expect(diagnosis.getByText(`Scoped to ${count} visible events`, { exact: true })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => window.__evtxCompletedCaptures?.at(-1))).toBe("brush-text");
+    const replay = Object.values(loadEngineReplays(buildParseResult())).find(({ name }) => name === "brush-text");
+    if (!replay) throw new Error("Missing brush-text capture");
+    const diagnosis = await expectScope(page, replay.records.length);
     await expect(diagnosis.getByText("Updating diagnosis...")).toHaveCount(0);
-    await expect(page.getByRole("alert")).toHaveCount(0);
-    await assertNoHostPaths(page);
-    await page.screenshot({ path: outPath("event-logs-brushed.png"), animations: "disabled" });
-  });
-
-  test("event-logs finding scope session", async ({ page }) => {
-    const finding = loadEngineReplies().diagnosis.findings.find((item) =>
-      item.evidence.some((evidence) =>
-        evidence.kind === "event" && evidence.value.recordId === SCOPED_FINDING_RECORD_ID
-      )
-    );
-    if (finding === undefined) throw new Error("The fixture finding has no matching evidence");
-    await page.locator(`[data-finding-id=${JSON.stringify(finding.findingId)}]`)
-      .getByRole("button", { name: /^Filter to 1 event\b/ }).click();
-
-    await expect(page.locator('[data-evtx-chip="recordScope"]')).toBeVisible();
-    await expect.poll(() => page.evaluate(() => window.__evtxCompletedCaptures?.at(-1))).toBe("finding");
-    const diagnosis = page.getByLabel("Operational diagnosis");
-    await expect(diagnosis.getByText("Scoped to 1 visible event", { exact: true })).toBeVisible();
-    await expect(diagnosis.getByText("Updating diagnosis...")).toHaveCount(0);
-    await expect(page.getByRole("alert")).toHaveCount(0);
-    await assertNoHostPaths(page);
-    await page.screenshot({ path: outPath("event-logs-finding-scope.png"), animations: "disabled" });
+    await captureScreenshot(page, "event-logs-brushed-text.png", { ready: diagnosis });
   });
 
   test("event-logs correlation", async ({ page }) => {
     // The fixture's synthetic identity (event-log-data.ts, `assignCorrelationIdentity`) gives the
     // real engine seven edges, which the view reads as five chains: three Exact pairs, one
-    // Ambiguous group of three and one Coverage blocked pair.
+    // Ambiguous group of three and one Coverage blocked pair. Every one of them has a timeline
+    // position (all members are timed events), so the overview strip draws five bars.
+    //
+    // This capture is the Correlation overview capture (#840): the strip sits between the chain
+    // header and the lane plot. The fixture holds NO unplaced item (the replies' first page has
+    // totalUnplaced 0 and an empty preview), and the shared fixture is not changed for this view
+    // (R6), so the Not placed row and the pane are covered by component tests with engine-shaped
+    // items, and here the end of the test only asserts their ABSENCE.
     //
     // A brushed range is set first, so the Escape check below has something to protect. It covers
     // every record: a range that hid one would change the events the analysis is built from, and
@@ -916,7 +1046,12 @@ test.describe("event-logs screenshots", () => {
     await page.evaluate(async () => {
       const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
       const { records, setTimeRange } = useEvtxStore.getState();
-      const epochs = records.map((record) => record.timestampEpoch);
+      const epochs = records.map((record) => {
+        if (record.timestampEpoch === null || !Number.isFinite(record.timestampEpoch)) {
+          throw new Error("[event-logs fixture] all records must have a clock for this range");
+        }
+        return record.timestampEpoch;
+      });
       const applied = setTimeRange({
         startMs: Math.min(...epochs) - 1_000,
         endMs: Math.max(...epochs) + 1_000,
@@ -944,13 +1079,52 @@ test.describe("event-logs screenshots", () => {
     await expect(markers).toHaveCount(2);
     await expect(plot.locator('line[data-connector][data-strength="exact"]')).toHaveCount(1);
 
+    // The overview strip (spec 8.11): drawn above the lane plot, 48 px tall, one bar per chain with
+    // the selected chain's bar solid, five ticks, the sentence that its extent is only the chains
+    // shown, and a zoom band that is one named slider.
+    const overview = page.getByTestId("correlation-overview");
+    await expect(overview).toBeVisible();
+    const strip = overview.getByTestId("overview-box");
+    const stripBox = await strip.boundingBox();
+    expect(Math.round(stripBox?.height ?? 0)).toBe(48);
+    const plotBox = await plot.boundingBox();
+    expect((stripBox?.y ?? 0) + (stripBox?.height ?? 0)).toBeLessThanOrEqual((plotBox?.y ?? 0) + 1);
+    await expect(overview.locator("[data-bar]")).toHaveCount(5);
+    await expect(overview.getByTestId("overview-undrawn")).toHaveCount(0);
+    const selectedBar = overview.locator('[data-bar][data-selected="true"]');
+    await expect(selectedBar).toHaveCount(1);
+    await expect(selectedBar).toHaveAttribute("data-strength", "exact");
+    await expect(selectedBar).toHaveAttribute("data-bar", (await exact.getAttribute("data-chain-id")) ?? "");
+    await expect(overview.getByTestId("overview-caption")).toContainText(
+      "Spans the chains shown, not the whole session.",
+    );
+    await expect(overview.getByTestId("overview-axis").locator("span")).toHaveCount(5);
+    const band = overview.getByRole("slider", { name: "Zoom window of the lane plot" });
+    await expect(band).toBeVisible();
+    await expect(band).toHaveAttribute("aria-valuetext", /^.+ to .+, .+ wide$/);
+    // The handles and bars are not tab stops: the band is the strip's only one.
+    await expect(overview.locator("[tabindex]")).toHaveCount(1);
+
     // The view has two polite regions: the announcer and the reply to the operator's own action.
     await expect(page.getByTestId("correlation-view").getByRole("status")).toHaveCount(2);
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-correlation.png"),
-      animations: "disabled",
-    });
+    await captureScreenshot(page, "event-logs-correlation.png", { ready: plot });
+
+    // The band is the lane plot's window and nothing else: a key moves it, Home brings it back to the
+    // chain's default, and Escape on it belongs to the band, so the workspace's own Escape (which
+    // clears the time range) is unspent and the brushed range stays. This comes after the capture, so
+    // the keyboard focus ring is not in the picture, and before the next chain is chosen, which would
+    // start from that chain's own default window anyway.
+    const defaultBand = await band.getAttribute("aria-valuetext");
+    await band.focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(band).not.toHaveAttribute("aria-valuetext", defaultBand ?? "");
+    await expect(brushed).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(band).toBeFocused();
+    await expect(brushed).toBeVisible();
+    await page.keyboard.press("Home");
+    await expect(band).toHaveAttribute("aria-valuetext", defaultBand ?? "");
+    await expect(brushed).toBeVisible();
 
     // The detail column scrolls when it is taller than the window, and the lane plot must keep its
     // height (up to its own cap) while it does. A scroll container's automatic minimum size is 0,
@@ -986,6 +1160,9 @@ test.describe("event-logs screenshots", () => {
       expect(layout.markerTop).toBeGreaterThanOrEqual(layout.frameTop - 0.5);
       expect(layout.markerBottom).toBeLessThanOrEqual(layout.frameBottom + 0.5);
     }).toPass({ timeout: 5_000 });
+    // The overview strip sits in that same column, so it must keep its height in the short window too:
+    // its box is 48 px whatever the column does (a collapsed row would make it a sliver).
+    expect(Math.round((await strip.boundingBox())?.height ?? 0)).toBe(48);
     await page.setViewportSize(tallWindow as { width: number; height: number });
 
     // An Ambiguous group labels no link between its entries, so its plot draws no connector.
@@ -1013,7 +1190,20 @@ test.describe("event-logs screenshots", () => {
     // during one. The protection is that no step above narrows the analysis (the range set at the
     // top covers every record) and that the afterEach fails the test if any replay guard tripped.
     await expect(page.getByTestId("correlation-card-headline")).toHaveText(/^4 chains$/);
-    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(page.getByRole("alert").filter({ hasText: /\S/ })).toHaveCount(0);
+
+    // The fixture holds no unplaced item, and the card's counts are loaded (the headline above reads
+    // them), so a session that counted none shows nothing about them: no Not placed option in the
+    // chain list (whose name is exactly the one without the extra clause), no pane, no unplaced line
+    // on the Insights Correlations card, and no link to review them. Absence is the claim here: a
+    // card that read "0 items" or "not known" for this session would also fail the testid check.
+    // A string is matched whole here, so the name that gains ", and items that are not placed" fails.
+    await expect(list).toHaveAccessibleName("Correlation chains, strongest first");
+    await expect(page.getByRole("option", { name: /^Not placed/ })).toHaveCount(0);
+    await expect(page.locator("[data-unplaced-option]")).toHaveCount(0);
+    await expect(page.getByTestId("unplaced-pane")).toHaveCount(0);
+    await expect(page.getByTestId("correlation-card-unplaced")).toHaveCount(0);
+    await expect(page.getByText("Review unplaced lines")).toHaveCount(0);
   });
 
   test("event-logs correlation dock", async ({ page }) => {
@@ -1021,7 +1211,7 @@ test.describe("event-logs screenshots", () => {
     // selected record. Details widens its own window up to five minutes. The replay only answers
     // windows captured from the engine for the dock and both Details selections.
     const parseResult = buildParseResult();
-    const replies = loadEngineReplies();
+    const { replies } = loadEngineReplays(parseResult)[engineInputSha256(parseResult, "full")];
     const capturedWindow = (name: string) => {
       const found = replies.timelineWindows.find((entry) => entry.name === name);
       if (found === undefined) throw new Error(`[event-logs fixture] the "${name}" window was not captured`);
@@ -1099,11 +1289,7 @@ test.describe("event-logs screenshots", () => {
     await expect(open).not.toHaveAttribute("aria-disabled", "true");
     // Opening the dock adds one request at its own width.
     expect(await queries()).toEqual([...detailsOfDock, dockRead]);
-    await assertNoHostPaths(page);
-    await page.screenshot({
-      path: outPath("event-logs-correlation-dock.png"),
-      animations: "disabled",
-    });
+    await captureScreenshot(page, "event-logs-correlation-dock.png", { ready: plot });
 
     // The dock has no live region of its own (R7): the Details tab announces a selection, and a
     // failed read would be an alert. Phase 10's two polite regions belong to the Correlation view.

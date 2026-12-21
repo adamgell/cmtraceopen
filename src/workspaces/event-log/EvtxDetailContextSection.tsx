@@ -18,7 +18,7 @@
 import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import { analysisSessionState, useEvtxAnalysisSession } from "./evtx-analysis-session";
 import { dockCenterMs } from "./evtx-correlation-dock-model";
-import type { CorrelationWindowDeps } from "./evtx-correlation-window";
+import { visibleCorrelationWindow, type CorrelationWindowDeps } from "./evtx-correlation-window";
 import {
   DETAIL_CONTEXT_HALF_WIDTH_MS,
   DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS,
@@ -52,6 +52,7 @@ export default function EvtxDetailContextSection({
   const railOnDetails = useEvtxLayoutStore((s) => s.railTab === "details");
   const correlation = useEvtxCorrelationData();
   const status = useEvtxAnalysisSession();
+  const session = analysisSessionState(status, correlation.stage);
   const unreadSources = useUnreadSources();
 
   const { window } = useEvtxCorrelationWindow({
@@ -72,10 +73,10 @@ export default function EvtxDetailContextSection({
   return (
     <EvtxDetailContext
       record={record}
-      window={window}
+      window={visibleCorrelationWindow(window, status, correlation.counts, session)}
       counts={correlation.counts}
       unreadSources={unreadSources}
-      session={analysisSessionState(status, correlation.stage)}
+      session={session}
       timeZoneMode={timeZoneMode}
     />
   );

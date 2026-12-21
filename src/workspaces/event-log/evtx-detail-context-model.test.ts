@@ -94,7 +94,14 @@ describe("which state the list is in", () => {
     expect(buildDetailContext(input({ record: null }))).toEqual({ kind: "none" });
   });
 
-  it.each([0, -5, Number.NaN, T0 + 0.5])("is untimed for an epoch of %s, whatever window it is given", (epoch) => {
+  it.each([0, -5])("shows a window centered at %i", (timestampEpoch) => {
+    const record = { ...recordFor(20), timestampEpoch };
+    expect(buildDetailContext(input({ record, window: windowAround(record, []) }))).toMatchObject({
+      kind: "ready", centerMs: timestampEpoch,
+    });
+  });
+
+  it.each([null, Number.NaN, T0 + 0.5])("is untimed for an epoch of %s, whatever window it is given", (epoch) => {
     const untimed = { ...recordFor(20), timestampEpoch: epoch };
     expect(buildDetailContext(input({ record: untimed }))).toEqual({ kind: "untimed", text: UNTIMED_TEXT });
   });
@@ -145,7 +152,7 @@ describe("which state the list is in", () => {
   });
 
   it("still says untimed before it says anything about the session", () => {
-    const untimed = { ...recordFor(20), timestampEpoch: 0 };
+    const untimed = { ...recordFor(20), timestampEpoch: null };
     expect(buildDetailContext(input({ record: untimed, session: "none" }))).toEqual({ kind: "untimed", text: UNTIMED_TEXT });
   });
 
@@ -243,6 +250,15 @@ describe("a row", () => {
       ["event", "EVT"],
       ["log", "LOG"],
     ]);
+  });
+
+  it("names the selected archive row as this log line", () => {
+    const item = logItem(7, T0 + 7_000);
+    if (item.origin.kind !== "log") throw new Error("Expected log fixture");
+    const row = { ...recordFor(7), originKind: "log" as const, eventId: 0, provider: "AgentExecutor",
+      computer: "", channel: item.origin.file, sourceLabel: item.origin.file };
+    const model = ready({ record: row, window: windowAround(row, [item]) });
+    expect(model.rows.find((entry) => entry.isSelected)).toMatchObject({ kind: "log", offsetText: "this log line" });
   });
 
   it("says how far it is from the selected event, before or after", () => {

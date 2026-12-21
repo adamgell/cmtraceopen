@@ -367,6 +367,17 @@ describe("EvtxTimelineRow field-query marks (spec 8.3, #833)", () => {
     expect(marks(container)).toEqual([]);
   });
 
+  it.each([
+    "provider:Micro provider:crosoft",
+    "provider:crosoft provider:Micro",
+  ])("merges overlapping provider terms in either order: %s", (query) => {
+    const event = aadRecord();
+    renderRow({ record: event, quickFilter: fieldFilter(query), quickFilterMatch: true });
+    expect(cell("Provider").textContent).toBe(event.provider);
+    expect(marks(cell("Provider"))).toEqual(["Microsoft"]);
+    expect(marks(cell("Channel"))).toEqual([]);
+  });
+
   it("merges a free-text range and a field range that overlap or contain each other in one cell", () => {
     // Provider "Microsoft-Windows-AAD": Microsoft [0,9), Windows [10,17), AAD [18,21).
     const provider = "Microsoft-Windows-AAD";

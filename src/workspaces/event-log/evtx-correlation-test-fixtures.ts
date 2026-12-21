@@ -119,7 +119,7 @@ export function eventItem(
 }
 
 /** The loaded record the origin of `eventItem(n)` names, field for field. */
-export function recordFor(n: number): EvtxRecord {
+export function recordFor(n: number): EvtxRecord & { timestampEpoch: number } {
   return {
     id: n,
     eventRecordId: n,
@@ -204,6 +204,7 @@ export function makeCounts(
   },
 ): NonNullable<EvtxCorrelationData["counts"]> {
   const total = options.totalEdges ?? options.edges.length;
+  const unplacedList = options.unplacedList ?? EMPTY_UNPLACED_LIST;
   const model = buildCorrelationChains({
     items: [],
     timelineEdges: options.edges,
@@ -223,7 +224,8 @@ export function makeCounts(
     linkPartners: linkPartnerCounts(model.linkedPairs),
     gaps: options.gaps ?? CLEAR_GAPS,
     scope: options.scope === undefined ? UNNARROWED_SCOPE : options.scope,
-    unplacedList: options.unplacedList === undefined ? EMPTY_UNPLACED_LIST : options.unplacedList,
+    unplacedList,
+    unplacedListComplete: unplacedList.total !== null && unplacedList.items.length === unplacedList.total,
     updating: options.updating ?? false,
   };
 }

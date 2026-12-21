@@ -181,6 +181,27 @@ describe("a section with a window", () => {
     expect(within(section()).getByText(LINK_LEGEND_TEXT)).toBeInTheDocument();
   });
 
+  it("shows no icon or legend for direct edges without matching endpoint evidence", () => {
+    const exact = synthetic("e", rid(20), rid(21));
+    const candidate = synthetic("c", rid(20), rid(22), "candidate");
+    draw({
+      counts: countsFor([
+        { ...exact, evidence: [] },
+        {
+          ...candidate,
+          evidence: [
+            { originId: rid(20), field: "activityId", value: "other" },
+            { originId: rid(22), field: "sessionId", value: candidate.key.value },
+            { originId: rid(19), field: "activityId", value: candidate.key.value },
+          ],
+        },
+      ]),
+    });
+    expect(rows()).toHaveLength(6);
+    expect(within(section()).queryAllByRole("img", { name: /link to this event/ })).toEqual([]);
+    expect(within(section()).queryByText(LINK_LEGEND_TEXT)).toBeNull();
+  });
+
   it("shows no icon and no legend when nothing is linked to the event", () => {
     draw({ counts: countsFor([]) });
     expect(within(section()).queryAllByRole("img", { name: /link to this event/ })).toEqual([]);
@@ -354,7 +375,7 @@ describe("a section follows its inputs", () => {
 
 describe("a section before there is a window to list", () => {
   it.each([
-    ["no record time", { record: { ...record, timestampEpoch: 0 } }, UNTIMED_TEXT],
+    ["no record time", { record: { ...record, timestampEpoch: null } }, UNTIMED_TEXT],
     ["no session", { window: null, session: "none" as const }, "No event analysis is available. Load events to see what is around an event."],
     ["a session being built", { window: null, session: "building" as const }, ANALYSIS_BUILDING_TEXT],
     ["a window being read", { window: null }, READING_WINDOW_TEXT],

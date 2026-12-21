@@ -39,6 +39,7 @@ import {
   fitScale,
   rangeOnPlot,
   type EvtxHistogram as HistogramData,
+  type RangeOnPlot,
 } from "./evtx-histogram";
 import {
   brushPaletteFor,
@@ -57,9 +58,10 @@ import {
   type BrushKeyState,
   type BucketSpan,
 } from "./evtx-histogram-brush";
+import type { EvtxTimeRange } from "./evtx-filter";
 import { useEvtxStore } from "./evtx-store";
-import { DERIVATION_THROTTLE_MS, useThrottledValue } from "./evtx-throttle";
-import { formatTimeRange, timeZoneLabel } from "./evtx-time";
+import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
+import { formatTimeRange, timeRangeZoneLabel } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import type { EvtxLevel, EvtxRecord } from "./types";
 
@@ -67,6 +69,35 @@ import type { EvtxLevel, EvtxRecord } from "./types";
 const LEGEND_ORDER: readonly EvtxLevel[] = [...HISTOGRAM_STACK_ORDER].reverse();
 
 const FORCED_COLORS = "@media (forced-colors: active)";
+const RESIZE_EDGE_HIT_PX = 4;
+
+type ResizeEdge = "start" | "end";
+type ResizeDrag = {
+  kind: "resize";
+  edge: ResizeEdge;
+  pressX: number;
+  edgeFraction: number;
+  limit: number;
+  original: EvtxTimeRange;
+  draft: EvtxTimeRange | null;
+  moved: boolean;
+};
+
+type BrushDrag = { pointerId: number } & ({ kind: "select"; anchor: number; current: number } | ResizeDrag);
+
+function resizeEdgeAt(
+  event: ReactPointerEvent<HTMLDivElement>,
+  range: RangeOnPlot | null,
+): ResizeEdge | null {
+  if (range === null) return null;
+  const { left, width } = event.currentTarget.getBoundingClientRect();
+  if (width <= 0) return null;
+  const x = event.clientX - left;
+  const startDistance = range.clippedLeft ? Infinity : Math.abs(x - range.left * width);
+  const endDistance = range.clippedRight ? Infinity : Math.abs(x - range.right * width);
+  if (Math.min(startDistance, endDistance) > RESIZE_EDGE_HIT_PX) return null;
+  return startDistance <= endDistance ? "start" : "end";
+}
 
 /**
  * Deviates from spec 6.1 (axis labels `colorNeutralForeground3`): that is text, and it measures
@@ -112,6 +143,7 @@ const useStyles = makeStyles({
     },
   },
   interactive: { cursor: "crosshair" },
+  resizing: { cursor: "ew-resize" },
   // One tooltip for the plot, for the pointer, drawn here rather than with Fluent's Tooltip: that
   // component handles Escape on the document and marks it handled, which would stop the workspace's
   // Escape from clearing the time range whenever a tooltip was showing.
@@ -266,9 +298,9 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
   const tailGaps = useEvtxStore((s) => s.tailCoverageGaps);
 
   // Published at most once per 75 ms (spec section 11), so a live tail does not rebucket per batch.
-  const shown = useThrottledValue(records, DERIVATION_THROTTLE_MS);
-  // Until the throttled set catches up with an arrival, an empty `shown` is not "no events".
-  const catchingUp = shown !== records && shown.length === 0;
+  const shown = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
+  // Only a nonempty arrival awaiting publication should show the loading state.
+  const catchingUp = records.length > 0 && shown.length === 0;
   const histogram = useMemo(() => buildHistogram(shown, timeZoneMode), [shown, timeZoneMode]);
   const colors = useMemo(
     () =>
@@ -294,6 +326,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
     [themeId],
   );
   const [hover, setHover] = useState<number | null>(null);
+  const [hoverResizeEdge, setHoverResizeEdge] = useState(false);
   const [focused, setFocused] = useState(false);
   // Whether the plot is being used from the keyboard: set by Tab focus or a key, cleared by a press.
   // The cursor line in the caption is for the keyboard; a pointer press focuses the plot too, and
@@ -301,31 +334,29 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
   const [keyboardMode, setKeyboardMode] = useState(false);
   const pressRef = useRef(false);
   const [keys, setKeys] = useState<BrushKeyState | null>(null);
-  const [drag, setDrag] = useState<{ anchor: number; current: number } | null>(null);
+  const [drag, setDrag] = useState<BrushDrag | null>(null);
   // The buckets a gesture started on. A live tail can regrid the chart under a pointer or a pending
   // keyboard selection; the gesture keeps the buckets it began with and commits their edges.
   const [frozen, setFrozen] = useState<HistogramData | null>(null);
 
-  // When a load begins (or the first events of the next set are still arriving), whatever a gesture
-  // held belongs to the set that is going away: the grid it froze, the drag, the anchor and the
-  // cursor. They are dropped, and derived again from the new chart once it is ready. Done while
-  // rendering, so no frame draws the old grid under the new state.
-  const busy = loading || catchingUp;
-  const [wasBusy, setWasBusy] = useState(busy);
-  if (busy !== wasBusy) {
-    setWasBusy(busy);
-    if (busy) {
+  // A load or the loss of all timestamped events invalidates the gesture's grid.
+  // Reset before painting so a later release cannot commit the obsolete range.
+  const ready = !loading && !catchingUp && histogram.domain !== null;
+  const [wasReady, setWasReady] = useState(ready);
+  if (ready !== wasReady) {
+    setWasReady(ready);
+    if (!ready) {
       setDrag(null);
       setFrozen(null);
       setKeys(null);
       setHover(null);
+      setHoverResizeEdge(false);
     }
   }
 
   const view = frozen ?? histogram;
   const count = view.buckets.length;
   const scale = useMemo(() => fitScale(view), [view]);
-  const ready = !loading && !catchingUp && histogram.domain !== null;
   const axisPx = Math.max(9, metrics.fontSize - 4);
   const smallPx = Math.max(10, metrics.fontSize - 3);
   const axisHeight = Math.max(16, Math.round(axisPx * 1.5));
@@ -335,9 +366,14 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
   const appliedSpan = ready && timeRange !== null ? spanOfRange(view, timeRange) : null;
   const appliedOnPlot = ready && timeRange !== null ? rangeOnPlot(view, timeRange) : null;
   const key = keys === null ? null : clampBrushState(keys, count);
-  const draft: BucketSpan | null =
-    drag !== null ? spanOfIndices(drag.anchor, drag.current) : key === null ? null : draftSpan(key);
-  const draftOnPlot = ready && draft !== null ? rangeOnPlot(view, rangeOfSpan(view, draft)) : null;
+  const draftSpanOnGrid =
+    drag?.kind === "select"
+      ? spanOfIndices(drag.anchor, drag.current)
+      : key === null ? null : draftSpan(key);
+  const draft = drag?.kind === "resize"
+    ? drag.draft
+    : draftSpanOnGrid === null ? null : rangeOfSpan(view, draftSpanOnGrid);
+  const draftOnPlot = ready && draft !== null ? rangeOnPlot(view, draft) : null;
   // A gesture in progress shows its draft alone: the wash over an applied range as well would be
   // twice as opaque as the opacity that was solved.
   const shownRange = draftOnPlot ?? appliedOnPlot;
@@ -345,7 +381,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
 
   const notes: string[] = [];
   if (!loading && !catchingUp) {
-    if (histogram.untimed > 0) notes.push(describeUntimed(histogram.untimed));
+    if (view.untimed > 0) notes.push(describeUntimed(view.untimed));
     if (gapCount > 0) notes.push(describeCoverage(gapCount));
     if (ready && timeRange !== null && appliedOnPlot === null) notes.push(RANGE_OUTSIDE_NOTE);
   }
@@ -364,6 +400,20 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
     return bucketIndexFromFraction((event.clientX - rect.left) / rect.width, count);
   };
 
+  const resizeAt = (resize: ResizeDrag, event: ReactPointerEvent<HTMLDivElement>) => {
+    const { width } = event.currentTarget.getBoundingClientRect();
+    if (width <= 0 || event.clientX === resize.pressX) return null;
+    // Keep the press offset inside the handle. The moving edge snaps to an edge of the frozen grid.
+    const offset = (event.clientX - resize.pressX) / width;
+    const requested = Math.round((resize.edgeFraction + offset) * count);
+    if (resize.edge === "start") {
+      const startMs = view.edges[Math.max(0, Math.min(resize.limit, requested))];
+      return startMs === resize.original.startMs ? null : { ...resize.original, startMs };
+    }
+    const endMs = view.edges[Math.min(count, Math.max(resize.limit, requested))];
+    return endMs === resize.original.endMs ? null : { ...resize.original, endMs };
+  };
+
   const endGesture = () => {
     setDrag(null);
     setFrozen(null);
@@ -375,7 +425,11 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
     setTimeRange(rangeAfterActivate(view, timeRange, span));
   };
 
+  const otherPointer = (event: ReactPointerEvent<HTMLDivElement>) =>
+    drag !== null && drag.pointerId !== event.pointerId;
+
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (drag !== null) return;
     // Any press, ready or not: the focus it causes is the pointer's, not the keyboard's, and the
     // browser focuses the plot itself while it is not ready (a disabled slider still has a tab stop).
     // onFocus reads `pressRef`; a press, a cancel, leaving the plot or a blur ends it.
@@ -389,34 +443,70 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
     // Freeze the grid the anchor was computed on: `view`, which is the one a pending keyboard
     // selection froze, not the live chart that a tail may have regridded since.
     setFrozen(view);
-    setDrag({ anchor: index, current: index });
+    const edge = resizeEdgeAt(event, appliedOnPlot);
+    if (edge !== null && appliedOnPlot !== null && appliedSpan !== null && timeRange !== null) {
+      const limit = edge === "start"
+        ? appliedOnPlot.clippedRight ? count : appliedSpan.last
+        : appliedOnPlot.clippedLeft ? 0 : appliedSpan.first + 1;
+      setDrag({
+        kind: "resize",
+        pointerId: event.pointerId,
+        edge,
+        pressX: event.clientX,
+        edgeFraction: edge === "start" ? appliedOnPlot.left : appliedOnPlot.right,
+        limit,
+        original: timeRange,
+        draft: null,
+        moved: false,
+      });
+    } else {
+      setDrag({ kind: "select", pointerId: event.pointerId, anchor: index, current: index });
+    }
     setKeys({ cursor: index, anchor: null });
     event.currentTarget.focus({ preventScroll: true });
   };
 
   const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!ready) return;
+    if (!ready || otherPointer(event)) return;
     const index = indexAt(event);
     setHover(index);
-    if (drag === null) return;
+    if (drag === null) {
+      setHoverResizeEdge(resizeEdgeAt(event, appliedOnPlot) !== null);
+      return;
+    }
     // The button was released outside the page or the capture was lost: stop rather than follow a
     // pointer that is no longer dragging.
     if (event.buttons === 0) {
       endGesture();
       return;
     }
-    if (index !== drag.current) setDrag({ ...drag, current: index });
+    if (drag.kind === "resize") {
+      setDrag({
+        ...drag,
+        draft: resizeAt(drag, event),
+        moved: drag.moved || event.clientX !== drag.pressX,
+      });
+    } else if (index !== drag.current) {
+      setDrag({ ...drag, current: index });
+    }
   };
 
   const onPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (otherPointer(event)) return;
     pressRef.current = false;
-    if (drag === null) return;
+    if (!ready || drag === null) return;
     const index = indexAt(event);
     event.currentTarget.releasePointerCapture?.(event.pointerId);
-    const span = spanOfIndices(drag.anchor, index);
     endGesture();
     setKeys({ cursor: index, anchor: null });
-    commit(span);
+    if (drag.kind === "select") {
+      commit(spanOfIndices(drag.anchor, index));
+    } else if (!drag.moved && event.clientX === drag.pressX) {
+      commit(spanOfIndices(index, index));
+    } else {
+      const range = resizeAt(drag, event);
+      if (range !== null) setTimeRange(range);
+    }
   };
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -460,14 +550,16 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
   const cursorBucket =
     ready && focused && keyboardMode && cursor < count ? view.buckets[cursor] : null;
   const hovered = tipIndex !== null && tipIndex < count ? view.buckets[tipIndex] : null;
-  const zone = histogram.domain === null ? null : timeZoneLabel(timeZoneMode, histogram.domain.startMs);
+  const zone = view.domain === null
+    ? null
+    : timeRangeZoneLabel(view.domain.startMs, view.domain.endMs, timeZoneMode);
 
   const valueText = (() => {
     if (!ready || cursor >= count) return undefined;
     const bucket = describeBucket(view.buckets[cursor], timeZoneMode, view.showYear);
     if (draft !== null) {
-      const range = rangeOfSpan(view, draft);
-      return `${bucket}, selecting ${formatTimeRange(range.startMs, range.endMs, timeZoneMode, view.showYear)}`;
+      const gesture = drag?.kind === "resize" ? "resizing to" : "selecting";
+      return `${bucket}, ${gesture} ${formatTimeRange(draft.startMs, draft.endMs, timeZoneMode, view.showYear)}`;
     }
     if (timeRange !== null) {
       return `${bucket}, time range ${formatTimeRange(timeRange.startMs, timeRange.endMs, timeZoneMode, view.showYear)} applied`;
@@ -497,7 +589,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
     <figure
       data-evtx-region="histogram"
       className={styles.root}
-      aria-label={describeFigure(ready ? histogram : EMPTY_HISTOGRAM, timeZoneMode)}
+      aria-label={describeFigure(ready ? view : EMPTY_HISTOGRAM, timeZoneMode)}
       aria-busy={loading || catchingUp}
     >
       <div className={styles.row}>
@@ -505,7 +597,13 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
           <div className={styles.plotBox}>
             <div
               ref={plotRef}
-              className={mergeClasses(styles.plot, ready && styles.interactive)}
+              className={mergeClasses(
+                styles.plot,
+                ready && styles.interactive,
+                ready &&
+                  (drag?.kind === "resize" || (drag === null && appliedOnPlot !== null && hoverResizeEdge)) &&
+                  styles.resizing,
+              )}
               {...(ready
                 ? {
                     role: "slider",
@@ -537,16 +635,19 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
-              onPointerCancel={() => {
+              onPointerCancel={(event) => {
+                if (otherPointer(event)) return;
                 pressRef.current = false;
                 endGesture();
               }}
-              onLostPointerCapture={() => {
-                if (drag !== null) endGesture();
+              onLostPointerCapture={(event) => {
+                if (drag !== null && !otherPointer(event)) endGesture();
               }}
-              onPointerLeave={() => {
+              onPointerLeave={(event) => {
+                if (otherPointer(event)) return;
                 pressRef.current = false;
                 setHover(null);
+                setHoverResizeEdge(false);
               }}
               onKeyDown={onKeyDown}
               // The cursor is not stored on focus: with no keys held it is derived from the chart, so
@@ -733,7 +834,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
       </figcaption>
       {ready && (
         <table className={styles.visuallyHidden}>
-          <caption>{describeFigure(histogram, timeZoneMode)}</caption>
+          <caption>{describeFigure(view, timeZoneMode)}</caption>
           <thead>
             <tr>
               <th scope="col">Interval</th>
@@ -746,20 +847,20 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
             </tr>
           </thead>
           <tbody>
-            {histogram.buckets.map((bucket) => (
+            {view.buckets.map((bucket) => (
               <tr key={bucket.startMs}>
-                <th scope="row">{describeBucket(bucket, timeZoneMode, histogram.showYear)}</th>
+                <th scope="row">{describeBucket(bucket, timeZoneMode, view.showYear)}</th>
                 {LEGEND_ORDER.map((level) => (
                   <td key={level}>{bucket.counts[level]}</td>
                 ))}
                 <td>{bucket.total}</td>
               </tr>
             ))}
-            {histogram.untimed > 0 && (
+            {view.untimed > 0 && (
               <tr>
                 <th scope="row">Not charted: no timestamp</th>
                 <td colSpan={LEGEND_ORDER.length} />
-                <td>{histogram.untimed}</td>
+                <td>{view.untimed}</td>
               </tr>
             )}
           </tbody>

@@ -26,10 +26,9 @@ export function selectRecordAndShowDetails(id: number): void {
   layout.setPanel("insights", true);
 }
 
-export function showArchiveRecord(origin: Extract<TimelineOrigin, { kind: "log" }>, citedRecord?: EvtxRecord): void {
+export function showArchiveRecord(origin: Extract<TimelineOrigin, { kind: "log" }>, citedRecord?: EvtxRecord, untimedOnly = false): void {
   const { records } = useEvtxStore.getState();
-  if (citedRecord !== undefined && !records.includes(citedRecord)) return;
-  const match = resolveMarkerClick(origin, records);
+  const match = resolveMarkerClick(origin, records, citedRecord, untimedOnly);
   if (match.kind !== "select") return;
   useEvtxLayoutStore.getState().setActiveView("table");
   selectRecordAndShowDetails(match.recordId);

@@ -65,6 +65,34 @@ describe("unplaced messages on the wire", () => {
   });
 });
 
+describe("assertUnifiedTimelineShape", () => {
+  const item = {
+    timestampMs: 2,
+    severity: "error",
+    message: "b",
+    origin: eventOrigin,
+  };
+
+  it("preserves true, false and omitted messageProjected values", () => {
+    const items = [
+      { ...item, messageProjected: true },
+      { ...item, messageProjected: false },
+      item,
+    ];
+    expect(assertUnifiedTimelineShape({ ...timeline(), items }).items).toStrictEqual(items);
+  });
+
+  it.each([null, "true", 1])(
+    "rejects messageProjected %j at the affected item path",
+    (messageProjected) => {
+      const items = [item, { ...item, messageProjected }];
+      expect(() => assertUnifiedTimelineShape({ ...timeline(), items })).toThrow(
+        "Invalid unified timeline: items[1].messageProjected",
+      );
+    },
+  );
+});
+
 describe("originLabel", () => {
   it("shows the log file name and component, not the whole path", () => {
     expect(originLabel(logOrigin)).toBe("IntuneManagementExtension.log [IME]");

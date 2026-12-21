@@ -90,9 +90,9 @@ fn identity_is_populated_rather_than_defaulted() {
             record.event_record_id
         );
         // Event ID 0 is legal and several in-box providers emit it, so it is not an invariant.
-        assert_ne!(
-            record.timestamp_epoch, 0,
-            "record {} sorted to the epoch, so the timeline order is wrong",
+        assert!(
+            record.timestamp_epoch.is_some(),
+            "record {} has no parsed absolute timestamp",
             record.event_record_id
         );
     }

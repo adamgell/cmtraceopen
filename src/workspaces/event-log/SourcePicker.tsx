@@ -3,7 +3,7 @@ import { Button, Input, Spinner, tokens } from "@fluentui/react-components";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openEventLogSource, openEventLogSources } from "./open-event-log-source";
 import { getLogListMetrics } from "../../lib/log-accessibility";
-import { useEvtxStore } from "./evtx-store";
+import { normalizeRemoteEventLogMachine, useEvtxStore } from "./evtx-store";
 import { useUiStore } from "../../stores/ui-store";
 
 const EVTX_FILE_DIALOG_FILTERS = [
@@ -17,6 +17,7 @@ export function SourcePicker() {
   const enumerateRemoteChannels = useEvtxStore((s) => s.enumerateRemoteChannels);
   const isLoading = useEvtxStore((s) => s.isLoading);
   const loadError = useEvtxStore((s) => s.loadError);
+  const clearError = useEvtxStore((s) => s.deferredClearError);
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const remoteMachine = useEvtxStore((s) => s.remoteMachine);
   const currentPlatform = useUiStore((s) => s.currentPlatform);
@@ -101,8 +102,9 @@ export function SourcePicker() {
     try {
       await enumerateRemoteChannels(remoteTarget);
       const completed = useEvtxStore.getState();
-      const normalizedTarget = remoteTarget.trim().replace(/^[/\\]+/, "");
+      const normalizedTarget = normalizeRemoteEventLogMachine(remoteTarget);
       if (
+        normalizedTarget !== null &&
         completed.remoteMachine === normalizedTarget &&
         completed.loadError === null
       ) {
@@ -231,7 +233,7 @@ export function SourcePicker() {
         </div>
       )}
 
-      {displayError && (
+      {(displayError || clearError) && (
         <div
           role="alert"
           style={{
@@ -243,6 +245,7 @@ export function SourcePicker() {
           }}
         >
           {displayError}
+          {clearError && <div>{clearError.channel}: {clearError.message}</div>}
         </div>
       )}
 

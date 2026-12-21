@@ -1,11 +1,11 @@
 {
-  "about": "Real EventLogAnalysisSession replies for the finding capture. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
+  "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "5db2c090b11fa8cc807916e3999df52ffb7682b1",
+    "engineCommit": "2031744e3f1932e621d724543aad8413dba8c04f",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
     "inputSha256": "ef41f4a3711dac517ee6dea8ff61086282d35a1d8a4f0bb0aa0a3832e2be30f9",
-    "engineSourceSha256": "162328d6c0f2ae09e0b232f9cf2ea7034db73b4b69ca17ac7ef5778bef2aebfd"
+    "engineSourceSha256": "f7f6b81b8fd2f947c03e44f5b2e385e0fc4ddfec307bc423cafab14679bc9162"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
@@ -94,7 +94,11 @@
         "unplacedPreview": [],
         "edgesPreview": [],
         "coverageGapsPreview": [],
-        "serializedBytes": 984
+        "coverageGapSources": {
+          "sources": [],
+          "totalSources": 0
+        },
+        "serializedBytes": 1038
       }
     }
   ],
@@ -122,6 +126,7 @@
             }
           }
         ],
+        "evidenceOmitted": 0,
         "coverageGaps": [],
         "recommendedChecks": [
           "Inspect the enrollment provider error fields and HRESULT.",
@@ -136,6 +141,7 @@
         "title": "C:\\Fixture\\EventLogs\\Security.evtx evidence coverage is incomplete",
         "summary": "source metadata access was denied",
         "evidence": [],
+        "evidenceOmitted": 0,
         "coverageGaps": [
           {
             "id": "coverage:C:\\Fixture\\EventLogs\\Security.evtx:AccessDenied:source metadata access was denied",
@@ -213,6 +219,7 @@
                 }
               }
             ],
+            "evidenceOmitted": 0,
             "coverageGaps": [],
             "recommendedChecks": [
               "Inspect the enrollment provider error fields and HRESULT.",

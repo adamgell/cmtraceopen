@@ -140,7 +140,7 @@ describe("what it shows", () => {
   it("selects the single loaded archive log row with the same origin", () => {
     const file = "C:\\Logs\\sample.zip::logs/Client.log";
     const archive = {
-      ...recordFor(7), id: 42, originKind: "log" as const, eventRecordId: 7,
+      ...recordFor(7), id: 42, originKind: "log" as const, eventRecordId: 7, timestampEpoch: null,
       sourceLabel: file, computer: "TEST-PC", provider: "Client",
     };
     const item = logItem(7, file);
@@ -159,7 +159,22 @@ describe("what it shows", () => {
     act(() => useEvtxStore.setState({ records: [{ ...archive, id: 41, provider: "Other" }] }));
     expect(button).toHaveAccessibleDescription("no loaded record matches, so activating it selects nothing");
 
+    const timed = { ...archive, timestampEpoch: 0 };
+    act(() => useEvtxStore.setState({ records: [timed] }));
+    expect.soft(button).toHaveAttribute("aria-disabled", "true");
+    expect.soft(button).toHaveAccessibleDescription("no loaded record matches, so activating it selects nothing");
+
     act(() => useEvtxStore.setState({ records: [{ ...archive, id: 41, provider: "Other" }, archive] }));
+    expect(button).not.toHaveAttribute("aria-disabled", "true");
+    const state = useEvtxStore.getState();
+    const latest = vi.spyOn(useEvtxStore, "getState").mockReturnValue({ ...state, records: [timed] });
+    try {
+      fireEvent.click(button);
+    } finally {
+      latest.mockRestore();
+    }
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
     fireEvent.click(button);
     expect(useEvtxStore.getState().selectedRecordId).toBe(42);
     expect(useEvtxLayoutStore.getState().activeView).toBe("table");
@@ -275,6 +290,22 @@ describe("Copy as text", () => {
     expect(onReply).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])("does not report a late clipboard result on another chain (success=%s)", async (success) => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve, reject) => {
+      finish = () => success ? resolve() : reject(new Error("clipboard denied"));
+    });
+    vi.mocked(writeText).mockReturnValueOnce(pending);
+    const { unmount } = mount();
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    unmount();
+    finish();
+    await pending.catch(() => undefined);
+    expect(onReply).not.toHaveBeenCalled();
+    expect(onFail).not.toHaveBeenCalled();
+  });
+
   it("waits while the data is updating: the list on show belongs to an earlier session", () => {
     mount({ updating: true });
     const copy = screen.getByRole("button", { name: "Copy as text" });
@@ -369,7 +400,8 @@ describe("Open in Log Viewer: arming the target", () => {
     const entriesBefore = useLogStore.getState().entries;
     expect(useUiStore.getState().activeView).toBe("event-log");
     fireEvent.click(openButtons()[1]!);
-    expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 9 });
+    expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 9, entries: entriesBefore });
+    expect(useLogStore.getState().pendingScrollTarget?.entries).toBe(entriesBefore);
     expect(useUiStore.getState().activeView).toBe("log");
     // No reload: the entries are the very ones that were loaded.
     expect(useLogStore.getState().entries).toBe(entriesBefore);

@@ -37,7 +37,10 @@ describe("useUnreadSources", () => {
     const view = renderHook(() => useUnreadSources());
     act(() => useEvtxStore.setState({ coverageGaps: ["System: stopped at 100000 events"] }));
     expect(view.result.current).toBe(true);
-    act(() => useEvtxStore.setState({ coverageGaps: [], tailCoverageGaps: ["Application: not delivered"] }));
+    act(() => useEvtxStore.setState({
+      coverageGaps: [],
+      tailCoverageGaps: [{ source: "Application", kind: "tailDelivery", reason: "not delivered" }],
+    }));
     expect(view.result.current).toBe(true);
     act(() => useEvtxStore.setState({ tailCoverageGaps: [] }));
     expect(view.result.current).toBe(false);

@@ -46,9 +46,20 @@ export interface RecordSummary {
   topEventIds: TopEventId[];
 }
 
+export function isWindowsEvent(record: EvtxRecord): boolean {
+  return record.originKind !== "log";
+}
+
+export function recordDetailsLabel(record: EvtxRecord): string {
+  return isWindowsEvent(record) ? `Event ${record.eventId}` : "Log entry";
+}
+
 export function summarizeRecords(records: readonly EvtxRecord[]): RecordSummary {
   const idCounts = new Map<number, number>();
+  let total = 0;
   for (const record of records) {
+    if (!isWindowsEvent(record)) continue;
+    total += 1;
     idCounts.set(record.eventId, (idCounts.get(record.eventId) ?? 0) + 1);
   }
   // Most severe first, the order of the level-mix bar and its legend.
@@ -61,7 +72,7 @@ export function summarizeRecords(records: readonly EvtxRecord[]): RecordSummary 
     .map(([eventId, count]) => ({ eventId, count }))
     .sort((a, b) => b.count - a.count || a.eventId - b.eventId)
     .slice(0, TOP_EVENT_ID_COUNT);
-  return { total: records.length, levelMix, topEventIds };
+  return { total, levelMix, topEventIds };
 }
 
 export interface SameIdSeries {
@@ -76,8 +87,8 @@ export interface SameIdSeries {
 /**
  * The same event ID from the same provider across `window`, the visible records. A record without
  * a usable timestamp is counted as an occurrence but never binned (it must not read as bin 0).
- * The window is the extent of the usable timestamps of ALL visible records, so the sparkline
- * shows when the ID occurred relative to the rest of what is on screen.
+ * The window spans the usable timestamps of visible Windows events, so archived text rows
+ * cannot shift an occurrence to a different bin.
  */
 export function buildSameIdSeries(
   window: readonly EvtxRecord[],
@@ -85,7 +96,10 @@ export function buildSameIdSeries(
   binCount = SAME_ID_BIN_COUNT,
 ): SameIdSeries {
   const matches = window.filter(
-    (record) => record.eventId === selected.eventId && record.provider === selected.provider,
+    (record) =>
+      isWindowsEvent(record) &&
+      record.eventId === selected.eventId &&
+      record.provider === selected.provider,
   );
   const timed = matches.filter(hasUsableTimestamp);
   if (timed.length === 0) {
@@ -94,7 +108,7 @@ export function buildSameIdSeries(
   let start = Infinity;
   let end = -Infinity;
   for (const record of window) {
-    if (!hasUsableTimestamp(record)) continue;
+    if (!isWindowsEvent(record) || !hasUsableTimestamp(record)) continue;
     start = Math.min(start, record.timestampEpoch);
     end = Math.max(end, record.timestampEpoch);
   }
@@ -203,19 +217,19 @@ function matchesWithTokens(evidence: string, raw: string): boolean {
  * Compares a value that may carry the transport's bound (`boundUtf8WithDigest`) with the record's
  * raw value. Null when `value` carries no `\u2026[truncated:hex16]` suffix, so the caller applies
  * its own rule for text that was not bounded. With the suffix, the record's value is bounded the
- * same way, the digests must be equal, and `prefixMatches` decides the text before the suffix.
+ * same way. Both digests and the visible prefix around any redaction tokens must match.
  */
 function matchesTransportBound(
   value: string,
   recordValue: string,
-  prefixMatches: (valuePrefix: string, boundedPrefix: string) => boolean,
+  foldAscii: boolean,
 ): boolean | null {
   const truncated = TRUNCATED_SUFFIX.exec(value);
   if (!truncated) return null;
-  const bounded = boundUtf8WithDigest(recordValue, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+  const bounded = boundUtf8WithDigest(recordValue, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, foldAscii);
   const boundedSuffix = TRUNCATED_SUFFIX.exec(bounded);
   if (!boundedSuffix || boundedSuffix[1] !== truncated[1]) return false;
-  return prefixMatches(value.slice(0, truncated.index), bounded.slice(0, boundedSuffix.index));
+  return matchesWithTokens(value.slice(0, truncated.index), bounded.slice(0, boundedSuffix.index));
 }
 
 /**
@@ -233,29 +247,16 @@ function matchesTransportBound(
  * the same token rule. Evidence without the suffix is never matched against a long value as if it
  * were bounded.
  */
-export function redactedValueMatches(evidenceValue: string, recordValue: string): boolean {
+export function redactedValueMatches(evidenceValue: string, recordValue: string, foldAscii = false): boolean {
   return (
-    matchesTransportBound(evidenceValue, recordValue, matchesWithTokens) ??
+    matchesTransportBound(evidenceValue, recordValue, foldAscii) ??
     matchesWithTokens(evidenceValue, recordValue)
   );
 }
 
-/**
- * The engine's own text compaction, which is NOT the transport's `boundUtf8WithDigest`. A value over
- * the limit becomes `<prefix>...[{len} bytes; digest={hex}]`, where `len` is its UTF-8 length, the
- * digest is taken over the whole value, and the prefix is the longest run of whole characters in
- * `limit - suffix length` bytes. Two places write it:
- * - `compact_timeline_text` (event_log/timeline.rs) for timeline-origin identity text: 256 bytes,
- *   a 16-hex digest of two FNV lanes. Applied to an UNPROJECTED record's source label, channel,
- *   provider, and to its machine and component AFTER they are trimmed (`normalized_provenance`).
- * - `compact_display_text` (event_log/analysis_session.rs) for diagnosis evidence: 4096 bytes, an
- *   8-hex digest of the first lane. Applied to the evidence's source, provider, machine, channel.
- * `engine-compaction-vectors.json` holds the engine's output for both, the Rust tests recompute it,
- * and `evtx-engine-compaction-pin.test.ts` pins the constants in the Rust source.
- */
+/** The engine bounds timeline identities and diagnosis evidence separately. */
 export const ENGINE_TIMELINE_IDENTITY_TEXT_BYTES = 256;
 export const ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES = 4096;
-const ENGINE_TIMELINE_SUFFIX = /\.\.\.\[(0|[1-9][0-9]*) bytes; digest=([0-9a-f]{16})\]$/;
 const ENGINE_DISPLAY_SUFFIX = /\.\.\.\[(0|[1-9][0-9]*) bytes; digest=([0-9a-f]{8})\]$/;
 
 /**
@@ -264,50 +265,34 @@ const ENGINE_DISPLAY_SUFFIX = /\.\.\.\[(0|[1-9][0-9]*) bytes; digest=([0-9a-f]{8
  * its digest, and the text before the suffix is `raw` cut to the same budget at a character
  * boundary. The budget is the limit less the suffix's own length, as the engine computes it.
  */
-function isEngineCompactionOf(
-  compacted: string,
-  raw: string,
-  limit: number,
-  suffixPattern: RegExp,
-  twoLanes: boolean,
-  prefixMatches: (compactedPrefix: string, rawPrefix: string) => boolean,
-): boolean {
-  const found = suffixPattern.exec(compacted);
+function isDisplayCompactionOf(compacted: string, raw: string): boolean {
+  const limit = ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES;
+  const found = ENGINE_DISPLAY_SUFFIX.exec(compacted);
   if (!found) return false;
   const length = Number(found[1]);
   if (!Number.isSafeInteger(length) || length <= limit) return false;
   const fingerprint = utf8Fingerprint(raw, limit - found[0].length);
   if (fingerprint.byteLength !== length) return false;
-  if ((twoLanes ? fingerprint.digest : fingerprint.firstLaneDigest) !== found[2]) return false;
-  return prefixMatches(compacted.slice(0, found.index), fingerprint.prefix);
+  if (fingerprint.firstLaneDigest !== found[2]) return false;
+  return matchesWithTokens(compacted.slice(0, found.index), fingerprint.prefix);
 }
 
-/**
- * Whether a timeline origin's text names the record's raw value. At least one of three holds, and
- * none reads a redaction token as a wildcard, because the engine never redacts a timeline origin
- * (`origin_of` copies the source label, channel and provider raw; redaction is for the diagnosis
- * summary only), so a folder named `[case:0f1e2d3c4b5a6978]` is that folder and nothing else:
- * - the texts are equal (short text stays exact);
- * - the engine compacted it (`compact_timeline_text`: the record reached the engine whole, the
- *   common case), and the length, the digest and the exact prefix agree;
- * - it is the transport's bound on a record the transport projected, and the digest and the exact
- *   prefix agree.
- * Machine and component must be NORMALIZED before they are compared (see `provenanceAgrees`): the
- * engine trims them before it compacts them.
+/** The native engine folds ASCII in digests for Windows sources, channels and providers.
+ * The transport may already have bounded a source using its original case. Prefixes
+ * always stay exact, including any text that looks like a redaction token.
  */
-export function timelineTextMatches(originValue: string, recordValue: string): boolean {
+export function timelineTextMatches(
+  originValue: string,
+  recordValue: string,
+  field: "source" | "channel" | "provider" = "source",
+): boolean {
   if (originValue === recordValue) return true;
-  const exactPrefix = (valuePrefix: string, otherPrefix: string) => valuePrefix === otherPrefix;
-  return (
-    isEngineCompactionOf(
-      originValue,
-      recordValue,
-      ENGINE_TIMELINE_IDENTITY_TEXT_BYTES,
-      ENGINE_TIMELINE_SUFFIX,
-      true,
-      exactPrefix,
-    ) || matchesTransportBound(originValue, recordValue, exactPrefix) === true
-  );
+  const limit = ENGINE_TIMELINE_IDENTITY_TEXT_BYTES;
+  if (field !== "source") return originValue === boundUtf8WithDigest(recordValue, limit, true);
+  if (originValue === boundUtf8WithDigest(recordValue, limit)) return true;
+  const path = recordValue.replace(/^\p{White_Space}+/u, "");
+  const windows = /^[a-zA-Z]:/.test(path) || (!path.startsWith("/") && path.includes("\\"));
+  return windows && originValue === boundUtf8WithDigest(recordValue, limit, true);
 }
 
 /**
@@ -315,16 +300,9 @@ export function timelineTextMatches(originValue: string, recordValue: string): b
  * engine's display compaction (`compact_display_text`) of a value over 4096 bytes, whose kept prefix
  * is redacted afterwards and so is compared with the redaction tokens as wildcards.
  */
-export function evidenceTextMatches(evidenceValue: string, recordValue: string): boolean {
+export function evidenceTextMatches(evidenceValue: string, recordValue: string, foldAscii = false): boolean {
   return (
-    isEngineCompactionOf(
-      evidenceValue,
-      recordValue,
-      ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES,
-      ENGINE_DISPLAY_SUFFIX,
-      false,
-      matchesWithTokens,
-    ) || redactedValueMatches(evidenceValue, recordValue)
+    isDisplayCompactionOf(evidenceValue, recordValue) || redactedValueMatches(evidenceValue, recordValue, foldAscii)
   );
 }
 
@@ -405,16 +383,16 @@ export function evidenceMatchesRecord(
   value: DiagnosisEventEvidence,
   record: EvtxRecord,
 ): boolean {
-  if (value.eventId !== record.eventId) return false;
+  if (!isWindowsEvent(record) || value.eventId !== record.eventId) return false;
   // Record identity first: it is a string compare, so a live tail does not build patterns for every
   // record that merely shares the event ID.
   const own = recordIdentityText(record);
   if (own === null) return false;
   const named = evidenceIdentityText(value);
   if (named === null || named !== own) return false;
-  if (!evidenceTextMatches(value.provider, record.provider)) return false;
-  if (value.channel && !evidenceTextMatches(value.channel, record.channel)) return false;
-  if (value.machine && !evidenceTextMatches(value.machine, record.computer)) return false;
+  if (!evidenceTextMatches(value.provider, record.provider, true)) return false;
+  if (value.channel && !evidenceTextMatches(value.channel, record.channel, true)) return false;
+  if (value.machine && !evidenceTextMatches(value.machine, record.computer, true)) return false;
   if (value.source && !evidenceTextMatches(value.source, record.sourceLabel)) return false;
   return true;
 }
@@ -486,6 +464,7 @@ export function buildEvidenceIndex(records: readonly EvtxRecord[]): EvidenceInde
     else index.set(key, [record]);
   };
   for (const record of records) {
+    if (!isWindowsEvent(record)) continue;
     const identity = recordIdentityText(record);
     if (identity !== null) add(identityKey(record.eventId, identity), record);
     // The origin the engine builds from a record with a refused identity carries another one.
@@ -559,12 +538,11 @@ export interface FindingScope {
  * Two references are the same when everything the matcher reads from them is the same: citing one
  * event twice is one reference, while the same record ID from two sources is two.
  */
-function referenceKey(value: DiagnosisEventEvidence): string {
+function referenceKey(value: DiagnosisEventEvidence, identity: string | null): string {
   return JSON.stringify([
     value.eventId,
-    value.recordIdText ?? null,
-    value.fallbackIdentity ?? null,
-    value.recordId,
+    identity,
+    identity === null ? value.fallbackIdentity || null : null,
     value.provider,
     value.channel ?? null,
     value.machine ?? null,
@@ -594,10 +572,10 @@ export function scopeForFinding(
   let noUsableIdentity = 0;
   for (const evidence of finding.evidence) {
     if (evidence.kind !== "event") continue;
-    const key = referenceKey(evidence.value);
+    const identity = evidenceIdentityText(evidence.value);
+    const key = referenceKey(evidence.value, identity);
     if (seen.has(key)) continue;
     seen.add(key);
-    const identity = evidenceIdentityText(evidence.value);
     if (identity === null) {
       noUsableIdentity += 1;
       continue;

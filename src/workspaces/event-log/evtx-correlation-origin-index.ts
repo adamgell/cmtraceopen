@@ -12,7 +12,7 @@
  *
  * The origin is what the ENGINE made of the record, and the engine changes three things on the way
  * (event_log/timeline.rs, analysis_session.rs): it compacts every identity text over 256 UTF-8 bytes
- * into its own `...[{len} bytes; digest={hex}]` form, it trims machine and component and drops
+ * into a bounded prefix and digest, trims machine and component and drops
  * placeholder words BEFORE it compacts them, and it rewrites a record identity it refuses before it
  * builds the origin. The join reproduces each (`timelineTextMatches`, `provenanceAgrees`,
  * `engineTimelineRecordIdentity`) and does not compare text any other way.
@@ -32,8 +32,8 @@
  * - Nothing here holds a record id: `EvtxRecord.id` is renumbered on every merge, so a result is
  *   held by record OBJECT and resolved at use time.
  */
-import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
-import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
+import { boundUtf8WithDigest, trimUnicodeWhitespace } from "../../lib/bounded-utf8";
+import { analysisRecordInput, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
 import { bundleOfSource } from "./evtx-collector-bundle";
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import { countScopeReferences, type EvtxRecordScopeCounts } from "./evtx-filter";
@@ -123,7 +123,7 @@ const NO_PROVENANCE = new Set([
  * for empty or a placeholder word. It runs BEFORE the 256-byte compaction.
  */
 export function normalizedProvenance(value: string): string | null {
-  const trimmed = value.trim();
+  const trimmed = trimUnicodeWhitespace(value);
   if (trimmed === "") return null;
   const lowered = trimmed.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
   return NO_PROVENANCE.has(lowered) ? null : trimmed;
@@ -139,14 +139,17 @@ export function normalizedProvenance(value: string): string | null {
  * A record the transport projected (over 8 MiB) reached the engine already bounded to the identity
  * limit, so the engine normalized the BOUNDED text; that order is accepted too.
  */
-export function provenanceAgrees(origin: string | null, record: string): boolean {
+export function provenanceAgrees(
+  origin: string | null,
+  record: string,
+  field: "machine" | "component" = "machine",
+): boolean {
   const normalized = normalizedProvenance(record);
-  if (origin === null) return normalized === null;
-  if (normalized !== null && timelineTextMatches(origin, normalized)) return true;
-  const seen = normalizedProvenance(
-    boundUtf8WithDigest(record, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT),
-  );
-  return seen !== null && seen === origin;
+  if (origin === normalized) return true;
+  const limit = EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT;
+  const fold = field === "machine";
+  if (normalized !== null && origin === boundUtf8WithDigest(normalized, limit, fold)) return true;
+  return origin === normalizedProvenance(boundUtf8WithDigest(record, limit, fold));
 }
 
 /**
@@ -168,8 +171,8 @@ export function originIdentityText(origin: EventOrigin): string | null {
  */
 function fieldsAgree(origin: EventOrigin, record: EvtxRecord): boolean {
   if (origin.eventId !== record.eventId) return false;
-  if (!timelineTextMatches(origin.provider, record.provider)) return false;
-  if (!timelineTextMatches(origin.channel, record.channel)) return false;
+  if (!timelineTextMatches(origin.provider, record.provider, "provider")) return false;
+  if (!timelineTextMatches(origin.channel, record.channel, "channel")) return false;
   if (!timelineTextMatches(origin.source, record.sourceLabel)) return false;
   return provenanceAgrees(origin.machine, record.computer);
 }
@@ -177,54 +180,42 @@ function fieldsAgree(origin: EventOrigin, record: EvtxRecord): boolean {
 /** The largest line number a log origin carries (`u32::MAX`): a larger record id is clamped to it. */
 const LOG_LINE_MAX = 4_294_967_295;
 
-/**
- * Whether a log origin's bundle is the one the engine derived from the record's source label
- * (`bundle_from_source`, then `compact_timeline_origin`). The engine derives it from the label it
- * RECEIVED: the whole label for a record it received whole, and the transport's bounded label for
- * one the transport projected (over 8 MiB), whose file the engine then holds in that bounded form.
- * Which of the two applies is read off the origin's own file, so the bundle is judged against one
- * label and not against whichever agrees. A label with no bundle is the empty value, which agrees
- * only with an origin that has none; a bundle id the engine compacted is compared as it left it.
- */
-function bundleAgrees(origin: Extract<TimelineOrigin, { kind: "log" }>, sourceLabel: string): boolean {
-  const bounded = boundUtf8WithDigest(sourceLabel, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
-  const received = bounded !== sourceLabel && origin.file === bounded ? bounded : sourceLabel;
-  return provenanceAgrees(origin.bundle, bundleOfSource(received) ?? "");
+/** Native log identities preserve case except for the machine digest. */
+function compactLogIdentity(value: string | null, foldAscii = false): string | null {
+  return value === null ? null : boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, foldAscii);
 }
 
-/**
- * Whether a log origin is the one the engine built from an archive text row (`originKind` "log"):
- * `origin_of` in src-tauri/src/event_log/timeline.rs sets file and source to the record's source
- * label, the line to its EventRecordID clamped to a u32, the record id to the EventRecordID, the
- * machine and component to the normalized computer and provider, and the bundle from the source;
- * `compact_timeline_origin` then compacts every text over 256 bytes.
- * EVERY one of them must agree, each through the matcher that reproduces what the engine did:
- * `timelineTextMatches` for file and source, `provenanceAgrees` (normalize first, then compare) for
- * machine, component and bundle. A record id that is not a safe non-negative integer matches nothing.
- */
+/** Match the fields produced by origin_of followed by compact_timeline_origin. */
 export function logOriginNamesRecord(origin: TimelineOrigin, record: EvtxRecord): boolean {
   if (origin.kind !== "log" || record.originKind !== "log") return false;
   const id = record.eventRecordId;
   if (!Number.isSafeInteger(id) || id < 0) return false;
   if (origin.recordId !== id) return false;
   if (origin.line !== Math.min(id, LOG_LINE_MAX)) return false;
-  if (!timelineTextMatches(origin.file, record.sourceLabel)) return false;
-  if (!timelineTextMatches(origin.source, record.sourceLabel)) return false;
-  if (!provenanceAgrees(origin.machine, record.computer)) return false;
-  if (!provenanceAgrees(origin.component, record.provider)) return false;
-  return bundleAgrees(origin, record.sourceLabel);
+  const expected = archiveLogOrigin(record);
+  return expected !== null && origin.file === expected.file && origin.source === expected.source &&
+    origin.machine === expected.machine && origin.component === expected.component && origin.bundle === expected.bundle;
 }
 
 /** The log origin of the exact archive row sent to the diagnosis session. */
 export function archiveLogOrigin(record: EvtxRecord | undefined): Extract<TimelineOrigin, { kind: "log" }> | null {
   if (record?.originKind !== "log" || !Number.isSafeInteger(record.eventRecordId) || record.eventRecordId < 0) return null;
+  const file = boundUtf8WithDigest(record.sourceLabel, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+  const bundle = bundleOfSource(record.sourceLabel);
+  // Projection can truncate the bundle path or bound a field before normalization.
+  const checkProjection =
+    (file !== record.sourceLabel && bundleOfSource(file) !== bundle) ||
+    compactLogIdentity(record.provider, true) !== record.provider ||
+    compactLogIdentity(record.computer, true) !== record.computer;
+  const received = checkProjection ? analysisRecordInput(record).input.record : record;
+  const receivedBundle = received.sourceLabel === record.sourceLabel ? bundle : bundleOfSource(received.sourceLabel);
   return {
     kind: "log",
-    file: record.sourceLabel,
-    source: record.sourceLabel,
-    component: normalizedProvenance(record.provider),
-    machine: normalizedProvenance(record.computer),
-    bundle: bundleOfSource(record.sourceLabel),
+    file,
+    source: file,
+    component: compactLogIdentity(normalizedProvenance(received.provider)),
+    machine: compactLogIdentity(normalizedProvenance(received.computer), true),
+    bundle: compactLogIdentity(receivedBundle),
     line: Math.min(record.eventRecordId, LOG_LINE_MAX),
     recordId: record.eventRecordId,
   };
@@ -445,7 +436,7 @@ export interface RecordLinkCounts {
   unattributedGapOrigins: number;
   /**
    * The edges are complete, the scan is complete, no origin was unmatched, and the engine's gaps
-   * allow it: no limit or truncation left origins uncorrelated, the preview shows every gap, and
+   * allow it: there is no global gap, the source list is complete, and
    * every gap's origin was read. Only then may a record with no count be read as having no link
    * (`recordLinkStatus`).
    */
@@ -524,7 +515,7 @@ export function linkCountsByRecord(
       for (const origin of unknownLanes.values()) {
         if (
           timelineTextMatches(origin.source, record.sourceLabel) &&
-          timelineTextMatches(origin.channel, record.channel)
+          timelineTextMatches(origin.channel, record.channel, "channel")
         ) {
           unknownRecords.add(record);
           break;

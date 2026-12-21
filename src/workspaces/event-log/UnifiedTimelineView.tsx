@@ -10,6 +10,7 @@ import { LOG_MONOSPACE_FONT_FAMILY, LOG_UI_FONT_FAMILY, getLogListMetrics } from
 import { useUiStore } from "../../stores/ui-store";
 import { EvtxKindChip } from "./EvtxKindChip";
 import { chipForOriginKind } from "./evtx-kind-chip-value";
+import { buildCorrelationChains, timelineEdgeStrength } from "./evtx-correlation-chains";
 import { formatEventTime } from "./evtx-time";
 import { knownTotal } from "./evtx-correlation-load";
 import { useEvtxStore } from "./evtx-store";
@@ -197,7 +198,9 @@ const SEVERITY_COLORS: Record<TimelineSeverity, string> = {
 };
 
 function correlationEdgeLabel(edge: TimelineCorrelationEdge): string {
-  return `${edge.strength} · ${edge.confidence} · ${edge.key.kind}: ${edge.key.value}`;
+  const strength = timelineEdgeStrength(edge);
+  const label = strength === "coverageBlocked" ? "coverage blocked" : strength;
+  return `${label} · ${edge.confidence} · ${edge.key.kind}: ${edge.key.value}`;
 }
 
 export interface UnifiedTimelineViewProps {
@@ -531,15 +534,20 @@ export function UnifiedTimelineView({
   const eventItems = knownTotal(status?.eventItems);
   const correlationEdges = previewTimeline.edges;
   const coverageGaps = previewTimeline.coverageGaps;
-  const correlationCounts = useMemo(() => {
-    const result = { exact: 0, candidate: 0, ambiguous: 0 };
-    for (const edge of correlationEdges) result[edge.strength] += 1;
-    return result;
-  }, [correlationEdges]);
   // Each preview is paired with the SAME page's own total (null when it is not a trusted count).
   const totalCorrelationEdges = pagedTotal(initialPage?.totalEdges, correlationEdges.length);
   const coverageGapCount = pagedTotal(initialPage?.totalCoverageGaps, coverageGaps.length);
   const unplacedCount = pagedTotal(initialPage?.totalUnplaced, previewTimeline.unplaced.length);
+  const correlationModel = useMemo(
+    () => totalCorrelationEdges === null ? null : buildCorrelationChains({
+      items: previewTimeline.items,
+      timelineEdges: correlationEdges,
+      totalTimelineEdges: totalCorrelationEdges,
+      findings: [],
+    }),
+    [previewTimeline.items, correlationEdges, totalCorrelationEdges],
+  );
+  const correlationCounts = correlationModel?.edgeInputComplete ? correlationModel.counts : null;
   const dropped =
     unplacedCount === 0
       ? null
@@ -608,18 +616,18 @@ export function UnifiedTimelineView({
             correlations unknown
           </span>
         ) : null}
-        {totalCorrelationEdges !== null && totalCorrelationEdges > correlationEdges.length ? (
-          <span title="Correlation details are paged and bounded">
-            correlations {totalCorrelationEdges.toLocaleString()}
+        {totalCorrelationEdges !== null && totalCorrelationEdges > correlationEdges.length && (
+          <span>
+            Correlation details are paged and bounded
           </span>
-        ) : null}
-        {totalCorrelationEdges === correlationEdges.length &&
+        )}
+        {correlationCounts !== null &&
           correlationCounts.exact > 0 && (
           <span title="Unique explicit identity matches within one normalized machine">
             exact {correlationCounts.exact}
           </span>
         )}
-        {totalCorrelationEdges === correlationEdges.length &&
+        {correlationCounts !== null &&
           correlationCounts.candidate > 0 && (
           <span
             style={{ color: tokens.colorNeutralForeground4 }}
@@ -628,13 +636,21 @@ export function UnifiedTimelineView({
             candidate {correlationCounts.candidate}
           </span>
         )}
-        {totalCorrelationEdges === correlationEdges.length &&
+        {correlationCounts !== null &&
           correlationCounts.ambiguous > 0 && (
           <span
             style={{ color: tokens.colorPaletteMarigoldForeground1 }}
             title="Contradictory or duplicate exact candidates remain unresolved"
           >
             ambiguous {correlationCounts.ambiguous}
+          </span>
+        )}
+        {correlationCounts !== null && correlationCounts.coverageBlocked > 0 && (
+          <span
+            style={{ color: tokens.colorPaletteMarigoldForeground1 }}
+            title="A coverage gap prevents this relationship from being linked"
+          >
+            coverage blocked {correlationCounts.coverageBlocked}
           </span>
         )}
         {sessionKnown && coverageGapCount === null && (
@@ -763,7 +779,7 @@ export function UnifiedTimelineView({
             {totalCorrelationEdges !== null && correlationOmittedCount > 0 && (
               <div>
                 Showing the first {correlationPreview.length.toLocaleString()} of{" "}
-                {totalCorrelationEdges.toLocaleString()} correlations;{" "}
+                {totalCorrelationEdges.toLocaleString()} correlation edges.{" "}
                 {correlationOmittedCount.toLocaleString()} omitted.
               </div>
             )}

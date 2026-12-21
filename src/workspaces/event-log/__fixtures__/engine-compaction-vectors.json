@@ -61,10 +61,10 @@
       "computer": "  HOST-NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN  ",
       "origin": {
         "kind": "event",
-        "source": "C:/Cases/INC1/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...[300 bytes; digest=6186dd754c130cf0]",
-        "machine": "HOST-NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN...[300 bytes; digest=82c39e7c7fcbad99]",
-        "channel": "Microsoft-Windows-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...[257 bytes; digest=7bb0e896ef30eece]",
-        "provider": "Contoso-Provider-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...[300 bytes; digest=fb0ba3a3c376b99a]"
+        "source": "C:/Cases/INC1/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…[truncated:60043cd504133dd0]",
+        "machine": "HOST-NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN…[truncated:263b275c3b917039]",
+        "channel": "Microsoft-Windows-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…[truncated:8c148c963de9bf0e]",
+        "provider": "Contoso-Provider-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…[truncated:e1c17e63e56e901a]"
       }
     },
     {
@@ -106,7 +106,7 @@
       "computer": "HOST",
       "origin": {
         "kind": "event",
-        "source": "C:/案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案...[273 bytes; digest=cdb0f6abdcd1c18b]",
+        "source": "C:/案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案案…[truncated:fc62b40b9b4acf6b]",
         "machine": "HOST",
         "channel": "Application",
         "provider": "P"
@@ -121,10 +121,10 @@
       "computer": "  HOST  ",
       "origin": {
         "kind": "log",
-        "file": "C:/Cases/INC1/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...[300 bytes; digest=6186dd754c130cf0]",
-        "source": "C:/Cases/INC1/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...[300 bytes; digest=6186dd754c130cf0]",
+        "file": "C:/Cases/INC1/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…[truncated:6186dd754c130cf0]",
+        "source": "C:/Cases/INC1/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…[truncated:6186dd754c130cf0]",
         "machine": "HOST",
-        "component": "HOST-NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN...[300 bytes; digest=82c39e7c7fcbad99]"
+        "component": "HOST-NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN…[truncated:82c39e7c7fcbad99]"
       }
     },
     {
@@ -140,6 +140,66 @@
         "source": "C:/logs/a.log",
         "machine": "HOST",
         "component": "HOST-NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"
+      }
+    },
+    {
+      "name": "next-line-host",
+      "originKind": "event",
+      "sourceLabel": "example.evtx",
+      "channel": "System",
+      "provider": "Example",
+      "computer": "\u0085HOST\u0085",
+      "origin": {
+        "kind": "event",
+        "source": "example.evtx",
+        "machine": "HOST",
+        "channel": "System",
+        "provider": "Example"
+      }
+    },
+    {
+      "name": "bom-host",
+      "originKind": "event",
+      "sourceLabel": "example.evtx",
+      "channel": "System",
+      "provider": "Example",
+      "computer": "\ufeffHOST",
+      "origin": {
+        "kind": "event",
+        "source": "example.evtx",
+        "machine": "\ufeffHOST",
+        "channel": "System",
+        "provider": "Example"
+      }
+    },
+    {
+      "name": "next-line-placeholder",
+      "originKind": "event",
+      "sourceLabel": "example.evtx",
+      "channel": "System",
+      "provider": "Example",
+      "computer": "\u0085unknown",
+      "origin": {
+        "kind": "event",
+        "source": "example.evtx",
+        "machine": null,
+        "channel": "System",
+        "provider": "Example"
+      }
+    },
+    {
+      "name": "bom-placeholder",
+      "originKind": "event",
+      "sourceLabel": "example.evtx",
+      "channel": "System",
+      "provider": "Example",
+      "computer": "\ufeffunknown",
+      "origin": {
+        "kind": "event",
+        "source": "example.evtx",
+        "machine": "\ufeffunknown",
+        "channel": "System",
+        "provider": "Example"
       }
     }
   ],

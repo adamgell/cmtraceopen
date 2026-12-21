@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 /**
- * Regenerates the full, brushed, and finding-scoped analysis-session and diagnosis
- * replies the Event Logs screenshot spec replays.
+ * Regenerates full, brushed, resized and finding-scoped Event Logs engine inputs and replies.
  *
  * Why this exists
  * ---------------
@@ -24,17 +23,11 @@
  *
  * How it works
  * ------------
- * 1. Writes the fixture's records and gaps to `input.json` in a fresh `mkdtemp` directory under the
- *    OS temp dir. Nothing under e2e/fixtures is touched yet.
- * 2. Runs the committed, ignored, env-gated test `event_log::analysis_session::screenshot_replies::
- *    capture_event_log_replies` (src-tauri/src/event_log/analysis_session.rs) through `cargo test`,
- *    with CMTRACE_EVENT_LOG_REPLIES_INPUT pointing at that temp `input.json` and
- *    CMTRACE_EVENT_LOG_REPLIES_OUTPUT at `output.json` in the same temp directory. This script
- *    never edits a source file.
- * 3. Validates the engine output (it must exist, carry the expected sessionId and a diagnosis
- *    overview) and adds provenance (git commit, dirty flag, input and engine-source hashes).
- * 4. Only then publishes the committed input and reply files for every capture, including
- *    the full session, together through `publishFixtures`: each new file is staged
+ * 1. Writes each scope's records and gaps to a separate input file in a fresh temporary directory.
+ * 2. Runs the ignored capture_event_log_replies test for each scope with distinct temporary
+ *    input and output paths. The Rust test runs the real analysis engine.
+ * 3. Checks the session ID and diagnosis overview and adds provenance for every reply set.
+ * 4. Only then publishes every input and reply pair through `publishFixtures`. Each file is staged
  *    next to its target, existing targets are backed up, and the staged files are renamed into
  *    place (same directory, so each rename is atomic). If a rename fails, the files already
  *    renamed are restored from their backups. A failed or interrupted capture therefore leaves the
@@ -86,10 +79,9 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import {
   buildParseResult,
-  engineCaptureInputs,
-  engineCapturePaths,
+  captureInputs,
+  engineInput,
   engineInputSha256,
-  loadEngineReplies,
 } from "./event-log-data.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -166,83 +158,117 @@ function publishFixtures(pairs) {
   }
 }
 
-const captures = Object.entries(engineCaptureInputs(buildParseResult()));
-const engineSourceHash = engineSourceSha256();
+const inputs = captureInputs(buildParseResult());
+const sourceHash = engineSourceSha256();
 
 if (process.argv.includes("--check")) {
-  for (const [name, input] of captures) {
-    const { inputPath, repliesPath } = engineCapturePaths(name);
-    try {
-      const { provenance } = loadEngineReplies(name);
-      if (provenance.inputSha256 !== engineInputSha256(input) ||
-          readFileSync(inputPath, "utf8") !== JSON.stringify(input)) {
-        throw new Error("the captured input differs from the current dataset");
-      }
-      if (provenance.engineSourceSha256 !== engineSourceHash) {
-        throw new Error("the engine sources changed since capture");
-      }
-    } catch (error) {
-      console.error(`${name}: ${path.relative(REPO, repliesPath)} is stale or missing. ${error.message}`);
-      process.exitCode = 1;
+  const problems = [];
+  for (const { name, parseResult, inputPath, repliesPath } of inputs) {
+    const input = engineInput(parseResult, name);
+    if (!existsSync(inputPath) || readFileSync(inputPath, "utf8") !== JSON.stringify(input)) {
+      problems.push(`${name} input is missing or differs from the dataset`);
+    }
+    if (!existsSync(repliesPath)) {
+      problems.push(`${name} replies are missing`);
+      continue;
+    }
+    const { provenance, sessionId, diagnosis, timelineWindows } = JSON.parse(readFileSync(repliesPath, "utf8"));
+    if (sessionId !== input.sessionId || !diagnosis?.overview) {
+      problems.push(`${name} replies lack the expected session ID or diagnosis`);
+    }
+    if (!Array.isArray(timelineWindows) || timelineWindows.length !== input.timelineWindows.length) {
+      problems.push(`${name} timeline window count differs from the input`);
+    }
+    if (provenance?.inputSha256 !== engineInputSha256(parseResult, name)) {
+      problems.push(`${name} dataset changed since capture`);
+    }
+    if (provenance?.engineSourceSha256 !== sourceHash) {
+      problems.push(`${name} engine sources changed since capture`);
     }
   }
-  if (process.exitCode) {
+  if (problems.length > 0) {
+    console.error(`Event Logs captures are stale: ${problems.join("; ")}.`);
     console.error("Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.");
-  } else {
-    console.log("All Event Logs captures match the dataset and the engine sources.");
+    console.error(
+      "(The cargo test event_log::analysis_session::screenshot_replies replays the committed " +
+        "input against the committed replies on every run.)",
+    );
+    process.exit(1);
   }
-} else {
-  const tempDir = mkdtempSync(path.join(os.tmpdir(), "cmtrace-event-log-capture-"));
-  try {
-    const engineCommit = git("rev-parse", "HEAD");
-    const engineTreeDirty = git("status", "--porcelain", "--", ...DIRTY_PATHS) !== "";
-    const fixtures = [];
-    for (const [name, input] of captures) {
-      const inputPath = path.join(tempDir, `${name}-input.json`);
-      const outputPath = path.join(tempDir, `${name}-replies.json`);
-      const inputText = JSON.stringify(input);
-      writeFileSync(inputPath, inputText);
-      execFileSync(
-        "cargo",
-        ["test", "--locked", "--lib", TEST_NAME, "--", "--ignored", "--exact", "--nocapture"],
-        {
-          cwd: TAURI,
-          stdio: "inherit",
-          env: {
-            ...process.env,
-            CMTRACE_EVENT_LOG_REPLIES_INPUT: inputPath,
-            CMTRACE_EVENT_LOG_REPLIES_OUTPUT: outputPath,
-          },
-        },
-      );
-      if (!existsSync(outputPath)) throw new Error(`${name}: the capture test wrote no output`);
-      const engine = JSON.parse(readFileSync(outputPath, "utf8"));
-      if (engine.sessionId !== input.sessionId || !engine.diagnosis?.overview ||
-          engine.timelineWindows?.length !== input.timelineWindows.length) {
-        throw new Error(`${name}: the capture output is incomplete`);
-      }
+  console.log("Each Event Logs capture matches the dataset and the engine sources.");
+  process.exit(0);
+}
 
-      const replies = {
-        about: `Real EventLogAnalysisSession replies for the ${name} capture. ` +
-          "Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
-        provenance: {
-          engineCommit,
-          engineTreeDirty,
-          capturedBy: "e2e/fixtures/capture-event-log-replies.mjs",
-          inputSha256: engineInputSha256(input),
-          engineSourceSha256: engineSourceHash,
-        },
-        ...engine,
-      };
-      const targets = engineCapturePaths(name);
-      fixtures.push([targets.inputPath, inputText], [
-        targets.repliesPath,
-        JSON.stringify(replies, null, 2) + "\n",
-      ]);
-    }
-    publishFixtures(fixtures);
-    console.log(`Recorded ${captures.length} Event Logs sessions at engine commit ${engineCommit}.`);
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
+const engineCommit = git("rev-parse", "HEAD");
+const engineTreeDirty = git("status", "--porcelain", "--", ...DIRTY_PATHS) !== "";
+
+function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tempDir) {
+  const inputPath = path.join(tempDir, `${name}-input.json`);
+  const outputPath = path.join(tempDir, `${name}-output.json`);
+  const input = engineInput(parseResult, name);
+  const inputText = JSON.stringify(input);
+  writeFileSync(inputPath, inputText);
+
+  execFileSync(
+    "cargo",
+    ["test", "--locked", "--lib", TEST_NAME, "--", "--ignored", "--exact", "--nocapture"],
+    {
+      cwd: TAURI,
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        CMTRACE_EVENT_LOG_REPLIES_INPUT: inputPath,
+        CMTRACE_EVENT_LOG_REPLIES_OUTPUT: outputPath,
+      },
+    },
+  );
+  if (!existsSync(outputPath)) {
+    throw new Error("the capture test ran but wrote no output (was the test name filtered out?)");
   }
+
+  const engine = JSON.parse(readFileSync(outputPath, "utf8"));
+  if (engine.sessionId !== input.sessionId || !engine.diagnosis?.overview) {
+    throw new Error("the capture output is not an engine reply set (missing sessionId or diagnosis)");
+  }
+  if (
+    !Array.isArray(engine.timelineWindows) ||
+    engine.timelineWindows.length !== input.timelineWindows.length
+  ) {
+    throw new Error("the capture output holds no reply for some timeline window that was asked for");
+  }
+  const replies = {
+    about:
+      "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the " +
+      "records in event-log-data.ts. Do not edit by hand. Regenerate with " +
+      "`node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine " +
+      "was built from.",
+    provenance: {
+      engineCommit,
+      engineTreeDirty,
+      capturedBy: "e2e/fixtures/capture-event-log-replies.mjs",
+      inputSha256: engineInputSha256(parseResult, name),
+      engineSourceSha256: sourceHash,
+    },
+    ...engine,
+  };
+  const repliesText = JSON.stringify(replies, null, 2) + "\n";
+
+  console.log(
+    `captured ${path.relative(REPO, repliesPath)} ` +
+      `(outcome ${replies.diagnosis.overview.outcome}, ` +
+      `${replies.diagnosis.overview.findingCount} findings, ` +
+      `${replies.timelineWindows.length} timeline windows, commit ${engineCommit})`,
+  );
+  return [
+    [targetInput, inputText],
+    [repliesPath, repliesText],
+  ];
+}
+
+const tempDir = mkdtempSync(path.join(os.tmpdir(), "cmtrace-event-log-capture-"));
+try {
+  const pairs = inputs.flatMap((input) => capture(input, tempDir));
+  publishFixtures(pairs);
+} finally {
+  rmSync(tempDir, { recursive: true, force: true });
 }
