@@ -350,6 +350,18 @@ fn rotation_dispatch_rejects_unrelated_phrases_and_stale_exception_context() {
     let mut mismatches = Vec::new();
     for body in [
         "KeyRotation failed.",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.`1[T].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`[T].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`0[T].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`1[TKey,TValue].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`2[T].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`18446744073709551616[T].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`1[].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`1[T.Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`1[T]Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`1[retry pending].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`1[T].Rotate later",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n2026-07-30T13:05:02.1234567-04:00 Other task.\n   at Synthetic.Inventory`1[T].Rotate()",
         "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[]()",
         "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[T()",
         "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[T,]()",
@@ -433,6 +445,8 @@ fn rotation_dispatch_accepts_generic_method_frames_after_a_short_exception() {
     let exception = "Could not roll the inventory log over.\nIOException: Access denied.";
     for frame in [
         "   at Synthetic.Inventory.Rotate[T]()",
+        "   at Synthetic.Inventory`1[T].Rotate()",
+        "   at Synthetic.Inventory`2[System.String, System.Int32].Rotate[TResult](String path)",
         "   at Synthetic.Inventory.Rotate[TKey,TValue](String path)",
         "   at Synthetic.Inventory.Rotate[System.String, System.Int32](String path)",
     ] {

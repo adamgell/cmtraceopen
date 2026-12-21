@@ -487,15 +487,19 @@ fn looks_like_dotnet_exception(line: &str) -> bool {
 
 fn is_dotnet_method_frame(line: &str) -> bool {
     static FRAME: OnceLock<Regex> = OnceLock::new();
-    FRAME
-        .get_or_init(|| {
-            const TYPE: &str = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*";
-            Regex::new(&format!(
-                r"^[ \t]+at[ \t]+(?:\w+\.)+(?:\w+(?:\[{TYPE}(?:,[ \t]*{TYPE})*\])?|\.c?ctor)\([^)]*\)"
-            ))
-            .expect("Device Inventory .NET method frame regex must compile")
+    let frame = FRAME.get_or_init(|| {
+        const TYPE: &str = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*";
+        let args = format!(r"{TYPE}(?:,[ \t]*{TYPE})*");
+        Regex::new(&format!(
+            r"^[ \t]+at[ \t]+(?:\w+\.)*\w+(?:`(?P<arity>[1-9][0-9]*)\[(?P<args>{args})\])?\.(?:\w+(?:\[{args}\])?|\.c?ctor)\([^)]*\)"
+        ))
+        .expect("Device Inventory .NET method frame regex must compile")
+    });
+    frame.captures(line).is_some_and(|caps| {
+        caps.name("arity").is_none_or(|arity| {
+            arity.as_str().parse::<usize>().ok() == Some(caps["args"].split(',').count())
         })
-        .is_match(line)
+    })
 }
 
 fn has_dotnet_exception_type(line: &str, next_line: Option<&str>) -> bool {
