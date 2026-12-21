@@ -231,22 +231,19 @@ export function EventLogWorkspace() {
   const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
   const visibleRecords = useMemo(
     () =>
-      isLoading
-        ? []
-        : selectVisibleRecords({
-            records,
-            selectedChannels,
-            filterLevels,
-            nowEpoch,
-            filterEventIds,
-            filterSearch,
-            quickFilter,
-            visibleColumns: columnOrder,
-            timeZoneMode,
-            timeWindow,
-          }),
+      selectVisibleRecords({
+        records,
+        selectedChannels,
+        filterLevels,
+        nowEpoch,
+        filterEventIds,
+        filterSearch,
+        quickFilter,
+        visibleColumns: columnOrder,
+        timeZoneMode,
+        timeWindow,
+      }),
     [
-      isLoading,
       records,
       selectedChannels,
       filterLevels,
@@ -265,8 +262,8 @@ export function EventLogWorkspace() {
   // summary of `visibleRecords` above instead of the bar running a second pass. The summary is
   // keyed by the store's load generation, which every new load, refresh, source change and reset
   // bumps, so the bar never shows it against another source. Nothing is published while a query
-  // runs (`visibleRecords` is empty then) or when the read produced nothing (a refused or failed
-  // load): "0 events, 0 errors" would read as a clean result, and those counts are unknown. The
+  // runs or when the read produced nothing (a refused or failed load). Empty counts would
+  // suggest a clean result while the totals are still unknown. The
   // summary is cleared on unmount.
   const loadGeneration = useEvtxStore((s) => s.loadGeneration);
   const loadedChannels = useEvtxStore((s) => s.loadedChannels);

@@ -15,7 +15,7 @@ import { useEvtxStore } from "./evtx-store";
 import { useMarkerStore } from "../../stores/marker-store";
 import type { DiagnosisSummary, EvtxRecord } from "./types";
 
-const RECORD: EvtxRecord = {
+const RECORD: EvtxRecord & { timestampEpoch: number } = {
   id: 1,
   eventRecordId: 101,
   timestamp: "2026-08-18T12:00:00Z",
@@ -473,7 +473,7 @@ describe("EvtxInsightsRail", () => {
           ...RECORD,
           id,
           eventRecordId: RECORD.eventRecordId + id,
-          timestampEpoch: RECORD.timestampEpoch! + id * 1000,
+          timestampEpoch: RECORD.timestampEpoch + id * 1000,
         }));
         useEvtxStore.setState({ records, selectedRecordId: 2, timeWindow: "all" });
         useEvtxLayoutStore.setState({ railTab: "details" });

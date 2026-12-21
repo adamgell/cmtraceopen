@@ -1440,9 +1440,7 @@ describe("EventLogWorkspace fixtures", () => {
     seedFixtureEvents();
     render(<EventLogWorkspace />);
 
-    const eventRow = recordGridRows(document.body)[0];
-    expect(eventRow).toBeDefined();
-    fireEvent.click(eventRow!);
+    fireEvent.click(requireSelector("[data-evtx-marker-key]"));
 
     // A row click switches the rail to Details; the tab now reads "Event {id}".
     expect(screen.getByRole("tab", { name: "Event 1000" })).toHaveAttribute("aria-selected", "true");
@@ -1459,6 +1457,22 @@ describe("EventLogWorkspace fixtures", () => {
     expect(screen.getByText(/<EventID>1000<\/EventID>/)).toBeInTheDocument();
   });
 
+  it("keeps Details navigation available for rows displayed during a live query", () => {
+    seedFixtureEvents();
+    const [first] = useEvtxStore.getState().records;
+    const second = { ...first, id: first.id + 1, eventRecordId: first.eventRecordId + 1 };
+    useEvtxStore.setState({ records: [first, second], isLoading: true });
+    render(<EventLogWorkspace />);
+    expect(recordGridRows(document.body)).toHaveLength(2);
+    fireEvent.click(requireSelector("[data-evtx-marker-key]"));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(first.id);
+    const detail = screen.getByRole("region", { name: "Event log details" });
+    const next = within(detail).getByRole("button", { name: /\bnext\b/i });
+    expect(next).toBeEnabled();
+    fireEvent.click(next);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(second.id);
+  });
+
   it("reopens a hidden rail on Details when a row is clicked, even from the Insights tab", () => {
     seedFixtureEvents();
     useEvtxLayoutStore.setState({ panels: { channels: true, insights: false, dock: false } });
@@ -1466,7 +1480,7 @@ describe("EventLogWorkspace fixtures", () => {
     const rail = document.querySelector<HTMLElement>('[data-evtx-region="rail"]');
     expect(rail).not.toBeVisible();
 
-    fireEvent.click(recordGridRows(document.body)[0]!);
+    fireEvent.click(requireSelector("[data-evtx-marker-key]"));
 
     expect(rail).toBeVisible();
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
@@ -1476,7 +1490,7 @@ describe("EventLogWorkspace fixtures", () => {
     seedFixtureEvents();
     render(<EventLogWorkspace />);
     const rail = document.querySelector<HTMLElement>('[data-evtx-region="rail"]');
-    const firstRow = () => recordGridRows(document.body)[0]!;
+    const firstRow = () => requireSelector("[data-evtx-marker-key]");
 
     fireEvent.click(firstRow());
     const selectedId = useEvtxStore.getState().selectedRecordId;
@@ -1505,14 +1519,14 @@ describe("EventLogWorkspace fixtures", () => {
       records: [only, { ...only, id: only.id + 1, eventRecordId: only.eventRecordId + 1 }],
     });
     render(<EventLogWorkspace />);
-    fireEvent.click(recordGridRows(document.body)[0]!);
+    fireEvent.click(requireSelector("[data-evtx-marker-key]"));
     const first = useEvtxStore.getState().selectedRecordId;
     act(() => {
       useEvtxLayoutStore.getState().setRailTab("insights");
       useEvtxLayoutStore.getState().setPanel("insights", false);
     });
 
-    const row = recordGridRows(document.body)[0]!;
+    const row = requireSelector("[data-evtx-marker-key]");
     row.focus();
     fireEvent.keyDown(row, { key: "ArrowDown" });
 
@@ -1553,6 +1567,7 @@ describe("EventLogWorkspace fixtures", () => {
     // A tail batch with an older record renumbers every id; the selected record is the same
     // record at a new id, so nothing scrolls.
     virtualizerState.scrollToIndex.mockClear();
+    if (only.timestampEpoch === null) throw new Error("Expected a timed fixture record before live-tail renumbering");
     const older = { ...only, eventRecordId: only.eventRecordId - 10, timestampEpoch: only.timestampEpoch - 1000 };
     const renumbered = [older, only, two[1]].map((record, index) => ({ ...record, id: index }));
     act(() => useEvtxStore.setState({ records: renumbered, selectedRecordId: 2 }));
