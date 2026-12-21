@@ -1667,10 +1667,11 @@ pub fn correlate_timeline(
         .chain(unplaced.iter().map(|item| (&item.origin, item.omission)));
     let omissions = retained_omissions(rows.clone(), &[], &[]);
     let prior: Vec<_> = omissions.iter().collect();
-    let (edges, gaps, _) = correlate_origins_with_prior_gaps(
+    let (edges, gaps, _) = correlate_origins_inner(
         rows.map(|(origin, _)| origin),
         std::iter::empty(),
         &prior,
+        items,
     );
     (edges, gaps)
 }
@@ -1799,8 +1800,12 @@ pub fn event_record_fields(origin: &TimelineOrigin) -> Option<impl Eq + std::has
 
 // Native digests and explicit copies have already been deduplicated. One
 // navigation ID can still represent more than one distinct observation.
-fn conflicting_event_ids<'a>(origins: &[&'a TimelineOrigin]) -> HashSet<&'a str> {
-    let mut first_by_id = HashMap::<&str, (&TimelineOrigin, bool)>::new();
+fn conflicting_event_ids<'a>(
+    origins: &[&'a TimelineOrigin],
+    placed: &'a [TimelineItem],
+    reused: &mut bool,
+) -> HashSet<&'a str> {
+    let mut first_by_id = HashMap::<&str, (&TimelineOrigin, bool, Option<i64>)>::new();
     let mut conflicts = HashSet::new();
     for &origin in origins {
         let TimelineOrigin::Event {
@@ -1816,13 +1821,35 @@ fn conflicting_event_ids<'a>(origins: &[&'a TimelineOrigin]) -> HashSet<&'a str>
         }
         let id = stable_id.as_str();
         let native = observation_digest.is_some();
-        if let Some((first, first_native)) = first_by_id.get(id) {
+        if let Some((first, first_native, _)) = first_by_id.get(id) {
             // Equal public keys cannot establish a replay across the JSON boundary.
             if native || *first_native || event_copy_key(first) != event_copy_key(origin) {
                 conflicts.insert(id);
             }
         } else {
-            first_by_id.insert(id, (origin, native));
+            first_by_id.insert(id, (origin, native, None));
+        }
+    }
+    // Separate JSON snapshots can assign one navigation ID to different occurrences.
+    for item in placed {
+        let TimelineOrigin::Event {
+            stable_id,
+            record_id,
+            record_id_text,
+            ..
+        } = &item.origin
+        else {
+            continue;
+        };
+        if is_transport_projected(&item.origin) {
+            continue;
+        }
+        if let Some((_, _, first_time)) = first_by_id.get_mut(stable_id.as_str()) {
+            if *first_time.get_or_insert(item.timestamp_ms) != item.timestamp_ms {
+                conflicts.insert(stable_id.as_str());
+                *reused |=
+                    *record_id != 0 || usable_record_text(record_id_text.as_deref()).is_some();
+            }
         }
     }
     conflicts
@@ -1842,6 +1869,19 @@ pub fn correlate_origins_with_prior_gaps<'a>(
     origins: impl IntoIterator<Item = &'a TimelineOrigin>,
     omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
     prior_gaps: &[&TimelineCoverageGap],
+) -> (
+    Vec<TimelineCorrelationEdge>,
+    Vec<TimelineCoverageGap>,
+    Vec<TimelineCoverageGap>,
+) {
+    correlate_origins_inner(origins, omitted_origins, prior_gaps, &[])
+}
+
+fn correlate_origins_inner<'a>(
+    origins: impl IntoIterator<Item = &'a TimelineOrigin>,
+    omitted_origins: impl IntoIterator<Item = &'a TimelineOrigin>,
+    prior_gaps: &[&TimelineCoverageGap],
+    placed: &'a [TimelineItem],
 ) -> (
     Vec<TimelineCorrelationEdge>,
     Vec<TimelineCoverageGap>,
@@ -1973,7 +2013,7 @@ pub fn correlate_origins_with_prior_gaps<'a>(
         .into_iter()
         .map(|origin| (origin, is_omitted_peer(origin)));
     records.found |= !reused_originals.is_empty();
-    let conflicting_ids = conflicting_event_ids(&origins);
+    let conflicting_ids = conflicting_event_ids(&origins, placed, &mut records.found);
     let (observations, compacted): (Vec<_>, Vec<_>) = origins
         .iter()
         .copied()

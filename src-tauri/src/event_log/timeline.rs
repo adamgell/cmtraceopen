@@ -553,6 +553,7 @@ fn event_occurrences<'a>(
 ) -> Vec<EventOccurrence> {
     // Borrow the IDs during planning so large input retains no second owned copy of every ID.
     let mut by_id = HashMap::new();
+    let mut mixed_bases = std::collections::HashSet::new();
     for (origin, timestamp) in origins.clone() {
         if let TimelineOrigin::Event {
             stable_id,
@@ -562,7 +563,7 @@ fn event_occurrences<'a>(
         {
             let (first, first_origin, first_time, reused, _) = by_id
                 .entry(event_origin_base_id(stable_id))
-                .or_insert((None, None, None, false, 0));
+                .or_insert((None, None::<&TimelineOrigin>, None, false, 0));
             if is_transport_projected(origin) {
                 continue;
             }
@@ -571,6 +572,11 @@ fn event_occurrences<'a>(
             }
             // Compare public evidence before overlap projection hides a restored row.
             if let Some(previous) = *first_origin {
+                if matches!(previous, TimelineOrigin::Event { observation_digest: prior, .. }
+                    if prior.is_some() != observation_digest.is_some())
+                {
+                    mixed_bases.insert(event_origin_base_id(stable_id));
+                }
                 if !*reused && (first.is_none() || observation_digest.is_none()) {
                     *reused = event_record_fields(previous) != event_record_fields(origin);
                 }
@@ -582,10 +588,29 @@ fn event_occurrences<'a>(
             }
         }
     }
+    let mut native_times = HashMap::new();
+    if !mixed_bases.is_empty() {
+        for (origin, timestamp) in origins.clone() {
+            if let TimelineOrigin::Event {
+                stable_id,
+                observation_digest: Some(_),
+                ..
+            } = origin
+            {
+                let base = event_origin_base_id(stable_id);
+                if mixed_bases.contains(base) && !is_transport_projected(origin) {
+                    native_times
+                        .entry((base, event_record_fields(origin)))
+                        .or_insert_with(std::collections::HashSet::new)
+                        .insert(timestamp);
+                }
+            }
+        }
+    }
     let mut occupied = std::collections::HashSet::new();
     origins
         .enumerate()
-        .map(|(position, (origin, _))| {
+        .map(|(position, (origin, timestamp))| {
             let TimelineOrigin::Event {
                 stable_id,
                 observation_digest,
@@ -618,7 +643,15 @@ fn event_occurrences<'a>(
                 // Restored-only rows remain visible to the reuse detector. Adding a
                 // marker here would drop their occurrence suffixes from the sort key.
                 repeated: first.is_some() && *reused,
-                restored_overlap: first.is_some() && observation_digest.is_none(),
+                restored_overlap: first.is_some()
+                    && observation_digest.is_none()
+                    && native_times
+                        .get(&(base, event_record_fields(origin)))
+                        .is_some_and(|times| {
+                            timestamp.is_none()
+                                || times.contains(&None)
+                                || times.contains(&timestamp)
+                        }),
             }
         })
         .collect()

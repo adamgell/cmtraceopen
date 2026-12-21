@@ -1389,6 +1389,54 @@ mod native_observation_identity {
         }
     }
 
+    fn restored_rows(rows: &[EvtxRecord]) -> UnifiedTimeline {
+        serde_json::from_str(&serde_json::to_string(&build(&[], rows)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn direct_correlation_distinguishes_separately_restored_times() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_timeline, TimelineCorrelationConfidence,
+        };
+
+        let mut peer = activity_event();
+        peer.event_record_id += 1;
+        let mut pair = restored_rows(&[activity_event(), peer]);
+        assert_eq!(pair.edges[0].strength, TimelineCorrelationStrength::Exact);
+        let mut later = activity_event();
+        later.timestamp_epoch = Some(2_000);
+        pair.items.extend(restored_rows(&[later]).items);
+        let (edges, _) = correlate_timeline(&pair.items, &pair.unplaced);
+        assert!(
+            edges
+                .iter()
+                .all(|edge| edge.strength != TimelineCorrelationStrength::Exact
+                    && edge.confidence != TimelineCorrelationConfidence::High),
+            "{edges:?}"
+        );
+    }
+
+    #[test]
+    fn restored_activity_pair_survives_distinct_record_reuse() {
+        let mut peer = activity_event();
+        peer.event_record_id += 1;
+        let mut later = activity_event();
+        later.timestamp_epoch = Some(2_000);
+        later.activity_id = Some("{second-activity}".into());
+        let rows = [activity_event(), peer, later];
+        let together = build(&[], &rows);
+        assert_eq!(together.edges.len(), 1);
+        assert_eq!(
+            together.edges[0].strength,
+            TimelineCorrelationStrength::Exact
+        );
+        let mut restored = restored_rows(&rows[..2]);
+        assert_eq!(restored.edges, together.edges);
+        append(&mut restored, &[], &rows[2..]);
+        assert!(restored.coverage_gaps.contains(&event_record_reuse_gap()));
+        assert_eq!(restored.edges, together.edges);
+    }
+
     #[test]
     fn restored_omission_survives_direct_row_correlation() {
         use cmtraceopen_parser::unified_timeline::{
