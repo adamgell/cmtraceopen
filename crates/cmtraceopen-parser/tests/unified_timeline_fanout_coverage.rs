@@ -386,6 +386,37 @@ fn omitted_reused_id_disproves_a_unique_partner_but_a_replay_does_not() {
 }
 
 #[test]
+fn retained_copy_omissions_keep_the_original_and_the_strongest_reason() {
+    use cmtraceopen_parser::unified_timeline::{
+        retained_omissions, TimelineOmission, TimelineOrigin,
+    };
+
+    let event = |id: &str, duplicate: Option<&str>| -> TimelineOrigin {
+        serde_json::from_value(serde_json::json!({
+            "kind": "event", "stableId": id, "duplicateOf": duplicate,
+            "source": "Live", "machine": "TESTHOST",
+            "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+            "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+            "eventId": 76, "recordId": 7, "activityId": "shared-activity"
+        }))
+        .expect("restored event")
+    };
+    let original = event("activity-a", None);
+    let copy = event("activity-a-1", Some("activity-a"));
+    let projected = (&original, Some(TimelineOmission::ProjectedPeer));
+    let capped = (&copy, Some(TimelineOmission::MissingPeer));
+    for rows in [[projected, capped], [capped, projected]] {
+        let gaps = retained_omissions(rows.into_iter(), &[], &[]);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].source, "activity-a");
+        assert_eq!(
+            TimelineOmission::from_reason(&gaps[0].reason),
+            Some(TimelineOmission::MissingPeer)
+        );
+    }
+}
+
+#[test]
 fn omitted_restored_copy_with_conflicting_activity_preserves_record_reuse() {
     use cmtraceopen_parser::unified_timeline::{
         correlate_origins, correlate_origins_with_omissions, event_record_reuse_gap, TimelineOrigin,

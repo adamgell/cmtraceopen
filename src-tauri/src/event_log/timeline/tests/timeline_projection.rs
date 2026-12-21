@@ -34,6 +34,38 @@ fn projected_epoch_and_missing_clock_keep_navigation_ids_across_chunks() {
 }
 
 #[test]
+fn refresh_copy_omissions_keeps_the_strongest_reason_in_both_orders() {
+    let event = record(1_000, "first record", EvtxLevel::Information);
+    let mut timeline = build(&[], &[event.clone(), event]);
+    assert_eq!(timeline.items.len(), 2);
+    let mut prior = Vec::new();
+    for row in &timeline.items {
+        let TimelineOrigin::Event { duplicate_of, .. } = &row.origin else {
+            panic!("expected an event");
+        };
+        let reason = if duplicate_of.is_some() {
+            TimelineOmission::MissingPeer
+        } else {
+            TimelineOmission::ProjectedPeer
+        };
+        prior.extend(retained_omissions(
+            std::iter::once((&row.origin, Some(reason))),
+            &[],
+            &[],
+        ));
+    }
+    assert_eq!(prior.len(), 2);
+    let warnings: Vec<_> = prior.iter().collect();
+    for _ in 0..2 {
+        refresh_correlations_with_limit(&mut timeline, 2, &warnings);
+        for row in &timeline.items {
+            assert_eq!(row.omission, Some(TimelineOmission::MissingPeer));
+        }
+        timeline.items.reverse();
+    }
+}
+
+#[test]
 fn missing_record_identity_distinguishes_unknown_time_from_epoch_zero() {
     let mut undated = record(None, "undated", EvtxLevel::Information);
     undated.event_record_id = 0;
