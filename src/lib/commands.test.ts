@@ -1360,7 +1360,7 @@ describe("event-log manifest commands", () => {
       coverageGaps: [delivery, notice, unread],
     };
     const batch = {
-      ...owner, mode: "polling", sequence: 1,
+      ...owner, mode: "polling", sequence: 3,
       records: [validEventRecord], coverageGaps: [delivery, notice, unread],
     };
 
@@ -1383,7 +1383,7 @@ describe("event-log manifest commands", () => {
     );
 
     it("preserves structured diagnostics in a batch and in both status replies", async () => {
-      const starting = { ...status, active: true, nextSequence: 0 };
+      const starting = { ...status, active: true, nextSequence: 0, coverageGaps: [notice, unread] };
       invokeMock.mockResolvedValueOnce(starting).mockResolvedValueOnce(status);
 
       expect(isEventLogTailBatch(batch)).toBe(true);
@@ -1422,6 +1422,40 @@ describe("event-log manifest commands", () => {
       { ...unread, unreadChannel: " " },
     ])("rejects diagnostics with invalid or unrelated provenance (%s)", (gap) => {
       expect(isEventLogTailBatch({ ...batch, coverageGaps: [gap] })).toBe(false);
+    });
+
+    it.each([
+      { ...delivery, tailSequence: 3, tailLastSequence: undefined },
+      { ...delivery, tailSequence: 4, tailLastSequence: undefined },
+      { ...delivery, tailLastSequence: 3 },
+      { ...delivery, tailLastSequence: 4 },
+    ])("rejects an owned delivery crossing the carrying sequence or Stop boundary (%s)", async (gap) => {
+      const coverageGaps = [gap];
+      expect.soft(isEventLogTailBatch({ ...batch, coverageGaps })).toBe(false);
+      invokeMock.mockResolvedValueOnce({ ...status, nextSequence: 3, coverageGaps });
+      await expect(stopEventLogTail(owner.requestId, owner.channel)).rejects.toThrow("evtx_stop_tail");
+    });
+
+    it.each([true, false])("rejects a nonzero Start counter (active=%s)", async (active) => {
+      invokeMock.mockResolvedValueOnce({ ...status, active, nextSequence: 1, coverageGaps: [] });
+      await expect(startEventLogTail(startArgs)).rejects.toThrow("evtx_start_tail");
+    });
+
+    it.each([true, false])("rejects a delivery span on Start (active=%s)", async (active) => {
+      invokeMock.mockResolvedValueOnce({ ...status, active, nextSequence: 0, coverageGaps: [delivery] });
+      await expect(startEventLogTail(startArgs)).rejects.toThrow("evtx_start_tail");
+    });
+
+    it("keeps zero-counter Start replies, unsequenced callbacks and independent sibling diagnostics", async () => {
+      const starting = { ...status, active: true, nextSequence: 0, coverageGaps: [] };
+      const callback = { source: owner.channel, kind: "tailDelivery", reason: "Subscription callback failed" };
+      const sibling = { ...delivery, source: "HOST-A/ForwardedEvents" };
+      const stopped = { ...status, nextSequence: 0, coverageGaps: [callback] };
+      invokeMock.mockResolvedValueOnce(starting).mockResolvedValueOnce(stopped);
+      await expect(startEventLogTail(startArgs)).resolves.toBe(starting);
+      expect(isEventLogTailBatch({ ...batch, sequence: 0, coverageGaps: [callback] })).toBe(true);
+      expect(isEventLogTailBatch({ ...batch, sequence: 1, coverageGaps: [sibling] })).toBe(true);
+      await expect(stopEventLogTail(owner.requestId, owner.channel)).resolves.toBe(stopped);
     });
 
     it("accepts native single-sequence delivery without a range end", async () => {

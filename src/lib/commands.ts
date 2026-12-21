@@ -1419,14 +1419,35 @@ function isEventLogTailRecord(value: unknown): value is EvtxRecord {
     Number(exactId) === value.eventRecordId;
 }
 
-export function isEventLogTailBatch(value: unknown): value is EvtxTailBatch {
+// The sender can only replay a loss after that send failed. Sibling diagnostics
+// have a separate sequence space, and callback failures have no sequence.
+function deliveryPrecedes(
+  gaps: readonly EvtxCoverageGap[],
+  source: string,
+  exclusive: number,
+): boolean {
+  return gaps.every((gap) =>
+    gap.kind !== "tailDelivery" || gap.source !== source || gap.tailSequence === undefined ||
+    (gap.tailLastSequence ?? gap.tailSequence) < exclusive
+  );
+}
+
+export function isEventLogTailBatch(
+  value: unknown,
+  sourceFor?: (requestId: string, channel: string) => string,
+): value is EvtxTailBatch {
   return isCommandRecord(value) &&
     typeof value.requestId === "string" && value.requestId.trim().length > 0 &&
     typeof value.channel === "string" && value.channel.trim().length > 0 &&
     isNonNegativeCommandCount(value.sequence) && value.sequence < Number.MAX_SAFE_INTEGER &&
     (value.mode === "subscription" || value.mode === "polling") &&
     Array.isArray(value.records) && value.records.every(isEventLogTailRecord) &&
-    isTailCoverage(value.coverageGaps);
+    isTailCoverage(value.coverageGaps) &&
+    deliveryPrecedes(
+      value.coverageGaps,
+      sourceFor?.(value.requestId, value.channel) ?? value.channel,
+      value.sequence,
+    );
 }
 
 class InvalidEventLogTailResponseError extends Error {
@@ -1494,16 +1515,23 @@ export async function startEventLogTail(args: {
 }): Promise<EvtxTailStatus> {
   const commandName = "evtx_start_tail";
   const status = await invokeCommand(commandName, args);
-  if (status.channel !== args.channel || status.requestId !== args.requestId) {
+  const source = args.remoteMachine ? `${args.remoteMachine}/${args.channel}` : args.channel;
+  if (status.channel !== args.channel || status.requestId !== args.requestId ||
+      status.nextSequence !== 0 || !deliveryPrecedes(status.coverageGaps, source, 0)) {
     throw new InvalidEventLogTailResponseError(commandName);
   }
   return status;
 }
 
-export async function stopEventLogTail(requestId: string, channel: string): Promise<EvtxTailStatus> {
+export async function stopEventLogTail(
+  requestId: string,
+  channel: string,
+  source = channel,
+): Promise<EvtxTailStatus> {
   const commandName = "evtx_stop_tail";
   const status = await invokeCommand(commandName, { requestId, channel });
-  if (status.channel !== channel || status.requestId !== requestId) {
+  if (status.channel !== channel || status.requestId !== requestId ||
+      !deliveryPrecedes(status.coverageGaps, source, status.nextSequence)) {
     throw new InvalidEventLogTailResponseError(commandName);
   }
   return status;
