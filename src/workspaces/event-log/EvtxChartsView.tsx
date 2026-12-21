@@ -374,6 +374,8 @@ function unplacedErrorWarningNote(count: number): string | null {
     : `${count.toLocaleString()} errors and warnings have no timestamp and are not placed`;
 }
 
+const HEAT_LABEL_WIDTH = 120;
+
 function HeatMapFigure({
   data,
   metrics,
@@ -400,7 +402,7 @@ function HeatMapFigure({
       <div aria-hidden="true" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
         {data.heatMap.rows.map((row) => (
           <div key={row.channel} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span style={{ ...ellipsis, flex: "0 0 120px", width: 120, fontSize: f - 2, color: tokens.colorNeutralForeground2 }}>
+            <span style={{ ...ellipsis, flex: `0 0 ${HEAT_LABEL_WIDTH}px`, width: HEAT_LABEL_WIDTH, fontSize: f - 2, color: tokens.colorNeutralForeground2 }}>
               {row.channel}
             </span>
             <div style={{ flex: 1, minWidth: 0, display: "grid", gridTemplateColumns: `repeat(${HOURS_PER_DAY}, minmax(0, 1fr))`, gap: 2 }}>
@@ -422,7 +424,7 @@ function HeatMapFigure({
             </div>
           </div>
         ))}
-        <HourAxis metrics={metrics} leading={128} />
+        <HourAxis metrics={metrics} leading={HEAT_LABEL_WIDTH} />
       </div>
       <div aria-hidden="true" style={{ display: "flex", alignItems: "center", gap: 4, fontSize: small, color: tokens.colorNeutralForeground3 }}>
         <span>None</span>
@@ -435,31 +437,33 @@ function HeatMapFigure({
       </div>
       <OmittedChannelsNote data={data} metrics={metrics} />
       <TextLogLinesNote data={data} metrics={metrics} />
-      <table style={visuallyHidden}>
-        <caption>
-          {data.omittedChannels.channels > 0
-            ? `Events per hour of day by channel. ${omittedChannelsText(data)}.`
-            : "Events per hour of day by channel"}
-        </caption>
-        <thead>
-          <tr>
-            <th scope="col">Channel</th>
-            {Array.from({ length: HOURS_PER_DAY }, (_, hour) => (
-              <th key={hour} scope="col">{`${hh(hour)}:00`}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {data.heatMap.rows.map((row) => (
-            <tr key={row.channel}>
-              <th scope="row">{row.channel}</th>
-              {row.counts.map((count, hour) => (
-                <td key={hour}>{count}</td>
+      <div style={visuallyHidden}>
+        <table>
+          <caption>
+            {data.omittedChannels.channels > 0
+              ? `Events per hour of day by channel. ${omittedChannelsText(data)}.`
+              : "Events per hour of day by channel"}
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">Channel</th>
+              {Array.from({ length: HOURS_PER_DAY }, (_, hour) => (
+                <th key={hour} scope="col">{`${hh(hour)}:00`}</th>
               ))}
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {data.heatMap.rows.map((row) => (
+              <tr key={row.channel}>
+                <th scope="row">{row.channel}</th>
+                {row.counts.map((count, hour) => (
+                  <td key={hour}>{count}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </Figure>
   );
 }
@@ -551,25 +555,27 @@ function HourlyFigure({
             : "No errors or warnings placed in an hour"}
         </span>
       </div>
-      <table style={visuallyHidden}>
-        <caption>Errors and warnings per hour of day</caption>
-        <thead>
-          <tr>
-            <th scope="col">Hour</th>
-            <th scope="col">Errors</th>
-            <th scope="col">Warnings</th>
-          </tr>
-        </thead>
-        <tbody>
-          {data.hourly.map((b) => (
-            <tr key={b.hour}>
-              <th scope="row">{`${hh(b.hour)}:00`}</th>
-              <td>{b.errors}</td>
-              <td>{b.warnings}</td>
+      <div style={visuallyHidden}>
+        <table>
+          <caption>Errors and warnings per hour of day</caption>
+          <thead>
+            <tr>
+              <th scope="col">Hour</th>
+              <th scope="col">Errors</th>
+              <th scope="col">Warnings</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {data.hourly.map((b) => (
+              <tr key={b.hour}>
+                <th scope="row">{`${hh(b.hour)}:00`}</th>
+                <td>{b.errors}</td>
+                <td>{b.warnings}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </Figure>
   );
 }

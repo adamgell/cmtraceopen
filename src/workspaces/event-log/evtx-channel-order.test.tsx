@@ -77,13 +77,9 @@ describe("orderChannelNames against the real channel pane", () => {
       if (!next) break;
       fireEvent.click(next);
     }
-    const shown = [
-      ...container.querySelectorAll<HTMLElement>('label[title], input[aria-label^="Select "]'),
-    ]
-      .map((el) =>
-        el.tagName === "LABEL" ? el.getAttribute("title")! : el.getAttribute("aria-label")!.slice("Select ".length),
-      )
-      .filter((name) => NAMES.includes(name));
+    const shown = [...container.querySelectorAll("[data-channel-row]")].map((row) =>
+      row.getAttribute("data-channel-row"),
+    );
     expect(shown).toEqual(orderChannelNames(NAMES));
   });
 });

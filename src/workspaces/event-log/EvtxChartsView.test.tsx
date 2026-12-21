@@ -138,7 +138,7 @@ describe("EvtxChartsView", () => {
     expect(screen.getByTestId("kpi-value-chains").textContent).toBe("n/a");
   });
 
-  it("qualifies a zero chain count that comes from a loaded subset of edges", () => {
+  it("withholds a zero count from a partial preview", () => {
     render(
       <EvtxChartsView
         {...props({
@@ -149,8 +149,8 @@ describe("EvtxChartsView", () => {
         })}
       />,
     );
-    expect(screen.getByTestId("kpi-value-chains").textContent).toBe("0");
-    expect(screen.getByText("0 exact, loaded edges only")).toBeInTheDocument();
+    expect(screen.getByTestId("kpi-value-chains").textContent).toBe("n/a");
+    expect(screen.getByText("Not all edges loaded")).toBeInTheDocument();
   });
 
   it("discloses channels beyond the cap in figure 1, figure 3 and the heat-map table", () => {
@@ -183,7 +183,7 @@ describe("EvtxChartsView", () => {
   it("counts only events in figure 3's unplaced note", () => {
     const unplacedLog = rec({
       originKind: "log", channel: "a.log", sourceLabel: "a.log", provider: "A", eventId: 0,
-      timestampEpoch: 0, timestamp: "",
+      timestampEpoch: null, timestamp: "",
     });
     render(<EvtxChartsView {...props({ records: [...records, unplacedLog, unplacedLog] })} />);
     const heat = screen.getByRole("figure", { name: /heat map/ });
@@ -195,7 +195,7 @@ describe("EvtxChartsView", () => {
 
   it("words figure 4's unplaced note for errors and warnings", () => {
     const unplaced = (level: "Error" | "Warning") =>
-      rec({ level, timestampEpoch: 0, timestamp: "", originKind: "log", channel: "a.log", sourceLabel: "a.log" });
+      rec({ level, timestampEpoch: null, timestamp: "", originKind: "log", channel: "a.log", sourceLabel: "a.log" });
     const { rerender } = render(<EvtxChartsView {...props({ records: [...records, unplaced("Error")] })} />);
     // `records` already holds one unplaced Error event, so the log line makes two.
     const hourly = () => screen.getByRole("figure", { name: /^Errors and warnings per hour/ });
@@ -230,7 +230,7 @@ describe("EvtxChartsView", () => {
     const row = within(table).getByRole("row", { name: /^02:00/ });
     expect(within(row).getAllByRole("cell").map((c) => c.textContent)).toEqual(["2", "1"]);
     expect(within(table).getAllByRole("row")).toHaveLength(25);
-    expect(table.style.clip).toContain("rect");
+    expect(table.parentElement?.style.clip).toContain("rect");
     expect(screen.getByText("Peak: 02:00 (3)")).toBeInTheDocument();
   });
 
@@ -548,7 +548,7 @@ describe("EvtxChartsView", () => {
     }
     for (const cell of empty) {
       expect(cell.style.border).toContain("dashed");
-      expect(cell.style.background).toBe("transparent");
+      expect(getComputedStyle(cell).backgroundColor).toBe("rgba(0, 0, 0, 0)");
     }
   });
 });

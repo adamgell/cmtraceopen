@@ -870,6 +870,32 @@ describe("EventLogWorkspace fixtures", () => {
     }
   });
 
+  it("keeps archived text out of chart channel counts and pane color positions", async () => {
+    const log = "a.zip::agent.log";
+    const names = [log, "Zeta"];
+    useEvtxStore.setState({
+      sourceMode: "files", timeWindow: "all",
+      channels: names.map((name) => ({ name, eventCount: 1, sourceType: { file: { path: name } } })),
+      loadedChannels: new Set(names), selectedChannels: new Set(names),
+      records: [
+        { ...RECORD, channel: "Zeta", sourceLabel: "Zeta" },
+        { ...RECORD, id: 2, channel: log, sourceLabel: log, originKind: "log" },
+      ],
+    });
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Charts" }));
+    try {
+      const charts = await screen.findByTestId("evtx-charts-view", {}, { timeout: 10_000 });
+      expect(charts).toHaveTextContent("1 channel · 1 text log");
+      expect(charts.querySelectorAll('[data-bar="channel"]')).toHaveLength(1);
+      const swatch = requireSelector('[data-channel-row="Zeta"] label input + span');
+      const bar = requireSelector('[data-bar="channel"]');
+      expect(getComputedStyle(bar).backgroundColor).toBe(getComputedStyle(swatch).backgroundColor);
+    } finally {
+      fireEvent.click(screen.getByRole("tab", { name: "Table" }));
+    }
+  });
+
   it("shows the Windows Logs / Applications tree with select controls", () => {
     seedFixtureEvents();
     render(<EventLogWorkspace />);

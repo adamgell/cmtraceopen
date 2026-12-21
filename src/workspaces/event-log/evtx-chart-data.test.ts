@@ -3,8 +3,6 @@ import {
   buildEvtxChartData,
   buildHideRuleQualifier,
   chartWindowLabel,
-  countTextLogSources,
-  loadedChannelCountFor,
   CHANNEL_ROW_LIMIT,
   heatStepIndex,
   hourOfDay,
@@ -15,6 +13,9 @@ import {
   type EvtxChartRecord,
 } from "./evtx-chart-data";
 import { DEFAULT_QUICK_FILTER, type EvtxQuickFilter } from "./evtx-filter";
+import { buildCorrelationChains } from "./evtx-correlation-chains";
+import type { TimelineCorrelationEdge } from "./unified-timeline";
+import { countTextLogSources, loadedChannelCountFor } from "./evtx-status-summary";
 import type { EvtxLevel } from "./types";
 
 function at(hour: number, minute = 0): number {
@@ -196,31 +197,32 @@ describe("KPIs", () => {
     expect(kpi(data, "chains").sublabel).toBe("2 exact");
   });
 
-  it("Correlation chains says when the edges are a loaded subset", () => {
-    const partial = buildEvtxChartData(
-      input([record()], {
-        chains: {
-          counts: { exact: 1, candidate: 0, ambiguous: 0, coverageBlocked: 0 },
-          edgeInputComplete: false,
-        },
-      }),
-    );
-    expect(kpi(partial, "chains").sublabel).toBe("1 exact, loaded edges only");
+  it.each(["exact", "candidate"] as const)("withholds a preview %s link that an omitted gap vetoes", (strength) => {
+    const link: TimelineCorrelationEdge = {
+      id: "link", fromId: "a", toId: "b", strength, confidence: "high",
+      key: { kind: "activityId", value: "pair" }, candidateIds: [],
+      evidence: [{ originId: "a", field: "activityId", value: "pair" }], coverage: { state: "covered" },
+    };
+    const veto: TimelineCorrelationEdge = {
+      ...link, id: "veto", coverage: { state: "gap", gap: { source: "Live", reason: "channel not collected" } },
+    };
+    const model = (timelineEdges: TimelineCorrelationEdge[]) => buildCorrelationChains({
+      items: [], timelineEdges, totalTimelineEdges: 2, findings: [],
+    });
+    const tile = (chains: EvtxChartChainSummary) => kpi(buildEvtxChartData(input([record()], { chains })), "chains");
+    const preview = model([link]);
+    const complete = model([link, veto]);
+    expect(preview.counts[strength]).toBe(1);
+    expect(complete.counts.coverageBlocked).toBe(1);
+    expect(tile(complete)).toMatchObject({ value: 0, sublabel: null });
+    expect(tile(preview)).toMatchObject({ value: null, sublabel: "Not all edges loaded" });
   });
 
-  it("Correlation chains never reads a zero from a loaded subset as definite", () => {
-    const zero = buildEvtxChartData(
-      input([record()], {
-        chains: {
-          counts: { exact: 0, candidate: 0, ambiguous: 7, coverageBlocked: 0 },
-          edgeInputComplete: false,
-        },
-      }),
-    );
-    expect(kpi(zero, "chains").value).toBe(0);
-    expect(kpi(zero, "chains").sublabel).toBe("0 exact, loaded edges only");
-    const complete = buildEvtxChartData(input([record()]));
-    expect(kpi(complete, "chains").sublabel).toBeNull();
+  it("withholds zero when a preview contains no links", () => {
+    const chains = { ...NO_CHAINS, edgeInputComplete: false };
+    expect(kpi(buildEvtxChartData(input([record()], { chains })), "chains")).toMatchObject({
+      value: null, sublabel: "Not all edges loaded",
+    });
   });
 
   it("Correlation chains has no value without a chain model", () => {
@@ -356,6 +358,20 @@ describe("hide-rule qualifier", () => {
     ).toBeNull();
   });
 
+  it.each(["multipleStrings", "allStrings"] as const)("omits empty %s hides but keeps real terms", (mode) => {
+    const empty = hide(mode, ", ;\r\n ;\t,");
+    expect(buildHideRuleQualifier([empty])).toBeNull();
+    expect(buildHideRuleQualifier([empty, hide(mode, ", Boot ;")])).toBe('excluding matching ", Boot ;"');
+  });
+
+  it.each(["oneString", "multipleWords", "allWords"] as const)("keeps literal punctuation for %s", (mode) => {
+    expect(buildHideRuleQualifier([hide(mode, ",;")])).toBe('excluding matching ",;"');
+  });
+
+  it("omits an ID list with no selectors", () => {
+    expect(buildHideRuleQualifier([hide("eventIds", ", ,")])).toBeNull();
+  });
+
   it("lists text hide rules by their query and de-duplicates", () => {
     expect(
       buildHideRuleQualifier([
@@ -374,6 +390,8 @@ describe("hide-rule qualifier", () => {
   });
 });
 
+const missingEpoch = (timestamp: string) => ({ timestamp, timestampEpoch: null });
+
 describe("hours and unplaced events", () => {
   it("places events by hour of day in the requested clock", () => {
     const epoch = Date.UTC(2026, 9, 8, 23, 30);
@@ -388,14 +406,14 @@ describe("hours and unplaced events", () => {
     const data = buildEvtxChartData(
       input([
         record({ level: "Error", hour: 5 }),
-        record({ level: "Error", timestampEpoch: 0, timestamp: "" }),
-        record({ level: "Error", timestampEpoch: null }),
+        record({ level: "Error", timestampEpoch: null, timestamp: "" }),
+        record({ level: "Error", timestampEpoch: null, timestamp: " " }),
         record({ level: "Error", timestampEpoch: Number.NaN }),
-        // CBS fall-back hour: display text kept, epoch 0 (the parser could not resolve it).
-        record({ level: "Error", timestampEpoch: 0, timestamp: "2026-11-01 01:30:00.000" }),
+        // CBS fall-back hour: display text kept, missing epoch (the parser could not resolve it).
+        record({ level: "Error", timestampEpoch: null, timestamp: "2026-11-01 01:30:00.000" }),
         // An EVTX TimeCreated that failed to parse.
-        record({ level: "Error", timestampEpoch: 0, timestamp: "not a time" }),
-        record({ level: "Error", timestampEpoch: 0, timestamp: "2026-11-01T01:30:00+0500" }),
+        record({ level: "Error", timestampEpoch: null, timestamp: "not a time" }),
+        record({ level: "Error", timestampEpoch: null, timestamp: "2026-11-01T01:30:00+0500" }),
       ]),
     );
     expect(data.unplacedCount).toBe(6);
@@ -408,14 +426,13 @@ describe("hours and unplaced events", () => {
     expect(data.channels[0].count).toBe(7);
   });
 
-  it("recovers a zero epoch only from the engine's two text formats", () => {
-    const zero = (timestamp: string) => ({ timestamp, timestampEpoch: 0 });
-    expect(hourOfDay(zero("2026-11-01T01:30:00Z"), "utc")).toBe(1);
-    expect(hourOfDay(zero("2026-11-01T01:30:00.123456+02:00"), "utc")).toBe(23);
+  it("recovers a missing epoch only from the engine's two text formats", () => {
+    expect(hourOfDay(missingEpoch("2026-11-01T01:30:00Z"), "utc")).toBe(1);
+    expect(hourOfDay(missingEpoch("2026-11-01T01:30:00.123456+02:00"), "utc")).toBe(23);
     // Zone-less ISO is read as UTC, as the backend does.
-    expect(hourOfDay(zero("2026-11-01T01:30:00.250"), "utc")).toBe(1);
-    expect(hourOfDay(zero("2026-11-01 01:30:00.000"), "utc")).toBeNull();
-    expect(hourOfDay(zero("1970-01-01T00:00:00Z"), "utc")).toBe(0);
+    expect(hourOfDay(missingEpoch("2026-11-01T01:30:00.250"), "utc")).toBe(1);
+    expect(hourOfDay(missingEpoch("2026-11-01 01:30:00.000"), "utc")).toBeNull();
+    expect(hourOfDay(missingEpoch("1970-01-01T00:00:00Z"), "utc")).toBe(0);
   });
 
   it("gives an off-order channel the same color index whatever else is visible", () => {
@@ -545,12 +562,27 @@ describe("text-log lines in the figures", () => {
     expect(data.topIds).toEqual([{ eventId: 5, provider: "P", count: 1 }]);
   });
 
+  it("preserves epoch zero and recovers missing time only for Windows events", () => {
+    const text = "2026-11-01T01:30:00Z";
+    const data = buildEvtxChartData(input([
+      record({ level: "Error", timestampEpoch: 0, timestamp: "" }),
+      record({ level: "Warning", timestampEpoch: null, timestamp: text }),
+      logLine({ level: "Warning", timestampEpoch: null, timestamp: text }),
+    ]));
+    expect(data.unplacedCount).toBe(1);
+    expect(data.unplacedEventCount).toBe(0);
+    expect(data.unplacedErrorWarningCount).toBe(1);
+    expect(data.hourly[0].errors).toBe(1);
+    expect(data.hourly[1].warnings).toBe(1);
+    expect(data.heatMap.rows[0].counts.slice(0, 2)).toEqual([1, 1]);
+  });
+
   it("separates unplaced events from unplaced text-log lines", () => {
     const data = buildEvtxChartData(
       input([
-        record({ timestampEpoch: 0, timestamp: "" }),
-        logLine({ timestampEpoch: 0, timestamp: "" }),
-        logLine({ timestampEpoch: 0, timestamp: "" }),
+        record({ timestampEpoch: null, timestamp: "" }),
+        logLine({ timestampEpoch: null, timestamp: "" }),
+        logLine({ timestampEpoch: null, timestamp: "" }),
       ]),
     );
     expect(data.unplacedCount).toBe(3);
@@ -562,7 +594,7 @@ describe("text-log lines in the figures", () => {
 
 describe("unplaced error and warning rows", () => {
   it("counts Error and Warning rows from events and text-log lines, whatever the origin", () => {
-    const none = { timestampEpoch: 0, timestamp: "" };
+    const none = { timestampEpoch: null, timestamp: "" };
     const data = buildEvtxChartData(
       input([
         record({ level: "Error", ...none }),
@@ -608,48 +640,48 @@ describe("placement under a non-UTC zone", () => {
   });
 });
 
-describe("RFC 3339 text for a zero epoch", () => {
-  const zero = (timestamp: string) => ({ timestamp, timestampEpoch: 0 });
+describe("RFC 3339 text for a missing epoch", () => {
 
-  it("accepts a space between date and time, as chrono does", () => {
-    expect(hourOfDay(zero("2026-11-01 01:30:00+02:00"), "utc")).toBe(23);
-    expect(hourOfDay(zero("2026-11-01 01:30:00Z"), "utc")).toBe(1);
-    expect(hourOfDay(zero("2026-11-01t01:30:00z"), "utc")).toBe(1);
+  it("accepts a space between date and time", () => {
+    expect(hourOfDay(missingEpoch("2026-11-01 01:30:00+02:00"), "utc")).toBe(23);
+    expect(hourOfDay(missingEpoch("2026-11-01 01:30:00Z"), "utc")).toBe(1);
+    expect(hourOfDay(missingEpoch("2026-11-01t01:30:00z"), "utc")).toBe(1);
   });
 
-  it("accepts the U+2212 minus sign in an offset, as chrono does", () => {
-    expect(hourOfDay(zero("2026-11-01T01:30:00\u221205:00"), "utc")).toBe(6);
-    expect(hourOfDay(zero("2026-11-01 01:30:00\u221205:30"), "utc")).toBe(7);
+  it("accepts the U+2212 minus sign in an offset", () => {
+    expect(hourOfDay(missingEpoch("2026-11-01T01:30:00\u221205:00"), "utc")).toBe(6);
+    expect(hourOfDay(missingEpoch("2026-11-01 01:30:00\u221205:30"), "utc")).toBe(7);
   });
 
   it("reads U+2212 only as the offset sign, not between date parts", () => {
-    expect(hourOfDay(zero("2026\u221211-01T01:30:00Z"), "utc")).toBeNull();
-    expect(hourOfDay(zero("2026-11\u221201T01:30:00Z"), "utc")).toBeNull();
+    expect(hourOfDay(missingEpoch("2026\u221211-01T01:30:00Z"), "utc")).toBeNull();
+    expect(hourOfDay(missingEpoch("2026-11\u221201T01:30:00Z"), "utc")).toBeNull();
   });
 
   it("rejects a day beyond its month, leap years included", () => {
-    expect(hourOfDay(zero("2026-02-30T01:30:00Z"), "utc")).toBeNull();
-    expect(hourOfDay(zero("2025-02-29T00:00:00Z"), "utc")).toBeNull();
-    expect(hourOfDay(zero("2026-04-31T00:00:00"), "utc")).toBeNull();
-    expect(hourOfDay(zero("2024-02-29T00:00:00Z"), "utc")).toBe(0);
-    expect(hourOfDay(zero("2000-02-29T05:00:00Z"), "utc")).toBe(5);
-    expect(hourOfDay(zero("1900-02-29T00:00:00Z"), "utc")).toBeNull();
+    expect(hourOfDay(missingEpoch("2026-02-30T01:30:00Z"), "utc")).toBeNull();
+    expect(hourOfDay(missingEpoch("2025-02-29T00:00:00Z"), "utc")).toBeNull();
+    expect(hourOfDay(missingEpoch("2026-04-31T00:00:00"), "utc")).toBeNull();
+    expect(hourOfDay(missingEpoch("2024-02-29T00:00:00Z"), "utc")).toBe(0);
+    expect(hourOfDay(missingEpoch("2000-02-29T05:00:00Z"), "utc")).toBe(5);
+    expect(hourOfDay(missingEpoch("1900-02-29T00:00:00Z"), "utc")).toBeNull();
   });
 
   it("rejects hour 24 in both forms instead of rolling to the next day", () => {
-    expect(hourOfDay(zero("2026-11-01T24:00:00Z"), "utc")).toBeNull();
-    expect(hourOfDay(zero("2026-11-01T24:00:00"), "utc")).toBeNull();
-    expect(hourOfDay(zero("2026-11-01T23:59:59Z"), "utc")).toBe(23);
+    expect(hourOfDay(missingEpoch("2026-11-01T24:00:00Z"), "utc")).toBeNull();
+    expect(hourOfDay(missingEpoch("2026-11-01T24:00:00"), "utc")).toBeNull();
+    expect(hourOfDay(missingEpoch("2026-11-01T23:59:59Z"), "utc")).toBe(23);
   });
 
-  it("still rejects a space without an offset, and leap seconds", () => {
-    expect(hourOfDay(zero("2026-11-01 01:30:00.000"), "utc")).toBeNull();
-    expect(hourOfDay(zero("2026-06-30T23:59:60Z"), "utc")).toBeNull();
+  it("keeps offsetless display text unplaced and carries leap seconds", () => {
+    expect(hourOfDay(missingEpoch("2026-11-01 01:30:00.000"), "utc")).toBeNull();
+    expect(placedEpochMs(missingEpoch("1970-01-01T00:59:60.120+01:00"))).toBe(120);
+    expect(placedEpochMs(missingEpoch("2026-06-30T23:59:60Z"))).toBe(Date.UTC(2026, 6, 1));
+    expect(placedEpochMs(missingEpoch("2026-06-30T23:59:60.250"))).toBe(Date.UTC(2026, 6, 1) + 250);
   });
 });
 
 describe("timestamp fields are range-checked before Date.parse sees the text", () => {
-  const zero = (timestamp: string) => ({ timestamp, timestampEpoch: 0 });
   // A parser that accepts everything makes any text that reaches it look placed (epoch 0), so
   // these cases fail on any engine that would be lenient, not only on the one the tests run in.
   let parse: ReturnType<typeof vi.spyOn>;
@@ -663,7 +695,7 @@ describe("timestamp fields are range-checked before Date.parse sees the text", (
   it.each([
     ["minute 75, RFC 3339", "2026-11-01T01:75:00Z"],
     ["second 75, RFC 3339", "2026-11-01T01:30:75Z"],
-    ["second 60, RFC 3339", "2026-11-01T01:30:60Z"],
+    ["second 61, RFC 3339", "2026-11-01T01:30:61Z"],
     ["minute 60, RFC 3339, space separator", "2026-11-01 01:60:00Z"],
     ["offset +24:00", "2026-11-01T01:30:00+24:00"],
     ["offset -24:00", "2026-11-01T01:30:00-24:00"],
@@ -674,25 +706,23 @@ describe("timestamp fields are range-checked before Date.parse sees the text", (
     ["offset with U+2212 and minute 60", "2026-11-01T01:30:00\u221205:60"],
     ["minute 75, zone-less", "2026-11-01T01:75:00"],
     ["second 75, zone-less", "2026-11-01T01:30:75"],
-    ["second 60, zone-less", "2026-11-01T01:30:60"],
+    ["second 61, zone-less", "2026-11-01T01:30:61"],
     ["minute 60, zone-less, fraction", "2026-11-01T01:60:00.5"],
   ])("%s is not placed and never reaches Date.parse", (_name, text) => {
-    expect(placedEpochMs(zero(text))).toBeNull();
-    expect(hourOfDay(zero(text), "utc")).toBeNull();
+    expect(placedEpochMs(missingEpoch(text))).toBeNull();
+    expect(hourOfDay(missingEpoch(text), "utc")).toBeNull();
     expect(parse).not.toHaveBeenCalled();
   });
 
   it("does not call Date.parse for a non-zero epoch or for text that is not a timestamp", () => {
     expect(placedEpochMs({ timestamp: "2026-11-01T01:75:00Z", timestampEpoch: 5 })).toBe(5);
-    expect(placedEpochMs(zero("not a time"))).toBeNull();
+    expect(placedEpochMs({ timestamp: "2026-11-01T01:30:00Z", timestampEpoch: 0 })).toBe(0);
+    expect(placedEpochMs(missingEpoch("not a time"))).toBeNull();
     expect(parse).not.toHaveBeenCalled();
   });
 });
 
 describe("a fraction of a second reaches Date.parse with exactly three digits", () => {
-  // The ES date-time format has exactly three fraction digits; chrono accepts any number of them
-  // and truncates to milliseconds, so the text is normalized rather than left to the engine.
-  const zero = (timestamp: string) => ({ timestamp, timestampEpoch: 0 });
   const ES_FORMAT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?(?:Z|[+-]\d{2}:\d{2})$/;
   let parse: ReturnType<typeof vi.spyOn>;
   beforeEach(() => {
@@ -711,32 +741,30 @@ describe("a fraction of a second reaches Date.parse with exactly three digits", 
     ["three digits", "2026-11-01t01:30:00.250z", Date.UTC(2026, 10, 1, 1, 30, 0, 250)],
     ["none", "2026-11-01T01:30:00Z", Date.UTC(2026, 10, 1, 1, 30, 0, 0)],
   ])("%s", (_name, text, expected) => {
-    expect(placedEpochMs(zero(text))).toBe(expected);
+    expect(placedEpochMs(missingEpoch(text))).toBe(expected);
     expect(parse).toHaveBeenCalledTimes(1);
     expect(String(parse.mock.calls[0][0])).toMatch(ES_FORMAT);
   });
 });
 
 describe("the largest valid minute, second and offset still place", () => {
-  const zero = (timestamp: string) => ({ timestamp, timestampEpoch: 0 });
 
   it("places minute 59, second 59 and offsets up to 23:59, with the real parser", () => {
-    expect(hourOfDay(zero("2026-11-01T01:59:59Z"), "utc")).toBe(1);
-    expect(hourOfDay(zero("2026-11-01 01:59:59Z"), "utc")).toBe(1);
-    expect(hourOfDay(zero("2026-11-01T01:59:59.999"), "utc")).toBe(1);
+    expect(hourOfDay(missingEpoch("2026-11-01T01:59:59Z"), "utc")).toBe(1);
+    expect(hourOfDay(missingEpoch("2026-11-01 01:59:59Z"), "utc")).toBe(1);
+    expect(hourOfDay(missingEpoch("2026-11-01T01:59:59.999"), "utc")).toBe(1);
     // 23:30 at +23:59 is 23:31 the day before.
-    expect(hourOfDay(zero("2026-11-01T23:30:00+23:59"), "utc")).toBe(23);
+    expect(hourOfDay(missingEpoch("2026-11-01T23:30:00+23:59"), "utc")).toBe(23);
     // 00:30 at -00:59 is 01:29 the same day.
-    expect(hourOfDay(zero("2026-11-01T00:30:00-00:59"), "utc")).toBe(1);
+    expect(hourOfDay(missingEpoch("2026-11-01T00:30:00-00:59"), "utc")).toBe(1);
     // 01:00 at +05:59 is 19:01 the day before.
-    expect(hourOfDay(zero("2026-11-01T01:00:00+05:59"), "utc")).toBe(19);
-    expect(hourOfDay(zero("2026-11-01T01:00:00\u221219:59"), "utc")).toBe(20);
-    expect(hourOfDay(zero("2026-11-01T01:00:00+00:00"), "utc")).toBe(1);
+    expect(hourOfDay(missingEpoch("2026-11-01T01:00:00+05:59"), "utc")).toBe(19);
+    expect(hourOfDay(missingEpoch("2026-11-01T01:00:00\u221219:59"), "utc")).toBe(20);
+    expect(hourOfDay(missingEpoch("2026-11-01T01:00:00+00:00"), "utc")).toBe(1);
   });
 });
 
 describe("edge whitespace is trimmed as the engine trims it", () => {
-  const zero = (timestamp: string) => ({ timestamp, timestampEpoch: 0 });
   const range = (low: number, high: number) =>
     Array.from({ length: high - low + 1 }, (_, i) => low + i);
   // The code points Rust's `str::trim` strips (`char::is_whitespace`), enumerated over all of
@@ -761,26 +789,26 @@ describe("edge whitespace is trimmed as the engine trims it", () => {
     "places text padded with %s on both sides",
     (_name, space) => {
       for (const form of forms) {
-        expect(hourOfDay(zero(`${space}${space}${form}${space}`), "utc")).not.toBeNull();
+        expect(hourOfDay(missingEpoch(`${space}${space}${form}${space}`), "utc")).not.toBeNull();
       }
-      expect(hourOfDay(zero(`${space}2026-11-01T01:30:00Z${space}`), "utc")).toBe(1);
+      expect(hourOfDay(missingEpoch(`${space}2026-11-01T01:30:00Z${space}`), "utc")).toBe(1);
     },
   );
 
   it("does not place text with a leading or trailing U+FEFF, which Rust does not trim", () => {
     for (const form of forms) {
-      expect(hourOfDay(zero(`\uFEFF${form}`), "utc")).toBeNull();
-      expect(hourOfDay(zero(`${form}\uFEFF`), "utc")).toBeNull();
-      expect(hourOfDay(zero(` \uFEFF${form}`), "utc")).toBeNull();
+      expect(hourOfDay(missingEpoch(`\uFEFF${form}`), "utc")).toBeNull();
+      expect(hourOfDay(missingEpoch(`${form}\uFEFF`), "utc")).toBeNull();
+      expect(hourOfDay(missingEpoch(` \uFEFF${form}`), "utc")).toBeNull();
     }
-    expect(placedEpochMs(zero("\uFEFF2026-11-01T01:30:00Z"))).toBeNull();
+    expect(placedEpochMs(missingEpoch("\uFEFF2026-11-01T01:30:00Z"))).toBeNull();
   });
 
   it("does not trim other zero-width or separator code points that neither engine trims", () => {
     for (const code of [0x180e, 0x200b, 0x2060]) {
       const c = String.fromCharCode(code);
-      expect(hourOfDay(zero(`${c}2026-11-01T01:30:00Z`), "utc")).toBeNull();
-      expect(hourOfDay(zero(`2026-11-01T01:30:00Z${c}`), "utc")).toBeNull();
+      expect(hourOfDay(missingEpoch(`${c}2026-11-01T01:30:00Z`), "utc")).toBeNull();
+      expect(hourOfDay(missingEpoch(`2026-11-01T01:30:00Z${c}`), "utc")).toBeNull();
     }
   });
 });

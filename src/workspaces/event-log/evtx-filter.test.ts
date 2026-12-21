@@ -226,6 +226,11 @@ describe("quick filter semantics", () => {
   it("does not constrain an empty quick filter", () => {
     expect(visible(quick())).toHaveLength(1);
   });
+  it.each(["multipleStrings", "allStrings"] as const)("hides only nonempty %s terms", (mode) => {
+    expect(visible(quick({ mode, query: ", ;\r\n ;\t,", action: "hide" }))).toHaveLength(1);
+    expect(visible(quick({ mode, query: ", Boot ;", action: "hide" }))).toHaveLength(0);
+  });
+
   it("rejects separator-only all-strings queries", () => {
     expect(visible(quick({ mode: "allStrings", query: ",,,; ;" }))).toHaveLength(0);
   });
