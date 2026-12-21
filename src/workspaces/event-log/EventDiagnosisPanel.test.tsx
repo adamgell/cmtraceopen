@@ -70,6 +70,7 @@ const finding = {
       },
     },
   ],
+  evidenceOmitted: 0,
   coverageGaps: [],
   recommendedChecks: ["Inspect the provider record."],
 };
@@ -85,6 +86,7 @@ const summary: DiagnosisSummary = {
       title: "IME coverage gap",
       summary: "The log was not captured.",
       evidence: [],
+      evidenceOmitted: 0,
       coverageGaps: [coverageGap],
       recommendedChecks: [],
     },
@@ -257,6 +259,40 @@ describe("EventDiagnosisPanel", () => {
       "Errors: 0x80070005 — Access is denied, 0xDEADBEEF (unresolved)",
     );
   });
+
+  it.each([
+    [0, []],
+    [1, ["1 evidence reference omitted."]],
+    [7, ["7 evidence references omitted."]],
+  ] as const)(
+    "discloses %i omitted evidence references for a finding with four retained",
+    (evidenceOmitted, expected) => {
+      const source = finding.evidence[0];
+      const evidence = [12, 13, 14, 15].map((recordId) => ({
+        ...source,
+        value: { ...source.value, recordId },
+      }));
+      const bounded = { ...finding, evidence, evidenceOmitted };
+      render(
+        <EventDiagnosisPanel
+          summary={{ ...summary, findings: [bounded, summary.findings[1]] }}
+        />,
+      );
+      expandDiagnosis();
+
+      const references = screen.getByText(/^Evidence:/);
+      const row = references.parentElement!;
+      expect(references.textContent?.match(/recordId=\d+/g)).toEqual([
+        "recordId=12", "recordId=13", "recordId=14", "recordId=15",
+      ]);
+      const disclosures = screen.queryAllByText(/evidence references? omitted/i);
+      expect(disclosures.map((item) => item.textContent)).toEqual(expected);
+      for (const item of disclosures) {
+        expect(row).toContainElement(item);
+        expect(item.closest("a, button, [role='button'], [role='link']")).toBeNull();
+      }
+    },
+  );
 
   it("does not treat evidence-only events as event details", () => {
     render(<EventDiagnosisPanel summary={summary} />);

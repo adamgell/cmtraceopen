@@ -1645,6 +1645,7 @@ function isDiagnosisFinding(value: unknown): value is DiagnosisFinding {
   if (
     !isDiagnosisRecord(value) ||
     !isDiagnosisEvidenceArray(value.evidence) ||
+    !isDiagnosisInteger(value.evidenceOmitted) ||
     !Array.isArray(value.coverageGaps)
   ) {
     return false;
