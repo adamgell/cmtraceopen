@@ -50,7 +50,9 @@ import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
 import {
   availableColumns,
+  discoverInsertionStrings,
   discoverMappedProperties,
+  retainedInsertionStrings,
   type EvtxColumnId,
 } from "./evtx-columns";
 import { useEvtxActiveTextColor } from "./evtx-active-state";
@@ -223,11 +225,16 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
   const toggleColumnVisible = useEvtxStore((s) => s.toggleColumnVisible);
   const moveColumnBy = useEvtxStore((s) => s.moveColumnBy);
   const resetColumns = useEvtxStore((s) => s.resetColumns);
-  // Map columns are offered only when a loaded map actually produced them, so the chooser does not
-  // fill with columns that are empty for the log in front of the operator.
+  const mappedProperties = useMemo(() => discoverMappedProperties(records), [records]);
+  const insertionCount = useMemo(() => discoverInsertionStrings(records), [records]);
+  // Keep arranged positions available when a narrower log replaces the current records.
   const choosableColumns = useMemo(
-    () => availableColumns(discoverMappedProperties(records)),
-    [records],
+    () =>
+      availableColumns(
+        mappedProperties,
+        Math.max(insertionCount, retainedInsertionStrings(columnConfig)),
+      ),
+    [mappedProperties, insertionCount, columnConfig],
   );
   const [reorderTarget, setReorderTarget] = useState<EvtxColumnId | null>(null);
   const columnLabel = (id: EvtxColumnId) =>

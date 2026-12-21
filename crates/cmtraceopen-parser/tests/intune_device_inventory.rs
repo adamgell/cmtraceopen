@@ -56,10 +56,15 @@ fn inventory_dialects_preserve_a_recorded_leap_second() {
     }
 }
 
-const PARTIAL_ROTATION_FAILURE_HEADERS: [&str; 3] = [
+const PARTIAL_ROTATION_FAILURE_HEADERS: [&str; 8] = [
+    r#"2026-07-30T13:05:01.1234567-04:00 Successfully opened "C:\Logs\Device. Failed to rotate log. 2026.txt"."#,
+    r#"2026-07-30T13:05:01.1234567-04:00 Successfully opened "C:\Logs\Log rollover failed.log"."#,
+    "2026-07-30T13:05:01.1234567-04:00 No log rollover failed.",
     "2026-07-30T13:05:01.1234567-04:00 Failed to rollback transaction.",
     "2026-07-30T13:05:01.1234567-04:00 Rotation failedover to backup.",
     "2026-07-30T13:05:01.1234567-04:00 Failed to rotateCredentials.",
+    r"2026-07-30T13:05:01.1234567-04:00 Failed to rotate C:\Logs\InventoryAdaptor.log.key. See diagnostics.log.",
+    r"2026-07-30T13:05:01.1234567-04:00 Failed to rotate C:\Program Files\InventoryAdaptor.log.key. See diagnostics.log.",
 ];
 
 #[test]
@@ -242,25 +247,366 @@ fn a_device_inventory_selection_without_a_dialect_degrades_instead_of_panicking(
 }
 
 #[test]
-fn detects_rotation_failure_from_exception_evidence_without_the_literal_wording() {
-    // The producer's rotation wording is not a fixed string. A .NET exception
-    // beneath an ISO-8601 header is sufficient evidence on its own.
-    let other_wording = "2026-07-30T13:05:01.1234567-04:00 Could not roll the inventory log over.\nSystem.UnauthorizedAccessException: Access to the path is denied.\n   at Synthetic.Inventory.Rotate()";
+fn invalid_offset_cannot_supply_or_inherit_rotation_evidence() {
+    let unrelated = "Completed an unrelated service operation.";
+    let hint = "Could not roll the inventory log over.";
+    for (first, second) in [
+        (unrelated, "Unhandled exception in service."),
+        (hint, "Unhandled exception in service."),
+        (unrelated, hint),
+        (unrelated, "Failed to rotate Device Inventory log."),
+    ] {
+        let content = format!(
+            "2026-07-30T13:05:00.0000000-04:00 {first}\n\
+             2026-07-30T13:05:01.1234567-04:90 {second}\n\
+             System.Exception: Access to the path is denied."
+        );
+        for path in ["unrelated.log", "IntuneDeviceInventory.log"] {
+            assert_eq!(detect_dialect(path, &content), None, "{path}: {content}");
+        }
+        let mixed = format!("{content}\n{ROTATION_FAILURE}");
+        let dialect = DeviceInventoryLogDialect::RotationFailure;
+        assert_eq!(detect_dialect("unrelated.log", &mixed), Some(dialect));
+        let (rows, errors) = parse_content("unrelated.log", &mixed, dialect);
+        assert_eq!(errors, 1);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].timestamp, None);
+        assert_eq!(rows[1].timezone_offset, None);
+        assert!(rows[1].message.contains("System.Exception"));
+        assert_eq!(rows[2].timezone_offset, Some(-240));
+    }
+}
 
+#[test]
+fn generic_timestamp_headers_end_rotation_exception_context() {
+    for timestamp in [
+        "2026-07-30 13:05:02Z",
+        "2026-07-30 13:05:02,456-04:00",
+        "07/30/2026 13:05:02",
+        "Jul 30 13:05:02",
+        "13:05:02",
+    ] {
+        let content = format!(
+            "2026-07-30T13:05:01.1234567-04:00 Could not roll the inventory log over.\n\
+             {timestamp} Unhandled exception in service.\n\
+             System.Exception: Access denied."
+        );
+        for path in ["unrelated.log", "IntuneDeviceInventory.log"] {
+            assert_eq!(detect_dialect(path, &content), None, "{path}: {content}");
+            let (result, selection) = parse_with_dispatcher(&content, path, content.len() as u64);
+            assert_eq!(selection.parser, ParserKind::Timestamped);
+            assert_eq!(
+                selection.implementation,
+                ParserImplementation::GenericTimestamped
+            );
+            assert_eq!(selection.specialization, None);
+            assert_eq!(selection.record_framing, RecordFraming::PhysicalLine);
+            assert_eq!(result.entries.len(), 3);
+        }
+
+        let mixed = format!("{content}\n{ROTATION_FAILURE}");
+        let dialect = DeviceInventoryLogDialect::RotationFailure;
+        assert_eq!(detect_dialect("unrelated.log", &mixed), Some(dialect));
+        let (rows, _) = parse_content("unrelated.log", &mixed, dialect);
+        assert_eq!(rows[0].severity, Severity::Info);
+        assert_eq!(rows[0].message, "Could not roll the inventory log over.");
+        assert!(rows[1].message.contains("System.Exception: Access denied."));
+        assert_eq!(rows[1].severity, Severity::Info);
+        assert_eq!(rows.last().unwrap().severity, Severity::Error);
+    }
+}
+
+#[test]
+fn generic_iso_exception_needs_inventory_evidence_in_its_own_header() {
+    for first in [
+        "Completed an unrelated service operation.",
+        "Could not roll the inventory log over.",
+    ] {
+        for exception in ["System.Exception", "System.UnauthorizedAccessException"] {
+            let content = format!(
+                "2026-07-30T13:05:01.1234567-04:00 {first}\n\
+                 2026-07-30T13:05:02.1234567-04:00 Unhandled exception in service.\n\
+                 {exception}: Access to the path is denied."
+            );
+            for path in ["unrelated.log", "IntuneDeviceInventory.log"] {
+                assert_eq!(detect_dialect(path, &content), None, "{path}: {content}");
+                let (result, selection) =
+                    parse_with_dispatcher(&content, path, content.len() as u64);
+                assert_eq!(selection.parser, ParserKind::Timestamped);
+                assert_eq!(
+                    selection.implementation,
+                    ParserImplementation::GenericTimestamped
+                );
+                assert_eq!(selection.specialization, None);
+                assert_eq!(selection.record_framing, RecordFraming::PhysicalLine);
+                assert_eq!(result.entries.len(), 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn rotation_dispatch_rejects_unrelated_phrases_and_stale_exception_context() {
+    let mut mismatches = Vec::new();
+    for body in [
+        "KeyRotation failed.",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.`1[T].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`[T].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`0[T].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`1[TKey,TValue].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`2[T].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`18446744073709551616[T].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`1[].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`1[T.Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`1[T]Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`1[retry pending].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory`1[T].Rotate later",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n2026-07-30T13:05:02.1234567-04:00 Other task.\n   at Synthetic.Inventory`1[T].Rotate()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[]()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[T()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[T,]()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[T]",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[T](String path",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[retry pending]()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at Rotate[T]()",
+        "Could not roll the inventory log over.\nIOException: Access denied.\n2026-07-30T13:05:02.1234567-04:00 Other task.\n   at Synthetic.Inventory.Rotate[T]()",
+        "Completed an unrelated service operation.\nIOException: Access denied.\n   at Synthetic.Inventory.Rotate[T]()",
+        "Key rotation failed.",
+        "Failed to rotate Device Inventory API key.",
+        "Failed to rotate Device Inventory log signing key.",
+        "Could not roll the inventory log over: \"C:\\Logs\\Device. Sample.log\". Failed to load config.\nSystem.IO.IOException: File in use.",
+        "Failed to rotate Device Inventory log signing key.\nSystem.IO.IOException: File in use.",
+        r"Failed to rotate C:\Program Files\InventoryAdaptor.log.key.",
+        r"Failed to rotate C:\Logs\InventoryAdaptor.log.key.",
+        "Device Inventory API key rollover failed.\nSystem.IO.IOException: File in use",
+        "Device Inventory log rollover succeeded.\nSystem.IO.IOException: config missing",
+        "Device Inventory API key rotation failed.\nSystem.InvalidOperationException: key unavailable",
+        "Log rotation succeeded but loading configuration failed.\nSystem.IO.IOException: config missing",
+        "Successfully completed Device Inventory log rotation.\nSystem.IO.IOException: config missing",
+        "Rotated all logs successfully, 0 failed to rotate.",
+        "Success: Device Inventory log rotation.\nSystem.IO.IOException: config missing",
+        "Failed to roll back transaction.",
+        "Failed to roll out update.",
+        "Log rotation succeeded. Failed to load config.\n---> System.IO.IOException: File in use",
+        "Log rotation settings.\nLastException = null",
+        "Log rotation settings.\nLastException: null",
+        "Log rotation settings.\nLastException: (none)",
+        "Log rotation settings.\nLastException:",
+        "Starting scheduled inventory rotation.\n2026-07-30T13:05:02.1234567-04:00\nSystem.Exception: Access to the path is denied.",
+    ] {
+        let content = format!(
+            "2026-07-30T13:05:01.1234567-04:00 {body}\n\
+             2026-07-30T13:05:03.1234567-04:00 Completed an unrelated service operation.\n\
+             2026-07-30T13:05:04.1234567-04:00 Ready"
+        );
+        for path in ["unrelated.log", "IntuneDeviceInventory.log"] {
+            let (_, selection) = parse_with_dispatcher(&content, path, content.len() as u64);
+            if detect_dialect(path, &content).is_some()
+                || selection.parser != ParserKind::Timestamped
+                || selection.implementation != ParserImplementation::GenericTimestamped
+                || selection.specialization.is_some()
+            {
+                mismatches.push((path, body, selection.implementation));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "unexpected dispatch: {mismatches:?}");
+}
+
+#[test]
+fn rotation_dispatch_accepts_win32_exception_codes() {
+    for prefix in ["", "---> "] {
+        for code in ["5", "0x80070005"] {
+            let body = format!(
+                "Could not roll the inventory log over.\n{prefix}System.ComponentModel.Win32Exception ({code}): Access to the path is denied."
+            );
+            let content = format!("2026-07-30T13:05:01.1234567-04:00 {body}");
+            let (result, selection) =
+                parse_with_dispatcher(&content, "unrelated.log", content.len() as u64);
+            assert_eq!(
+                selection.specialization,
+                Some(ParserSpecialization::IntuneDeviceInventoryRotationFailure),
+                "{body}"
+            );
+            assert_eq!(result.entries.len(), 1);
+            assert_eq!(result.entries[0].message, body);
+            assert_eq!(result.entries[0].severity, Severity::Error);
+        }
+    }
+}
+
+#[test]
+fn rotation_dispatch_accepts_a_windows_code_after_the_log_target() {
+    assert_rotation_dispatch("Failed to rotate Device Inventory log (0x80070005).");
+}
+
+#[test]
+fn rotation_dispatch_accepts_generic_method_frames_after_a_short_exception() {
+    let exception = "Could not roll the inventory log over.\nIOException: Access denied.";
+    for frame in [
+        "   at Synthetic.Inventory.Rotate[T]()",
+        "   at Synthetic.Inventory`1[T].Rotate()",
+        "   at Synthetic.Inventory`2[System.String, System.Int32].Rotate[TResult](String path)",
+        "   at Synthetic.Inventory.Rotate[TKey,TValue](String path)",
+        "   at Synthetic.Inventory.Rotate[System.String, System.Int32](String path)",
+    ] {
+        assert_rotation_dispatch(&format!("{exception}\n{frame}"));
+    }
+}
+
+#[test]
+fn rotation_dispatch_accepts_a_constructor_frame_after_an_unqualified_exception() {
+    assert_rotation_dispatch(
+        "Could not roll the inventory log over.\nIOException: Access denied.\n   at System.IO.FileStream..ctor(String path)",
+    );
+}
+
+#[test]
+fn rotation_dispatch_preserves_a_quoted_target_with_internal_punctuation() {
+    assert_rotation_dispatch(
+        "Could not roll the inventory log over: \"C:\\Logs\\Device. Sample.log\".\nSystem.IO.IOException: File in use.",
+    );
+}
+
+#[test]
+fn rotation_dispatch_keeps_exception_context_after_a_trailing_cause() {
+    assert_rotation_dispatch(
+        "Failed to rotate Device Inventory log because the file was in use.\nSystem.UnauthorizedAccessException: Access to the path is denied.\n   at Synthetic.Inventory.Rotate()",
+    );
+    assert_rotation_dispatch(
+        "Failed to rotate Device Inventory log due to a sharing violation.\nSystem.IO.IOException: File in use.\n   at Synthetic.Inventory.Rotate()",
+    );
+    assert_rotation_dispatch(
+        "Could not roll the inventory log over, access denied, retry pending.\nSystem.IO.IOException: File in use",
+    );
+    assert_rotation_dispatch(
+        "Could not roll the inventory log over, access denied.\nSystem.IO.IOException: File in use\n   at Synthetic.Inventory.Rotate()",
+    );
+}
+
+#[test]
+fn rotation_dispatch_preserves_an_inventory_inner_exception() {
+    assert_rotation_dispatch(
+        "Could not roll the inventory log over.\n---> System.IO.IOException: File in use",
+    );
+}
+
+#[test]
+fn rotation_dispatch_preserves_the_operation_after_an_error_label() {
+    assert_rotation_dispatch(
+        "Error: Could not roll the inventory log over.\nSystem.IO.IOException: File in use",
+    );
+    assert_rotation_dispatch(
+        "Error: Could not roll the inventory log over: C:\\Logs\\InventoryAdaptor.log.\nSystem.IO.IOException: File in use",
+    );
+}
+
+#[test]
+fn rotation_dispatch_preserves_context_across_a_log_extension() {
+    assert_rotation_dispatch(
+        "Could not roll the inventory log over: C:\\Logs\\InventoryAdaptor.log.\nSystem.IO.IOException: File in use",
+    );
+}
+
+#[test]
+fn rotation_dispatch_recognizes_log_targets_and_rollover_failures() {
+    assert_rotation_dispatch("Failed to rotate the Device Inventory log.");
+    assert_rotation_dispatch("Failed to roll the inventory log over.");
+    assert_rotation_dispatch(
+        "Failed to roll the inventory log over.\nSystem.IO.IOException: File in use",
+    );
+    assert_rotation_dispatch("Error: Rotation failed.");
+    assert_rotation_dispatch(
+        "Device Inventory log rollover failed.\nSystem.IO.IOException: File in use",
+    );
+}
+
+#[test]
+fn rotation_dispatch_recognizes_a_windows_log_path_as_the_rotation_target() {
+    assert_rotation_dispatch(r#"Opened "C:\Logs\Device. Sample.log". Failed to rotate log."#);
+    assert_rotation_dispatch(r"Failed to rotate C:\Logs\InventoryAdaptor.log.");
+    assert_rotation_dispatch(r"Failed to rotate C:\Program Files\InventoryAdaptor.log.");
+    assert_rotation_dispatch(r#"Failed to rotate "C:\Program Files\InventoryAdaptor.log"."#);
+    assert_rotation_dispatch(r#"Failed to rotate "C:\Program Files\Inventory. Adaptor.log"."#);
+    assert_rotation_dispatch(
+        r"Failed to rotate C:\Program Files\InventoryAdaptor.log. File in use.",
+    );
+}
+
+#[test]
+fn rotation_dispatch_marks_a_tab_separated_method_frame_as_error() {
+    assert_rotation_dispatch(
+        "Could not roll the inventory log over.\nIOException: File in use\n   at\tSynthetic.Inventory.Rotate()",
+    );
+}
+
+fn assert_rotation_dispatch(body: &str) {
+    let content = format!("2026-07-30T13:05:01.1234567-04:00 {body}");
     for path in ["unrelated.log", "IntuneDeviceInventory.log"] {
+        let (result, selection) = parse_with_dispatcher(&content, path, content.len() as u64);
         assert_eq!(
-            detect_dialect(path, other_wording),
+            detect_dialect(path, &content),
             Some(DeviceInventoryLogDialect::RotationFailure)
         );
-
-        let (result, selection) =
-            parse_with_dispatcher(other_wording, path, other_wording.len() as u64);
         assert_eq!(selection.parser, ParserKind::IntuneDeviceInventory);
         assert_eq!(
             selection.specialization,
             Some(ParserSpecialization::IntuneDeviceInventoryRotationFailure)
         );
+        assert_eq!(selection.record_framing, RecordFraming::LogicalRecord);
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].message, body);
         assert_eq!(result.entries[0].severity, Severity::Error);
+        assert_eq!(result.entries[0].timezone_offset, Some(-240));
+    }
+}
+
+#[test]
+fn detects_rotation_failure_from_exception_evidence_without_the_literal_wording() {
+    for exception_type in [
+        "System.UnauthorizedAccessException",
+        "System.Exception",
+        "IOException",
+    ] {
+        let other_wording = format!(
+            "2026-07-30T13:05:01.1234567-04:00 Could not roll the inventory log over.\n{exception_type}: Access to the path is denied.\n   at Synthetic.Inventory.Rotate()"
+        );
+
+        for path in ["unrelated.log", "IntuneDeviceInventory.log"] {
+            assert_eq!(
+                detect_dialect(path, &other_wording),
+                Some(DeviceInventoryLogDialect::RotationFailure),
+                "{exception_type} should identify the rotation failure for {path}"
+            );
+
+            let (result, selection) =
+                parse_with_dispatcher(&other_wording, path, other_wording.len() as u64);
+            assert_eq!(selection.parser, ParserKind::IntuneDeviceInventory);
+            assert_eq!(
+                selection.specialization,
+                Some(ParserSpecialization::IntuneDeviceInventoryRotationFailure)
+            );
+            assert_eq!(selection.record_framing, RecordFraming::LogicalRecord);
+            assert_eq!(result.entries.len(), 1);
+            let entry = &result.entries[0];
+            assert_eq!(entry.severity, Severity::Error);
+            assert_eq!(entry.format, LogFormat::Timestamped);
+            assert!(entry.timestamp.is_some());
+            assert_eq!(entry.timezone_offset, Some(-240));
+        }
+    }
+}
+
+#[test]
+fn unqualified_rotation_exception_uses_only_the_next_nonblank_frame() {
+    let exception = "Could not roll the inventory log over.\nIOException: Access denied.";
+    let frame = "   at Synthetic.Inventory.Rotate()";
+    assert_rotation_dispatch(&format!("{exception}\n\n \t\n{frame}"));
+
+    for separator in ["unrelated diagnostic", "2026-07-30T13:06:00Z Other task."] {
+        let content =
+            format!("2026-07-30T13:05:01.1234567-04:00 {exception}\n\n{separator}\n{frame}");
+        assert_eq!(detect_dialect("unrelated.log", &content), None);
     }
 }
 
@@ -268,7 +614,7 @@ fn detects_rotation_failure_from_exception_evidence_without_the_literal_wording(
 fn rotation_severity_comes_from_failure_evidence_not_from_every_header() {
     // A header with no failure wording and no exception beneath it is an
     // ordinary record: the dialect does not make every line an Error.
-    let mixed = "2026-07-30T13:05:00.0000000-04:00 Starting scheduled inventory rotation.\n2026-07-30T13:05:01.1234567-04:00 Failed to rotate Device Inventory log.\nSystem.IO.IOException: The process cannot access the file.\n   at Synthetic.Inventory.Rotate()\n2026-07-30T13:05:02.0000000-04:00 Rotation retry scheduled.";
+    let mixed = "2026-07-30T13:05:00.0000000-04:00 Starting scheduled inventory rotation.\n2026-07-30T13:05:01.1234567-04:00 Failed to rotate Device Inventory log.\nSystem.IO.IOException: The process cannot access the file.\n   at Synthetic.Inventory.Rotate()\n2026-07-30T13:05:02.0000000-04:00 Rotation retry scheduled.\n  at\t03:00 UTC";
 
     let (entries, parse_errors) = parse_content(
         "IntuneDeviceInventory.log",
@@ -791,4 +1137,29 @@ fn dispatcher_keeps_partial_rotation_phrases_out_of_device_inventory() {
             assert_eq!(result.entries.len(), 2);
         }
     }
+}
+
+#[test]
+fn dispatcher_keeps_a_lone_stack_frame_in_a_generic_iso_log() {
+    let content = concat!(
+        "2026-07-30T13:05:01.1234567-04:00 Completed an unrelated service operation.\n",
+        "   at Synthetic.Inventory.Rotate()\n",
+        "2026-07-30T13:05:02.1234567-04:00 Completed another unrelated service operation.\n",
+        "2026-07-30T13:05:03.1234567-04:00 Ready",
+    );
+
+    let (result, selection) = parse_with_dispatcher(content, "unrelated.log", content.len() as u64);
+
+    assert_eq!(selection.parser, ParserKind::Timestamped);
+    assert_eq!(
+        selection.implementation,
+        ParserImplementation::GenericTimestamped
+    );
+    assert_eq!(selection.specialization, None);
+    assert_eq!(selection.record_framing, RecordFraming::PhysicalLine);
+    assert_eq!(result.entries.len(), 4);
+    let continuation = &result.entries[1];
+    assert_eq!(continuation.line_number, 2);
+    assert_eq!(continuation.message, "at Synthetic.Inventory.Rotate()");
+    assert_eq!(continuation.timestamp, None);
 }
