@@ -11,7 +11,7 @@
 //! bundle.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{DateTime, Utc};
 
@@ -90,8 +90,7 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
     }
 
     for report in &bundle.service_reports {
-        // Read by `build_transaction`, which skips these; counting them here is
-        // what keeps the exclusion visible in the snapshot.
+        // The update chain skips unreadable reports. Count their exclusion here.
         if !record_can_be_read(&report.context) {
             exclude_unreadable(&mut input_coverage, &report.context);
         }
@@ -505,33 +504,103 @@ fn sources_agree(expected: &UpdateSource, effective: &UpdateSource) -> bool {
 
 // ── Update chain ────────────────────────────────────────────────────────────
 
+/// Complete a key only when all explicit matches agree. A missing field is
+/// not permission to pick the first of several GUIDs, KBs or revisions.
+fn agreed_key<'a>(key: &UpdateKey, candidates: impl Iterator<Item = &'a UpdateKey>) -> UpdateKey {
+    let mut agreed = key.clone();
+    for other in candidates.filter(|other| key.joins(other)) {
+        if !agreed.joins(other) {
+            return key.clone();
+        }
+        agreed.absorb(other);
+    }
+    agreed
+}
+
+fn client_identities(observations: &[UpdateObservation]) -> BTreeMap<UpdateKey, UpdateKey> {
+    let keys: BTreeSet<_> = observations
+        .iter()
+        .filter(|reading| reading.is_update_client_evidence() && reading.key.is_identified())
+        .map(|reading| reading.key.clone())
+        .collect();
+    let paired = |key: &UpdateKey| key.update_id.is_some() && key.kb_article.is_some();
+    // A pair without a revision can borrow one only when both sides agree.
+    // Resolve these bridges first so both partial identities see the same revision.
+    let mut resolved = BTreeMap::new();
+    for key in &keys {
+        let identity = if paired(key) && key.revision.is_none() {
+            agreed_key(key, keys.iter())
+        } else {
+            key.clone()
+        };
+        resolved.insert(key.clone(), identity);
+    }
+    let candidates: BTreeSet<_> = resolved.values().cloned().collect();
+    for (key, identity) in &mut resolved {
+        if paired(key) {
+            continue;
+        }
+        let agreed = agreed_key(key, candidates.iter());
+        // A pair still lacking a revision cannot bridge readings from two
+        // different revisions. Keep their explicit identities intact.
+        if paired(&agreed) && agreed.revision.is_some() && !candidates.contains(&agreed) {
+            continue;
+        }
+        *identity = agreed;
+    }
+    resolved
+}
+
 fn build_update_chain(
     bundle: &UpdateEvidenceBundle,
     observations: Vec<UpdateObservation>,
 ) -> UpdateChain {
-    let mut buckets: Vec<(UpdateKey, Vec<UpdateObservation>)> = Vec::new();
-    let mut unkeyed = Vec::new();
+    let identities = client_identities(&observations);
+    let clients: BTreeSet<_> = identities.values().cloned().collect();
+    // Neither a supplemental line nor a service report can create a client
+    // identity link. Cache the unique target once per distinct external key.
+    let mut targets = BTreeMap::new();
+    let mut target = |key: &UpdateKey| {
+        targets
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let mut matches = clients.iter().filter(|client| client.joins(key));
+                let first = matches.next()?;
+                matches.next().is_none().then(|| first.clone())
+            })
+            .clone()
+    };
+    let mut reports: BTreeMap<UpdateKey, Vec<&UpdateServiceReport>> = BTreeMap::new();
+    for report in &bundle.service_reports {
+        if record_can_be_read(&report.context) {
+            if let Some(key) = target(&report.key) {
+                reports.entry(key).or_default().push(report);
+            }
+        }
+    }
 
+    let mut buckets: BTreeMap<UpdateKey, Vec<UpdateObservation>> = BTreeMap::new();
+    let mut unkeyed = Vec::new();
+    // Iterate the already sorted readings, not the keys, to retain chronology.
     for observation in observations {
         if !observation.key.is_identified() {
             unkeyed.push(observation);
             continue;
         }
-        match buckets
-            .iter_mut()
-            .find(|(key, _)| key.joins(&observation.key))
-        {
-            Some((key, group)) => {
-                key.absorb(&observation.key);
-                group.push(observation);
-            }
-            None => buckets.push((observation.key.clone(), vec![observation])),
-        }
+        let key = if observation.is_update_client_evidence() {
+            identities[&observation.key].clone()
+        } else {
+            target(&observation.key).unwrap_or_else(|| observation.key.clone())
+        };
+        buckets.entry(key).or_default().push(observation);
     }
 
     let mut transactions: Vec<UpdateTransaction> = buckets
         .into_iter()
-        .map(|(key, group)| build_transaction(key, &group, &bundle.service_reports))
+        .map(|(key, group)| {
+            let matched = reports.get(&key).map(Vec::as_slice).unwrap_or_default();
+            build_transaction(key, &group, matched)
+        })
         .collect();
     transactions.sort_by_key(|transaction| transaction.key.label());
 
@@ -620,7 +689,7 @@ fn device_level_signals(unkeyed: &[UpdateObservation]) -> DeviceSignals {
 fn build_transaction(
     key: UpdateKey,
     observations: &[UpdateObservation],
-    service_reports: &[UpdateServiceReport],
+    service_reports: &[&UpdateServiceReport],
 ) -> UpdateTransaction {
     let phases: Vec<UpdatePhaseRecord> = observations
         .iter()
@@ -658,17 +727,12 @@ fn build_transaction(
     let mut service_state = None;
     let mut service_evidence = Vec::new();
     for report in service_reports {
-        if !record_can_be_read(&report.context) {
-            continue;
+        if service_evidence.is_empty() {
+            service_state = Some(report.state.clone());
+        } else if service_state.as_ref() != Some(&report.state) {
+            service_state = None;
         }
-        if key.joins(&report.key) {
-            if service_evidence.is_empty() {
-                service_state = Some(report.state.clone());
-            } else if service_state.as_ref() != Some(&report.state) {
-                service_state = None;
-            }
-            service_evidence.push(report.context.evidence_ref.clone());
-        }
+        service_evidence.push(report.context.evidence_ref.clone());
     }
     sort_evidence(&mut service_evidence);
 
