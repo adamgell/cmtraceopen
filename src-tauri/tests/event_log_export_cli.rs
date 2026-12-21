@@ -114,6 +114,65 @@ fn binary_exports_stdout_and_reports_coverage_to_stderr() {
 }
 
 #[test]
+fn binary_credential_attributes_preserve_message_and_sibling_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let message = r#"<Message Password="fixture-private-227" rEfReShToKeN='fixture-private&#45;228'>safe</Message>"#;
+    let raw = format!(r#"<Event>{message}<Data Name="ErrorCode">0x80070005</Data></Event>"#);
+    let input = format!("{message}<ErrorCode>0x80070005</ErrorCode>");
+    let path = manifest(&directory, &raw, &input);
+    let output = Command::new(env!("CARGO_BIN_EXE_event-log-export"))
+        .arg("--manifest")
+        .arg(path)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for field in ["message", "rawXml"] {
+        let text = rows[0][field].as_str().unwrap();
+        assert!(!text.contains("fixture-private"), "{field}");
+        assert!(text.contains(">safe</Message>"), "{field}: {text}");
+        assert!(text.contains("0x80070005"), "{field}: {text}");
+    }
+}
+
+#[test]
+fn binary_redacts_assignment_suffixes_after_closing_quotes() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let input = concat!(
+        "CredentialCustom=\"[account:0123456789abcdef]\"fixture-tail; EventID=4624\n",
+        "CredentialCustom='[sensitive:SensitiveXmlValue]'fixture-tail, EventID=4624\n",
+        "CredentialCustom=\"fixture-value\"fixture-tail EventID=4624\n",
+        "CredentialCustom=\"[sensitive:SensitiveXmlValue]\"[account:0123456789abcdef]fixture-tail; EventID=4624\n",
+        "CredentialCustom=\"[sensitive:SensitiveXmlValue]\"[account:0123456789abcdef]; EventID=4624\n",
+        "CredentialCustom=\"[sensitive:SensitiveXmlValue]\"fixture-before[account:0123456789abcdef]fixture-after; EventID=4624",
+    );
+    let manifest = manifest(&directory, "<Event />", input);
+    let output = Command::new(env!("CARGO_BIN_EXE_event-log-export"))
+        .args([
+            "--manifest",
+            manifest.to_str().expect("manifest path"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run event-log-export");
+    assert!(output.status.success(), "{output:?}");
+    let records: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON export");
+    assert_eq!(
+        records[0]["message"].as_str(),
+        Some(concat!(
+            "CredentialCustom=\"[account:0123456789abcdef][sensitive:SensitiveXmlValue]\"; EventID=4624\n",
+            "CredentialCustom='[sensitive:SensitiveXmlValue]', EventID=4624\n",
+            "CredentialCustom=\"[sensitive:SensitiveXmlValue]\" EventID=4624\n",
+            "CredentialCustom=\"[sensitive:SensitiveXmlValue]\"[account:0123456789abcdef]; EventID=4624\n",
+            "CredentialCustom=\"[sensitive:SensitiveXmlValue]\"[account:0123456789abcdef]; EventID=4624\n",
+            "CredentialCustom=\"[sensitive:SensitiveXmlValue]\"; EventID=4624",
+        ))
+    );
+}
+
+#[test]
 fn binary_exports_to_a_file_without_mixing_bytes_into_stdout() {
     let directory = tempfile::tempdir().expect("temp directory");
     let manifest = manifest(&directory, "<Event />", "safe");

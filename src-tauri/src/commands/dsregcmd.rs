@@ -1433,6 +1433,8 @@ extern "system" {
 
 #[cfg(test)]
 mod tests {
+    mod dsregcmd_lab;
+
     #[cfg(windows)]
     #[test]
     fn failed_capture_is_never_selectable_as_a_bundle() {

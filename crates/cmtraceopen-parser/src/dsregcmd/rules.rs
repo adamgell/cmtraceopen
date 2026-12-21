@@ -5,11 +5,11 @@ use crate::intune::apps::windows::ime::models::IntuneDiagnosticSeverity;
 use jiff::Timestamp;
 
 use super::derive::{
-    aggregated_error_text, contains_aadsts_code, contains_text, contains_win32_code, derive_facts,
-    equals_text, is_failure, is_failure_text, is_missing, issue, push_test_failure, render_bool,
-    render_optional, render_phase_code_evidence,
+    add_error_phrase_evidence, contains_text, contains_win32_code, derive_facts, equals_text,
+    error_code_evidence, error_fields, field_cites_code, is_failure, is_failure_text, is_missing,
+    issue, push_test_failure, render_bool, render_optional, render_phase_code_evidence,
 };
-use super::derive::{coded, matched_has_code, matched_in};
+use super::derive::{cites_visible_phrase, coded, matched_has_code, matched_in};
 
 // Re-export public items that external callers depend on.
 pub use super::extended::{
@@ -53,7 +53,6 @@ fn build_diagnostics(
     derived: &super::models::DsregcmdDerived,
 ) -> Vec<DsregcmdDiagnosticInsight> {
     let mut diagnostics = Vec::new();
-    let aggregated_errors = aggregated_error_text(facts);
 
     if facts.join_state.azure_ad_joined == Some(false) {
         diagnostics.push(issue(
@@ -111,20 +110,32 @@ fn build_diagnostics(
     }
 
     let codes = matched_in(&[(&facts.registration.client_error_code, "0x801c03f2")]);
+    let mut evidence = Vec::new();
     if !codes.is_empty()
-        || contains_text(&facts.registration.server_error_code, "directoryerror")
-        || aggregated_errors.contains("directory sync pending")
+        || facts
+            .registration
+            .server_error_code
+            .as_deref()
+            .is_some_and(|value| cites_visible_phrase(value, "directoryerror"))
     {
+        evidence.push(render_optional(
+            "Client ErrorCode",
+            &facts.registration.client_error_code,
+        ));
+        evidence.push(render_optional(
+            "Server ErrorCode",
+            &facts.registration.server_error_code,
+        ));
+    }
+    add_error_phrase_evidence(facts, "directory sync pending", &mut evidence);
+    if !evidence.is_empty() {
         diagnostics.push(coded(issue(
             "entra-sync-pending",
             IntuneDiagnosticSeverity::Error,
             "sync",
             "Directory synchronization appears to be pending",
             "The registration errors match the common hybrid join state where the device object has not fully synchronized to Entra ID yet.",
-            vec![
-                render_optional("Client ErrorCode", &facts.registration.client_error_code),
-                render_optional("Server ErrorCode", &facts.registration.server_error_code),
-            ],
+            evidence,
             vec![
                 "Confirm the corresponding on-premises device object has synchronized to Entra ID.".to_string(),
                 "Check Azure AD Connect or Cloud Sync health and object writeback timing.".to_string(),
@@ -135,20 +146,15 @@ fn build_diagnostics(
         ), codes));
     }
 
-    if aggregated_errors.contains("aadsts50155") {
+    let evidence = error_code_evidence(facts, "aadsts50155");
+    if !evidence.is_empty() {
         diagnostics.push(issue(
             "aadsts50155",
             IntuneDiagnosticSeverity::Error,
             "authentication",
             "Device authentication failed with AADSTS50155",
             "The tenant rejected the authentication request because device authentication requirements were not satisfied.",
-            vec![
-                render_optional("Server Message", &facts.registration.server_message),
-                render_optional(
-                    "Server Error Description",
-                    &facts.registration.server_error_description,
-                ),
-            ],
+            evidence,
             vec![
                 "Confirm the device object exists and is enabled in Entra ID.".to_string(),
                 "Validate certificate trust and device authentication state.".to_string(),
@@ -159,14 +165,15 @@ fn build_diagnostics(
         ));
     }
 
-    if aggregated_errors.contains("aadsts50034") {
+    let evidence = error_code_evidence(facts, "aadsts50034");
+    if !evidence.is_empty() {
         diagnostics.push(issue(
             "aadsts50034",
             IntuneDiagnosticSeverity::Error,
             "user",
             "User account was not found in the tenant",
             "The dsregcmd error fields contain AADSTS50034, which points to an unknown or mismatched user account during sign-in or registration.",
-            vec![render_optional("Server Message", &facts.registration.server_message)],
+            evidence,
             vec![
                 "Check the user identity shown in the diagnostics block.".to_string(),
                 "Confirm the user belongs to the expected tenant and is synchronized.".to_string(),
@@ -794,8 +801,8 @@ fn build_diagnostics(
         ), codes));
     }
 
-    if contains_aadsts_code(&facts.registration.server_error_description, "aadsts50126")
-        || contains_aadsts_code(&facts.registration.server_message, "aadsts50126")
+    if field_cites_code(&facts.registration.server_error_description, "aadsts50126")
+        || field_cites_code(&facts.registration.server_message, "aadsts50126")
     {
         diagnostics.push(issue(
             "aadsts50126-detailed",
@@ -888,19 +895,20 @@ fn build_diagnostics(
         ), codes));
     }
 
-    if aggregated_errors.contains("aadsts90002")
-        || aggregated_errors.contains("tenant uuid not found")
-    {
+    let mut evidence = error_code_evidence(facts, "aadsts90002");
+    add_error_phrase_evidence(facts, "tenant uuid not found", &mut evidence);
+    if !evidence.is_empty() {
+        evidence.insert(
+            0,
+            render_optional("TenantId", &facts.tenant_details.tenant_id),
+        );
         diagnostics.push(issue(
             "tenant-uuid-not-found",
             IntuneDiagnosticSeverity::Error,
             "dynamic",
             "Tenant identifier could not be resolved",
-            "The aggregated dsregcmd error fields contain an AADSTS90002-style tenant lookup failure.",
-            vec![
-                render_optional("TenantId", &facts.tenant_details.tenant_id),
-                render_optional("Server Message", &facts.registration.server_message),
-            ],
+            "A dsregcmd error field reports an AADSTS90002-style tenant lookup failure.",
+            evidence,
             vec![
                 "Verify the tenant ID and tenant discovery URLs in the capture.".to_string(),
                 "Confirm the user and device are targeting the correct cloud tenant.".to_string(),
@@ -909,45 +917,19 @@ fn build_diagnostics(
         ));
     }
 
-    if contains_win32_code(&aggregated_errors, 1312)
-        || contains_win32_code(&aggregated_errors, 1317)
-        || contains_win32_code(&aggregated_errors, 1355)
-    {
-        let mut evidence = Vec::new();
-        for (label, value) in [
-            (
-                "Client ErrorCode",
-                facts.registration.client_error_code.as_deref(),
-            ),
-            (
-                "Server ErrorCode",
-                facts.registration.server_error_code.as_deref(),
-            ),
-            (
-                "Server Message",
-                facts.registration.server_message.as_deref(),
-            ),
-            (
-                "Server Error Description",
-                facts.registration.server_error_description.as_deref(),
-            ),
-            (
-                "Attempt Status",
-                facts.diagnostics.attempt_status.as_deref(),
-            ),
-            ("HTTP Error", facts.diagnostics.http_error.as_deref()),
-        ] {
-            if let Some(value) = value {
-                let lower = value.to_ascii_lowercase();
-                if contains_win32_code(&lower, 1312)
-                    || contains_win32_code(&lower, 1317)
-                    || contains_win32_code(&lower, 1355)
-                {
-                    evidence.push(format!("{label}: {value}"));
-                }
+    let mut evidence = Vec::new();
+    for (label, value) in error_fields(facts) {
+        if let Some(value) = value {
+            let lower = crate::diagnosis::error_code_search_text(value);
+            if contains_win32_code(&lower, 1312)
+                || contains_win32_code(&lower, 1317)
+                || contains_win32_code(&lower, 1355)
+            {
+                evidence.push(format!("{label}: {value}"));
             }
         }
-
+    }
+    if !evidence.is_empty() {
         diagnostics.push(issue(
             "ad-replication-issue",
             IntuneDiagnosticSeverity::Error,
@@ -2953,6 +2935,37 @@ mod tests {
             "bracket-adjacent 1312 token should fire the replication rule"
         );
     }
+
+    #[test]
+    fn ad_replication_rule_sees_error_labels_without_matching_ports_or_signs() {
+        for (message, expected) in [
+            ("(see https://mdm.example)error:1355", true),
+            ("error:0x0520", true),
+            ("error:0x0520. Retry after checking the account.", true),
+            ("Error 1355. Retry after checking the domain.", true),
+            ("Proxy agent version 2.1355 failed", false),
+            ("Proxy agent version 1355.2 failed", false),
+            ("Request went to https://asset.1355.example/", false),
+            ("https://mdm.example:1355", false),
+            ("error:-1355", false),
+            ("error:-0x0520", false),
+        ] {
+            let sample = format!(
+                "\n AzureAdJoined : NO\n DomainJoined : YES\n AzureAdPrt : NO\n Server Message : {message}\n"
+            );
+            let facts = parse_dsregcmd(&sample).expect("parse sample");
+            let analysis = analyze_facts(facts, &sample, Timestamp::now());
+            assert_eq!(
+                analysis
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.id == "ad-replication-issue"),
+                expected,
+                "server message: {message}"
+            );
+        }
+    }
+
     #[test]
     fn ad_replication_rule_matches_zero_padded_hex_form() {
         let sample = r#"

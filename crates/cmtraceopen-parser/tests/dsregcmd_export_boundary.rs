@@ -123,6 +123,20 @@ fn published_analysis_json(capture: &str) -> String {
 }
 
 #[test]
+fn wrapped_upn_protects_only_the_generated_token_from_typed_literal_scrubbing() {
+    let capture = concat!(
+        " TenantName : 71502daf0141f764\r\n",
+        " Server Message : [upn:71502daf0141f764] alice@\r\n",
+        "contoso.example HRESULT=0x80070005\r\n",
+    );
+    let projected = redacted_status_text(capture);
+    assert!(!projected.contains("alice@"));
+    assert!(!projected.contains("contoso.example"));
+    assert_eq!(projected.matches("71502daf0141f764").count(), 1);
+    assert!(projected.contains(" [upn:71502daf0141f764]\r\n HRESULT=0x80070005"));
+}
+
+#[test]
 fn the_published_analysis_carries_no_planted_identity() {
     let published = published_analysis_json(STATUS_CAPTURE);
 
@@ -158,6 +172,214 @@ fn a_sid_user_identity_is_masked_without_losing_the_diagnosis_it_produced() {
         !published.contains(USER_SID),
         "the published analysis leaks the user SID ({USER_SID})"
     );
+}
+
+#[test]
+fn directory_sync_does_not_join_words_across_server_fields() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Message : directory sync\n Server Error Description : pending\n"
+    );
+    let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+    let registration = &analysis.facts.registration;
+    assert_eq!(
+        registration.server_message.as_deref(),
+        Some("directory sync")
+    );
+    assert_eq!(
+        registration.server_error_description.as_deref(),
+        Some("pending")
+    );
+    assert!(!analysis
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.id == "entra-sync-pending"));
+}
+
+#[test]
+fn directory_sync_cites_the_field_containing_the_complete_phrase() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Message : A retry\n Server Error Description : Directory sync pending\n"
+    );
+    let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+    let diagnostic = analysis
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.id == "entra-sync-pending")
+        .expect("the description reports pending synchronization");
+    assert!(diagnostic
+        .evidence
+        .iter()
+        .any(|line| line == "Server Error Description: Directory sync pending"));
+    assert!(diagnostic.related_error_codes.is_empty());
+}
+
+#[test]
+fn directory_sync_export_masks_password_in_description_and_citation() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Error Description : Directory sync pending <Password>fixture-private</Password> HRESULT=0x80070005 on {COMPUTER_NAME}\n"
+    );
+    let evidence = DsregcmdBundleEvidence {
+        event_log_analysis: Some(attached_events("PRT acquisition failed".into())),
+        ..Default::default()
+    };
+    let result = analyze_text_with_evidence(&capture, evidence, Timestamp::UNIX_EPOCH).unwrap();
+    let published = serde_json::to_value(result).unwrap();
+    let host = redact_field_value("host", &COMPUTER_NAME.to_ascii_lowercase());
+    assert_eq!(
+        published["eventLogAnalysis"]["entries"][0]["computer"],
+        host
+    );
+    let description = published["facts"]["registration"]["serverErrorDescription"]
+        .as_str()
+        .expect("exported server description");
+    assert!(description.starts_with("Directory sync pending"));
+    assert!(description.ends_with(&format!("HRESULT=0x80070005 on {host}")));
+    let diagnostic = published["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "entra-sync-pending")
+        .expect("the visible phrase diagnoses pending synchronization");
+    let citation = format!("Server Error Description: {description}");
+    assert!(diagnostic["evidence"]
+        .as_array()
+        .unwrap()
+        .contains(&Value::String(citation)));
+    let json = published.to_string();
+    assert!(!json.contains(COMPUTER_NAME));
+    assert!(
+        !json.contains("fixture-private"),
+        "server description or citation leaked the password"
+    );
+}
+
+#[test]
+fn tenant_lookup_does_not_join_words_across_server_fields() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Message : tenant uuid\n Server Error Description : not found\n"
+    );
+    let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+    let registration = &analysis.facts.registration;
+    assert_eq!(registration.server_message.as_deref(), Some("tenant uuid"));
+    assert_eq!(
+        registration.server_error_description.as_deref(),
+        Some("not found")
+    );
+    assert!(!analysis
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.id == "tenant-uuid-not-found"));
+}
+
+#[test]
+fn tenant_lookup_cites_the_field_containing_the_complete_phrase() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Message : A retry\n Server Error Description : Tenant UUID not found\n"
+    );
+    let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+    let diagnostic = analysis
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.id == "tenant-uuid-not-found")
+        .expect("the description reports a tenant lookup failure");
+    assert!(diagnostic
+        .evidence
+        .iter()
+        .any(|line| line == "Server Error Description: Tenant UUID not found"));
+    assert!(!diagnostic
+        .evidence
+        .iter()
+        .any(|line| line.starts_with("Server Message:")));
+}
+
+#[test]
+fn registration_ignores_password_only_error_phrases() {
+    let mut spurious = Vec::new();
+    for (field, phrase, rule) in [
+        (
+            "Server Error Description",
+            "Directory sync pending",
+            "entra-sync-pending",
+        ),
+        (
+            "Server Error Description",
+            "Tenant UUID not found",
+            "tenant-uuid-not-found",
+        ),
+        ("Server ErrorCode", "DirectoryError", "entra-sync-pending"),
+    ] {
+        let analyze = |suffix: &str| {
+            let capture =
+                format!("{SID_CAPTURE} {field} : <Password>{phrase}</Password>{suffix}\n");
+            analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses")
+        };
+        let visible = analyze(&format!(" {phrase}"));
+        let diagnostic = visible
+            .diagnostics
+            .iter()
+            .find(|item| item.id == rule)
+            .expect("the adjacent visible phrase supports a finding");
+        assert!(
+            diagnostic
+                .evidence
+                .iter()
+                .any(|line| line.starts_with(field) && line.ends_with(phrase)),
+            "missing visible citation for {phrase}"
+        );
+        if analyze("").diagnostics.iter().any(|item| item.id == rule) {
+            spurious.push(phrase);
+        }
+    }
+    assert!(
+        spurious.is_empty(),
+        "password-only phrases triggered findings: {spurious:?}"
+    );
+}
+
+#[test]
+fn registration_does_not_diagnose_identity_values_as_error_codes() {
+    for (field, code, rule) in [
+        ("Server Error Description", "AADSTS50155", "aadsts50155"),
+        ("Client ErrorCode", "0x801c0021", "drs-discovery-code"),
+    ] {
+        for (suffix, expected) in [("", false), (" ErrorCode=", true)] {
+            let extra = if expected { code } else { "" };
+            let capture = format!("{SID_CAPTURE} {field} : SessionId={code}{suffix}{extra}\n");
+            let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+            assert_eq!(
+                analysis
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.id == rule),
+                expected,
+                "{rule}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ad_replication_does_not_pair_parentheses_across_server_fields() {
+    for (description, expected) in [
+        ("error:1355", true),
+        ("SessionId=1355", false),
+        ("EventRecordID=1355", false),
+        ("EventRecordID=42; error:1355", true),
+        ("https://mdm)edge.example:1355/", false),
+    ] {
+        let capture = format!(
+            "{SID_CAPTURE} Server Message : A retry (\n Server Error Description : {description}\n"
+        );
+        let analysis = analyze_text(&capture, Timestamp::UNIX_EPOCH).expect("capture parses");
+        assert_eq!(
+            analysis
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.id == "ad-replication-issue"),
+            expected,
+            "{description}"
+        );
+    }
 }
 
 #[test]
@@ -231,6 +453,32 @@ fn the_raw_capture_text_projects_the_same_identifiers() {
         projected.contains("AADSTS50126"),
         "over-masking: the error code was lost from the status text"
     );
+}
+
+#[test]
+fn status_text_masks_server_description_password() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Error Description : Directory sync pending <Password>fixture-private</Password> HRESULT=0x80070005 on {DEVICE_ID}\r\n"
+    );
+    let status = redacted_status_text(&capture);
+    assert!(status.contains("Server Error Description : Directory sync pending"));
+    assert!(status.contains("HRESULT=0x80070005 on "));
+    assert!(!status.contains(DEVICE_ID));
+    assert!(
+        !status.contains("fixture-private"),
+        "status leaked password"
+    );
+}
+
+#[test]
+fn status_text_masks_server_message_account_name() {
+    let capture = format!(
+        "{SID_CAPTURE} Server Message : A retry\r\nAccount Name: fixture-private\r\nErrorCode=0x801c03f2\r\n"
+    );
+    let status = redacted_status_text(&capture);
+    assert!(status.contains("Server Message : A retry\r\nAccount Name:"));
+    assert!(status.ends_with("\r\nErrorCode=0x801c03f2\r\n"));
+    assert!(!status.contains("fixture-private"), "status leaked account");
 }
 
 /// Text the parser cannot read still gets the shared grammar, so a pasted
@@ -399,6 +647,85 @@ fn scp_controller_below_the_floor_is_still_masked_in_its_typed_field() {
     assert_eq!(scp["error"], "RPC unavailable");
 }
 
+fn attached_events(message: String) -> EventLogAnalysis {
+    EventLogAnalysis {
+        source_kind: EventLogAnalysisSource::Live,
+        entries: vec![EventLogEntry {
+            id: 1,
+            channel: EventLogChannel::AadOperational,
+            channel_display: "AAD Operational".to_string(),
+            provider: "Microsoft-Windows-AAD".to_string(),
+            event_id: 1103,
+            severity: EventLogSeverity::Error,
+            timestamp: "2026-08-11T09:15:00Z".to_string(),
+            computer: Some(COMPUTER_NAME.to_string()),
+            message,
+            correlation_activity_id: None,
+            source_file: r"C:\Users\adele.vance\AppData\Local\AAD\AAD.evtx".to_string(),
+        }],
+        ..EventLogAnalysis::default()
+    }
+}
+
+fn assert_private_event_export(message: &str, status: &str) {
+    let evidence = DsregcmdBundleEvidence {
+        event_log_analysis: Some(attached_events(format!("{message}\r\n{COMPUTER_NAME}"))),
+        ..Default::default()
+    };
+    let result =
+        analyze_text_with_evidence(STATUS_CAPTURE, evidence, Timestamp::UNIX_EPOCH).unwrap();
+    let published = serde_json::to_value(result).unwrap();
+    let entry = &published["eventLogAnalysis"]["entries"][0];
+    let text = entry["message"].as_str().expect("exported event message");
+    assert!(text.contains(status), "event status was lost");
+    let host = redact_field_value("host", &COMPUTER_NAME.to_ascii_lowercase());
+    assert_eq!(entry["computer"], host);
+    assert!(text.contains(&host), "typed host token was lost");
+    let json = published.to_string();
+    assert!(!json.contains(COMPUTER_NAME));
+    assert!(!json.contains("fixture-private"), "event value leaked");
+}
+
+#[test]
+fn event_export_masks_rendered_account_name() {
+    assert_private_event_export(
+        "Account Name: fixture-private\r\nErrorCode=0x801c03f2",
+        "ErrorCode=0x801c03f2",
+    );
+}
+
+#[test]
+fn event_export_masks_tagged_password() {
+    assert_private_event_export(
+        "<Message><Password>fixture-private</Password></Message><ErrorCode>0x801c03f2</ErrorCode>",
+        "<ErrorCode>0x801c03f2</ErrorCode>",
+    );
+}
+
+#[test]
+fn event_export_masks_only_the_raw_token_lookalike() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    let generated = redact_text("ComputerName=fixture-device");
+    let token = generated.strip_prefix("ComputerName=").unwrap();
+    let domain = redact_field_value("tenant", "host");
+    let raw = token.replacen("host", &domain, 1);
+    let capture = STATUS_CAPTURE.replace(ON_PREM_DOMAIN, "host");
+    for (open, close) in [("", ""), ("<Message>", "</Message>")] {
+        let message = format!("{open}é {token}; ComputerName=fixture-device; host τέλος{close}");
+        let evidence = DsregcmdBundleEvidence {
+            event_log_analysis: Some(attached_events(message)),
+            ..Default::default()
+        };
+        let result = analyze_text_with_evidence(&capture, evidence, Timestamp::UNIX_EPOCH).unwrap();
+        let published = serde_json::to_value(result).unwrap();
+        assert_eq!(
+            published["eventLogAnalysis"]["entries"][0]["message"],
+            format!("{open}é {raw}; {generated}; {domain} τέλος{close}")
+        );
+    }
+}
+
 /// Evidence a native collector attaches to the analysis carries the same
 /// identifiers, and it is attached inside the crate so the published value is
 /// projected either way. This is the path the desktop command takes.
@@ -424,25 +751,9 @@ fn evidence_attached_from_a_bundle_is_projected_too() {
             error: None,
         }),
     };
-    let events = EventLogAnalysis {
-        source_kind: EventLogAnalysisSource::Live,
-        entries: vec![EventLogEntry {
-            id: 1,
-            channel: EventLogChannel::AadOperational,
-            channel_display: "AAD Operational".to_string(),
-            provider: "Microsoft-Windows-AAD".to_string(),
-            event_id: 1103,
-            severity: EventLogSeverity::Error,
-            timestamp: "2026-08-11T09:15:00Z".to_string(),
-            computer: Some(COMPUTER_NAME.to_string()),
-            message: format!(
-                "PRT acquisition failed for {UPN} ({USER_SID}) on {COMPUTER_NAME}.{ON_PREM_DOMAIN}"
-            ),
-            correlation_activity_id: None,
-            source_file: r"C:\Users\adele.vance\AppData\Local\AAD\AAD.evtx".to_string(),
-        }],
-        ..EventLogAnalysis::default()
-    };
+    let events = attached_events(format!(
+        "PRT acquisition failed for {UPN} ({USER_SID}) on {COMPUTER_NAME}.{ON_PREM_DOMAIN}"
+    ));
 
     // Canary: the evidence really is attached, so the assertions below mean it
     // was projected rather than never carried.

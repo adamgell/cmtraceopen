@@ -597,6 +597,7 @@ dependencies = [
  "encoding_rs",
  "jiff",
  "log",
+ "quick-xml 0.42.0",
  "regex",
  "serde",
  "serde_json",
