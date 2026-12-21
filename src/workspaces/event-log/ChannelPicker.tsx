@@ -1,12 +1,20 @@
 import { Fragment, memo, useMemo, useRef, useState, useEffect, useCallback } from "react";
-import { Button, Input, Link, makeStyles, tokens } from "@fluentui/react-components";
+import {
+  Button,
+  Input,
+  Link,
+  makeStyles,
+  tokens,
+} from "@fluentui/react-components";
 import { ChevronDown12Regular, ChevronRight12Regular } from "@fluentui/react-icons";
 import { contrastRatio } from "../../lib/color-contrast";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { getThemeById } from "../../lib/themes";
+import { ChannelClearControls, ChannelClearDialog } from "./ChannelClearControls";
+import { useChannelClear } from "./use-channel-clear";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
-import { cancelActiveLoad, channelCanHoldEvents, useEvtxStore } from "./evtx-store";
+import { cancelActiveLoad, channelCanHoldEvents, isEventLogSourceClearing, useEvtxStore } from "./evtx-store";
 import {
   countChannelLeaves,
   sortedChannelChildren,
@@ -20,6 +28,7 @@ import {
   buildChannelPaneModel,
   defaultExpandedGroups,
   scaleActivityBars,
+  serviceGroupKey,
   summarizeLogSources,
   type ChannelPaneModel,
   type ChannelReadState,
@@ -27,12 +36,9 @@ import {
   type TextLogRowModel,
 } from "./evtx-channel-stats";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
-import { AddLogSourceControl } from "./AddLogSourceControl";
-import { ChannelClearControls, ChannelClearDialog } from "./ChannelClearControls";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
 import { scopeLogEntries } from "./unified-timeline";
-import { useChannelClear } from "./use-channel-clear";
 import type { EvtxChannelInfo, EvtxTimeWindow } from "./types";
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -194,6 +200,7 @@ export function ChannelPicker() {
   const stopLiveTail = useEvtxStore((s) => s.stopLiveTail);
   const clearChannel = useEvtxStore((s) => s.clearChannel);
   const channelFilterRef = useRef<HTMLInputElement | null>(null);
+  const clearingSource = useEvtxStore(isEventLogSourceClearing);
   const channels = useEvtxStore((s) => s.channels);
   const selectedChannels = useEvtxStore((s) => s.selectedChannels);
   const toggleChannel = useEvtxStore((s) => s.toggleChannel);
@@ -226,8 +233,6 @@ export function ChannelPicker() {
   const logEntries = useLogStore((s) => s.entries);
   const activeLogSource = useLogStore((s) => s.activeSource);
   const logSourceOpenMode = useLogStore((s) => s.sourceOpenMode);
-  // A text-log load moves the source before the entries, so the list is not settled while it runs.
-  const logStoreLoading = useLogStore((s) => s.isLoading);
   const currentPlatform = useUiStore((s) => s.currentPlatform);
 
   const [search, setSearch] = useState("");
@@ -246,8 +251,15 @@ export function ChannelPicker() {
     paneMeasure,
   );
 
-  // Its effects run before the pane's own (the throttle below): keep the call ahead of them.
-  const clearWorkflow = useChannelClear({ clearChannel, loadedChannels, channelFilterRef });
+  const clearWorkflow = useChannelClear({
+    clearChannel,
+    loadedChannels,
+    channelFilterRef,
+    isDeferredError: (channel, message) => {
+      const deferred = useEvtxStore.getState().deferredClearError;
+      return deferred?.channel === channel && deferred.message === message;
+    },
+  });
 
   // The numbers follow the records while a live tail is running, but no faster than once per
   // interval, so a busy tail does not recompute the pane on every batch.
@@ -373,6 +385,23 @@ export function ChannelPicker() {
     onToggleExpand: toggleExpand,
   };
 
+  function renderChannel(ch: EvtxChannelInfo, depth: number) {
+    const row = model.rows.get(ch.name);
+    if (!row) return null;
+    return (
+      <ChannelRow
+        key={ch.name}
+        channel={ch}
+        row={row}
+        label={ch.name}
+        depth={depth}
+        selected={selectedChannels.has(ch.name)}
+        tailing={tailChannels.has(ch.name)}
+        {...rowEnv}
+      />
+    );
+  }
+
   return (
     // The pane is exactly `sidebarWidth` wide including its 1 px right border (spec 5.2). The
     // resize strip is overlaid on that border rather than adding a band beside it.
@@ -493,6 +522,7 @@ export function ChannelPicker() {
                   <Button
                     size="small"
                     appearance="primary"
+                    disabled={clearingSource}
                     onClick={loadSelectedChannels}
                     style={{ flex: 1, fontSize: `${metrics.fontSize}px` }}
                   >
@@ -503,7 +533,7 @@ export function ChannelPicker() {
               <Button
                 size="small"
                 appearance="subtle"
-                disabled={isLoading}
+                disabled={isLoading || clearingSource}
                 onClick={refreshLoadedChannels}
                 title="Reload all loaded channels"
                 style={{ fontSize: `${metrics.fontSize}px` }}
@@ -517,6 +547,7 @@ export function ChannelPicker() {
               workflow={clearWorkflow}
               loadedChannels={loadedChannels}
               isLoading={isLoading}
+              isClearingSource={clearingSource}
               fontSize={metrics.fontSize}
               smallFontSize={smallFontSize}
             />
@@ -531,18 +562,7 @@ export function ChannelPicker() {
         >
           {filteredChannels ? (
             // Flat search results
-            filteredChannels.map((ch) => (
-              <ChannelRow
-                key={ch.name}
-                channel={ch}
-                row={model.rows.get(ch.name)!}
-                label={ch.name}
-                depth={0}
-                selected={selectedChannels.has(ch.name)}
-                tailing={tailChannels.has(ch.name)}
-                {...rowEnv}
-              />
-            ))
+            filteredChannels.map((ch) => renderChannel(ch, 0))
           ) : (
             <>
               {/* Windows Logs */}
@@ -556,18 +576,7 @@ export function ChannelPicker() {
                 metrics={rowMetrics}
               />
               {expanded.has(WINDOWS_LOGS_GROUP) &&
-                model.tree.windowsLogs.map((ch) => (
-                  <ChannelRow
-                    key={ch.name}
-                    channel={ch}
-                    row={model.rows.get(ch.name)!}
-                    label={ch.name}
-                    depth={1}
-                    selected={selectedChannels.has(ch.name)}
-                    tailing={tailChannels.has(ch.name)}
-                    {...rowEnv}
-                  />
-                ))}
+                model.tree.windowsLogs.map((ch) => renderChannel(ch, 1))}
 
               {/* Applications and Services Logs */}
               <GroupRow
@@ -640,22 +649,21 @@ export function ChannelPicker() {
               No channels match filter
             </div>
           )}
-          {/* Always rendered, even with no text log: the Add log source link lives here. */}
-          <AlsoCorrelating
-            sources={correlatingSources}
-            merged={logSourceOpenMode === "merged"}
-            logStoreLoading={logStoreLoading}
-            metrics={rowMetrics}
-            primaryText={primaryText}
-            mutedText={mutedText}
-          />
+          {correlatingSources.length > 0 && (
+            <AlsoCorrelating
+              sources={correlatingSources}
+              metrics={rowMetrics}
+              primaryText={primaryText}
+              mutedText={mutedText}
+            />
+          )}
         </div>
 
         {sourceMode === "live" && loadedChannels.size > 0 && (
           <LiveTailFooter
             tailMode={tailMode}
             tailingChannels={tailChannels.size}
-            busy={isLoading}
+            busy={isLoading || clearingSource}
             onStop={() => void stopLiveTail()}
             onResume={() => void startLiveTail()}
             visual={visual}
@@ -1293,7 +1301,7 @@ function TreeNodeView({
   return (
     <>
       {sortedChannelChildren(node).map((child) => {
-        const key = child.fullPath || child.name;
+        const key = serviceGroupKey(child.fullPath);
         const hasChildren = child.children.size > 0;
         const isExpanded = expanded.has(key);
         const nested = hasChildren && isExpanded && (
@@ -1352,17 +1360,11 @@ function TreeNodeView({
 
 function AlsoCorrelating({
   sources,
-  merged,
-  logStoreLoading,
   metrics,
   primaryText,
   mutedText,
 }: {
   sources: ReturnType<typeof summarizeLogSources>;
-  /** The log store is in "merged" mode, the only mode that correlates every open log. */
-  merged: boolean;
-  /** The log store is loading, so `sources` may not have settled. */
-  logStoreLoading: boolean;
   metrics: RowMetrics;
   primaryText: string;
   mutedText: string;
@@ -1374,18 +1376,6 @@ function AlsoCorrelating({
       <div style={{ ...eyebrowStyle(metrics.captionFontSize, mutedText), padding: "0 12px 4px" }}>
         Also correlating
       </div>
-      {/* Read from the live mode, so it always says what the session is being given (spec 8.19). */}
-      {sources.length > 0 && (
-        <div
-          style={{
-            padding: "0 12px 4px",
-            fontSize: `${metrics.captionFontSize}px`,
-            color: mutedText,
-          }}
-        >
-          {merged ? "Correlating: all open logs" : "Correlating: active log source only"}
-        </div>
-      )}
       {shown.map((source) => (
         <div
           key={source.path}
@@ -1426,13 +1416,6 @@ function AlsoCorrelating({
           {`and ${omitted} more`}
         </div>
       )}
-      <AddLogSourceControl
-        primaryText={primaryText}
-        groupFontSize={metrics.groupFontSize}
-        captionFontSize={metrics.captionFontSize}
-        correlatedCount={sources.length}
-        logStoreLoading={logStoreLoading}
-      />
     </section>
   );
 }

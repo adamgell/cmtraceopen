@@ -21,6 +21,7 @@ export function ChannelClearControls({
   workflow,
   loadedChannels,
   isLoading,
+  isClearingSource,
   fontSize,
   smallFontSize,
 }: {
@@ -28,6 +29,7 @@ export function ChannelClearControls({
   loadedChannels: ReadonlySet<string>;
   /** A channel load is running: no clear may start until it settles. */
   isLoading: boolean;
+  isClearingSource: boolean;
   fontSize: number;
   smallFontSize: number;
 }) {
@@ -39,7 +41,7 @@ export function ChannelClearControls({
           ref={workflow.selectRef}
           aria-label="Channel to clear"
           value={target ?? ""}
-          disabled={clearingChannel !== null}
+          disabled={isClearingSource}
           onChange={(_, data) => workflow.chooseTarget(data.value || null)}
           style={{ flex: 1, minWidth: 0, fontSize: `${fontSize}px` }}
         >
@@ -51,7 +53,7 @@ export function ChannelClearControls({
           ))}
         </Select>
         <Button
-          disabled={!target || isLoading || clearingChannel !== null}
+          disabled={!target || isLoading || isClearingSource}
           onClick={workflow.requestConfirmation}
           style={{ fontSize: `${fontSize}px` }}
         >
