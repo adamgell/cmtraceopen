@@ -24,6 +24,7 @@ export function windowAround(
   overrides: Partial<LoadedCorrelationWindow> = {},
   halfWidthMs = FIVE_MIN,
 ): LoadedCorrelationWindow {
+  if (record.timestampEpoch === null) throw new Error("A window fixture needs a timestamp");
   return {
     sessionKey: SESSION_KEY,
     centerMs: record.timestampEpoch,

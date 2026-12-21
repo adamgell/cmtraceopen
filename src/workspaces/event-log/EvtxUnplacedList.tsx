@@ -205,7 +205,7 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
                   label={`${row.label}, ${row.position}`}
                   updating={updating}
                   fontSize={sizes.lane}
-                  navigation={{ records, show: showArchiveRecord }}
+                  navigation={{ records, show: showArchiveRecord, untimedOnly: true }}
                 />
               )}
               {!isArchiveLog && availability !== null && (

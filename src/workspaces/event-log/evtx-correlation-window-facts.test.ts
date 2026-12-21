@@ -52,9 +52,12 @@ describe("dockCenterMs: the one definition of the instant a window is read aroun
     expect(dockCenterMs(recordFor(1))).toBe(T0 + 1_000);
   });
 
+  it.each([0, -5])("keeps the valid instant %i", (timestampEpoch) => {
+    expect(dockCenterMs({ ...recordFor(1), timestampEpoch })).toBe(timestampEpoch);
+  });
+
   it.each([
-    ["an epoch of 0", 0],
-    ["a negative epoch", -5],
+    ["a missing timestamp", null],
     ["an epoch that is not finite", Number.NaN],
     ["an infinite epoch", Number.POSITIVE_INFINITY],
     ["an epoch that is not a whole number of milliseconds", T0 + 0.5],
@@ -95,14 +98,14 @@ describe("readWindowFacts: the states before there is anything to list", () => {
 
   it("is untimed for a record with no usable timestamp, whatever window it is given", () => {
     const { window } = scene();
-    const record = { ...recordFor(1), timestampEpoch: 0 };
+    const record = { ...recordFor(1), timestampEpoch: null };
     expect(readWindowFacts({ record, window, counts: null, unreadSources: false })).toEqual({ kind: "untimed" });
   });
 
   it("has nothing read before any window, and never pairs a record with another center's window", () => {
     const input = scene();
     expect(readWindowFacts({ ...input, window: null })).toEqual({ kind: "unread" });
-    const other = { ...recordFor(1), timestampEpoch: input.record!.timestampEpoch + 1 };
+    const other = { ...recordFor(1), timestampEpoch: input.items[0].timestampMs + 1 };
     expect(readWindowFacts({ ...input, record: other })).toEqual({ kind: "unread" });
   });
 
@@ -201,7 +204,7 @@ describe("readWindowFacts: which entry is the selected event, and what may be sh
 
   it("is unmatchable, from the record alone, and shows nothing", () => {
     const record = unnumbered(T0 + 1_000);
-    const items = [eventItem(1, record.timestampEpoch), eventItem(2, record.timestampEpoch + 4_000)];
+    const items = [eventItem(1, T0 + 1_000), eventItem(2, T0 + 1_000 + 4_000)];
     const facts = read({ record, window: windowAround(record, items), counts: countsFor([]), unreadSources: false });
     expect(facts.selected).toEqual({ status: "unmatchable" });
     expect(facts.usable).toEqual([]);
@@ -211,7 +214,7 @@ describe("readWindowFacts: which entry is the selected event, and what may be sh
 
   it("is notInTimeline only for a window read whole, and then counts as identified", () => {
     const input = scene();
-    const only = [eventItem(2, input.record!.timestampEpoch + 6_000)];
+    const only = [eventItem(2, input.items[0].timestampMs + 6_000)];
     const facts = read({ ...input, window: windowAround(input.record!, only) });
     expect(facts.selected).toEqual({ status: "notInTimeline" });
     expect(facts.identified).toBe(true);
@@ -220,7 +223,7 @@ describe("readWindowFacts: which entry is the selected event, and what may be sh
 
   it("is notRead, not notInTimeline, when a read that stopped holds no entry that names the event", () => {
     const input = scene();
-    const early = [eventItem(5, input.record!.timestampEpoch - 20_000)];
+    const early = [eventItem(5, input.items[0].timestampMs - 20_000)];
     const facts = read({ ...input, window: stoppedWindow(input.record!, early, 2_500) });
     expect(facts.selected).toEqual({ status: "notRead" });
     expect(facts.identified).toBe(false);

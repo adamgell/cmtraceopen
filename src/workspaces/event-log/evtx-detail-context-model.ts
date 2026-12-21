@@ -68,6 +68,7 @@ import { chipForOriginKind, type KindChip } from "./evtx-kind-chip-value";
 import {
   describeLanes,
   entryLabel,
+  evidenceForEdge,
   formatDelta,
   laneKeyOf,
   sessionSpeaksForAbsence,
@@ -85,15 +86,15 @@ export const DETAIL_CONTEXT_TITLE = `Context ${windowWidthLabel(DETAIL_CONTEXT_H
 export const DETAIL_CONTEXT_KINDS_LABEL = "events + text logs";
 
 /** Said when at least one row carries the link icon. */
-const LINK_LEGEND_TEXT = "Link icon: Exact or Candidate link to this event.";
+const linkLegend = (subject: string) => `Link icon: Exact or Candidate link to ${subject}.`;
 
 /**
  * Said when the absence of a link icon could be misread as an absence of a link: the session could
  * not speak for it (an edge, an event or an origin may be missing). The specific reasons are the
  * notes beside it.
  */
-const LINKS_MAY_BE_MISSING_TEXT =
-  "Links may be missing, so an entry without a link icon may still be linked to this event.";
+const missingLinks = (subject: string) =>
+  `Links may be missing, so an entry without a link icon may still be linked to ${subject}.`;
 
 export interface DetailContextInput extends DockModelInput {
   /**
@@ -186,7 +187,7 @@ function isLinkingStrength(strength: string): strength is "exact" | "candidate" 
  * a row gives it is already the weakest one seen.
  */
 function directLinks(
-  rows: readonly { edges: readonly CorrelationChain["edges"][number][] }[],
+  rows: readonly CorrelationChain[],
   originId: string,
 ): Map<string, DirectLink> {
   const partners = new Map<string, DirectLink>();
@@ -195,6 +196,7 @@ function directLinks(
       if (edge.right === null || !isLinkingStrength(edge.strength)) continue;
       const other = edge.left === originId ? edge.right : edge.right === originId ? edge.left : null;
       if (other === null || other === originId) continue;
+      if (evidenceForEdge(row, edge).length === 0) continue;
       const labels = new Set(edge.keys.map((key) => keyKindLabel(key.kind)));
       const keyLabel = labels.size === 1 ? ([...labels][0] as string) : null;
       partners.set(other, { strength: edge.strength, keyLabel });
@@ -204,12 +206,11 @@ function directLinks(
 }
 
 /** The accessible name and tooltip of the link icon. */
-function linkName(link: DirectLink): string {
-  return `${STRENGTH_LABELS[link.strength]} link to this event${link.keyLabel === null ? "" : ` by ${link.keyLabel}`}`;
+function linkName(link: DirectLink, subject: string): string {
+  return `${STRENGTH_LABELS[link.strength]} link to ${subject}${link.keyLabel === null ? "" : ` by ${link.keyLabel}`}`;
 }
 
-function offsetText(offsetMs: number, isSelected: boolean): string {
-  if (isSelected) return "this event";
+function offsetText(offsetMs: number): string {
   if (offsetMs === 0) return "same time";
   return `${offsetMs > 0 ? "+" : "-"}${formatDelta(offsetMs)}`;
 }
@@ -241,6 +242,7 @@ function entriesText(value: number): string {
  * may be the event), and COUNTING REPEATS ONCE for the second (`repeats`).
  */
 function captionFor(input: {
+  subject: string;
   shown: number;
   windowItems: number;
   read: number;
@@ -255,7 +257,7 @@ function captionFor(input: {
   // One sentence for what was set aside or counted once: "apart from the 2 that may be this event
   // and counting repeats once".
   const clauses = [
-    input.apart === null ? null : `apart from the ${count(input.apart)} that may be this event`,
+    input.apart === null ? null : `apart from the ${count(input.apart)} that may be ${input.subject}`,
     input.repeats ? "counting repeats once" : null,
   ].filter((clause): clause is string => clause !== null);
   const qualified = clauses.length === 0 ? "" : `, ${clauses.join(" and ")},`;
@@ -279,6 +281,7 @@ function unreadState(session: EvtxAnalysisSessionState): DetailContextModel {
 
 function buildReady(read: WindowRead, unreadSources: boolean): DetailContextReady {
   const { window, pairedCounts, paired, updating, usable, selected, originId } = read;
+  const subject = read.record.originKind === "log" ? "this log line" : "this event";
   const center = window.centerMs;
   const idOf = (item: TimelineItem) => timelineOriginId(item.origin);
   // The entries read again under an origin already read: counted in the window, with no row of their own.
@@ -310,11 +313,11 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
         chip: chipForOriginKind(item.origin.kind),
         timestampMs: item.timestampMs,
         offsetMs,
-        offsetText: offsetText(offsetMs, isSelected),
+        offsetText: isSelected ? subject : offsetText(offsetMs),
         entry: entryLabel(item, lane),
         message: item.message,
         isSelected,
-        link: partner === undefined ? null : { strength: partner.strength, name: linkName(partner) },
+        link: partner === undefined ? null : { strength: partner.strength, name: linkName(partner, subject) },
       };
     });
 
@@ -386,7 +389,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
         memberIds: [originId as string, ...rowsOfEvent.flatMap((row) => [...row.memberIds, ...row.unresolvedMemberIds])],
       }) &&
       !listedOthers.some((row) => pairedCounts.gaps.originIds.has(row.id));
-    if (!speaks) push(LINKS_MAY_BE_MISSING_TEXT);
+    if (!speaks) push(missingLinks(subject));
   }
 
   // ---- "no other entries", an absence claim, only for a window read whole ----
@@ -418,6 +421,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
       chosenOthers.length === 0
         ? null
         : captionFor({
+            subject,
             shown: rows.length,
             windowItems: read.windowItems,
             read: window.items.length,
@@ -427,7 +431,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
             apart: nearerSetAside,
             repeats: repeatsNearer,
           }),
-    legend: rows.some((row) => row.link !== null) ? LINK_LEGEND_TEXT : null,
+    legend: rows.some((row) => row.link !== null) ? linkLegend(subject) : null,
     notices,
     empty,
   };

@@ -215,7 +215,7 @@ export function EvtxDetailContext({
             )}
             {model.rows.length > 0 && (
               <ul
-                aria-label="Entries around this event"
+                aria-label={record?.originKind === "log" ? "Entries around this log line" : "Entries around this event"}
                 style={{ listStyle: "none", margin: "6px 0 0", padding: 0, borderTop: `1px solid ${tokens.colorNeutralStroke2}` }}
               >
                 {model.rows.map(renderRow)}

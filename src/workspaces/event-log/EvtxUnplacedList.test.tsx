@@ -140,7 +140,7 @@ describe("what it shows", () => {
   it("selects the single loaded archive log row with the same origin", () => {
     const file = "C:\\Logs\\sample.zip::logs/Client.log";
     const archive = {
-      ...recordFor(7), id: 42, originKind: "log" as const, eventRecordId: 7,
+      ...recordFor(7), id: 42, originKind: "log" as const, eventRecordId: 7, timestampEpoch: null,
       sourceLabel: file, computer: "TEST-PC", provider: "Client",
     };
     const item = logItem(7, file);
@@ -159,7 +159,22 @@ describe("what it shows", () => {
     act(() => useEvtxStore.setState({ records: [{ ...archive, id: 41, provider: "Other" }] }));
     expect(button).toHaveAccessibleDescription("no loaded record matches, so activating it selects nothing");
 
+    const timed = { ...archive, timestampEpoch: 0 };
+    act(() => useEvtxStore.setState({ records: [timed] }));
+    expect.soft(button).toHaveAttribute("aria-disabled", "true");
+    expect.soft(button).toHaveAccessibleDescription("no loaded record matches, so activating it selects nothing");
+
     act(() => useEvtxStore.setState({ records: [{ ...archive, id: 41, provider: "Other" }, archive] }));
+    expect(button).not.toHaveAttribute("aria-disabled", "true");
+    const state = useEvtxStore.getState();
+    const latest = vi.spyOn(useEvtxStore, "getState").mockReturnValue({ ...state, records: [timed] });
+    try {
+      fireEvent.click(button);
+    } finally {
+      latest.mockRestore();
+    }
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
     fireEvent.click(button);
     expect(useEvtxStore.getState().selectedRecordId).toBe(42);
     expect(useEvtxLayoutStore.getState().activeView).toBe("table");

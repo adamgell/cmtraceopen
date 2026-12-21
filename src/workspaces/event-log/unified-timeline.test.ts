@@ -50,6 +50,21 @@ function timeline(partial: Partial<UnifiedTimeline> = {}): UnifiedTimeline {
   };
 }
 
+describe("unplaced messages on the wire", () => {
+  it("retains whole text and explicit omissions, and enforces the UTF-8 byte bound", () => {
+    const row = { origin: logOrigin, reason: "missingTimestamp" as const };
+    const message = "é".repeat(4_096);
+    const result = assertUnifiedTimelineShape(timeline({ unplaced: [
+      { ...row, message },
+      { ...row, message: null },
+    ] }));
+    expect(result.unplaced.map((entry) => entry.message)).toEqual([message, null]);
+    expect(() => assertUnifiedTimelineShape(timeline({ unplaced: [{ ...row, message: `${message}é` }] })))
+      .toThrow("exceeds the 8 KiB preview limit");
+    expect(() => assertUnifiedTimelineShape({ ...timeline(), unplaced: [row] })).toThrow();
+  });
+});
+
 describe("assertUnifiedTimelineShape", () => {
   const item = {
     timestampMs: 2,
@@ -182,9 +197,9 @@ describe("unplacedSummary", () => {
     const summary = unplacedSummary(
       timeline({
         unplaced: [
-          { origin: logOrigin, reason: "missingTimestamp" },
-          { origin: logOrigin, reason: "missingTimestamp" },
-          { origin: eventOrigin, reason: "missingTimestamp" },
+          { origin: logOrigin, message: "", reason: "missingTimestamp" },
+          { origin: logOrigin, message: "", reason: "missingTimestamp" },
+          { origin: eventOrigin, message: "", reason: "missingTimestamp" },
         ],
       }),
     );
@@ -197,7 +212,7 @@ describe("unplacedSummary", () => {
     expect(
       unplacedSummary(
         timeline({
-          unplaced: [{ origin: logOrigin, reason: "missingTimestamp" }],
+          unplaced: [{ origin: logOrigin, message: "", reason: "missingTimestamp" }],
         }),
       ),
     ).toBe("1 log line could not be placed: no timestamp");
@@ -206,7 +221,7 @@ describe("unplacedSummary", () => {
   it("mentions only the source that actually contributed", () => {
     const summary = unplacedSummary(
       timeline({
-        unplaced: [{ origin: eventOrigin, reason: "missingTimestamp" }],
+        unplaced: [{ origin: eventOrigin, message: "", reason: "missingTimestamp" }],
       }),
     );
     expect(summary).toBe("1 event could not be placed: no timestamp");
@@ -227,7 +242,7 @@ describe("timelineCounts", () => {
           },
           { timestampMs: 3, severity: "info", message: "c", origin: logOrigin },
         ],
-        unplaced: [{ origin: logOrigin, reason: "missingTimestamp" }],
+        unplaced: [{ origin: logOrigin, message: "", reason: "missingTimestamp" }],
       }),
     );
     expect(counts).toEqual({ logs: 2, events: 1, unplaced: 1 });

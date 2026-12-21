@@ -463,6 +463,9 @@ export function windowNotice(
   >,
 ): string | null {
   if (window.complete) {
+    if (window.stoppedBy === "callLimit") {
+      return `The search stopped at ${windowWidthLabel(window.halfWidthMs)} because it reached its call limit.`;
+    }
     return window.stoppedBy === "budget"
       ? `The search stopped at ${windowWidthLabel(window.halfWidthMs)} because the next read could exceed its memory limit.`
       : null;

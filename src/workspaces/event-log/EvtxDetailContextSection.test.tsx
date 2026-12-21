@@ -104,6 +104,40 @@ afterEach(() => {
 });
 
 describe("when the section reads its window", () => {
+  it.each([13, 37])("continues a dense narrow window before widening with %i entries", async (total) => {
+    const { deps, queryWindow, queryTimelinePage } = makeDeps();
+    const items = [
+      ...Array.from({ length: 11 }, (_, i) => eventItem(20 + i, t + i)),
+      ...Array.from({ length: total - 11 }, (_, i) => eventItem(99 + i, t + 11)),
+    ];
+    const serializedBytes = total === 13 ? 5 * 1024 * 1024 : EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    queryWindow.mockImplementation(async (sessionId, startMs, endMs) => ({
+      ...windowReplyFor(sessionId, STATUS.revision, startMs, endMs, items.slice(0, 12)),
+      totalItems: total, windowItems: total, omittedItems: total - 12, nextOffset: 12, serializedBytes,
+    }));
+    queryTimelinePage.mockImplementation(async (sessionId, offset, limit) => {
+      const page = items.slice(offset, offset + Math.min(12, limit));
+      const next = offset + page.length;
+      return {
+        sessionId, revision: STATUS.revision, offset, nextOffset: next < total ? next : null,
+        totalItems: total, eventItems: total, logItems: 0, totalUnplaced: 0, totalEdges: 0, totalCoverageGaps: 0,
+        items: page, serializedBytes, coverageGapSources: null,
+        unplacedPreview: [], edgesPreview: [], coverageGapsPreview: [],
+      };
+    });
+    render(tree({ deps }));
+    await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(12));
+    expect(queryWindow).toHaveBeenCalledExactlyOnceWith(STATUS.sessionId, t - 5_000, t + 5_000, 1_000);
+    expect(queryTimelinePage.mock.calls.map(([, offset]) => offset)).toEqual(total === 13 ? [12] : [12, 24]);
+    const rows = within(section()).getAllByRole("listitem");
+    expect(rows.map((row) => within(row).getByText(/^message /).textContent)).toEqual(
+      [...items.slice(0, 11).map((item) => item.message), "message 100"],
+    );
+    expect(section()).toHaveTextContent(total === 13
+      ? "12 nearest of 13 entries within ±5 s"
+      : "12 nearest of the 36 entries read");
+  });
+
   it("proves the nearest 12 in a dense session without requesting the wide prefix", async () => {
     const { deps, queryWindow, queryTimelinePage } = makeDeps();
     const nearest = Array.from({ length: 12 }, (_, i) => eventItem(15 + i, t + (i - 5) * 100));
@@ -121,7 +155,7 @@ describe("when the section reads its window", () => {
       sessionId, revision: STATUS.revision, offset, nextOffset: offset + 1_000,
       totalItems: wideSize, eventItems: wideSize, logItems: 0, totalUnplaced: 0, totalEdges: 0, totalCoverageGaps: 0,
       items: earlyPage(offset), serializedBytes: 1_000_000,
-      unplacedPreview: [], edgesPreview: [], coverageGapsPreview: [],
+      unplacedPreview: [], edgesPreview: [], coverageGapsPreview: [], coverageGapSources: null,
     }));
     render(tree({ deps }));
     await waitFor(() => expect(section()).toHaveTextContent("12 entries within ±5 s"));
@@ -215,7 +249,7 @@ describe("when the section reads its window", () => {
 
   it("reads nothing for a record that has no usable instant", async () => {
     const { deps, queryWindow } = makeDeps();
-    const untimed = { ...record, timestampEpoch: 0 };
+    const untimed = { ...record, timestampEpoch: null };
     render(
       <EvtxAnalysisSessionProvider value={STATUS}>
         <EvtxCorrelationProvider value={makeData({ items: [], edges: [], builtFor: SESSION_KEY })}>
@@ -291,18 +325,35 @@ describe("the three states of the session", () => {
     expect(section()).toHaveAttribute("aria-busy", "true");
   });
 
+  it.each([1, 2])("withdraws revision 1 while revision 2 loads with revision %i counts", async (revision) => {
+    const { deps, queryWindow } = makeDeps();
+    const view = render(tree({ deps }));
+    await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(4));
+    expect(within(section()).getByRole("img", { name: /^Exact link to this event/ })).toBeInTheDocument();
+
+    queryWindow.mockImplementation(() => new Promise(() => {}));
+    const counts = countsFor([synthetic("e", rid(20), rid(21))], { builtFor: `${SESSION_ID}:${revision}` });
+    view.rerender(tree({ deps, status: { ...STATUS, revision: 2 }, data: { counts } }));
+    await settle();
+    expect(within(section()).queryAllByRole("listitem")).toEqual([]);
+    expect(within(section()).queryAllByRole("img", { name: /link to this event/ })).toEqual([]);
+    expect(section()).toHaveTextContent(READING_WINDOW_TEXT);
+  });
+
   it("keeps listing the window it read while the session is rebuilt, and drops it when none is coming", async () => {
     const { deps } = makeDeps();
     const view = render(tree({ deps }));
     await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(4));
 
     // The workspace holds the status at null for the whole rebuild; the stage says one is on the way.
-    view.rerender(tree({ status: null, deps, data: { stage: "pending" } }));
+    const counts = countsFor([synthetic("e", rid(20), rid(21))], { updating: true });
+    view.rerender(tree({ status: null, deps, data: { stage: "pending", counts } }));
     await settle();
     expect(within(section()).getAllByRole("listitem")).toHaveLength(4);
+    expect(section()).toHaveTextContent(UPDATING_CORRELATION_TEXT);
+    expect(within(section()).getByRole("img", { name: /^Exact link to this event/ })).toBeInTheDocument();
 
-    // The same null status with nothing coming: the kept window is never listed under none.
-    view.rerender(tree({ status: null, deps, data: { stage: "unavailable" } }));
+    view.rerender(tree({ status: null, deps, data: { stage: "unavailable", counts } }));
     await settle();
     expect(within(section()).queryAllByRole("listitem")).toEqual([]);
     expect(section()).toHaveTextContent(NO_SESSION_TEXT);

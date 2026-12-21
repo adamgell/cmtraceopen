@@ -174,8 +174,22 @@ function everySecond(count: number, before = 0): number[] {
 }
 
 describe("what it asks for", () => {
+  it("explains a call limit after a complete narrow probe", async () => {
+    const { windowNotice } = await import("./evtx-correlation-copy");
+    const engine = new FakeEngine({ timestamps: everySecond(4) });
+    const window = await engine.load({
+      maxCalls: 1,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: (w) => w.items.length >= 12 },
+    });
+    expect(window).toMatchObject({ complete: true, stoppedBy: "callLimit", halfWidthMs: 5_000, calls: 1 });
+    expect(windowNotice(window)).toMatch(/search stopped at ±5 s.*call limit/i);
+  });
+
   it("reserves the widest window's continuation budget across all narrower probes", async () => {
-    const engine = new FakeEngine({ timestamps: everySecond(500, 200), replyCap: 100 });
+    const engine = new FakeEngine({
+      timestamps: [...Array<number>(200).fill(CENTER - 200_000), ...everySecond(100, 50), ...Array<number>(200).fill(CENTER + 200_000)],
+      replyCap: 100,
+    });
     engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
     for (const index of [0, 1, 2]) {
       engine.tamperWindow.set(index, (reply) => ({ ...reply, serializedBytes: 1_000_000 }));
@@ -198,9 +212,9 @@ describe("what it asks for", () => {
       widening: { narrowHalfWidthsMs: [5_000, 30_000, 120_000], hasEnough: () => true },
     });
 
-    expect(engine.windowCalls.map(({ endMs }) => endMs - CENTER)).toEqual([5_000, 30_000, 120_000]);
-    expect(engine.pageCalls).toEqual([]);
-    expect(window).toMatchObject({ halfWidthMs: 120_000, complete: false, stoppedBy: "budget" });
+    expect(engine.windowCalls.map(({ endMs }) => endMs - CENTER)).toEqual([5_000]);
+    expect(engine.pageCalls).toEqual([{ offset: 196, limit: 10 }, { offset: 197, limit: 9 }]);
+    expect(window).toMatchObject({ halfWidthMs: 5_000, complete: false, stoppedBy: "budget", calls: 3, omittedItems: 8 });
   });
 
   it("asks the closed interval around the center, with the most rows one call can return", async () => {

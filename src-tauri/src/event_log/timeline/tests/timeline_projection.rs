@@ -1,5 +1,5 @@
 use super::*;
-use cmtraceopen_parser::unified_timeline::origin_id;
+use cmtraceopen_parser::unified_timeline::{origin_id, UnplacedReason};
 
 #[test]
 fn projected_epoch_and_missing_clock_keep_navigation_ids_across_chunks() {

@@ -478,7 +478,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
       needItems: true,
       initialPage: {
         ...session.page(),
-        unplacedPreview: [{ origin: partial.origin, reason: "missingTimestamp" }],
+        unplacedPreview: [{ origin: partial.origin, message: null, reason: "missingTimestamp" }],
       },
       deps: {
         ...session.deps(),

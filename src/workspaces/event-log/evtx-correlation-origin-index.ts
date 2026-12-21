@@ -191,9 +191,15 @@ export function logOriginNamesRecord(origin: TimelineOrigin, record: EvtxRecord)
   if (!Number.isSafeInteger(id) || id < 0) return false;
   if (origin.recordId !== id) return false;
   if (origin.line !== Math.min(id, LOG_LINE_MAX)) return false;
-  const file = boundUtf8WithDigest(record.sourceLabel, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
-  if (origin.file !== file || origin.source !== file) return false;
+  const expected = archiveLogOrigin(record);
+  return expected !== null && origin.file === expected.file && origin.source === expected.source &&
+    origin.machine === expected.machine && origin.component === expected.component && origin.bundle === expected.bundle;
+}
 
+/** The log origin of the exact archive row sent to the diagnosis session. */
+export function archiveLogOrigin(record: EvtxRecord | undefined): Extract<TimelineOrigin, { kind: "log" }> | null {
+  if (record?.originKind !== "log" || !Number.isSafeInteger(record.eventRecordId) || record.eventRecordId < 0) return null;
+  const file = boundUtf8WithDigest(record.sourceLabel, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
   const bundle = bundleOfSource(record.sourceLabel);
   // Projection can truncate the bundle path or bound a field before normalization.
   const checkProjection =
@@ -201,22 +207,14 @@ export function logOriginNamesRecord(origin: TimelineOrigin, record: EvtxRecord)
     compactLogIdentity(record.provider, true) !== record.provider ||
     compactLogIdentity(record.computer, true) !== record.computer;
   const received = checkProjection ? analysisRecordInput(record).input.record : record;
-  if (origin.machine !== compactLogIdentity(normalizedProvenance(received.computer), true)) return false;
-  if (origin.component !== compactLogIdentity(normalizedProvenance(received.provider))) return false;
   const receivedBundle = received.sourceLabel === record.sourceLabel ? bundle : bundleOfSource(received.sourceLabel);
-  return origin.bundle === compactLogIdentity(receivedBundle);
-}
-
-/** The log origin of the exact archive row sent to the diagnosis session. */
-export function archiveLogOrigin(record: EvtxRecord | undefined): Extract<TimelineOrigin, { kind: "log" }> | null {
-  if (record?.originKind !== "log" || !Number.isSafeInteger(record.eventRecordId) || record.eventRecordId < 0) return null;
   return {
     kind: "log",
-    file: record.sourceLabel,
-    source: record.sourceLabel,
-    component: normalizedProvenance(record.provider),
-    machine: normalizedProvenance(record.computer),
-    bundle: bundleOfSource(record.sourceLabel),
+    file,
+    source: file,
+    component: compactLogIdentity(normalizedProvenance(received.provider)),
+    machine: compactLogIdentity(normalizedProvenance(received.computer), true),
+    bundle: compactLogIdentity(receivedBundle),
     line: Math.min(record.eventRecordId, LOG_LINE_MAX),
     recordId: record.eventRecordId,
   };
