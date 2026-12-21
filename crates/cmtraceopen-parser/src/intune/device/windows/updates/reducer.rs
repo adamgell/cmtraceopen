@@ -710,18 +710,23 @@ fn build_transaction(
 /// hidden requirements.
 fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionState {
     let mut state = UpdateTransactionState::InsufficientEvidence;
-    for observation in observations {
+    let mut latest = None;
+    for observation in observations.iter().rev() {
         if !observation.is_update_client_evidence() {
             continue;
+        }
+        let instant = context_instant(&observation.context);
+        if latest.is_some() && instant != latest {
+            break;
         }
         // A pending restart is also a direct safety signal. It still merits
         // the existing lower-confidence finding if the read has no usable time.
         let restart_pending = (observation.phase, observation.outcome)
             == (UpdatePhase::Reboot, UpdateOutcome::Pending);
-        if !restart_pending && context_instant(&observation.context).is_none() {
+        if !restart_pending && instant.is_none() {
             continue;
         }
-        state = match (observation.phase, observation.outcome) {
+        let next = match (observation.phase, observation.outcome) {
             (_, UpdateOutcome::Deferred) => UpdateTransactionState::Deferred,
             (UpdatePhase::Scan, UpdateOutcome::Failed) => UpdateTransactionState::ScanFailed,
             (UpdatePhase::Applicability, UpdateOutcome::NotApplicable) => {
@@ -737,8 +742,14 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
             (UpdatePhase::Download, UpdateOutcome::Succeeded)
             | (_, UpdateOutcome::Started)
             | (_, UpdateOutcome::Pending) => UpdateTransactionState::InProgress,
-            _ => state,
+            _ => continue,
         };
+        // Evidence pointers give tied records a stable display order only.
+        if latest.is_some() && state != next {
+            return UpdateTransactionState::InsufficientEvidence;
+        }
+        latest = instant;
+        state = next;
     }
     state
 }
@@ -754,15 +765,27 @@ fn terminal_error(
         UpdateTransactionState::InstallFailed => UpdatePhase::Install,
         _ => return None,
     };
-    observations
-        .iter()
-        .rfind(|observation| {
-            observation.is_update_client_evidence()
-                && context_instant(&observation.context).is_some()
-                && observation.phase == wanted_phase
-                && observation.outcome == UpdateOutcome::Failed
-        })
-        .and_then(|observation| observation.error.clone())
+    let mut failures = observations.iter().rev().filter_map(|observation| {
+        if !observation.is_update_client_evidence()
+            || observation.phase != wanted_phase
+            || observation.outcome != UpdateOutcome::Failed
+        {
+            return None;
+        }
+        let instant = context_instant(&observation.context)?;
+        Some((instant, observation.error.as_ref()))
+    });
+    let (latest, error) = failures.next()?;
+    let error = error?;
+    for (instant, other) in failures {
+        if instant != latest {
+            break;
+        }
+        if other != Some(error) {
+            return None;
+        }
+    }
+    Some(error.clone())
 }
 
 /// Phase ordering used only to detect impossible sequences.
