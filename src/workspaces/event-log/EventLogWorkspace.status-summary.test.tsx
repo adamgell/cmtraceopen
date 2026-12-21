@@ -364,6 +364,13 @@ describe("EventLogWorkspace status summary", () => {
       diagnosis: {},
     });
 
+    const waitForAnalysis = () =>
+      vi.waitFor(() => {
+        const { analysis } = correlation();
+        if (analysis === null) throw new Error("Expected an active correlation analysis session");
+        return analysis;
+      });
+
     it("names the analysis session on screen once it is ready, under the current generation", async () => {
       vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce(
         sessionResult("session-7", 3) as never,
@@ -412,12 +419,8 @@ describe("EventLogWorkspace status summary", () => {
           <StatusBar />
         </>,
       );
-      await vi.waitFor(() => expect(correlation().analysis).not.toBeNull());
-      act(() =>
-        correlation().publish(
-          summarizeEvtxCorrelationStatus(complete, 4, correlation().analysis!),
-        ),
-      );
+      const analysis = await waitForAnalysis();
+      act(() => correlation().publish(summarizeEvtxCorrelationStatus(complete, 4, analysis)));
       const left = () => screen.getByTestId("status-bar-left");
       expect(left()).toHaveTextContent(
         "Correlation · 3 chains · 2 exact, 1 candidate, 0 ambiguous · 4 not placed",
@@ -441,8 +444,7 @@ describe("EventLogWorkspace status summary", () => {
         sessionResult("session-7", 3) as never,
       );
       render(<EventLogWorkspace />);
-      await vi.waitFor(() => expect(correlation().analysis).not.toBeNull());
-      const analysis = correlation().analysis!;
+      const analysis = await waitForAnalysis();
       const status = summarizeEvtxCorrelationStatus(complete, 0, analysis);
       act(() => correlation().publish(status));
       expect(correlation().status).not.toBeNull();
@@ -464,10 +466,8 @@ describe("EventLogWorkspace status summary", () => {
         sessionResult("session-7", 3) as never,
       );
       const { unmount } = render(<EventLogWorkspace />);
-      await vi.waitFor(() => expect(correlation().analysis).not.toBeNull());
-      act(() =>
-        correlation().publish(summarizeEvtxCorrelationStatus(complete, 0, correlation().analysis!)),
-      );
+      const analysis = await waitForAnalysis();
+      act(() => correlation().publish(summarizeEvtxCorrelationStatus(complete, 0, analysis)));
       expect(visibleSummary()).not.toBeNull();
 
       unmount();
