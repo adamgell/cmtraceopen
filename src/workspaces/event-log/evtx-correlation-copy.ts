@@ -33,6 +33,7 @@ import {
 import { formatEventTime, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
 import { WAIT_FOR_UPDATE_REASON } from "./evtx-unplaced";
 import type { TimelineItem } from "./unified-timeline";
+import type { LinkedItemsProgress } from "./evtx-correlation-load";
 import type { LoadedCorrelationWindow } from "./evtx-correlation-window";
 
 export type { UnplacedEvidence };
@@ -261,16 +262,11 @@ export function correlationFailureText(error: string, phase: "built" | "updated"
   return `Correlation could not be ${phase}: ${error}`;
 }
 
-/**
- * How far reading the timeline has got, in words that are not a live region's. With no progress it
- * prints no number at all: a count that is not known is not 0.
- */
-export function timelineReadingText(
-  progress: { scannedItems: number; totalItems: number } | null,
-): string {
+/** Report origin lookup progress without inventing a count before the first reply. */
+export function timelineReadingText(progress: LinkedItemsProgress | null): string {
   return progress === null
-    ? "Reading the timeline..."
-    : `Reading ${count(progress.scannedItems)} of ${count(progress.totalItems)} timeline items...`;
+    ? "Looking up timeline origins..."
+    : `Looking up ${count(progress.checkedIds)} of ${count(progress.totalIds)} timeline origins...`;
 }
 
 /**
@@ -300,8 +296,8 @@ export const CHAIN_STEPS_NOT_READ_TEXT = "The entries of this chain were not rea
 /** Said of a chain none of whose entries has a loaded position (the entries were read). */
 export const NO_ENTRY_POSITION_TEXT = "No entry has a loaded timeline position.";
 
-/** Added to the name of the chain row that holds the selected event. */
-export const CONTAINS_SELECTED_EVENT_SUFFIX = ", contains the selected event";
+/** Added to the name of the chain row that holds the selected entry. */
+export const CONTAINS_SELECTED_ENTRY_SUFFIX = ", contains the selected entry";
 
 /** The spec's empty state (8.13). An absence of links is claimed here, so it needs `noLinkedChainsText`. */
 export const NO_LINKED_EVENTS_TEXT =

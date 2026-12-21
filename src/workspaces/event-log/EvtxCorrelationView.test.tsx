@@ -1139,6 +1139,16 @@ describe("the live regions (spec 10)", () => {
     expect([...regions()].sort()).toEqual([...TWO].sort());
   });
 
+  it("omits previous lookup counts before the first current reply", () => {
+    show(pairData({
+      updating: true,
+      stage: "scanning",
+      scan: { state: "complete", progress: { checkedIds: 8, totalIds: 8, retainedItems: 2 } },
+      nextScan: { state: "running", progress: null, stoppedBy: null, error: null },
+    }));
+    expect(screen.getByTestId("correlation-updating")).toHaveTextContent("Looking up timeline origins...");
+  });
+
   it("does not make the progress line a live region, nor put it inside one", () => {
     show(pairData({ stage: "scanning", nextScan: running, updating: true }));
     const line = screen.getByTestId("correlation-updating");

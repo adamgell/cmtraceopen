@@ -422,10 +422,10 @@ describe("what it says about what it did not cover", () => {
     show(
       pair({
         updating: true,
-        nextScan: { state: "running", progress: { scannedItems: 3, totalItems: 9, retainedItems: 1 }, stoppedBy: null, error: null },
+        nextScan: { state: "running", progress: { checkedIds: 3, totalIds: 9, retainedItems: 1 }, stoppedBy: null, error: null },
       }),
     );
-    expect(screen.getByTestId("rail-chains-status")).toHaveTextContent("Updating correlation... Reading 3 of 9 timeline items...");
+    expect(screen.getByTestId("rail-chains-status")).toHaveTextContent("Updating correlation... Looking up 3 of 9 timeline origins...");
     expect(screen.getByTestId("rail-chains")).toHaveAttribute("aria-busy", "true");
     expect(card().style.opacity).toBe("0.6");
     expect(card()).toHaveAttribute("aria-busy", "true");
@@ -622,10 +622,23 @@ describe("the chain of the selected event", () => {
     const data = pair();
     show(data);
     expect(card()).toHaveAttribute("aria-current", "true");
-    expect(card().getAttribute("aria-label")).toMatch(/, contains the selected event$/);
+    expect(card().getAttribute("aria-label")).toMatch(/, contains the selected entry$/);
     expect(card().style.backgroundColor).toBe(tokens.colorPaletteBlueBackground2);
     expect(card().style.boxShadow).toContain(tokens.colorPaletteBlueBorderActive);
     expect(card().querySelector("[data-strength-badge]")).not.toBeNull();
+  });
+
+  it("announces an archived text selection without calling the line an event", () => {
+    const line = logItem(9, T0 + 3_000);
+    if (line.origin.kind !== "log") throw new Error("expected a log origin");
+    seedStore([{ ...recordFor(9), originKind: "log", sourceLabel: line.origin.file, provider: "", computer: "" }]);
+    useEvtxStore.setState({ selectedRecordId: 9 });
+    show(makeData({
+      items: [eventItem(1, T0), line],
+      edges: [synthetic("e1", rid(1), timelineOriginId(line.origin))],
+    }));
+    expect(card()).toHaveAttribute("aria-current", "true");
+    expect(card().getAttribute("aria-label")).toMatch(/, contains the selected entry$/);
   });
 
   it.each(getAllThemes())("keeps the selected EVT chip at 3:1 during a rebuild in $id", (theme) => {

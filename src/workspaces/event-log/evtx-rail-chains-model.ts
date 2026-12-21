@@ -26,7 +26,7 @@ import {
 import {
   CHAIN_ENTRIES_BEING_READ_TEXT,
   CHAIN_STEPS_NOT_READ_TEXT,
-  CONTAINS_SELECTED_EVENT_SUFFIX,
+  CONTAINS_SELECTED_ENTRY_SUFFIX,
   NO_ANALYSIS_TEXT,
   NO_ENTRY_POSITION_TEXT,
   NO_POSITION_TEXT,
@@ -210,10 +210,10 @@ interface RailChainsInput {
  */
 export function selectedRecordRowId(
   record: EvtxRecord | null,
-  data: Pick<EvtxCorrelationData, "model" | "hasItems" | "itemsById">,
+  data: Pick<EvtxCorrelationData, "model" | "hasItems" | "origins">,
 ): string | null {
   if (record === null || data.model === null || !data.hasItems) return null;
-  const naming = originsNaming(record, [...data.itemsById.values()]);
+  const naming = originsNaming(record, data.origins.values());
   if (naming.size !== 1) return null;
   return strongestRowOf(data.model.rowsByMember, [...naming][0] as string)?.id ?? null;
 }
@@ -244,14 +244,14 @@ export function buildRailChains(input: RailChainsInput): RailChainsModel {
     gaps: data.gaps,
   });
   const reading = data.nextScan?.state === "running" || data.stage === "scanning";
-  const progress = data.nextScan?.progress ?? data.scan.progress;
+  const progress = (data.nextScan ?? data.scan).progress;
   const listed = listedRows(model, input.selectedRowId);
 
   const buildRow = (chain: CorrelationChain): RailRow => {
     const selected = chain.id === input.selectedRowId;
     const base: RailRowBase = {
       chain,
-      name: `${chainRowName(chain)}${selected ? CONTAINS_SELECTED_EVENT_SUFFIX : ""}`,
+      name: `${chainRowName(chain)}${selected ? CONTAINS_SELECTED_ENTRY_SUFFIX : ""}`,
       title: chainTitle(chain),
       strength: chain.strength,
       span: spanText(chain.startMs, chain.endMs, timeZoneMode) ?? NO_POSITION_TEXT,

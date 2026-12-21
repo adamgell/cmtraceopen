@@ -82,9 +82,9 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
   const record = useThrottledValue(selectedRecord, DERIVATION_THROTTLE_MS);
   const selectedRowId = useMemo(
     () => selectedRecordRowId(record, data),
-    // The join reads the model, whether its entries were read, and the entries.
+    // The displayed snapshot includes placed and unplaced origins.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [record, data.model, data.hasItems, data.itemsById],
+    [record, data.model, data.hasItems, data.origins],
   );
   const model = useMemo(
     () => buildRailChains({ data, timeZoneMode, unreadSources, selectedRowId, nearby }),

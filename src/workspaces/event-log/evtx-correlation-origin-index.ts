@@ -282,21 +282,15 @@ export function soleRecordForOrigin(
  * never rebuilt from the record. Several ids are several entries that cannot be told apart (an
  * identical entry read twice), and none is picked among them.
  */
-export function originsNaming(record: EvtxRecord, items: readonly TimelineItem[]): Set<string> {
+export function originsNaming(record: EvtxRecord, items: Iterable<TimelineItem | TimelineOrigin>): Set<string> {
   const found = new Set<string>();
-  if (record.originKind === "log") {
-    for (const item of items) {
-      if (logOriginNamesRecord(item.origin, record)) found.add(timelineOriginId(item.origin));
-    }
-    return found;
-  }
-  const index = buildEvidenceIndex([record]);
+  const index = record.originKind === "log" ? null : buildEvidenceIndex([record]);
   for (const item of items) {
-    if (item.origin.kind !== "event") continue;
-    const resolution = resolveOriginRecords(item.origin, index);
-    if (resolution.kind === "matches" && resolution.records.includes(record)) {
-      found.add(timelineOriginId(item.origin));
-    }
+    const origin = "origin" in item ? item.origin : item;
+    const matches = index === null
+      ? logOriginNamesRecord(origin, record)
+      : soleRecordForOrigin(origin, index) === record;
+    if (matches) found.add(timelineOriginId(origin));
   }
   return found;
 }

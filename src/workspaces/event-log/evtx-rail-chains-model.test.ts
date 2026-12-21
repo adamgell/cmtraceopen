@@ -10,7 +10,7 @@ import { CORRELATION_CHAIN_RENDER_LIMIT } from "./evtx-correlation-chains";
 import {
   CHAIN_ENTRIES_BEING_READ_TEXT,
   CHAIN_STEPS_NOT_READ_TEXT,
-  CONTAINS_SELECTED_EVENT_SUFFIX,
+  CONTAINS_SELECTED_ENTRY_SUFFIX,
   NO_ANALYSIS_TEXT,
   NO_CHAINS_QUALIFIED_TEXT,
   NO_ENTRY_POSITION_TEXT,
@@ -284,7 +284,7 @@ describe("the chain of the selected event", () => {
     const target = data.model!.chains[1]!;
     const model = ready(data, { selectedRowId: target.id });
     expect(model.rows.filter((row) => row.selected).map((row) => row.chain.id)).toEqual([target.id]);
-    expect(model.rows.find((row) => row.selected)!.name).toBe(`${chainRowName(target)}${CONTAINS_SELECTED_EVENT_SUFFIX}`);
+    expect(model.rows.find((row) => row.selected)!.name).toBe(`${chainRowName(target)}${CONTAINS_SELECTED_ENTRY_SUFFIX}`);
     expect(ready(data).rows.some((row) => row.selected)).toBe(false);
   });
 
@@ -350,6 +350,22 @@ describe("selectedRecordRowId", () => {
     expect(selectedRecordRowId(only(1), both)).toBeNull();
   });
 
+  it("does not select a placed twin when an unplaced origin also names the record", () => {
+    const original = eventItem(1, T0).origin;
+    if (original.kind !== "event") throw new Error("expected an event origin");
+    const twin = { ...original, stableId: "copy" };
+    const unplaced: UnplacedItem = { origin: twin, reason: "missingTimestamp", message: null };
+    const snapshot = pair({
+      unplacedList: { items: [unplaced], total: 1 },
+      scan: { state: "incomplete", stoppedBy: "budget" },
+      unplaced: { scanComplete: false },
+    });
+    const origins = new Map(snapshot.origins);
+    origins.set(timelineOriginId(twin), twin);
+    const loaded = { ...snapshot, origins };
+    expect(selectedRecordRowId({ ...only(1), timestampEpoch: null }, loaded)).toBeNull();
+  });
+
   it("is null before the entries are read, even if some entries are at hand, and with no model", () => {
     expect(selectedRecordRowId(only(1), pair({ hasItems: false, stage: "edgesOnly" }))).toBeNull();
     expect(selectedRecordRowId(only(1), { ...pair(), hasItems: false })).toBeNull();
@@ -368,10 +384,20 @@ describe("what the model says about what it did not cover", () => {
     expect(ready(pair()).notices).not.toContain(UNREAD_SOURCES_CHAINS_NOTE);
   });
 
+  it("omits previous lookup counts before the first current reply", () => {
+    const model = ready(pair({
+      updating: true,
+      stage: "scanning",
+      scan: { state: "complete", progress: { checkedIds: 8, totalIds: 8, retainedItems: 2 } },
+      nextScan: { state: "running", progress: null, stoppedBy: null, error: null },
+    }));
+    expect(model.readingText).toBe("Looking up timeline origins...");
+  });
+
   it("says the update under way, the read in progress, a stopped read, and a retry for each failure", () => {
-    const model = ready(pair({ updating: true, nextScan: { state: "running", progress: { scannedItems: 3, totalItems: 9, retainedItems: 1 }, stoppedBy: null, error: null } }));
+    const model = ready(pair({ updating: true, nextScan: { state: "running", progress: { checkedIds: 3, totalIds: 9, retainedItems: 1 }, stoppedBy: null, error: null } }));
     expect(model.statusText).toBe(UPDATING_CORRELATION_TEXT);
-    expect(model.readingText).toBe("Reading 3 of 9 timeline items...");
+    expect(model.readingText).toBe("Looking up 3 of 9 timeline origins...");
     expect(ready(pair()).statusText).toBeNull();
     expect(ready(pair()).readingText).toBeNull();
     expect(ready(pair()).retry).toBe(false);

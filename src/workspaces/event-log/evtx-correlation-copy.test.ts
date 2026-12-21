@@ -21,7 +21,7 @@ import {
   CHAIN_COUNT_NOT_KNOWN_TEXT,
   CHAIN_ENTRIES_BEING_READ_TEXT,
   CHAIN_STEPS_NOT_READ_TEXT,
-  CONTAINS_SELECTED_EVENT_SUFFIX,
+  CONTAINS_SELECTED_ENTRY_SUFFIX,
   NO_ANALYSIS_TEXT,
   NO_CHAINS_QUALIFIED_TEXT,
   NO_ENTRY_POSITION_TEXT,
@@ -676,7 +676,7 @@ describe("no string claims an entry is unplaced without proof", () => {
     "CHAIN_COUNT_NOT_KNOWN_TEXT",
     "CHAIN_ENTRIES_BEING_READ_TEXT",
     "CHAIN_STEPS_NOT_READ_TEXT",
-    "CONTAINS_SELECTED_EVENT_SUFFIX",
+    "CONTAINS_SELECTED_ENTRY_SUFFIX",
     "NO_ANALYSIS_TEXT",
     "NO_CHAINS_QUALIFIED_TEXT",
     "NO_ENTRY_POSITION_TEXT",
@@ -882,14 +882,14 @@ describe("no string claims an entry is unplaced without proof", () => {
       correlationFailureText("edges down", "built"),
       correlationFailureText("edges down", "updated"),
       timelineReadingText(null),
-      timelineReadingText({ scannedItems: 1_200, totalItems: 5_000 }),
+      timelineReadingText({ checkedIds: 1_200, totalIds: 5_000, retainedItems: 10 }),
       noChainsFoundText(true),
       noChainsFoundText(false),
       chainRowName(chain),
       CHAIN_COUNT_NOT_KNOWN_TEXT,
       CHAIN_ENTRIES_BEING_READ_TEXT,
       CHAIN_STEPS_NOT_READ_TEXT,
-      CONTAINS_SELECTED_EVENT_SUFFIX,
+      CONTAINS_SELECTED_ENTRY_SUFFIX,
       NO_CHAINS_QUALIFIED_TEXT,
       NO_ENTRY_POSITION_TEXT,
       NO_LINKED_EVENTS_TEXT,
@@ -1543,10 +1543,10 @@ describe("the words the Correlation view and the Chains tab share (#841)", () =>
     expect(correlationFailureText("boom", "updated")).toBe("Correlation could not be updated: boom");
   });
 
-  it("says how far reading the timeline has got, and not a number when it does not know", () => {
-    expect(timelineReadingText(null)).toBe("Reading the timeline...");
-    expect(timelineReadingText({ scannedItems: 1_200, totalItems: 5_000 })).toBe(
-      "Reading 1,200 of 5,000 timeline items...",
+  it("reports checked origin ids and omits counts until progress is known", () => {
+    expect(timelineReadingText(null)).toBe("Looking up timeline origins...");
+    expect(timelineReadingText({ checkedIds: 1_200, totalIds: 5_000, retainedItems: 10 })).toBe(
+      "Looking up 1,200 of 5,000 timeline origins...",
     );
     expect(timelineReadingText(null)).not.toMatch(/\d/);
   });
@@ -1674,7 +1674,8 @@ describe("the words the Correlation view and the Chains tab share (#841)", () =>
       "No correlation chains were found",
       "No chains were found",
       "Reading the timeline",
-      "timeline items...",
+      "Looking up timeline origins",
+      "timeline origins...",
       "The entries of this chain are being read",
       "No entry has a loaded timeline position",
       "same timestamp as the entry above",
@@ -1805,8 +1806,8 @@ describe("the words of the rail's Chains tab (#841)", () => {
     expect(UNREAD_SOURCES_CHAINS_NOTE).not.toBe(UNREAD_SOURCES_NOTE);
   });
 
-  it("names the selected event's chain in its accessible name", () => {
-    expect(CONTAINS_SELECTED_EVENT_SUFFIX).toBe(", contains the selected event");
+  it("names the selected entry's chain in its accessible name", () => {
+    expect(CONTAINS_SELECTED_ENTRY_SUFFIX).toBe(", contains the selected entry");
   });
 
   describe("unresolvedStepsNotice", () => {

@@ -951,6 +951,8 @@ test.describe("event-logs screenshots", () => {
     const strip = rail.getByRole("tablist", { name: "Rail tabs" });
     const tabs = strip.getByRole("tab");
     await expect(tabs).toHaveCount(3);
+    const chains = strip.getByRole("tab", { name: "Chains 4", exact: true });
+    await expect(chains).toBeVisible();
     await expect.poll(() => strip.evaluate((element) => {
       const railBounds = element.closest('[data-evtx-region="rail"]')!.getBoundingClientRect();
       const stripBounds = element.getBoundingClientRect();
@@ -960,7 +962,6 @@ test.describe("event-logs screenshots", () => {
       return fits(stripBounds, railBounds) && tabBounds.every((tab) => fits(tab, stripBounds));
     })).toBe(true);
 
-    const chains = strip.getByRole("tab", { name: /^Chains\b/ });
     await chains.click();
     await expect(chains).toHaveAttribute("aria-selected", "true");
     const panel = rail.getByTestId("rail-chains");
@@ -974,8 +975,7 @@ test.describe("event-logs screenshots", () => {
     const chainsPanel = rail.getByRole("tabpanel", { name: /^Chains\b/ });
     await expect.poll(() => chainsPanel.evaluate((element) => element.scrollWidth - element.clientWidth))
       .toBeLessThanOrEqual(1);
-    await assertNoHostPaths(page);
-    await page.screenshot({ path: outPath("event-logs-chains.png"), animations: "disabled" });
+    await captureScreenshot(page, "event-logs-chains.png", { ready: list });
 
     await list.getByRole("button", { name: /^Open in correlation view:/ }).first().click();
     const correlation = page.getByRole("tab", { name: "Correlation", exact: true });
