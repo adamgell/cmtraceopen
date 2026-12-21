@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn evidence_omissions_belong_to_each_finding_and_its_event_copy() {
+    let mut summary = finalized_session(vec![mdm_success_record(1)])
+        .diagnosis_snapshot()
+        .unwrap()
+        .summarize(Vec::new());
+    let findings: Vec<_> = [5_u64, 6, 4]
+        .into_iter()
+        .enumerate()
+        .map(|(index, count)| {
+            let mut finding = projection_fixture_finding(index);
+            finding.evidence = (1..=count)
+                .map(|id| projection_fixture_evidence(10 * index as u64 + id, None))
+                .collect();
+            finding
+        })
+        .collect();
+    summary.findings = findings.clone();
+    summary.events[0].findings = findings.clone();
+    let bounded = bound_diagnosis_response(summary, &HashMap::new());
+    let gap = bounded
+        .coverage_gaps
+        .iter()
+        .find(|gap| gap.source == DIAGNOSIS_RESPONSE_PROJECTION_SOURCE)
+        .expect("session projection coverage must remain visible");
+    assert_eq!(gap.state, CoverageState::Capped);
+    assert!(gap.detail.contains("omitted 6 nested detail rows"));
+    for rows in [&bounded.findings, &bounded.events[0].findings] {
+        for (original, omitted) in findings.iter().zip([1_u64, 2, 0]) {
+            let retained = rows
+                .iter()
+                .find(|row| row.finding_id == original.finding_id)
+                .expect("each finding must survive projection");
+            assert_eq!(retained.evidence, original.evidence[..4]);
+            let wire = serde_json::to_value(retained).unwrap();
+            assert_eq!(wire["evidenceOmitted"].as_u64(), Some(omitted));
+        }
+    }
+}
+
+#[test]
 fn neutral_timeline_correlations_do_not_disclose_the_machine() {
     let summary = finalized_session(correlated_records(3))
         .diagnosis_snapshot()
