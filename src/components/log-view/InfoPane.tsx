@@ -3,6 +3,8 @@ import { Badge, Button, tokens } from "@fluentui/react-components";
 import { DismissRegular } from "@fluentui/react-icons";
 import {
   getParserSelectionDisplay,
+  getSelectedLogEntry,
+  hasDisplayedEntries,
   useLogStore,
 } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
@@ -17,8 +19,9 @@ import { AppWorkloadScriptDetail } from "./AppWorkloadScriptDetail";
 import { fileBaseName } from "../../lib/merge-entries";
 
 export function InfoPane() {
-  const entries = useLogStore((state) => state.entries);
-  const selectedId = useLogStore((state) => state.selectedId);
+  const hasEntries = useLogStore(hasDisplayedEntries);
+  const selectedEntry = useLogStore(getSelectedLogEntry);
+  const isComparing = useLogStore((state) => state.sourceOpenMode === "diff");
   const parserSelection = useLogStore((state) => state.parserSelection);
   const logDetailsFontSize = useUiStore((state) => state.logDetailsFontSize);
   const focusedErrorCode = useUiStore((state) => state.focusedErrorCode);
@@ -32,13 +35,9 @@ export function InfoPane() {
   const correlatedEntries = useLogStore((state) => state.correlatedEntries);
   const selectEntry = useLogStore((state) => state.selectEntry);
 
-  const parserDisplay = getParserSelectionDisplay(parserSelection);
+  const parserDisplay = getParserSelectionDisplay(isComparing ? null : parserSelection);
   const detailLineHeight = getLogDetailsLineHeight(logDetailsFontSize);
 
-  const selectedEntry =
-    selectedId !== null
-      ? entries.find((entry) => entry.id === selectedId) ?? null
-      : null;
   const selectedTimestamp = selectedEntry
     ? formatLogEntryTimestamp(selectedEntry)
     : null;
@@ -122,7 +121,7 @@ export function InfoPane() {
         }}
       >
         {errorCodeBanner}
-        {entries.length === 0
+        {!hasEntries
           ? "No log entries loaded"
           : "Select a log entry to view details (Arrow keys, Page Up/Down, Home/End supported when list is focused)"}
       </div>
@@ -189,6 +188,7 @@ export function InfoPane() {
         </div>
       )}
       {(() => {
+        if (isComparing) return null;
         const resolved = resolveGuidsInMessage(selectedEntry.message, guidNameMap);
         if (resolved.length === 0) return null;
         return (
@@ -225,7 +225,7 @@ export function InfoPane() {
       })()}
       {selectedEntry.firewall && <FirewallDetails key={`${selectedEntry.filePath}:${selectedEntry.id}`} record={selectedEntry.firewall} />}
       <AppWorkloadScriptDetail message={selectedEntry.message} />
-      {mergedTabState && correlatedEntries.length > 0 && (
+      {!isComparing && mergedTabState && correlatedEntries.length > 0 && (
         <div
           style={{
             marginBottom: "8px",

@@ -4,13 +4,14 @@
 //! serialized back again for diagnosis. Sessions accept bounded record chunks, immediately project
 //! them into compact timeline and diagnosis models, and expose the finalized timeline by page.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cmtraceopen_parser::diagnosis::{
-    CorrelationEdge, CoverageGap, CoverageState, DiagnosisFinding, DiagnosisSummary,
-    EventDiagnosis, EventDiagnosisAccumulator, EventDiagnosisProjection, EvidenceRef, FindingClass,
+    diagnosis_display_text_prefix, CorrelationEdge, CoverageGap, CoverageState, DiagnosisFinding,
+    DiagnosisSummary, EventDiagnosis, EventDiagnosisAccumulator, EventDiagnosisProjection,
+    EvidenceRef, FindingClass,
 };
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
@@ -25,7 +26,9 @@ use super::commands::{
     DiagnosisRecordIdentity, MAX_DIAGNOSIS_ARCHIVE_TEXT_RECORDS, MAX_DIAGNOSIS_EVENT_RECORDS,
     MAX_DIAGNOSIS_TEXT_ENTRIES, MAX_DIAGNOSIS_TIMELINE_EDGES,
 };
-use super::models::{EvtxCoverageGap, EvtxOriginKind, EvtxRecord, MAX_SAFE_EVENT_RECORD_ID};
+use super::models::{
+    EvtxCoverageGap, EvtxCoverageGapKind, EvtxOriginKind, EvtxRecord, MAX_SAFE_EVENT_RECORD_ID,
+};
 use super::timeline::{
     TimelineBuilder, MAX_SERIALIZED_TIMELINE_ITEM_BYTES, TIMELINE_ITEM_PROJECTION_SOURCE,
     TIMELINE_MESSAGE_PROJECTION_SOURCE,
@@ -300,17 +303,18 @@ impl EventLogAnalysisSession {
                 if let DiagnosisRecordIdentity::Malformed { detail } = &identity {
                     *self.identity_gap_counts.entry(detail.clone()).or_default() += 1;
                     sanitize_malformed_timeline_record(&mut record);
+                    // Sanitization discarded evidence needed to prove two rows are copies.
                     self.builder
                         .as_mut()
                         .expect("active builder checked above")
-                        .push_event_record(&record);
+                        .push_analysis_record(&record, true);
                     continue;
                 }
             }
             self.builder
                 .as_mut()
                 .expect("active builder checked above")
-                .push_event_record(&record);
+                .push_analysis_record(&record, original_serialized_bytes.is_some());
 
             match record.origin_kind {
                 EvtxOriginKind::Event => {
@@ -434,7 +438,7 @@ impl EventLogAnalysisSession {
                 timeline.coverage_gaps.push(TimelineCoverageGap {
                     source: TIMELINE_TRANSPORT_PROJECTION_SOURCE.to_string(),
                     reason: format!(
-                        "timeline transport projection affected {} rows totaling {} original serialized bytes and {} retained bytes; omitted identity or derived fields may limit correlation while full records remain in the event grid or log view",
+                        "timeline transport projection affected {} rows totaling {} original serialized bytes and {} retained bytes; omitted identity or derived fields prevent projected events from proving exact matches while full records remain in the event grid or log view",
                         self.projected_row_count,
                         self.projected_original_bytes,
                         self.projected_retained_bytes,
@@ -682,7 +686,7 @@ impl EventLogAnalysisSession {
 
     fn diagnosis_snapshot(&self) -> Result<DiagnosisSnapshot, String> {
         let timeline = self.finalized_timeline()?;
-        Ok(DiagnosisSnapshot {
+        let mut snapshot = DiagnosisSnapshot {
             event_projection: self.diagnosis_events.clone().finish(),
             text_findings: self.diagnosis_text_findings.clone(),
             identity_findings: self
@@ -726,7 +730,7 @@ impl EventLogAnalysisSession {
                 .edges
                 .iter()
                 .take(MAX_DIAGNOSIS_TIMELINE_EDGES)
-                .cloned()
+                .map(cmtraceopen_parser::diagnosis::adapt_timeline_edge)
                 .collect(),
             timeline_edge_count: timeline.edges.len(),
             timeline_coverage_gaps: timeline
@@ -746,7 +750,9 @@ impl EventLogAnalysisSession {
             retained_text_finding_bytes: self.diagnosis_text_finding_bytes,
             omitted_text_finding_count: self.omitted_text_finding_count,
             omitted_text_finding_bytes: self.omitted_text_finding_bytes,
-        })
+        };
+        snapshot.mask_event_origins(timeline);
+        Ok(snapshot)
     }
 }
 
@@ -755,7 +761,7 @@ struct DiagnosisSnapshot {
     text_findings: Vec<DiagnosisFinding>,
     identity_findings: Vec<DiagnosisFinding>,
     diagnosis_input_findings: Vec<DiagnosisFinding>,
-    timeline_edges: Vec<TimelineCorrelationEdge>,
+    timeline_edges: Vec<CorrelationEdge>,
     timeline_edge_count: usize,
     timeline_coverage_gaps: Vec<TimelineCoverageGap>,
     omitted_archive_text_records: usize,
@@ -767,9 +773,100 @@ struct DiagnosisSnapshot {
 }
 
 impl DiagnosisSnapshot {
+    // Neutral remote events may contribute edges without supplying diagnosis evidence.
+    // Let the parser preserve validated record numbers for local event IDs.
+    fn mask_event_origins(&mut self, timeline: &UnifiedTimeline) {
+        use cmtraceopen_parser::unified_timeline::TimelineOrigin;
+        let mut referenced = HashSet::new();
+        for edge in &self.timeline_edges {
+            for id in std::iter::once(&edge.left)
+                .chain(edge.right.iter())
+                .chain(&edge.candidate_ids)
+                .chain(edge.evidence.iter().map(|item| &item.origin_id))
+            {
+                referenced.insert(id.as_str());
+            }
+        }
+        for gap in &self.timeline_coverage_gaps {
+            referenced.insert(gap.source.as_str());
+        }
+        if referenced.is_empty() {
+            return;
+        }
+        let mut replacements = HashMap::new();
+        let origins = timeline
+            .items
+            .iter()
+            .map(|item| &item.origin)
+            .chain(timeline.unplaced.iter().map(|item| &item.origin));
+        for (index, origin) in origins.enumerate() {
+            let TimelineOrigin::Event {
+                stable_id, source, ..
+            } = origin
+            else {
+                continue;
+            };
+            if referenced.contains(stable_id.as_str())
+                && cmtraceopen_parser::diagnosis::redacted_remote_source_label(source).is_some()
+            {
+                replacements.entry(stable_id.as_str()).or_insert(index + 1);
+            }
+        }
+        drop(referenced);
+        let project = |id: &mut String| {
+            if let Some(row) = replacements.get(id.as_str()) {
+                *id = format!("event:{row}");
+                return true;
+            }
+            false
+        };
+        for edge in &mut self.timeline_edges {
+            project(&mut edge.left);
+            for id in edge.right.iter_mut().chain(&mut edge.candidate_ids) {
+                project(id);
+            }
+            for item in &mut edge.evidence {
+                if project(&mut item.origin_id) && item.field == "providerChannelEventRecord" {
+                    // This composite key embeds the original remote source.
+                    item.value = cmtraceopen_parser::diagnosis::REDACTED_REMOTE_HOST.into();
+                }
+            }
+        }
+        for gap in &mut self.timeline_coverage_gaps {
+            project(&mut gap.source);
+        }
+    }
+
     fn summarize(self, coverage_gaps: Vec<EvtxCoverageGap>) -> DiagnosisSummary {
         let mut findings = self.text_findings;
-        findings.extend(coverage_gaps.into_iter().map(diagnosis_finding_for_gap));
+        let mut tail_summary_ids = HashSet::new();
+        let mut exact_details = HashMap::new();
+        for (position, gap) in coverage_gaps.into_iter().enumerate() {
+            let is_tail_summary = gap.kind == EvtxCoverageGapKind::TailDiagnosticsCoalesced;
+            let numbered_loss = matches!(
+                gap.kind,
+                EvtxCoverageGapKind::TailReceiptMissing | EvtxCoverageGapKind::TailDelivery
+            ) && gap.tail_sequence.is_some()
+                && gap.chunk_id.is_none()
+                && gap.event_record_id.is_none()
+                && gap.event_record_id_text.is_none();
+            let remote = gap.remote_machine.is_some();
+            let mut finding = diagnosis_finding_for_gap(gap);
+            if remote {
+                // A constant mask must not collapse separate sources with equal counts.
+                let row = format!("/row-{position}");
+                finding.finding_id.push_str(&row);
+                finding.coverage_gaps[0].id.push_str(&row);
+            }
+            if is_tail_summary {
+                tail_summary_ids.insert(finding.coverage_gaps[0].id.clone());
+            }
+            if is_tail_summary || numbered_loss {
+                let generated = &finding.coverage_gaps[0];
+                exact_details.insert(generated.id.clone(), generated.detail.clone());
+            }
+            findings.push(finding);
+        }
         findings.extend(self.identity_findings);
         findings.extend(self.diagnosis_input_findings);
         findings.extend(self.timeline_coverage_gaps.iter().map(|gap| {
@@ -815,13 +912,35 @@ impl DiagnosisSnapshot {
                 ),
             ));
         }
-        let correlations = self
-            .timeline_edges
-            .iter()
-            .map(cmtraceopen_parser::diagnosis::adapt_timeline_edge)
-            .collect();
-        let summary = self.event_projection.into_summary(findings, correlations);
-        bound_diagnosis_response(summary)
+        let mut summary = self
+            .event_projection
+            .into_summary(findings, self.timeline_edges);
+        // Reserve space for typed totals and refusals ahead of ordinary gaps.
+        // Keep actionable findings ahead of duplicate coverage details under pressure.
+        let priority = |gap: &CoverageGap| {
+            if tail_summary_ids.contains(&gap.id) {
+                1
+            } else if gap.state == CoverageState::AccessDenied {
+                2
+            } else {
+                3
+            }
+        };
+        if !tail_summary_ids.is_empty()
+            || summary.coverage_gaps.len() >= MAX_DIAGNOSIS_RESPONSE_ROWS
+        {
+            summary.coverage_gaps.sort_by_key(priority);
+        }
+        if summary.findings.len() >= MAX_DIAGNOSIS_RESPONSE_ROWS {
+            summary.findings.sort_by_key(|finding| {
+                if finding.class == FindingClass::CoverageGap {
+                    finding.coverage_gaps.first().map_or(3, priority)
+                } else {
+                    0
+                }
+            });
+        }
+        bound_diagnosis_response(summary, &exact_details)
     }
 }
 
@@ -960,6 +1079,11 @@ fn display_text_digest(value: &str) -> String {
 
 fn compact_display_text(value: &mut String, stats: &mut DiagnosisDisplayProjectionStats) {
     if value.len() <= MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES {
+        if value.as_str()
+            == cmtraceopen_parser::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER
+        {
+            stats.compacted_text_fields += 1;
+        }
         return;
     }
     let suffix = format!(
@@ -967,11 +1091,8 @@ fn compact_display_text(value: &mut String, stats: &mut DiagnosisDisplayProjecti
         value.len(),
         display_text_digest(value)
     );
-    let mut end = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES.saturating_sub(suffix.len());
-    end = end.min(value.len());
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
+    let max_prefix = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES.saturating_sub(suffix.len());
+    let end = diagnosis_display_text_prefix(value, max_prefix).len();
     value.truncate(end);
     value.push_str(&suffix);
     stats.compacted_text_fields += 1;
@@ -990,6 +1111,46 @@ fn truncate_nested<T>(rows: &mut Vec<T>, stats: &mut DiagnosisDisplayProjectionS
     if rows.len() > MAX_DIAGNOSIS_NESTED_ROWS {
         stats.omitted_nested_rows += rows.len() - MAX_DIAGNOSIS_NESTED_ROWS;
         rows.truncate(MAX_DIAGNOSIS_NESTED_ROWS);
+    }
+}
+
+fn truncate_finding_details(
+    finding: &mut DiagnosisFinding,
+    stats: &mut DiagnosisDisplayProjectionStats,
+) {
+    truncate_nested(&mut finding.recommended_checks, stats);
+    let evidence_before = finding.evidence.len();
+    truncate_nested(&mut finding.evidence, stats);
+    finding.evidence_omitted = finding
+        .evidence_omitted
+        .saturating_add(evidence_before - finding.evidence.len());
+    truncate_nested(&mut finding.coverage_gaps, stats);
+    for gap in &mut finding.coverage_gaps {
+        truncate_nested(&mut gap.evidence, stats);
+    }
+}
+
+fn truncate_diagnosis_detail_rows(
+    summary: &mut DiagnosisSummary,
+    stats: &mut DiagnosisDisplayProjectionStats,
+) {
+    for finding in &mut summary.findings {
+        truncate_finding_details(finding, stats);
+    }
+    for gap in &mut summary.coverage_gaps {
+        truncate_nested(&mut gap.evidence, stats);
+    }
+    for edge in &mut summary.correlations {
+        truncate_nested(&mut edge.candidate_ids, stats);
+        truncate_nested(&mut edge.evidence, stats);
+    }
+    for event in &mut summary.events {
+        truncate_nested(&mut event.evidence, stats);
+        truncate_nested(&mut event.findings, stats);
+        truncate_nested(&mut event.error_tokens, stats);
+        for finding in &mut event.findings {
+            truncate_finding_details(finding, stats);
+        }
     }
 }
 
@@ -1016,7 +1177,6 @@ fn compact_coverage_gap(gap: &mut CoverageGap, stats: &mut DiagnosisDisplayProje
     compact_display_text(&mut gap.id, stats);
     compact_display_text(&mut gap.source, stats);
     compact_display_text(&mut gap.detail, stats);
-    truncate_nested(&mut gap.evidence, stats);
     for evidence in &mut gap.evidence {
         compact_evidence(evidence, stats);
     }
@@ -1026,15 +1186,12 @@ fn compact_finding(finding: &mut DiagnosisFinding, stats: &mut DiagnosisDisplayP
     compact_display_text(&mut finding.finding_id, stats);
     compact_display_text(&mut finding.title, stats);
     compact_display_text(&mut finding.summary, stats);
-    truncate_nested(&mut finding.recommended_checks, stats);
     for check in &mut finding.recommended_checks {
         compact_display_text(check, stats);
     }
-    truncate_nested(&mut finding.evidence, stats);
     for evidence in &mut finding.evidence {
         compact_evidence(evidence, stats);
     }
-    truncate_nested(&mut finding.coverage_gaps, stats);
     for gap in &mut finding.coverage_gaps {
         compact_coverage_gap(gap, stats);
     }
@@ -1043,11 +1200,9 @@ fn compact_finding(finding: &mut DiagnosisFinding, stats: &mut DiagnosisDisplayP
 fn compact_correlation(edge: &mut CorrelationEdge, stats: &mut DiagnosisDisplayProjectionStats) {
     compact_display_text(&mut edge.left, stats);
     compact_optional_display_text(&mut edge.right, stats);
-    truncate_nested(&mut edge.candidate_ids, stats);
     for candidate in &mut edge.candidate_ids {
         compact_display_text(candidate, stats);
     }
-    truncate_nested(&mut edge.evidence, stats);
     for evidence in &mut edge.evidence {
         compact_display_text(&mut evidence.origin_id, stats);
         compact_display_text(&mut evidence.field, stats);
@@ -1056,15 +1211,12 @@ fn compact_correlation(edge: &mut CorrelationEdge, stats: &mut DiagnosisDisplayP
 }
 
 fn compact_event(event: &mut EventDiagnosis, stats: &mut DiagnosisDisplayProjectionStats) {
-    truncate_nested(&mut event.evidence, stats);
     for evidence in &mut event.evidence {
         compact_evidence(evidence, stats);
     }
-    truncate_nested(&mut event.findings, stats);
     for finding in &mut event.findings {
         compact_finding(finding, stats);
     }
-    truncate_nested(&mut event.error_tokens, stats);
     for token in &mut event.error_tokens {
         compact_display_text(&mut token.raw, stats);
         compact_optional_display_text(&mut token.hex, stats);
@@ -1073,26 +1225,27 @@ fn compact_event(event: &mut EventDiagnosis, stats: &mut DiagnosisDisplayProject
     }
 }
 
-fn compact_diagnosis_details(summary: &mut DiagnosisSummary) -> DiagnosisDisplayProjectionStats {
-    let mut stats = DiagnosisDisplayProjectionStats::default();
-    compact_display_text(&mut summary.overview.outcome, &mut stats);
-    compact_display_text(&mut summary.overview.headline, &mut stats);
+fn compact_diagnosis_details(
+    summary: &mut DiagnosisSummary,
+    stats: &mut DiagnosisDisplayProjectionStats,
+) {
+    compact_display_text(&mut summary.overview.outcome, stats);
+    compact_display_text(&mut summary.overview.headline, stats);
     for finding in &mut summary.findings {
-        compact_finding(finding, &mut stats);
+        compact_finding(finding, stats);
     }
     for evidence in &mut summary.evidence {
-        compact_evidence(evidence, &mut stats);
+        compact_evidence(evidence, stats);
     }
     for gap in &mut summary.coverage_gaps {
-        compact_coverage_gap(gap, &mut stats);
+        compact_coverage_gap(gap, stats);
     }
     for correlation in &mut summary.correlations {
-        compact_correlation(correlation, &mut stats);
+        compact_correlation(correlation, stats);
     }
     for event in &mut summary.events {
-        compact_event(event, &mut stats);
+        compact_event(event, stats);
     }
-    stats
 }
 
 fn projection_detail(
@@ -1100,16 +1253,19 @@ fn projection_detail(
     totals: [usize; 5],
     stats: &DiagnosisDisplayProjectionStats,
 ) -> String {
+    let correlation_notice = if summary.correlations.len() < totals[3] {
+        " Some correlations were omitted."
+    } else {
+        ""
+    };
     format!(
-        "Bounded diagnosis response omitted {} of {} findings, {} of {} evidence references, {} of {} coverage gaps, {} of {} correlations, and {} of {} diagnosed events; compacted {} oversized text fields and omitted {} nested detail rows. The serialized response is limited to {} bytes.",
+        "Bounded diagnosis response omitted {} of {} findings, {} of {} evidence references, {} of {} coverage gaps, and {} of {} diagnosed events.{correlation_notice} It compacted {} oversized text fields and omitted {} nested detail rows. The serialized response is limited to {} bytes.",
         totals[0].saturating_sub(summary.findings.len()),
         totals[0],
         totals[1].saturating_sub(summary.evidence.len()),
         totals[1],
         totals[2].saturating_sub(summary.coverage_gaps.len()),
         totals[2],
-        totals[3].saturating_sub(summary.correlations.len()),
-        totals[3],
         totals[4].saturating_sub(summary.events.len()),
         totals[4],
         stats.compacted_text_fields,
@@ -1193,7 +1349,10 @@ fn pop_largest_detail_row(summary: &mut DiagnosisSummary) -> Option<usize> {
     Some(bytes.saturating_add(1))
 }
 
-fn bound_diagnosis_response(mut summary: DiagnosisSummary) -> DiagnosisSummary {
+fn bound_diagnosis_response(
+    summary: DiagnosisSummary,
+    exact_details: &HashMap<String, String>,
+) -> DiagnosisSummary {
     let actionable_finding_count = summary
         .findings
         .iter()
@@ -1211,13 +1370,51 @@ fn bound_diagnosis_response(mut summary: DiagnosisSummary) -> DiagnosisSummary {
         summary.correlations.len(),
         summary.events.len(),
     ];
-    summary.findings.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
-    summary.evidence.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
-    summary.coverage_gaps.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
-    summary.correlations.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
-    summary.events.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
-    let display_stats = compact_diagnosis_details(&mut summary);
-    summary = cmtraceopen_parser::diagnosis::redacted_display_projection(summary);
+    // Only restore fixed messages generated from validated numbers. A host can
+    // have the same spelling as an omission count or missing batch sequence.
+    let generated = |gap: &CoverageGap| exact_details.get(&gap.id) == Some(&gap.detail);
+    let tail_details = summary
+        .coverage_gaps
+        .iter()
+        .take(MAX_DIAGNOSIS_RESPONSE_ROWS)
+        .enumerate()
+        .filter(|(_, gap)| generated(gap))
+        .map(|(index, gap)| (index, gap.detail.clone()))
+        .collect::<Vec<_>>();
+    let tail_finding_details = summary
+        .findings
+        .iter()
+        .take(MAX_DIAGNOSIS_RESPONSE_ROWS)
+        .enumerate()
+        .filter_map(|(index, finding)| {
+            let [gap] = finding.coverage_gaps.as_slice() else {
+                return None;
+            };
+            (finding.class == FindingClass::CoverageGap
+                && generated(gap)
+                && finding.summary == gap.detail)
+                .then(|| (index, gap.detail.clone()))
+        })
+        .collect::<Vec<_>>();
+    let mut display_stats = DiagnosisDisplayProjectionStats::default();
+    let mut summary =
+        cmtraceopen_parser::diagnosis::redacted_display_projection_with(summary, |summary| {
+            summary.findings.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
+            summary.evidence.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
+            summary.coverage_gaps.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
+            summary.correlations.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
+            summary.events.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
+            truncate_diagnosis_detail_rows(summary, &mut display_stats);
+        });
+    for (index, detail) in tail_details {
+        summary.coverage_gaps[index].detail = detail;
+    }
+    for (index, detail) in tail_finding_details {
+        let finding = &mut summary.findings[index];
+        finding.summary.clone_from(&detail);
+        finding.coverage_gaps[0].detail = detail;
+    }
+    compact_diagnosis_details(&mut summary, &mut display_stats);
     let row_projection = original_totals
         .into_iter()
         .any(|count| count > MAX_DIAGNOSIS_RESPONSE_ROWS);
@@ -1607,8 +1804,12 @@ pub fn evtx_close_analysis_session(
 
 #[cfg(test)]
 mod tests {
+    mod ownership;
+
     use super::*;
     use crate::event_log::models::{EvtxField, EvtxLevel, EvtxOriginKind};
+
+    mod remote_publication;
 
     fn record(id: u64, timestamp: i64, message: &str) -> EvtxRecord {
         EvtxRecord {
@@ -1616,7 +1817,7 @@ mod tests {
             event_record_id: id,
             event_record_id_text: Some(id.to_string()),
             timestamp: format!("2026-08-30T12:00:{:02}.000Z", id % 60),
-            timestamp_epoch: timestamp,
+            timestamp_epoch: Some(timestamp),
             provider: "Ordinary.Application.Provider".to_string(),
             channel: "Application".to_string(),
             event_channel: None,
@@ -1625,6 +1826,7 @@ mod tests {
             computer: "TESTHOST".to_string(),
             message: message.to_string(),
             event_data: Vec::new(),
+            insertion_strings: None,
             raw_xml: String::new(),
             source_label: "Live/Application".to_string(),
             origin_kind: EvtxOriginKind::Event,
@@ -1836,6 +2038,89 @@ mod tests {
     }
 
     #[test]
+    fn projected_competitors_cannot_prove_an_exact_activity_pair() {
+        use cmtraceopen_parser::unified_timeline::TimelineCorrelationStrength;
+
+        // Equal-length original XML can differ even when both projections are identical.
+        let first: EventLogAnalysisRecordInput = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/projected-activity-event.json"
+        ))
+        .unwrap();
+        let mut second = first.clone();
+        second.record.id = 4;
+        let peer = EventLogAnalysisRecordInput::complete(correlated_records(3).pop().unwrap());
+        let mut session = EventLogAnalysisSession::new("test-session".to_string());
+        session
+            .append_inputs(vec![first, second, peer], Vec::new())
+            .unwrap();
+        let status = session.finalize().unwrap();
+        assert_eq!(status.total_items, 3);
+        let page = session.page(0, 3).unwrap();
+        assert!(page
+            .coverage_gaps_preview
+            .iter()
+            .any(|gap| gap.source == TIMELINE_TRANSPORT_PROJECTION_SOURCE));
+        assert!(
+            page.edges_preview
+                .iter()
+                .all(|edge| edge.strength != TimelineCorrelationStrength::Exact),
+            "{:?}",
+            page.edges_preview
+        );
+    }
+
+    #[test]
+    fn projected_peer_only_weakens_its_own_activity_after_replay() {
+        use cmtraceopen_parser::unified_timeline::{
+            correlate_timeline, TimelineCorrelationStrength,
+        };
+
+        let mut projected: EventLogAnalysisRecordInput = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/projected-activity-event.json"
+        ))
+        .unwrap();
+        projected.record.id = 6;
+        projected.record.event_record_id = 0;
+        projected.record.event_record_id_text = None;
+        let mut inputs = vec![projected];
+        inputs.extend(
+            correlated_records(5)
+                .into_iter()
+                .skip(1)
+                .map(EventLogAnalysisRecordInput::complete),
+        );
+        let mut session = EventLogAnalysisSession::new("test-session".to_string());
+        session.append_inputs(inputs, Vec::new()).unwrap();
+        assert_eq!(session.finalize().unwrap().total_items, 5);
+        let timeline = session.timeline.as_ref().unwrap();
+        assert_eq!(timeline.edges.len(), 2);
+        let pair = |activity: &str| {
+            timeline
+                .edges
+                .iter()
+                .find(|edge| edge.key.value == activity)
+                .unwrap()
+        };
+        let affected = pair("{00000001-0000-0000-0000-000000000000}");
+        assert_eq!(affected.strength, TimelineCorrelationStrength::Ambiguous);
+        assert!(affected
+            .coverage
+            .gap
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("transport projection"));
+        let unaffected = pair("{00000002-0000-0000-0000-000000000000}");
+        assert_eq!(unaffected.strength, TimelineCorrelationStrength::Exact);
+        assert!(unaffected.coverage.gap.is_none());
+
+        let decoded: UnifiedTimeline =
+            serde_json::from_slice(&serde_json::to_vec(timeline).unwrap()).unwrap();
+        let (edges, _) = correlate_timeline(&decoded.items, &decoded.unplaced);
+        assert_eq!(edges, timeline.edges);
+    }
+
+    #[test]
     fn projected_record_preserves_timeline_and_groups_diagnosis_uncertainty() {
         let mut session = EventLogAnalysisSession::new("test-session".to_string());
         let mut projected = record(1, 1, "ordinary projected event");
@@ -1981,6 +2266,49 @@ mod tests {
     }
 
     #[test]
+    fn native_fallback_abbreviated_identity_is_not_an_error() {
+        for real_error in [false, true] {
+            let mut event = mdm_success_record(1);
+            event.event_data.insert(
+                0,
+                EvtxField {
+                    name: "ParentActivityId".into(),
+                    value: format!("flag=0x80070490 {}", "x".repeat(65)),
+                },
+            );
+            if real_error {
+                event.event_data.push(EvtxField {
+                    name: "ErrorCode".into(),
+                    value: "0x80070005".into(),
+                });
+            }
+            event.message = crate::event_log::rendered::build_event_data_summary(&event.event_data);
+            assert!(event.message.contains("...; Status: Success"));
+            let mut session = EventLogAnalysisSession::new("test-session".into());
+            session.append(vec![event], Vec::new()).unwrap();
+            session.finalize().unwrap();
+            let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+            let codes: Vec<_> = summary.events[0]
+                .error_tokens
+                .iter()
+                .map(|t| t.raw.as_str())
+                .collect();
+            assert_eq!(
+                codes,
+                if real_error {
+                    vec!["0x80070005"]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(
+                summary.overview.outcome == "contradictoryEvidence",
+                real_error
+            );
+        }
+    }
+
+    #[test]
     fn session_response_redacts_sensitive_event_display_strings() {
         let mut session = EventLogAnalysisSession::new("test-session".to_string());
         let mut event = mdm_success_record(1);
@@ -2002,6 +2330,97 @@ mod tests {
         assert!(!serialized.contains("DESKTOP-JANE"));
         assert!(!serialized.contains("hunter2"));
         assert!(serialized.contains("Enrollment failed"));
+    }
+
+    #[test]
+    fn session_response_redacts_identifiers_before_compacting_display_text() {
+        let mut session = EventLogAnalysisSession::new("test-session".to_string());
+        let identifiers = [
+            "jane.doe@long-identity.fixture.redaction-boundary.example.invalid",
+            "S-1-5-21-397955417-626881126-188441444-1010",
+        ];
+        let start = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES - 41;
+        let lead = "Enrollment failed for ";
+        let events = identifiers
+            .iter()
+            .enumerate()
+            .map(|(index, identifier)| {
+                let mut event = mdm_success_record((index + 1) as u64);
+                event.message =
+                    format!("{lead}{} {identifier}", "x".repeat(start - lead.len() - 1));
+                event.event_data[0].value = "Failure".into();
+                assert_eq!(event.message.find(identifier), Some(start));
+                assert!(event.message.len() > MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES);
+                event
+            })
+            .collect();
+        session.append(events, Vec::new()).unwrap();
+        session.finalize().unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+        let serialized = serde_json::to_string(&summary).unwrap();
+
+        assert_eq!(
+            serialized.matches(lead).count(),
+            4,
+            "both findings must be present"
+        );
+        let exposed = ["jane.doe", "S-1-5-21"].map(|prefix| serialized.contains(prefix));
+        assert_eq!(exposed, [false, false], "UPN or SID fragments remained");
+        assert!(serialized.len() <= MAX_DIAGNOSIS_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn session_response_preserves_rendered_logon_redaction_at_the_display_limit() {
+        let mut session = EventLogAnalysisSession::new("test-session".to_string());
+        let mut event = mdm_success_record(1);
+        let label = "\nAccount Name: ";
+        let account = format!("fixture-account-{}", "z".repeat(128));
+        let start = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES - 96;
+        event.message = format!(
+            "{}{label}{account}\n{}",
+            "x".repeat(start - label.len()),
+            "y".repeat(MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES)
+        );
+        event.event_data[0].value = "Failure".into();
+        assert_eq!(event.message.find(&account), Some(start));
+        assert!(start + account.len() > MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES);
+
+        session.append(vec![event], Vec::new()).unwrap();
+        session.finalize().unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+        let serialized = serde_json::to_string(&summary).unwrap();
+        let account_token = cmtraceopen_parser::intune::apps::windows::common::redact_field_value(
+            "account", &account,
+        );
+        assert!(serialized.contains("Account Name: restricted"));
+        assert!(!serialized.contains(&account_token));
+        assert!(!serialized.contains("fixture-account-"));
+        assert!(serialized.len() <= MAX_DIAGNOSIS_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn diagnosis_display_compaction_keeps_or_drops_a_whole_redaction_token() {
+        let input_len = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES + 128;
+        let suffix_len = format!("...[{input_len} bytes; digest=01234567]").len();
+        let cut = MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES - suffix_len;
+        for (token, shift) in [
+            ("[upn:0123456789abcdef]", 0),
+            ("[upn:0123456789abcdef]", 1),
+            ("[redacted]", 0),
+            ("[redacted]", 1),
+        ] {
+            let start = cut - token.len() + shift;
+            let mut value = format!(
+                "{}{}{}",
+                "x".repeat(start),
+                token,
+                "y".repeat(input_len - start - token.len())
+            );
+            compact_display_text(&mut value, &mut DiagnosisDisplayProjectionStats::default());
+            let kept = if shift == 0 { token } else { "" };
+            assert!(value.starts_with(&format!("{}{kept}...[", "x".repeat(start))));
+            assert!(value.len() <= MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES);
+        }
     }
 
     #[test]
@@ -2551,6 +2970,17 @@ mod tests {
     }
 
     #[test]
+    fn insertion_strings_count_toward_analysis_envelope_budget() {
+        let mut wire = serde_json::to_value(record(1, 1, "ordinary")).unwrap();
+        wire["insertionStrings"] = serde_json::json!(["x".repeat(MAX_ANALYSIS_APPEND_BYTES)]);
+        let event = serde_json::from_value(wire).unwrap();
+        let input = EventLogAnalysisRecordInput::complete(event);
+        assert!(validate_analysis_chunk(&[input], &[])
+            .unwrap_err()
+            .contains("envelope limit"));
+    }
+
+    #[test]
     fn append_enforces_server_side_row_and_envelope_budgets() {
         let too_many = (1..=MAX_ANALYSIS_APPEND_ROWS + 1)
             .map(|id| record(id as u64, id as i64, "ordinary"))
@@ -2591,6 +3021,41 @@ mod tests {
     }
 
     #[test]
+    fn bounded_response_discloses_only_truncated_correlations_without_counts() {
+        for (shared, total, omitted) in [(15, 105, true), (14, 91, false)] {
+            let mut records: Vec<_> = (1..=101).map(mdm_success_record).collect();
+            for record in &mut records[..shared] {
+                record.activity_id = Some("{00000001-0000-0000-0000-000000000000}".into());
+            }
+            let summary = finalized_session(records)
+                .diagnosis_snapshot()
+                .unwrap()
+                .summarize(Vec::new());
+            assert_eq!(summary.overview.correlation_count, total);
+            assert_eq!(
+                summary.correlations.len(),
+                total.min(MAX_DIAGNOSIS_RESPONSE_ROWS)
+            );
+            let detail = &summary
+                .coverage_gaps
+                .iter()
+                .find(|gap| gap.source == DIAGNOSIS_RESPONSE_PROJECTION_SOURCE)
+                .expect("diagnosed events exceed the response limit")
+                .detail;
+            assert!(detail.contains("1 of 101 diagnosed events"), "{detail}");
+            assert!(
+                !detail.contains(&format!("of {total} correlations")),
+                "{detail}"
+            );
+            assert_eq!(
+                detail.contains("Some correlations were omitted."),
+                omitted,
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
     fn nested_diagnosis_omissions_are_grouped_in_response_coverage() {
         let mut session = EventLogAnalysisSession::new("test-session".to_string());
         let mut event = mdm_success_record(1);
@@ -2601,7 +3066,7 @@ mod tests {
         summary.events[0].findings[0].recommended_checks =
             (0..10).map(|index| format!("check {index}")).collect();
 
-        let bounded = bound_diagnosis_response(summary);
+        let bounded = bound_diagnosis_response(summary, &HashMap::new());
 
         assert_eq!(
             bounded.events[0].findings[0].recommended_checks.len(),
@@ -2615,6 +3080,224 @@ mod tests {
         assert!(projection_gap
             .detail
             .contains("omitted 6 nested detail rows"));
+    }
+
+    // In-memory response fixtures reuse mdm_success_record's source coordinates and the parser's
+    // structured Event evidence shape. The machine markers and finding prose are synthetic.
+    fn projection_fixture_evidence(id: u64, machine: Option<&str>) -> EvidenceRef {
+        let record = mdm_success_record(id);
+        EvidenceRef::Event(cmtraceopen_parser::diagnosis::EventEvidenceRef {
+            source: record.source_label,
+            provider: record.provider,
+            event_id: record.event_id,
+            record_id: record.event_record_id,
+            record_id_text: record.event_record_id_text,
+            fallback_identity: None,
+            machine: machine.map(str::to_owned),
+            channel: Some(record.channel),
+            activity_id: None,
+        })
+    }
+
+    fn projection_fixture_finding(index: usize) -> DiagnosisFinding {
+        use cmtraceopen_parser::diagnosis::{FindingConfidence, FindingSeverity};
+
+        DiagnosisFinding {
+            finding_id: format!("fixture-enrollment-{index}"),
+            class: FindingClass::ConfirmedFailure,
+            severity: FindingSeverity::Error,
+            confidence: FindingConfidence::High,
+            title: "Enrollment failed".into(),
+            summary: "Enrollment failed.".into(),
+            evidence: Vec::new(),
+            evidence_omitted: 0,
+            coverage_gaps: Vec::new(),
+            recommended_checks: Vec::new(),
+        }
+    }
+
+    fn assert_projection_redacts_fixture_machine(bounded: &DiagnosisSummary, machine: &str) {
+        let serialized = serde_json::to_string(bounded).unwrap();
+        assert!(serialized.len() <= MAX_DIAGNOSIS_RESPONSE_BYTES);
+        assert!(
+            !serialized.contains(machine),
+            "structured machine marker escaped into the serialized diagnosis"
+        );
+        let token =
+            cmtraceopen_parser::intune::apps::windows::common::redact_field_value("host", machine);
+        assert_eq!(
+            bounded.findings[1].summary,
+            format!("Enrollment failed on {token} during setup.")
+        );
+        assert!(bounded.findings[1].summary.len() <= MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES);
+    }
+
+    #[test]
+    fn diagnosis_response_projection_keeps_decimal_ids_when_omitted_machine_is_numeric() {
+        let mut finding = projection_fixture_finding(0);
+        finding.summary = "Enrollment failed on 123 during setup.".into();
+        finding.evidence = (0..MAX_DIAGNOSIS_NESTED_ROWS)
+            .map(|offset| projection_fixture_evidence(1234 + offset as u64, None))
+            .collect();
+        finding
+            .evidence
+            .push(projection_fixture_evidence(9, Some("123")));
+        let bounded = bound_diagnosis_response(
+            DiagnosisSummary {
+                findings: vec![finding],
+                ..DiagnosisSummary::default()
+            },
+            &HashMap::new(),
+        );
+        let retained = &bounded.findings[1];
+        assert_eq!(retained.evidence.len(), MAX_DIAGNOSIS_NESTED_ROWS);
+        let token =
+            cmtraceopen_parser::intune::apps::windows::common::redact_field_value("host", "123");
+        assert_eq!(
+            retained.summary,
+            format!("Enrollment failed on {token} during setup.")
+        );
+        let EvidenceRef::Event(event) = &retained.evidence[0] else {
+            panic!("expected retained event evidence");
+        };
+        assert_eq!(event.record_id_text.as_deref(), Some("1234"));
+    }
+
+    #[test]
+    fn diagnosis_response_projection_counts_summaries_over_the_redaction_limit() {
+        use cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES;
+
+        let mut session = EventLogAnalysisSession::new("test-session".into());
+        let mut event = mdm_success_record(1);
+        let lead = "Enrollment failed for jane.doe@example.invalid ";
+        event.message = format!(
+            "{lead}{}",
+            "x".repeat(MAX_REDACTION_TEXT_BYTES - lead.len())
+        );
+        event.event_data[0].value = "Failure".into();
+        session.append(vec![event], Vec::new()).unwrap();
+        session.finalize().unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+        assert_eq!(summary.events.len(), 1);
+        assert_eq!(summary.events[0].findings.len(), 1);
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(!serialized.contains("jane.doe"));
+        assert!(serialized.len() <= MAX_DIAGNOSIS_RESPONSE_BYTES);
+        let gap = summary
+            .coverage_gaps
+            .iter()
+            .find(|gap| gap.source == DIAGNOSIS_RESPONSE_PROJECTION_SOURCE)
+            .expect("both oversized finding summaries must be disclosed");
+        assert_eq!(gap.state, CoverageState::Capped);
+        assert!(
+            gap.detail.contains("compacted 2 oversized text fields"),
+            "{}",
+            gap.detail
+        );
+    }
+
+    #[test]
+    fn diagnosis_response_redacts_machine_from_omitted_direct_evidence() {
+        let machine = "TESTHOST-RANK-FIVE-974";
+        let retained: Vec<_> = (1..=MAX_DIAGNOSIS_NESTED_ROWS as u64)
+            .map(|id| projection_fixture_evidence(id, None))
+            .collect();
+        let mut finding = projection_fixture_finding(0);
+        finding.summary = format!("Enrollment failed on {machine} during setup.");
+        finding.evidence = retained.clone();
+        finding.evidence.push(projection_fixture_evidence(
+            MAX_DIAGNOSIS_NESTED_ROWS as u64 + 1,
+            Some(machine),
+        ));
+
+        let bounded = bound_diagnosis_response(
+            DiagnosisSummary {
+                findings: vec![finding],
+                ..DiagnosisSummary::default()
+            },
+            &HashMap::new(),
+        );
+
+        assert_eq!(bounded.findings.len(), 2);
+        assert_eq!(bounded.findings[1].evidence, retained);
+        let [gap] = bounded.coverage_gaps.as_slice() else {
+            panic!("expected one grouped response projection gap");
+        };
+        assert_eq!(gap.source, DIAGNOSIS_RESPONSE_PROJECTION_SOURCE);
+        assert_eq!(gap.state, CoverageState::Capped);
+        assert!(gap.detail.contains("omitted 1 nested detail rows"));
+        assert_projection_redacts_fixture_machine(&bounded, machine);
+    }
+
+    #[test]
+    fn diagnosis_response_redacts_machine_from_omitted_top_level_finding() {
+        let machine = "TESTHOST-FINDING-OVERFLOW-974";
+        let mut findings: Vec<_> = (0..=MAX_DIAGNOSIS_RESPONSE_ROWS)
+            .map(projection_fixture_finding)
+            .collect();
+        findings[0].summary = format!("Enrollment failed on {machine} during setup.");
+        findings[MAX_DIAGNOSIS_RESPONSE_ROWS]
+            .evidence
+            .push(projection_fixture_evidence(1, Some(machine)));
+        let original_count = findings.len();
+
+        let bounded = bound_diagnosis_response(
+            DiagnosisSummary {
+                findings,
+                ..DiagnosisSummary::default()
+            },
+            &HashMap::new(),
+        );
+
+        assert_eq!(bounded.findings.len(), MAX_DIAGNOSIS_RESPONSE_ROWS);
+        for (index, finding) in bounded.findings[1..].iter().enumerate() {
+            assert_eq!(finding.finding_id, format!("fixture-enrollment-{index}"));
+            assert!(finding.evidence.is_empty());
+        }
+        let [gap] = bounded.coverage_gaps.as_slice() else {
+            panic!("expected one grouped response projection gap");
+        };
+        assert_eq!(gap.source, DIAGNOSIS_RESPONSE_PROJECTION_SOURCE);
+        assert_eq!(gap.state, CoverageState::Capped);
+        let omitted_findings = original_count - (bounded.findings.len() - 1);
+        assert!(gap
+            .detail
+            .contains(&format!("omitted {omitted_findings} of ")));
+        assert!(gap.detail.contains("omitted 0 nested detail rows"));
+        assert_projection_redacts_fixture_machine(&bounded, machine);
+    }
+
+    #[test]
+    fn malformed_session_rows_cannot_prove_copies_after_sanitization() {
+        use cmtraceopen_parser::unified_timeline::{origin_id, TimelineOrigin};
+
+        let mut first = record(1234, 1_000, "malformed identity");
+        first.event_record_id_text = Some("not-decimal".into());
+        first.activity_id = Some("{first-activity}".into());
+        let mut second = first.clone();
+        second.raw_xml =
+            "<Event><System><EventRecordID>1234</EventRecordID></System></Event>".into();
+        let page = finalized_session(vec![first, second]).page(0, 2).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_ne!(
+            origin_id(&page.items[0].origin),
+            origin_id(&page.items[1].origin)
+        );
+        assert_eq!(page.total_edges, 0);
+        assert_eq!(page.total_coverage_gaps, 1);
+        assert_eq!(
+            page.coverage_gaps_preview[0].source,
+            "event-record-identity"
+        );
+        assert!(page.items.iter().all(|item| matches!(
+            &item.origin,
+            TimelineOrigin::Event {
+                activity_id: None,
+                duplicate_of: None,
+                observation_digest: None,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -2687,6 +3370,238 @@ mod tests {
                 && gap.detail.contains("were omitted")
         }));
         assert!(serialized_len(&summary).unwrap() <= MAX_DIAGNOSIS_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn diagnosis_response_retains_tail_omission_totals_under_row_pressure() {
+        let tail_totals = [("Application", 18), ("System", 9)];
+        let mut coverage = tail_totals
+            .map(|(source, count)| EvtxCoverageGap::tail_diagnostics_summary(source, count))
+            .to_vec();
+        coverage.extend((0..100).map(|index| {
+            EvtxCoverageGap::new(
+                "A-ordinary",
+                EvtxCoverageGapKind::Record,
+                format!("ordinary input gap {index:03}"),
+            )
+        }));
+        coverage.push(EvtxCoverageGap::new(
+            "A-text-lookalike",
+            EvtxCoverageGapKind::LimitReached,
+            "9 additional live tail diagnostics were coalesced",
+        ));
+        validate_diagnosis_coverage_gaps(&coverage).unwrap();
+
+        let mut event_projection = EventDiagnosisAccumulator::new(0, 0).finish();
+        event_projection.events.push(EventDiagnosis {
+            family: cmtraceopen_parser::diagnosis::EventFamily::Other,
+            evidence: vec![EvidenceRef::Event(
+                cmtraceopen_parser::diagnosis::EventEvidenceRef {
+                    source: "18/Application".into(),
+                    provider: "Test.Provider".into(),
+                    event_id: 100,
+                    record_id: 3,
+                    record_id_text: None,
+                    fallback_identity: None,
+                    machine: Some("18".into()),
+                    channel: Some("Application".into()),
+                    activity_id: None,
+                },
+            )],
+            findings: Vec::new(),
+            error_tokens: Vec::new(),
+        });
+        let summary = DiagnosisSnapshot {
+            event_projection,
+            text_findings: Vec::new(),
+            identity_findings: Vec::new(),
+            diagnosis_input_findings: Vec::new(),
+            timeline_edges: Vec::new(),
+            timeline_edge_count: 0,
+            timeline_coverage_gaps: Vec::new(),
+            omitted_archive_text_records: 0,
+            omitted_text_entries: 0,
+            retained_text_finding_count: 0,
+            retained_text_finding_bytes: 0,
+            omitted_text_finding_count: 0,
+            omitted_text_finding_bytes: 0,
+        }
+        .summarize(coverage);
+
+        assert_eq!(summary.coverage_gaps.len(), MAX_DIAGNOSIS_RESPONSE_ROWS);
+        assert_eq!(summary.overview.coverage_gap_count, 104);
+        assert_eq!(summary.overview.actionable_finding_count, 0);
+        assert!(!serde_json::to_string(&summary.evidence)
+            .unwrap()
+            .contains("18/Application"));
+        assert_eq!(
+            summary.coverage_gaps[0].source,
+            DIAGNOSIS_RESPONSE_PROJECTION_SOURCE
+        );
+        assert!(summary.coverage_gaps[0]
+            .detail
+            .contains("4 of 104 coverage gaps"));
+        assert!(serialized_len(&summary).unwrap() <= MAX_DIAGNOSIS_RESPONSE_BYTES);
+        assert!(!summary
+            .coverage_gaps
+            .iter()
+            .any(|gap| gap.source == "A-text-lookalike"));
+        for (source, count) in tail_totals {
+            let detail = format!("{count} additional live tail diagnostics were coalesced");
+            assert!(
+                summary.coverage_gaps.iter().any(|gap| {
+                    gap.source == source
+                        && gap.state == CoverageState::Capped
+                        && gap.detail == detail
+                }),
+                "missing exact total for {source}"
+            );
+            assert!(summary.findings.iter().any(|finding| {
+                finding.summary == detail
+                    && finding
+                        .coverage_gaps
+                        .iter()
+                        .any(|gap| gap.source == source && gap.detail == detail)
+            }));
+        }
+    }
+
+    #[test]
+    fn diagnosis_response_redacts_remote_coverage_without_event_evidence() {
+        let mut session = EventLogAnalysisSession::new("remote-coverage-only".into());
+        session.finalize().unwrap();
+
+        let machines = ["LAB-TAIL-A", "LAB-TAIL-B"];
+        let mut refusal = EvtxCoverageGap::new(
+            format!("{}/Security", machines[0]),
+            EvtxCoverageGapKind::AccessDenied,
+            format!(
+                "live tail unavailable (cannot open remote session to {}: Windows error 5)",
+                machines[0]
+            ),
+        );
+        refusal.remote_machine = Some(machines[0].into());
+
+        let count = 9_007_199_254_740_993;
+        let tail_totals = machines.map(|machine| {
+            let mut gap =
+                EvtxCoverageGap::tail_diagnostics_summary(&format!("{machine}/Security"), count);
+            gap.remote_machine = Some(machine.into());
+            gap
+        });
+        let local_sources = [
+            "Microsoft-Windows-AAD/Operational",
+            "D:/case.zip::logs/System.evtx",
+        ];
+        let coverage = [refusal]
+            .into_iter()
+            .chain(tail_totals)
+            .chain(local_sources.map(|source| {
+                EvtxCoverageGap::new(source, EvtxCoverageGapKind::Record, "could not read")
+            }))
+            .collect::<Vec<_>>();
+
+        validate_diagnosis_coverage_gaps(&coverage).unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(coverage);
+        assert!(summary.events.is_empty());
+
+        let json = serde_json::to_string(&summary).unwrap();
+        let detail = format!("{count} additional live tail diagnostics were coalesced");
+        for machine in machines {
+            assert!(!json.contains(machine));
+        }
+        let rows = summary
+            .coverage_gaps
+            .iter()
+            .filter(|gap| gap.source == "[redacted]/Security" && gap.detail == detail)
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), machines.len());
+        for gap in rows {
+            assert!(summary.findings.iter().any(|finding| {
+                finding.summary == detail
+                    && finding
+                        .coverage_gaps
+                        .iter()
+                        .any(|nested| nested.id == gap.id)
+            }));
+        }
+        let redacted_refusal =
+            "live tail unavailable (cannot open remote session to [redacted]: Windows error 5)";
+        assert!(summary
+            .findings
+            .iter()
+            .any(|finding| finding.summary == redacted_refusal));
+        for source in local_sources {
+            assert!(summary.coverage_gaps.iter().any(|gap| gap.source == source));
+        }
+    }
+
+    #[test]
+    fn diagnosis_response_preserves_the_remote_mask_during_event_projection() {
+        let mut session = EventLogAnalysisSession::new("remote-coverage-marker".into());
+        let machine = "host";
+        let mut event = mdm_success_record(1);
+        event.computer = machine.into();
+        session.append(vec![event], Vec::new()).unwrap();
+        session.finalize().unwrap();
+
+        let mut gap = EvtxCoverageGap::tail_diagnostics_summary("host/Security", 18);
+        gap.remote_machine = Some(machine.into());
+        validate_diagnosis_coverage_gaps(std::slice::from_ref(&gap)).unwrap();
+
+        let summary = session.diagnosis_snapshot().unwrap().summarize(vec![gap]);
+        assert_eq!(summary.events.len(), 1);
+        assert!(summary
+            .coverage_gaps
+            .iter()
+            .any(|gap| gap.source == "[redacted]/Security"));
+    }
+
+    #[test]
+    fn diagnosis_rejects_an_invalid_typed_tail_summary() {
+        let kind = EvtxCoverageGapKind::TailDiagnosticsCoalesced;
+        assert_eq!(
+            serde_json::to_value(kind).unwrap(),
+            "tailDiagnosticsCoalesced"
+        );
+        let summary = EvtxCoverageGap::tail_diagnostics_summary("Application", 18);
+        validate_diagnosis_coverage_gaps(std::slice::from_ref(&summary)).unwrap();
+
+        let mut invalid_count = summary.clone();
+        invalid_count.coalesced_count = None;
+        assert!(validate_diagnosis_coverage_gaps(std::slice::from_ref(&invalid_count)).is_err());
+        invalid_count.coalesced_count = Some("018".into());
+        assert!(validate_diagnosis_coverage_gaps(&[invalid_count]).is_err());
+
+        let mut event_bound = summary;
+        event_bound.set_event_record_id(3);
+        assert!(validate_diagnosis_coverage_gaps(&[event_bound]).is_err());
+    }
+
+    #[test]
+    fn diagnosis_preserves_same_field_tail_and_ordinary_gap_identities() {
+        let reason = "18 additional live tail diagnostics were coalesced";
+        let gaps = [
+            EvtxCoverageGap::new("Application", EvtxCoverageGapKind::LimitReached, reason),
+            EvtxCoverageGap::tail_diagnostics_summary("Application", 18),
+        ];
+        validate_diagnosis_coverage_gaps(&gaps).unwrap();
+        let findings = gaps.into_iter().map(diagnosis_finding_for_gap).collect();
+        let summary =
+            cmtraceopen_parser::diagnosis::summarize_cross_source(Vec::new(), findings, Vec::new());
+
+        assert_eq!(summary.overview.coverage_gap_count, 2);
+        assert_eq!(summary.coverage_gaps.len(), 2);
+        assert_ne!(summary.coverage_gaps[0].id, summary.coverage_gaps[1].id);
+        assert_ne!(
+            summary.findings[0].finding_id,
+            summary.findings[1].finding_id
+        );
+        assert!(summary.coverage_gaps.iter().all(|gap| {
+            gap.source == "Application"
+                && gap.state == CoverageState::Capped
+                && gap.detail == reason
+        }));
     }
 
     #[test]

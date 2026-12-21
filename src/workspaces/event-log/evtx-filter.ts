@@ -14,10 +14,11 @@ import {
 import {
   availableColumns,
   columnValue,
+  discoverInsertionStrings,
   discoverMappedProperties,
   type EvtxColumnId,
 } from "./evtx-columns";
-import { eventDateKey, type EvtxTimeZoneMode } from "./evtx-time";
+import { compareEventTimes, eventDateKey, type EvtxTimeZoneMode } from "./evtx-time";
 
 export type EvtxSortField = "time" | "eventId" | "level" | "provider" | "channel";
 export type EvtxSortDirection = "asc" | "desc";
@@ -42,7 +43,7 @@ export function sortRecords(
     let comparison = 0;
     switch (field) {
       case "time":
-        comparison = a.timestampEpoch - b.timestampEpoch;
+        comparison = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
         break;
       case "eventId":
         comparison = a.eventId - b.eventId;
@@ -138,12 +139,12 @@ export const DEFAULT_QUICK_FILTER: EvtxQuickFilter = {
 };
 /** Tests the same inclusive lower boundary used by the server's `timediff <=` XPath predicate. */
 export function isWithinTimeWindow(
-  timestampEpoch: number,
+  timestampEpoch: number | null,
   window: EvtxTimeWindow,
   nowEpoch = Date.now()
 ): boolean {
   if (window === "all") return true;
-  return timestampEpoch >= nowEpoch - EVTX_TIME_WINDOW_MS[window];
+  return timestampEpoch !== null && timestampEpoch >= nowEpoch - EVTX_TIME_WINDOW_MS[window];
 }
 
 /** One parsed Event ID or inclusive range from the filter grammar. */
@@ -257,7 +258,10 @@ function searchableValues(
     scope === "visibleColumns" && visibleColumns
       ? visibleColumns
       : discoveredColumns ??
-        availableColumns(discoverMappedProperties([record])).map((column) => column.id);
+        availableColumns(
+          discoverMappedProperties([record]),
+          discoverInsertionStrings([record])
+        ).map((column) => column.id);
   const values = columns.map((id) => columnValue(record, id, timeZoneMode));
   if (scope === "allColumns") values.push(...record.eventData.map((field) => field.value));
   return values.map((value) => normalizeText(value, caseSensitive)).filter(Boolean);
@@ -398,7 +402,10 @@ export function selectVisibleRecords(input: VisibleRecordsInput): EvtxRecord[] {
     input.quickFilter?.query.trim() &&
     input.quickFilter.mode !== "eventIds" &&
     (input.quickFilter.scope === "allColumns" || input.visibleColumns === undefined)
-      ? availableColumns(discoverMappedProperties(input.records)).map((column) => column.id)
+      ? availableColumns(
+          discoverMappedProperties(input.records),
+          discoverInsertionStrings(input.records)
+        ).map((column) => column.id)
       : undefined;
   const predicateInput = {
     ...input,
@@ -466,7 +473,9 @@ function groupValue(
     case "day":
       // The same zone the timestamps are displayed in, so an event never appears under a day that
       // disagrees with the time printed beside it.
-      return eventDateKey(record.timestampEpoch, timeZone);
+      return record.timestampEpoch === null
+        ? "(no absolute date)"
+        : eventDateKey(record.timestampEpoch, timeZone);
   }
 }
 

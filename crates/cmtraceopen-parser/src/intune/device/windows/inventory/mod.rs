@@ -7,11 +7,13 @@
 //! lives here so that whole-file parsing and incremental tailing share exactly
 //! one set of dialect regexes.
 
-use chrono::{DateTime, NaiveDateTime};
+use jiff::{civil::DateTime, tz::Offset};
 use regex::{Captures, Regex};
 use std::sync::OnceLock;
 
 use crate::models::log_entry::{LogEntry, LogFormat, Severity};
+use crate::parser::timestamped::matches_any_timestamp;
+use crate::timestamp::{clock_has_leap_second, EvidenceTimestamp};
 
 /// Maximum UTF-8 byte length of one in-memory Device Inventory logical record.
 ///
@@ -201,7 +203,9 @@ fn is_record_header(dialect: DeviceInventoryLogDialect, line: &str) -> bool {
     match dialect {
         DeviceInventoryLogDialect::Harvester => harvester_re().is_match(line),
         DeviceInventoryLogDialect::InventoryAdaptor => adaptor_re().is_match(line),
-        DeviceInventoryLogDialect::RotationFailure => rotation_re().is_match(line),
+        DeviceInventoryLogDialect::RotationFailure => {
+            rotation_re().is_match(line) || matches_any_timestamp(line)
+        }
     }
 }
 
@@ -241,7 +245,7 @@ fn adaptor_re() -> &'static Regex {
 fn rotation_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T[^ ]+) (?P<message>.*)$")
+        Regex::new(r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T[^ \t]+)(?:[ \t]|$)(?P<message>.*)$")
             .expect("Device Inventory rotation regex must compile")
     })
 }
@@ -400,7 +404,13 @@ fn project_logical_record(
     // Rotation-failure severity can only be decided once continuations are
     // attached, because the failure evidence is usually the .NET exception
     // beneath the header rather than the header text itself.
-    if matches!(dialect, DeviceInventoryLogDialect::RotationFailure) {
+    if matches!(dialect, DeviceInventoryLogDialect::RotationFailure)
+        && framed_record
+            .content
+            .lines()
+            .next()
+            .is_some_and(|line| rotation_re().is_match(line))
+    {
         for record in records.iter_mut() {
             record.severity = if rotation_record_is_failure(&record.message) {
                 Severity::Error
@@ -427,40 +437,87 @@ fn count_headers(content: &str, regex: &Regex) -> usize {
 /// header or an exception identifies a failure, never because a continuation
 /// happens to contain a generic keyword, so this does not match a bare "error".
 fn rotation_header_states_failure(message: &str) -> bool {
-    let lowered = message.trim().to_ascii_lowercase();
-    ["failed to rotate", "rotation failed", "failed to roll"]
-        .iter()
-        .any(|phrase| contains_with_trailing_token_boundary(&lowered, phrase))
+    static FAILURE: OnceLock<Regex> = OnceLock::new();
+    let failure = FAILURE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:(?:device\s+)?inventory\s+)?(?:rotation|logs?\s+(?:rotation|rollover))",
+            r"\s+failed(?:$|\s|[.,:;!?](?:\s|$))",
+            r"|(?:^|[.:;!?]\s+)failed to (?:rotate|roll)\b(?:",
+            r#"(?:\s+(?:"[^"]+\.log_?"|(?:(?:[a-z]:[\\/]|\\\\)"#,
+            // An unquoted path can contain spaces, but punctuation followed by whitespace
+            // ends the target. A later diagnostic sentence may name a different log.
+            r#"(?:[^"<>:|?*\s]|[^"<>:|?*.,;!\s][ \t]+)+"#,
+            r#"|[^\s"]+)\.log_?"#,
+            r"|(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?(?:\s+over)?)",
+            r"(?:\s+(?:(?:due\s+to|because)\s+\S.*|\(0x[0-9a-f]{8}\)))?)?",
+            r"\s*(?:$|[.,:;!?](?:\s|$))",
+            r"|\s+(?:rotation|before archive)\b)",
+        ))
+        .expect("Device Inventory rotation failure regex must compile")
+    });
+    let message = strip_rotation_error_label(message.trim_start());
+    let mut header = std::borrow::Cow::Borrowed(message);
+    let mut quoted = false;
+    // A quoted filename can contain an apparent new sentence. Mask only its
+    // clause separators so an explicit quoted .log target still matches.
+    for (index, mark) in message.match_indices(['"', '.', ':', ';', '!', '?']) {
+        if mark == "\"" {
+            quoted = !quoted;
+        } else if quoted && message[index + 1..].starts_with(char::is_whitespace) {
+            header.to_mut().replace_range(index..index + 1, " ");
+        }
+    }
+    failure.is_match(&header)
 }
 
-fn contains_with_trailing_token_boundary(message: &str, phrase: &str) -> bool {
-    message.match_indices(phrase).any(|(start, matched)| {
-        message[start + matched.len()..]
-            .chars()
-            .next()
-            .is_none_or(|next| !next.is_alphanumeric() && next != '_')
-    })
+fn strip_rotation_error_label(message: &str) -> &str {
+    message
+        .split_once(':')
+        .filter(|(label, rest)| {
+            label.trim_end().eq_ignore_ascii_case("error") && rest.starts_with([' ', '\t'])
+        })
+        .map_or(message, |(_, rest)| rest.trim_start())
 }
 
 /// Whether a continuation line is .NET exception evidence: either a namespaced
 /// exception type (`System.IO.IOException: ...`) or an `at ...` stack frame.
 fn looks_like_dotnet_exception(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // A stack frame is indented and starts with `at `.
-    if trimmed.starts_with("at ") && line.starts_with([' ', '\t']) {
-        return true;
-    }
-    dotnet_exception_re().is_match(trimmed)
+    is_dotnet_method_frame(line) || has_dotnet_exception_type(line.trim_start(), None)
 }
 
-fn dotnet_exception_re() -> &'static Regex {
+fn is_dotnet_method_frame(line: &str) -> bool {
+    static FRAME: OnceLock<Regex> = OnceLock::new();
+    let frame = FRAME.get_or_init(|| {
+        const TYPE: &str = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*";
+        let args = format!(r"{TYPE}(?:,[ \t]*{TYPE})*");
+        Regex::new(&format!(
+            r"^[ \t]+at[ \t]+(?:\w+\.)*\w+(?:`(?P<arity>[1-9][0-9]*)\[(?P<args>{args})\])?\.(?:\w+(?:\[{args}\])?|\.c?ctor)\([^)]*\)"
+        ))
+        .expect("Device Inventory .NET method frame regex must compile")
+    });
+    frame.captures(line).is_some_and(|caps| {
+        caps.name("arity").is_none_or(|arity| {
+            arity.as_str().parse::<usize>().ok() == Some(caps["args"].split(',').count())
+        })
+    })
+}
+
+fn has_dotnet_exception_type(line: &str, next_line: Option<&str>) -> bool {
     static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Regex::new(r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*Exception\b")
-            .expect("Device Inventory .NET exception regex must compile")
+    let exception = CELL.get_or_init(|| {
+        Regex::new(concat!(
+            r"^(?P<inner>--->[ \t]+)?",
+            r"(?P<kind>System\.Exception|(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*Exception)",
+            r"[ \t]*(?:(?P<code>\((?:-?[0-9]+|0[xX][0-9A-Fa-f]+)\))[ \t]*:|:|$)",
+        ))
+        .expect("Device Inventory .NET exception regex must compile")
+    });
+    // An unqualified name such as LastException can also be a property.
+    exception.captures(line).is_some_and(|caps| {
+        caps["kind"].contains('.')
+            || caps.name("inner").is_some()
+            || caps.name("code").is_some()
+            || next_line.is_some_and(is_dotnet_method_frame)
     })
 }
 
@@ -472,32 +529,58 @@ fn rotation_record_is_failure(message: &str) -> bool {
     rotation_header_states_failure(header) || lines.any(looks_like_dotnet_exception)
 }
 
-/// Detect the rotation-failure dialect.
-///
-/// Requires an ISO-8601 header plus compatible evidence: either a header that
-/// states a rotation failure, or a .NET exception continuation beneath one. A
-/// file of plain ISO-8601 records with neither is not this dialect and is left
-/// to the generic timestamped parser.
+/// An exception only identifies this dialect in the context of its own header.
 fn has_rotation_failure_signature(content: &str) -> bool {
-    let mut saw_header = false;
-    let mut header_states_failure = false;
-    let mut exception_under_header = false;
-
-    for line in content.lines().map(|line| line.trim_end_matches('\r')) {
+    static CONTEXT: OnceLock<Regex> = OnceLock::new();
+    let context = CONTEXT.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:(?:starting\s+(?:scheduled\s+)?)?(?:device\s+)?inventory\s+rotation",
+            r"|(?:(?:device\s+)?inventory\s+)?logs?\s+(?:rotation|rollover)",
+            r"|(?:could\s+not\s+)?(?:rotat(?:e|ing)|roll(?:ing)?)\s+(?:the\s+)?(?:(?:device\s+)?inventory\s+)?logs?(?:\s+over)?)[.!?:;]?$",
+            r"|^could\s+not\s+roll\s+(?:the\s+)?(?:device\s+)?inventory\s+logs?\s+over[,:]",
+        ))
+        .expect("Device Inventory rotation context regex must compile")
+    });
+    let mut relevant_header = false;
+    // Blank stack continuations are retained by the parser but carry no
+    // evidence for or against a method frame during dialect detection.
+    let mut lines = content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .peekable();
+    while let Some(line) = lines.next() {
         if let Some(captures) = rotation_re().captures(line) {
-            saw_header = true;
-            if captures
-                .name("message")
-                .is_some_and(|message| rotation_header_states_failure(message.as_str()))
-            {
-                header_states_failure = true;
+            let message = &captures["message"];
+            let states_failure = rotation_header_states_failure(message);
+            // Keep comma-separated causes and quoted filenames in the same clause.
+            let message = message.trim_end();
+            let mut last_clause = message;
+            let mut quoted = false;
+            for (index, mark) in message.match_indices(['"', '.', ';', '!', '?']) {
+                if mark == "\"" {
+                    quoted = !quoted;
+                } else if !quoted {
+                    let suffix = &message[index + mark.len()..];
+                    if suffix.starts_with([' ', '\t']) {
+                        last_clause = suffix;
+                    }
+                }
             }
-        } else if saw_header && looks_like_dotnet_exception(line) {
-            exception_under_header = true;
+            let operation = strip_rotation_error_label(last_clause.trim_start());
+            relevant_header = (states_failure || (!quoted && context.is_match(operation)))
+                && crate::timestamp::parse_rfc3339_zoned(&captures["timestamp"]).is_ok();
+            if relevant_header && states_failure {
+                return true;
+            }
+        } else if matches_any_timestamp(line) {
+            relevant_header = false;
+        } else if relevant_header
+            && has_dotnet_exception_type(line.trim_start(), lines.peek().copied())
+        {
+            return true;
         }
     }
-
-    saw_header && (header_states_failure || exception_under_header)
+    false
 }
 
 fn has_filename_hint(file_path: &str, expected_stem: &str) -> bool {
@@ -514,9 +597,10 @@ fn looks_like_harvester_record(line: &str) -> bool {
 fn parse_harvester(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
     let date = caps.name("date").expect("date capture").as_str();
     let time = caps.name("time").expect("time capture").as_str();
-    let timestamp =
-        NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%m/%d/%Y %I:%M:%S %p").ok();
+    let timestamp = DateTime::strptime("%m/%d/%Y %I:%M:%S %p", format!("{date} {time}")).ok();
     let valid = timestamp.is_some();
+    let (timestamp, timestamp_display) =
+        inventory_timestamp_fields(timestamp, time, "%m-%d-%Y %H:%M:");
     let message = caps.name("message").expect("message capture").as_str();
     let severity = match caps.name("level").expect("level capture").as_str() {
         "Information" => Severity::Info,
@@ -531,9 +615,8 @@ fn parse_harvester(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
             message,
             severity,
             EntryMetadata {
-                timestamp: timestamp.map(|value| value.and_utc().timestamp_millis()),
-                timestamp_display: timestamp
-                    .map(|value| value.format("%m-%d-%Y %H:%M:%S.000").to_string()),
+                timestamp,
+                timestamp_display,
                 ..EntryMetadata::default()
             },
         ),
@@ -543,7 +626,7 @@ fn parse_harvester(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
 
 fn parse_adaptor(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
     let timestamp_text = caps.name("timestamp").expect("timestamp capture").as_str();
-    let timestamp = NaiveDateTime::parse_from_str(timestamp_text, "%a %b %e %H:%M:%S %Y").ok();
+    let timestamp = DateTime::strptime("%a %b %e %H:%M:%S %Y", timestamp_text).ok();
     // `(?P<pid>\d+)` bounds the character class but not the digit count, so a
     // log line can carry a PID wider than u32. Log content is untrusted, and
     // this same path runs inside the tail thread, so an unreadable PID degrades
@@ -555,6 +638,8 @@ fn parse_adaptor(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
         .parse::<u32>()
         .ok();
     let valid = timestamp.is_some() && pid.is_some();
+    let (timestamp, timestamp_display) =
+        inventory_timestamp_fields(timestamp, timestamp_text, "%Y-%m-%d %H:%M:");
     let message = caps.name("message").expect("message capture").as_str();
 
     (
@@ -563,9 +648,8 @@ fn parse_adaptor(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
             message,
             Severity::Info,
             EntryMetadata {
-                timestamp: timestamp.map(|value| value.and_utc().timestamp_millis()),
-                timestamp_display: timestamp
-                    .map(|value| value.format("%Y-%m-%d %H:%M:%S.000").to_string()),
+                timestamp,
+                timestamp_display,
                 thread: pid,
                 thread_display: pid.map(|pid| format!("{pid} (0x{pid:X})")),
                 ..EntryMetadata::default()
@@ -575,12 +659,31 @@ fn parse_adaptor(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
     )
 }
 
+fn inventory_timestamp_fields(
+    timestamp: Option<DateTime>,
+    source_clock: &str,
+    display_prefix: &str,
+) -> (Option<i64>, Option<String>) {
+    let leap = clock_has_leap_second(source_clock);
+    let epoch = timestamp
+        .and_then(|value| Offset::UTC.to_timestamp(value).ok())
+        .and_then(|instant| EvidenceTimestamp::new(instant, leap))
+        .map(EvidenceTimestamp::epoch_millis);
+    let display = timestamp.map(|value| {
+        let second = if leap { 60 } else { value.second() };
+        format!("{}{second:02}.000", value.strftime(display_prefix))
+    });
+    (epoch, display)
+}
+
 fn parse_rotation(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
     let timestamp_text = caps.name("timestamp").expect("timestamp capture").as_str();
-    let timestamp = DateTime::parse_from_rfc3339(timestamp_text).ok();
+    let timestamp = crate::timestamp::parse_rfc3339_zoned(timestamp_text).ok();
     let valid = timestamp.is_some();
     let message = caps.name("message").expect("message capture").as_str();
-    let timezone_offset = timestamp.map(|value| value.offset().local_minus_utc() / 60);
+    let timezone_offset = timestamp
+        .as_ref()
+        .map(|value| value.offset().seconds() / 60);
 
     // Severity is neutral here and resolved in `parse_content` once
     // continuations have been attached: the contract is Error only when the
@@ -592,9 +695,21 @@ fn parse_rotation(caps: &Captures<'_>, line_number: u32) -> (LogEntry, bool) {
             message,
             Severity::Info,
             EntryMetadata {
-                timestamp: timestamp.map(|value| value.timestamp_millis()),
-                timestamp_display: timestamp
-                    .map(|value| value.format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
+                timestamp: timestamp.as_ref().map(|value| {
+                    crate::timestamp::epoch_millis(value.timestamp())
+                        + if timestamp_text.get(17..19) == Some("60") {
+                            1000
+                        } else {
+                            0
+                        }
+                }),
+                timestamp_display: timestamp.map(|value| {
+                    let mut display = value.strftime("%Y-%m-%d %H:%M:%S%.3f").to_string();
+                    if timestamp_text.get(17..19) == Some("60") {
+                        display.replace_range(17..19, "60");
+                    }
+                    display
+                }),
                 timezone_offset,
                 ..EntryMetadata::default()
             },

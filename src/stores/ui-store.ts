@@ -5,6 +5,8 @@ import {
   clampLogListFontSize,
   DEFAULT_LOG_DETAILS_FONT_SIZE,
   DEFAULT_LOG_LIST_FONT_SIZE,
+  DEFAULT_LOG_TEXT_LINE_LIMIT,
+  normalizeLogTextLineLimit,
 } from "../lib/log-accessibility";
 import type { ThemeId } from "../lib/themes/types";
 import { DEFAULT_THEME_ID, getAllThemes } from "../lib/themes";
@@ -176,6 +178,7 @@ export interface UiState {
    */
   elevationPrompt: ElevationPrompt | null;
   logListFontSize: number;
+  logTextLineLimit: number;
   logDetailsFontSize: number;
   fontFamily: string | null;
   themeId: ThemeId;
@@ -236,6 +239,7 @@ export interface UiState {
   setFileAssociationPromptBusy: (busy: boolean) => void;
   setElevationPrompt: (prompt: ElevationPrompt | null) => void;
   setLogListFontSize: (fontSize: number) => void;
+  setLogTextLineLimit: (limit: number) => void;
   increaseLogListFontSize: () => void;
   decreaseLogListFontSize: () => void;
   resetLogListFontSize: () => void;
@@ -268,7 +272,13 @@ export interface UiState {
   resetColumnOrder: () => void;
   toggleSidebar: () => void;
   resetColumns: () => void;
-  openTab: (filePath: string, fileName: string, sourceContext?: TabSourceContext | null, fileKind?: TabFileKind) => void;
+  openTab: (
+    filePath: string,
+    fileName: string,
+    sourceContext?: TabSourceContext | null,
+    fileKind?: TabFileKind,
+    options?: { activate?: boolean },
+  ) => void;
   closeTab: (index: number) => void;
   clearTabs: () => void;
   switchTab: (index: number) => void;
@@ -382,6 +392,10 @@ const sanitizePersistedUiState = (
     sanitized.logListFontSize = clampLogListFontSize(base);
   }
 
+  if (sanitized.logTextLineLimit !== undefined) {
+    sanitized.logTextLineLimit = normalizeLogTextLineLimit(sanitized.logTextLineLimit);
+  }
+
   if (sanitized.logDetailsFontSize !== undefined) {
     const raw = Number(sanitized.logDetailsFontSize);
     const base = Number.isFinite(raw) ? raw : DEFAULT_LOG_DETAILS_FONT_SIZE;
@@ -428,6 +442,7 @@ export const useUiStore = create<UiState>()(
       fileAssociationPromptBusy: false,
       elevationPrompt: null,
       logListFontSize: DEFAULT_LOG_LIST_FONT_SIZE,
+      logTextLineLimit: DEFAULT_LOG_TEXT_LINE_LIMIT,
       logDetailsFontSize: DEFAULT_LOG_DETAILS_FONT_SIZE,
       fontFamily: null,
       themeId: DEFAULT_THEME_ID,
@@ -536,7 +551,10 @@ export const useUiStore = create<UiState>()(
         const activeWorkspace = get().activeWorkspace;
         const workspace = getWorkspace(activeWorkspace);
 
-        if (workspace.capabilities?.keepsViewOnLogLoad) {
+        const keeps = workspace.capabilities?.keepsViewOnLogLoad;
+        const keepsView =
+          keeps === true || (typeof keeps === "object" && keeps.includes(trigger));
+        if (keepsView) {
           // This workspace shows the log it loaded itself, so a log load that
           // started in it stays there. Explicit navigation still switches.
           console.info("[ui-store] keeping workspace visible for log load", {
@@ -609,6 +627,8 @@ export const useUiStore = create<UiState>()(
         })),
       setLogListFontSize: (fontSize) =>
         set({ logListFontSize: clampLogListFontSize(fontSize) }),
+      setLogTextLineLimit: (limit) =>
+        set({ logTextLineLimit: normalizeLogTextLineLimit(limit) }),
       increaseLogListFontSize: () =>
         set((state) => ({
           logListFontSize: clampLogListFontSize(state.logListFontSize + 1),
@@ -628,6 +648,7 @@ export const useUiStore = create<UiState>()(
       resetLogAccessibilityPreferences: () =>
         set({
           logListFontSize: DEFAULT_LOG_LIST_FONT_SIZE,
+          logTextLineLimit: DEFAULT_LOG_TEXT_LINE_LIMIT,
           logDetailsFontSize: DEFAULT_LOG_DETAILS_FONT_SIZE,
           fontFamily: null,
           themeId: DEFAULT_THEME_ID,
@@ -733,7 +754,7 @@ export const useUiStore = create<UiState>()(
         set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
       resetColumns: () => set({ columnWidths: {}, columnOrder: null }),
 
-      openTab: (filePath, fileName, sourceContext, fileKind) => {
+      openTab: (filePath, fileName, sourceContext, fileKind, { activate = true } = {}) => {
         if (!filePath) {
           console.warn("[ui-store] openTab called with empty filePath, ignoring");
           return;
@@ -741,6 +762,7 @@ export const useUiStore = create<UiState>()(
         const { openTabs } = get();
         const existingIndex = openTabs.findIndex((t) => t.filePath === filePath);
         if (existingIndex >= 0) {
+          if (!activate) return;
           // Update source context and fileKind if provided (may have changed)
           const updates: Partial<TabState> = {};
           if (sourceContext) updates.sourceContext = sourceContext;
@@ -765,8 +787,10 @@ export const useUiStore = create<UiState>()(
         };
         set({
           openTabs: [...openTabs, newTab],
-          activeTabIndex: openTabs.length,
-          showInfoPane: get().defaultShowInfoPane,
+          ...(activate ? {
+            activeTabIndex: openTabs.length,
+            showInfoPane: get().defaultShowInfoPane,
+          } : {}),
         });
       },
 
@@ -870,6 +894,7 @@ export const useUiStore = create<UiState>()(
       name: "cmtraceopen-ui-preferences",
       partialize: (state) => ({
         logListFontSize: state.logListFontSize,
+        logTextLineLimit: state.logTextLineLimit,
         logDetailsFontSize: state.logDetailsFontSize,
         fontFamily: state.fontFamily,
         themeId: state.themeId,
