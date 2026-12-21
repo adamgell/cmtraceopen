@@ -513,8 +513,16 @@ fn has_rotation_failure_signature(content: &str) -> bool {
                 .rmatch_indices(['.', ';', '!', '?'])
                 .map(|(index, mark)| &message[index + mark.len()..])
                 .find(|suffix| suffix.starts_with([' ', '\t']))
-                .unwrap_or(message);
-            relevant_header = (states_failure || context.is_match(last_clause.trim_start()))
+                .unwrap_or(message)
+                .trim_start();
+            // Strip only the leading severity label. Paths and causes can contain colons.
+            let operation = last_clause
+                .split_once(':')
+                .filter(|(label, rest)| {
+                    label.trim_end().eq_ignore_ascii_case("error") && rest.starts_with([' ', '\t'])
+                })
+                .map_or(last_clause, |(_, rest)| rest.trim_start());
+            relevant_header = (states_failure || context.is_match(operation))
                 && crate::timestamp::parse_rfc3339_zoned(&captures["timestamp"]).is_ok();
             if relevant_header && states_failure {
                 return true;

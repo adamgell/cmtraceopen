@@ -314,6 +314,7 @@ fn rotation_dispatch_rejects_unrelated_phrases_and_stale_exception_context() {
         "Log rotation succeeded but loading configuration failed.\nSystem.IO.IOException: config missing",
         "Successfully completed Device Inventory log rotation.\nSystem.IO.IOException: config missing",
         "Rotated all logs successfully, 0 failed to rotate.",
+        "Success: Device Inventory log rotation.\nSystem.IO.IOException: config missing",
         "Failed to roll back transaction.",
         "Failed to roll out update.",
         "Log rotation succeeded. Failed to load config.\n---> System.IO.IOException: File in use",
@@ -378,6 +379,16 @@ fn rotation_dispatch_keeps_exception_context_after_a_trailing_cause() {
 fn rotation_dispatch_preserves_an_inventory_inner_exception() {
     assert_rotation_dispatch(
         "Could not roll the inventory log over.\n---> System.IO.IOException: File in use",
+    );
+}
+
+#[test]
+fn rotation_dispatch_preserves_the_operation_after_an_error_label() {
+    assert_rotation_dispatch(
+        "Error: Could not roll the inventory log over.\nSystem.IO.IOException: File in use",
+    );
+    assert_rotation_dispatch(
+        "Error: Could not roll the inventory log over: C:\\Logs\\InventoryAdaptor.log.\nSystem.IO.IOException: File in use",
     );
 }
 
