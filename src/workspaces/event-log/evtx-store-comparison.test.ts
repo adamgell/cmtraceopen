@@ -921,12 +921,44 @@ describe("when the current period is not fully loaded", () => {
     expect(queryCommandCalls()).toBe(0);
   });
 
-  it("is unavailable for a channel the automatic load cut off, and says to deselect it while others remain", async () => {
+  it("does not infer an automatic cap from the wording of an unrelated read limit", async () => {
+    const reason = "newest 2000 events shown (the channel may hold more)";
+    await resetStore({ coverageDetails: [{ source: "System", kind: "limitReached", reason }] });
+    const run = startComparison();
+    await nextTick();
+    expect(getComparisonState().phase).toBe("running");
+    await settleComparisonQueries(2);
+    await run;
+    expect(settled()).toMatchObject({
+      status: "partial",
+      result: { channelsWithGaps: ["System"], gaps: [`Current period: System: ${reason}`] },
+    });
+  });
+
+  it("requires a fresh read after a zero-limit invalid filter without claiming the automatic cap", async () => {
+    await resetStore({ selectedChannels: new Set(["System"]), filterEventIds: "not-an-id" });
+    await loadLive(["System"]);
+    expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({ maxEvents: 0 }));
+    useEvtxStore.setState({ filterEventIds: "" });
+    await comparePreviousPeriod(ANCHOR);
+    expect(settled()).toMatchObject({
+      status: "unavailable",
+      reason: "currentPeriodIncomplete",
+      detail: expect.stringContaining("Refresh System") as string,
+    });
+  });
+
+  it("names the automatic cap and suggests deselection even when the gap is localized", async () => {
     await autoLoad({ Security: AUTO_LOAD_MAX_EVENTS, System: 5 });
     expect([...useEvtxStore.getState().loadedChannels].sort()).toEqual(["Security", "System"]);
-    expect(
-      useEvtxStore.getState().coverageGaps.some((gap) => gap.includes("may hold more"))
-    ).toBe(true);
+    const details = useEvtxStore.getState().coverageDetails;
+    expect(details).toContainEqual(expect.objectContaining({ source: "Security", kind: "limitReached" }));
+    useEvtxStore.setState({
+      coverageDetails: details.map((gap) => gap.kind === "limitReached"
+        ? { ...gap, reason: "Limite de lecture atteinte" }
+        : gap),
+      coverageGaps: ["Security: Limite de lecture atteinte"],
+    });
 
     await comparePreviousPeriod(ANCHOR);
 
@@ -2604,14 +2636,24 @@ describe("the current period's own gaps", () => {
     }
   });
 
-  it("is not made partial by a live-tail gap, since the tail's events are never counted", async () => {
-    await resetStore({ tailCoverageGaps: ["System: live tail batch 3 was not received"] });
+  it.each(["tailDelivery", "tailReceiptMissing"] as const)(
+    "excludes %s from the frozen comparison but retains a scan gap for the same channel",
+    async (kind) => {
+      const loss = { source: "System", kind, tailSequence: 3, reason: "live tail batch 3 was not received" };
+      useEvtxStore.setState({ coverageDetails: [loss] });
+      expect(await compareAndSettle()).toMatchObject({
+        status: "complete",
+        result: { gaps: [], channelsWithGaps: [] },
+      });
 
-    const outcome = await compareAndSettle();
-
-    expect(outcome.status).toBe("complete");
-    if (outcome.status === "complete") expect(outcome.result.gaps).toEqual([]);
-  });
+      installBridge();
+      await resetStore({ coverageDetails: [loss, renderGap] });
+      expect(await compareAndSettle()).toMatchObject({
+        status: "partial",
+        result: { channelsWithGaps: ["System"], gaps: [`Current period: System: ${renderGap.reason}`] },
+      });
+    },
+  );
 
   it("publishes the compared channels, and marks a channel with a reported hole as untrustworthy at zero", async () => {
     await resetStore({ coverageDetails: [renderGap] });
