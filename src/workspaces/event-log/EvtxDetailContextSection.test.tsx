@@ -168,9 +168,10 @@ describe("when the section reads its window", () => {
   it.each([30_000, 120_000, 300_000])("widens until the nearest 12 fit within ±%i ms", async (enoughAt) => {
     const { deps, queryWindow, queryTimelinePage } = makeDeps();
     const items = Array.from({ length: 12 }, (_, i) => eventItem(20 + i, t + (i === 0 ? 0 : enoughAt - 12 + i)));
-    queryWindow.mockImplementation(async (sessionId, startMs, endMs) =>
-      windowReplyFor(sessionId, STATUS.revision, startMs, endMs, items.filter((item) => item.timestampMs <= endMs)),
-    );
+    queryWindow.mockImplementation(async (sessionId, startMs, endMs) => ({
+      ...windowReplyFor(sessionId, STATUS.revision, startMs, endMs, items.filter((item) => item.timestampMs <= endMs)),
+      totalItems: items.length,
+    }));
     render(tree({ deps }));
     await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(12));
     const widths = [5_000, 30_000, 120_000, 300_000].filter((width) => width <= enoughAt);

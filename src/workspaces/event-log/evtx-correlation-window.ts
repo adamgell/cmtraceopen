@@ -153,10 +153,11 @@ export async function loadCorrelationWindow(
   const byteBudget = Math.min(input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT, EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT);
   let calls = 0;
   let retainedBytes = 0;
+  const probes: { totalItems?: number } = {};
   for (const halfWidthMs of [...widening.narrowHalfWidthsMs, input.halfWidthMs]) {
     const window = await readCorrelationWindow({
       ...input, halfWidthMs, maxCalls: maxCalls - calls, byteBudget: byteBudget - retainedBytes,
-    });
+    }, probes);
     calls += window.calls;
     retainedBytes += window.retainedBytes;
     const result = { ...window, calls, retainedBytes };
@@ -170,6 +171,7 @@ export async function loadCorrelationWindow(
 
 async function readCorrelationWindow(
   input: LoadCorrelationWindowInput,
+  probes?: { totalItems?: number },
 ): Promise<LoadedCorrelationWindow> {
   const { status, centerMs, halfWidthMs, isCancelled } = input;
   const deps = { ...DEFAULT_CORRELATION_WINDOW_DEPS, ...input.deps };
@@ -232,6 +234,12 @@ async function readCorrelationWindow(
       ? "The event-log analysis returned another window."
       : null);
   if (mismatch !== null) return dropped(mismatch, calls);
+  if (probes !== undefined) {
+    probes.totalItems ??= first.totalItems;
+    if (first.totalItems !== probes.totalItems) {
+      return dropped("The event-log analysis session changed while paging.", calls);
+    }
+  }
   if (first.items.length > limit) {
     return dropped("The event-log analysis returned more rows than were asked for.", calls);
   }

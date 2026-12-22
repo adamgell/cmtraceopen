@@ -90,8 +90,13 @@ import type { LogEntry } from "../../types/log";
 
 const EDGES = fixtureEdges("exactPair");
 
+const analysisItems = () => [
+  eventItem(1, recordFor(1).timestampEpoch, "error", "first failed"),
+  eventItem(2, recordFor(2).timestampEpoch, "info", "second ok"),
+];
+
 function analysisResult(sessionId: string, eventItems = 2, pageable = false) {
-  const items = [eventItem(1, T0, "error", "first failed"), eventItem(2, T0 + 6_000, "info", "second ok")];
+  const items = analysisItems();
   const status = {
     sessionId,
     revision: 1,
@@ -167,7 +172,7 @@ beforeEach(() => {
   let built = 0;
   mocks.buildAnalysis.mockImplementation(async () => analysisResult(`session-${(built += 1)}`));
   mocks.queryWindow.mockImplementation(async (sessionId: string, startMs: number, endMs: number) => {
-    const items = [eventItem(1, T0, "error", "first failed"), eventItem(2, T0 + 6_000, "info", "second ok")].filter(
+    const items = analysisItems().filter(
       (item) => item.timestampMs >= startMs && item.timestampMs <= endMs,
     );
     return {

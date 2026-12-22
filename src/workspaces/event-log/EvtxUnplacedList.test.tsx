@@ -167,14 +167,16 @@ describe("what it shows", () => {
     act(() => useEvtxStore.setState({ records: [{ ...archive, id: 41, provider: "Other" }, archive] }));
     expect(button).not.toHaveAttribute("aria-disabled", "true");
     const state = useEvtxStore.getState();
-    const latest = vi.spyOn(useEvtxStore, "getState").mockReturnValue({ ...state, records: [timed] });
-    try {
-      fireEvent.click(button);
-    } finally {
-      latest.mockRestore();
+    for (const replacement of [timed, { ...archive, id: 43, message: "replacement" }]) {
+      const latest = vi.spyOn(useEvtxStore, "getState").mockReturnValue({ ...state, records: [replacement] });
+      try {
+        fireEvent.click(button);
+      } finally {
+        latest.mockRestore();
+      }
+      expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+      expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
     }
-    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
-    expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
     fireEvent.click(button);
     expect(useEvtxStore.getState().selectedRecordId).toBe(42);
     expect(useEvtxLayoutStore.getState().activeView).toBe("table");
@@ -492,6 +494,20 @@ describe("Open in Log Viewer: arming the target", () => {
     expect(first.getAttribute("title")).toMatch(/being updated/);
     fireEvent.click(first);
     expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+  });
+
+  it("does not arm the Log Viewer when the source is now a known archive member", () => {
+    singleFileViewer();
+    mount();
+    const button = openButtons()[0]!;
+    expect(button).not.toHaveAttribute("aria-disabled", "true");
+    const state = useEvtxStore.getState();
+    vi.spyOn(useEvtxStore, "getState").mockReturnValue({
+      ...state, archiveMembers: [{ path: FILE, kind: "text", outcome: "parsed" }],
+    });
+    fireEvent.click(button);
+    expect.soft(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useUiStore.getState().activeView).toBe("event-log");
   });
 
   it("judges the click from the log store as it is NOW, not from what it drew", () => {

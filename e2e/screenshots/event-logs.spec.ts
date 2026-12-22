@@ -729,7 +729,7 @@ test.describe("event-logs screenshots", () => {
     const row = page.getByRole("grid", { name: /^Event log timeline - 1 records?$/ }).getByRole("row").filter({ hasText: "MDM Configurati" });
     await expect(row).toHaveCount(1);
     await expect(row).toContainText("15:43:23");
-    await expect.poll(() => page.evaluate(() => window.__evtxCompletedCaptures?.at(-1))).toBe("finding");
+    await expect.poll(() => page.evaluate(() => window.__evtxCompletedCaptures?.slice(-1)[0])).toBe("finding");
     await captureScope(page, 1, "event-logs-finding-scope.png");
   });
 
@@ -970,7 +970,7 @@ test.describe("event-logs screenshots", () => {
     await expect(histogram.locator('[data-evtx-layer="wash"]')).toHaveAttribute("data-evtx-draft", "false");
     const chip = page.getByText(/^Time: brushed /).first();
     await expect(chip).toHaveAttribute("title", /1 text log line without a timestamp is excluded/);
-    await expect.poll(() => page.evaluate(() => window.__evtxCompletedCaptures?.at(-1))).toBe("brush-text");
+    await expect.poll(() => page.evaluate(() => window.__evtxCompletedCaptures?.slice(-1)[0])).toBe("brush-text");
     const replay = Object.values(loadEngineReplays(buildParseResult())).find(({ name }) => name === "brush-text");
     if (!replay) throw new Error("Missing brush-text capture");
     const diagnosis = await expectScope(page, replay.records.length);

@@ -191,6 +191,16 @@ describe("readWindowFacts: which entry is the selected event, and what may be sh
     expect([...facts.naming]).toEqual([rid(1)]);
   });
 
+  it("leaves the selected event unread when the same identity appears before its instant", () => {
+    const input = scene();
+    const early = eventItem(1, input.items[0]!.timestampMs - 1_000);
+    const facts = read({ ...input, window: stoppedWindow(input.record!, [early], 2) });
+    expect(facts.selected).toEqual({ status: "notRead" });
+    expect(facts.originId).toBeNull();
+    expect(facts.identified).toBe(false);
+    expect(facts.naming.size).toBe(0);
+  });
+
   it("is ambiguous when several entries name it, and shows none of them", () => {
     const input = scene();
     const first = input.items[0]!;
