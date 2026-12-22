@@ -42,7 +42,7 @@ it("withholds the recorded analysis when the final chunk never arrives", async (
       throw installed;
     },
   };
-  await expect(register.mock.calls[0][0]({ page })).rejects.toBe(installed);
+  await expect(register.mock.calls[0][0]({ page }, { title: "event-logs table" })).rejects.toBe(installed);
 
   const { sessionId, appendChunkRecordCounts: chunks } = replies;
   const { offset, limit, page: firstPage } = replies.timelinePages[0];
