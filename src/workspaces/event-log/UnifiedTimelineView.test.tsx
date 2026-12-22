@@ -178,13 +178,15 @@ describe("UnifiedTimelineView", () => {
       expect(screen.getByText(/^Unplaced event: no timestamp/)).toBeInTheDocument();
       expect(screen.getByText("exact 1")).toBeInTheDocument();
       expect(screen.getByTestId("correlation-gap")).toBeInTheDocument();
+      expect(screen.getByText("coverage gaps 1")).toBeInTheDocument();
 
       rerender(<UnifiedTimelineView status={{ ...status, ...change }} initialPage={initialPage} />);
       expect(screen.queryByText(/^Unplaced event: no timestamp/)).not.toBeInTheDocument();
       expect(screen.queryByText("exact 1")).not.toBeInTheDocument();
       expect(screen.queryByTestId("correlation-edge")).not.toBeInTheDocument();
       expect(screen.queryByTestId("correlation-gap")).not.toBeInTheDocument();
-      expect(screen.getByText("coverage gaps 1")).toBeInTheDocument();
+      expect(screen.queryByText("coverage gaps 1")).not.toBeInTheDocument();
+      expect(screen.getByText("coverage gaps unknown")).toBeInTheDocument();
     },
   );
 
