@@ -136,6 +136,7 @@ export function coverageGapNotice(gaps: CorrelationGaps): string | null {
     return `The engine limited correlation and may report more coverage gaps than are listed, ${tail}`;
   }
   if (gaps.global) return `The engine limited correlation, ${tail}`;
+  if (gaps.sourceLoadFailed) return `Could not load all coverage gap sources after repeated attempts, ${tail}`;
   return `More coverage gaps may exist than are listed, ${tail}`;
 }
 

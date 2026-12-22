@@ -42,6 +42,8 @@ import {
   queryEventLogAnalysisTimeline,
   queryEventLogAnalysisTimelineOrigins,
   queryEventLogAnalysisTimelineWindow,
+  InvalidCommandResponseError,
+  queryEventLogAnalysisGapSources,
   queryEventLogAnalysisEdges,
   finalizeEventLogExportSession,
 } from "./commands";
@@ -2498,6 +2500,34 @@ describe("event-log analysis timeline IPC boundary", () => {
     coverageGapsPreview: [],
     coverageGapSources: null,
   };
+
+  describe("gap source continuation IPC", () => {
+    const request = { sessionId: page.sessionId, revision: page.revision, offset: 2 };
+    const reply = { ...request, totalSources: 4, sources: [{ source: "event-257" }] };
+    const query = () => queryEventLogAnalysisGapSources(page.sessionId, page.revision, 2);
+
+    it("sends the session revision and source offset and decodes a short page", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce(reply);
+      await expect(query()).resolves.toEqual(reply);
+      expect(invoke).toHaveBeenCalledWith("evtx_query_analysis_gap_sources", request);
+    });
+
+    it.each([
+      { sessionId: "" },
+      { revision: -1 },
+      { offset: 1.5 },
+      { totalSources: Number.MAX_SAFE_INTEGER + 1 },
+      { totalSources: 2 },
+      { sources: [] },
+      { sources: [{ source: "" }] },
+      { sources: [{ source: "event-257" }, { source: "event-257" }] },
+    ])("rejects an invalid continuation (%j)", async (override) => {
+      vi.mocked(invoke).mockResolvedValueOnce({ ...reply, ...override });
+      const pending = query();
+      await expect(pending).rejects.toBeInstanceOf(InvalidCommandResponseError);
+      await expect(pending).rejects.toThrow("Invalid event-log analysis response: gapSourcePage");
+    });
+  });
 
   it("decodes the first timeline page's structural gap sources", async () => {
     const coverageGapSources = {

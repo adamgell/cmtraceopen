@@ -1,5 +1,6 @@
 import { cleanup, renderHook, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { InvalidCommandResponseError } from "../../lib/commands";
 import type { EventLogAnalysisSessionStatus, EventLogAnalysisTimelinePage } from "../../lib/commands";
 import { linkCountsByRecord, recordLinkStatus } from "./evtx-correlation-origin-index";
 import { eventItem, recordFor, rid, T0 } from "./evtx-correlation-test-fixtures";
@@ -65,6 +66,77 @@ async function linkStatuses({ props, records }: ReturnType<typeof session>) {
 }
 
 afterEach(cleanup);
+
+describe("paged correlation gap sources", () => {
+  function truncated(totalSources: number) {
+    return session(4, 99 + totalSources, {
+      coverageGapsPreview: Array(100).fill({ source: rid(1), reason: "first gap" }),
+      coverageGapSources: { sources: [{ source: rid(1) }], totalSources },
+    });
+  }
+
+  it("does not retry a malformed gap source continuation or report a transport failure", async () => {
+    const { props } = truncated(2);
+    const queryGapSources = vi.fn(async () => {
+      throw new InvalidCommandResponseError("Malformed source page");
+    });
+    const input = { ...props, deps: { ...props.deps, queryGapSources } };
+    const { result } = renderHook(() => useEvtxCorrelation(input));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(queryGapSources).toHaveBeenCalledTimes(1);
+    expect(result.current.gaps.previewCut).toBe(true);
+    expect(result.current.gaps).not.toMatchObject({ sourceLoadFailed: true });
+    expect(result.current.error).toBeNull();
+  });
+
+  it("resolves all gap sources before looking up items beyond the preview", async () => {
+    const { props, records } = truncated(3);
+    const items = props.initialPage.items.slice(0, 3);
+    const queryGapSources = vi.fn(async (sessionId: string, revision: number, offset: number) => ({
+      sessionId, revision, offset, totalSources: 3, sources: [{ source: rid(offset + 1) }],
+    }));
+    const queryOriginItems = vi.fn(async () => ({
+      sessionId: SESSION_ID, revision: 2, offset: 0, occurrenceOffset: 0,
+      nextOffset: null, nextOccurrenceOffset: 0, items, notFoundIds: [],
+      omittedBy: null, serializedBytes: 300,
+    }));
+    const input = {
+      ...props,
+      initialPage: { ...props.initialPage, items: items.slice(0, 1), nextOffset: 1 },
+      deps: { ...props.deps, queryGapSources, queryOriginItems },
+    };
+    expect(await linkStatuses({ props: input, records })).toEqual(["unknown", "unknown", "unknown", "none"]);
+    expect(queryGapSources.mock.calls).toEqual([[SESSION_ID, 2, 1], [SESSION_ID, 2, 2]]);
+    expect(queryOriginItems).toHaveBeenCalledTimes(1);
+    expect(queryOriginItems).toHaveBeenCalledWith(SESSION_ID, 2, [rid(1), rid(2), rid(3)], 0, 0);
+    expect(queryGapSources.mock.invocationCallOrder[1]).toBeLessThan(queryOriginItems.mock.invocationCallOrder[0]!);
+  });
+
+  it.each([
+    ["wrong session", { sessionId: "00000000-0000-4000-8000-0000000008a2" }],
+    ["stale revision", { revision: 1 }],
+    ["wrong offset", { offset: 0 }],
+    ["changed total", { totalSources: 1 }],
+    ["duplicate source", { sources: [{ source: rid(1) }] }],
+    ["empty page", { sources: [] }],
+    ["global marker", { sources: [{ source: "timeline-transport-projection" }] }],
+    ["unavailable page", null],
+  ] as const)("keeps every absence unknown for a %s", async (_name, override) => {
+    const { props, records } = truncated(2);
+    const queryGapSources = vi.fn(async () => {
+      throw new Error("Gap sources unavailable");
+    });
+    if (override !== null) {
+      queryGapSources.mockImplementationOnce(async () => ({
+        sessionId: SESSION_ID, revision: 2, offset: 1, totalSources: 2,
+        sources: [{ source: rid(2) }], ...override,
+      }) as never);
+    }
+    const input = { ...props, deps: { ...props.deps, queryGapSources } };
+    expect(await linkStatuses({ props: input, records })).toEqual(Array(4).fill("unknown"));
+    expect(queryGapSources).toHaveBeenCalledWith(SESSION_ID, 2, 1);
+  });
+});
 
 describe("structural correlation coverage", () => {
   it("marks only the 257 members of an oversized exact ActivityId group unknown", async () => {
