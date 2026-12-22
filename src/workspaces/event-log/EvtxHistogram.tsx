@@ -96,7 +96,8 @@ function resizeEdgeAt(
   const x = event.clientX - left;
   const startDistance = range.clippedLeft ? Infinity : Math.abs(x - range.left * width);
   const endDistance = range.clippedRight ? Infinity : Math.abs(x - range.right * width);
-  if (Math.min(startDistance, endDistance) > RESIZE_EDGE_HIT_PX) return null;
+  // Converting a fractional edge back to pixels can round a four-pixel hit outward.
+  if (Math.min(startDistance, endDistance) > RESIZE_EDGE_HIT_PX + Number.EPSILON * width) return null;
   return startDistance <= endDistance ? "start" : "end";
 }
 
@@ -392,6 +393,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
   // A gesture in progress shows its draft alone: the wash over an applied range as well would be
   // twice as opaque as the opacity that was solved.
   const shownRange = draftOnPlot ?? appliedOnPlot;
+  const resizableRange = draftOnPlot === null ? appliedOnPlot : null;
   const cursor = key?.cursor ?? initialBrushCursor(count, appliedSpan);
 
   const notes: string[] = [];
@@ -458,7 +460,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
     // Freeze the grid the anchor was computed on: `view`, which is the one a pending keyboard
     // selection froze, not the live chart that a tail may have regridded since.
     setFrozen(view);
-    const edge = resizeEdgeAt(event, appliedOnPlot);
+    const edge = resizeEdgeAt(event, resizableRange);
     if (edge !== null && appliedOnPlot !== null && appliedSpan !== null && timeRange !== null) {
       const limit = edge === "start"
         ? appliedOnPlot.clippedRight ? count : appliedSpan.last
@@ -617,7 +619,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
                 styles.plot,
                 ready && styles.interactive,
                 ready &&
-                  (drag?.kind === "resize" || (drag === null && appliedOnPlot !== null && hoverResizeEdge)) &&
+                  (drag?.kind === "resize" || (drag === null && resizableRange !== null && hoverResizeEdge)) &&
                   styles.resizing,
               )}
               {...(ready
