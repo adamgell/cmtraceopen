@@ -117,19 +117,11 @@ fn subsystem_pattern() -> &'static Regex {
     })
 }
 
-/// The Category cell: a bare identifier. See [`subsystem_pattern`] for why this is not `^\S+`.
-///
-/// The corruption this rejects is concrete: with either attribution cell empty, the Category
-/// column swallowed the message body's `Process:` token, so the value carried a trailing
-/// colon that a category can never contain.
-/// The trailing `(?:\s|$)` is what makes this a whole-cell test rather than a prefix test: it
-/// is matched but not captured, so `value` stays clean while `CompanyPortal:` is still
-/// rejected instead of being silently accepted as `CompanyPortal`.
+/// The Category cell is a bare identifier. The shared delimiter check in [`extract_columns`]
+/// prevents a message body's `Process:` token from filling an empty Category cell.
 fn category_pattern() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Regex::new(r"^(?P<value>[A-Za-z0-9_\-]+)(?:\s|$)").expect("category pattern must compile")
-    })
+    CELL.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]+").expect("category pattern must compile"))
 }
 
 fn is_anchor(line: &str) -> bool {
@@ -621,14 +613,9 @@ fn extract_columns(head: &str, layout: &[PortalConsoleColumn]) -> Option<Columns
                 rest = &rest[matched.end()..];
             }
             PortalConsoleColumn::Category => {
-                let captures = category_pattern().captures(rest)?;
-                let value = captures
-                    .name("value")
-                    .expect("category value group must exist");
-                columns.category = Some(value.as_str().to_string());
-                // Advance to the end of the value, not the whole match: the delimiter the
-                // pattern tested for is left for the next column's `trim_start`.
-                rest = &rest[value.end()..];
+                let matched = category_pattern().find(rest)?;
+                columns.category = Some(matched.as_str().to_string());
+                rest = &rest[matched.end()..];
             }
             PortalConsoleColumn::Process => {
                 let matched = token_pattern().find(rest)?;
@@ -644,6 +631,11 @@ fn extract_columns(head: &str, layout: &[PortalConsoleColumn]) -> Option<Columns
                 columns.message = rest.to_string();
                 rest = "";
             }
+        }
+
+        // A token suffix must never become the next column or the message body.
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return None;
         }
 
         if is_last && !rest.is_empty() {

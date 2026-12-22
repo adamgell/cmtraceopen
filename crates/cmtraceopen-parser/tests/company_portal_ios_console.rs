@@ -663,9 +663,16 @@ fn item08_an_empty_v2_attribution_cell_fails_closed_instead_of_shifting_columns(
     //
     // The parser cannot delimit these cells (see the overflow test below for why fixed-width
     // slicing is not available), so the honest outcome is a visible parse failure.
+    let lookalike = V2_EMPTY_CATEGORY
+        .replace(
+            "com.microsoft.CompanyPortal",
+            "com.microsoft.CompanyPortal_other",
+        )
+        .replace("CompanyPortal:", "profiled:");
     for (name, row) in [
         ("empty subsystem", V2_EMPTY_SUBSYSTEM),
         ("empty category", V2_EMPTY_CATEGORY),
+        ("subsystem suffix mistaken for category", lookalike.as_str()),
     ] {
         let export = format!("{V2_HEADER}\n{row}\n");
         let capture = parse_console_export(&export);
@@ -695,6 +702,38 @@ fn item08_an_empty_v2_attribution_cell_fails_closed_instead_of_shifting_columns(
                 .any(|entry| entry.kind == PortalConsoleCoverageKind::MalformedRecord),
             "{name}: the malformed record must be visible in coverage"
         );
+    }
+}
+
+#[test]
+fn item08_typed_columns_require_a_delimiter_before_the_next_value() {
+    let v1 = SUPPORTED_BASELINE.lines().nth(2).unwrap();
+    let v2 = SUBSYSTEM_COLUMNS.lines().nth(1).unwrap();
+    for (header, row, separated, joined) in [
+        (CONSOLE_HEADER, v1, "-0700 0x1a2b3", "-07000x1a2b3"),
+        (CONSOLE_HEADER, v1, "0x1a2b3    Info", "0x1a2b3Info"),
+        (CONSOLE_HEADER, v1, "Info        0x0", "Info0x0"),
+        (CONSOLE_HEADER, v1, "0    CompanyPortal:", "0CompanyPortal:"),
+        (V2_HEADER, v2, "0    com.microsoft", "0com.microsoft"),
+        (
+            V2_HEADER,
+            v2,
+            "Enrollment  CompanyPortal:",
+            "EnrollmentCompanyPortal:",
+        ),
+    ] {
+        let joined_row = row.replacen(separated, joined, 1);
+        assert_ne!(joined_row, row, "missing fixture anchor {separated:?}");
+        let capture = parse_console_export(&format!("{header}\n{joined_row}\n"));
+        let record = record_at(&capture, 0);
+        assert_eq!(
+            record.parse_state,
+            PortalConsoleParseState::Malformed,
+            "{joined}"
+        );
+        assert_eq!(record.source.class, PortalConsoleSourceClass::Unattributed);
+        assert_eq!(record.raw_text, joined_row);
+        assert_eq!(capture.totals.company_portal_records, 0);
     }
 }
 
