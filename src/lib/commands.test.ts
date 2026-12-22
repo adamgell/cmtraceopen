@@ -42,6 +42,7 @@ import {
   queryEventLogAnalysisTimeline,
   queryEventLogAnalysisTimelineOrigins,
   queryEventLogAnalysisTimelineWindow,
+  InvalidCommandResponseError,
   queryEventLogAnalysisGapSources,
   queryEventLogAnalysisEdges,
   finalizeEventLogExportSession,
@@ -2522,7 +2523,9 @@ describe("event-log analysis timeline IPC boundary", () => {
       { sources: [{ source: "event-257" }, { source: "event-257" }] },
     ])("rejects an invalid continuation (%j)", async (override) => {
       vi.mocked(invoke).mockResolvedValueOnce({ ...reply, ...override });
-      await expect(query()).rejects.toThrow("Invalid event-log analysis response: gapSourcePage");
+      const pending = query();
+      await expect(pending).rejects.toBeInstanceOf(InvalidCommandResponseError);
+      await expect(pending).rejects.toThrow("Invalid event-log analysis response: gapSourcePage");
     });
   });
 

@@ -24,6 +24,8 @@
  *   load stops and reports `stoppedBy: "budget"`.
  */
 import {
+  InvalidCommandResponseError,
+  type EventLogAnalysisGapSourcePage,
   queryEventLogAnalysisGapSources,
   type EventLogAnalysisCoverageGapSources,
   queryEventLogAnalysisEdges,
@@ -157,7 +159,7 @@ export async function loadGapSources(
   deps: Required<CorrelationLoadDeps>,
   isCancelled: () => boolean,
   settleMs: number,
-): Promise<EventLogAnalysisCoverageGapSources | null> {
+): Promise<EventLogAnalysisCoverageGapSources | "failed" | null> {
   const { totalSources } = first;
   const sources = [...first.sources];
   if (sources.length === 0) return null;
@@ -169,25 +171,30 @@ export async function loadGapSources(
   for (let i = 0; sources.length < totalSources; i += 1) {
     if (i >= MAX_GAP_SOURCE_CONTINUATIONS) return null;
     const offset = sources.length;
+    let page: EventLogAnalysisGapSourcePage | null;
     try {
-      const page = await withRetry(
-        () => deps.queryGapSources(status.sessionId, status.revision, offset),
+      page = await withRetry(
+        () => deps.queryGapSources(status.sessionId, status.revision, offset).catch((error: unknown) => {
+          if (error instanceof InvalidCommandResponseError) return null;
+          throw error;
+        }),
         isCancelled,
         deps.sleep,
       );
-      if (replyProblem(page, status, offset) || page.totalSources !== totalSources ||
-          !Array.isArray(page.sources) || page.sources.length === 0 ||
-          page.sources.length > totalSources - offset) return null;
-      bytes += encoder.encode(JSON.stringify(page.sources)).length;
-      if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
-      for (const { source } of page.sources) {
-        if (typeof source !== "string" || !source || names.has(source)) return null;
-        names.add(source);
-        sources.push({ source });
-      }
     } catch (error) {
       if (error instanceof CorrelationLoadCancelled) throw error;
-      return null;
+      return "failed";
+    }
+    if (!page || replyProblem(page, status, offset) || page.totalSources !== totalSources ||
+        !Array.isArray(page.sources) || page.sources.length === 0 ||
+        page.sources.length > totalSources - offset) return null;
+    bytes += encoder.encode(JSON.stringify(page.sources)).length;
+    if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
+    for (const row of page.sources) {
+      const source = row?.source;
+      if (typeof source !== "string" || !source || names.has(source)) return null;
+      names.add(source);
+      sources.push({ source });
     }
   }
   return { sources, totalSources };

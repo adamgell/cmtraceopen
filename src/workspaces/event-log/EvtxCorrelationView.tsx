@@ -749,7 +749,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
             ))}
           </ul>
         )}
-        {(edges.error !== null || scan.state === "incomplete") && (
+        {!data.updating && !reading && (edges.error !== null || scan.state === "incomplete" ||
+          (gaps.sourceLoadFailed && !gaps.global)) && (
           <div>
             <Button size="small" appearance="secondary" onClick={data.retry}>
               Retry

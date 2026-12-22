@@ -75,6 +75,7 @@ import {
   originLookup,
   type OriginLookup,
 } from "./evtx-correlation-origin-index";
+import { EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT } from "./evtx-timeline-paging";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import type { UnplacedEvidence } from "./evtx-correlation-view-model";
 import { timelineOriginId, type TimelineItem } from "./unified-timeline";
@@ -379,9 +380,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         cache.itemsFor = undefined;
         cache.detail = undefined;
       }
-      if (cache.items !== undefined && (!cache.items.complete || cache.counts?.gaps.previewCut)) {
-        cache.items = undefined;
-        cache.itemsFor = undefined;
+      if (cache.detail?.scan.state === "incomplete" || cache.counts?.gaps.sourceLoadFailed) {
         cache.detail = undefined;
       }
     }
@@ -477,46 +476,69 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         update({ counts, phase: needItems ? "scanning" : "edgesOnly", error: null });
         if (!needItems) return;
 
-        let linked = cache.items;
-        if (linked === undefined || cache.itemsFor !== loadedEdges) {
-          const first = initialPage.coverageGapSources;
-          if (first && counts.gaps !== UNKNOWN_CORRELATION_GAPS &&
-              counts.gaps.previewCut && !counts.gaps.global) {
-            const evidence = await loadGapSources(status, first, deps, cancelled, settleMs);
-            if (cancelled()) return;
-            if (evidence) {
-              counts = {
-                ...counts,
-                gaps: readCorrelationGaps(status, { ...initialPage, coverageGapSources: evidence }),
-              };
-              cache.counts = counts;
-              update({ counts });
-            }
-          }
-          // A gap can name an origin with no edges. Resolve it to attribute the gap to its records
-          // when the structural gap evidence is complete and no global gap already limits coverage.
-          const wantedIds = edgeEndpointIds(loadedEdges.edges);
-          if (!gapsClearCompleteness(counts.gaps)) {
-            for (const originId of counts.gaps.originIds) wantedIds.add(originId);
-          }
+        const first = initialPage.coverageGapSources;
+        if (first && counts.gaps !== UNKNOWN_CORRELATION_GAPS &&
+            counts.gaps.previewCut && !counts.gaps.global) {
+          const evidence = await loadGapSources(status, first, deps, cancelled, settleMs);
+          if (cancelled()) return;
+          const recovered = evidence === "failed"
+            ? { ...gaps, sourceLoadFailed: true }
+            : evidence === null
+              ? gaps
+              : readCorrelationGaps(status, { ...initialPage, coverageGapSources: evidence });
+          counts = { ...counts, gaps: recovered };
+          cache.counts = counts;
+          update({ counts });
+        }
+        // A gap can name an origin with no edges. Resolve it only when the evidence is complete.
+        const wantedIds = edgeEndpointIds(loadedEdges.edges);
+        if (!gapsClearCompleteness(counts.gaps)) {
+          for (const id of counts.gaps.originIds) wantedIds.add(id);
+        }
+        const previous = cache.itemsFor === loadedEdges ? cache.items : undefined;
+        if (previous) {
+          for (const { origin } of previous.items) wantedIds.delete(timelineOriginId(origin));
+          for (const id of previous.notFoundIds) wantedIds.delete(id);
+        }
+        let linked = previous;
+        if (!linked || wantedIds.size > 0) {
           update({ nextScan: { state: "running", progress: null, stoppedBy: null, error: null } });
           if (initialPage.nextOffset !== null && wantedIds.size > 0) {
             await deps.sleep(settleMs);
             if (cancelled()) return;
           }
-          linked = await loadLinkedItems({
+          const retained = previous?.checkedIds ?? 0;
+          const extra = await loadLinkedItems({
             status,
             initialPage,
             wantedIds,
+            byteBudget: EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT - (previous?.retainedBytes ?? 0),
             isCancelled: cancelled,
-            onProgress: (progress) =>
-              update({
-                nextScan: { state: "running", progress, stoppedBy: null, error: null },
-              }),
+            onProgress: (progress) => update({
+              nextScan: {
+                state: "running", stoppedBy: null, error: null,
+                progress: {
+                  checkedIds: retained + progress.checkedIds,
+                  totalIds: retained + progress.totalIds,
+                  retainedItems: (previous?.items.length ?? 0) + progress.retainedItems,
+                },
+              },
+            }),
             deps,
           });
-          cache.items = linked;
-          cache.itemsFor = loadedEdges;
+          if (cancelled()) return;
+          linked = previous ? {
+            ...extra,
+            items: previous.items.concat(extra.items),
+            notFoundIds: previous.notFoundIds.concat(extra.notFoundIds),
+            checkedIds: retained + extra.checkedIds,
+            totalIds: retained + extra.totalIds,
+            retainedBytes: previous.retainedBytes + extra.retainedBytes,
+          } : extra;
+          if (linked.complete) {
+            cache.items = linked;
+            cache.itemsFor = loadedEdges;
+          }
         }
 
         await deps.sleep(0);

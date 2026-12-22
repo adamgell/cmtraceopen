@@ -2133,7 +2133,7 @@ const EVENT_LOG_ANALYSIS_GAP_SOURCE_LIMIT = 5_000;
 
 function analysisCount(value: unknown, path: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value;
 }
@@ -2150,7 +2150,7 @@ function analysisPageSerializedBytes(value: unknown): number {
 
 function analysisRecord(value: unknown, path: string): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value as Record<string, unknown>;
 }
@@ -2214,7 +2214,7 @@ function decodeEventLogAnalysisGapSourcePage(value: unknown): EventLogAnalysisGa
   const offset = analysisCount(page.offset, "gapSourcePage.offset");
   const evidence = decodeEventLogAnalysisCoverageGapSources(page);
   if (!evidence || evidence.sources.length === 0 || offset > evidence.totalSources - evidence.sources.length) {
-    throw new Error("Invalid event-log analysis response: gapSourcePage.sources");
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: gapSourcePage.sources");
   }
   return {
     sessionId: analysisSessionId(page.sessionId, "gapSourcePage.sessionId"),
@@ -2292,7 +2292,7 @@ function analysisInteger(value: unknown, path: string): number {
 
 function analysisSessionId(value: unknown, path: string): string {
   if (!isEventLogSessionId(value)) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value;
 }

@@ -1,5 +1,6 @@
 import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { InvalidCommandResponseError } from "../../lib/commands";
 import type { EventLogAnalysisSessionStatus, EventLogAnalysisTimelinePage } from "../../lib/commands";
 import { linkCountsByRecord, recordLinkStatus } from "./evtx-correlation-origin-index";
 import { eventItem, recordFor, rid, T0 } from "./evtx-correlation-test-fixtures";
@@ -73,6 +74,20 @@ describe("paged correlation gap sources", () => {
       coverageGapSources: { sources: [{ source: rid(1) }], totalSources },
     });
   }
+
+  it("does not retry a malformed gap source continuation or report a transport failure", async () => {
+    const { props } = truncated(2);
+    const queryGapSources = vi.fn(async () => {
+      throw new InvalidCommandResponseError("Malformed source page");
+    });
+    const input = { ...props, deps: { ...props.deps, queryGapSources } };
+    const { result } = renderHook(() => useEvtxCorrelation(input));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(queryGapSources).toHaveBeenCalledTimes(1);
+    expect(result.current.gaps.previewCut).toBe(true);
+    expect(result.current.gaps).not.toMatchObject({ sourceLoadFailed: true });
+    expect(result.current.error).toBeNull();
+  });
 
   it("resolves all gap sources before looking up items beyond the preview", async () => {
     const { props, records } = truncated(3);
