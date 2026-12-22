@@ -242,28 +242,62 @@ class ClosureTests(unittest.TestCase):
 
 
 class BundlerToolTests(unittest.TestCase):
-    def test_requires_the_versioned_linuxdeploy_cache_input(self):
+    def test_requires_the_versioned_staged_linuxdeploy_input(self):
         versioned = "linuxdeploy-07333c6-x86_64.AppImage"
         legacy = "linuxdeploy-x86_64.AppImage"
         with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {"XDG_CACHE_HOME": root}):
-            cache = Path(root) / "tauri"
-            cache.mkdir()
+            tools = Path(root) / "bundle/appimage/tools"
+            tools.mkdir(parents=True)
             for name in ("AppRun-x86_64", versioned, "linuxdeploy-plugin-gtk.sh", "linuxdeploy-plugin-gstreamer.sh", legacy):
-                (cache / name).write_bytes(name.encode())
+                (tools / name).write_bytes(name.encode())
 
-            files = tool_hashes()["files"]
+            (Path(root) / "tauri").mkdir()
+            (Path(root) / "tauri" / versioned).write_bytes(b"unpatched cache bytes")
+            files = tool_hashes(Path(root) / "bundle")["files"]
+            self.assertFalse(files["linuxdeploy-plugin-appimage.AppImage"]["present"])
             self.assertEqual(files[versioned], {
                 "present": True,
                 "sha256": hashlib.sha256(versioned.encode()).hexdigest(),
                 "bytes": len(versioned),
             })
             self.assertNotIn(legacy, files)
-            (cache / versioned).unlink()
+            (tools / versioned).unlink()
             with self.assertRaisesRegex(ValueError, "missing bundler input provenance: linuxdeploy-07333c6"):
-                tool_hashes()
+                tool_hashes(Path(root) / "bundle")
 
 
 class BuildContextTests(unittest.TestCase):
+    def test_only_exact_staged_helpers_are_excluded_after_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = root / "appimage/tools"
+            tools.mkdir(parents=True)
+            for name in ("linuxdeploy-07333c6-x86_64.AppImage", "linuxdeploy-plugin-appimage.AppImage"):
+                (tools / name).write_bytes(b"helper")
+            with self.assertRaisesRegex(ValueError, "stale"):
+                select_artifact(root, "1.6.4", before_build=True)
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                select_artifact(root, "1.6.4")
+            final = root / "appimage/CMTrace Open_1.6.4_amd64.AppImage"
+            final.write_bytes(b"package")
+            self.assertEqual(select_artifact(root, "1.6.4"), final)
+            for extra in (tools / "other.AppImage", root / "linuxdeploy-07333c6-x86_64.AppImage"):
+                extra.write_bytes(b"extra")
+                with self.assertRaisesRegex(ValueError, "exactly one"):
+                    select_artifact(root, "1.6.4")
+                extra.unlink()
+
+    def test_staged_helper_symlinks_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper = root / "appimage/tools/linuxdeploy-plugin-appimage.AppImage"
+            helper.parent.mkdir(parents=True)
+            final = root / "appimage/CMTrace Open_1.6.4_amd64.AppImage"
+            final.write_bytes(b"package")
+            helper.symlink_to(final)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                select_artifact(root, "1.6.4")
+
     def test_missing_stale_duplicate_and_symlink_artifacts_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

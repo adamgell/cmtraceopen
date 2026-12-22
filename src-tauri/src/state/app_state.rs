@@ -1,11 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 #[cfg(feature = "event-log")]
-use std::sync::atomic::AtomicBool;
-/// Named only by [`EventLogQueryCancel::in_flight`], which carries the same
-/// predicate.
-#[cfg(all(feature = "event-log", any(target_os = "windows", test)))]
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(feature = "esp-diagnostics", feature = "event-log"))]
 use std::sync::Arc;
@@ -49,22 +45,17 @@ pub struct OpenFile {
 /// Cancellation state for one logical live-channel load.
 ///
 /// The frontend issues one `evtx_query_channels` invoke per channel, all carrying the same
-/// request id. Every per-channel read must share one flag so a stop reaches all of them, and the
-/// entry must stay registered until the last of them settles, so a stop cannot orphan workers by
-/// landing between two settles.
+/// request id. Every per-channel read shares one flag. A registered comparison keeps that flag
+/// before the first read and between reads, including periods with no native work in flight.
 #[cfg(feature = "event-log")]
+#[derive(Default)]
 pub(crate) struct EventLogQueryCancel {
     pub flag: AtomicBool,
+    /// Native (window, webview) labels for a registered group. Ordinary reads have no owner.
+    pub owner: Option<(String, String)>,
+    /// The caller has registered a group of reads that may still be issued.
+    pub registered: AtomicBool,
     /// How many per-channel reads still hold this entry.
-    ///
-    /// Only the registering path counts: `acquire_query_cancel` and
-    /// `release_query_cancel` live behind the same predicate, because only the
-    /// Windows query path ever inserts an entry (every other platform answers
-    /// `evtx_query_channels` with "only available on Windows" and so has nothing
-    /// to hold an entry open). Gated with them rather than feature-gated alone,
-    /// which left the field unread — and the `dead_code` lint fatal — on every
-    /// non-Windows build.
-    #[cfg(any(target_os = "windows", test))]
     pub in_flight: AtomicUsize,
 }
 
@@ -200,12 +191,8 @@ pub struct AppState {
     /// Backend-owned, bounded-transport GUI export sessions keyed by opaque session id.
     #[cfg(feature = "event-log")]
     pub(crate) event_log_export_sessions: Arc<Mutex<EventLogExportSessionRegistry>>,
-    /// Cancellation flags for in-flight live channel queries, keyed by request id.
-    ///
-    /// A query registers its flag before the read starts and removes it when the read settles, so
-    /// the registry holds at most one entry per in-flight request. Held behind an `Arc` like the
-    /// session registries so a command can take a cheap handle into a blocking task and still
-    /// clean its entry up afterwards.
+    /// One shared cancellation flag per request while its caller is registered or reads remain
+    /// in flight. A webview reload or window destruction retires the departing caller's groups.
     #[cfg(feature = "event-log")]
     pub(crate) event_log_query_cancels: Arc<Mutex<HashMap<String, Arc<EventLogQueryCancel>>>>,
 }
