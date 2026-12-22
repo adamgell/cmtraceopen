@@ -334,7 +334,8 @@ describe("event-viewer shared font metrics", () => {
     timeline.rerender(<EvtxTimeline />);
     expect(selected).not.toBeInTheDocument();
     expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
-    expect(timeline.getAllByRole("row")[0]).toHaveAttribute("data-index", "3");
+    const firstVirtualRow = timeline.container.querySelector('[role="row"][data-index]');
+    expect(firstVirtualRow).toHaveAttribute("data-index", "3");
     expect(tabStops()).toHaveLength(1);
     expect(tabStops()[0]).toHaveAttribute("data-index", "4");
     act(() => tabStops()[0].focus());
