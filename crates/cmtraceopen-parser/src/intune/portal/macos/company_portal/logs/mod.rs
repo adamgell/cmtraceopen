@@ -2,27 +2,25 @@
 //!
 //! # Source contract
 //!
-//! Company Portal writes to `~/Library/Logs/CompanyPortal/CompanyPortal.log`
-//! (rotated siblings `CompanyPortal-<n>.log` / `CompanyPortal.log.<n>`) using
-//! the Microsoft macOS house grammar already implemented generically in
-//! [`crate::parser::intune_macos`]:
+//! The synthetic fixtures model `~/Library/Logs/CompanyPortal/CompanyPortal.log`
+//! and rotated siblings `CompanyPortal-<n>.log` and `CompanyPortal.log.<n>`.
+//! They use the grammar in [`crate::parser::intune_macos`]. The filenames and
+//! grammar remain experimental pending observed product evidence.
 //!
 //! ```text
 //! YYYY-MM-DD HH:MM:SS:mmm | Process | S | ThreadID | Component | Message
 //! ```
 //!
-//! Generic handling loses the Company Portal identity: an `IntuneMdmAgent` log
-//! and a Company Portal log parse identically. This module makes Company Portal
-//! a *distinct, confirmed* source kind.
+//! This experimental parser distinguishes Company Portal candidates from
+//! other Intune logs using the structural process field. The synthetic fixtures
+//! provide no product-version validation.
 //!
 //! # Detection rules
 //!
 //! * A path under `~/Library/Logs/CompanyPortal` is a **hint only**.
-//! * Confirmation requires record **structure** (a well-formed record head) plus
-//!   the structural process field being exactly one of
-//!   [`COMPANY_PORTAL_PROCESS_TOKENS`]. The word `CompanyPortal` appearing in
-//!   free message text never confirms anything — an `IntuneMdmAgent` log that
-//!   mentions Company Portal is classified as
+//! * A candidate needs a well-formed record head and a process field matching
+//!   [`COMPANY_PORTAL_PROCESS_TOKENS`]. An `IntuneMdmAgent` log mentioning
+//!   Company Portal in free message text is classified as
 //!   [`PortalSourceKind::IntuneMacosOtherProcessLog`].
 //! * Apple unified-log ndjson exports and saved diagnostic-report summaries are
 //!   recognized and rejected as their own source kinds.

@@ -105,12 +105,15 @@ fn basic_information_warning_and_error_records_parse() {
         parse.detection.source_kind,
         PortalSourceKind::CompanyPortalMacosAppLog
     );
+    assert_eq!(parse.app_version.raw_text.as_deref(), Some("5.2504.0"));
+    assert_eq!(parse.app_version.source_line, Some(1));
+    assert_eq!(parse.app_version.support, PortalVersionSupport::Unknown);
     assert_eq!(
         parse.detection.confidence,
-        PortalDetectionConfidence::Confirmed
+        PortalDetectionConfidence::Probable
     );
-    assert_eq!(parse.app_version.raw_text.as_deref(), Some("5.2504.0"));
-    assert_eq!(parse.app_version.support, PortalVersionSupport::Validated);
+    assert!(has_note(&parse, PortalCoverageKind::UnknownAppVersion));
+    assert!(!has_note(&parse, PortalCoverageKind::MissingVersionBanner));
     assert_eq!(parse.records.len(), 6);
     assert_eq!(parse.coverage.parsed_record_count, 6);
     assert_full_line_coverage(&parse);
@@ -618,6 +621,46 @@ fn saved_diagnostic_report_is_a_different_source_kind() {
         .contains(&PortalSignature::CompanyPortalProcessToken));
 }
 
+#[test]
+fn generic_report_fields_do_not_identify_company_portal() {
+    for label in ["Report ID:", "Included files:"] {
+        let field = DIAGNOSTIC_REPORT
+            .lines()
+            .find(|line| line.starts_with(label))
+            .unwrap();
+        let parse = parse_scenario(field, "diagnostic-report", "DiagnosticReportSummary.txt");
+        assert_eq!(parse.detection.source_kind, PortalSourceKind::Unrecognized);
+        assert_eq!(
+            parse.detection.confidence,
+            PortalDetectionConfidence::Rejected
+        );
+        assert!(!parse
+            .detection
+            .signatures
+            .contains(&PortalSignature::DiagnosticReportHeader));
+        assert!(parse.records.is_empty());
+        assert!(has_note(&parse, PortalCoverageKind::UnsupportedSourceKind));
+    }
+}
+
+#[test]
+fn generic_report_fields_allow_reanchoring_at_rotated_records() {
+    for label in ["Report ID:", "Included files:"] {
+        let padding = "\n".repeat(DETECTION_SAMPLE_LINES);
+        let text = format!("{label}{padding}{ROTATION_PREVIOUS}");
+        let parse = parse_scenario(&text, "rotation", "CompanyPortal-1.log");
+        assert_eq!(
+            parse.detection.source_kind,
+            PortalSourceKind::CompanyPortalMacosAppLog
+        );
+        assert_eq!(parse.coverage.parsed_record_count, 3);
+        assert!(has_note(&parse, PortalCoverageKind::UnframedLeadingText));
+        assert!(!has_note(&parse, PortalCoverageKind::UnsupportedSourceKind));
+        assert_full_line_coverage(&parse);
+        assert_lossless(&parse, &text);
+    }
+}
+
 // -- matrix item 10: direct app log vs unified-log export --------------------
 
 #[test]
@@ -763,7 +806,7 @@ fn path_hint_never_decides_the_source_kind() {
     );
     assert_eq!(
         wrong_folder.detection.confidence,
-        PortalDetectionConfidence::Confirmed
+        PortalDetectionConfidence::Probable
     );
 }
 
@@ -848,25 +891,72 @@ fn text_api_tolerates_a_leading_bom_like_the_bytes_api() {
     );
 }
 
-/// `Confirmed` does not mean "a version banner was validated". Rotated members
-/// carry no banner and must not be demoted for it.
 #[test]
-fn confirmed_confidence_does_not_require_a_version_banner() {
-    let no_banner = "2026-05-12 08:14:20:104 | CompanyPortal | I | 261510 | SignInViewModel | Sign-in state refreshed\n\
-                     2026-05-12 08:14:21:200 | CompanyPortal | W | 261510 | NetworkService | Retrying request\n";
-    let parse = parse_company_portal_macos_log(
-        no_banner,
-        &PortalLogSource::new(log_path("rotation", "CompanyPortal-3.log")),
-    );
+fn only_a_portal_process_can_supply_the_app_version() {
+    let other = BASIC
+        .lines()
+        .next()
+        .unwrap()
+        .replace("| CompanyPortal |", "| IntuneMdmAgent |")
+        .replace("5.2504.0", "9.9.9");
+    let mixed = format!("{other}\n{BASIC}");
+    let parse = parse_scenario(&mixed, "basic-records", "CompanyPortal.log");
+    assert_lossless(&parse, &mixed);
+    assert_eq!(parse.app_version.raw_text.as_deref(), Some("5.2504.0"));
+    assert_eq!(parse.app_version.source_line, Some(2));
+    let note = parse
+        .coverage
+        .notes
+        .iter()
+        .find(|note| note.kind == PortalCoverageKind::UnknownAppVersion)
+        .unwrap();
+    assert_eq!(note.line_number, Some(2));
+
+    let (_, rest) = BASIC.split_once('\n').unwrap();
+    let no_banner = format!("{other}\n{rest}");
+    let parse = parse_scenario(&no_banner, "basic-records", "CompanyPortal.log");
+    assert_lossless(&parse, &no_banner);
+    assert_eq!(parse.app_version.support, PortalVersionSupport::NotDeclared);
+    assert_eq!(parse.app_version.raw_text, None);
+    assert_eq!(parse.app_version.source_line, None);
+    assert!(has_note(&parse, PortalCoverageKind::MissingVersionBanner));
+}
+
+#[test]
+fn missing_version_banner_keeps_records_and_reports_not_declared() {
+    let no_banner = BASIC.split_once('\n').unwrap().1;
+    let parse = parse_scenario(no_banner, "rotation", "CompanyPortal-3.log");
 
     assert_eq!(
         parse.detection.confidence,
-        PortalDetectionConfidence::Confirmed
+        PortalDetectionConfidence::Probable
     );
-    // The absence of a banner is reported separately, so a consumer that needs a
-    // declared version can still tell.
     assert_eq!(parse.app_version.support, PortalVersionSupport::NotDeclared);
     assert!(parse.app_version.raw_text.is_none());
+    assert!(parse.app_version.source_line.is_none());
+    assert!(has_note(&parse, PortalCoverageKind::MissingVersionBanner));
+    assert!(!has_note(&parse, PortalCoverageKind::UnknownAppVersion));
+    assert_eq!(parse.coverage.parsed_record_count, 5);
+    assert_lossless(&parse, no_banner);
+}
+
+#[test]
+fn unverified_version_cannot_overstate_low_structure_confidence() {
+    let input = TRUNCATED.replace(
+        "Device action requested: renameDevice",
+        "Company Portal version 9.9-preview.1",
+    );
+    let parse = parse_scenario(&input, "truncated-record", "CompanyPortal.log");
+    assert_eq!(parse.detection.confidence, PortalDetectionConfidence::Low);
+    let note = parse
+        .coverage
+        .notes
+        .iter()
+        .find(|note| note.kind == PortalCoverageKind::UnknownAppVersion)
+        .unwrap();
+    assert!(note.detail.contains("low"), "{}", note.detail);
+    assert!(!note.detail.contains("probable"), "{}", note.detail);
+    assert!(has_note(&parse, PortalCoverageKind::LowConfidenceStructure));
 }
 
 /// `F` is the one severity letter where this module deliberately diverges from

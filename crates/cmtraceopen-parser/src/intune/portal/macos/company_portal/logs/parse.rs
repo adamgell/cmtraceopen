@@ -4,8 +4,9 @@
 use super::classify::classify_component;
 use super::detect::detect_company_portal_macos_log;
 use super::grammar::{
-    activity_id, app_version_support, decode_log_bytes, looks_like_record_start, parse_record_head,
-    severity_from_letter, split_physical_lines, version_banner, PortalRecordHead,
+    activity_id, decode_log_bytes, is_company_portal_process, looks_like_record_start,
+    parse_record_head, severity_from_letter, split_physical_lines, version_banner,
+    PortalRecordHead,
 };
 use super::models::*;
 use super::rotation::rotation_member_from_path;
@@ -44,7 +45,7 @@ struct PendingRecord {
 
 /// Parse already-decoded Company Portal macOS log text.
 ///
-/// Records are produced only when detection confirms the artifact is a direct
+/// Records are produced only when detection classifies the artifact as a direct
 /// Company Portal app log. For any other source kind the result carries the
 /// detection verdict and an `UnsupportedSourceKind` coverage note, and no
 /// records are invented. That note is added to whatever coverage was already
@@ -169,10 +170,10 @@ fn parse_with_notes(
                 &mut continuation_line_count,
                 source,
             );
-            if app_version.raw_text.is_none() {
+            if app_version.raw_text.is_none() && is_company_portal_process(&head.process) {
                 if let Some(raw) = version_banner(&head.message) {
                     app_version = PortalAppVersion {
-                        support: app_version_support(&raw),
+                        support: PortalVersionSupport::Unknown,
                         raw_text: Some(raw),
                         source_line: Some(line_number),
                     };
@@ -250,13 +251,14 @@ fn parse_with_notes(
         PortalVersionSupport::Unknown => notes.push(PortalCoverageNote {
             kind: PortalCoverageKind::UnknownAppVersion,
             line_number: app_version.source_line,
-            // Names the confidence this parse was actually given. `Low` means
-            // the record structure is mostly unusable, which is a different
-            // finding and sends the reader after the wrong problem.
             detail: format!(
-                "app version {} is outside the fixture-validated families {:?}; records parsed and detection is probable rather than confirmed",
-                app_version.raw_text.clone().unwrap_or_default(),
-                VALIDATED_APP_VERSION_FAMILIES
+                "App version {} is unverified. Detection confidence is {}.",
+                app_version.raw_text.as_deref().unwrap_or_default(),
+                match detection.confidence {
+                    PortalDetectionConfidence::Probable => "probable",
+                    PortalDetectionConfidence::Low => "low",
+                    PortalDetectionConfidence::Rejected => "rejected",
+                }
             ),
         }),
         PortalVersionSupport::NotDeclared => notes.push(PortalCoverageNote {
@@ -264,7 +266,6 @@ fn parse_with_notes(
             line_number: None,
             detail: "artifact declares no Company Portal version banner".to_string(),
         }),
-        PortalVersionSupport::Validated => {}
     }
 
     if detection.confidence == PortalDetectionConfidence::Low {

@@ -16,10 +16,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::models::{
-    PortalDecodedText, PortalEncoding, PortalVersionSupport, COMPANY_PORTAL_PROCESS_TOKENS,
-    VALIDATED_APP_VERSION_FAMILIES,
-};
+use super::models::{PortalDecodedText, PortalEncoding, COMPANY_PORTAL_PROCESS_TOKENS};
 use crate::models::log_entry::Severity;
 
 /// Full record grammar. Groups: y, mo, d, h, mi, s, ms, process, severity,
@@ -190,18 +187,6 @@ pub fn activity_id(message: &str) -> Option<String> {
         .captures(message)
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str().to_string())
-}
-
-/// Whether a declared app version belongs to a fixture-validated family.
-pub fn app_version_support(raw_version: &str) -> PortalVersionSupport {
-    if VALIDATED_APP_VERSION_FAMILIES
-        .iter()
-        .any(|family| raw_version.starts_with(family))
-    {
-        PortalVersionSupport::Validated
-    } else {
-        PortalVersionSupport::Unknown
-    }
 }
 
 /// Split decoded text into physical lines, tolerating CRLF and a trailing
