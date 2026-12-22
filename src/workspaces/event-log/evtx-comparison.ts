@@ -428,10 +428,12 @@ export type ComparisonOutcome =
 
 const FILES_NOT_COVERED = "The loaded files do not cover the previous period.";
 
-/** One loaded capture: the entries of one channel from one source, and the span they cover. */
+/** Entries for one source, channel and computer, with their observed time span. */
 export interface FilesCapture {
   source: string;
   channel: string;
+  /** Present only when multiple computers share the source and channel. */
+  computerLabel?: string;
   earliestMs: number;
   latestMs: number;
   /**
@@ -442,8 +444,41 @@ export interface FilesCapture {
   holdsEvents: boolean;
 }
 
+interface RotationGap {
+  channel: string;
+  source: string;
+  computerLabel?: string;
+  fromMs: number;
+  toMs: number;
+}
+
+// A path can include a ZIP container and member directories. Only its final
+// component can identify a numbered rotation or a Windows automatic archive.
+function rotationSource(source: string): string {
+  const start = Math.max(source.lastIndexOf("/"), source.lastIndexOf("\\"), source.lastIndexOf(":")) + 1;
+  const parent = source.slice(0, start);
+  const file = source.slice(start);
+  const numbered = /^(.+\.evtx)\.\d+$/i.exec(file);
+  if (numbered) return parent + numbered[1];
+
+  const archive = /^Archive-(.+)-(\d{4}-\d{2}-\d{2})-(\d{2})-(\d{2})-(\d{2})(?:-(\d{3}))?(\.evtx)$/i.exec(file);
+  if (!archive) return source;
+  const [, stem, date, hour, minute, second, millis = "000", extension] = archive;
+  const stamp = `${date}T${hour}:${minute}:${second}.${millis}Z`;
+  const epoch = Date.parse(stamp);
+  // Date.parse can normalize impossible calendar dates into the next month.
+  if (!Number.isFinite(epoch) || new Date(epoch).toISOString() !== stamp) return source;
+  return parent + stem + extension;
+}
+
+interface CaptureCoverage {
+  captures: FilesCapture[];
+  spans: FilesCapture[];
+  holes: RotationGap[];
+}
+
 export type FilesCoverage =
-  | { covered: true; captures: FilesCapture[] }
+  | ({ covered: true } & CaptureCoverage)
   | {
       covered: false;
       reason: "noTimedRecords" | "priorPeriodNotSpanned";
@@ -459,12 +494,9 @@ export type FilesCoverage =
  * absence of events. That holds only while the load itself reported no hole, such as a damaged
  * chunk or an exhausted record budget; `compareLoadedFiles` carries those as gaps.
  *
- * Event logs roll over per channel, and two files can share a channel name, so the test is made per
- * (source, channel) over the selected channels. Pooled, one deep capture would vouch for a shallow
- * one. Records without a usable timestamp are excluded from the span and cannot prove anything.
- *
- * The spans are returned so the caller can also ask whether each capture reaches the anchor, which
- * is where the current period ends.
+ * Check each computer and channel independently. A rotation family can jointly bracket
+ * the period. Keep the original captures for file-specific load errors and mark every
+ * uncovered interval between the observed spans.
  */
 export function checkFilesCoverage(
   records: readonly EvtxRecord[],
@@ -472,24 +504,56 @@ export function checkFilesCoverage(
   prior: PriorWindow
 ): FilesCoverage {
   const captures = new Map<string, FilesCapture>();
+  const families = new Map<string, FilesCapture[]>();
+  const hostsBySource = new Map<string, Map<string, FilesCapture[]>>();
   for (const candidate of records) {
     if (!selectedChannels.has(candidate.channel)) continue;
-    const key = `${candidate.sourceLabel}\u0000${candidate.channel}`;
+    const { sourceLabel: source, channel } = candidate;
+    const holdsEvents = isEventRecord(candidate);
+    const computer = holdsEvents ? candidate.computer.trim().toLowerCase() : "";
+    const key = JSON.stringify([source, channel, computer, holdsEvents]);
     let capture = captures.get(key);
     if (!capture) {
       capture = {
-        source: candidate.sourceLabel,
-        channel: candidate.channel,
+        source,
+        channel,
+        holdsEvents,
         earliestMs: Number.POSITIVE_INFINITY,
         latestMs: Number.NEGATIVE_INFINITY,
-        holdsEvents: false,
       };
       captures.set(key, capture);
+      const rotation = rotationSource(source);
+      if (holdsEvents) {
+        const labelKey = JSON.stringify([rotation, channel]);
+        let hosts = hostsBySource.get(labelKey);
+        if (!hosts) {
+          hosts = new Map();
+          hostsBySource.set(labelKey, hosts);
+        }
+        const parts = hosts.get(computer);
+        if (parts) parts.push(capture);
+        else hosts.set(computer, [capture]);
+      }
+      const channelIdentity = channel.trim().toLowerCase();
+      const family = computer && computer !== "unknown" && channelIdentity && channelIdentity !== "unknown"
+        ? JSON.stringify([rotation, channel, computer, holdsEvents])
+        : key;
+      const members = families.get(family);
+      if (members) members.push(capture);
+      else families.set(family, [capture]);
     }
-    if (isEventRecord(candidate)) capture.holdsEvents = true;
     if (!hasUsableTimestamp(candidate.timestampEpoch)) continue;
     capture.earliestMs = Math.min(capture.earliestMs, candidate.timestampEpoch);
     capture.latestMs = Math.max(capture.latestMs, candidate.timestampEpoch);
+  }
+
+  // A forwarded log can be complete for one computer but short for another.
+  for (const hosts of hostsBySource.values()) {
+    if (hosts.size < 2) continue;
+    for (const [computer, parts] of hosts) {
+      const label = computer === "unknown" ? "unknown computer" : computer || "unnamed computer";
+      for (const part of parts) part.computerLabel = label;
+    }
   }
 
   if (captures.size === 0) {
@@ -503,10 +567,33 @@ export function checkFilesCoverage(
   // in the way and its advice is judged against all of them.
   const unspanned: FilesCapture[] = [];
   const untimed: FilesCapture[] = [];
-  for (const capture of captures.values()) {
-    if (capture.earliestMs === Number.POSITIVE_INFINITY) untimed.push(capture);
-    else if (capture.earliestMs > prior.fromMs || capture.latestMs < prior.toMs) {
-      unspanned.push(capture);
+  const spans: FilesCapture[] = [];
+  const holes: RotationGap[] = [];
+  for (const members of families.values()) {
+    const timed = members.filter((part) => {
+      if (Number.isFinite(part.earliestMs)) return true;
+      untimed.push(part);
+      return false;
+    });
+    if (!timed.length) continue;
+    timed.sort((a, b) => a.earliestMs - b.earliestMs || byCharacterCode(a.source, b.source));
+    const span = { ...timed[0] };
+    for (const next of timed.slice(1)) {
+      const fromMs = Math.max(prior.fromMs, span.latestMs + 1);
+      const toMs = Math.min(prior.anchorEpoch, next.earliestMs - 1);
+      if (fromMs <= toMs) {
+        holes.push({ channel: span.channel, source: next.source, computerLabel: next.computerLabel, fromMs, toMs });
+      }
+      if (next.latestMs > span.latestMs) {
+        span.latestMs = next.latestMs;
+        span.source = next.source;
+      }
+    }
+    const touchesPrior = timed.some((part) => part.earliestMs <= prior.toMs && part.latestMs >= prior.fromMs);
+    if (span.earliestMs > prior.fromMs || span.latestMs < prior.toMs || !touchesPrior) {
+      for (const part of timed) unspanned.push(part);
+    } else {
+      spans.push(span);
     }
   }
   if (unspanned.length > 0 || untimed.length > 0) {
@@ -518,12 +605,12 @@ export function checkFilesCoverage(
       detail: refusalDetail(unspanned, untimed, [...captures.values()]),
     };
   }
-  return { covered: true, captures: [...captures.values()] };
+  return { covered: true, captures: [...captures.values()], spans, holes };
 }
 
-/** A capture as a refusal names it: its file and channel, or just its name for a text log. */
-function captureName(capture: Pick<FilesCapture, "source" | "channel">): string {
-  return capture.source === capture.channel ? capture.source : `${capture.source} (${capture.channel})`;
+function captureName(capture: Pick<FilesCapture, "source" | "channel" | "computerLabel">): string {
+  const name = capture.source === capture.channel ? capture.source : `${capture.source} (${capture.channel})`;
+  return capture.computerLabel ? `${name} on ${capture.computerLabel}` : name;
 }
 
 /** What a capture holds, for the lines that count it: events, or the lines of a text log. */
@@ -636,12 +723,11 @@ function isoOrUnknown(epochMs: number): string {
 /** The most gap lines one cause may add; the rest are counted, not listed. */
 const MAX_LISTED_GAPS = 5;
 
-export function limitGapLines(lines: readonly string[]): string[] {
+export function limitGapLines(lines: readonly string[], noun = ""): string[] {
   if (lines.length <= MAX_LISTED_GAPS) return [...lines];
-  return [
-    ...lines.slice(0, MAX_LISTED_GAPS),
-    `and ${lines.length - MAX_LISTED_GAPS} more not shown.`,
-  ];
+  const omitted = lines.length - MAX_LISTED_GAPS;
+  const label = noun ? ` ${noun}${omitted === 1 ? "" : "s"}` : "";
+  return [...lines.slice(0, MAX_LISTED_GAPS), `and ${omitted} more${label} not shown.`];
 }
 
 /** Ignore brief uncertainty in when a read ran. Always report a known missing interval. */
@@ -799,7 +885,7 @@ function gapAffectsCounts(kind: EvtxCoverageGap["kind"], visibility: ComparisonV
  * nothing counted.
  */
 export type FilesPriorResult =
-  | { status: "available"; prior: PriorWindow; captures: FilesCapture[] }
+  | ({ status: "available"; prior: PriorWindow } & CaptureCoverage)
   | { status: "unavailable"; reason: ComparisonUnavailableReason; detail: string };
 
 export function resolveFilesPrior(
@@ -814,7 +900,8 @@ export function resolveFilesPrior(
   if (!coverage.covered) {
     return { status: "unavailable", reason: coverage.reason, detail: coverage.detail };
   }
-  return { status: "available", prior: windowResult.prior, captures: coverage.captures };
+  const { captures, spans, holes } = coverage;
+  return { status: "available", prior: windowResult.prior, captures, spans, holes };
 }
 
 /**
@@ -872,20 +959,26 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     input.anchorEpoch
   );
   if (resolved.status === "unavailable") return resolved;
-  const { prior, captures } = resolved;
+  const { prior, captures, spans, holes } = resolved;
 
   const aggregator = createAggregator(prior, input.visibility);
   aggregator.add(input.records);
   const tally = aggregator.finish();
 
-  const gaps: string[] = [];
-  const shortCaptures = captures
+  const gaps = limitGapLines(
+    holes.map((hole) =>
+      `${captureName(hole)} has a rotation gap from ${isoOrUnknown(hole.fromMs)} through ${isoOrUnknown(hole.toMs)}.`
+    ).sort(byCharacterCode),
+    "rotation gap"
+  );
+  const shortCaptures = spans
     .filter((capture) => capture.latestMs < prior.anchorEpoch)
     .sort(
       (a, b) =>
         a.latestMs - b.latestMs ||
         byCharacterCode(a.source, b.source) ||
-        byCharacterCode(a.channel, b.channel)
+        byCharacterCode(a.channel, b.channel) ||
+        byCharacterCode(a.computerLabel ?? "", b.computerLabel ?? "")
     );
   gaps.push(
     ...limitGapLines(
@@ -951,6 +1044,10 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
   ];
   // A capture that stops before the anchor leaves the end of the current period unread too.
   const shortChannels = new Set(shortCaptures.map((capture) => capture.channel));
+  for (const hole of holes) {
+    if (hole.fromMs <= prior.toMs) channelsWithAHole.add(hole.channel);
+    else shortChannels.add(hole.channel);
+  }
   const channelsWithGaps = comparedChannels.filter(
     (channel) =>
       hasUnscopedGap ||
