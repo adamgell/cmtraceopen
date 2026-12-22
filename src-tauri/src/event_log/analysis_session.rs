@@ -112,6 +112,16 @@ pub struct EventLogAnalysisCoverageGapSource {
     pub source: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventLogAnalysisCoverageGapSourcePage {
+    pub session_id: String,
+    pub revision: u64,
+    pub offset: u64,
+    #[serde(flatten)]
+    pub coverage: EventLogAnalysisCoverageGapSources,
+}
+
 /// Timeline items whose `timestampMs` lies in the closed interval `[startMs, endMs]`.
 ///
 /// `items` is the longest byte-bounded prefix of the window, in the same order as
@@ -591,7 +601,7 @@ impl EventLogAnalysisSession {
             edges_preview,
             coverage_gaps_preview,
             coverage_gap_sources: include_previews
-                .then(|| project_coverage_gap_sources(&timeline.coverage_gaps))
+                .then(|| project_coverage_gap_sources(&timeline.coverage_gaps, 0, 0))
                 .transpose()?,
             // Reserve the longest serialized u64 while selecting items. The exact self-inclusive
             // response size is fixed after `nextOffset` is known.
@@ -719,6 +729,33 @@ impl EventLogAnalysisSession {
             offset,
             occurrence_offset,
         )
+    }
+
+    fn coverage_gap_source_page(
+        &self,
+        revision: u64,
+        offset: u64,
+    ) -> Result<EventLogAnalysisCoverageGapSourcePage, String> {
+        let timeline = self.finalized_timeline()?;
+        if revision != self.revision {
+            return Err("event-log analysis session revision changed".to_string());
+        }
+        let start = validated_timeline_offset(offset, "coverage gap source page")?;
+        // The validated 128-byte session ID can double when JSON-escaped. The remaining
+        // 256 bytes cover field names, delimiters and three decimal u64 values.
+        let coverage = project_coverage_gap_sources(&timeline.coverage_gaps, start, 512)?;
+        if offset >= coverage.total_sources {
+            return Err("coverage gap source offset is past the available sources".to_string());
+        }
+        if coverage.sources.is_empty() {
+            return Err("coverage gap source exceeds the page byte budget".to_string());
+        }
+        Ok(EventLogAnalysisCoverageGapSourcePage {
+            session_id: self.id.clone(),
+            revision,
+            offset,
+            coverage,
+        })
     }
 
     /// Edges `[offset, offset + limit)`, trimmed to the shared page byte budget.
@@ -1643,12 +1680,18 @@ fn converge_serialized_bytes<T: Serialize>(
 
 fn project_coverage_gap_sources(
     gaps: &[TimelineCoverageGap],
+    start: usize,
+    envelope_bytes: usize,
 ) -> Result<EventLogAnalysisCoverageGapSources, String> {
     let names: BTreeSet<_> = gaps.iter().map(|gap| gap.source.as_str()).collect();
     let total_sources = usize_to_u64(names.len());
     let mut sources = Vec::new();
-    let mut remaining_bytes = MAX_ANALYSIS_COVERAGE_GAP_SOURCE_BYTES - 2;
-    for source in names.into_iter().take(MAX_ANALYSIS_COVERAGE_GAP_SOURCES) {
+    let mut remaining_bytes = MAX_ANALYSIS_COVERAGE_GAP_SOURCE_BYTES - 2 - envelope_bytes;
+    for source in names
+        .into_iter()
+        .skip(start)
+        .take(MAX_ANALYSIS_COVERAGE_GAP_SOURCES)
+    {
         let row = EventLogAnalysisCoverageGapSource {
             source: source.to_string(),
         };
@@ -1868,6 +1911,24 @@ pub async fn evtx_query_analysis_timeline_origins(
 }
 
 #[tauri::command]
+pub async fn evtx_query_analysis_gap_sources(
+    session_id: String,
+    revision: u64,
+    offset: u64,
+    state: tauri::State<'_, AppState>,
+) -> Result<EventLogAnalysisCoverageGapSourcePage, String> {
+    let sessions = Arc::clone(&state.event_log_analysis_sessions);
+    tokio::task::spawn_blocking(move || {
+        find_session_in(&sessions, &session_id)?
+            .lock()
+            .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
+            .coverage_gap_source_page(revision, offset)
+    })
+    .await
+    .map_err(|error| format!("event-log analysis gap source task failed: {error}"))?
+}
+
+#[tauri::command]
 pub async fn evtx_query_analysis_edges(
     session_id: String,
     offset: u64,
@@ -1925,6 +1986,7 @@ pub fn evtx_close_analysis_session(
 
 #[cfg(test)]
 mod tests {
+    mod coverage_tests;
     mod ownership;
 
     use super::*;

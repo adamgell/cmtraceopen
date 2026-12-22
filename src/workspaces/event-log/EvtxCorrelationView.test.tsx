@@ -680,6 +680,28 @@ describe("the notices", () => {
     expect(retry).toHaveBeenCalledTimes(1);
   });
 
+  it("explains failed gap sources and offers Retry after an otherwise complete read", () => {
+    const retry = vi.fn();
+    const gaps = { ...classifyCoverageGaps([{ source: rid(1) }], 2), sourceLoadFailed: true };
+    const { update } = show(pairData({ gaps, retry }));
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(/could not load (all )?(coverage )?gap sources/i);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+    update(pairData({ retry }));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByTestId("correlation-notices")).toBeNull();
+  });
+
+  it.each([
+    ["missing metadata", UNAVAILABLE_CORRELATION.gaps],
+    ["a global limit", classifyCoverageGaps([{ source: "correlation" }], 2)],
+    ["an empty prefix", classifyCoverageGaps([], 2)],
+  ] as const)("offers no gap source Retry for %s", (_reason, gaps) => {
+    show(pairData({ gaps }));
+    expect(screen.getByTestId("correlation-notices")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
   it("shows no Retry when nothing failed", () => {
     show(pairData());
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();

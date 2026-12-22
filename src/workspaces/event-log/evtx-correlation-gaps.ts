@@ -64,6 +64,8 @@ export interface CorrelationGaps {
    * could name another origin or describe a global limit.
    */
   previewCut: boolean;
+  /** The continuation request exhausted its retries. The known prefix remains incomplete. */
+  sourceLoadFailed?: boolean;
 }
 
 /**
