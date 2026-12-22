@@ -2543,6 +2543,115 @@ describe("the anchor of a live comparison", () => {
         await tail.land();
       });
 
+      async function pendingSystemReplacement() {
+        installTailBridge();
+        await useEvtxStore.getState().startLiveTail();
+        useEvtxStore.setState({ selectedChannels: new Set(["System"]) });
+        const base = invoke.getMockImplementation();
+        const starts: Array<{ requestId: string; fail: () => void }> = [];
+        invoke.mockImplementation((name: string, rawArgs: unknown) => {
+          const args = rawArgs as { channel: string; requestId: string };
+          if (name === "evtx_clear_channel") {
+            return Promise.resolve({
+              channel: args.channel,
+              result: { status: "denied", detail: "Access is denied." },
+            });
+          }
+          if (name === "evtx_start_tail" && args.channel === "System") {
+            return new Promise<never>((_resolve, reject) => {
+              starts.push({ requestId: args.requestId, fail: () => reject(new Error("restart failed")) });
+            });
+          }
+          return base ? base(name, rawArgs) : Promise.resolve(undefined);
+        });
+
+        const clearing = useEvtxStore.getState().clearChannel("System", true);
+        await nextTick();
+        const restart = starts[0];
+        if (!restart) throw new Error("System replacement Start was not issued");
+        expect(useEvtxStore.getState().tailChannels).toEqual(new Set(["Application"]));
+        return { clearing, restart };
+      }
+
+      it.each(["progress", "terminal", "new comparison"] as const)(
+        "handles synchronous %s during an early replacement row",
+        async (update) => {
+          const { clearing, restart } = await pendingSystemReplacement();
+          const run = comparePreviousPeriod(ANCHOR);
+          await untilQueries(1);
+          const [first] = comparisonQueries();
+          const { requestId } = first.args;
+          if (update === "terminal") {
+            first.resolve(reply(0));
+            await nextTick();
+            expect(getComparisonState()).toMatchObject({ phase: "running", requestId });
+          }
+          const early = record("System", { timestampEpoch: ANCHOR - HOUR });
+          let newer: Promise<void> | undefined;
+          const unsubscribe = useEvtxStore.subscribe((state) => {
+            if (!state.records.includes(early)) return;
+            unsubscribe();
+            if (update === "progress") {
+              progress("System", 7, requestId);
+              expect(getComparisonState()).toMatchObject({ phase: "running", requestId, scanned: 7 });
+            } else if (update === "terminal") {
+              complete("System", 0, 0, requestId);
+              expect(settled()).toMatchObject({ status: "complete", result: { notes: [] } });
+            } else {
+              newer = comparePreviousPeriod(ANCHOR);
+            }
+          });
+          try {
+            tailBatch("System", [early], 0, restart.requestId);
+          } finally {
+            unsubscribe();
+            restart.fail();
+          }
+          await expect(clearing).resolves.toMatchObject({ status: "denied" });
+          const afterAppend = getComparisonState();
+          if (update !== "terminal") {
+            complete("System", 0, 0, requestId);
+            first.resolve(reply(0));
+          }
+          await run;
+          if (update === "terminal") expect(cancelCalls()).not.toContain(requestId);
+          else expect(cancelCalls()).toContain(requestId);
+          if (update !== "new comparison") {
+            expect(afterAppend).toEqual({ phase: "idle" });
+            expect(getComparisonState()).toEqual({ phase: "idle" });
+          } else {
+            if (!newer) throw new Error("The subscriber did not start a comparison");
+            await untilQueries(2);
+            const second = comparisonQueries()[1];
+            expect(second.args.requestId).not.toBe(requestId);
+            expect(afterAppend).toMatchObject({ phase: "running", requestId: second.args.requestId });
+            complete("System", 0, 0, second.args.requestId);
+            second.resolve(reply(0));
+            await newer;
+            expect(settled()).toMatchObject({ status: "complete", result: { notes: [tailNote()] } });
+          }
+        }
+      );
+
+      it("invalidates a comparison when a failed replacement delivered an early tail row", async () => {
+        const { clearing, restart } = await pendingSystemReplacement();
+        const run = comparePreviousPeriod(ANCHOR);
+        await untilQueries(1);
+        const [query] = comparisonQueries();
+        expect(query.args.channels).toEqual(["System"]);
+        complete("System", 0, 0, query.args.requestId);
+        query.resolve(reply(0));
+        await run;
+        expect(settled()).toMatchObject({ status: "complete", result: { notes: [] } });
+
+        const early = record("System", { timestampEpoch: ANCHOR - HOUR });
+        tailBatch("System", [early], 0, restart.requestId);
+        restart.fail();
+        await expect(clearing).resolves.toMatchObject({ status: "denied" });
+        expect(useEvtxStore.getState().records).toContain(early);
+        expect(getComparisonState()).toEqual({ phase: "idle" });
+      });
+
       it("also cancels it when a denied Clear restarts the tail", async () => {
         installTailBridge();
         await useEvtxStore.getState().startLiveTail();

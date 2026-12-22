@@ -3524,6 +3524,8 @@ listen<unknown>("evtx-tail-batch", (event) => {
   receipts.received.add(payload.sequence);
   receipts.nextSequence = Math.max(previousNextSequence, payload.sequence + 1);
 
+  const comparedChannels = pendingReplacement ? comparedChannelsOfComparison() : null;
+  const previousRecords = comparedChannels?.includes(payload.channel) ? useEvtxStore.getState().records : null;
   useEvtxStore.setState((state) => {
     const merged = mergeRecordsPreservingSelection(
       state.records,
@@ -3546,6 +3548,16 @@ listen<unknown>("evtx-tail-batch", (event) => {
       ),
     };
   });
+  // A replacement can deliver rows and then fail without ever entering tailChannels.
+  // Each live run keeps its own channels array through synchronous progress and settlement.
+  if (
+    previousRecords !== null &&
+    comparedChannelsOfComparison() === comparedChannels &&
+    useEvtxStore.getState().records.length > previousRecords.length &&
+    !previousRecords.some((record) => record.channel === payload.channel && isTailAppended(record))
+  ) {
+    cancelComparison();
+  }
 });
 
 /** Takes everything received for `channel`, and reports whether it is contiguous. */
