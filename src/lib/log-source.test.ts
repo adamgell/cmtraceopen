@@ -8,6 +8,7 @@ import type {
   LogEntry,
   LogSource,
   ParseResult,
+  PathDiagnostic,
 } from "../types/log";
 import type { EvidenceBundleMetadata } from "../types/evidence";
 import type { RegistryParseResult } from "../types/registry";
@@ -129,7 +130,9 @@ describe("Device Inventory known-source routing", () => {
   });
 
   it("carries the child errors of a known folder on its result", async () => {
-    const childErrors = [{ path: deviceInventoryFolder.defaultPath, reason: "entry is not readable" }];
+    const childErrors: PathDiagnostic[] = [
+      { path: deviceInventoryFolder.defaultPath, kind: "other", reason: "entry is not readable" },
+    ];
     commands.listLogSourceFolder.mockResolvedValue({
       sourceKind: "known",
       source: deviceInventoryFolder,
@@ -1651,9 +1654,9 @@ describe("source loading progress ownership", () => {
 
   it("carries the folder listing's child errors on the result of a folder load", async () => {
     // The store keeps nothing of them, and a caller that reports coverage needs them.
-    const childErrors = [
-      { path: folderSource.path, reason: "folder listing reached the 4096-entry limit" },
-      { path: "C:/Windows/CCM/Logs/locked", reason: "entry is not readable" },
+    const childErrors: PathDiagnostic[] = [
+      { path: folderSource.path, kind: "limitReached", reason: "folder listing reached the 4096-entry limit" },
+      { path: "C:/Windows/CCM/Logs/locked", kind: "other", reason: "entry is not readable" },
     ];
     commands.listLogSourceFolder.mockResolvedValue({
       sourceKind: "folder",

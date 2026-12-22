@@ -15,6 +15,7 @@ use super::known_sources::KnownSourcePathKind;
 use crate::intune::apps::windows::ime::models::EvidenceBundleMetadata;
 use crate::models::log_entry::{
     AggregateParsedFileResult, LogEntry, ParseResult, ParserKind, PathDiagnostic,
+    PathDiagnosticKind,
 };
 use crate::parser;
 use crate::state::app_state::{AppState, OpenFile};
@@ -496,6 +497,7 @@ fn open_log_folder_aggregate_impl(
                 );
                 parse_child_errors.push(PathDiagnostic {
                     path: entry.path.clone(),
+                    kind: PathDiagnosticKind::Other,
                     reason: error.to_string(),
                 });
                 parse_errors = parse_errors.saturating_add(1);
@@ -721,6 +723,7 @@ pub fn list_log_folder(path: String) -> Result<FolderListingResult, crate::error
                 &mut child_errors,
                 &mut diagnostic_limit_reached,
                 &requested_path,
+                folder_io_kind(&error),
                 &format!("child directory entry could not be read: {error}"),
             ),
         }
@@ -747,6 +750,7 @@ pub fn list_log_folder(path: String) -> Result<FolderListingResult, crate::error
                     &mut child_errors,
                     &mut diagnostic_limit_reached,
                     &entry_path,
+                    folder_io_kind(&error),
                     &error.to_string(),
                 );
                 continue;
@@ -757,6 +761,7 @@ pub fn list_log_folder(path: String) -> Result<FolderListingResult, crate::error
                 &mut child_errors,
                 &mut diagnostic_limit_reached,
                 &entry_path,
+                PathDiagnosticKind::Unsupported,
                 reason,
             );
             continue;
@@ -796,6 +801,7 @@ pub fn list_log_folder(path: String) -> Result<FolderListingResult, crate::error
         }
         child_errors.push(PathDiagnostic {
             path: normalize_path_string(&requested_path),
+            kind: PathDiagnosticKind::LimitReached,
             reason: causes.join("; "),
         });
     }
@@ -840,17 +846,30 @@ pub(crate) fn metadata_modified_unix_ms(metadata: &fs::Metadata) -> Option<u64> 
     u64::try_from(duration.as_millis()).ok()
 }
 
+pub(crate) fn folder_io_kind(error: &std::io::Error) -> PathDiagnosticKind {
+    if crate::error::is_os_access_denied(error) {
+        return PathDiagnosticKind::AccessDenied;
+    }
+    match error.kind() {
+        std::io::ErrorKind::NotFound => PathDiagnosticKind::Missing,
+        std::io::ErrorKind::Unsupported => PathDiagnosticKind::Unsupported,
+        _ => PathDiagnosticKind::Other,
+    }
+}
+
 // ── Private helpers ─────────────────────────────────────────────────────
 
 fn push_folder_error(
     errors: &mut Vec<PathDiagnostic>,
     diagnostic_limit_reached: &mut bool,
     path: &Path,
+    kind: PathDiagnosticKind,
     reason: &str,
 ) {
     if errors.len() < MAX_FOLDER_LISTING_ERRORS {
         errors.push(PathDiagnostic {
             path: normalize_path_string(path),
+            kind,
             reason: reason.to_string(),
         });
     } else {
@@ -892,6 +911,7 @@ fn merge_folder_diagnostics(
     }
     merged.push(PathDiagnostic {
         path: normalize_path_string(root),
+        kind: PathDiagnosticKind::LimitReached,
         reason: format!(
             "combined folder diagnostics exceeded the \
              {MAX_FOLDER_LISTING_ERRORS}-diagnostic limit; later diagnostics were omitted"
@@ -901,7 +921,7 @@ fn merge_folder_diagnostics(
 }
 
 fn folder_diagnostic_reports_coverage_limit(diagnostic: &PathDiagnostic) -> bool {
-    diagnostic.reason.contains("limit") || diagnostic.reason.contains("truncated")
+    diagnostic.kind == PathDiagnosticKind::LimitReached
 }
 
 fn compare_folder_entries(left: &FolderEntry, right: &FolderEntry) -> Ordering {
@@ -1235,9 +1255,12 @@ fn index_aggregate_entries(
 
 #[cfg(test)]
 mod tests {
+    mod folder_diagnostics;
+
     use super::{
         index_aggregate_entries, list_log_folder, merge_folder_diagnostics,
-        open_log_folder_aggregate_impl, PathDiagnostic, MAX_FOLDER_LISTING_ERRORS,
+        open_log_folder_aggregate_impl, PathDiagnostic, PathDiagnosticKind,
+        MAX_FOLDER_LISTING_ERRORS,
     };
     use crate::state::app_state::AppState;
     use crate::watcher::tail::OrdinaryTailSeed;
@@ -1409,20 +1432,24 @@ mod tests {
         let mut listing = (0..MAX_FOLDER_LISTING_ERRORS - 1)
             .map(|index| PathDiagnostic {
                 path: format!("listing-{index}.log"),
+                kind: PathDiagnosticKind::Other,
                 reason: "listing failure".into(),
             })
             .collect::<Vec<_>>();
         listing.push(PathDiagnostic {
             path: "aggregate-root".into(),
+            kind: PathDiagnosticKind::LimitReached,
             reason: "folder listing reached the 4096-entry limit".into(),
         });
         let parse = vec![
             PathDiagnostic {
                 path: "parse-failure.log".into(),
+                kind: PathDiagnosticKind::Other,
                 reason: "parse failure".into(),
             },
             PathDiagnostic {
                 path: "aggregate-root".into(),
+                kind: PathDiagnosticKind::LimitReached,
                 reason: "recursive listing truncated after inspecting 16384 entries".into(),
             },
         ];
@@ -1578,6 +1605,10 @@ mod tests {
             list_log_folder(bundle_dir.to_string_lossy().to_string()).expect("list bundle");
         assert!(result.entries.len() <= 4096);
         assert!(result
+            .child_errors
+            .iter()
+            .any(|error| error.kind == PathDiagnosticKind::LimitReached));
+        assert!(result
             .entries
             .iter()
             .any(|entry| entry.path == evtx.to_string_lossy()));
@@ -1636,7 +1667,9 @@ mod tests {
         let linked_reasons: Vec<&str> = result
             .child_errors
             .iter()
-            .filter(|error| error.path == linked_path)
+            .filter(|error| {
+                error.path == linked_path && error.kind == PathDiagnosticKind::Unsupported
+            })
             .map(|error| error.reason.as_str())
             .collect();
         assert_eq!(

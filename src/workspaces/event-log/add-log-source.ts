@@ -162,8 +162,7 @@ const shortReason = (reason: string) =>
  * limits, the subfolders a non-bundle folder load never enters, and, for an evidence bundle, the
  * kinds of file its collector skips without counting them anywhere the UI can read.
  *
- * A `childErrors` record carries only a path and a reason, and no kind. A record whose path is a
- * child names an item that could not be listed, but that item may be a file or a directory (a bundle
+ * A diagnostic identifies the failure, but its path may name a file or a directory (a bundle
  * records a subdirectory it could not enter under the subdirectory's own path, and the files inside
  * it are then unknown), so the items are named and never counted as entries or files. A record whose
  * path is the listed folder itself describes the listing: its limits (entries, work, diagnostics, a

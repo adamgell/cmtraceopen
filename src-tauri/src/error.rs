@@ -49,7 +49,7 @@ impl SourceOperation {
 /// pass `FILE_FLAG_BACKUP_SEMANTICS`) and reject a kind mismatch before asking
 /// this function anything. Skipping that step turns every folder into an
 /// elevation prompt that cannot succeed.
-fn is_os_access_denied(error: &std::io::Error) -> bool {
+pub(crate) fn is_os_access_denied(error: &std::io::Error) -> bool {
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         return true;
     }

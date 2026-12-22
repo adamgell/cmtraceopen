@@ -1,6 +1,6 @@
 import { isFirewallTimelineError } from "./timeline-errors";
 import { isFirewallCoverage, isFirewallDecoding, isFirewallRecord } from "./firewall";
-import type { FirewallControlToken } from "../types/log";
+import { PATH_DIAGNOSTIC_KINDS, type FirewallControlToken } from "../types/log";
 import { invoke } from "@tauri-apps/api/core";
 import { boundUtf8WithDigest } from "./bounded-utf8";
 import { remoteHostKey } from "./event-log-machine";
@@ -688,6 +688,7 @@ function isPathDiagnosticResponse(value: unknown): boolean {
   return (
     isCommandRecord(value) &&
     typeof value.path === "string" &&
+    PATH_DIAGNOSTIC_KINDS.some((kind) => kind === value.kind) &&
     typeof value.reason === "string"
   );
 }

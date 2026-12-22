@@ -108,21 +108,16 @@ fn is_wildcard_source(source: &str) -> bool {
 }
 
 pub fn build_source_manifest(paths: &[String]) -> Result<EventLogSourceManifest, String> {
-    let mut selections = Vec::with_capacity(paths.len().min(MAX_SOURCE_INPUTS));
-    for path in paths.iter().take(MAX_SOURCE_INPUTS) {
-        selections.push(EventLogSourceSelection {
+    // The selections builder reports overflow before inspecting the extra path.
+    let selections: Vec<_> = paths
+        .iter()
+        .take(MAX_SOURCE_INPUTS + 1)
+        .map(|path| EventLogSourceSelection {
             path: path.clone(),
             kind: EventLogSourceKind::File,
-        });
-    }
-    let mut manifest = build_source_manifest_for_selections(&selections)?;
-    if paths.len() > MAX_SOURCE_INPUTS {
-        manifest.coverage.push(SourceCoverage::LimitReached {
-            path: "<source inputs>".to_string(),
-            reason: format!("source input count exceeds {MAX_SOURCE_INPUTS}"),
-        });
-    }
-    Ok(manifest)
+        })
+        .collect();
+    build_source_manifest_for_selections(&selections)
 }
 
 pub fn build_source_manifest_for_selections(
@@ -134,7 +129,8 @@ pub fn build_source_manifest_for_selections(
     };
     let mut inspected_work = 0usize;
     let mut source_indices = HashMap::<String, usize>::new();
-    'selections: for (index, selection) in sources.iter().enumerate() {
+    let mut skipped_selections = false;
+    for (index, selection) in sources.iter().enumerate() {
         if index >= MAX_SOURCE_INPUTS {
             manifest.coverage.push(SourceCoverage::LimitReached {
                 path: "<source inputs>".to_string(),
@@ -189,12 +185,8 @@ pub fn build_source_manifest_for_selections(
             )?;
         }
         if manifest.coverage.len() >= MAX_SOURCE_MANIFEST_ENTRIES {
-            record_manifest_limit(
-                &mut manifest,
-                Path::new("<source coverage>"),
-                "source coverage limit reached while expanding selections",
-            );
-            break 'selections;
+            skipped_selections = index + 1 < sources.len();
+            break;
         }
     }
 
@@ -213,23 +205,71 @@ pub fn build_source_manifest_for_selections(
             .then_with(|| coverage_path(left).cmp(coverage_path(right)))
             .then_with(|| coverage_reason(left).cmp(coverage_reason(right)))
     });
-    if manifest.coverage.len() > MAX_SOURCE_MANIFEST_ENTRIES {
-        manifest.coverage.truncate(MAX_SOURCE_MANIFEST_ENTRIES - 1);
-        record_manifest_limit(
-            &mut manifest,
-            Path::new("<source coverage>"),
-            "source coverage limit reached",
+    // A later selection may have been skipped before deduplication freed space.
+    if skipped_selections || manifest.coverage.len() > MAX_SOURCE_MANIFEST_ENTRIES {
+        push_coverage_summary(
+            &mut manifest.coverage,
+            "<source coverage>",
+            if skipped_selections {
+                "source coverage limit reached while expanding selections; later selections were skipped"
+            } else {
+                "source coverage limit reached"
+            },
         );
     }
     Ok(manifest)
+}
+
+fn push_coverage_summary(coverage: &mut Vec<SourceCoverage>, summary_path: &str, reason: &str) {
+    // Keep the selection warning through revalidation and favor limits over ordinary diagnostics.
+    let mut selection = 0usize;
+    let mut limits = 0usize;
+    for item in coverage.iter() {
+        if let SourceCoverage::LimitReached { path, .. } = item {
+            if path == summary_path {
+                continue;
+            }
+            if path == "<source coverage>" {
+                selection = 1;
+            } else {
+                limits += 1;
+            }
+        }
+    }
+    let available = MAX_SOURCE_MANIFEST_ENTRIES - 1 - selection;
+    limits = limits.min(available);
+    let mut ordinary = available - limits;
+    coverage.retain(|item| {
+        let slots = match item {
+            SourceCoverage::LimitReached { path, .. } if path == summary_path => return false,
+            SourceCoverage::LimitReached { path, .. } if path == "<source coverage>" => {
+                &mut selection
+            }
+            SourceCoverage::LimitReached { .. } => &mut limits,
+            _ => &mut ordinary,
+        };
+        if *slots == 0 {
+            return false;
+        }
+        *slots -= 1;
+        true
+    });
+    coverage.push(SourceCoverage::LimitReached {
+        path: summary_path.into(),
+        reason: reason.into(),
+    });
 }
 
 fn deduplicate_coverage(coverage: &mut Vec<SourceCoverage>) {
     let mut seen = std::collections::HashSet::new();
     coverage.retain(|item| {
         let key = (
-            coverage_kind(item),
+            std::mem::discriminant(item),
             coverage_identity_path(coverage_path(item)),
+            match item {
+                SourceCoverage::LimitReached { reason, .. } => Some(reason.clone()),
+                _ => None,
+            },
         );
         seen.insert(key)
     });
@@ -244,20 +284,6 @@ fn coverage_identity_path(path: &str) -> String {
     #[cfg(not(target_os = "windows"))]
     {
         normalized
-    }
-}
-
-fn coverage_kind(coverage: &SourceCoverage) -> u8 {
-    match coverage {
-        SourceCoverage::Unsupported { .. } => 0,
-        SourceCoverage::AccessDenied { .. } => 1,
-        SourceCoverage::Missing { .. } => 2,
-        SourceCoverage::Empty { .. } => 3,
-        SourceCoverage::InvalidPattern { .. } => 3,
-        SourceCoverage::LimitReached { .. } => 4,
-        SourceCoverage::UnmatchedWildcard { .. } => 5,
-        SourceCoverage::WildcardUnsupported { .. } => 6,
-        SourceCoverage::WildcardAccessDenied { .. } => 7,
     }
 }
 
@@ -632,14 +658,30 @@ fn push_wildcard_io_coverage(
     path: &Path,
     error: std::io::Error,
 ) {
-    let path = path.to_string_lossy().to_string();
-    let reason = error.to_string();
-    coverage.push(match error.kind() {
-        std::io::ErrorKind::PermissionDenied => SourceCoverage::AccessDenied { path, reason },
-        std::io::ErrorKind::NotFound => SourceCoverage::Missing { path, reason },
-        _ => SourceCoverage::Unsupported { path, reason },
-    });
+    coverage.push(path_io_coverage(path.to_string_lossy().into_owned(), error));
 }
+
+fn path_io_coverage(path: String, error: std::io::Error) -> SourceCoverage {
+    folder_child_coverage(crate::models::log_entry::PathDiagnostic {
+        kind: crate::commands::file_ops::folder_io_kind(&error),
+        path,
+        reason: error.to_string(),
+    })
+}
+
+fn folder_child_coverage(diagnostic: crate::models::log_entry::PathDiagnostic) -> SourceCoverage {
+    use crate::models::log_entry::{PathDiagnostic, PathDiagnosticKind};
+    let PathDiagnostic { kind, path, reason } = diagnostic;
+    match kind {
+        PathDiagnosticKind::AccessDenied => SourceCoverage::AccessDenied { path, reason },
+        PathDiagnosticKind::Missing => SourceCoverage::Missing { path, reason },
+        PathDiagnosticKind::LimitReached => SourceCoverage::LimitReached { path, reason },
+        PathDiagnosticKind::Unsupported | PathDiagnosticKind::Other => {
+            SourceCoverage::Unsupported { path, reason }
+        }
+    }
+}
+
 fn expand_path(
     path: &Path,
     requested_kind: EventLogSourceKind,
@@ -680,7 +722,7 @@ fn expand_path(
                 return Ok(());
             }
             Ok(None) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(error) if crate::error::is_os_access_denied(&error) => {
                 manifest.coverage.push(SourceCoverage::AccessDenied {
                     path: path_string.clone(),
                     reason: "source ancestor metadata access was denied".to_string(),
@@ -708,7 +750,7 @@ fn expand_path(
             });
             return Ok(());
         }
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(error) if crate::error::is_os_access_denied(&error) => {
             if let Some(gap) = gated_source(&path_string, initial_kind, None) {
                 manifest.coverage.push(gap);
                 return Ok(());
@@ -784,21 +826,7 @@ fn expand_path(
                 return Ok(());
             }
             Err(crate::error::AppError::Io(error)) => {
-                let coverage = match error.kind() {
-                    std::io::ErrorKind::NotFound => SourceCoverage::Missing {
-                        path: path_string,
-                        reason: error.to_string(),
-                    },
-                    std::io::ErrorKind::PermissionDenied => SourceCoverage::AccessDenied {
-                        path: path_string,
-                        reason: error.to_string(),
-                    },
-                    _ => SourceCoverage::Unsupported {
-                        path: path_string,
-                        reason: error.to_string(),
-                    },
-                };
-                manifest.coverage.push(coverage);
+                manifest.coverage.push(path_io_coverage(path_string, error));
                 return Ok(());
             }
             Err(error) => {
@@ -815,37 +843,9 @@ fn expand_path(
                 reason: "folder contains no EVTX files".to_string(),
             });
         }
-        for child_error in &listing.child_errors {
-            let coverage = if child_error.reason.contains("limit")
-                || child_error.reason.contains("truncated")
-            {
-                SourceCoverage::LimitReached {
-                    path: child_error.path.clone(),
-                    reason: child_error.reason.clone(),
-                }
-            } else if child_error.reason.contains("unsupported")
-                || child_error.reason.contains("symbolic link")
-                || child_error.reason.contains("reparse point")
-            {
-                SourceCoverage::Unsupported {
-                    path: child_error.path.clone(),
-                    reason: child_error.reason.clone(),
-                }
-            } else if child_error.reason.contains("denied")
-                || child_error.reason.contains("Permission denied")
-            {
-                SourceCoverage::AccessDenied {
-                    path: child_error.path.clone(),
-                    reason: child_error.reason.clone(),
-                }
-            } else {
-                SourceCoverage::Missing {
-                    path: child_error.path.clone(),
-                    reason: child_error.reason.clone(),
-                }
-            };
-            manifest.coverage.push(coverage);
-        }
+        manifest
+            .coverage
+            .extend(listing.child_errors.into_iter().map(folder_child_coverage));
 
         for entry in listing.entries {
             if manifest.entries.len() >= MAX_SOURCE_MANIFEST_ENTRIES {
@@ -915,11 +915,10 @@ fn expand_path(
 }
 
 fn record_manifest_limit(manifest: &mut EventLogSourceManifest, path: &Path, reason: &str) {
-    if manifest
-        .coverage
-        .iter()
-        .any(|coverage| matches!(coverage, SourceCoverage::LimitReached { .. }))
-    {
+    // Report the first skipped path per budget. A child file can have its own independent limit.
+    if manifest.coverage.iter().any(|coverage| {
+        matches!(coverage, SourceCoverage::LimitReached { reason: recorded, .. } if recorded == reason)
+    }) {
         return;
     }
     manifest.coverage.push(SourceCoverage::LimitReached {
@@ -1311,18 +1310,17 @@ fn validate_source_manifest(input: &EventLogSourceManifest) -> EventLogSourceMan
                     continue;
                 }
                 Ok(None) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(error) if crate::error::is_os_access_denied(&error) => {
                     validated.coverage.push(SourceCoverage::AccessDenied {
                         path: source.path.clone(),
                         reason: "source ancestor metadata access was denied".to_string(),
                     });
                     continue;
                 }
-                Err(_) => {
-                    validated.coverage.push(SourceCoverage::Missing {
-                        path: source.path.clone(),
-                        reason: "source ancestor metadata could not be read".to_string(),
-                    });
+                Err(error) => {
+                    validated
+                        .coverage
+                        .push(path_io_coverage(source.path.clone(), error));
                     continue;
                 }
             }
@@ -1353,11 +1351,11 @@ fn validate_source_manifest(input: &EventLogSourceManifest) -> EventLogSourceMan
         });
     }
     if validated.coverage.len() > MAX_SOURCE_MANIFEST_ENTRIES {
-        validated.coverage.truncate(MAX_SOURCE_MANIFEST_ENTRIES - 1);
-        validated.coverage.push(SourceCoverage::LimitReached {
-            path: "<manifest coverage>".to_string(),
-            reason: "source manifest diagnostics exceed the file manifest limit".to_string(),
-        });
+        push_coverage_summary(
+            &mut validated.coverage,
+            "<manifest coverage>",
+            "source manifest diagnostics exceed the file manifest limit",
+        );
     }
     validated
 }
@@ -2601,6 +2599,8 @@ pub(crate) fn describe_event(
 
 #[cfg(test)]
 mod tests {
+    mod folder_manifest;
+
     use std::io::{Cursor, Error, Read, Seek, SeekFrom, Write};
     use std::sync::Arc;
 

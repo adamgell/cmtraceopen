@@ -106,9 +106,18 @@ export interface FolderEntry {
   modifiedUnixMs: number | null;
 }
 
+export const PATH_DIAGNOSTIC_KINDS = [
+  "accessDenied",
+  "missing",
+  "unsupported",
+  "limitReached",
+  "other",
+] as const;
+
 /** A path-specific diagnostic from folder or bundle traversal. */
 export interface PathDiagnostic {
   path: string;
+  kind: (typeof PATH_DIAGNOSTIC_KINDS)[number];
   reason: string;
 }
 

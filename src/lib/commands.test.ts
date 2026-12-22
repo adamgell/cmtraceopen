@@ -238,6 +238,7 @@ describe("parse and folder IPC response validation", () => {
       childErrors: [
         {
           path: "C:\\Logs\\protected.evtx",
+          kind: "accessDenied",
           reason: "access denied",
         },
       ],
@@ -298,19 +299,35 @@ describe("parse and folder IPC response validation", () => {
     await expect(listLogFolder("C:\\Logs")).resolves.toEqual(folderListing);
   });
 
+  it("preserves folder childErrors kinds and literal reasons", async () => {
+    const reason = "  Access is denied. (os error 5)  ";
+    const childErrors = ["accessDenied", "missing", "unsupported", "limitReached", "other"].map(
+      (kind) => ({ path: `C:\\Logs\\${kind}`, kind, reason }),
+    );
+    vi.mocked(invoke).mockResolvedValueOnce({
+      sourceKind: "folder",
+      source: { kind: "folder", path: "C:\\Logs" },
+      entries: [],
+      childErrors: childErrors.map((error) => ({ ...error })),
+    });
+
+    expect((await listLogFolder("C:\\Logs")).childErrors).toEqual(childErrors);
+  });
+
+  const diagnostic = { path: "C:\\Logs\\protected.evtx", reason: "access denied" };
   it.each([
-    [
-      "when it is not an array",
-      { path: "C:\\Logs\\protected.evtx", reason: "access denied" },
-    ],
+    ["when it is not an array", { ...diagnostic, kind: "accessDenied" }],
     ["when it has a non-record member", ["access denied"]],
+    ["when a member lacks a kind", [diagnostic]],
+    ["when a member has an unknown kind", [{ ...diagnostic, kind: "unknown" }]],
+    ["when a member has a non-string kind", [{ ...diagnostic, kind: 7 }]],
     [
       "when a member has a non-string path",
-      [{ path: 7, reason: "access denied" }],
+      [{ ...diagnostic, kind: "accessDenied", path: 7 }],
     ],
     [
       "when a member has a non-string reason",
-      [{ path: "C:\\Logs\\protected.evtx", reason: { message: "denied" } }],
+      [{ ...diagnostic, kind: "accessDenied", reason: { message: "denied" } }],
     ],
   ])("rejects folder childErrors %s", async (_label, childErrors) => {
     vi.mocked(invoke).mockResolvedValueOnce({

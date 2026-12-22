@@ -5,7 +5,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { deferred } from "../../test-utils/deferred";
-import type { LogEntry, ParseResult } from "../../types/log";
+import type { LogEntry, ParseResult, PathDiagnostic } from "../../types/log";
 
 const commands = vi.hoisted(() => ({
   getKnownLogSources: vi.fn(),
@@ -532,7 +532,7 @@ describe("a folder", () => {
     paths: string[],
     extra: {
       dirs?: string[];
-      childErrors?: { path: string; reason: string }[];
+      childErrors?: PathDiagnostic[];
       bundle?: boolean;
     } = {},
   ) {
@@ -762,8 +762,8 @@ describe("a folder", () => {
       commands.listLogSourceFolder.mockResolvedValue(
         listing(files, {
           childErrors: [
-            { path: `${folder}\\locked.log`, reason: "entry is not readable" },
-            { path: `${folder}\\sub`, reason: "symbolic link or reparse point is not followed" },
+            { path: `${folder}\\locked.log`, kind: "other", reason: "entry is not readable" },
+            { path: `${folder}\\sub`, kind: "unsupported", reason: "symbolic link or reparse point is not followed" },
           ],
         }),
       );
@@ -777,13 +777,12 @@ describe("a folder", () => {
     });
 
     it("names a bundle subdirectory it could not enter, and claims no count of entries or files", async () => {
-      // collect_files_recursive records a subdirectory it cannot read under the subdirectory's own
-      // path, and the record has no kind: it cannot be told from a file, and what the directory held
-      // is unknown.
+      // The access failure does not tell us whether the item is a file or directory,
+      // or how many files went unread.
       commands.listLogSourceFolder.mockResolvedValue(
         listing(files, {
           bundle: true,
-          childErrors: [{ path: `${folder}\\Intune\\Logs`, reason: "Access is denied." }],
+          childErrors: [{ path: `${folder}\\Intune\\Logs`, kind: "accessDenied", reason: "Access is denied." }],
         }),
       );
       dialog.open.mockResolvedValue(folder);
@@ -803,8 +802,9 @@ describe("a folder", () => {
     it("counts the records beyond the first three only as 'more', not as entries or files", async () => {
       commands.listLogSourceFolder.mockResolvedValue(
         listing(files, {
-          childErrors: ["a", "b", "c", "d", "e"].map((name) => ({
+          childErrors: ["a", "b", "c", "d", "e"].map<PathDiagnostic>((name) => ({
             path: `${folder}\\${name}`,
+            kind: "other",
             reason: "entry is not readable",
           })),
         }),
@@ -823,7 +823,7 @@ describe("a folder", () => {
     it("reports a limit on the listing itself without a count, because it stands for entries never listed", async () => {
       commands.listLogSourceFolder.mockResolvedValue(
         listing(files, {
-          childErrors: [{ path: folder, reason: "folder listing reached the 4096-entry limit" }],
+          childErrors: [{ path: folder, kind: "limitReached", reason: "folder listing reached the 4096-entry limit" }],
         }),
       );
       dialog.open.mockResolvedValue(folder);
@@ -843,9 +843,9 @@ describe("a folder", () => {
       commands.listLogSourceFolder.mockResolvedValue(
         listing(files, {
           childErrors: [
-            { path: `${folder}\\locked.log`, reason: "entry is not readable" },
-            { path: folder, reason: "folder listing reached the 4096-entry limit" },
-            { path: folder, reason: "folder listing reached the 16384-entry work limit" },
+            { path: `${folder}\\locked.log`, kind: "other", reason: "entry is not readable" },
+            { path: folder, kind: "limitReached", reason: "folder listing reached the 4096-entry limit" },
+            { path: folder, kind: "limitReached", reason: "folder listing reached the 16384-entry work limit" },
           ],
         }),
       );
@@ -864,7 +864,7 @@ describe("a folder", () => {
       commands.listLogSourceFolder.mockResolvedValue(
         listing(files, {
           // The backend echoes the path it was given; case and separators are the platform's business.
-          childErrors: [{ path: "C:/LOGS/bundle/", reason: "combined diagnostics exceeded the limit" }],
+          childErrors: [{ path: "C:/LOGS/bundle/", kind: "limitReached", reason: "combined diagnostics exceeded the limit" }],
         }),
       );
       dialog.open.mockResolvedValue(folder);
@@ -882,8 +882,8 @@ describe("a folder", () => {
       commands.listLogSourceFolder.mockResolvedValue(
         listing(files, {
           childErrors: [
-            { path: `${folder}\\huge.log`, reason: "file exceeds the 1048576 byte bundle limit" },
-            { path: folder, reason: "a diagnostic worded some other way" },
+            { path: `${folder}\\huge.log`, kind: "limitReached", reason: "file exceeds the 1048576 byte bundle limit" },
+            { path: folder, kind: "limitReached", reason: "a diagnostic worded some other way" },
           ],
         }),
       );
@@ -899,7 +899,7 @@ describe("a folder", () => {
 
     it("keeps a long reason short", async () => {
       commands.listLogSourceFolder.mockResolvedValue(
-        listing(files, { childErrors: [{ path: `${folder}\\x`, reason: "r".repeat(400) }] }),
+        listing(files, { childErrors: [{ path: `${folder}\\x`, kind: "other", reason: "r".repeat(400) }] }),
       );
       dialog.open.mockResolvedValue(folder);
 
@@ -912,7 +912,7 @@ describe("a folder", () => {
 
     it("keeps a long listing-level reason short too", async () => {
       commands.listLogSourceFolder.mockResolvedValue(
-        listing(files, { childErrors: [{ path: folder, reason: "r".repeat(400) }] }),
+        listing(files, { childErrors: [{ path: folder, kind: "other", reason: "r".repeat(400) }] }),
       );
       dialog.open.mockResolvedValue(folder);
 

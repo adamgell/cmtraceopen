@@ -13,10 +13,13 @@ use crate::intune::apps::windows::ime::models::{
 };
 use crate::models::log_entry::{
     ParseQuality, ParserKind, ParserSelectionInfo, ParserSpecialization, PathDiagnostic,
+    PathDiagnosticKind,
 };
 use crate::parser;
 
-use super::file_ops::{metadata_modified_unix_ms, normalize_path_string, FolderEntry};
+use super::file_ops::{
+    folder_io_kind, metadata_modified_unix_ms, normalize_path_string, FolderEntry,
+};
 
 #[cfg(not(feature = "dsregcmd"))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -251,19 +254,37 @@ pub(crate) fn collect_files_recursive(root: &Path) -> RecursiveCollection {
     'walk: while let Some(dir) = stack.pop() {
         match unsafe_ancestor_reason(&dir) {
             Ok(Some(reason)) => {
-                push_collection_error(&mut child_errors, &mut truncated, &dir, reason);
+                push_collection_error(
+                    &mut child_errors,
+                    &mut truncated,
+                    &dir,
+                    PathDiagnosticKind::Unsupported,
+                    reason,
+                );
                 continue;
             }
             Ok(None) => {}
             Err(error) => {
-                push_collection_error(&mut child_errors, &mut truncated, &dir, &error.to_string());
+                push_collection_error(
+                    &mut child_errors,
+                    &mut truncated,
+                    &dir,
+                    folder_io_kind(&error),
+                    &error.to_string(),
+                );
                 continue;
             }
         }
         let identity = match fs::canonicalize(&dir) {
             Ok(path) => path,
             Err(error) => {
-                push_collection_error(&mut child_errors, &mut truncated, &dir, &error.to_string());
+                push_collection_error(
+                    &mut child_errors,
+                    &mut truncated,
+                    &dir,
+                    folder_io_kind(&error),
+                    &error.to_string(),
+                );
                 continue;
             }
         };
@@ -272,6 +293,7 @@ pub(crate) fn collect_files_recursive(root: &Path) -> RecursiveCollection {
                 &mut child_errors,
                 &mut truncated,
                 &dir,
+                PathDiagnosticKind::Other,
                 "directory already visited",
             );
             continue;
@@ -283,7 +305,13 @@ pub(crate) fn collect_files_recursive(root: &Path) -> RecursiveCollection {
                     "event=collect_files_recursive_skip reason=read_dir_error path=\"{}\" error=\"{error}\"",
                     dir.display()
                 );
-                push_collection_error(&mut child_errors, &mut truncated, &dir, &error.to_string());
+                push_collection_error(
+                    &mut child_errors,
+                    &mut truncated,
+                    &dir,
+                    folder_io_kind(&error),
+                    &error.to_string(),
+                );
                 continue;
             }
         };
@@ -300,6 +328,7 @@ pub(crate) fn collect_files_recursive(root: &Path) -> RecursiveCollection {
                     &mut child_errors,
                     &mut truncated,
                     &dir,
+                    folder_io_kind(&error),
                     &error.to_string(),
                 ),
             }
@@ -326,13 +355,20 @@ pub(crate) fn collect_files_recursive(root: &Path) -> RecursiveCollection {
                         &mut child_errors,
                         &mut truncated,
                         &entry_path,
+                        folder_io_kind(&error),
                         &error.to_string(),
                     );
                     continue;
                 }
             };
             if let Some(reason) = inspected_entry.unsafe_reason {
-                push_collection_error(&mut child_errors, &mut truncated, &entry_path, reason);
+                push_collection_error(
+                    &mut child_errors,
+                    &mut truncated,
+                    &entry_path,
+                    PathDiagnosticKind::Unsupported,
+                    reason,
+                );
                 continue;
             }
             let metadata = inspected_entry.metadata;
@@ -346,6 +382,7 @@ pub(crate) fn collect_files_recursive(root: &Path) -> RecursiveCollection {
                     &mut child_errors,
                     &mut truncated,
                     &entry_path,
+                    PathDiagnosticKind::Unsupported,
                     "binary bundle member is unsupported for event-log parsing",
                 );
                 continue;
@@ -358,6 +395,7 @@ pub(crate) fn collect_files_recursive(root: &Path) -> RecursiveCollection {
                     &mut child_errors,
                     &mut truncated,
                     &entry_path,
+                    PathDiagnosticKind::LimitReached,
                     &format!("file exceeds the {file_size_limit} byte bundle limit"),
                 );
                 continue;
@@ -367,6 +405,7 @@ pub(crate) fn collect_files_recursive(root: &Path) -> RecursiveCollection {
                     &mut child_errors,
                     &mut truncated,
                     &entry_path,
+                    PathDiagnosticKind::LimitReached,
                     &format!("recursive bundle byte limit of {MAX_BUNDLE_BYTES} reached"),
                 );
                 truncated = true;
@@ -391,6 +430,7 @@ pub(crate) fn collect_files_recursive(root: &Path) -> RecursiveCollection {
             &mut child_errors,
             &mut truncated,
             root,
+            PathDiagnosticKind::LimitReached,
             &format!("recursive listing truncated after inspecting {inspected} entries"),
         );
     }
@@ -416,11 +456,13 @@ fn push_collection_error(
     errors: &mut Vec<PathDiagnostic>,
     truncated: &mut bool,
     path: &Path,
+    kind: PathDiagnosticKind,
     reason: &str,
 ) {
     if errors.len() < MAX_BUNDLE_ERRORS {
         errors.push(PathDiagnostic {
             path: normalize_path_string(path),
+            kind,
             reason: reason.to_string(),
         });
     } else {
@@ -1207,6 +1249,29 @@ mod tests {
     #[cfg(feature = "collector")]
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn folder_recursive_collection_classifies_missing_binary_and_oversized_members() {
+        use super::PathDiagnosticKind;
+        let root = tempfile::tempdir().unwrap();
+        let missing = collect_files_recursive(&root.path().join("missing"));
+        assert_eq!(missing.child_errors.len(), 1);
+        assert_eq!(missing.child_errors[0].kind, PathDiagnosticKind::Missing);
+
+        fs::File::create(root.path().join("archive.zip")).unwrap();
+        fs::File::create(root.path().join("large.log"))
+            .unwrap()
+            .set_len(super::BUNDLE_BATCH_MAX_FILE_SIZE + 1)
+            .unwrap();
+        let result = collect_files_recursive(root.path());
+        assert!(result.entries.is_empty());
+        assert_eq!(result.child_errors.len(), 2);
+        assert_eq!(result.child_errors[0].kind, PathDiagnosticKind::Unsupported);
+        assert_eq!(
+            result.child_errors[1].kind,
+            PathDiagnosticKind::LimitReached
+        );
+    }
 
     #[test]
     fn recursive_collection_skips_diagnostic_archives_as_event_sources() {

@@ -334,10 +334,22 @@ pub struct ParseResult {
     pub byte_offset: u64,
 }
 
+/// Machine-readable cause independent of the localized diagnostic text.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PathDiagnosticKind {
+    AccessDenied,
+    Missing,
+    Unsupported,
+    LimitReached,
+    Other,
+}
+
 /// A path-specific diagnostic returned when listing or parsing a source could not inspect a child.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PathDiagnostic {
+    pub kind: PathDiagnosticKind,
     /// Normalized path string emitted by the parser with platform-native separators and lossy
     /// conversion for non-Unicode path components.
     pub path: String,
