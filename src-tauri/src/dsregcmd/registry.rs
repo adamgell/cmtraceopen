@@ -276,25 +276,29 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             if let Some(path) = reg_key_header(line) {
                 saw_key = true;
                 enrollment_key = enrollment_key_of(path).is_some_and(|(key, _, _)| key == path);
-                // A lost line break can make two key headers look like one path.
+                const HIVES: &[&str] = &[
+                    "HKEY_LOCAL_MACHINE",
+                    "HKEY_CURRENT_USER",
+                    "HKEY_USERS",
+                    "HKEY_CLASSES_ROOT",
+                    "HKEY_CURRENT_CONFIG",
+                ];
+                // Without a bracket, require a complete hive to avoid matching
+                // ordinary names such as TouchKey_Backup. After a bracket, even
+                // a truncated HKEY_ is suspect unless its label closes first.
                 static JOINED_HEADER: std::sync::LazyLock<regex::Regex> =
                     std::sync::LazyLock::new(|| {
-                        regex::Regex::new(r"(?i)\]\s*(?:\[\s*)?HKEY_")
-                            .expect("valid joined key boundary")
+                        regex::Regex::new(&format!(
+                            r"(?i)[^\\](?:{})\\|[\[\]]\s*HKEY_[^\\\]]*(?:\\|$)",
+                            HIVES.join("|")
+                        ))
+                        .expect("valid joined key boundary")
                     });
                 let mut components = path.split('\\');
                 let hive = components.next().unwrap_or_default();
                 return JOINED_HEADER.is_match(path)
                     || components.any(str::is_empty)
-                    || ![
-                        "HKEY_LOCAL_MACHINE",
-                        "HKEY_CURRENT_USER",
-                        "HKEY_USERS",
-                        "HKEY_CLASSES_ROOT",
-                        "HKEY_CURRENT_CONFIG",
-                    ]
-                    .iter()
-                    .any(|known| hive.eq_ignore_ascii_case(known));
+                    || !HIVES.iter().any(|known| hive.eq_ignore_ascii_case(known));
             }
             // A damaged header can lose the brackets and the spelling of its hive.
             // Only recognized rows can safely continue the previous key.

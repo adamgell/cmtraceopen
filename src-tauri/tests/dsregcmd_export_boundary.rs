@@ -444,11 +444,34 @@ fn joined_enrollment_header_cannot_reassign_child_state() {
 
 #[test]
 fn joined_enrollment_header_after_metadata_cannot_establish_absence() {
-    for opener in ["[", " \t[", ""] {
+    for metadata in [
+        r"Status[Backup]",
+        r"Status[HKEY_LOCAL_MACHINE]",
+        r"Status[Backup][HKEY_LOCAL_MACHINE]",
+        r"TouchKey_Backup\Settings",
+    ] {
+        let body = format!(r"[{ENROLLMENTS}\{metadata}]");
+        assert_eq!(enrollment_export(&body).unwrap().enrollment_count, 0);
+    }
+    for boundary in ["][", "] \t[", "]", "[", " \t[ ", " \t", ""] {
         assert_damaged_enrollment_header_is_unknown(
-            &format!(r"[{ENROLLMENTS}\Status]{opener}"),
+            &format!(r"[{ENROLLMENTS}\Status{boundary}"),
             r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
         );
+    }
+}
+
+#[test]
+fn joined_enrollment_header_with_truncated_hive_cannot_establish_absence() {
+    let entry = format!(r"{ENROLLMENTS}\{DEVICE_ID}");
+    for damaged in [
+        entry.replacen("MACHINE", "MACHIN", 1),
+        entry.replacen("LOCAL_MACHINE", "", 1),
+        "HKEY_".to_owned(),
+        "HKEY_LOCAL_MACHINE".to_owned(),
+    ] {
+        let body = format!(r"[{ENROLLMENTS}\Status][{damaged}]");
+        assert_eq!(enrollment_export(&body), None, "{body}");
     }
 }
 
