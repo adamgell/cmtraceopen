@@ -36,6 +36,7 @@ import {
 } from "../../stores/ui-store";
 import { useIntuneStore } from "../../workspaces/intune/intune-store";
 import { useDsregcmdStore } from "../../workspaces/dsregcmd/dsregcmd-store";
+import { getMdmState } from "../../workspaces/dsregcmd/dsregcmd-verdict";
 import { useDeploymentStore } from "../../workspaces/deployment/deployment-store";
 import { useSysmonStore } from "../../workspaces/sysmon/sysmon-store";
 import {
@@ -525,7 +526,7 @@ export function StatusBar() {
   let leftParts: string[] = [];
   let rightStatusText = "";
   let rightTone: StatusTone | undefined;
-  // Set by the Event Logs branch, whose counts render in the numeric font. When present they
+  // Event Logs and dsregcmd use segments for numeric runs. When present they
   // replace `leftParts` and `rightStatusText`.
   let leftSegments: readonly EvtxStatusSegment[] | null = null;
   let rightSegments: readonly EvtxStatusSegment[] | null = null;
@@ -844,48 +845,47 @@ export function StatusBar() {
       rightStatusText = securebootAnalysisState.message;
     }
   } else if (activeView === "dsregcmd") {
-    const diagnostics = dsregcmdResult?.diagnostics ?? [];
-    const errorCount = diagnostics.filter(
-      (item) => item.severity === "Error",
-    ).length;
-    const warningCount = diagnostics.filter(
-      (item) => item.severity === "Warning",
-    ).length;
-
-    leftParts = [
-      "dsregcmd",
-      dsregcmdIsAnalyzing
-        ? "Analyzing"
-        : dsregcmdResult
-          ? dsregcmdResult.derived.joinTypeLabel
-          : "No analysis",
-    ];
-
-    if (dsregcmdSourceContext.source !== null) {
-      leftParts.push(`Source ${dsregcmdSourceContext.displayLabel}`);
-    }
-
-    if (dsregcmdAnalysisState.phase === "analyzing") {
-      rightStatusText =
-        dsregcmdAnalysisState.detail ?? dsregcmdAnalysisState.message;
-      rightTone = "progress";
-    } else if (dsregcmdAnalysisState.phase === "error") {
-      rightStatusText = [
-        dsregcmdAnalysisState.message,
-        dsregcmdAnalysisState.detail,
-      ]
-        .filter((part): part is string => Boolean(part))
-        .join(" | ");
-      rightTone = "error";
-    } else if (dsregcmdResult) {
-      rightStatusText = [
-        `${diagnostics.length} diagnostics`,
-        `${errorCount} errors`,
-        `${warningCount} warnings`,
-        `PRT ${dsregcmdResult.derived.azureAdPrtPresent === null ? "unknown" : dsregcmdResult.derived.azureAdPrtPresent ? "present" : "missing"}`,
-      ].join(" | ");
+    if (dsregcmdAnalysisState.phase === "ready" && dsregcmdResult) {
+      leftSegments = [
+        [{ text: "dsregcmd" }],
+        [{ text: dsregcmdSourceContext.displayLabel }],
+        [{ text: dsregcmdResult.derived.joinTypeLabel }],
+        [{ text: `MDM ${getMdmState(dsregcmdResult).label}` }],
+      ];
+      const counts = { Error: 0, Warning: 0, Info: 0 };
+      for (const { severity } of dsregcmdResult.diagnostics) {
+        counts[severity] += 1;
+      }
+      rightSegments = [
+        [
+          ...countRuns(counts.Error, "error"),
+          { text: " | " },
+          ...countRuns(counts.Warning, "warning"),
+          { text: " | " },
+          ...countRuns(counts.Info, "info", "info"),
+        ],
+      ];
     } else {
-      rightStatusText = dsregcmdAnalysisState.message;
+      leftParts = ["dsregcmd", dsregcmdIsAnalyzing ? "Analyzing" : "No analysis"];
+      if (dsregcmdSourceContext.source !== null) {
+        leftParts.push(`Source ${dsregcmdSourceContext.displayLabel}`);
+      }
+
+      if (dsregcmdAnalysisState.phase === "analyzing") {
+        rightStatusText =
+          dsregcmdAnalysisState.detail ?? dsregcmdAnalysisState.message;
+        rightTone = "progress";
+      } else if (dsregcmdAnalysisState.phase === "error") {
+        rightStatusText = [
+          dsregcmdAnalysisState.message,
+          dsregcmdAnalysisState.detail,
+        ]
+          .filter((part): part is string => Boolean(part))
+          .join(" | ");
+        rightTone = "error";
+      } else {
+        rightStatusText = dsregcmdAnalysisState.message;
+      }
     }
   } else {
     // Workspaces without a branch above report only their view label rather
