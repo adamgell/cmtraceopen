@@ -17,6 +17,7 @@ import { contrastRatio } from "../../lib/color-contrast";
 import { getAllThemes, getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
 import { deferred } from "../../test-utils/deferred";
+import { ChannelPicker } from "./ChannelPicker";
 import { viewImportSummary } from "./EvtxViewDialogs";
 import { EvtxViewStrip, exportFileStem } from "./EvtxViewStrip";
 import { requireElement, requireSelector } from "./evtx-test-dom";
@@ -431,6 +432,36 @@ describe("EvtxViewStrip", () => {
       expect(screen.getByText("Built-in, 3 filters · 2 channels not loaded")).toBeInTheDocument();
       expect(screen.getByRole("status")).toHaveTextContent("Applied Enrollment triage. 2 of its channels are not loaded.");
     });
+    it.each(["enabled", "unknown"] as const)("discloses both missing channels but loads only the %s AAD channel", (enabledState) => {
+      const original = store().queryChannels;
+      const queryChannels = vi.fn<typeof original>().mockResolvedValue(undefined);
+      useEvtxStore.setState({
+        sourceMode: "live",
+        timeWindow: "all",
+        channels: [channelInfo("System"), { ...channelInfo(AAD), enabledState }, { ...channelInfo(DMEDP), enabledState: "disabled" }],
+        loadedChannels: new Set(["System"]),
+        selectedChannels: new Set(["System"]),
+        queryChannels,
+      });
+      try {
+        render(<><EvtxViewStrip /><ChannelPicker /></>);
+        fireEvent.click(card("Enrollment triage"));
+        expect(pressed("Enrollment triage")).toBe("true");
+        expect(screen.getByText("Built-in, 3 filters · 2 channels not loaded")).toBeInTheDocument();
+        fireEvent.change(screen.getByPlaceholderText("Filter channels..."), { target: { value: "Microsoft-Windows-" } });
+        const disabled = screen.getByRole("checkbox", { name: `Select ${DMEDP}` });
+        expect(disabled).toBeDisabled();
+        expect.soft(disabled).not.toBeChecked();
+        expect(screen.getByRole("checkbox", { name: `Select ${AAD}` })).toBeChecked();
+        const load = screen.getByRole("button", { name: /^Load \d+$/ });
+        expect.soft(load).toHaveAccessibleName("Load 1");
+        fireEvent.click(load);
+        expect(queryChannels.mock.calls).toEqual([[[AAD]]]);
+      } finally {
+        act(() => { useEvtxStore.setState({ queryChannels: original }); });
+      }
+    });
+
 
     it("says how many are not in the files, and says it in the singular for one", () => {
       useEvtxStore.setState({
