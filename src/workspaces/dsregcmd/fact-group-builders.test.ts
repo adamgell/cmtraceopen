@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { NOT_REPORTED_LABEL } from "./dsregcmd-formatters";
 import {
   buildEndpointConnectivityGroup,
   buildEnrollmentStatusGroup,
@@ -132,6 +133,49 @@ describe("enrollment and task GUID cross-reference", () => {
     expect(row?.value).toContain(projectedUpn);
     expect(row?.tone ?? "neutral").toBe("neutral");
   });
+
+  it.each([null, 0] as const)("keeps the visible task match when the registry state is %s", (state) => {
+    const capture = {
+      ...result,
+      derived: buildDerived({ mdmEnrolled: null, confirmedEnrollmentCount: 0 }),
+      enrollmentEvidence: {
+        enrollmentCount: 1,
+        enrollments: [{ ...matchedEnrollment, enrollmentState: state }],
+      },
+    };
+    const [registry] = buildEnrollmentStatusGroup(capture);
+    const [tasks] = buildEnterpriseMgmtTasksGroup(capture);
+    expect(registry.rows[1].value).toBe("0");
+    expect(registry.rows[2].value).toContain("task-matched");
+    expect(tasks.rows[1].value).toContain(projectedUpn);
+    expect(tasks.rows[1].value).toContain(`state=${state ?? NOT_REPORTED_LABEL}`);
+  });
+
+  it.each([[1, 6], [6, 1]] as const)(
+    "links both visible registry entries when matching states disagree (%i, %i)",
+    (first, second) => {
+      const capture = {
+        ...result,
+        derived: buildDerived({ mdmEnrolled: null, confirmedEnrollmentCount: 0 }),
+        enrollmentEvidence: {
+          enrollmentCount: 1,
+          enrollments: [
+            { ...matchedEnrollment, enrollmentState: first },
+            buildEnrollmentEntry({ guid: bracedTaskGuid, enrollmentState: second }),
+          ],
+        },
+      };
+      const [registry] = buildEnrollmentStatusGroup(capture);
+      const [tasks] = buildEnterpriseMgmtTasksGroup(capture);
+      expect(registry.rows[1].value).toBe("0");
+      expect(registry.rows.slice(2).map((row) => row.value)).toEqual([
+        expect.stringContaining("task-matched"), expect.stringContaining("task-matched"),
+      ]);
+      expect(tasks.rows[1]).toMatchObject({
+        label: bracedTaskGuid, value: "Registry match — entry 1, entry 2",
+      });
+    },
+  );
 
   it("keeps the task match unknown when the enrollment registry was unreadable", () => {
     const [group] = buildEnterpriseMgmtTasksGroup({
