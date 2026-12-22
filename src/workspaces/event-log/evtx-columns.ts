@@ -5,7 +5,7 @@
  * showed six with no control at all. The model is kept pure so ordering and validation are
  * testable without a React or Tauri runtime.
  */
-import type { EvtxRecord } from "./types";
+import type { EvtxFilterRecord } from "./types";
 import { formatEventTime, type EvtxTimeZoneMode } from "./evtx-time";
 
 /**
@@ -94,7 +94,7 @@ export function mappedColumnProperty(id: string): string | null {
  * with columns that are empty for the log in front of the operator.
  */
 export function discoverMappedProperties(
-  records: readonly EvtxRecord[]
+  records: readonly Pick<EvtxFilterRecord, "mapped">[]
 ): string[] {
   const seen = new Set<string>();
   for (const record of records) {
@@ -121,7 +121,9 @@ function mappedColumnSpec(id: EvtxMappedColumnId): EvtxColumnSpec {
  * A record set where one event carries twelve values and the rest carry two would otherwise offer
  * ten columns that are empty for almost every row.
  */
-export function discoverInsertionStrings(records: readonly EvtxRecord[]): number {
+export function discoverInsertionStrings(
+  records: readonly Pick<EvtxFilterRecord, "insertionStrings">[]
+): number {
   let widest = 0;
   for (const record of records) {
     widest = Math.max(widest, record.insertionStrings?.length ?? 0);
@@ -222,6 +224,10 @@ export const EVTX_COLUMNS: EvtxColumnSpec[] = [
 
 const COLUMN_IDS = new Set<string>(EVTX_COLUMNS.map((column) => column.id));
 
+export function isFixedColumnId(candidate: string): candidate is EvtxFixedColumnId {
+  return COLUMN_IDS.has(candidate);
+}
+
 /**
  * Fixed columns keyed by id.
  *
@@ -241,7 +247,7 @@ const FIXED_COLUMNS_BY_ID = new Map<string, EvtxColumnSpec>(
  * empty, exactly as an event that the map did not match already does.
  */
 function isKnownColumnId(candidate: string): boolean {
-  if (COLUMN_IDS.has(candidate)) return true;
+  if (isFixedColumnId(candidate)) return true;
   if (stringColumnPosition(candidate) !== null) return true;
   const property = mappedColumnProperty(candidate);
   return property !== null && property.length > 0;
@@ -364,7 +370,7 @@ export function toggleColumn(config: EvtxColumnConfig, id: EvtxColumnId): EvtxCo
  * event carried two different clocks depending on where it was read.
  */
 export function columnValue(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   id: EvtxColumnId,
   timeZone: EvtxTimeZoneMode = "local"
 ): string {
@@ -393,7 +399,7 @@ export function columnValue(
  * newly added column nobody wrote a case for.
  */
 function fixedColumnValue(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   id: EvtxFixedColumnId,
   timeZone: EvtxTimeZoneMode
 ): string {
@@ -402,19 +408,19 @@ function fixedColumnValue(
       return record.level;
     case "timestamp":
       if (record.timestampEpoch === null) {
-        return record.originKind === "log" ? record.timestamp : "";
+        return record.originKind === "log" ? record.timestamp ?? "" : "";
       }
       return formatEventTime(record.timestampEpoch, timeZone, record.timestamp);
     case "eventId":
       return String(record.eventId);
     case "recordId":
-      return record.eventRecordIdText ?? String(record.eventRecordId);
+      return record.eventRecordIdText ?? (record.eventRecordId == null ? "" : String(record.eventRecordId));
     case "channel":
       return record.channel;
     case "provider":
       return record.provider;
     case "computer":
-      return record.computer;
+      return record.computer ?? "";
     // Absent values render empty rather than as 0, matching the record model: the provider wrote
     // nothing, and 0 would be a value it never claimed.
     case "task":
@@ -428,7 +434,7 @@ function fixedColumnValue(
     case "keywords":
       return record.keywords ?? "";
     case "message":
-      return record.message;
+      return record.message ?? "";
     // Not a field of the event: the count comes from the correlation edges, which the record does
     // not carry. Empty rather than "0", so quick-filter search never matches a value nothing
     // established, and an unknown count is never read as none.

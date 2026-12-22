@@ -141,6 +141,15 @@ describe("toggleColumn", () => {
 });
 
 describe("columnValue", () => {
+  it("keeps absent descriptions and derived links empty on comparison rows", () => {
+    const { timestampEpoch, provider, channel, eventId, level } = record();
+    const row = { timestampEpoch, provider, channel, eventId, level };
+    expect(columnValue(row, "message")).toBe("");
+    expect(columnValue(row, "links")).toBe("");
+    expect(matchesQuickFilter(row, {
+      ...DEFAULT_QUICK_FILTER, query: "0", scope: "visibleColumns",
+    }, ["message", "links"])).toBe(false);
+  });
   it("renders present values", () => {
     const r = record({ task: 13312, processId: 1234, keywords: "0x80" });
     expect(columnValue(r, "eventId")).toBe("326");
@@ -176,6 +185,11 @@ describe("columnValue", () => {
 });
 
 describe("the timestamp column", () => {
+  it("leaves the timestamp blank when a projected log omits clock text", () => {
+    const projection = { ...record(), originKind: "log" as const, timestampEpoch: null, timestamp: undefined };
+    expect(columnValue(projection, "timestamp")).toBe("");
+  });
+
   it("leaves an unparsed Windows timestamp blank in both zones", () => {
     for (const originKind of ["event", undefined] as const) {
       const event = record({ originKind, timestamp: "raw-timestamp-only", timestampEpoch: null });

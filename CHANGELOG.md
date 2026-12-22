@@ -21,6 +21,8 @@ All notable changes to this project will be documented in this file.
 
 - **Untimestamped lines in merged tabs**: Lines with no timestamp of their own, such as stack-trace frames in timestamped text logs, now stay under the record above them in the same file instead of collecting at the end of the merged timeline. Their Date/Time column stays empty. Files with no timestamps at all are still placed after every timestamped entry, and correlated-entry lookup accounts for the new ordering.
 
+- **Device Inventory log rotation** The parser no longer mistakes lone stack frames, key rotations, update rollouts, filenames or unrelated configuration errors after a successful rotation for log rotation failures. Live tail displays generic ISO timestamped logs line by line. Actual rotation failures stay together with their exception stacks in one Error entry.
+
 ### Security
 
 - The webview now restricts production scripts to local assets and allows Tauri IPC for native commands (#681). The splash screen uses a linked stylesheet so the app can apply its layout and Fluent theme at runtime. Development builds use a separate policy for Vite.

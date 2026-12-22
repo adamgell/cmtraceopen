@@ -144,6 +144,41 @@ describe("UnifiedTimelineView", () => {
     virtualWindow.start = 0;
     virtualWindow.size = 20;
   });
+  it.each([true, false])("withholds timeline counts without a session when pending is %s", (pending) => {
+    render(<UnifiedTimelineView status={null} pending={pending} />);
+    expect(screen.queryByText("0 log lines")).not.toBeInTheDocument();
+    expect(screen.queryByText("0 events")).not.toBeInTheDocument();
+  });
+
+  it("reports genuine zero counts for a completed empty timeline", () => {
+    render(<UnifiedTimelineView {...timelineSessionProps({ ...timeline, items: [], unplaced: [] })} />);
+    expect(screen.getByText("0 log lines")).toBeInTheDocument();
+    expect(screen.getByText("0 events")).toBeInTheDocument();
+  });
+
+  it.each([{ sessionId: "other-session" }, { revision: 2 }])(
+    "withholds timeline previews from a different session or revision %j",
+    (change) => {
+      const pair = assertUnifiedTimelineShape({ ...timeline, ...correlationFixtures.scenarios.exactPair });
+      const { status, initialPage } = timelineSessionProps({
+        ...pair,
+        unplaced: timeline.unplaced,
+        coverageGaps: [{ source: "event-record-identity", reason: "duplicate gap" }],
+      });
+      const { rerender } = render(<UnifiedTimelineView status={status} initialPage={initialPage} />);
+      expect(screen.getByText(/^Unplaced event: no timestamp/)).toBeInTheDocument();
+      expect(screen.getByText("exact 1")).toBeInTheDocument();
+      expect(screen.getByTestId("correlation-gap")).toBeInTheDocument();
+
+      rerender(<UnifiedTimelineView status={{ ...status, ...change }} initialPage={initialPage} />);
+      expect(screen.queryByText(/^Unplaced event: no timestamp/)).not.toBeInTheDocument();
+      expect(screen.queryByText("exact 1")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("correlation-edge")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("correlation-gap")).not.toBeInTheDocument();
+      expect(screen.getByText("coverage gaps 1")).toBeInTheDocument();
+    },
+  );
+
   it("renders source and machine provenance while exposing unplaced coverage", () => {
     render(<UnifiedTimelineView {...timelineSessionProps(timeline)} />);
     expect(screen.getByText(/HOST-A · capture\.evtx/)).toBeInTheDocument();
