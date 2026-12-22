@@ -399,7 +399,9 @@ impl<'de> Deserialize<'de> for DsregcmdScheduledTaskEvidence {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+// Unrecognized fields can carry a query error or a misspelled failure flag.
+// Ignoring them could turn an inconclusive import into a successful query.
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScheduledTaskArtifact {
     enterprise_mgmt_guids: Vec<String>,
     #[serde(default, deserialize_with = "explicit_query_status")]

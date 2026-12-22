@@ -103,6 +103,10 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
         ),
         (Some(r#"{"enterpriseMgmtGuids":[]}"#), None),
         (
+            Some(r#"{"enterpriseMgmtGuids":[],"querySucceeded":true,"error":"Access denied"}"#),
+            None,
+        ),
+        (
             Some(r#"{"enterpriseMgmtGuids":[],"querySucceeded":false}"#),
             None,
         ),
@@ -348,6 +352,8 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
     for artifact in [
         r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"],"querySucceeded":false}"#,
         r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"],"querySucceeded":null}"#,
+        r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"],"error":"Access denied"}"#,
+        r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"],"query_succeeded":false}"#,
     ] {
         let failed = analyze(artifact);
         assert!(failed.scheduled_task_evidence.is_none(), "{artifact}");
