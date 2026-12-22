@@ -164,6 +164,9 @@ class FakeSession {
         this.sleeps.push(ms);
         if (ms > 0 && this.sleepGate !== null) await this.sleepGate.promise;
       },
+      queryGapSources: async (sessionId, revision, offset) => ({
+        sessionId, revision, offset, sources: [], totalSources: this.options.totalCoverageGaps ?? 0,
+      }),
       queryOriginItems: async (sessionId, revision, originIds, offset, occurrenceOffset) => {
         this.originCalls.push({ originIds, offset, occurrenceOffset });
         expect([sessionId, revision]).toEqual([this.id, this.revision]);
@@ -835,7 +838,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
         await waitFor(() => expect(result.current.stage).toBe("ready"));
         // Attribution cannot make the answer complete, so no page is read for it.
         expect(session.originCalls).toEqual([]);
-        expect(session.sleeps.filter((ms) => ms > 0)).toEqual([]);
+        expect(session.sleeps.filter((ms) => ms > 0)).toEqual(total === 301 ? [CORRELATION_SETTLE_MS] : []);
         expect(result.current.itemsById.size).toBe(0);
         expect(result.current.gaps.originIds.has("item-1200")).toBe(Number.isFinite(total));
       });

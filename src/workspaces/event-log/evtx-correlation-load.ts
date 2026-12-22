@@ -24,6 +24,8 @@
  *   load stops and reports `stoppedBy: "budget"`.
  */
 import {
+  queryEventLogAnalysisGapSources,
+  type EventLogAnalysisCoverageGapSources,
   queryEventLogAnalysisEdges,
   EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE,
   queryEventLogAnalysisTimelineOrigins,
@@ -46,6 +48,7 @@ import {
 export const CORRELATION_EDGE_PAGE_SIZE = 1_000;
 
 export interface CorrelationLoadDeps {
+  queryGapSources?: typeof queryEventLogAnalysisGapSources;
   queryOriginItems: typeof queryEventLogAnalysisTimelineOrigins;
   queryEdgePage: (
     sessionId: string,
@@ -55,7 +58,8 @@ export interface CorrelationLoadDeps {
   sleep: (ms: number) => Promise<void>;
 }
 
-export const DEFAULT_CORRELATION_LOAD_DEPS: CorrelationLoadDeps = {
+export const DEFAULT_CORRELATION_LOAD_DEPS: Required<CorrelationLoadDeps> = {
+  queryGapSources: queryEventLogAnalysisGapSources,
   queryOriginItems: queryEventLogAnalysisTimelineOrigins,
   queryEdgePage: queryEventLogAnalysisEdges,
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -143,6 +147,50 @@ function pageMatchesStatus(
   page: Pick<EventLogAnalysisTimelinePage, "sessionId" | "revision">,
 ): boolean {
   return page.sessionId === status.sessionId && page.revision === status.revision;
+}
+
+const MAX_GAP_SOURCE_CONTINUATIONS = 64;
+
+export async function loadGapSources(
+  status: EventLogAnalysisSessionStatus,
+  first: EventLogAnalysisCoverageGapSources,
+  deps: Required<CorrelationLoadDeps>,
+  isCancelled: () => boolean,
+  settleMs: number,
+): Promise<EventLogAnalysisCoverageGapSources | null> {
+  const { totalSources } = first;
+  const sources = [...first.sources];
+  if (sources.length === 0) return null;
+  const names = new Set(sources.map(({ source }) => source));
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(sources)).length;
+  if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
+  await deps.sleep(settleMs);
+  for (let i = 0; sources.length < totalSources; i += 1) {
+    if (i >= MAX_GAP_SOURCE_CONTINUATIONS) return null;
+    const offset = sources.length;
+    try {
+      const page = await withRetry(
+        () => deps.queryGapSources(status.sessionId, status.revision, offset),
+        isCancelled,
+        deps.sleep,
+      );
+      if (replyProblem(page, status, offset) || page.totalSources !== totalSources ||
+          !Array.isArray(page.sources) || page.sources.length === 0 ||
+          page.sources.length > totalSources - offset) return null;
+      bytes += encoder.encode(JSON.stringify(page.sources)).length;
+      if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
+      for (const { source } of page.sources) {
+        if (typeof source !== "string" || !source || names.has(source)) return null;
+        names.add(source);
+        sources.push({ source });
+      }
+    } catch (error) {
+      if (error instanceof CorrelationLoadCancelled) throw error;
+      return null;
+    }
+  }
+  return { sources, totalSources };
 }
 
 export interface LoadEdgesInput {

@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   closeAnalysis: vi.fn(),
   queryTimeline: vi.fn(),
   queryOrigins: vi.fn(),
+  queryGapSources: vi.fn(),
   queryEdges: vi.fn(),
   hook: vi.fn(),
   rail: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock("../../lib/commands", async (importOriginal) => ({
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
   queryEventLogAnalysisTimelineOrigins: mocks.queryOrigins,
+  queryEventLogAnalysisGapSources: mocks.queryGapSources,
   queryEventLogAnalysisEdges: mocks.queryEdges,
 }));
 vi.mock("./event-analysis-session", async (importOriginal) => ({
@@ -371,6 +373,7 @@ describe("the Correlation view in the workspace", () => {
     expect(tab("Table")).toHaveAttribute("aria-selected", "true");
     // The chip says whose scope it is, and its tooltip speaks of the chain, not of a finding.
     const chip = await screen.findByText(/^Chain: 101/);
+    expect(mocks.queryGapSources).not.toHaveBeenCalled();
     expect(chip).toBeInTheDocument();
   });
 

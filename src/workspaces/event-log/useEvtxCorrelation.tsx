@@ -55,6 +55,7 @@ import {
   edgeEndpointIds,
   knownTotal,
   loadAnalysisEdges,
+  loadGapSources,
   loadLinkedItems,
   modelEdgeTotal,
   type CorrelationLoadDeps,
@@ -105,17 +106,17 @@ function readCorrelationGaps(
     return UNKNOWN_CORRELATION_GAPS;
   }
 
-  if (evidence.sources.length === evidence.totalSources) {
-    const sources = new Set(evidence.sources.map(({ source }) => source));
-    const previewSources = new Set(page.coverageGapsPreview.map(({ source }) => source));
-    const unpreviewedGaps = totalGaps - page.coverageGapsPreview.length;
-    if (
-      sources.size !== evidence.totalSources ||
-      [...previewSources].some((source) => !sources.has(source)) ||
-      sources.size - previewSources.size > unpreviewedGaps
-    ) {
-      return UNKNOWN_CORRELATION_GAPS;
-    }
+  const sources = new Set(evidence.sources.map(({ source }) => source));
+  const previewSources = new Set(page.coverageGapsPreview.map(({ source }) => source));
+  const unpreviewedGaps = totalGaps - page.coverageGapsPreview.length;
+  if (
+    knownTotal(evidence.totalSources) === null ||
+    sources.size !== evidence.sources.length ||
+    [...sources].some((source) => typeof source !== "string" || source.length === 0) ||
+    new Set([...sources, ...previewSources]).size > evidence.totalSources ||
+    evidence.totalSources - previewSources.size > unpreviewedGaps
+  ) {
+    return UNKNOWN_CORRELATION_GAPS;
   }
   return classifyCoverageGaps(evidence.sources, evidence.totalSources);
 }
@@ -378,7 +379,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         cache.itemsFor = undefined;
         cache.detail = undefined;
       }
-      if (cache.items !== undefined && !cache.items.complete) {
+      if (cache.items !== undefined && (!cache.items.complete || cache.counts?.gaps.previewCut)) {
         cache.items = undefined;
         cache.itemsFor = undefined;
         cache.detail = undefined;
@@ -478,11 +479,25 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
 
         let linked = cache.items;
         if (linked === undefined || cache.itemsFor !== loadedEdges) {
+          const first = initialPage.coverageGapSources;
+          if (first && counts.gaps !== UNKNOWN_CORRELATION_GAPS &&
+              counts.gaps.previewCut && !counts.gaps.global) {
+            const evidence = await loadGapSources(status, first, deps, cancelled, settleMs);
+            if (cancelled()) return;
+            if (evidence) {
+              counts = {
+                ...counts,
+                gaps: readCorrelationGaps(status, { ...initialPage, coverageGapSources: evidence }),
+              };
+              cache.counts = counts;
+              update({ counts });
+            }
+          }
           // A gap can name an origin with no edges. Resolve it to attribute the gap to its records
           // when the structural gap evidence is complete and no global gap already limits coverage.
           const wantedIds = edgeEndpointIds(loadedEdges.edges);
-          if (!gapsClearCompleteness(gaps)) {
-            for (const originId of gaps.originIds) wantedIds.add(originId);
+          if (!gapsClearCompleteness(counts.gaps)) {
+            for (const originId of counts.gaps.originIds) wantedIds.add(originId);
           }
           update({ nextScan: { state: "running", progress: null, stoppedBy: null, error: null } });
           if (initialPage.nextOffset !== null && wantedIds.size > 0) {
@@ -521,7 +536,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           itemsById,
           origins: originLookup(itemsById.values(), resolvedUnplaced),
           edges: edgeState(loadedEdges),
-          gaps,
+          gaps: counts.gaps,
           scope,
           scan: {
             state: linked.complete ? "complete" : "incomplete",
