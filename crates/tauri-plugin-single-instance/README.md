@@ -1,7 +1,7 @@
 # CMTrace Open owned single-instance plugin
 
 This unpublished local derivative of Tauri's `tauri-plugin-single-instance` 2.4.5
-is maintained by CMTrace Open as `2.4.5+cmtraceopen.1`. It requires Rust 1.89.
+is maintained by CMTrace Open as `2.4.5+cmtraceopen.1`. It requires Rust 1.94.
 The published source and original Apache-2.0/MIT licenses are retained. Windows
 and macOS backend source bytes are unchanged.
 
