@@ -20,6 +20,8 @@ import { useUiStore } from "../../stores/ui-store";
 import { EvtxAnalysisSessionProvider, type EvtxAnalysisSession } from "./evtx-analysis-session";
 import {
   ANALYSIS_BUILDING_TEXT,
+  LINKS_LOADING_TEXT,
+  NOT_IN_TIMELINE_NOTE,
   NO_SESSION_TEXT,
   READING_WINDOW_TEXT,
   UNREAD_SOURCES_NOTE,
@@ -104,6 +106,38 @@ afterEach(() => {
 });
 
 describe("when the section reads its window", () => {
+  it("stops at five seconds for 12 ordinal entries and marks only the current session's unnumbered event", async () => {
+    const { deps, queryWindow, queryTimelinePage } = makeDeps();
+    const inputRecords = Array.from({ length: 12 }, (_, i) => ({
+      ...recordFor(20 + i), timestampEpoch: t, eventId: record.eventId, eventRecordId: 0, eventRecordIdText: null,
+    }));
+    const items = inputRecords.map((row, inputOrdinal) => {
+      const item = eventItem(row.id, t);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      return { ...item, origin: { ...item.origin, eventId: row.eventId, recordId: 0, inputOrdinal } };
+    });
+    queryWindow.mockImplementation(async (sessionId, startMs, endMs) =>
+      windowReplyFor(sessionId, STATUS.revision, startMs, endMs, items),
+    );
+    const stale = { builtFor: SESSION_ID + ":0", inputRecords: [...inputRecords].reverse() };
+    const data = { ...stale, counts: null, currentInputs: { builtFor: SESSION_KEY, inputRecords } };
+    const selectedRecord = inputRecords[0]!;
+    const view = render(tree({ deps, selectedRecord, data }));
+    await waitFor(() => expect(section()).toHaveTextContent(LINKS_LOADING_TEXT));
+    expect(queryWindow).toHaveBeenCalledExactlyOnceWith(STATUS.sessionId, t - 5_000, t + 5_000, 1_000);
+    expect(queryTimelinePage).not.toHaveBeenCalled();
+    expect(section()).toHaveTextContent("12 entries within ±5 s");
+    expect(within(section()).getAllByRole("listitem")).toHaveLength(12);
+    const current = within(section()).getByRole("listitem", { current: true });
+    expect(current).toHaveTextContent(selectedRecord.message);
+    expect(current).toHaveTextContent("this event");
+
+    view.rerender(tree({ deps, selectedRecord, data: { ...data, currentInputs: stale } }));
+    await waitFor(() => expect(section()).toHaveTextContent(LINKS_LOADING_TEXT));
+    expect(within(section()).queryByRole("listitem", { current: true })).toBeNull();
+    expect(section()).not.toHaveTextContent(NOT_IN_TIMELINE_NOTE);
+  });
+
   it.each([13, 37])("continues a dense narrow window before widening with %i entries", async (total) => {
     const { deps, queryWindow, queryTimelinePage } = makeDeps();
     const items = [

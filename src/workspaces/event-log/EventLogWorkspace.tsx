@@ -48,6 +48,7 @@ import {
   MAX_RAIL_WIDTH,
   MIN_DOCK_HEIGHT,
   MIN_RAIL_WIDTH,
+  correlationItemsNeeded,
   maxDockHeightFor,
   useEvtxLayoutStore,
   type EvtxViewId,
@@ -473,7 +474,10 @@ export function EventLogWorkspace() {
     [coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps],
   );
 
-  const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
+  const [diagnosis, setDiagnosis] = useState<{
+    summary: DiagnosisSummary;
+    archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord>;
+  } | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
   const [analysisStatus, setAnalysisStatus] =
     useState<EventLogAnalysisSessionStatus | null>(null);
@@ -496,6 +500,8 @@ export function EventLogWorkspace() {
 
   const activeView = useEvtxLayoutStore((s) => s.activeView);
   const panels = useEvtxLayoutStore((s) => s.panels);
+  // The entries are read only for a surface that lists them: the layout store's one rule.
+  const correlationEntriesNeeded = useEvtxLayoutStore(correlationItemsNeeded);
   const railWidth = useEvtxLayoutStore((s) => s.railWidth);
   const dockHeight = useEvtxLayoutStore((s) => s.dockHeight);
   const dockCollapsed = useEvtxLayoutStore((s) => s.dockCollapsed);
@@ -634,8 +640,16 @@ export function EventLogWorkspace() {
       const snapshot = pump.pending;
       pump.pending = null;
       pump.running = true;
+      // The grid can reassign IDs while the async builder sends chunks. Freeze the archive IDs
+      // for transport and keep their original objects so findings can check current membership.
+      const archiveEvidenceRecords = new Map<number, EvtxRecord>();
+      const analysisInputRecords = snapshot.records.map((record) => {
+        if (record.originKind !== "log") return record;
+        archiveEvidenceRecords.set(record.id, record);
+        return { ...record };
+      });
       void buildEventLogAnalysisSession({
-        records: snapshot.records,
+        records: analysisInputRecords,
         entries: snapshot.entries,
         coverageGaps: snapshot.coverageGaps,
         cancelled: () =>
@@ -686,7 +700,7 @@ export function EventLogWorkspace() {
             textLogCount: snapshot.entries.length,
             ...(snapshot.textLogsTimeScoped ? { textLogsTimeScoped: true } : {}),
           });
-          setDiagnosis(result.diagnosis);
+          setDiagnosis({ summary: result.diagnosis, archiveEvidenceRecords });
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -722,18 +736,18 @@ export function EventLogWorkspace() {
     logStoreLoading,
   ]);
 
-  // One shared correlation model for the Correlation view, the Insights card and the later chains
-  // tab, charts tile and status bar. `initialPage` is the STATE value: one object for the life of a
+  // One shared correlation model for the Correlation view, the Insights card, the Chains tab and the
+  // later charts tile and status bar. `initialPage` is the STATE value: one object for the life of a
   // session, because the hook keys what it has loaded on it (a fresh object per render would
-  // restart it every time). Items are scanned only while the Correlation view is the one shown;
-  // counts-only consumers never cause a scan.
+  // restart it every time). Items are scanned only while the Correlation view is the one shown or
+  // the Chains tab is the one the visible rail shows; counts-only consumers never cause a scan.
   const correlation = useEvtxCorrelation({
     status: analysisStatus,
     initialPage: initialTimelinePage,
     pending: timelinePending,
     scope: analysisScope,
     inputRecords: sessionRecords,
-    needItems: activeView === "correlation",
+    needItems: correlationEntriesNeeded,
   });
 
   const loadTimelinePage = useCallback(
@@ -1038,8 +1052,9 @@ export function EventLogWorkspace() {
               {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
               <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
                 <EvtxInsightsRail
-                  summary={diagnosis}
+                  summary={diagnosis?.summary ?? null}
                   records={analysisRecords}
+                  archiveEvidenceRecords={diagnosis?.archiveEvidenceRecords}
                   pending={timelinePending}
                   error={diagnosisError}
                   scope={analysisScope}

@@ -237,13 +237,10 @@ export interface EvtxRecordScopeCounts {
   ambiguous: number;
   /** The source may have cited more events than it sent (the engine bounds a finding's evidence). */
   bounded: boolean;
-  /**
-   * References whose record cannot be looked for at all, because the timeline item that would say
-   * which record they name was not read (a chain member whose item was never loaded). Nothing is
-   * known about them: this is NOT "not loaded", which is an absence found by looking. Absent means
-   * none, which is what a finding's evidence always has.
-   */
+  /** References with an unread origin or an original input that could not be verified. */
   unresolved?: number;
+  /** Subset of unresolved references with a known origin but an unverified input. */
+  unverifiedInputs?: number;
 }
 
 /**
@@ -256,6 +253,7 @@ export function countScopeReferences(
   noUsableIdentity: number,
   bounded: boolean,
   unresolved = 0,
+  unverifiedInputs = 0,
 ): EvtxRecordScopeCounts {
   let notLoaded = 0;
   let ambiguous = 0;
@@ -271,6 +269,7 @@ export function countScopeReferences(
     ambiguous,
     bounded,
     ...(unresolved > 0 ? { unresolved } : {}),
+    ...(unverifiedInputs > 0 ? { unverifiedInputs } : {}),
   };
 }
 

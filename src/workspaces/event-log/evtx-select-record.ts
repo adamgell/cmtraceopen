@@ -29,7 +29,7 @@ export function selectRecordAndShowDetails(id: number): void {
 
 export function showArchiveRecord(origin: Extract<TimelineOrigin, { kind: "log" }>, citedRecord?: EvtxRecord, untimedOnly = false): void {
   const { records, groupBy, collapsedGroups, timeZoneMode, toggleGroup } = useEvtxStore.getState();
-  const match = resolveMarkerClick(origin, records, citedRecord, untimedOnly);
+  const match = resolveMarkerClick(origin, records, { citedRecord, untimedOnly });
   if (match.kind !== "select") return;
   if (collapsedGroups.size > 0) {
     const target = citedRecord ?? records.find((record) => record.id === match.recordId);

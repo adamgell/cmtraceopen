@@ -25,7 +25,7 @@ interface EvtxArchiveRecordActionProps {
 export function EvtxArchiveRecordAction({ origin, label, updating, fontSize, navigation, citedRecord }: EvtxArchiveRecordActionProps) {
   const { records, show, untimedOnly } = navigation;
   const match = useMemo(() => {
-    return origin === null ? null : resolveMarkerClick(origin, records, citedRecord, untimedOnly);
+    return origin === null ? null : resolveMarkerClick(origin, records, { citedRecord, untimedOnly });
   }, [origin, records, citedRecord, untimedOnly]);
   const reason = updating
     ? WAIT_FOR_UPDATE_REASON

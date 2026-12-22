@@ -12,7 +12,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 import {
   filterTableToChain,
-  loadedEvidenceIndex,
+  loadedOriginIndex,
   openChainInCorrelationView,
   openUnplacedInCorrelationView,
   scopeFailureText,
@@ -20,6 +20,7 @@ import {
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { eventItem, fixtureEdges, makeData, recordFor, T0, type DataOptions } from "./evtx-correlation-test-fixtures";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
+import { describeScopeCounts } from "./evtx-insights-data";
 import { useEvtxStore } from "./evtx-store";
 import type { EvtxRecord } from "./types";
 
@@ -67,7 +68,7 @@ describe("filterTableToChain", () => {
   it("applies a chain scope with the chain's title, records, references and counts", () => {
     seedStore([recordFor(1), recordFor(2), recordFor(3)]);
     const { chain, origins, model } = pair();
-    const result = filterTableToChain({ chain, origins, edgeInputComplete: model.edgeInputComplete });
+    const result = filterTableToChain({ chain, origins, inputRecords: [], edgeInputComplete: model.edgeInputComplete });
     expect(result).toEqual({ applied: true });
     const scope = useEvtxStore.getState().recordScope;
     expect(scope?.kind).toBe("chain");
@@ -81,7 +82,7 @@ describe("filterTableToChain", () => {
     seedStore([recordFor(1), recordFor(2)]);
     const tab = arm("table");
     const { chain, origins } = pair();
-    filterTableToChain({ chain, origins, edgeInputComplete: true });
+    filterTableToChain({ chain, origins, inputRecords: [], edgeInputComplete: true });
     expect(useEvtxLayoutStore.getState().activeView).toBe("table");
     expect(tab).toHaveFocus();
   });
@@ -89,7 +90,7 @@ describe("filterTableToChain", () => {
   it("marks the scope bounded when the edges were not all loaded", () => {
     seedStore([recordFor(1), recordFor(2)]);
     const { chain, origins } = pair({ totalEdges: 40 });
-    filterTableToChain({ chain, origins, edgeInputComplete: false });
+    filterTableToChain({ chain, origins, inputRecords: [], edgeInputComplete: false });
     expect(useEvtxStore.getState().recordScope?.counts.bounded).toBe(true);
   });
 
@@ -97,7 +98,7 @@ describe("filterTableToChain", () => {
     seedStore([]);
     const tab = arm("table");
     const { chain, origins } = pair();
-    const result = filterTableToChain({ chain, origins, edgeInputComplete: true });
+    const result = filterTableToChain({ chain, origins, inputRecords: [], edgeInputComplete: true });
     expect(result.applied).toBe(false);
     expect(result.applied === false && result.text).toContain("2 events of this chain are not loaded.");
     expect(useEvtxStore.getState().recordScope).toBeNull();
@@ -109,15 +110,42 @@ describe("filterTableToChain", () => {
     seedStore([recordFor(1), recordFor(2)]);
     useEvtxStore.setState({ isLoading: true });
     const { chain, origins } = pair();
-    const result = filterTableToChain({ chain, origins, edgeInputComplete: true });
+    const result = filterTableToChain({ chain, origins, inputRecords: [], edgeInputComplete: true });
     expect(result.applied === false && result.text).toContain("events are still loading");
     expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
+  });
+
+  it.each([1, 2])("reports %i unverified input slots when every chain origin was read", (invalid) => {
+    const records = [recordFor(1), recordFor(2)];
+    seedStore(records);
+    const items = records.map((record, i) => {
+      const item = eventItem(i + 1, record.timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      const inputOrdinal = i < invalid ? records.length + i : i;
+      return { ...item, origin: { ...item.origin, inputOrdinal } };
+    });
+    const { chain, origins } = pair({ items });
+    expect(origins.size).toBe(2);
+    const result = filterTableToChain({ chain, origins, inputRecords: records, edgeInputComplete: true });
+    const scope = useEvtxStore.getState().recordScope;
+    expect(result.applied).toBe(invalid === 1);
+    let text: string;
+    if (result.applied) {
+      expect([...(scope?.records ?? [])]).toEqual([records[1]]);
+      text = describeScopeCounts(scope!.counts, "chain").join(" ");
+    } else {
+      expect(scope).toBeNull();
+      text = result.text;
+    }
+    expect(text).toContain(`${invalid} ${invalid === 1 ? "entry" : "entries"} of this chain`);
+    expect(text).not.toMatch(/not read|unread|not loaded/i);
+    expect(text).toMatch(/input/i);
   });
 
   it("does not say 'no loaded events' when entries could not be looked for", () => {
     seedStore([recordFor(1), recordFor(2)]);
     const { chain, origins } = pair({ items: [] });
-    const result = filterTableToChain({ chain, origins, edgeInputComplete: true });
+    const result = filterTableToChain({ chain, origins, inputRecords: [], edgeInputComplete: true });
     const text = result.applied === false ? result.text : "";
     expect(text).toContain("2 entries of this chain could not be matched to a record because their timeline items were not read.");
     expect(text).not.toMatch(/no loaded events?|not loaded/i);
@@ -127,16 +155,18 @@ describe("filterTableToChain", () => {
     seedStore([]);
     const { chain, origins } = pair();
     seedStore([recordFor(1), recordFor(2)]);
-    expect(filterTableToChain({ chain, origins, edgeInputComplete: true })).toEqual({ applied: true });
+    expect(filterTableToChain({ chain, origins, inputRecords: [], edgeInputComplete: true })).toEqual({ applied: true });
   });
 });
 
-describe("loadedEvidenceIndex", () => {
-  it("indexes the records the store holds now", () => {
-    seedStore([recordFor(1)]);
-    const first = loadedEvidenceIndex();
-    seedStore([recordFor(1), recordFor(2)]);
-    expect(loadedEvidenceIndex()).not.toBe(first);
+describe("loadedOriginIndex", () => {
+  it("checks current membership against the original input objects", () => {
+    const original = recordFor(1);
+    const inputs = [original];
+    seedStore(inputs);
+    expect(loadedOriginIndex(inputs).has(original)).toBe(true);
+    seedStore([{ ...original }]);
+    expect(loadedOriginIndex(inputs).has(original)).toBe(false);
   });
 });
 

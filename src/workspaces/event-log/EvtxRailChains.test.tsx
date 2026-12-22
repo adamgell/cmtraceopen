@@ -443,6 +443,30 @@ describe("what it says about what it did not cover", () => {
 describe("Show in table", () => {
   const filter = (name = /^Show in table: /) => screen.getByRole("button", { name });
 
+  it("uses the displayed input slots for the selected chain and Show in table", () => {
+    const first = recordFor(1);
+    const twin = { ...first, id: 2 };
+    const partner = { ...recordFor(2), id: 3 };
+    const archive: EvtxRecord = { ...recordFor(4), originKind: "log", eventId: 0 };
+    seedStore([first, twin, partner, archive]);
+    useEvtxStore.setState({ selectedRecordId: twin.id });
+    const items = [eventItem(1, first.timestampEpoch), eventItem(2, partner.timestampEpoch)].map((item, i) => {
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      return { ...item, origin: { ...item.origin, inputOrdinal: i + 2 } };
+    });
+    const data = pair({ items });
+    const view = show({ ...data, inputRecords: [first, archive, twin, partner] });
+    expect.soft(card().getAttribute("aria-current")).toBe("true");
+    view.update({ ...data, inputRecords: [twin, archive, first, partner] });
+    expect.soft(card().getAttribute("aria-current")).toBeNull();
+    fireEvent.click(filter());
+    const scope = useEvtxStore.getState().recordScope;
+    expect(scope?.records.size).toBe(2);
+    expect(scope?.records.has(first)).toBe(true);
+    expect(scope?.records.has(twin)).toBe(false);
+    expect(scope?.records.has(partner)).toBe(true);
+  });
+
   it("applies the chain's record scope through the shared action, switches to Table and focuses its tab", () => {
     seedStore([recordFor(1), recordFor(2), recordFor(3)]);
     const tab = armTab("table");

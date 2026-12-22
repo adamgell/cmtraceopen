@@ -48,6 +48,7 @@ interface EvtxDetailContextProps extends DetailContextInput {
 export function EvtxDetailContext({
   record,
   window,
+  inputRecords,
   counts,
   unreadSources,
   session,
@@ -69,11 +70,13 @@ export function EvtxDetailContext({
 
   // `counts` is a new object on every run change, scan progress included; the model reads only these.
   const model = useMemo(
-    () => buildDetailContext({ record, window, counts, unreadSources, session }),
+    () => buildDetailContext({ record, window, inputRecords, counts, unreadSources, session }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       record,
       window,
+      inputRecords,
+      counts?.inputRecords,
       counts?.model,
       counts?.builtFor,
       counts?.gaps,

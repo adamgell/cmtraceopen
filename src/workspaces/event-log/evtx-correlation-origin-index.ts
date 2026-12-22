@@ -299,17 +299,25 @@ export function soleRecordForOrigin(
  * never rebuilt from the record. Several ids are several entries that cannot be told apart (an
  * identical entry read twice), and none is picked among them.
  */
-export function originsNaming(record: EvtxRecord, items: Iterable<TimelineItem | TimelineOrigin>): Set<string> {
-  const found = new Set<string>();
-  const index = record.originKind === "log" ? null : buildEvidenceIndex([record]);
+export function originsNaming(
+  record: EvtxRecord,
+  items: Iterable<TimelineItem | TimelineOrigin>,
+  inputs?: readonly EvtxRecord[],
+) {
+  const naming = new Set<string>();
+  let unresolved = false;
+  const index = record.originKind === "log" ? null : buildOriginIndex([record], inputs);
   for (const item of items) {
     const origin = "origin" in item ? item.origin : item;
-    const matches = index === null
-      ? logOriginNamesRecord(origin, record)
-      : soleRecordForOrigin(origin, index) === record;
-    if (matches) found.add(timelineOriginId(origin));
+    if (index === null) {
+      if (logOriginNamesRecord(origin, record)) naming.add(timelineOriginId(origin));
+      continue;
+    }
+    const resolution = resolveOriginRecords(origin, index);
+    if (resolution.kind === "unresolvedInput") unresolved = true;
+    if (resolution.kind === "matches" && resolution.records.includes(record)) naming.add(timelineOriginId(origin));
   }
-  return found;
+  return { naming, unresolved };
 }
 
 export interface ChainScope {
@@ -354,6 +362,7 @@ export function scopeForChain(
   const references: EvtxRecord[][] = [];
   let noUsableIdentity = 0;
   let unresolved = 0;
+  let unverifiedInputs = 0;
   for (const memberId of new Set([...chain.memberIds, ...chain.unresolvedMemberIds])) {
     const origin = origins.get(memberId);
     if (origin === undefined) {
@@ -364,6 +373,7 @@ export function scopeForChain(
     if (resolution.kind === "notEvent") continue;
     if (resolution.kind === "unresolvedInput") {
       unresolved += 1;
+      unverifiedInputs += 1;
       continue;
     }
     if (resolution.kind === "noUsableIdentity") {
@@ -381,6 +391,7 @@ export function scopeForChain(
       noUsableIdentity,
       !options.edgeInputComplete,
       unresolved,
+      unverifiedInputs,
     ),
   };
 }
@@ -482,6 +493,13 @@ export function linkCountsByRecord(
   const counts = new Map<EvtxRecord, number>();
   const unknownRecords = new Set<EvtxRecord>();
   const unknownLanes = new Map<string, EventOrigin>();
+  const markUnresolved = (origin: EventOrigin) => {
+    unknownLanes.set(`${origin.source}\u0000${origin.channel}`, origin);
+    // A contradictory slot also leaves its loaded record uncertain, even outside the claimed lane.
+    if (origin.inputOrdinal === undefined) return;
+    const slot = index.inputs?.[origin.inputOrdinal];
+    if (slot !== undefined && index.has(slot)) unknownRecords.add(slot);
+  };
   let unmatchedOrigins = 0;
   let ambiguousOrigins = 0;
   let unloadedOrigins = 0;
@@ -496,7 +514,7 @@ export function linkCountsByRecord(
     if (origin.kind !== "event") continue;
     const resolution = resolveOriginRecords(origin, index);
     if (resolution.kind !== "matches") {
-      unknownLanes.set(`${origin.source}\u0000${origin.channel}`, origin);
+      markUnresolved(origin);
       continue;
     }
     if (resolution.records.length === 0) {
@@ -520,7 +538,7 @@ export function linkCountsByRecord(
     if (origin.kind !== "event") continue;
     const resolution = resolveOriginRecords(origin, index);
     if (resolution.kind !== "matches") {
-      unknownLanes.set(`${origin.source}\u0000${origin.channel}`, origin);
+      markUnresolved(origin);
       continue;
     }
     for (const record of resolution.records) unknownRecords.add(record);

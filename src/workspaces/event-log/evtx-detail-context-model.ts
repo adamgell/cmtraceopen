@@ -48,6 +48,7 @@ import {
   edgeInputNotice,
   emptyWindowText,
   keyKindLabel,
+  openDisabledText,
   scopeDisclosure,
   sharedOriginNote,
   unmatchableNote,
@@ -371,6 +372,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   }
   if (unreadSources) push(UNREAD_SOURCES_NOTE);
   if (updating) push(UPDATING_CORRELATION_TEXT);
+  if (selected.status === "unresolvedInput") push(openDisabledText("unresolvedInput"));
   if (selected.status === "notInTimeline") push(NOT_IN_TIMELINE_NOTE);
   if (selected.status === "notRead") push(NOT_READ_NOTE);
   if (selected.status === "ambiguous") push(ambiguousEventNote(selected.candidates, "list"));
@@ -440,8 +442,12 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
 }
 
 /** Whether this window contains enough displayable entries to stop widening. */
-export function detailContextHasEnough(record: DetailContextInput["record"], window: DetailContextInput["window"]): boolean {
-  const facts = readWindowFacts({ record, window, counts: null, unreadSources: false });
+export function detailContextHasEnough(
+  record: DetailContextInput["record"],
+  window: DetailContextInput["window"],
+  inputRecords?: DetailContextInput["inputRecords"],
+): boolean {
+  const facts = readWindowFacts({ record, window, inputRecords, counts: null, unreadSources: false });
   return facts.kind === "read" && facts.usable.length >= DETAIL_CONTEXT_ROW_CAP;
 }
 
@@ -457,12 +463,7 @@ export function buildDetailContext(input: DetailContextInput): DetailContextMode
       DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS.some((width) => width === candidate.halfWidthMs))
       ? candidate
       : null;
-  const facts = readWindowFacts({
-    record,
-    window,
-    counts: input.counts,
-    unreadSources: input.unreadSources,
-  });
+  const facts = readWindowFacts({ ...input, window });
   switch (facts.kind) {
     case "noSelection":
       return { kind: "none" };

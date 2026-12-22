@@ -584,13 +584,20 @@ fn event_observation_is_independent_of_preview_budget() {
 #[test]
 fn event_observation_keeps_distinct_undated_competitors() {
     use app_lib::event_log::timeline::{append, build};
-    use cmtraceopen_parser::unified_timeline::TimelineCorrelationStrength;
+    use cmtraceopen_parser::unified_timeline::{
+        TimelineCorrelationStrength, MAX_TIMELINE_MESSAGE_BYTES,
+    };
 
+    let prefix = "x".repeat(MAX_TIMELINE_MESSAGE_BYTES + 1);
+    let preview = format!(
+        "{}…",
+        &prefix[..MAX_TIMELINE_MESSAGE_BYTES - '…'.len_utf8()]
+    );
     let mut first = activity_event();
     first.timestamp_epoch = None;
-    first.message = "first record".into();
+    first.message = format!("{prefix}first record!");
     let mut second = first.clone();
-    second.message = "second record".into();
+    second.message = format!("{prefix}second record");
     let mut peer = activity_event();
     peer.event_record_id += 1;
     let rows = [first, second, peer];
@@ -599,9 +606,13 @@ fn event_observation_keeps_distinct_undated_competitors() {
     for timeline in [build(&[], &rows), split] {
         assert_eq!(timeline.unplaced.len(), 2);
         assert_eq!(timeline.items.len(), 1);
+        for row in &timeline.unplaced {
+            assert_eq!(row.message.as_deref(), Some(preview.as_str()));
+        }
         let wire = serde_json::to_string(&timeline).unwrap();
         assert!(!wire.contains("first record"));
         assert!(!wire.contains("second record"));
+        assert!(!wire.contains("digest="));
         assert!(!wire.contains("observationDigest"));
         assert!(!wire.contains("observation_digest"));
         assert_eq!(timeline.edges.len(), 3, "{:?}", timeline.edges);

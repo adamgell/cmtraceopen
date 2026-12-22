@@ -54,6 +54,10 @@ export default function EvtxDetailContextSection({
   const status = useEvtxAnalysisSession();
   const session = analysisSessionState(status, correlation.stage);
   const unreadSources = useUnreadSources();
+  const inputsFor = (sessionKey: string) =>
+    correlation.counts?.builtFor === sessionKey ? correlation.counts.inputRecords
+      : correlation.currentInputs?.builtFor === sessionKey ? correlation.currentInputs.inputRecords
+      : undefined;
 
   const { window } = useEvtxCorrelationWindow({
     status,
@@ -62,7 +66,7 @@ export default function EvtxDetailContextSection({
     widening: {
       narrowHalfWidthsMs: DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS,
       selectionId: record.id,
-      hasEnough: (result) => detailContextHasEnough(record, result),
+      hasEnough: (result) => detailContextHasEnough(record, result, inputsFor(result.sessionKey)),
     },
     active: insightsShown && railOnDetails,
     selectionSettleMs,
@@ -70,10 +74,12 @@ export default function EvtxDetailContextSection({
     deps: windowDeps,
   });
 
+  const visible = visibleCorrelationWindow(window, status, correlation.counts, session);
   return (
     <EvtxDetailContext
       record={record}
-      window={visibleCorrelationWindow(window, status, correlation.counts, session)}
+      window={visible}
+      inputRecords={visible === null ? undefined : inputsFor(visible.sessionKey)}
       counts={correlation.counts}
       unreadSources={unreadSources}
       session={session}

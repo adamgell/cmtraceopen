@@ -474,6 +474,7 @@ impl EventLogAnalysisSession {
                 .ok_or_else(|| "event-log analysis session has no active builder".to_string())?;
             self.finalized_timeline_counts = builder.counts();
             let mut timeline = builder.finish();
+            include_native_copy_gaps(&mut timeline);
             if self.projected_row_count > 0 {
                 timeline.coverage_gaps.push(TimelineCoverageGap {
                     source: TIMELINE_TRANSPORT_PROJECTION_SOURCE.to_string(),
@@ -1676,6 +1677,99 @@ fn converge_serialized_bytes<T: Serialize>(
         set(response, serialized_bytes);
     }
     Err("analysis response serialized byte size did not converge".to_string())
+}
+
+fn include_native_copy_gaps(timeline: &mut UnifiedTimeline) {
+    use cmtraceopen_parser::unified_timeline::{
+        timeline_rows, TimelineOrigin, MAX_CORRELATION_GAPS,
+    };
+
+    if timeline.coverage_gaps.is_empty() {
+        return;
+    }
+    // Only this native builder assigns duplicate_of from matching observation digests.
+    // Index the original gaps once so copies never become correlation participants.
+    let mut by_source = HashMap::<&str, Vec<usize>>::new();
+    let mut available = MAX_CORRELATION_GAPS;
+    for (index, gap) in timeline.coverage_gaps.iter().enumerate() {
+        if matches!(
+            gap.source.as_str(),
+            super::timeline::TIMELINE_CORRELATION_PROJECTION_SOURCE
+                | TIMELINE_ITEM_PROJECTION_SOURCE
+                | TIMELINE_MESSAGE_PROJECTION_SOURCE
+        ) {
+            continue;
+        }
+        available = available.saturating_sub(1);
+        by_source.entry(&gap.source).or_default().push(index);
+    }
+    let global = by_source
+        .get("correlation")
+        .and_then(|rows| rows.last())
+        .copied();
+    let mut unknown_copies = false;
+    let mut omitted_copies = false;
+    let mut copies = Vec::new();
+    'rows: for (origin, _) in timeline_rows(&timeline.items, &timeline.unplaced) {
+        let TimelineOrigin::Event {
+            stable_id,
+            duplicate_of: Some(original),
+            observation_digest: Some(_),
+            ..
+        } = origin
+        else {
+            continue;
+        };
+        let Some(indices) = by_source.get(original.as_str()) else {
+            // A full reducer list can hide the representative's coverage state.
+            unknown_copies |= available == 0 && global.is_some();
+            continue;
+        };
+        for &index in indices {
+            if copies.len() == available {
+                if global.is_some() {
+                    omitted_copies = true;
+                    // A later copy may have no retained representative detail.
+                    if available == 0 && !unknown_copies {
+                        continue 'rows;
+                    }
+                } else {
+                    let marker = TimelineCoverageGap {
+                        source: "correlation".into(),
+                        reason:
+                            "coverage gap limit reached; additional event occurrence gaps omitted"
+                                .into(),
+                    };
+                    // Prefer sacrificing a new detail. If already full, replace only
+                    // the affected representative's detail, keeping unrelated gaps.
+                    if let Some(last) = copies.last_mut() {
+                        *last = marker;
+                    } else {
+                        timeline.coverage_gaps[index] = marker;
+                        return;
+                    }
+                }
+                break 'rows;
+            }
+            copies.push(TimelineCoverageGap {
+                source: stable_id.clone(),
+                reason: timeline.coverage_gaps[index].reason.clone(),
+            });
+        }
+    }
+    if let Some(index) = global {
+        let reason = &mut timeline.coverage_gaps[index].reason;
+        if omitted_copies {
+            reason.push_str(". Additional event occurrence gaps omitted.");
+        }
+        if unknown_copies {
+            if !omitted_copies {
+                reason.push('.');
+            }
+            reason.push_str(" Coverage for additional event copies is unknown.");
+        }
+    }
+    timeline.coverage_gaps.extend(copies);
 }
 
 fn project_coverage_gap_sources(

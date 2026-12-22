@@ -261,7 +261,7 @@ describe("resolveOriginRecords: the strict field join", () => {
     const origin = originOf(record(42), { inputOrdinal: 0 });
     const timeline = assertUnifiedTimelineShape({
       items: [itemOf(origin)],
-      unplaced: [{ origin: { ...origin, inputOrdinal: 2 }, reason: "missingTimestamp" }],
+      unplaced: [{ origin: { ...origin, inputOrdinal: 2 }, reason: "missingTimestamp", message: null }],
       edges: [], coverageGaps: [],
     });
     expect(timeline.items[0]?.origin).toMatchObject({ inputOrdinal: 0 });
@@ -273,7 +273,12 @@ describe("resolveOriginRecords: the strict field join", () => {
     expect(() => assertUnifiedTimelineShape({
       items: [{ ...itemOf(originOf(record(42))), origin }],
       unplaced: [], edges: [], coverageGaps: [],
-    })).toThrow(/inputOrdinal/);
+    })).toThrow("Invalid unified timeline: items[0].origin.inputOrdinal");
+    expect(() => assertUnifiedTimelineShape({
+      items: [],
+      unplaced: [{ origin, reason: "missingTimestamp", message: null }],
+      edges: [], coverageGaps: [],
+    })).toThrow("Invalid unified timeline: unplaced[0].origin.inputOrdinal");
   });
 
   it("reports identical duplicates, such as the same archive loaded twice, as one ambiguous reference with every candidate", () => {
@@ -1048,6 +1053,35 @@ describe("linkCountsByRecord", () => {
       return { linked, partner, uncorrelated, quiet, loaded, origins, partners };
     }
     const gapOn = (id: string, reason = FAN_OUT) => ({ source: id, reason });
+
+    it.each(["link", "gap"])("limits uncertainty to the claimed lane and the conflicting slot for a %s", (kind) => {
+      const slot = record(42);
+      const claimed = record(42, { id: 2, channel: "Application" });
+      const sibling = record(43);
+      const other = record(44, { channel: "Security" });
+      const loaded = [claimed, sibling, slot, other];
+      const index = indexOf(loaded, [slot, claimed, sibling, other]);
+      const conflict = originOf(claimed, { inputOrdinal: 0 });
+      const origins = new Map([
+        ["conflict", conflict],
+        ["verified", originOf(slot, { inputOrdinal: 0 })],
+      ]);
+      const partners = new Map<string, number>();
+      if (kind === "link") partners.set("conflict", 2);
+      const gaps = kind === "gap" ? classifyCoverageGaps([gapOn("conflict")], 1) : CLEAR_GAPS;
+      const counts = () => linkCountsByRecord(partners, origins, index, complete(loaded, gaps));
+
+      expect(resolveOriginRecords(conflict, index)).toEqual({ kind: "unresolvedInput" });
+      const result = counts();
+      expect(result.counts.size).toBe(0);
+      expect(recordLinkStatus(result, claimed)).toEqual({ kind: "unknown" });
+      expect(recordLinkStatus(result, sibling)).toEqual({ kind: "none" });
+      expect(recordLinkStatus(result, other)).toEqual({ kind: "none" });
+      expect(recordLinkStatus(result, slot)).toEqual({ kind: "unknown" });
+
+      partners.set("verified", 1);
+      expect(recordLinkStatus(counts(), slot)).toEqual({ kind: "linked", count: 1, atLeast: true });
+    });
 
     it.each(["link", "gap"])("keeps an invalid input slot unknown for a %s", (kind) => {
       const row = record(42);
@@ -2041,9 +2075,9 @@ describe("originsNaming: the origins of a list of entries that name one record (
   it("names an event record by the origin whose fields are the record's own, and no other", () => {
     const [one, two] = [record(1), record(2)];
     const items = [itemOf(originOf(one)), itemOf(originOf(two))];
-    expect(originsNaming(one, items)).toEqual(new Set([idOf(originOf(one))]));
-    expect(originsNaming(two, items)).toEqual(new Set([idOf(originOf(two))]));
-    expect(originsNaming(record(3), items)).toEqual(new Set());
+    expect(originsNaming(one, items).naming).toEqual(new Set([idOf(originOf(one))]));
+    expect(originsNaming(two, items).naming).toEqual(new Set([idOf(originOf(two))]));
+    expect(originsNaming(record(3), items).naming).toEqual(new Set());
   });
 
   it("names every origin that names it: identical entries read twice are several, and none is picked", () => {
@@ -2052,29 +2086,30 @@ describe("originsNaming: the origins of a list of entries that name one record (
       itemOf(originOf(one, { stableId: "copy-a" })),
       itemOf(originOf(one, { stableId: "copy-b" })),
     ];
-    expect(originsNaming(one, items)).toEqual(new Set(["copy-a", "copy-b"].map((stableId) => idOf(originOf(one, { stableId })))));
-    expect(originsNaming(one, items).size).toBe(2);
+    expect(originsNaming(one, items).naming).toEqual(new Set(["copy-a", "copy-b"].map((stableId) => idOf(originOf(one, { stableId })))));
+    expect(originsNaming(one, items).naming.size).toBe(2);
+    expect(originsNaming(one, items).unresolved).toBe(false);
   });
 
   it("never reads a stable id: an origin with the record's number but another field does not name it", () => {
     const one = record(1);
-    expect(originsNaming(one, [itemOf(originOf(one, { channel: "Security" }))])).toEqual(new Set());
-    expect(originsNaming(one, [itemOf(originOf(one, { recordId: 2, recordIdText: "2" }))])).toEqual(new Set());
+    expect(originsNaming(one, [itemOf(originOf(one, { channel: "Security" }))]).naming).toEqual(new Set());
+    expect(originsNaming(one, [itemOf(originOf(one, { recordId: 2, recordIdText: "2" }))]).naming).toEqual(new Set());
   });
 
   it("names an archive text row by the strict log matcher, and an event origin never names it", () => {
     const row = logRecord(7);
     const items = [itemOf(logOrigin(7)), itemOf(logOrigin(8)), itemOf(originOf(record(7)))];
-    expect(originsNaming(row, items)).toEqual(new Set([idOf(logOrigin(7))]));
-    expect(originsNaming(row, [itemOf(logOrigin(7, { file: "C:\\Logs\\Other.log" }))])).toEqual(new Set());
+    expect(originsNaming(row, items).naming).toEqual(new Set([idOf(logOrigin(7))]));
+    expect(originsNaming(row, [itemOf(logOrigin(7, { file: "C:\\Logs\\Other.log" }))]).naming).toEqual(new Set());
   });
 
   it("never lets a log origin name an event record", () => {
-    expect(originsNaming(record(7), [itemOf(logOrigin(7))])).toEqual(new Set());
+    expect(originsNaming(record(7), [itemOf(logOrigin(7))]).naming).toEqual(new Set());
   });
 
   it("names nothing from no entries", () => {
-    expect(originsNaming(record(1), [])).toEqual(new Set());
+    expect(originsNaming(record(1), []).naming).toEqual(new Set());
   });
 
   it("is the one definition: the dock model imports it and holds no copy", () => {

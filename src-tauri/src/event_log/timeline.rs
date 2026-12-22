@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use super::event_node::extract_event_identity;
 use super::models::{EvtxLevel, EvtxOriginKind, EvtxRecord};
 
-const TIMELINE_CORRELATION_PROJECTION_SOURCE: &str = "timeline-correlation-projection";
+pub(crate) const TIMELINE_CORRELATION_PROJECTION_SOURCE: &str = "timeline-correlation-projection";
 const MAX_TIMELINE_MESSAGE_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_SERIALIZED_TIMELINE_ITEM_BYTES: usize = 128 * 1024;
 const MAX_TIMELINE_IDENTITY_TEXT_BYTES: usize = 256;

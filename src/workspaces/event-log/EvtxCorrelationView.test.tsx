@@ -1009,6 +1009,7 @@ describe("selecting a log entry's record from the plot (F3, an archive text row 
     channel: FILE,
     provider: "CcmExec",
     computer: "",
+    timestampEpoch: T0 + 3_000,
     ...overrides,
   });
   /** A chain of the event (1) and the log entry (line 4) of `file`, linked by an exact edge. */
@@ -1059,6 +1060,18 @@ describe("selecting a log entry's record from the plot (F3, an archive text row 
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
   });
 
+  it.each([T0 + 3_001, null])("keeps the selection when a placed log marker's replacement has epoch %s", (timestampEpoch) => {
+    const event = recordFor(1);
+    seedStore([event, archiveRow(4)]);
+    useEvtxStore.setState({ selectedRecordId: event.id });
+    show(chainWithLog());
+    const marker = logMarker();
+    act(() => useEvtxStore.setState({ records: [event, archiveRow(4, { id: 999, timestampEpoch })] }));
+    fireEvent.click(marker);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(event.id);
+    expect(status()).toHaveTextContent("No loaded log record matches this entry, so no record is selected.");
+  });
+
   it("selects nothing and says several rows match when two identical archive rows do", () => {
     seedStore([recordFor(1), archiveRow(4), archiveRow(4, { id: 999 })]);
     show(chainWithLog());
@@ -1085,7 +1098,7 @@ describe("selecting a log entry's record from the plot (F3, an archive text row 
   });
 
   it("shares the dock's resolver rather than keeping a matcher of its own", () => {
-    expect(viewSource).toMatch(/resolveMarkerClick\(item\.origin, useEvtxStore\.getState\(\)\.records\)/);
+    expect(viewSource).toMatch(/resolveMarkerClick\(item\.origin, useEvtxStore\.getState\(\)\.records,\s*\{\s*timestampMs: item\.timestampMs,?\s*\}\)/);
     expect(viewSource).not.toMatch(/logOriginNamesRecord/);
   });
 

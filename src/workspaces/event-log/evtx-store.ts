@@ -1353,6 +1353,7 @@ function pruneRecordScope(
       scope.counts.noUsableIdentity,
       scope.counts.bounded,
       scope.counts.unresolved,
+      scope.counts.unverifiedInputs,
     ),
   };
 }

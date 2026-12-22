@@ -623,11 +623,16 @@ export function describeScopeCounts(
       `${events(counts.noUsableIdentity)} cannot be matched to a loaded event: no usable record identity.`,
     );
   }
-  const unresolved = counts.unresolved ?? 0;
-  if (unresolved > 0) {
-    // No absence is claimed: the record these name was never looked for, so it may well be loaded.
+  const unverifiedInputs = counts.unverifiedInputs ?? 0;
+  const unread = (counts.unresolved ?? 0) - unverifiedInputs;
+  if (unread > 0) {
     sentences.push(
-      `${entries(unresolved)} could not be matched to a record because ${unresolved === 1 ? "its timeline item was" : "their timeline items were"} not read.`,
+      `${entries(unread)} could not be matched to a record because ${unread === 1 ? "its timeline item was" : "their timeline items were"} not read.`,
+    );
+  }
+  if (unverifiedInputs > 0) {
+    sentences.push(
+      `${entries(unverifiedInputs)} could not be matched because ${unverifiedInputs === 1 ? "its original input record" : "their original input records"} could not be verified.`,
     );
   }
   if (counts.ambiguous > 0) {

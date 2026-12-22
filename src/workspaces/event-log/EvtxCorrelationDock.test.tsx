@@ -960,6 +960,18 @@ describe("a click on the marker of a log entry (F0)", () => {
     expect(queryWindow.mock.calls[1]![1]).toBe(T + 2_000 - 75_000);
   });
 
+  it.each([T + 2_001, null])("keeps the selection when a placed log marker's replacement has epoch %s", async (timestampEpoch) => {
+    const records = allRecords();
+    seedRecords([...records, archiveRow(4)], 1);
+    renderDock({ items: [...scene(), logItem(4)] });
+    await ready();
+    const marker = logMarker();
+    act(() => useEvtxStore.setState({ records: [...records, archiveRow(4, { id: 899, timestampEpoch })] }));
+    fireEvent.click(marker);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(1);
+    expect(logMarker()).toHaveAccessibleName(/no loaded record matches, so activating it selects nothing$/);
+  });
+
   it("announces the grid selection after an ambiguous archive click at the same instant", async () => {
     const event = recordFor(3);
     const copy = archiveRow(4, { id: 899 });
