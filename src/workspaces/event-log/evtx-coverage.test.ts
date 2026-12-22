@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   assertParseResultShape,
+  coverageForDisplay,
   countCoverageGapMessages,
   formatCoverageGap,
   mergeCoverageGaps,
@@ -537,6 +538,23 @@ describe("typed tail coverage", () => {
     expect(combined).toEqual([unqualified, remote]);
     expect(mergeDiagnosisCoverageGaps([total(source, "9007199254741004")], [], [], combined))
       .toEqual([unqualified, remote, total(source, "9007199254741004")]);
+  });
+
+  it("keeps mirrored polling out of displayed gaps", () => {
+    const polling = { source: "System", kind: "tailPollingFallback" as const, reason: "using polling" };
+    const message = formatCoverageGap(polling);
+    expect(coverageForDisplay([message], [], [polling])).toEqual({
+      gaps: [], tailTotals: [], polling: [message], gapCount: 0,
+    });
+  });
+
+  it("counts a mirrored tail omission summary once alongside an independent read error", () => {
+    const summary = total("System", "3");
+    const message = formatCoverageGap(summary);
+    const error = "System: read interrupted";
+    expect(coverageForDisplay([message, error], [], [summary])).toEqual({
+      gaps: [error], tailTotals: [message], polling: [], gapCount: 2,
+    });
   });
 
   it("keeps a successful polling fallback out of diagnosis gaps", () => {

@@ -154,7 +154,10 @@ pub fn record_from_parts(
         .or(payload)
         .unwrap_or(fallback_message);
 
-    let mapped = super::maps::apply_registered(maps, channel, &provider, event_id, parsed);
+    let mapped = system
+        .event_id
+        .map(|id| super::maps::apply_registered(maps, channel, &provider, id, parsed))
+        .unwrap_or_default();
 
     EvtxRecord {
         id: 0, // assigned by commands.rs after sorting
@@ -167,6 +170,7 @@ pub fn record_from_parts(
         // forwarded event names the channel it came from rather than the one holding it.
         channel: channel.to_string(),
         event_id,
+        event_id_missing: system.event_id.is_none(),
         level,
         computer,
         message,

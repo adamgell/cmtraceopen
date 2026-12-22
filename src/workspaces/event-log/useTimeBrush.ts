@@ -97,6 +97,7 @@ export function useTimeBrush<Plot>({
   source, axisOf, busy, resetKey, resizeAppliedRange, click, onPointerHover, clearHover, onPlotKey,
 }: TimeBrushOptions<Plot>) {
   const timeRange = useEvtxStore((s) => s.timeRange);
+  const brushRevision = useEvtxStore((s) => s.brushRevision);
   const setTimeRange = useEvtxStore((s) => s.setTimeRange);
   const [focused, setFocused] = useState(false);
   const [keyboardMode, setKeyboardMode] = useState(false);
@@ -132,7 +133,7 @@ export function useTimeBrush<Plot>({
     ? spanOfIndices(pointer.anchor, pointer.current)
     : key === null ? null : draftSpan(key);
   const draftRange = pointer?.kind === "resize"
-    ? pointer.draft
+    ? pointer.original === timeRange ? pointer.draft : null
     : draft === null ? null : rangeOfSpan(axis, draft);
   const draftOnPlot = ready && draftRange !== null ? rangeOnPlot(axis, draftRange) : null;
 
@@ -232,7 +233,9 @@ export function useTimeBrush<Plot>({
     if (captureRef.current?.id !== event.pointerId || pointer === null) return;
     const releaseBrush = pointer.kind === "pending" && startsBrush(event, pointer.startX);
     finishPointer(!releaseBrush && key?.anchor != null);
-    if (!ready) return;
+    const current = useEvtxStore.getState();
+    if (!ready || current.isLoading || current.brushRevision !== brushRevision) return;
+    if (pointer.kind === "resize" && pointer.original !== current.timeRange) return;
     if (pointer.kind === "pending" && !releaseBrush) {
       click?.select(event, view);
       return;
@@ -275,6 +278,8 @@ export function useTimeBrush<Plot>({
     if (event.key === "Enter") {
       event.preventDefault();
       finishPointer();
+      const current = useEvtxStore.getState();
+      if (current.isLoading || current.brushRevision !== brushRevision) return;
       setKeys({ cursor: state.cursor, anchor: null });
       commit(spanToApply(state));
     } else if (BRUSH_KEYS.includes(event.key)) {

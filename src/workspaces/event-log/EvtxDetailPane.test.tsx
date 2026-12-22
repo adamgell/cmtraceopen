@@ -544,6 +544,20 @@ describe("EvtxDetailPane rail extras", () => {
     );
   });
 
+  it("withholds Same ID for a missing Event ID and shows one occurrence for genuine zero", () => {
+    const rows = [
+      rec(0, { eventId: 0, message: "" }),
+      rec(1, { eventId: 0, eventIdMissing: true, message: "" }),
+    ];
+    useEvtxStore.setState({ records: rows, selectedRecordId: 1 });
+    render(<EvtxDetailPane visibleRecords={rows} />);
+    expect.soft(screen.queryByText("(no event ID)")).toBeInTheDocument();
+    expect.soft(screen.queryByRole("group", { name: "Same ID" })).toBeNull();
+    act(() => useEvtxStore.getState().setSelectedRecordId(0));
+    expect(screen.getByText("Event 0")).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Same ID" })).toHaveTextContent(/(?:^|\D)1 occurrence\b/);
+  });
+
   it("counts same ID and provider occurrences, never binning a record without a timestamp", () => {
     const withBad = [...records, rec(3, { timestampEpoch: null }), rec(4, { provider: "Other" })];
     useEvtxStore.setState({ records: withBad });

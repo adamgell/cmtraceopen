@@ -101,6 +101,20 @@ const build = (records: EvtxRecord[], field: SwimlaneField = "provider") =>
   buildSwimlanes(records, field, "utc", undefined, NOW);
 
 describe("lane keys", () => {
+  it("separates a missing Event ID from genuine zero in lanes, groups and dot text", () => {
+    const missing = { ...rec({ eventId: 0 }), eventIdMissing: true };
+    const zero = rec({ eventId: 0 });
+    const ten = rec({ eventId: 10 });
+    const rows = [missing, ten, zero];
+    const scene = build(rows, "eventId");
+    expect(scene.placed).toBe(3);
+    expect.soft(scene.lanes.map((lane) => lane.label)).toEqual(["0", "10", "(no event ID)"]);
+    expect.soft(buildGroupedRows(rows, ["eventId"], new Set(), "utc").flatMap((row) =>
+      row.kind === "group" ? [row.label] : [],
+    ).sort()).toEqual(["(no event ID)", "0", "10"]);
+    expect.soft(describeDot(missing, "utc", 0)).toContain("P (no event ID) · System");
+    expect(describeDot(zero, "utc", 0)).toContain("P 0 · System");
+  });
   it("name an empty provider or channel, and write the event ID as plain digits", () => {
     expect(laneKeyOf(rec({ provider: "" }), "provider")).toBe("(no provider)");
     expect(laneKeyOf(rec({ channel: "" }), "channel")).toBe("(no channel)");
@@ -225,6 +239,15 @@ describe("the Other lane", () => {
 });
 
 describe("the ledger of placed and untimed events", () => {
+  it.each([42, 0])("excludes timed archive text while retaining real Event ID %i", (eventId) => {
+    const event = rec({ originKind: "event", eventId });
+    const text = rec({ originKind: "log", eventId: 0 });
+    const scene = build([text, event], "eventId");
+    expect(scene.axis.placed).toBe(1);
+    expect.soft(scene.placed).toBe(scene.axis.placed);
+    expect(scene.lanes.map((lane) => [lane.id, lane.records])).toEqual([[String(eventId), [event]]]);
+  });
+
   it("accounts for every record given: lanes plus untimed", () => {
     const records = [
       ...many("a", 4),

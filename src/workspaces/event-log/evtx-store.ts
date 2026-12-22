@@ -3294,19 +3294,16 @@ useEvtxStore.subscribe((state, previous) => {
   }
 });
 
-// Clear applied criteria when loading starts. A visible loading state cancels gestures too,
-// but React can batch both ends of a load. Mark the replacement grid at completion so even
-// that case retires drafts. A preflight failure can advance loadGeneration without a load.
+// Retire drafts as soon as loading starts and publish the replacement grid at completion,
+// even when React batches both transitions. A refused preflight changes only loadGeneration.
 useEvtxStore.subscribe((state, previous) => {
   const sourceChanged =
     (state.sourceMode !== previous.sourceMode ||
       state.remoteMachine !== previous.remoteMachine ||
       state.sourcePaths !== previous.sourcePaths) &&
     sourceKeyOf(state) !== sourceKeyOf(previous);
-  if (sourceChanged || (previous.isLoading && !state.isLoading)) {
+  if (sourceChanged || previous.isLoading !== state.isLoading) {
     useEvtxStore.setState({ timeRange: null, recordScope: null, brushRevision: state.brushRevision + 1 });
-  } else if (!previous.isLoading && state.isLoading && (state.timeRange !== null || state.recordScope !== null)) {
-    useEvtxStore.setState({ timeRange: null, recordScope: null });
   }
 });
 

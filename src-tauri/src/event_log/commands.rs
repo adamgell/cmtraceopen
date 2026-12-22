@@ -2608,6 +2608,7 @@ mod tests {
             provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider".into(),
             channel: "Application".into(),
             event_id: 75,
+            event_id_missing: false,
             level: super::super::models::EvtxLevel::Information,
             computer: "WIN-TEST".into(),
             message: message.into(),

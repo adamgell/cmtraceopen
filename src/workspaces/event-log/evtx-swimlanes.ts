@@ -7,8 +7,8 @@
  *   through the same zone, and keeps its edges. A lane dot sits at `fractionAt(axis, time)`, the
  *   bucket-wise position the brush overlay (`rangeOnPlot`) uses, so a dot and the wash over it can
  *   never disagree, including across a DST change on a chart of whole days.
- * - A record with no usable timestamp cannot be placed. It is in `untimed` and in no lane, so the
- *   lane counts plus `untimed` are the records given (`placed + untimed`, as in the histogram).
+ * - The histogram and lanes both exclude archive text. Events without a usable timestamp
+ *   count toward `untimed` only, so `placed + untimed` accounts for every event.
  *   Lanes are ranked by what is placed, so a lane never ranks on events it cannot show.
  * - Lanes are the top 12 keys by count and then one "Other" lane folding the rest, except that
  *   when only one key would fold it keeps its own lane: "Other (1 lane)" would hide one name for
@@ -20,7 +20,7 @@
  *   every merge, so an id read now may name another event after the next batch; whoever selects a
  *   record reads `.id` at the moment of the click.
  */
-import { hasUsableTimestamp } from "./evtx-filter";
+import { eventIdLabel, hasUsableTimestamp, isEventRecord, MISSING_EVENT_ID } from "./evtx-filter";
 import {
   HISTOGRAM_STACK_ORDER,
   buildHistogram,
@@ -86,7 +86,7 @@ export function laneKeyOf(record: EvtxRecord, field: SwimlaneField): string {
     case "channel":
       return record.channel || "(no channel)";
     case "eventId":
-      return String(record.eventId);
+      return eventIdLabel(record);
   }
 }
 
@@ -122,9 +122,9 @@ export interface SwimlaneScene {
   /** The histogram of the same records: the domain, edges, ladder labels and year rule. */
   axis: EvtxHistogram;
   lanes: readonly SwimlaneLane[];
-  /** Records in a lane. `placed + untimed` is the number of records given. */
+  /** Events in a lane. `placed + untimed` is the number of input events. */
   placed: number;
-  /** Records with no usable timestamp: in no lane. */
+  /** Events with no usable timestamp, in no lane. */
   untimed: number;
   /** Distinct keys before folding. */
   keyCount: number;
@@ -139,7 +139,12 @@ const EMPTY_SCENE_COUNTS: LevelCounts = {
 };
 
 function compareKeys(a: string, b: string, field: SwimlaneField): number {
-  if (field === "eventId") return Number(a) - Number(b);
+  if (field === "eventId") {
+    if (a === b) return 0;
+    if (a === MISSING_EVENT_ID) return 1;
+    if (b === MISSING_EVENT_ID) return -1;
+    return Number(a) - Number(b);
+  }
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
@@ -166,7 +171,7 @@ export function buildSwimlanes(
   const keyOfRecord = new Int32Array(records.length).fill(-1);
   for (let index = 0; index < records.length; index += 1) {
     const record = records[index];
-    if (!hasUsableTimestamp(record)) continue;
+    if (!isEventRecord(record) || !hasUsableTimestamp(record)) continue;
     const key = laneKeyOf(record, field);
     let id = idOfKey.get(key);
     if (id === undefined) {
@@ -402,7 +407,7 @@ export function describeDot(record: EvtxRecord, mode: EvtxTimeZoneMode, more: nu
   if (!hasUsableTimestamp(record)) return "No usable timestamp";
   return (
     `${formatEventTime(record.timestampEpoch, mode)} · ${record.level} · ` +
-    `${record.provider || "(no provider)"} ${record.eventId} · ${record.channel || "(no channel)"} ` +
+    `${record.provider || "(no provider)"} ${eventIdLabel(record)} · ${record.channel || "(no channel)"} ` +
     `(${timeZoneLabel(mode, record.timestampEpoch)})` +
     (more > 0 ? ` · +${formatCount(more)} more within ${HIT_SLOP_PX} px` : "")
   );

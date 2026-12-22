@@ -58,6 +58,8 @@ pub(super) struct ComparisonRecord<'a> {
     provider: &'a str,
     channel: &'a str,
     event_id: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    event_id_missing: bool,
     level: EvtxLevel,
     #[serde(skip_serializing_if = "Option::is_none")]
     timestamp: Option<&'a str>,
@@ -107,6 +109,7 @@ impl ComparisonProjection {
             provider: &record.provider,
             channel: &record.channel,
             event_id: record.event_id,
+            event_id_missing: record.event_id_missing,
             level: record.level,
             timestamp: has(Field::Timestamp).then_some(record.timestamp.as_str()),
             event_record_id_text: has(Field::RecordId)
@@ -175,6 +178,8 @@ pub(super) struct ComparisonCountRecord {
     provider: String,
     channel: String,
     event_id: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    event_id_missing: bool,
     level: EvtxLevel,
 }
 
@@ -214,6 +219,7 @@ impl QueryBatch {
                 provider: header.provider,
                 channel: channel.to_string(),
                 event_id: header.event_id,
+                event_id_missing: system.event_id.is_none(),
                 level: header.level,
             });
             return;

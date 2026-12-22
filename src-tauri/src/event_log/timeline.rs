@@ -222,7 +222,9 @@ fn missing_record_digest(record: &EvtxRecord) -> String {
         feed(epoch.to_string().as_bytes());
     }
     feed(b"|");
-    feed(record.event_id.to_string().as_bytes());
+    if !record.event_id_missing {
+        feed(record.event_id.to_string().as_bytes());
+    }
     feed(b"|");
     feed(record.provider.as_bytes());
     feed(b"|");
@@ -383,6 +385,7 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
         provider,
         channel,
         event_id,
+        event_id_missing,
         level,
         computer,
         message,
@@ -414,7 +417,7 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
             timestamp_epoch,
             provider,
             channel,
-            event_id,
+            (!*event_id_missing).then_some(*event_id),
             level,
             computer,
             event_data,
@@ -485,6 +488,7 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         process_start_time: record.process_start_time.clone(),
         identity_conflicts,
         event_id: record.event_id,
+        event_id_missing: record.event_id_missing,
         record_id: record.event_record_id,
         record_id_text: record_id_text(record),
         compacted_identities: Default::default(),
@@ -1355,6 +1359,7 @@ mod tests {
             channel: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
                 .to_string(),
             event_id: 76,
+            event_id_missing: false,
             level,
             computer: "TESTHOST-01".to_string(),
             message: message.to_string(),

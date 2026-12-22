@@ -945,6 +945,7 @@ fn record(message: &str) -> EvtxRecord {
         provider: "Provider".into(),
         channel: "Application".into(),
         event_id: 326,
+        event_id_missing: false,
         level: EvtxLevel::Error,
         computer: "HOST".into(),
         message: message.into(),

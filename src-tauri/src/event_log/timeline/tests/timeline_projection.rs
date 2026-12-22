@@ -2,6 +2,85 @@ use super::*;
 use cmtraceopen_parser::unified_timeline::origin_id;
 
 #[test]
+fn event_id_missing_survives_record_serialization() {
+    use super::super::super::rendered::parse_xml_to_record;
+    use cmtraceopen_parser::eventmap::MapRegistry;
+
+    for (field, missing) in [
+        ("<EventID Qualifiers='16384'>0</EventID>", false),
+        ("", true),
+        ("<EventID>broken</EventID>", true),
+    ] {
+        let xml = format!(
+            "<Event><System>{field}</System><EventData><Data Name='EventID'>0</Data></EventData></Event>"
+        );
+        let record = parse_xml_to_record(&xml, "System", &MapRegistry::new(), None).unwrap();
+        let wire = serde_json::to_value(record).unwrap();
+        assert_eq!(wire["eventId"], 0);
+        assert_eq!(
+            wire["eventIdMissing"].as_bool().unwrap_or(false),
+            missing,
+            "{xml}"
+        );
+    }
+}
+
+#[test]
+fn tabular_exports_distinguish_missing_event_id_from_zero() {
+    use super::super::super::export::{export_records, ExportFormat};
+
+    let mut known = record(1_000, "same", EvtxLevel::Information);
+    known.event_id = 326;
+    known.event_id_missing = false;
+    let mut zero = known.clone();
+    zero.event_id = 0;
+    let mut missing = zero.clone();
+    missing.event_id_missing = true;
+    let records = [missing, zero, known];
+    let ids = [
+        (ExportFormat::Csv, ","),
+        (ExportFormat::Tsv, "\t"),
+        (ExportFormat::Html, "</td><td>"),
+    ]
+    .map(|(format, separator)| {
+        export_records(&records, format)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .filter_map(|row| row.split(separator).nth(2))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(ids, [["", "0", "326"]; 3]);
+}
+
+#[test]
+fn projected_missing_event_id_stays_distinct_from_zero() {
+    let mut zero = record(1_000, "same", EvtxLevel::Information);
+    zero.event_record_id = 0;
+    zero.event_id = 0;
+    let mut missing = zero.clone();
+    missing.event_id_missing = true;
+    let project = |row: &EvtxRecord| {
+        let mut builder = TimelineBuilder::default();
+        builder.push_analysis_record(row, true);
+        builder.finish().items.remove(0).origin
+    };
+    let known = project(&zero);
+    let unknown = project(&missing);
+    assert_ne!(origin_id(&known), origin_id(&unknown));
+    assert!(event_record_fields(&known) != event_record_fields(&unknown));
+    assert!(serde_json::to_value(&known)
+        .unwrap()
+        .get("eventIdMissing")
+        .is_none());
+    assert_eq!(
+        serde_json::to_value(&unknown).unwrap()["eventIdMissing"],
+        true
+    );
+}
+
+#[test]
 fn projected_epoch_and_missing_clock_keep_navigation_ids_across_chunks() {
     let undated = record(None, "undated", EvtxLevel::Information);
     let mut epoch = undated.clone();

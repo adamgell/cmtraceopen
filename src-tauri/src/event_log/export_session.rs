@@ -670,6 +670,7 @@ mod tests {
             provider: "Provider".to_string(),
             channel: "Application".to_string(),
             event_id: 100,
+            event_id_missing: false,
             level: EvtxLevel::Information,
             computer: "TESTHOST".to_string(),
             message: message.to_string(),

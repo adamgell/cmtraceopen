@@ -243,20 +243,29 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
     expect(storeRange()).toEqual(rangeOf(3, 7));
   });
 
-  it("discards a drag across a batched reload of the same path and immediately uses the new grid", () => {
+  it.each(["drag", "keyboard"] as const)("discards a %s commit during a batched reload and immediately uses the new grid", (gesture) => {
     vi.useFakeTimers({ now: PINNED_NOW });
     useEvtxStore.setState({ sourceMode: "files", sourcePaths: ["same.evtx"] });
     const { rerender } = mount();
-    down(slider(), x(3));
-    move(slider(), x(7));
+    const plot = slider();
+    if (gesture === "drag") {
+      down(plot, x(3));
+      move(plot, x(7));
+    } else {
+      fireEvent.focus(plot);
+      key(plot, "ArrowLeft", { shiftKey: true });
+    }
+    expect(layer(name, "wash")?.dataset.evtxDraft).toBe("true");
     const fresh = records.map((row) => ({ ...row, timestampEpoch: row.timestampEpoch! + 5 * DAY }));
     act(() => {
       useEvtxStore.setState({ isLoading: true });
       syncStore(fresh);
       useEvtxStore.setState({ isLoading: false });
+      if (gesture === "drag") up(plot, x(7));
+      else key(plot, "Enter");
       rerender(stack(fresh));
     });
-    up(slider(), x(7));
+    expect.soft(setTimeRangeSpy).not.toHaveBeenCalled();
     expect.soft(storeRange()).toBeNull();
     down(slider(), x(5));
     move(slider(), x(8));

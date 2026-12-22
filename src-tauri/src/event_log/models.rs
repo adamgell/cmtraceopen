@@ -188,6 +188,9 @@ pub struct EvtxRecord {
     pub provider: String,
     pub channel: String,
     pub event_id: u32,
+    /// System/EventID was absent or could not be parsed. Zero itself is valid.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub event_id_missing: bool,
     pub level: EvtxLevel,
     pub computer: String,
     pub message: String,

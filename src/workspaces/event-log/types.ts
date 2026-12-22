@@ -9,6 +9,8 @@ export interface EvtxRecord {
   provider: string;
   channel: string;
   eventId: number;
+  /** True when System/EventID was absent or invalid. Zero is a valid ID. */
+  eventIdMissing?: boolean;
   level: EvtxLevel;
   computer: string;
   message: string;
@@ -60,7 +62,7 @@ export interface EvtxField {
 /** Fields used by the shared visibility predicate and its searchable columns. */
 export type EvtxFilterRecord = Pick<
   EvtxRecord,
-  "timestampEpoch" | "provider" | "channel" | "eventId" | "level" | "originKind"
+  "timestampEpoch" | "provider" | "channel" | "eventId" | "eventIdMissing" | "level" | "originKind"
 > &
   Partial<Pick<
     EvtxRecord,

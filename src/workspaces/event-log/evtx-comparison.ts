@@ -254,7 +254,9 @@ export function createAggregator(
           // is 0), and the Distinct IDs tile and the channel figures leave it out the same way.
           if (isEventRecord(candidate)) {
             channels.set(candidate.channel, (channels.get(candidate.channel) ?? 0) + 1);
-            distinctEvents.add(eventIdentityKey(candidate.provider, candidate.eventId));
+            if (!candidate.eventIdMissing) {
+              distinctEvents.add(eventIdentityKey(candidate.provider, candidate.eventId));
+            }
           }
         }
       }

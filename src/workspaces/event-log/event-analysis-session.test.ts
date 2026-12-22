@@ -265,7 +265,8 @@ describe("buildEventLogAnalysisSession", () => {
       timestampEpoch: 1_755_523_200_000,
       provider: "Example Provider",
       channel: "Application",
-      eventId: 42,
+      eventId: 0,
+      eventIdMissing: true,
       level: "Information",
       computer: "TEST-PC",
       message: "An ordinary event with an oversized raw XML envelope",
@@ -294,6 +295,7 @@ describe("buildEventLogAnalysisSession", () => {
         record: EvtxRecord;
         originalSerializedBytes: number | null;
       }>;
+      expect(outboundRecords[0].record).toMatchObject({ eventId: 0, eventIdMissing: true, rawXml: "" });
       expect(outboundRecords[0].originalSerializedBytes).toBe(
         expectedOriginalBytes,
       );

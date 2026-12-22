@@ -420,15 +420,16 @@ export function coverageForDisplay(
   const tailDetails = tailGaps.filter(
     (gap) => !isTailOmissionSummary(gap) && gap.kind !== "tailPollingFallback",
   );
+  const tailTotals = tailGaps.filter(isTailOmissionSummary).map(formatCoverageGap).sort();
+  const polling = [...new Set(tailGaps.filter((gap) => gap.kind === "tailPollingFallback").map(formatCoverageGap))];
+  const displayedSeparately = new Set([...tailTotals, ...polling].map((message) => message.trim()));
   const gaps = [...new Set([
     ...tailDetails.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
     ...structuredGaps.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
-    ...legacyGaps,
+    ...legacyGaps.filter((message) => !displayedSeparately.has(message.trim())),
     ...tailDetails.map(formatCoverageGap),
     ...structuredGaps.map(formatCoverageGap),
   ])];
-  const tailTotals = tailGaps.filter(isTailOmissionSummary).map(formatCoverageGap).sort();
-  const polling = [...new Set(tailGaps.filter((gap) => gap.kind === "tailPollingFallback").map(formatCoverageGap))];
   return { gaps, tailTotals, polling, gapCount: gaps.length + tailTotals.length };
 }
 
@@ -443,15 +444,7 @@ export function countCoverageGapMessages(
   tail: readonly EvtxCoverageGap[],
   structured: readonly EvtxCoverageGap[],
 ): number {
-  const messages = new Set(legacy.map((line) => line.trim()));
-  const keys = new Set<string>();
-  for (const group of [structured, tail]) {
-    for (const gap of group) {
-      messages.delete(formatCoverageGap(gap).trim());
-      if (gap.kind !== "tailPollingFallback") keys.add(coverageGapKey(gap));
-    }
-  }
-  return messages.size + keys.size;
+  return coverageForDisplay(legacy, structured, tail).gapCount;
 }
 
 /**

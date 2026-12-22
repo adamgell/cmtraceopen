@@ -110,6 +110,16 @@ export function levelsAfterToggle(
   return next.size === 0 ? new Set(EVTX_LEVELS) : next;
 }
 
+export const MISSING_EVENT_ID = "(no event ID)";
+
+export function eventIdLabel(record: EvtxRecord): string {
+  return record.eventIdMissing ? MISSING_EVENT_ID : String(record.eventId);
+}
+
+export function compareEventIds(a: EvtxRecord, b: EvtxRecord): number {
+  return Number(!!a.eventIdMissing) - Number(!!b.eventIdMissing) || a.eventId - b.eventId;
+}
+
 export function sortRecords(
   records: readonly EvtxRecord[],
   field: EvtxSortField,
@@ -122,7 +132,7 @@ export function sortRecords(
         comparison = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
         break;
       case "eventId":
-        comparison = a.eventId - b.eventId;
+        comparison = compareEventIds(a, b);
         break;
       case "level":
         comparison = EVTX_LEVEL_RANK[a.level] - EVTX_LEVEL_RANK[b.level];
@@ -391,7 +401,7 @@ export function parseEventIdSelectors(raw: string): EvtxEventIdSelectorParseResu
   return { selectors, invalid };
 }
 function eventIdMatchesSelectors(record: EvtxFilterRecord, parsed: EvtxEventIdSelectorParseResult): boolean {
-  if (record.originKind === "log") return false;
+  if (record.originKind === "log" || record.eventIdMissing) return false;
   const { eventId } = record;
   return !parsed.invalid && parsed.selectors.some((selector) =>
     selector.kind === "single"
@@ -921,7 +931,7 @@ function groupValue(
     case "channel":
       return record.channel || "(no channel)";
     case "eventId":
-      return String(record.eventId);
+      return eventIdLabel(record);
     case "day":
       // The same zone the timestamps are displayed in, so an event never appears under a day that
       // disagrees with the time printed beside it.

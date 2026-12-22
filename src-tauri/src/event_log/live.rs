@@ -1421,11 +1421,14 @@ fn query_channel_inner(
                                 .read()
                                 .map_err(|_| "provider store lock was poisoned".to_string())
                                 .and_then(|store| {
+                                    let Some(id) = system.event_id else {
+                                        return Ok(None);
+                                    };
                                     super::parser::describe_event(
                                         &store,
                                         provider,
                                         provider_channel,
-                                        system.event_id.unwrap_or(0),
+                                        id,
                                         system.version,
                                         &event_fields.insertions,
                                     )
@@ -1973,11 +1976,14 @@ fn render_tail_xml<Metadata>(
                 .read()
                 .map_err(|_| "provider store lock was poisoned".to_string())
                 .and_then(|store| {
+                    let Some(id) = system.event_id else {
+                        return Ok(None);
+                    };
                     super::parser::describe_event(
                         &store,
                         provider,
                         provider_channel,
-                        system.event_id.unwrap_or(0),
+                        id,
                         system.version,
                         &event_fields.insertions,
                     )
@@ -4276,6 +4282,7 @@ mod portable_tests {
             provider: "Example.Provider".to_string(),
             channel: "Application".to_string(),
             event_id: 7,
+            event_id_missing: false,
             level: EvtxLevel::Information,
             computer: "HOST".to_string(),
             message: message.to_string(),
@@ -4737,6 +4744,7 @@ mod tests {
             provider: String::new(),
             channel: String::new(),
             event_id: 0,
+            event_id_missing: false,
             level: super::super::models::EvtxLevel::Information,
             computer: String::new(),
             message: String::new(),

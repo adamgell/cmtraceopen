@@ -774,11 +774,26 @@ describe("keeping the overlay and the Time chip in step", () => {
     const label = chipLabel(edge(20), edge(25));
     fireEvent.click(screen.getByRole("button", { name: `Remove ${label}` }));
     expect(storeRange()).toBeNull();
+    expect.soft(wash(container)).toBeNull();
     up(slider, x(17, 0));
 
     expect(storeRange()).toBeNull();
     expect(wash(container)).toBeNull();
     expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a replacement range published in the same batch as a resize release", () => {
+    const { slider } = mount();
+    seedRange(rangeOf(20, 24));
+    down(slider, x(20, 0));
+    move(slider, x(17, 0));
+    const replacement = rangeOf(30, 34);
+    act(() => {
+      useEvtxStore.setState({ timeRange: replacement });
+      up(slider, x(17, 0));
+    });
+    expect(storeRange()).toEqual(replacement);
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
   });
 
   it("clears the overlay when a load starts, which clears the range", () => {
