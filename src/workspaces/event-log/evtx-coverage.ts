@@ -317,9 +317,7 @@ function legacyCoverageGap(value: string, fallbackSource: string): EvtxCoverageG
   const reason = separator > 0 ? message.slice(separator + 2) : message;
   return {
     source: source || fallbackSource,
-    kind: /^source manifest (?:aggregate )?(?:record budget of \d+ records(?: and byte budget of \d+ bytes)?|byte budget of \d+ bytes) (?:was|were) exhausted\b/.test(reason)
-      ? "limitReached"
-      : "record",
+    kind: "record",
     reason,
   };
 }
