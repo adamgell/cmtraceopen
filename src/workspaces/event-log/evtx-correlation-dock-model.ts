@@ -319,9 +319,9 @@ export interface WindowRead {
   pairedCounts: DockCounts | null;
   /** The pair is an earlier session's, shown while a newer one is read. */
   updating: boolean;
-  /** The window's entries by origin id, the first of equal ids winning. */
+  /** One representative per origin, preferring a matching occurrence at the selected instant. */
   byId: Map<string, TimelineItem>;
-  /** The distinct entries read (the values of `byId`), in the order they were read. */
+  /** Distinct representatives in the order their origin ids first appeared. */
   items: TimelineItem[];
   /** The origin ids of the entries that name the record. */
   naming: ReadonlySet<string>;
@@ -365,13 +365,23 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
   const pairedCounts = paired ? counts : null;
   const updating = pairedCounts !== null && pairedCounts.updating;
   const byId = itemsByOriginId(window.items);
-  const items = [...byId.values()];
-
-  // ---- the selected event, in the window ----
   const unmatchable = isUnmatchableEvent(record);
-  const naming = unmatchable ? new Set<string>() : originsNaming(record, items);
-  // Multiple origins remain ambiguous. A sole candidate must also match the selected instant.
-  if (naming.size === 1 && byId.get([...naming][0]!)?.timestampMs !== center) naming.clear();
+  const naming = unmatchable ? new Set<string>() : originsNaming(record, window.items);
+  // Distinct matching origins remain ambiguous even when only one matches the instant.
+  if (naming.size === 1) {
+    const id = [...naming][0]!;
+    let candidate = byId.get(id);
+    if (byId.size < window.items.length) {
+      const centered = window.items.filter((item) =>
+        item.timestampMs === center && timelineOriginId(item.origin) === id &&
+        originsNaming(record, [item]).has(id),
+      );
+      candidate = itemsByOriginId(centered).get(id);
+    }
+    if (candidate?.timestampMs === center) byId.set(id, candidate);
+    else naming.clear();
+  }
+  const items = [...byId.values()];
   const selected: DockSelected = unmatchable
     ? { status: "unmatchable" }
     : naming.size === 1

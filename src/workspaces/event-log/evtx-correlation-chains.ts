@@ -112,6 +112,8 @@ export interface CorrelationChainEdge {
   /** The reduced label of this pair, after every observation of it was combined. */
   strength: CorrelationChainStrength;
   keys: TimelineCorrelationKey[];
+  /** Evidence from observations of this pair only. */
+  evidence: CorrelationEvidenceRow[];
 }
 
 export interface CorrelationChain {
@@ -618,6 +620,7 @@ function toRow(
       right: relation.right,
       strength: relation.strength,
       keys: relation.keys,
+      evidence: relation.evidence,
     })),
     keys: uniqueSorted(
       relations.flatMap((relation) => relation.keys),
