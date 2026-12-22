@@ -156,6 +156,11 @@ describe("columnValue", () => {
 });
 
 describe("the timestamp column", () => {
+  it("leaves the timestamp blank when a projected log omits clock text", () => {
+    const projection = { ...record(), originKind: "log" as const, timestampEpoch: null, timestamp: undefined };
+    expect(columnValue(projection, "timestamp")).toBe("");
+  });
+
   it("leaves an unparsed Windows timestamp blank in both zones", () => {
     for (const originKind of ["event", undefined] as const) {
       const event = record({ originKind, timestamp: "raw-timestamp-only", timestampEpoch: null });

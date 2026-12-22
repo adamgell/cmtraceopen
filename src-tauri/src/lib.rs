@@ -167,6 +167,31 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_window_state::Builder::default().build());
 
+    #[cfg(feature = "event-log")]
+    let builder = {
+        use tauri::Manager as _;
+
+        builder
+            .on_page_load(|webview, payload| {
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                    event_log::commands::retire_query_owner(
+                        &webview.state::<AppState>(),
+                        webview.window().label(),
+                        Some(webview.label()),
+                    );
+                }
+            })
+            .on_window_event(|window, event| {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    event_log::commands::retire_query_owner(
+                        &window.state::<AppState>(),
+                        window.label(),
+                        None,
+                    );
+                }
+            })
+    };
+
     let app = builder
         // Persistent file logging (issue #193): the backend already uses the
         // `log` facade throughout, but no logger backend was ever registered so
@@ -455,6 +480,10 @@ pub fn run() {
             event_log::commands::evtx_query_remote_channels,
             #[cfg(feature = "event-log")]
             event_log::commands::evtx_cancel_channel_query,
+            #[cfg(feature = "event-log")]
+            event_log::commands::evtx_register_channel_query,
+            #[cfg(feature = "event-log")]
+            event_log::commands::evtx_release_channel_query,
             #[cfg(feature = "event-log")]
             event_log::commands::evtx_start_tail,
             #[cfg(feature = "event-log")]
