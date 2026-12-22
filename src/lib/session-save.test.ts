@@ -46,7 +46,7 @@ describe("saveSession", () => {
     const limit = 16 * 1024 * 1024;
     const path = "/tmp/existing.cmtrace";
     const bytes = () => {
-      const write = vi.mocked(writeTextFile).mock.calls.at(-1);
+      const write = vi.mocked(writeTextFile).mock.lastCall;
       if (!write) throw new Error("Expected saveSession to call writeTextFile before measuring session size");
       return new TextEncoder().encode(write[1]).length;
     };

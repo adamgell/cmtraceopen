@@ -25,6 +25,11 @@ const PACKAGE_EXTENSIONS = new Set([
   ".msi",
 ]);
 
+const APPIMAGE_TOOLS = new Set([
+  "linuxdeploy-07333c6-x86_64.AppImage",
+  "linuxdeploy-plugin-appimage.AppImage",
+]);
+
 function fail(message) {
   console.error(message);
   process.exitCode = 1;
@@ -95,6 +100,7 @@ function collectPackages(root, current = root, packages = []) {
       entry.isFile() &&
       PACKAGE_EXTENSIONS.has(extname(entry.name).toLowerCase())
     ) {
+      if (current === resolve(root, "appimage", "tools") && APPIMAGE_TOOLS.has(entry.name)) continue;
       packages.push(relative(root, path));
     }
   }

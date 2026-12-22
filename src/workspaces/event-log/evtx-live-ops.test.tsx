@@ -1219,7 +1219,7 @@ describe("event-log live operations", () => {
         channel: "Application", result: { status: "denied", detail: "Clear denied" },
       });
     expect((await clearChannel("Application", true)).status).toBe("denied");
-    const restored = invoke.mock.calls.filter(([name]) => name === "evtx_start_tail").at(-1)?.[1];
+    const restored = invoke.mock.calls.filter(([name]) => name === "evtx_start_tail").pop()?.[1];
     watch.requestId = requireRequestId(restored?.requestId);
     const original = [missingReceipt(requestId, 0)];
     const receiptGaps = () => {
