@@ -460,6 +460,8 @@ struct RegistryExportSpec {
     file_name: &'static str,
 }
 
+const ENROLLMENTS_EXPORT_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Enrollments";
+
 #[cfg(target_os = "windows")]
 const LIVE_CAPTURE_REGISTRY_EXPORTS: &[RegistryExportSpec] = &[
     RegistryExportSpec {
@@ -507,7 +509,7 @@ const LIVE_CAPTURE_REGISTRY_EXPORTS: &[RegistryExportSpec] = &[
         file_name: "proxy-internet-settings.reg",
     },
     RegistryExportSpec {
-        key_path: r"HKLM\SOFTWARE\Microsoft\Enrollments",
+        key_path: ENROLLMENTS_EXPORT_KEY,
         file_name: "enrollments.reg",
     },
 ];
@@ -854,6 +856,16 @@ fn settle_registry_export(
     outcome: std::io::Result<std::process::Output>,
 ) -> std::io::Result<bool> {
     match outcome {
+        // Only Enrollments treats an empty root as negative evidence. An
+        // exit code alone cannot establish coverage when the exporter also
+        // emitted diagnostics. Do not log the potentially identifying text.
+        Ok(output)
+            if key_path == ENROLLMENTS_EXPORT_KEY
+                && output.status.success()
+                && !output.stderr.iter().all(u8::is_ascii_whitespace) =>
+        {
+            log::warn!("event=dsregcmd_enrollments_export_incomplete reason=stderr");
+        }
         Ok(output) if output.status.success() => {
             log::info!(
                 "event=dsregcmd_registry_export_complete key={} file={}",
@@ -1434,6 +1446,7 @@ extern "system" {
 #[cfg(test)]
 mod tests {
     mod dsregcmd_lab;
+    mod enrollment_export;
 
     #[cfg(windows)]
     #[test]
@@ -2126,8 +2139,7 @@ mod tests {
         Ok(std::process::Output {
             status: exit_status(code),
             stdout: Vec::new(),
-            stderr: b"ERROR: The system was unable to find the specified registry key or value."
-                .to_vec(),
+            stderr: Vec::new(),
         })
     }
 
