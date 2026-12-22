@@ -292,7 +292,7 @@ test.describe("repo screenshots", () => {
     });
 
     const issues = page.locator('[data-dsregcmd-section="findings"]');
-    await expect(issues.getByText("Issues Overview", { exact: true })).toBeVisible();
+    await expect(issues.getByRole("heading", { name: "Findings" })).toBeVisible();
     await captureScreenshot(page, "dsregcmd.png", {
       ready: issues
         .getByRole("article")

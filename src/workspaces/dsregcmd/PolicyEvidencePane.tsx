@@ -87,9 +87,9 @@ export function SectionFrame({
       }}
     >
       <div style={{ padding: "12px 12px", backgroundColor: tokens.colorNeutralBackground3 }}>
-        <div style={{ fontSize: "14px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}>
+        <h2 style={{ margin: 0, fontSize: "14px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}>
           {title}
-        </div>
+        </h2>
         <div style={{ marginTop: "4px", fontSize: "12px", color: tokens.colorNeutralForeground3 }}>
           {caption}
         </div>

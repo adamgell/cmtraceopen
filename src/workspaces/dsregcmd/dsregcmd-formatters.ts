@@ -10,7 +10,6 @@ import type {
   DsregcmdSeverity,
   DsregcmdSourceContext,
 } from "./types";
-import { tokens } from "@fluentui/react-components";
 import {
   buildDiagnosticsGroup,
   buildEndpointConnectivityGroup,
@@ -648,17 +647,6 @@ export function getNgcCaption(result: DsregcmdAnalysisResult): string {
   }
 
   return "Windows Hello fields are shown as readiness context and should not be treated as a failure by default.";
-}
-
-export function getSeverityColor(severity: DsregcmdSeverity) {
-  switch (severity) {
-    case "Error":
-      return { border: tokens.colorPaletteRedBorder2, background: tokens.colorPaletteRedBackground1, text: tokens.colorPaletteRedForeground1 };
-    case "Warning":
-      return { border: tokens.colorPaletteYellowBorder2, background: tokens.colorPaletteYellowBackground1, text: tokens.colorPaletteMarigoldForeground2 };
-    case "Info":
-      return { border: tokens.colorPaletteBlueBorderActive, background: tokens.colorPaletteBlueBackground2, text: tokens.colorPaletteBlueForeground2 };
-  }
 }
 
 /** Severity rank, highest priority first. */

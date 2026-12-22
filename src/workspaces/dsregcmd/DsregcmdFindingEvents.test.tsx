@@ -54,7 +54,7 @@ function renderFinding(mode: "linked" | "multiple" | "unmatched" | "absent") {
   }
   result.eventLogAnalysis = mode === "absent" ? null : logs;
   const store = useDsregcmdStore.getState();
-  store.setResults("AzureAdJoined : YES", result, sourceContext());
+  store.setResults(finding.evidence.join("\n"), result, sourceContext());
   store.setEventLogFilterSeverity("Warning");
   store.setEventLogFilterChannel("SystemLog");
   render(<DsregcmdWorkspace />);
@@ -143,12 +143,16 @@ it.each([true, false])("clears stale channel and severity on a new capture (clea
 
 it("does not pull focus back to a finding after explicit section navigation", () => {
   render(<button onClick={() => useDsregcmdStore.getState().navigateToSection("overview")}>Go to overview</button>);
-  const action = renderFinding("multiple").getByRole("button", { name: "View 2 linked events" });
-  fireEvent.click(action);
+  const card = renderFinding("multiple");
+  fireEvent.click(card.getByRole("button", { name: "View raw lines" }));
+  expect(screen.getByRole("region", { name: "Raw input" })).toContainElement(document.activeElement as HTMLElement);
+  fireEvent.click(card.getByRole("button", { name: "View 2 linked events" }));
   const overview = screen.getByRole("button", { name: "Go to overview" });
   overview.focus();
   fireEvent.click(overview);
   expect(screen.getByRole("button", { name: "View 2 linked events" })).not.toHaveFocus();
+  expect(screen.queryByRole("region", { name: "Raw input" })).toBeNull();
+  expect(document.activeElement?.closest('[aria-label="Raw input"]')).toBeNull();
   expect(useDsregcmdStore.getState().activeSection).toBe("overview");
   expect(useDsregcmdStore.getState().linkedEventIds).toBeNull();
 });

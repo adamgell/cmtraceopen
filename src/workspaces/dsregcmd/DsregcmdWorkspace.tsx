@@ -1,14 +1,13 @@
 import {
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { Button, Textarea, tokens } from "@fluentui/react-components";
+import { Button, tokens } from "@fluentui/react-components";
 import { ArrowLeft16Regular } from "@fluentui/react-icons";
-import { LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
+import { DsregcmdRawInput, indexRawLines, rawKey } from "./DsregcmdRawInput";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
@@ -17,6 +16,7 @@ import {
   type DsregcmdSectionId,
 } from "./dsregcmd-store";
 import { useDsregcmdDerived } from "./use-dsregcmd-derived";
+import { sortDiagnostics } from "./dsregcmd-verdict";
 import { DsregcmdEventLogSurface } from "./DsregcmdEventLogSurface";
 import { redactDsregcmdStatusText, writeTextOutputFile } from "../../lib/commands";
 import {
@@ -54,11 +54,19 @@ export function DsregcmdWorkspace() {
   const sourceContext = useDsregcmdStore((s) => s.sourceContext);
   const analysisState = useDsregcmdStore((s) => s.analysisState);
   const isAnalyzing = useDsregcmdStore((s) => s.isAnalyzing);
-  const [exportStatus, setExportStatus] = useState<{
+  const revision = useDsregcmdStore((s) => s.resultRevision);
+  const [feedback, setExportStatus] = useState<{
+    revision: number;
     tone: "success" | "error";
     message: string;
   } | null>(null);
-  const [showRawInput, setShowRawInput] = useState(false);
+  const exportStatus = feedback?.revision === revision ? feedback : null;
+  const { lines, byKey } = useMemo(() => indexRawLines(rawInput), [rawInput]);
+  const [reveal, setReveal] = useState<{
+    revision: number;
+    highlighted: ReadonlySet<number>;
+  } | null>(null);
+  const showRawInput = reveal?.revision === revision;
   const showNotReported = useDsregcmdStore((s) => s.showNotReported);
   const setShowNotReported = useDsregcmdStore((s) => s.setShowNotReported);
   const activeTab = useDsregcmdStore((s) => s.activeTab);
@@ -72,7 +80,10 @@ export function DsregcmdWorkspace() {
   const analysisScrollTopRef = useRef(0);
   const findingTrigger = useRef<string | null>(null);
 
-  const diagnostics = result?.diagnostics ?? [];
+  const diagnostics = useMemo(
+    () => sortDiagnostics(result?.diagnostics ?? []),
+    [result?.diagnostics],
+  );
   const {
     displayPhase,
     displayConfidence,
@@ -139,6 +150,11 @@ export function DsregcmdWorkspace() {
 
   const hasResult = result !== null;
   const showEventLogs = activeTab === "event-logs" && !!result?.eventLogAnalysis;
+
+  // Returning to analysis must not replay an earlier raw-line disclosure.
+  useLayoutEffect(() => {
+    if (showEventLogs) setReveal(null);
+  }, [showEventLogs]);
 
   // Scroll-spy: the current nav item follows the first section whose top sits
   // in the upper band of the scroll container.
@@ -246,13 +262,19 @@ export function DsregcmdWorkspace() {
     clearPendingScroll();
   }, [clearPendingScroll, hasResult, pendingScrollSection, showEventLogs]);
 
-  const setExportSuccess = useCallback((message: string) => {
-    setExportStatus({ tone: "success", message });
-  }, []);
+  // Clear and beginAnalysis drop the result before a new revision is assigned.
+  const isCurrentCapture = () => {
+    const current = useDsregcmdStore.getState();
+    return current.result !== null && current.resultRevision === revision;
+  };
 
-  const setExportError = useCallback((message: string) => {
-    setExportStatus({ tone: "error", message });
-  }, []);
+  const setExportSuccess = (message: string) => {
+    if (isCurrentCapture()) setExportStatus({ revision, tone: "success", message });
+  };
+
+  const setExportError = (message: string) => {
+    if (isCurrentCapture()) setExportStatus({ revision, tone: "error", message });
+  };
 
   const handleCopyJson = async () => {
     if (!result) {
@@ -301,7 +323,9 @@ export function DsregcmdWorkspace() {
       // workspace holds unprojected. The projection is asked for rather than
       // applied here: masking at this call site is the per-lane hygiene rule
       // issue #556 rejects.
-      await writeText(await redactDsregcmdStatusText(rawInput));
+      const projected = await redactDsregcmdStatusText(rawInput);
+      if (!isCurrentCapture()) return;
+      await writeText(projected);
       setExportSuccess("Copied dsregcmd status text to the clipboard.");
     } catch (error) {
       console.error("[dsregcmd] failed to copy raw status", { error });
@@ -330,7 +354,7 @@ export function DsregcmdWorkspace() {
             : [{ name: "Text", extensions: ["txt"] }],
       });
 
-      if (!destination) {
+      if (!destination || !isCurrentCapture()) {
         return;
       }
 
@@ -383,10 +407,7 @@ export function DsregcmdWorkspace() {
     );
   }
 
-  const issueSpotlight =
-    diagnostics.find((item) => item.severity === "Error") ??
-    diagnostics[0] ??
-    null;
+  const issueSpotlight = diagnostics[0] ?? null;
   const stage = displayPhase ?? {
     phase: result.derived.dominantPhase,
     label: formatPhaseLabel(result.derived.dominantPhase),
@@ -640,8 +661,8 @@ export function DsregcmdWorkspace() {
 
         <div id={dsregcmdSectionDomId("findings")} data-dsregcmd-section="findings">
         <SectionFrame
-          title="Issues Overview"
-          caption="Ordered diagnostic findings with evidence, recommended checks, and suggested fixes."
+          title="Findings"
+          caption={`${diagnostics.length} · ranked by severity`}
         >
           {diagnostics.length === 0 ? (
             <div style={{ fontSize: "13px", color: tokens.colorNeutralForeground2 }}>
@@ -651,18 +672,24 @@ export function DsregcmdWorkspace() {
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+                gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
                 gap: "12px",
               }}
             >
-              {diagnostics.map((issue) => (
-                <IssueCard
-                  key={issue.id}
-                  issue={issue}
-                  linkedIds={eventIdsByFinding.get(issue.id)}
-                  onOpenEvents={logs ? showFindingEvents : undefined}
-                />
-              ))}
+              {diagnostics.map((issue) => {
+                const matches = issue.evidence.flatMap((item) => byKey.get(rawKey(item)) ?? []);
+                return (
+                  <IssueCard
+                    key={`${revision}:${issue.id}`}
+                    issue={issue}
+                    linkedIds={eventIdsByFinding.get(issue.id)}
+                    onOpenEvents={logs ? showFindingEvents : undefined}
+                    onViewRaw={matches.length
+                      ? () => setReveal({ revision, highlighted: new Set(matches) })
+                      : undefined}
+                  />
+                );
+              })}
             </div>
           )}
         </SectionFrame>
@@ -1000,7 +1027,8 @@ export function DsregcmdWorkspace() {
             </Button>
             <Button
               appearance={showRawInput ? "primary" : "secondary"}
-              onClick={() => setShowRawInput((value) => !value)}
+              aria-expanded={showRawInput}
+              onClick={() => setReveal(showRawInput ? null : { revision, highlighted: new Set() })}
             >
               {showRawInput ? "Hide raw input" : "Show raw input"}
             </Button>
@@ -1017,21 +1045,7 @@ export function DsregcmdWorkspace() {
             </div>
           )}
           {showRawInput && (
-            <Textarea
-              readOnly
-              value={rawInput}
-              style={{
-                marginTop: "12px",
-                width: "100%",
-                minHeight: "220px",
-                resize: "vertical",
-                fontFamily: LOG_MONOSPACE_FONT_FAMILY,
-                fontSize: "12px",
-                padding: "10px",
-                border: `1px solid ${tokens.colorNeutralStroke2}`,
-                backgroundColor: tokens.colorNeutralBackground2,
-              }}
-            />
+            <DsregcmdRawInput lines={lines} highlighted={reveal.highlighted} />
           )}
         </SectionFrame>
         </div>
