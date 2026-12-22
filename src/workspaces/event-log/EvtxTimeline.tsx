@@ -285,6 +285,12 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
   }, [measureConnectedRow, uiRowKeys]);
 
   const virtualRows = virtualizer.getVirtualItems();
+  // Focusing an overscan row on Tab would scroll it into view.
+  const { range } = virtualizer;
+  const tabStopIndex =
+    range && (activeRowIndex < range.startIndex || activeRowIndex > range.endIndex)
+      ? range.startIndex
+      : activeRowIndex;
 
   const fontSize = metrics.fontSize;
   const smallFontSize = Math.max(9, fontSize - 3);
@@ -320,7 +326,6 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
           : null;
       const focusedIndex = focusedElement ? Number(focusedElement.dataset.index) : NaN;
       const targetIndex =
-        groupBy.length > 0 &&
         Number.isInteger(focusedIndex) &&
         focusedIndex >= 0 &&
         focusedIndex < rows.length
@@ -438,7 +443,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
                   aria-level={row.depth + 1}
                   // Focusable and activated by keyboard. It was reachable only by pointer, so a
                   // keyboard user could not expand or collapse a group at all.
-                  tabIndex={activeRowIndex === virtualRow.index ? 0 : -1}
+                  tabIndex={tabStopIndex === virtualRow.index ? 0 : -1}
                   aria-expanded={!row.collapsed}
                   onFocus={() => setActiveRowIndex(virtualRow.index)}
                   onClick={() => {
@@ -516,7 +521,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
                 quickFilterMatch={quickFilterMatch}
                 grouped={groupBy.length > 0}
                 depth={row.depth}
-                tabIndex={activeRowIndex === virtualRow.index ? 0 : -1}
+                tabIndex={tabStopIndex === virtualRow.index ? 0 : -1}
                 onFocus={() => setActiveRowIndex(virtualRow.index)}
                 onTag={handleTag}
                 onBookmark={handleBookmark}

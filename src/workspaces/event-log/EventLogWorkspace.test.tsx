@@ -14,6 +14,7 @@ const virtualizerState = vi.hoisted(() => ({
   resizeObserverCalls: 0,
   cacheResetCalls: 0,
   resizeItemCalls: 0,
+  visibleStart: 0,
   visibleCount: null as number | null,
   scrollToIndex: vi.fn(),
   recalculate: () => undefined,
@@ -112,10 +113,11 @@ vi.mock("@tanstack/react-virtual", () => ({
       virtualizerState.totalSize = totalSize;
       return virtualizerState.totalSize;
     };
+    const startIndex = virtualizerState.visibleStart;
+    const end = Math.min(count, startIndex + (virtualizerState.visibleCount ?? count));
     const getVirtualItems = () => {
       let start = 0;
-      const visibleCount = virtualizerState.visibleCount ?? count;
-      const items = Array.from({ length: Math.min(count, visibleCount) }, (_, index) => {
+      const items = Array.from({ length: end }, (_, index) => {
         const size = measuredSize(index);
         const item = {
           index,
@@ -126,7 +128,7 @@ vi.mock("@tanstack/react-virtual", () => ({
         };
         start += size;
         return item;
-      });
+      }).slice(Math.max(0, startIndex - 1)); // Include one overscan row above the viewport.
       if (
         virtualizerState.initialItems.length === 0 &&
         virtualizerState.measuredSizes.size === 0 &&
@@ -142,6 +144,7 @@ vi.mock("@tanstack/react-virtual", () => ({
       getVirtualItems();
     };
     return {
+      range: startIndex < end ? { startIndex, endIndex: end - 1 } : null,
       getTotalSize,
       getVirtualItems,
       measureElement: virtualizerState.measureElement,
@@ -234,6 +237,7 @@ function resetVirtualizerState() {
   virtualizerState.items.length = 0;
   virtualizerState.initialItems.length = 0;
   virtualizerState.measuredSizes.clear();
+  virtualizerState.visibleStart = 0;
   virtualizerState.visibleCount = null;
   virtualizerState.measureCalls = 0;
   virtualizerState.cacheResetCalls = 0;
@@ -309,6 +313,39 @@ describe("event-viewer shared font metrics", () => {
     expect(flatRow).not.toHaveAttribute("aria-level");
     expect(flatCells).toHaveLength(columnCount);
     expect(flatRow.firstElementChild).toBe(flatCells[0]);
+  });
+
+  it.each(["grid", "treegrid"] as const)("keeps one Tab stop when scrolling the selected event out of the %s", (role) => {
+    seedEventLog();
+    useEvtxStore.setState({
+      records: [1, 2, 3, 4, 5, 6].map((id) => ({ ...RECORD, id, eventRecordId: id, eventId: id })),
+      groupBy: role === "treegrid" ? ["eventId"] : [],
+      sortField: "eventId",
+      sortDirection: "asc",
+    });
+    virtualizerState.visibleCount = 2;
+    const timeline = render(<EvtxTimeline />);
+    const tabStops = () => timeline.container.querySelectorAll<HTMLElement>('[tabindex="0"]');
+    const selected = timeline.getByRole("row", { selected: true });
+    expect(tabStops()).toHaveLength(1);
+    expect(tabStops()[0]).toBe(selected);
+
+    virtualizerState.visibleStart = 4;
+    timeline.rerender(<EvtxTimeline />);
+    expect(selected).not.toBeInTheDocument();
+    expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+    expect(timeline.getAllByRole("row")[0]).toHaveAttribute("data-index", "3");
+    expect(tabStops()).toHaveLength(1);
+    expect(tabStops()[0]).toHaveAttribute("data-index", "4");
+    act(() => tabStops()[0].focus());
+    expect(tabStops()[0]).toHaveFocus();
+    expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+    const focused = tabStops()[0];
+    timeline.rerender(<EvtxTimeline nowEpoch={1_030_000} />);
+    expect(focused).toHaveFocus();
+    fireEvent.keyDown(focused, { key: "ArrowDown" });
+    expect(virtualizerState.scrollToIndex).toHaveBeenLastCalledWith(5, { align: "auto" });
+    expect(useEvtxStore.getState().selectedRecordId).toBe(role === "grid" ? 6 : 3);
   });
 
   it.each(["distinct", "identical"] as const)("visits each retained event with a reused record number in the flat grid (%s)", (kind) => {
