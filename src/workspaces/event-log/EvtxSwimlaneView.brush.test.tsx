@@ -91,6 +91,9 @@ beforeEach(() => {
   Object.defineProperty(window, "devicePixelRatio", { value: 1, configurable: true });
   setTimeRangeSpy = vi.fn(realSetTimeRange);
   useEvtxStore.setState({
+    sourceMode: null,
+    remoteMachine: null,
+    sourcePaths: [],
     timeZoneMode: "utc",
     timeRange: null,
     recordScope: null,
@@ -193,6 +196,74 @@ const subjects = [
  */
 describe.each(subjects)("$name brush", ({ name, label }) => {
   const slider = () => screen.getByRole("slider", { name: label });
+
+  it.each(["drag", "keyboard"] as const)("drops the %s draft when a ready source replaces another in one render", (gesture) => {
+    vi.useFakeTimers({ now: PINNED_NOW });
+    useEvtxStore.setState({ sourceMode: "files", sourcePaths: ["a.evtx"], remoteMachine: null });
+    const { rerender } = mount();
+    const { release } = recordPointerCapture(slider());
+    if (gesture === "drag") {
+      down(slider(), x(3));
+      move(slider(), x(7));
+    } else {
+      fireEvent.focus(slider());
+      key(slider(), "ArrowLeft", { shiftKey: true });
+    }
+    expect(layer(name, "wash")?.dataset.evtxDraft).toBe("true");
+    const fresh = records.map((row) => ({ ...row, timestampEpoch: row.timestampEpoch! + 5 * DAY }));
+    act(() => {
+      useEvtxStore.setState({ sourcePaths: ["b.evtx"], records: fresh });
+      rerender(stack(fresh));
+    });
+    act(() => { vi.advanceTimersByTime(DERIVATION_THROTTLE_MS); });
+    expect.soft(layer(name, "wash")).toBeNull();
+    if (gesture === "drag") {
+      expect.soft(release).toHaveBeenCalledExactlyOnceWith(1);
+      up(slider(), x(7));
+      expect(setTimeRangeSpy).not.toHaveBeenCalled();
+      expect(storeRange()).toBeNull();
+    } else {
+      key(slider(), "Enter");
+      const edges = buildHistogram(fresh, "utc").edges;
+      expect(storeRange()).toEqual({ startMs: edges[edges.length - 2], endMs: edges[edges.length - 1] });
+    }
+  });
+
+  it("keeps a frozen drag when a source open fails before loading", () => {
+    useEvtxStore.setState({ sourceMode: "live", remoteMachine: null, sourcePaths: [] });
+    mount();
+    down(slider(), x(3));
+    move(slider(), x(7));
+    act(() => {
+      const operation = useEvtxStore.getState().beginSourceOpen();
+      useEvtxStore.getState().setLoadError("Unable to expand source");
+      operation.finish();
+    });
+    up(slider(), x(7));
+    expect(storeRange()).toEqual(rangeOf(3, 7));
+  });
+
+  it("discards a drag across a batched reload of the same path and immediately uses the new grid", () => {
+    vi.useFakeTimers({ now: PINNED_NOW });
+    useEvtxStore.setState({ sourceMode: "files", sourcePaths: ["same.evtx"] });
+    const { rerender } = mount();
+    down(slider(), x(3));
+    move(slider(), x(7));
+    const fresh = records.map((row) => ({ ...row, timestampEpoch: row.timestampEpoch! + 5 * DAY }));
+    act(() => {
+      useEvtxStore.setState({ isLoading: true });
+      syncStore(fresh);
+      useEvtxStore.setState({ isLoading: false });
+      rerender(stack(fresh));
+    });
+    up(slider(), x(7));
+    expect.soft(storeRange()).toBeNull();
+    down(slider(), x(5));
+    move(slider(), x(8));
+    up(slider(), x(8));
+    const edges = buildHistogram(fresh, "utc").edges;
+    expect(storeRange()).toEqual({ startMs: edges[5], endMs: edges[9] });
+  });
 
   it("draws a draft while dragging and sets the range once, on release, from whole buckets", () => {
     mount();

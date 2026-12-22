@@ -423,16 +423,18 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   const [field, setField] = useState<SwimlaneField>("provider");
 
   // Published at most once per 75 ms (spec section 11), so a live tail does not rebuild per batch.
-  const shown = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
+  const brushRevision = useEvtxStore((s) => s.brushRevision);
+  const resetKey = `${field}:${brushRevision}`;
+  const shown = useThrottledRecords(records, DERIVATION_THROTTLE_MS, brushRevision);
   const catchingUp = records.length > 0 && shown.length === 0;
   const scene = useMemo(() => buildSwimlanes(shown, field, timeZoneMode), [shown, field, timeZoneMode]);
   const plotRef = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<DotHit | null>(null);
   // Hold lane identity across live-tail re-ranking. Use the index if its lane disappears.
   const [cursorLane, setCursorLane] = useState<{ id: string | null; index: number }>({ id: null, index: 0 });
-  const [seenField, setSeenField] = useState(field);
-  if (field !== seenField) {
-    setSeenField(field);
+  const [seenKey, setSeenKey] = useState(resetKey);
+  if (resetKey !== seenKey) {
+    setSeenKey(resetKey);
     setCursorLane({ id: null, index: 0 });
   }
 
@@ -444,7 +446,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
     source: scene,
     axisOf: (plot) => plot.axis,
     busy,
-    resetKey: field,
+    resetKey,
     click: { dragThresholdPx: DRAG_THRESHOLD_PX, select: selectDot },
     onPointerHover(event) {
       const hit = hitAt(event, view);

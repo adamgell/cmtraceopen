@@ -1331,6 +1331,8 @@ interface EvtxState {
    * changes; see the subscription below the store.
    */
   timeRange: EvtxTimeRange | null;
+  /** Invalidates drafts even when React batches a complete reload into one render. */
+  brushRevision: number;
   /**
    * The transient record scope (a finding's or chain's events), held by record object because ids
    * are renumbered on every merge. Cleared with `timeRange`, and pruned when a channel is cleared.
@@ -1605,6 +1607,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   timeZoneMode: "local" as EvtxTimeZoneMode,
   timeWindow: "24h",
   timeRange: null,
+  brushRevision: 0,
   recordScope: null,
   columnConfig: defaultColumnConfig(),
   groupBy: [],
@@ -3170,16 +3173,18 @@ useEvtxStore.subscribe((state, previous) => {
   }
 });
 
-// Clears the transient criteria when a load starts or the source changes. Both are about records
-// that are about to be replaced: a record scope holds record objects a load drops, and a time range
-// was drawn over another set of events. One subscription covers every load entry and every source
-// change, present and future, where editing each `set` that starts a load would cover only the ones
-// it found. It is a second `set`, like the one above, and safe for the same reason: `isLoading` is
-// already true and the workspace shows no visible records while it is, so the criteria are never
-// applied to the new data.
+// Clear applied criteria when loading starts. A visible loading state cancels gestures too,
+// but React can batch both ends of a load. Mark the replacement grid at completion so even
+// that case retires drafts. A preflight failure can advance loadGeneration without a load.
 useEvtxStore.subscribe((state, previous) => {
-  if (state.timeRange === null && state.recordScope === null) return;
-  if ((!previous.isLoading && state.isLoading) || sourceKeyOf(state) !== sourceKeyOf(previous)) {
+  const sourceChanged =
+    (state.sourceMode !== previous.sourceMode ||
+      state.remoteMachine !== previous.remoteMachine ||
+      state.sourcePaths !== previous.sourcePaths) &&
+    sourceKeyOf(state) !== sourceKeyOf(previous);
+  if (sourceChanged || (previous.isLoading && !state.isLoading)) {
+    useEvtxStore.setState({ timeRange: null, recordScope: null, brushRevision: state.brushRevision + 1 });
+  } else if (!previous.isLoading && state.isLoading && (state.timeRange !== null || state.recordScope !== null)) {
     useEvtxStore.setState({ timeRange: null, recordScope: null });
   }
 });

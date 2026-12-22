@@ -246,7 +246,8 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
   const tailGaps = useEvtxStore((s) => s.tailCoverageGaps);
 
   // Published at most once per 75 ms (spec section 11), so a live tail does not rebucket per batch.
-  const shown = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
+  const brushRevision = useEvtxStore((s) => s.brushRevision);
+  const shown = useThrottledRecords(records, DERIVATION_THROTTLE_MS, brushRevision);
   // Only a nonempty arrival awaiting publication should show the loading state.
   const catchingUp = records.length > 0 && shown.length === 0;
   const histogram = useMemo(() => buildHistogram(shown, timeZoneMode), [shown, timeZoneMode]);
@@ -273,7 +274,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
   const [hover, setHover] = useState<number | null>(null);
   const busy = loading || catchingUp;
   const hasDomain = histogram.domain !== null;
-  useLayoutEffect(() => setHover(null), [busy, hasDomain]);
+  useLayoutEffect(() => setHover(null), [busy, hasDomain, brushRevision]);
   const {
     view, count, ready, cursor, focused, keyboardMode, resizing, showResizeCursor,
     timeRange, appliedOnPlot, draftRange, draftOnPlot, shownRange, plotHandlers,
@@ -281,6 +282,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
     source: histogram,
     axisOf: (chart) => chart,
     busy,
+    resetKey: String(brushRevision),
     resizeAppliedRange: true,
     onPointerHover: (_event, bucket) => setHover(bucket),
     clearHover: () => setHover(null),
