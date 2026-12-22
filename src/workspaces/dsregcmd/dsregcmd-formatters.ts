@@ -347,7 +347,10 @@ export function toneForEnterprisePrt(
 export function toneForJoinType(
   joinType: DsregcmdAnalysisResult["derived"]["joinType"],
 ): FactRow["tone"] {
-  return joinType === "NotJoined" ? "bad" : "good";
+  if (joinType === "EntraIdJoined" || joinType === "HybridEntraIdJoined") {
+    return "good";
+  }
+  return joinType === "NotJoined" ? "bad" : "neutral";
 }
 
 export function toneForDeviceAuthStatus(
@@ -371,6 +374,10 @@ export function toneForPrtState(
     return "bad";
   }
 
+  return toneForPrtFreshness(stalePrt);
+}
+
+function toneForPrtFreshness(stalePrt: boolean | null | undefined) {
   if (stalePrt === null || stalePrt === undefined) {
     // Freshness is unknown (no Client Time in the capture): do not claim
     // the PRT is healthy.
@@ -833,7 +840,7 @@ export function buildTimelineItems(
       id: "prt-update",
       label: "Azure AD PRT update",
       value: formatDateTimeValue(facts.ssoState.azureAdPrtUpdateTime),
-      tone: result.derived.stalePrt ? ("warn" as const) : ("good" as const),
+      tone: toneForPrtFreshness(result.derived.stalePrt),
     },
     {
       id: "client-time",

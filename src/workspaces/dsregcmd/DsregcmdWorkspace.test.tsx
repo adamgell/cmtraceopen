@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DsregcmdSidebar } from "./DsregcmdSidebar";
 import { DsregcmdWorkspace } from "./DsregcmdWorkspace";
 import { useDsregcmdStore } from "./dsregcmd-store";
+import { buildAnalysisResult } from "./dsregcmd-test-builders";
 import { analysisResult, sourceContext } from "./dsregcmd-test-fixtures";
 import { useUiStore } from "../../stores/ui-store";
 
@@ -120,6 +121,29 @@ describe("DsregcmdWorkspace fixtures", () => {
       expect(factsCard).toHaveTextContent(label);
     },
   );
+
+  it.each([
+    { joinType: "Unknown", label: "Unknown", azure: null, domain: true, color: "var(--colorNeutralForeground1)" },
+    { joinType: "NotJoined", label: "Not Joined", azure: false, domain: false, color: "var(--colorPaletteRedForeground1)" },
+    { joinType: "EntraIdJoined", label: "Entra ID Joined", azure: true, domain: false, color: "var(--colorPaletteGreenForeground1)" },
+    { joinType: "HybridEntraIdJoined", label: "Hybrid Entra ID Joined", azure: true, domain: true, color: "var(--colorPaletteGreenForeground1)" },
+  ] as const)("shows consistent join tones for $joinType", ({ joinType, label, azure, domain, color }) => {
+    const result = buildAnalysisResult();
+    result.facts.joinState.azureAdJoined = azure;
+    result.facts.joinState.domainJoined = domain;
+    result.derived.joinType = joinType;
+    result.derived.joinTypeLabel = label;
+    useDsregcmdStore.getState().setResults("", result, sourceContext());
+    render(<DsregcmdWorkspace />);
+
+    const joinColors = screen.getAllByText("Join Type").map((title) =>
+      within(title.parentElement!).getByText(label).style.color,
+    );
+    expect({ joinColors, flow: screen.getByText("Join posture").style.color }).toEqual({
+      joinColors: [color, color],
+      flow: color,
+    });
+  });
 
   it("DSREG-003 shows health cards and the issues overview", () => {
     seedReady();

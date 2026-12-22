@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildTimelineItems,
   enrollmentGuidKey,
   getMdmVisibilityLabel,
   selectTopFindings,
@@ -204,6 +205,37 @@ describe("selectTopFindings", () => {
 
   it("is safe on an empty list", () => {
     expect(selectTopFindings([], 8)).toEqual([]);
+  });
+});
+
+describe("PRT update timeline tone", () => {
+  const update = "2026-01-15T06:00:00Z";
+  const client = "2026-01-15T12:00:00Z";
+  const invalid = update.replace("T06", "T99");
+
+  it.each([
+    { time: null, reference: client, age: null, stale: null, tone: "neutral" },
+    { time: invalid, reference: client, age: null, stale: null, tone: "neutral" },
+    { time: update, reference: null, age: null, stale: null, tone: "neutral" },
+    { time: update, reference: invalid, age: null, stale: null, tone: "neutral" },
+    { time: update.replace("T06", "T08"), reference: client, age: 4, stale: false, tone: "good" },
+    { time: update, reference: client, age: 6, stale: true, tone: "warn" },
+  ])("is $tone for update $time and client $reference", ({ time, reference, age, stale, tone }) => {
+    const result = buildAnalysisResult({
+      derived: buildDerived({
+        azureAdPrtPresent: true,
+        prtLastUpdate: time === invalid ? null : time,
+        prtReferenceTime: reference === invalid ? null : reference,
+        prtAgeHours: age,
+        stalePrt: stale,
+      }),
+    });
+    result.facts.ssoState.azureAdPrt = true;
+    result.facts.ssoState.azureAdPrtUpdateTime = time;
+    result.facts.diagnostics.clientTime = reference;
+    const item = buildTimelineItems(result.facts, result).find((row) => row.id === "prt-update");
+    expect(item?.tone).toBe(tone);
+    if (time === null) expect(item?.value).toBe("Not Reported");
   });
 });
 

@@ -32,6 +32,7 @@ import {
   toneForDomainJoined,
   toneForEnterpriseJoined,
   toneForEnterprisePrt,
+  toneForJoinType,
   toneForMdmVisibility,
   toneForNgcReadiness,
   toneForWorkplaceJoined,
@@ -250,7 +251,7 @@ export function buildJoinStateGroup(
       {
         label: "Join Type",
         value: formatValue(derived.joinTypeLabel),
-        tone: "good",
+        tone: toneForJoinType(derived.joinType),
       },
       {
         label: "Azure AD Joined",
