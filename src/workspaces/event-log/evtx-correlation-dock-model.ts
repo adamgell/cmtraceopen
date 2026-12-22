@@ -7,9 +7,6 @@
  * came from. Nothing here scans the timeline: the dock reads the items inside its window and the rows
  * and edges the counts hold, and says plainly what that leaves out.
  *
- * The first half of that, which entry of the window is the selected event and what may be shown, is
- * `readWindowFacts`, which the Details context list reads too (#843): one ladder, two surfaces.
- *
  * Rules, all enforced here:
  * - A window answers ONE center. A record whose timestamp is another center is not paired with it.
  * - The counts are paired with the window only when they are the SAME session (`builtFor` equals the
@@ -29,7 +26,6 @@
  *   shown as 0.
  */
 import {
-  buildEvidenceIndex,
   engineTimelineRecordIdentity,
   isWindowsEvent,
   recordDetailsLabel,
@@ -39,7 +35,6 @@ import {
   compareStrings,
   derivedTitle,
   messageHead,
-  strongestRowOf,
   type CorrelationChain,
 } from "./evtx-correlation-chains";
 import {
@@ -55,7 +50,6 @@ import {
   emptyWindowText,
   keyKindLabel,
   nearbyReason,
-  nearbyReasonOfLabel,
   outsideWindowNote,
   partialChainTitle,
   scopeDisclosure,
@@ -70,13 +64,16 @@ import {
 } from "./evtx-correlation-copy";
 import { UNKNOWN_CORRELATION_GAPS } from "./evtx-correlation-gaps";
 import {
+  buildOriginIndex,
   isUnmatchableEvent,
   itemsByOriginId,
   logOriginNamesRecord,
-  originsNaming,
   resolveOriginRecords,
 } from "./evtx-correlation-origin-index";
 import {
+  IN_ANOTHER_CHAIN_LABEL,
+  LINK_TO_EVENT_UNKNOWN_LABEL,
+  NOT_LINKED_LABEL,
   buildChainPlot,
   describeLanes,
   keyHeader,
@@ -106,10 +103,12 @@ const DOCK_NEARBY_LINE_CAP = 4;
 /** The part of the counts-only model the dock reads: one session's rows, partners, gaps and scope. */
 export type DockCounts = Pick<
   CorrelationCounts,
-  "model" | "builtFor" | "linkPartners" | "gaps" | "scope" | "unplacedList" | "unplacedListComplete" | "updating"
+  "inputRecords" | "model" | "builtFor" | "linkPartners" | "gaps" | "scope" | "unplacedList" | "unplacedListComplete" | "updating"
 >;
 
-export interface DockModelInput {
+interface DockModelInput {
+  /** Published inputs paired to the window while its links load. */
+  inputRecords?: readonly EvtxRecord[];
   /** The selected record, or null for none. */
   record: EvtxRecord | null;
   /** What was read around the record, or null before any read. */
@@ -159,16 +158,16 @@ interface DockRow {
 /**
  * Which entry of the window is the selected event, decided in this order (an untimed record never
  * reaches here: it is `DockModel`'s "untimed"):
- * - `unmatchable`: an event record with no usable record identity, which the join can never name.
- *   Decided from the record alone, before any entry is looked at. No entry is drawn as context,
- *   since any of them could be the event itself (an origin input ordinal, #957, is the way out);
+ * - `unmatchable`: neither an exact slot nor a usable event identity names this record;
+ * - `unresolvedInput`: a session slot could not be verified, so absence is unknown;
  * - `found`: exactly one entry names the record;
  * - `ambiguous`: several do. They are left out of the context and counted;
  * - `notInTimeline`: none does, in a window that was read WHOLE, for a record the join could match;
  * - `notRead`: none does in what was read, and the read stopped early: the event may be in the part
  *   that was not read, so nothing is said about whether it is in the timeline.
  */
-export type DockSelected =
+type DockSelected =
+  | { status: "unresolvedInput" }
   | { status: "found"; originId: string }
   | { status: "ambiguous"; candidates: number }
   | { status: "unmatchable" }
@@ -186,7 +185,8 @@ export type MarkerSelectability =
   | "selected"
   | "ambiguous"
   | "notLoaded"
-  | "noIdentity";
+  | "noIdentity"
+  | "unresolvedInput";
 
 /** What the dock knows about one drawn marker, for its accessible name. */
 interface MarkerFacts {
@@ -254,10 +254,40 @@ function isLinking(strength: CorrelationChain["strength"]): boolean {
   return strength === "exact" || strength === "candidate";
 }
 
+/** The words for a context marker's label, which `buildChainPlot` decided. */
+function reasonOfLabel(label: string | null): NearbyReason {
+  if (label === NOT_LINKED_LABEL) return "notLinked";
+  if (label === IN_ANOTHER_CHAIN_LABEL) return "inAnotherChain";
+  if (label === LINK_TO_EVENT_UNKNOWN_LABEL) return "linkUnknownToEvent";
+  return "noLoadedLink";
+}
+
 export function dockSelectionLabel(record: EvtxRecord): string {
   if (isWindowsEvent(record)) return recordDetailsLabel(record);
   const line = engineTimelineRecordIdentity(record);
   return line === null ? "log entry" : `log line ${line}`;
+}
+
+/**
+ * The origin ids of the window's items that name `record`, found with the origin join's own
+ * matchers: an event record against an index of that one record, an archive text row (`originKind`
+ * "log") with the strict log matcher. Never a rebuilt stable id.
+ */
+function originsNaming(record: EvtxRecord, items: readonly TimelineItem[], inputs?: readonly EvtxRecord[]) {
+  const naming = new Set<string>();
+  let unresolved = false;
+  const index = buildOriginIndex([record], inputs);
+  for (const { origin } of items) {
+    if (record.originKind === "log") {
+      if (logOriginNamesRecord(origin, record)) naming.add(timelineOriginId(origin));
+      continue;
+    }
+    if (origin.kind !== "event") continue;
+    const resolution = resolveOriginRecords(origin, index);
+    if (resolution.kind === "unresolvedInput") unresolved = true;
+    if (resolution.kind === "matches" && resolution.records.includes(record)) naming.add(timelineOriginId(origin));
+  }
+  return { naming, unresolved };
 }
 
 /**
@@ -266,6 +296,7 @@ export function dockSelectionLabel(record: EvtxRecord): string {
  */
 function openDisabledReason(selected: DockSelected, paired: boolean): OpenDisabled {
   switch (selected.status) {
+    case "unresolvedInput":
     case "unmatchable":
     case "notRead":
     case "ambiguous":
@@ -277,10 +308,9 @@ function openDisabledReason(selected: DockSelected, paired: boolean): OpenDisabl
 }
 
 /**
- * The instant a window is read around for `record`: its epoch, when it is a usable whole number of
- * milliseconds, else null (no selection, or an event that cannot be placed). The ONE definition: the
- * reader of the window (the dock's and the Details context's) and `readWindowFacts` decide it with
- * the same predicate, the one the time-range criterion uses.
+ * The instant the dock centers its window on: the selected event's own timestamp, or null when it
+ * has none (no selection, or an event the dock cannot place). The reader of the window and the model
+ * decide this with one predicate, the one the time-range criterion uses.
  */
 export function dockCenterMs(record: EvtxRecord | null): number | null {
   if (record === null || !hasUsableTimestamp(record) || !Number.isSafeInteger(record.timestampEpoch)) {
@@ -289,166 +319,48 @@ export function dockCenterMs(record: EvtxRecord | null): number | null {
   return record.timestampEpoch;
 }
 
-/**
- * Nearest `centerMs` first, ties broken by `idOf` so the order never depends on the input order.
- * The one nearest-first order of the dock's context and of the Details context.
- */
-export function compareByDistance<T extends { timestampMs: number }>(
-  centerMs: number,
-  idOf: (entry: T) => string,
-): (a: T, b: T) => number {
-  return (a, b) =>
-    Math.abs(a.timestampMs - centerMs) - Math.abs(b.timestampMs - centerMs) ||
-    compareStrings(idOf(a), idOf(b));
-}
-
-/**
- * What a window read says about the selected event, shared by every surface that lists the entries
- * around it. `kind` is `read` only for a record with a window that answers its instant and whose
- * first reply gave a count; the other kinds are the states before there is anything to list.
- */
-export interface WindowRead {
-  kind: "read";
-  record: EvtxRecord;
-  window: LoadedCorrelationWindow;
-  /** Every entry inside the window, read or not: the first reply's count, which a read always has. */
-  windowItems: number;
-  /** The counts belong to the window's session (the keys are equal). */
-  paired: boolean;
-  /** The counts when `paired`, else null: nothing is ever read from counts of another session. */
-  pairedCounts: DockCounts | null;
-  /** The pair is an earlier session's, shown while a newer one is read. */
-  updating: boolean;
-  /** One representative per origin, preferring a matching occurrence at the selected instant. */
-  byId: Map<string, TimelineItem>;
-  /** Distinct representatives in the order their origin ids first appeared. */
-  items: TimelineItem[];
-  /** The origin ids of the entries that name the record. */
-  naming: ReadonlySet<string>;
-  selected: DockSelected;
-  /** The selected event's origin id, when found. */
-  originId: string | null;
-  /** Whether an entry's link to the event can be said: the event is found, or is known to be absent. */
-  identified: boolean;
-  /**
-   * What may be shown: nothing when the event cannot be told from the entries (unmatchable), and not
-   * the entries that could each be the event when several name it (ambiguous). `items` itself
-   * otherwise (the same array).
-   */
-  usable: TimelineItem[];
-  /** The scope is narrower than what is loaded, or is not known. Unpaired counts cannot speak for it. */
-  scopeNarrowed: boolean;
-  /** The session's own count of entries it could not place in time, from the paired counts only. */
-  unplacedTotal: number | null;
-}
-
-type WindowFacts =
-  | { kind: "noSelection" }
-  | { kind: "untimed" }
-  /** There is no read for this selection (yet): the window is null or answers another center. */
-  | { kind: "unread" }
-  /** The first reply never came, so even the count of entries is not known. */
-  | { kind: "failed"; error: string | null }
-  | WindowRead;
-
-/** Reads the window around the selected record: the ruled ladder, in one place. */
-export function readWindowFacts(input: DockModelInput): WindowFacts {
+export function buildDockModel(input: DockModelInput): DockModel {
   const { record, window, counts } = input;
   if (record === null) return { kind: "noSelection" };
-  const center = dockCenterMs(record);
-  if (center === null) return { kind: "untimed" };
+  const centerMs = dockCenterMs(record);
+  if (centerMs === null) return { kind: "untimed" };
   // A window answers one center. Another selection's window is never shown under this record.
-  if (window === null || window.centerMs !== center) return { kind: "unread" };
+  if (window === null || window.centerMs !== centerMs) return { kind: "unread" };
   if (window.windowItems === null) return { kind: "failed", error: window.error };
 
   const paired = counts !== null && counts.builtFor === window.sessionKey;
   const pairedCounts = paired ? counts : null;
   const updating = pairedCounts !== null && pairedCounts.updating;
   const byId = itemsByOriginId(window.items);
-  const unmatchable = isUnmatchableEvent(record);
-  const naming = unmatchable ? new Set<string>() : originsNaming(record, window.items);
-  // Distinct matching origins remain ambiguous even when only one matches the instant.
-  if (naming.size === 1) {
-    const id = [...naming][0]!;
-    let candidate = byId.get(id);
-    if (byId.size < window.items.length) {
-      const centered = window.items.filter((item) =>
-        item.timestampMs === center && timelineOriginId(item.origin) === id &&
-        originsNaming(record, [item]).has(id),
-      );
-      candidate = itemsByOriginId(centered).get(id);
-    }
-    if (candidate?.timestampMs === center) byId.set(id, candidate);
-    else naming.clear();
-  }
   const items = [...byId.values()];
-  const selected: DockSelected = unmatchable
-    ? { status: "unmatchable" }
-    : naming.size === 1
-      ? { status: "found", originId: [...naming][0] as string }
-      : naming.size > 1
-        ? { status: "ambiguous", candidates: naming.size }
-        : window.complete
-          ? { status: "notInTimeline" }
-          : { status: "notRead" };
-  const usable =
-    selected.status === "unmatchable"
+
+  // ---- the selected event, in the window ----
+  const inputRecords = pairedCounts?.inputRecords ?? input.inputRecords;
+  const { naming, unresolved } = originsNaming(record, items, inputRecords);
+  let selected: DockSelected;
+  if (naming.size === 1) selected = { status: "found", originId: [...naming][0]! };
+  else if (naming.size > 1) selected = { status: "ambiguous", candidates: naming.size };
+  else if (unresolved) selected = { status: "unresolvedInput" };
+  else if (isUnmatchableEvent(record) && !inputRecords?.includes(record)) selected = { status: "unmatchable" };
+  else selected = window.complete ? { status: "notInTimeline" } : { status: "notRead" };
+  const originId = selected.status === "found" ? selected.originId : null;
+  // An entry's link to the selected event can be said only when the event is identified.
+  const identified = selected.status === "found" || selected.status === "notInTimeline";
+  // What may be drawn: nothing when the event cannot be told from the entries, and not the entries
+  // that could each be the event when several name it.
+  const drawItems =
+    selected.status === "unmatchable" || selected.status === "unresolvedInput"
       ? []
       : selected.status === "ambiguous"
         ? items.filter((item) => !naming.has(timelineOriginId(item.origin)))
         : items;
-  const scopeNarrowed = pairedCounts === null ? true : scopeDisclosure(pairedCounts.scope) !== null;
-  return {
-    kind: "read",
-    record,
-    window,
-    windowItems: window.windowItems,
-    paired,
-    pairedCounts,
-    updating,
-    byId,
-    items,
-    naming,
-    selected,
-    originId: selected.status === "found" ? selected.originId : null,
-    // An entry's link to the selected event can be said only when the event is identified.
-    identified: selected.status === "found" || selected.status === "notInTimeline",
-    usable,
-    scopeNarrowed,
-    // A zero proves absence only when the preview and session status agree.
-    unplacedTotal: pairedCounts === null ||
-      pairedCounts.unplacedList.total === null ||
-      pairedCounts.unplacedList.total < pairedCounts.unplacedList.items.length ||
-      (pairedCounts.unplacedList.total === 0 && !pairedCounts.unplacedListComplete)
-      ? null
-      : pairedCounts.unplacedList.total,
-  };
-}
-
-export function buildDockModel(input: DockModelInput): DockModel {
-  const windowRead = readWindowFacts(input);
-  if (windowRead.kind !== "read") return windowRead;
-  const {
-    record,
-    window,
-    windowItems,
-    pairedCounts,
-    paired,
-    updating,
-    byId,
-    items,
-    selected,
-    originId,
-    identified,
-    usable: drawItems,
-    scopeNarrowed,
-    unplacedTotal,
-  } = windowRead;
 
   // ---- its rows, from the uncapped index of the SAME session ----
-  const rowsByMember = pairedCounts === null ? null : pairedCounts.model.rowsByMember;
-  const rows = rowsByMember !== null && originId !== null ? (rowsByMember.get(originId) ?? []) : [];
-  const row = rowsByMember !== null && originId !== null ? strongestRowOf(rowsByMember, originId) : null;
+  const rows =
+    pairedCounts !== null && originId !== null
+      ? (pairedCounts.model.rowsByMember.get(originId) ?? [])
+      : [];
+  const row = rows[0] ?? null;
   const rowMembers =
     row === null
       ? []
@@ -495,22 +407,25 @@ export function buildDockModel(input: DockModelInput): DockModel {
   const part = chainInWindow(row, originId, drawableById);
 
   // ---- context: everything else in the window, nearest the selected event first ----
+  const byDistance = (a: TimelineItem, b: TimelineItem) =>
+    Math.abs(a.timestampMs - centerMs) - Math.abs(b.timestampMs - centerMs) ||
+    compareStrings(timelineOriginId(a.origin), timelineOriginId(b.origin));
   const context = drawable
     .filter((item) => !readMembers.has(timelineOriginId(item.origin)))
-    .sort(compareByDistance<TimelineItem>(window.centerMs, (item) => timelineOriginId(item.origin)));
+    .sort(byDistance);
   const drawnContext = context.slice(0, DOCK_NEARBY_MARKER_CAP);
   const allContextCount = drawItems.filter((item) => !readMembers.has(timelineOriginId(item.origin))).length;
 
+  // "Not linked" is a claim that no event missing from the session could carry the link. The scope
+  // says events were left out of it; an unread source is records that never reached it; and a pair
+  // that an earlier session left behind is being replaced because events were added or reloaded.
+  const scopeNarrowed = pairedCounts === null ? true : scopeDisclosure(pairedCounts.scope) !== null;
+  const narrowed = scopeNarrowed || input.unreadSources || updating;
   const plot = buildChainPlot({
     chain: part,
     itemsById: drawableById,
     edgeInputComplete: pairedCounts === null ? false : pairedCounts.model.edgeInputComplete,
-    // "Not linked" claims that no event missing from the session could carry the link. The scope says
-    // events were left out of it; an unread source is records that never reached it; and a pair an
-    // earlier session left behind is being replaced. Three inputs, each of which withdraws the claim.
-    scopeNarrowed,
-    unreadSources: input.unreadSources,
-    updating,
+    narrowed,
     gaps: pairedCounts === null ? UNKNOWN_CORRELATION_GAPS : pairedCounts.gaps,
     window: { startMs: window.startMs, endMs: window.endMs },
     nearby: drawnContext,
@@ -530,15 +445,19 @@ export function buildDockModel(input: DockModelInput): DockModel {
     }
   }
   const reasonFor = (marker: PlotMarker): NearbyReason =>
-    annotations.get(marker.id) ?? nearbyReasonOfLabel(marker.linkLabel);
+    annotations.get(marker.id) ?? reasonOfLabel(marker.linkLabel);
 
   const nearby: DockNearbyEntry[] = [...plot.nearby]
-    .sort(compareByDistance<PlotMarker>(window.centerMs, (marker) => marker.id))
+    .sort(
+      (a, b) =>
+        Math.abs(a.timestampMs - centerMs) - Math.abs(b.timestampMs - centerMs) ||
+        compareStrings(a.id, b.id),
+    )
     .slice(0, DOCK_NEARBY_LINE_CAP)
     .map((marker) => ({
       id: marker.id,
       entry: marker.entry,
-      deltaMs: marker.timestampMs - window.centerMs,
+      deltaMs: marker.timestampMs - centerMs,
       reason: reasonFor(marker),
     }));
 
@@ -621,7 +540,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
   if (selected.status === "notInTimeline") push(NOT_IN_TIMELINE_NOTE);
   if (selected.status === "notRead") push(NOT_READ_NOTE);
   if (selected.status === "ambiguous") push(ambiguousEventNote(selected.candidates));
-  if (selected.status === "unmatchable") push(unmatchableNote(windowItems, window.halfWidthMs));
+  if (selected.status === "unmatchable") push(unmatchableNote(window.windowItems, window.halfWidthMs));
   if (dockRow !== null) {
     push(
       window.complete
@@ -647,10 +566,16 @@ export function buildDockModel(input: DockModelInput): DockModel {
     window.complete && !hasOtherSource
       ? emptyWindowText({
           halfWidthMs: window.halfWidthMs,
-          scopeNarrowed,
+          narrowed: scopeNarrowed,
           unreadSources: input.unreadSources,
           updating,
-          unplacedTotal,
+          // A bounded preview can be shorter than the total. Zero also requires agreement with the session.
+          unplacedTotal: pairedCounts === null ||
+            pairedCounts.unplacedList.total === null ||
+            pairedCounts.unplacedList.total < pairedCounts.unplacedList.items.length ||
+            (pairedCounts.unplacedList.total === 0 && !pairedCounts.unplacedListComplete)
+            ? null
+            : pairedCounts.unplacedList.total,
         })
       : null;
 
@@ -696,7 +621,7 @@ function withArticle(noun: string): string {
 }
 
 /** What activating a marker did or can do, in the words that end its accessible name. */
-export function selectabilityPhrase(selectability: MarkerSelectability, kind: PlotMarker["kind"]): string {
+function selectabilityPhrase(selectability: MarkerSelectability, kind: PlotMarker["kind"]): string {
   switch (selectability) {
     case "event":
       return "activate to select this event";
@@ -710,6 +635,8 @@ export function selectabilityPhrase(selectability: MarkerSelectability, kind: Pl
       return "more than one loaded record matches, so activating it selects nothing";
     case "notLoaded":
       return "no loaded record matches, so activating it selects nothing";
+    case "unresolvedInput":
+      return "its session input could not be verified, so activating it selects nothing";
     case "noIdentity":
       return "it has no usable record identity, so activating it selects nothing";
   }
@@ -734,27 +661,19 @@ type MarkerClick =
  * grid, this line is not), and `log` when none is: a line of a Log Viewer file, which the grid has no
  * record of.
  */
-export function resolveMarkerClick(
-  origin: TimelineOrigin,
-  records: readonly EvtxRecord[],
-  citedRecord?: EvtxRecord,
-  untimedOnly = false,
-): MarkerClick {
+export function resolveMarkerClick(origin: TimelineOrigin, records: readonly EvtxRecord[], inputs?: readonly EvtxRecord[]): MarkerClick {
   if (origin.kind === "log") {
     const rows = records.filter((record) => record.originKind === "log");
-    const named = rows.filter((row) => (!untimedOnly || row.timestampEpoch === null) && logOriginNamesRecord(origin, row));
-    if (named.length === 1) {
-      const match = named[0]!;
-      if (citedRecord !== undefined && match !== citedRecord) return { kind: "nothing", selectability: "notLoaded" };
-      return { kind: "select", recordId: match.id };
-    }
+    const named = rows.filter((row) => logOriginNamesRecord(origin, row));
+    if (named.length === 1) return { kind: "select", recordId: (named[0] as EvtxRecord).id };
     if (named.length > 1) return { kind: "nothing", selectability: "ambiguous" };
     return {
       kind: "nothing",
       selectability: rows.some((row) => timelineTextMatches(origin.file, row.sourceLabel)) ? "notLoaded" : "log",
     };
   }
-  const resolution = resolveOriginRecords(origin, buildEvidenceIndex(records));
+  const resolution = resolveOriginRecords(origin, buildOriginIndex(records, inputs));
+  if (resolution.kind === "unresolvedInput") return { kind: "nothing", selectability: "unresolvedInput" };
   if (resolution.kind === "noUsableIdentity") return { kind: "nothing", selectability: "noIdentity" };
   if (resolution.kind === "matches" && resolution.records.length === 1) {
     return { kind: "select", recordId: (resolution.records[0] as EvtxRecord).id };
