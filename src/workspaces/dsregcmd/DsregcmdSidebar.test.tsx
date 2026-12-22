@@ -287,9 +287,9 @@ describe("DsregcmdSidebar on this page", () => {
 
     expect(useDsregcmdStore.getState().activeTab).toBe("analysis");
     expect(scrollIntoView).toHaveBeenCalledTimes(1);
-    expect(scrollIntoView.mock.contexts[0]).toBe(
-      document.getElementById("dsregcmd-section-timeline"),
-    );
+    const timeline = screen.getByRole("region", { name: "Timeline" });
+    expect(scrollIntoView.mock.contexts[0]).toBe(timeline);
+    expect(timeline).toHaveFocus();
     expect(useDsregcmdStore.getState().pendingScrollSection).toBeNull();
     delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
   });
@@ -463,6 +463,35 @@ describe("DsregcmdWorkspace scroll-spy", () => {
   });
 
   const section = (id: string) => document.getElementById(`dsregcmd-section-${id}`) as Element;
+
+  it("moves focus only for explicit section navigation", () => {
+    seed();
+    render(<DsregcmdSidebar />);
+    const facts = screen.getByRole("link", { name: /^Facts/ });
+    facts.focus();
+    render(<DsregcmdWorkspace />);
+    expect(facts).toHaveFocus();
+
+    act(() => callback?.([{ target: section("findings"), isIntersecting: true }]));
+    expect(screen.getByRole("link", { name: /^Findings/ })).toHaveAttribute("aria-current", "location");
+    expect(facts).toHaveFocus();
+
+    const target = section("facts");
+    const scrollIntoView = vi.fn();
+    target.scrollIntoView = scrollIntoView;
+    fireEvent.click(facts, { detail: 0 });
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "start" });
+    expect(facts).toHaveAttribute("aria-current", "location");
+    expect(target).toHaveFocus();
+    expect(target).toHaveAttribute("tabindex", "-1");
+
+    const toggle = within(target as HTMLElement).getByRole("button", { name: "Show not reported fields" });
+    toggle.focus();
+    fireEvent.click(toggle);
+    act(() => useDsregcmdStore.getState().setActiveSection("timeline"));
+    expect(toggle).toHaveFocus();
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+  });
 
   it("observes every section and follows the first visible one", () => {
     seed();

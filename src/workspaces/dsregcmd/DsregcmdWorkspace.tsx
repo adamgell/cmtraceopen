@@ -196,15 +196,15 @@ export function DsregcmdWorkspace() {
     }
   }, [hasResult, showEventLogs]);
 
-  // A nav click may arrive while the event-log view is showing, when the target
-  // section is not mounted yet; scroll once the analysis view has rendered.
+  // Wait for the analysis view to remount when navigating from Event logs.
+  // Only explicit navigation should move focus. Scrolling also updates activeSection.
   useEffect(() => {
     if (!pendingScrollSection || !hasResult || showEventLogs) {
       return;
     }
-    document
-      .getElementById(dsregcmdSectionDomId(pendingScrollSection))
-      ?.scrollIntoView?.({ block: "start" });
+    const target = document.getElementById(dsregcmdSectionDomId(pendingScrollSection));
+    target?.scrollIntoView?.({ block: "start" });
+    target?.focus({ preventScroll: true });
     clearPendingScroll();
   }, [clearPendingScroll, hasResult, pendingScrollSection, showEventLogs]);
 
@@ -408,6 +408,9 @@ export function DsregcmdWorkspace() {
         <div
           id={dsregcmdSectionDomId("overview")}
           data-dsregcmd-section="overview"
+          role="region"
+          aria-label="Overview"
+          tabIndex={-1}
           style={{ display: "flex", flexDirection: "column", gap: "16px", flexShrink: 0 }}
         >
         <div
@@ -599,7 +602,13 @@ export function DsregcmdWorkspace() {
         </SectionFrame>
         </div>
 
-        <div id={dsregcmdSectionDomId("findings")} data-dsregcmd-section="findings">
+        <div
+          id={dsregcmdSectionDomId("findings")}
+          data-dsregcmd-section="findings"
+          role="region"
+          aria-label="Findings"
+          tabIndex={-1}
+        >
         <SectionFrame
           title="Issues Overview"
           caption="Ordered diagnostic findings with evidence, recommended checks, and suggested fixes."
@@ -624,7 +633,13 @@ export function DsregcmdWorkspace() {
         </SectionFrame>
         </div>
 
-        <div id={dsregcmdSectionDomId("facts")} data-dsregcmd-section="facts">
+        <div
+          id={dsregcmdSectionDomId("facts")}
+          data-dsregcmd-section="facts"
+          role="region"
+          aria-label="Facts"
+          tabIndex={-1}
+        >
         <SectionFrame
           title="Facts by Group"
           caption="Backend-extracted facts organized for quick review rather than raw line order."
@@ -663,7 +678,13 @@ export function DsregcmdWorkspace() {
         </SectionFrame>
         </div>
 
-        <div id={dsregcmdSectionDomId("timeline")} data-dsregcmd-section="timeline">
+        <div
+          id={dsregcmdSectionDomId("timeline")}
+          data-dsregcmd-section="timeline"
+          role="region"
+          aria-label="Timeline"
+          tabIndex={-1}
+        >
         <SectionFrame
           title="Timeline"
           caption="Important timestamps surfaced from PRT, certificate, and diagnostics fields."
@@ -756,7 +777,13 @@ export function DsregcmdWorkspace() {
         </SectionFrame>
         </div>
 
-        <div id={dsregcmdSectionDomId("flows")} data-dsregcmd-section="flows">
+        <div
+          id={dsregcmdSectionDomId("flows")}
+          data-dsregcmd-section="flows"
+          role="region"
+          aria-label="Flows"
+          tabIndex={-1}
+        >
         <SectionFrame
           title="Flows"
           caption="Pragmatic first-pass flow boxes for registration, management, and token health."
@@ -918,7 +945,13 @@ export function DsregcmdWorkspace() {
           </div>
         </SectionFrame>
 
-        <div id={dsregcmdSectionDomId("export")} data-dsregcmd-section="export">
+        <div
+          id={dsregcmdSectionDomId("export")}
+          data-dsregcmd-section="export"
+          role="region"
+          aria-label="Export"
+          tabIndex={-1}
+        >
         <SectionFrame
           title="Export"
           caption="No-dependency export controls for handing off or attaching analysis output."
