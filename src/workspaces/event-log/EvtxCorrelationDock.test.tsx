@@ -579,6 +579,57 @@ describe("the lanes and the summary", () => {
       "Showing 2 of 4 entries within ±75 s; reading stopped at an error (page failed), so entries and sources may be missing.",
     );
     expect(screen.getByTestId("correlation-dock-subtitle")).toHaveTextContent("at least 1 source");
+    const pageCalls = pageFails.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Collapse correlation" }));
+    queryWindow.mockImplementation(async (_s, startMs, endMs) => windowReply(items, startMs, endMs));
+    await idle();
+    expect(queryWindow).toHaveBeenCalledTimes(1);
+    expect(pageFails).toHaveBeenCalledTimes(pageCalls);
+    fireEvent.click(screen.getByRole("button", { name: "Expand correlation" }));
+    await waitFor(() => expect(markers()).toHaveLength(4));
+    expect(queryWindow).toHaveBeenCalledTimes(2);
+    expect(queryWindow.mock.calls[1]).toEqual(queryWindow.mock.calls[0]);
+    expect(screen.queryByText(/page failed/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse correlation" }));
+    fireEvent.click(screen.getByRole("button", { name: "Expand correlation" }));
+    await idle();
+    expect(markers()).toHaveLength(4);
+    expect(queryWindow).toHaveBeenCalledTimes(2);
+  });
+
+  it("reuses a window intentionally stopped at the call limit on reopen", async () => {
+    const items = Array.from({ length: 7 }, (_, i) => eventItem(i + 1, T + i * 1_000));
+    const queryWindow = vi.fn<QueryWindow>(async (_s, start, end) => ({
+      ...windowReply(items, start, end), items: items.slice(0, 1), nextOffset: 1, omittedItems: 6,
+    }));
+    const queryTimelinePage = vi.fn<CorrelationWindowDeps["queryTimelinePage"]>(async (_s, offset) => ({
+      ...STATUS, offset, nextOffset: offset + 1, totalItems: 7, eventItems: 7, logItems: 0,
+      totalUnplaced: 0, totalEdges: 0, totalCoverageGaps: 0, serializedBytes: 1_000,
+      items: items.slice(offset, offset + 1), unplacedPreview: [], edgesPreview: [],
+      coverageGapsPreview: [], coverageGapSources: null,
+    }));
+    render(
+      <EvtxAnalysisSessionProvider value={STATUS}>
+        <EvtxCorrelationProvider value={makeData({ items, edges: [] })}>
+          <EvtxCorrelationDock
+            windowDeps={{ queryWindow, queryTimelinePage, sleep: async () => undefined }}
+            selectionSettleMs={0}
+          />
+        </EvtxCorrelationProvider>
+      </EvtxAnalysisSessionProvider>,
+    );
+    await ready();
+    const checkCap = () => {
+      expect(screen.getByTestId("correlation-dock-notices")).toHaveTextContent(/Showing 6 of 7 entries.*call limit/);
+      expect(queryWindow).toHaveBeenCalledTimes(1);
+      expect(queryTimelinePage).toHaveBeenCalledTimes(5);
+    };
+    checkCap();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse correlation" }));
+    await idle();
+    fireEvent.click(screen.getByRole("button", { name: "Expand correlation" }));
+    await idle();
+    checkCap();
   });
 
   it("says it is updating when the pair shown is an earlier session's", async () => {
