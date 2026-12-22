@@ -354,6 +354,20 @@ describe("a gap and the archive provenance appear in exactly one place", () => {
     });
   });
 
+  it("discloses a remote denial ending in CRLF only once", async () => {
+    const gap = { ...liveDenied(REMOTE_MACHINE, "Denied\r\n"), remoteMachine: REMOTE_MACHINE };
+    useEvtxStore.setState({
+      sourceMode: null,
+      remoteMachine: REMOTE_MACHINE,
+      coverageGaps: [formatCoverageGap(gap)],
+      coverageDetails: [gap],
+    });
+    renderBoth(true);
+    await settle();
+    expect(notes()).toHaveLength(1);
+    expect(gridBanner()).toBeNull();
+  });
+
   it("rail on screen: the note and the provenance there, the rest in the banner", async () => {
     renderBoth(true);
     await settle();
@@ -705,6 +719,37 @@ describe("EvtxCoverageBanner rail variant (coverage note)", () => {
     useEvtxStore.setState({
       remoteMachine,
       tailCoverageGaps: [{ ...liveDenied("LAB-A/Security"), unreadChannel: "Security", remoteMachine: "LAB-A" }],
+    });
+    await renderRail();
+    expect(screen.getByText("Security channel on LAB-A not read. Findings may be incomplete.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Elevate/ })).toBeNull();
+    expect(elevationProbes()).toBe(0);
+  });
+
+  it.each([
+    [REMOTE_MACHINE, `Channels on ${REMOTE_MACHINE} not read. Findings may be incomplete.`],
+    [`${REMOTE_MACHINE}/Security`, `Security channel on ${REMOTE_MACHINE} not read. Findings may be incomplete.`],
+  ])("does not offer local elevation after a failed remote read clears the mode for %s", async (source, message) => {
+    answerElevation(OFFERABLE);
+    const gap = { ...liveDenied(source, "Zugriff verweigert (1314)"), remoteMachine: REMOTE_MACHINE };
+    useEvtxStore.setState({
+      sourceMode: null,
+      remoteMachine: REMOTE_MACHINE,
+      coverageDetails: [gap],
+      coverageGaps: [formatCoverageGap(gap)],
+    });
+    await renderRail();
+    expect(screen.queryByRole("button", { name: /Elevate/ })).toBeNull();
+    expect(elevationProbes()).toBe(0);
+    expect(screen.getByText(message)).toBeVisible();
+  });
+
+  it.each([null, "LAB-B"])("keeps a remote scan on its recorded machine when viewing %s", async (remoteMachine) => {
+    answerElevation(OFFERABLE);
+    useEvtxStore.setState({
+      sourceMode: "live",
+      remoteMachine,
+      coverageDetails: [{ ...liveDenied("LAB-A/Security"), remoteMachine: "LAB-A" }],
     });
     await renderRail();
     expect(screen.getByText("Security channel on LAB-A not read. Findings may be incomplete.")).toBeVisible();

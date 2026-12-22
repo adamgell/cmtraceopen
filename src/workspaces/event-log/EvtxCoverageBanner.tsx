@@ -152,7 +152,8 @@ function useCoverageEntries(): CoverageEntry[] {
     const add = (gap: EvtxCoverageGap) => {
       const key = coverageDisclosureKey(gap);
       const text = formatCoverageGap(gap);
-      if (legacyOnly.delete(text) && key !== text) entries.delete(text);
+      const legacyKey = legacyCoverageDisclosureKey(text);
+      if (legacyOnly.delete(legacyKey) && key !== legacyKey) entries.delete(legacyKey);
       const previous = entries.get(key);
       const group = isTailOmissionSummary(gap) ? "total"
         : gap.kind === "tailPollingFallback" ? "polling"
@@ -168,28 +169,31 @@ function useCoverageEntries(): CoverageEntry[] {
   }, [legacy, tail, structured, manifest]);
 }
 
+type DeniedSource = Pick<EvtxCoverageGap, "source" | "remoteMachine"> & { manifest: boolean };
+
 /**
  * The sources whose coverage gap is `accessDenied`, in first-reported order, each once, with the
  * shared keys of every such gap behind it.
  *
- * Reads the structured kinds only (the parser's gaps and the source manifest's coverage). Legacy
- * gap strings are left out on purpose: classifying them would mean matching their wording, and a
- * live channel refused with Windows error 5 or 1314 is reported as kind `record` until #931 maps
- * it to `accessDenied`.
+ * Only structured refusals qualify. Keep the request's machine even if the scan failed before
+ * live mode could be established or the picker has since moved to a different machine.
  */
 export function accessDeniedSources(
   coverageDetails: readonly EvtxCoverageGap[],
   manifestCoverage: readonly EventLogSourceCoverage[],
-): { source: string; manifest: boolean; keys: string[] }[] {
-  const sources = new Map<string, { manifest: boolean; keys: Set<string> }>();
-  const note = (source: string, key: string, manifest: boolean) => {
-    const entry = sources.get(source) ?? { manifest: false, keys: new Set<string>() };
+): (DeniedSource & { keys: string[] })[] {
+  const sources = new Map<string, DeniedSource & { keys: Set<string> }>();
+  const note = (source: string, key: string, manifest: boolean, remoteMachine?: string) => {
+    const id = JSON.stringify([remoteMachine, source]);
+    const entry = sources.get(id) ?? { source, remoteMachine, manifest: false, keys: new Set<string>() };
     entry.manifest ||= manifest;
     entry.keys.add(key);
-    sources.set(source, entry);
+    sources.set(id, entry);
   };
   for (const gap of coverageDetails) {
-    if (gap.kind === "accessDenied") note(gap.source, coverageDisclosureKey(gap), false);
+    if (gap.kind === "accessDenied") {
+      note(gap.source, coverageDisclosureKey(gap), false, gap.remoteMachine);
+    }
   }
   for (const coverage of manifestCoverage) {
     if (coverage.kind === "accessDenied") {
@@ -200,9 +204,8 @@ export function accessDeniedSources(
       );
     }
   }
-  return [...sources].map(([source, { manifest, keys }]) => ({
-    source,
-    manifest,
+  return [...sources.values()].map(({ keys, ...entry }) => ({
+    ...entry,
     keys: [...keys],
   }));
 }
@@ -211,7 +214,7 @@ export function accessDeniedSources(
 export type CoverageNoteSubject =
   | { kind: "channel"; source: string; channel: string }
   | { kind: "file"; source: string; fileName: string }
-  | { kind: "remote"; source: string; machine: string; channel: string };
+  | { kind: "remote"; source: string; machine: string; channel: string | null };
 
 /** A drive-letter, UNC or POSIX absolute path. Channel names never take one of these forms. */
 function isAbsolutePath(source: string): boolean {
@@ -230,16 +233,19 @@ function baseName(path: string): string {
  * this app does not change the credentials used there, so it is kept apart from a local channel.
  */
 export function coverageNoteSubject(
-  { source, manifest }: { source: string; manifest: boolean },
+  { source, manifest, remoteMachine: owner }: DeniedSource,
   { sourceMode, remoteMachine }: { sourceMode: EvtxSourceMode; remoteMachine: string | null },
 ): CoverageNoteSubject {
   if (manifest || isAbsolutePath(source)) {
     return { kind: "file", source, fileName: baseName(source) };
   }
-  if (sourceMode === "live" && remoteMachine) {
-    const prefix = `${remoteMachine}/`;
-    const channel = source.startsWith(prefix) ? source.slice(prefix.length) : source;
-    return { kind: "remote", source, machine: remoteMachine, channel };
+  const machine = owner ?? (sourceMode === "live" ? remoteMachine : null);
+  if (machine) {
+    const prefix = `${machine}/`;
+    const channel = source === machine
+      ? null
+      : source.startsWith(prefix) ? source.slice(prefix.length) : source;
+    return { kind: "remote", source, machine, channel };
   }
   return { kind: "channel", source, channel: source };
 }
@@ -251,6 +257,7 @@ function noteSentence(subject: CoverageNoteSubject): string {
     case "file":
       return `${subject.fileName} not read. Findings may be incomplete.`;
     case "remote":
+      if (subject.channel === null) return `Channels on ${subject.machine} not read. Findings may be incomplete.`;
       return `${subject.channel} channel on ${subject.machine} not read. Findings may be incomplete.`;
   }
 }
