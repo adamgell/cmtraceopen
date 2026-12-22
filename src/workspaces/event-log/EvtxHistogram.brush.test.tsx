@@ -144,6 +144,49 @@ describe.each(["select", "resize"] as const)("pointer ownership during %s", (ges
 
 describe("resizing an applied range", () => {
   it.each([
+    { side: "start", offset: -5, expected: rangeOf(18, 22) },
+    { side: "start", offset: -4, expected: rangeOf(18, 27) },
+    { side: "start", offset: 4, expected: rangeOf(18, 27) },
+    { side: "start", offset: 5, expected: rangeOf(18, 23) },
+    { side: "end", offset: -5, expected: rangeOf(21, 27) },
+    { side: "end", offset: -4, expected: rangeOf(17, 26) },
+    { side: "end", offset: 4, expected: rangeOf(17, 26) },
+    { side: "end", offset: 5, expected: rangeOf(22, 27) },
+  ])("uses a four-pixel hit radius at the $side edge ($offset px)", ({ side, offset, expected }) => {
+    const { slider } = mount();
+    const start = side === "start";
+    seedRange(start ? rangeOf(23, 27) : rangeOf(17, 21));
+    const press = x(start ? 23 : 22, offset);
+    const release = x(start ? 18 : 27, 0);
+
+    move(slider, press, 0);
+    expect.soft(slider).toHaveStyle({ cursor: Math.abs(offset) === 4 ? "ew-resize" : "crosshair" });
+    down(slider, press);
+    move(slider, release);
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
+    up(slider, release);
+    expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
+    expect(storeRange()).toEqual(expected);
+  });
+
+  it("starts a new selection at an applied edge hidden by a keyboard draft", () => {
+    const { slider, container } = mount();
+    seedRange(rangeOf(20, 24));
+    fireEvent.focus(slider);
+    key(slider, "Home");
+    key(slider, "ArrowRight", { shiftKey: true });
+    expect(wash(container)?.dataset.evtxDraft).toBe("true");
+
+    move(slider, x(20, 0), 0);
+    expect.soft(slider).toHaveStyle({ cursor: "crosshair" });
+    down(slider, x(20, 0));
+    move(slider, x(17, 0));
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
+    up(slider, x(17, 0));
+    expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
+    expect(storeRange()).toEqual(rangeOf(17, 20));
+  });
+  it.each([
     { side: "start", press: x(20, 3), release: x(17, 3), expected: rangeOf(17, 24) },
     { side: "end", press: x(25, -3), release: x(29, -3), expected: rangeOf(20, 28) },
   ])("drags the $side edge and commits only on release", ({ press, release, expected }) => {
