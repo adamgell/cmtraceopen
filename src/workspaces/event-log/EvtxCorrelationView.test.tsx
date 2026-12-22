@@ -1004,6 +1004,30 @@ describe("selecting a log entry's record from the plot (F3, an archive text row 
   }
   const logMarker = () => document.querySelector<HTMLElement>('button[data-kind="log"]')!;
 
+  it("reveals only the matching archive group from an unplaced line", () => {
+    const file = "C:\\Logs\\a.zip::logs/Client.log";
+    const other = "C:\\Logs\\b.zip::logs/Client.log";
+    const target = archiveRow(4, { sourceLabel: file, channel: file, timestampEpoch: null });
+    const peer = { ...target, id: 905, sourceLabel: other, channel: other };
+    const records = [peer, target];
+    seedStore(records);
+    useEvtxStore.setState({
+      selectedChannels: new Set([file, other]), timeWindow: "all",
+      groupBy: ["channel", "provider"], collapsedGroups: allGroupKeys(records, ["channel", "provider"]),
+    });
+    const item: UnplacedItem = {
+      message: target.message, reason: "missingTimestamp",
+      origin: { kind: "log", file, source: file, component: "CcmExec", machine: null, bundle: null, line: 4, recordId: 4 },
+    };
+    useEvtxCorrelationStore.setState({ unplacedOpen: true });
+    render(<EvtxTimeline nowEpoch={T0} />);
+    show(mixedData({ unplacedList: { items: [item], total: 1 } }));
+    fireEvent.click(screen.getByRole("button", { name: /^Show in table:/ }));
+    expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+    expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
+    expect(useEvtxStore.getState().collapsedGroups).toEqual(allGroupKeys([peer], ["channel", "provider"]));
+  });
+
   it("selects the archive row when exactly one loaded row matches, and opens Details", () => {
     seedStore([recordFor(1), archiveRow(3), archiveRow(4)]);
     useEvtxLayoutStore.setState({ railTab: "insights" });

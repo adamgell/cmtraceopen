@@ -25,7 +25,8 @@ import {
   quickFilterAfterEventIdClick,
   soleQuickFilterEventId,
 } from "./EvtxInsightsRail";
-import { DEFAULT_QUICK_FILTER, selectVisibleRecords, type EvtxQuickFilter } from "./evtx-filter";
+import { allGroupKeys, DEFAULT_QUICK_FILTER, selectVisibleRecords, type EvtxQuickFilter } from "./evtx-filter";
+import { EvtxTimeline } from "./EvtxTimeline";
 import railSource from "./EvtxInsightsRail.tsx?raw";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
@@ -141,8 +142,13 @@ describe("EvtxInsightsRail", () => {
 
     act(() => {
       archive.id = 44;
-      useEvtxStore.setState({ records: [archive] });
+      const peer = { ...archive, id: 45, sourceLabel: "C:\\Logs\\other.zip::logs/Client.log" };
+      useEvtxStore.setState({
+        records: [peer, archive], selectedChannels: new Set([archive.channel]), timeWindow: "all",
+        groupBy: ["provider"], collapsedGroups: allGroupKeys([peer, archive], ["provider"]),
+      });
     });
+    render(<EvtxTimeline nowEpoch={T0} />);
     expect(screen.queryByText(/archiveRecordId/)).toBeNull();
     fireEvent.click(action);
     expect(useEvtxStore.getState().selectedRecordId).toBe(44);

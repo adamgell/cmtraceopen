@@ -9,6 +9,7 @@
  */
 import { focusTableViewTab } from "./evtx-correlation-actions";
 import { resolveMarkerClick } from "./evtx-correlation-dock-model";
+import { buildGroupedRows } from "./evtx-filter";
 import { useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
 import type { EvtxRecord } from "./types";
@@ -27,9 +28,17 @@ export function selectRecordAndShowDetails(id: number): void {
 }
 
 export function showArchiveRecord(origin: Extract<TimelineOrigin, { kind: "log" }>, citedRecord?: EvtxRecord, untimedOnly = false): void {
-  const { records } = useEvtxStore.getState();
+  const { records, groupBy, collapsedGroups, timeZoneMode, toggleGroup } = useEvtxStore.getState();
   const match = resolveMarkerClick(origin, records, citedRecord, untimedOnly);
   if (match.kind !== "select") return;
+  if (collapsedGroups.size > 0) {
+    const target = citedRecord ?? records.find((record) => record.id === match.recordId);
+    if (!target) return;
+    // Walk the target's full ancestry, including groups hidden under a collapsed parent.
+    for (const row of buildGroupedRows([target], groupBy, new Set(), timeZoneMode)) {
+      if (row.kind === "group" && collapsedGroups.has(row.key)) toggleGroup(row.key);
+    }
+  }
   useEvtxLayoutStore.getState().setActiveView("table");
   selectRecordAndShowDetails(match.recordId);
   focusTableViewTab();
