@@ -276,7 +276,8 @@ fn compact_identity_field(value: &mut String, fold_ascii: bool) -> bool {
     `));
     expect(squash(itemText(timelineSource, "pub(crate) fn push_analysis_record("))).toContain(squash(`
     pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) {
-        let mut origin = origin_of(record, 0);
+        let mut origin = origin_of(record, self.input_record_count);
+        self.input_record_count += 1;
         if projected && !is_transport_projected(&origin) {
             if let TimelineOrigin::Event {
                 observation_digest,
