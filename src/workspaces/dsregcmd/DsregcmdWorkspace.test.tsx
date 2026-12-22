@@ -1,4 +1,6 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { save } from "@tauri-apps/plugin-dialog";
+import { deferred } from "../../test-utils/deferred";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -246,6 +248,76 @@ const PROJECTED_STATUS = ` TenantId : [tenant:2f1b8a6d5c4e3f20]
 `;
 
 describe("DsregcmdWorkspace export boundary", () => {
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(writeText).mockReset();
+    vi.mocked(save).mockReset();
+  });
+
+  it("requires a fresh opt-in to reveal each capture, even on a direct reload", () => {
+    seedReady();
+    render(<DsregcmdWorkspace />);
+    const reveal = () => fireEvent.click(screen.getByRole("button", { name: "Show raw input" }));
+    reveal();
+    expect(screen.getByRole("textbox")).toHaveValue("AzureAdJoined : YES");
+    act(() => useDsregcmdStore.getState().setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext()));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    reveal();
+    expect(screen.getByRole("textbox")).toHaveValue(CLEARTEXT_STATUS);
+  });
+
+  it("ignores a late projection after a newer capture has been copied", async () => {
+    const old = deferred<string>();
+    vi.mocked(invoke).mockReturnValueOnce(old.promise).mockResolvedValueOnce("AzureAdJoined : YES");
+    useDsregcmdStore.getState().setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext());
+    render(<DsregcmdWorkspace />);
+    const copy = () => fireEvent.click(screen.getByRole("button", { name: "Copy status text" }));
+    copy();
+    act(() => seedReady());
+    copy();
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("AzureAdJoined : YES"));
+    await act(async () => old.resolve(PROJECTED_STATUS));
+    expect(writeText).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not copy a pending projection after Clear", async () => {
+    const old = deferred<string>();
+    vi.mocked(invoke).mockReturnValueOnce(old.promise);
+    seedReady();
+    render(<DsregcmdWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: "Copy status text" }));
+    act(() => useDsregcmdStore.getState().clear());
+    await act(async () => old.resolve(PROJECTED_STATUS));
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it.each(["Save JSON...", "Save summary..."])("drops a stale %s dialog but saves the current result", async (name) => {
+    const dialog = deferred<string>();
+    vi.mocked(save).mockReturnValueOnce(dialog.promise).mockResolvedValueOnce("current.txt");
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    seedReady();
+    render(<DsregcmdWorkspace />);
+    const request = () => fireEvent.click(screen.getByRole("button", { name }));
+    request();
+    act(() => seedReady(false, false));
+    await act(async () => dialog.resolve("old.txt"));
+    expect(invoke).not.toHaveBeenCalled();
+    request();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "write_text_output_file", { path: "current.txt", contents: expect.any(String) },
+    ));
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("removes the last capture's export confirmation on replacement", async () => {
+    seedReady();
+    render(<DsregcmdWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: "Copy summary" }));
+    const message = await screen.findByText(/Copied dsregcmd summary/);
+    act(() => seedReady());
+    expect(message).not.toBeInTheDocument();
+  });
+
   it("DSREG-007 projects the raw status text before it reaches the clipboard", async () => {
     useDsregcmdStore
       .getState()

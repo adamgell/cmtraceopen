@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -54,11 +53,15 @@ export function DsregcmdWorkspace() {
   const sourceContext = useDsregcmdStore((s) => s.sourceContext);
   const analysisState = useDsregcmdStore((s) => s.analysisState);
   const isAnalyzing = useDsregcmdStore((s) => s.isAnalyzing);
-  const [exportStatus, setExportStatus] = useState<{
+  const revision = useDsregcmdStore((s) => s.resultRevision);
+  const [feedback, setExportStatus] = useState<{
+    revision: number;
     tone: "success" | "error";
     message: string;
   } | null>(null);
-  const [showRawInput, setShowRawInput] = useState(false);
+  const exportStatus = feedback?.revision === revision ? feedback : null;
+  const [revealedRevision, setRevealedRevision] = useState<number | null>(null);
+  const showRawInput = revealedRevision === revision;
   const showNotReported = useDsregcmdStore((s) => s.showNotReported);
   const setShowNotReported = useDsregcmdStore((s) => s.setShowNotReported);
   const activeTab = useDsregcmdStore((s) => s.activeTab);
@@ -208,13 +211,19 @@ export function DsregcmdWorkspace() {
     clearPendingScroll();
   }, [clearPendingScroll, hasResult, pendingScrollSection, showEventLogs]);
 
-  const setExportSuccess = useCallback((message: string) => {
-    setExportStatus({ tone: "success", message });
-  }, []);
+  // Clear and beginAnalysis drop the result before a new revision is assigned.
+  const isCurrentCapture = () => {
+    const current = useDsregcmdStore.getState();
+    return current.result !== null && current.resultRevision === revision;
+  };
 
-  const setExportError = useCallback((message: string) => {
-    setExportStatus({ tone: "error", message });
-  }, []);
+  const setExportSuccess = (message: string) => {
+    if (isCurrentCapture()) setExportStatus({ revision, tone: "success", message });
+  };
+
+  const setExportError = (message: string) => {
+    if (isCurrentCapture()) setExportStatus({ revision, tone: "error", message });
+  };
 
   const handleCopyJson = async () => {
     if (!result) {
@@ -263,7 +272,9 @@ export function DsregcmdWorkspace() {
       // workspace holds unprojected. The projection is asked for rather than
       // applied here: masking at this call site is the per-lane hygiene rule
       // issue #556 rejects.
-      await writeText(await redactDsregcmdStatusText(rawInput));
+      const projected = await redactDsregcmdStatusText(rawInput);
+      if (!isCurrentCapture()) return;
+      await writeText(projected);
       setExportSuccess("Copied dsregcmd status text to the clipboard.");
     } catch (error) {
       console.error("[dsregcmd] failed to copy raw status", { error });
@@ -292,7 +303,7 @@ export function DsregcmdWorkspace() {
             : [{ name: "Text", extensions: ["txt"] }],
       });
 
-      if (!destination) {
+      if (!destination || !isCurrentCapture()) {
         return;
       }
 
@@ -956,7 +967,7 @@ export function DsregcmdWorkspace() {
             </Button>
             <Button
               appearance={showRawInput ? "primary" : "secondary"}
-              onClick={() => setShowRawInput((value) => !value)}
+              onClick={() => setRevealedRevision(showRawInput ? null : revision)}
             >
               {showRawInput ? "Hide raw input" : "Show raw input"}
             </Button>
