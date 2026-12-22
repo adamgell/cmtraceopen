@@ -1285,6 +1285,25 @@ describe("a reload that finishes inside the throttle window", () => {
     expect(useEvtxStore.getState().records[now.record.id]).toBe(now.record);
   });
 
+  it("rejects Space on a stale cell when a batched channel load retains its previous winner", () => {
+    vi.useFakeTimers({ now: PINNED_NOW });
+    useEvtxStore.setState({ sourceMode: "live" });
+    const { laneSlider, rerender } = mount();
+    fireEvent.focus(laneSlider);
+    const added = { ...rec(FIRST + DAY - 1, "Error", "A"), channel: "Application", sourceLabel: "Application" };
+    const fresh = [...records, added];
+    act(() => {
+      useEvtxStore.setState({ isLoading: true });
+      syncStore(fresh);
+      useEvtxStore.setState({ isLoading: false });
+      key(laneSlider, " ");
+      rerender(stack(fresh));
+    });
+    expect.soft(useEvtxStore.getState().selectedRecordId).toBeNull();
+    key(laneSlider, " ");
+    expect(useEvtxStore.getState().selectedRecordId).toBe(added.id);
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
+  });
   it("selects nothing with Space on the old scene, and the new set's event once it catches up", () => {
     vi.useFakeTimers({ now: PINNED_NOW });
     const { laneSlider, rerender } = mount();

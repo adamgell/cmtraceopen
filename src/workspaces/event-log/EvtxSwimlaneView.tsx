@@ -636,10 +636,12 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
     } else if (event.key === " ") {
       // The keyboard's click: the most severe event in the cell under the cursor, in Details.
       event.preventDefault();
+      const current = useEvtxStore.getState();
+      if (current.isLoading || current.brushRevision !== brushRevision) return;
       const row = view.lanes[laneIndex];
       const bucket = view.axis.buckets[bucketIndex];
       const record = row && bucket ? topEventInCell(row, bucket.startMs, bucket.endMs) : null;
-      if (record !== null && isCurrentRecord(record, useEvtxStore.getState().records)) {
+      if (record !== null && isCurrentRecord(record, current.records)) {
         selectRecordAndShowDetails(record.id);
       }
     }
