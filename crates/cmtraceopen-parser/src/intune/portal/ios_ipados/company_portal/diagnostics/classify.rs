@@ -100,7 +100,6 @@ const SEMANTIC_CATEGORIES: &[(&str, PortalConsoleSemanticCategory)] = &[
 pub(super) fn classify_semantics(
     class: &PortalConsoleSourceClass,
     category: Option<&str>,
-    versions_known: bool,
 ) -> Option<PortalConsoleSemanticEvidence> {
     if *class != PortalConsoleSourceClass::CompanyPortal {
         return None;
@@ -114,17 +113,13 @@ pub(super) fn classify_semantics(
     Some(PortalConsoleSemanticEvidence {
         category: matched.1,
         matched_category_token: category.to_string(),
-        // Without a proven Company Portal / OS version the mapping is still structural but
-        // cannot be tied to a validated app build, so it is reported as low confidence.
-        confidence: if versions_known {
-            PortalConsoleConfidence::High
-        } else {
-            PortalConsoleConfidence::Low
-        },
+        // A product banner says nothing about the reliability of this mapping.
+        confidence: PortalConsoleConfidence::Low,
     })
 }
 
 /// A Company Portal / iOS version pair recovered from a version banner.
+#[derive(PartialEq)]
 pub(super) struct VersionBanner {
     pub company_portal_version: String,
     pub os_version: String,

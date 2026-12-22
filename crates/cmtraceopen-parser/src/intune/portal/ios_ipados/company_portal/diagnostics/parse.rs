@@ -188,7 +188,7 @@ pub fn detect_console_export(content: &str) -> PortalConsoleDetection {
                 };
             }
             PortalConsoleDetection {
-                outcome: PortalConsoleDetectionOutcome::Supported,
+                outcome: PortalConsoleDetectionOutcome::Experimental,
                 layout: Some(PortalConsoleLayout {
                     layout_id: layout_id.to_string(),
                     header_raw: header_line.to_string(),
@@ -196,7 +196,7 @@ pub fn detect_console_export(content: &str) -> PortalConsoleDetection {
                     decimal_separator: detect_decimal_separator(&body),
                     locale_hint,
                 }),
-                reason: format!("registered Console layout {layout_id}"),
+                reason: format!("experimental Console layout {layout_id}"),
             }
         }
         HeaderResolution::Unregistered { detail } => PortalConsoleDetection {
@@ -761,8 +761,14 @@ fn build_record(
         return record;
     }
 
-    let (class, signature) =
-        classify_source(columns.process.as_deref(), columns.subsystem.as_deref());
+    // Inline metadata can include arbitrary text between '[' and ':'. Use the
+    // same complete namespace as the explicit column for source attribution.
+    let subsystem = columns.subsystem.as_deref().filter(|name| {
+        subsystem_pattern()
+            .find(name)
+            .is_some_and(|matched| matched.end() == name.len())
+    });
+    let (class, signature) = classify_source(columns.process.as_deref(), subsystem);
 
     // Continuations belong to the record message verbatim.
     let mut message = columns.message.clone();
@@ -771,9 +777,7 @@ fn build_record(
         message.push_str(continuation);
     }
 
-    // `apply_versions` assigns `semantic` once the capture-level version state is known,
-    // so None is the correct placeholder here; it is unconditionally overwritten before
-    // the capture is returned to any caller.
+    let semantic = classify_semantics(&class, columns.category.as_deref());
     PortalConsoleRecord {
         reference,
         timestamp,
@@ -796,7 +800,7 @@ fn build_record(
         },
         continuation_line_count: frame.continuations.len(),
         parse_state: PortalConsoleParseState::Parsed,
-        semantic: None,
+        semantic,
         raw_text: frame.raw_text.clone(),
     }
 }
@@ -909,33 +913,28 @@ fn normalize_timestamp(
 // ---------------------------------------------------------------------------
 
 fn apply_versions(capture: &mut PortalConsoleCapture) {
-    let banner = capture.records.iter().find_map(|record| {
+    let mut banners = capture.records.iter().filter_map(|record| {
         parse_version_banner(
             &record.source.class,
             record.source.category.as_deref(),
             &record.message.value,
         )
-        .map(|banner| (banner, record.reference.evidence_ref.clone()))
+        .map(|banner| (banner, &record.reference.evidence_ref))
     });
-
-    if let Some((banner, evidence)) = banner {
-        capture.versions = PortalConsoleCaptureVersions {
-            state: PortalConsoleVersionState::Known,
-            company_portal_version: Some(banner.company_portal_version),
-            os_version: Some(banner.os_version),
-            evidence: Some(evidence),
-        };
+    let Some((first, evidence)) = banners.next() else {
+        return;
+    };
+    // A capture spanning different versions has no single version pair.
+    // Preserve the individual records and leave the capture-level pair unknown.
+    if banners.any(|(banner, _)| banner != first) {
+        return;
     }
-
-    // Semantic confidence is tied to whether a version was actually proven.
-    let versions_known = capture.versions.state == PortalConsoleVersionState::Known;
-    for record in &mut capture.records {
-        record.semantic = classify_semantics(
-            &record.source.class,
-            record.source.category.as_deref(),
-            versions_known,
-        );
-    }
+    capture.versions = PortalConsoleCaptureVersions {
+        state: PortalConsoleVersionState::Known,
+        company_portal_version: Some(first.company_portal_version),
+        os_version: Some(first.os_version),
+        evidence: Some(evidence.clone()),
+    };
 }
 
 fn apply_ordering(capture: &mut PortalConsoleCapture) {

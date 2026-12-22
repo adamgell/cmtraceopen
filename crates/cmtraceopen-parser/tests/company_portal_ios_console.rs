@@ -99,7 +99,7 @@ const CONSOLE_HEADER: &str =
 const CONSOLE_RECORD_PREFIX: &str = "0x1a2b3    Default     0x0                  312    0    \
      CompanyPortal: (Diagnostics) [com.microsoft.CompanyPortal:Diagnostics] ";
 
-/// Build a supported Console export carrying one Company Portal record per entry of
+/// Build a synthetic Console export carrying one Company Portal record per entry of
 /// `messages`, then return the concatenated *redacted* message and raw text.
 ///
 /// One message per record matters for the secret rules, whose value deliberately runs to the
@@ -117,8 +117,8 @@ fn redacted_console_text(messages: &[&str]) -> String {
     let capture = parse_console_export(&export);
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported,
-        "helper fixture must parse as a supported export"
+        PortalConsoleDetectionOutcome::Experimental,
+        "helper fixture must parse as an experimental export"
     );
     assert_eq!(
         capture.totals.company_portal_records,
@@ -135,16 +135,16 @@ fn redacted_console_text(messages: &[&str]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Item 1 - supported Console plain-text export
+// Item 1 - experimental Console plain-text export
 // ---------------------------------------------------------------------------
 
 #[test]
-fn item01_supported_export_is_detected_and_fully_parsed() {
+fn item01_experimental_export_is_detected_and_fully_parsed() {
     let capture = parse_console_export(SUPPORTED_BASELINE);
 
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported
+        PortalConsoleDetectionOutcome::Experimental
     );
     assert_eq!(capture.schema_version, PORTAL_IOS_CONSOLE_SCHEMA_VERSION);
 
@@ -589,7 +589,7 @@ fn item08_localized_header_and_comma_decimals_resolve_to_the_v1_layout() {
 
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported
+        PortalConsoleDetectionOutcome::Experimental
     );
     let layout = capture.layout.as_ref().expect("layout must be resolved");
     assert_eq!(layout.layout_id, "console-plaintext-v1");
@@ -619,7 +619,7 @@ fn item08_explicit_subsystem_columns_resolve_to_the_v2_layout() {
 
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported
+        PortalConsoleDetectionOutcome::Experimental
     );
     let layout = capture.layout.as_ref().expect("layout must be resolved");
     assert_eq!(layout.layout_id, "console-plaintext-v2-subsystem-columns");
@@ -770,7 +770,7 @@ fn item09_missing_timezone_is_a_state_not_an_error_and_never_defaults_to_utc() {
 
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported
+        PortalConsoleDetectionOutcome::Experimental
     );
     assert_eq!(capture.totals.total_records, 3);
     assert_eq!(capture.totals.malformed_records, 0);
@@ -927,7 +927,57 @@ Timestamp                       Thread     Type        Activity             PID 
 // ---------------------------------------------------------------------------
 
 #[test]
-fn item10_version_banner_is_recovered_and_lifts_semantic_confidence() {
+fn synthetic_layouts_and_banners_cannot_establish_product_support() {
+    for input in [
+        SUPPORTED_BASELINE,
+        LOCALE_VARIANT,
+        SUBSYSTEM_COLUMNS,
+        KNOWN_APP_VERSION,
+    ] {
+        let capture = parse_console_export(input);
+        assert!(!capture.records.is_empty());
+        let projected = redacted_export_projection(&capture);
+        for value in [&capture, &projected] {
+            let wire = serde_json::to_value(value).unwrap();
+            assert_eq!(wire["detection"]["outcome"], "experimental");
+            assert_eq!(wire["schemaVersion"], 2);
+            assert!(value.detection.reason.contains("experimental"));
+            assert!(value
+                .records
+                .iter()
+                .filter_map(|record| record.semantic.as_ref())
+                .all(|fact| fact.confidence == PortalConsoleConfidence::Low));
+        }
+    }
+}
+
+#[test]
+fn conflicting_version_banners_cannot_select_a_capture_version_by_file_order() {
+    let lines: Vec<_> = KNOWN_APP_VERSION.lines().collect();
+    let banner = lines[1];
+    for other in [
+        banner.replace("5.2403.1", "8.9999.9"),
+        banner.replace("iOS 17.4", "iPadOS 18.0"),
+    ] {
+        for (first, second) in [(banner, other.as_str()), (other.as_str(), banner)] {
+            let capture = parse_console_export(&format!("{}\n{first}\n{second}\n", lines[0]));
+            assert_eq!(capture.records.len(), 2);
+            assert_eq!(capture.versions.state, PortalConsoleVersionState::Unknown);
+            assert!(capture.versions.company_portal_version.is_none());
+            assert!(capture.versions.os_version.is_none());
+            assert!(capture.versions.evidence.is_none());
+        }
+    }
+    let repeated = parse_console_export(&format!("{}\n{banner}\n{banner}\n", lines[0]));
+    assert_eq!(repeated.versions.state, PortalConsoleVersionState::Known);
+    assert_eq!(
+        repeated.versions.evidence.unwrap().evidence_id,
+        "ios-console-record-000000"
+    );
+}
+
+#[test]
+fn item10_version_banner_is_recovered_without_validating_semantics() {
     let capture = parse_console_export(KNOWN_APP_VERSION);
 
     assert_eq!(capture.versions.state, PortalConsoleVersionState::Known);
@@ -951,7 +1001,7 @@ fn item10_version_banner_is_recovered_and_lifts_semantic_confidence() {
         .semantic
         .as_ref()
         .expect("enrollment record must carry semantic evidence");
-    assert_eq!(semantic.confidence, PortalConsoleConfidence::High);
+    assert_eq!(semantic.confidence, PortalConsoleConfidence::Low);
 }
 
 #[test]
@@ -976,6 +1026,31 @@ fn item10_unknown_version_degrades_to_low_confidence_without_inventing_one() {
         PortalConsoleSemanticCategory::EnrollmentProfile
     );
     assert_eq!(semantic.confidence, PortalConsoleConfidence::Low);
+}
+
+#[test]
+fn malformed_inline_subsystems_cannot_establish_or_contradict_a_version() {
+    let mut lines = KNOWN_APP_VERSION.lines();
+    let header = lines.next().unwrap();
+    let original = lines.next().unwrap();
+    for suffix in [".", "..Beta", ".Beta.", ".Beta!", ".Beta User"] {
+        let unrelated = original
+            .replacen("CompanyPortal:", "other:", 1)
+            .replace(
+                "CompanyPortal:Diagnostics",
+                &format!("CompanyPortal{suffix}:Diagnostics"),
+            )
+            .replace("5.2403.1", "8.9999.9");
+        let capture = parse_console_export(&format!("{header}\n{unrelated}\n"));
+        assert_eq!(capture.records.len(), 1);
+        assert_eq!(capture.totals.company_portal_records, 0, "{suffix}");
+        assert_eq!(capture.versions.state, PortalConsoleVersionState::Unknown);
+        let mixed = parse_console_export(&format!("{header}\n{unrelated}\n{original}\n"));
+        assert_eq!(
+            mixed.versions.company_portal_version.as_deref(),
+            Some("5.2403.1")
+        );
+    }
 }
 
 #[test]
@@ -1059,6 +1134,28 @@ fn item11_header_with_no_records_is_rejected() {
 }
 
 #[test]
+fn unknown_header_titles_cannot_publish_private_data_in_detection_reasons() {
+    let private_title = "case-owner@example.invalid";
+    let input = UNREGISTERED_HEADER.replace("Fabricated", private_title);
+    let capture = parse_console_export(&input);
+    assert_eq!(
+        capture.detection.outcome,
+        PortalConsoleDetectionOutcome::UnsupportedLayout
+    );
+    assert!(capture
+        .coverage
+        .iter()
+        .any(|row| row.raw_text.contains(private_title)));
+    let projected = redacted_export_projection(&capture);
+    let wire = serde_json::to_string(&projected).unwrap();
+    assert!(!wire.contains(private_title));
+    assert!(projected
+        .detection
+        .reason
+        .contains("unrecognized Console header column"));
+}
+
+#[test]
 fn item11_unregistered_header_fails_conservatively_without_guessing_columns() {
     let capture = parse_console_export(UNREGISTERED_HEADER);
 
@@ -1066,7 +1163,10 @@ fn item11_unregistered_header_fails_conservatively_without_guessing_columns() {
         capture.detection.outcome,
         PortalConsoleDetectionOutcome::UnsupportedLayout
     );
-    assert!(capture.detection.reason.contains("Fabricated"));
+    assert_eq!(
+        capture.detection.reason,
+        "unrecognized Console header column title"
+    );
     assert_eq!(capture.layout, None);
 
     // Records are still framed and preserved, but no column is interpreted and nothing is

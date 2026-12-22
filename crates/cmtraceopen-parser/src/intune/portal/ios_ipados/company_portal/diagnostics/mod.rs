@@ -28,8 +28,9 @@
 //!   [`PortalConsoleParseState::Malformed`] and is never attributed to Company Portal;
 //! * a timestamp with no offset yields [`PortalTimestampKind::Local`] and drops the capture
 //!   to [`PortalOrderingConfidence::CaptureLocalOnly`]. It is never defaulted to UTC;
-//! * semantic evidence covers only fixture-proven categories. Anything else stays an
-//!   ordinary record.
+//! * the layouts, localized aliases and category mappings currently have synthetic
+//!   examples only. A matching layout is experimental. Category inferences stay
+//!   low confidence even when the capture reports a consistent version pair.
 //!
 //! # Example
 //!
@@ -42,7 +43,7 @@
 //! 2024-03-15 10:00:00.223456-0700 0x99aa1    Info        0x0                  55     0    SpringBoard: (FrontBoard) [com.apple.FrontBoard:Common] Activating scene\n";
 //!
 //! let capture = parse_console_export(export);
-//! assert_eq!(capture.detection.outcome, PortalConsoleDetectionOutcome::Supported);
+//! assert_eq!(capture.detection.outcome, PortalConsoleDetectionOutcome::Experimental);
 //! assert_eq!(capture.totals.total_records, 2);
 //! assert_eq!(capture.company_portal_records().len(), 1);
 //! ```

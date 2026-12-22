@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Schema version of [`PortalConsoleCapture`]. Bump on any breaking shape change.
-pub const PORTAL_IOS_CONSOLE_SCHEMA_VERSION: u32 = 1;
+pub const PORTAL_IOS_CONSOLE_SCHEMA_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------------------
 // Shared primitives (mirrors the ESP evidence style, deliberately not reused)
@@ -83,7 +83,6 @@ pub struct PortalEvidenceRef {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum PortalConsoleConfidence {
-    High,
     Low,
 }
 
@@ -146,8 +145,8 @@ pub struct PortalConsoleLayout {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum PortalConsoleDetectionOutcome {
-    /// Recognized header, registered layout. Full parse.
-    Supported,
+    /// The layout can be parsed, but has no admitted observed fixture.
+    Experimental,
     /// Console-shaped content whose layout is not registered, or whose header is missing.
     /// Parsed conservatively or degraded to generic preserved records; never a confident
     /// wrong parse.
@@ -366,8 +365,8 @@ pub enum PortalConsoleVersionState {
 
 /// Versions, recovered only from a strictly anchored Company Portal version banner.
 ///
-/// Console exports carry no version column, so absence is the common case and downgrades
-/// semantic evidence to [`PortalConsoleConfidence::Low`] rather than inventing a version.
+/// A consistent banner identifies the reported versions. It cannot validate
+/// the parser grammar or increase confidence in inferred categories.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PortalConsoleCaptureVersions {
