@@ -26,7 +26,7 @@
  *
  * Nothing here imports from the lazily loaded Correlation view.
  */
-import { useCallback, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button, Dropdown, Option, tokens } from "@fluentui/react-components";
 import { ChevronDown12Regular, ChevronUp12Regular, Dismiss12Regular } from "@fluentui/react-icons";
 import { LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
@@ -88,12 +88,13 @@ interface EvtxCorrelationDockProps {
   sessionSettleMs?: number;
 }
 
-/** What a click on each marker found, for the window it was made in; another window forgets it. */
+/** Failed marker resolutions apply only to the same window and loaded record set. */
 interface ClickResults {
   window: LoadedCorrelationWindow | null;
   byId: ReadonlyMap<string, MarkerSelectability>;
 }
 const NO_CLICKS: ReadonlyMap<string, MarkerSelectability> = new Map();
+const EMPTY_CLICKS: ClickResults = { window: null, byId: NO_CLICKS };
 
 export default function EvtxCorrelationDock({
   windowDeps,
@@ -176,7 +177,10 @@ export default function EvtxCorrelationDock({
   );
   const ready = model !== null && model.kind === "ready" ? model : null;
 
-  const [clicks, setClicks] = useState<ClickResults>({ window: null, byId: NO_CLICKS });
+  const [clicks, setClicks] = useState<ClickResults>(EMPTY_CLICKS);
+  useLayoutEffect(() => useEvtxStore.subscribe((state, previous) => {
+    if (state.records !== previous.records) setClicks(EMPTY_CLICKS);
+  }), []);
   const clickResults = clicks.window === window ? clicks.byId : NO_CLICKS;
   const windowItems = useMemo(
     () => (window === null ? new Map() : itemsByOriginId(window.items)),

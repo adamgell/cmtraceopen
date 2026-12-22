@@ -63,7 +63,7 @@ function dayOfEvents(): EvtxRecord[] {
   return records;
 }
 
-function seed(overrides: Record<string, unknown> = {}) {
+function seed(overrides: Partial<ReturnType<typeof useEvtxStore.getState>> = {}) {
   useEvtxStore.setState({
     timeZoneMode: "utc",
     timeRange: null,
@@ -280,17 +280,43 @@ describe("EvtxHistogram", () => {
     expect(screen.queryByText("Not charted: no timestamp")).toBeNull();
   });
 
-  it("says counts cover loaded events only when there are coverage gaps, so an empty bar is not a zero", () => {
+  const refusal = {
+    source: "Security", kind: "accessDenied", unreadChannel: "Security", reason: "access denied",
+  } as const;
+  const polling = {
+    source: "System", kind: "tailPollingFallback", reason: "EvtSubscribe unavailable, polling fallback is active",
+  } as const;
+
+  it("counts distinct load and Live Tail gaps", () => {
     seed({
       coverageGaps: ["System: newest 2000 events shown (the channel may hold more)"],
-      tailCoverageGaps: ["Security: access denied"],
+      tailCoverageGaps: [refusal],
     });
     render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
     expect(screen.getByText(describeCoverage(2))).toBeInTheDocument();
   });
 
-  it("counts a gap the banner counts once even when two lists name it", () => {
-    seed({ coverageGaps: ["same gap"], tailCoverageGaps: ["same gap"] });
+  it("counts a mirrored Live Tail refusal once across all three lists", () => {
+    seed({
+      coverageGaps: ["Security: access denied"],
+      coverageDetails: [refusal],
+      tailCoverageGaps: [{ ...refusal }],
+    });
+    render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
+    expect(screen.getByText(describeCoverage(1))).toBeInTheDocument();
+  });
+
+  it("shows no missing-events warning for healthy Live Tail polling alone", () => {
+    seed({ tailCoverageGaps: [polling] });
+    render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
+    expect(screen.queryByText(/Counts cover loaded events only/)).toBeNull();
+  });
+
+  it("counts one Live Tail omission summary alongside healthy polling", () => {
+    seed({ tailCoverageGaps: [polling, {
+      source: "System", kind: "tailDiagnosticsCoalesced", coalescedCount: "9",
+      reason: "9 additional live tail diagnostics were coalesced",
+    }] });
     render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
     expect(screen.getByText(describeCoverage(1))).toBeInTheDocument();
   });

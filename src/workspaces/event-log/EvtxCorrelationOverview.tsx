@@ -51,6 +51,7 @@ import {
 } from "./evtx-correlation-overview";
 import { axisTicks, tickLabels, type TimeWindow } from "./evtx-correlation-view-model";
 import { useRailTextColors } from "./evtx-rail-text";
+import { EvtxCorrelationTicks } from "./EvtxCorrelationTicks";
 import type { EvtxTimeZoneMode } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 
@@ -297,7 +298,6 @@ export function EvtxCorrelationOverview({
 
   const ticks = axisTicks(domain);
   const labels = tickLabels(ticks, timeZoneMode);
-  const tickLast = ticks.length - 1;
   const rowTop = (row: number) => BOX_PADDING_PX + row * (OVERVIEW_BAR_HEIGHT_PX + BAR_ROW_GAP_PX);
   const note = undrawnNote(undrawn);
 
@@ -408,31 +408,10 @@ export function EvtxCorrelationOverview({
         )}
       </div>
       <div
-        aria-hidden="true"
         data-testid="overview-axis"
-        style={{
-          position: "relative",
-          height: `${axisHeight}px`,
-          marginTop: `${AXIS_GAP_PX}px`,
-        }}
+        style={{ position: "relative", height: `${axisHeight}px`, marginTop: `${AXIS_GAP_PX}px` }}
       >
-        {labels.map((text, index) => (
-          <span
-            key={index}
-            style={{
-              position: "absolute",
-              left: `${(tickLast <= 0 ? 0 : index / tickLast) * 100}%`,
-              transform: index === 0 ? "none" : index === tickLast ? "translateX(-100%)" : "translateX(-50%)",
-              fontSize: `${sizes.tick}px`,
-              fontFamily: tokens.fontFamilyNumeric,
-              fontVariantNumeric: "tabular-nums",
-              color: cardSecondary,
-              whiteSpace: "nowrap",
-            }}
-          >
-            {text}
-          </span>
-        ))}
+        <EvtxCorrelationTicks labels={labels} size={sizes.tick} color={cardSecondary} />
       </div>
       {note !== null && (
         <div data-testid="overview-undrawn" style={{ fontSize: `${sizes.label}px`, color: cardSecondary }}>

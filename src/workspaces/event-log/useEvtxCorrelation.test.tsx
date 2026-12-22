@@ -416,6 +416,26 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect([...result.current.itemsById.keys()].sort()).toEqual(["item-1", "item-2", "item-3", "item-4"]);
   });
 
+  it.each([false, true])("keeps the chain title, item and origin together for duplicate IDs (reversed: %s)", async (reversed) => {
+    const session = new FakeSession({ itemCount: 4, pairs: [[1, 3]] });
+    const first = itemAt(1);
+    if (first.origin.kind !== "event") throw new Error("expected event");
+    const failure: TimelineItem = {
+      ...first,
+      origin: { ...first.origin, processId: 17 },
+      severity: "error",
+      message: "failed",
+    };
+    session.items[1] = reversed ? failure : first;
+    session.items[2] = reversed ? first : failure;
+    const props = session.props({ needItems: true });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.model?.chains[0]?.title).toBe("101 · failed");
+    expect(result.current.itemsById.get("item-1")).toEqual(failure);
+    expect(result.current.origins.get("item-1")).toEqual(failure.origin);
+  });
+
   it("looks up the endpoints across a large timeline", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200], [2_400, 7]] });
     const props = session.props({ needItems: true });
@@ -1219,6 +1239,21 @@ describe("the unplaced list (Phase 10b)", () => {
     const counted = renderHook(() => useEvtxCorrelation(countedProps));
     await waitFor(() => expect(counted.result.current.stage).toBe("edgesOnly"));
     expect(counted.result.current.unplacedList).toEqual({ items: [], total: 0 });
+  });
+
+  it.each(["session", "revision"])("rejects unplaced evidence from a different %s", async (mismatch) => {
+    const session = new FakeSession({ itemCount: 10, pairs: [[1, 2]], revision: 2, unplacedCount: 2 });
+    const initialPage = session.page();
+    if (mismatch === "session") initialPage.sessionId = "00000000-0000-4000-8000-0000000008a2";
+    else initialPage.revision = 1;
+    const props = session.props({ initialPage, needItems: true });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.unplacedList).toEqual({ items: [], total: null });
+    expect(result.current.counts?.unplacedList).toEqual({ items: [], total: null });
+    expect(result.current.unplaced.unplacedIds.size).toBe(0);
+    expect(result.current.unplaced.unplacedListComplete).toBe(false);
+    expect(result.current.origins.size).toBe(0);
   });
 
   it("carries the first reply's preview and its own count, on the model and on the counts", async () => {

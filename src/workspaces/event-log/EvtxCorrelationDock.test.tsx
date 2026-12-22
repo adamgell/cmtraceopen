@@ -781,6 +781,21 @@ describe("a click on a marker (A1 ruling 6)", () => {
     expect(markerFor(9)).toHaveAccessibleName(/more than one loaded record matches, so activating it selects nothing$/);
   });
 
+  it("forgets a failed marker selection when the loaded records change in the same window", async () => {
+    const selected = recordFor(1);
+    seedRecords([selected, recordFor(2)], selected.id);
+    const { queryWindow } = renderDock();
+    await ready();
+    fireEvent.click(markerFor(9));
+    expect(markerFor(9)).toHaveAccessibleName(/no loaded record matches/);
+    const arrived = { ...recordFor(9), id: 90 };
+    act(() => useEvtxStore.setState({ records: [selected, recordFor(2), arrived] }));
+    expect(markerFor(9)).toHaveAccessibleName(/activate to select this event$/);
+    expect(queryWindow).toHaveBeenCalledTimes(1);
+    fireEvent.click(markerFor(9));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(arrived.id);
+  });
+
   it("forgets what a click found when the window it was made in is replaced", async () => {
     seedRecords([recordFor(1), recordFor(2)], 1);
     renderDock();

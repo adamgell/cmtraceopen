@@ -222,7 +222,7 @@ export interface UnifiedTimelineViewProps {
  */
 export function UnifiedTimelineView({
   status = null,
-  initialPage = null,
+  initialPage: incomingPage = null,
   loadPage,
   pending = false,
 }: UnifiedTimelineViewProps) {
@@ -259,6 +259,14 @@ export function UnifiedTimelineView({
   const [requestRevision, setRequestRevision] = useState(0);
   const sessionId = status?.sessionId ?? null;
   const sessionRevision = status?.revision ?? null;
+  const initialPage =
+    sessionId !== null &&
+    sessionRevision !== null &&
+    incomingPage !== null &&
+    incomingPage.sessionId === sessionId &&
+    incomingPage.revision === sessionRevision
+      ? incomingPage
+      : null;
 
   useEffect(() => {
     pageSessionGenerationRef.current += 1;
@@ -269,13 +277,7 @@ export function UnifiedTimelineView({
       automaticRetryRef.current = null;
     }
     const next: TimelinePageCache = new Map();
-    if (
-      sessionId !== null &&
-      sessionRevision !== null &&
-      initialPage !== null &&
-      initialPage.sessionId === sessionId &&
-      initialPage.revision === sessionRevision
-    ) {
+    if (initialPage !== null) {
       next.set(
         initialPage.offset,
         timelinePageCacheSegment(

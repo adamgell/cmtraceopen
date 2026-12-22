@@ -408,8 +408,15 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       return stop;
     }
 
-    if (cacheRef.current?.page !== initialPage) cacheRef.current = { page: initialPage };
-    const cache = cacheRef.current;
+    const page = initialPage.sessionId === status.sessionId &&
+      initialPage.revision === status.revision && initialPage.offset === 0 ? initialPage : null;
+    if (page === null) {
+      cacheRef.current = null;
+      setRun(EMPTY_RUN);
+    } else if (cacheRef.current?.page !== page) {
+      cacheRef.current = { page };
+    }
+    const cache: SessionCache = cacheRef.current ?? { page: initialPage };
     if (retryRef.current) {
       retryRef.current = false;
       if (cache.edges !== undefined && !cache.edges.complete) {
@@ -444,10 +451,10 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         totalTimelineEdges: modelEdgeTotal(edges.totalEdges),
         findings: NO_FINDINGS,
       });
-    const gaps = readCorrelationGaps(status, initialPage);
+    const gaps = page === null ? UNKNOWN_CORRELATION_GAPS : readCorrelationGaps(status, page);
     const unplacedList: UnplacedListData = {
-      items: initialPage.unplacedPreview,
-      total: knownTotal(initialPage.totalUnplaced),
+      items: page?.unplacedPreview ?? [],
+      total: knownTotal(page?.totalUnplaced),
     };
     const unplacedEvidence = (scanComplete: boolean): UnplacedEvidence => ({
       scanComplete,
@@ -455,7 +462,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         unplacedList.total !== null &&
         unplacedList.items.length === unplacedList.total &&
         unplacedList.total === status.totalUnplaced,
-      unplacedIds: new Set(initialPage.unplacedPreview.map((entry) => timelineOriginId(entry.origin))),
+      unplacedIds: new Set(unplacedList.items.map((entry) => timelineOriginId(entry.origin))),
     });
 
     // A finished full model serves every consumer; a counts-only one serves a consumer that needs
@@ -489,12 +496,12 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         let edges = cache.edges;
         if (edges === undefined) {
           // The first reply's preview is enough when it holds every edge that same reply counts.
-          const total = knownTotal(initialPage.totalEdges);
-          if (total === null || initialPage.edgesPreview.length < total) {
+          const total = knownTotal(page?.totalEdges);
+          if (page !== null && (total === null || page.edgesPreview.length < total)) {
             await deps.sleep(settleMs);
             if (cancelled()) return;
           }
-          edges = await loadAnalysisEdges({ status, initialPage, isCancelled: cancelled, deps });
+          edges = await loadAnalysisEdges({ status, initialPage: page, isCancelled: cancelled, deps });
           cache.edges = edges;
         }
         const loadedEdges = edges;
@@ -509,7 +516,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             model,
             hasItems: false,
             itemsById: NO_ITEMS,
-            origins: originLookup([], initialPage.unplacedPreview),
+            origins: originLookup([], unplacedList.items),
             edges: edgeState(loadedEdges),
             gaps,
             scope,
@@ -532,13 +539,13 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             for (const originId of gaps.originIds) wantedIds.add(originId);
           }
           update({ nextScan: { state: "running", progress: null, stoppedBy: null, error: null } });
-          if (initialPage.nextOffset !== null && wantedIds.size > 0) {
+          if (page !== null && page.nextOffset !== null && wantedIds.size > 0) {
             await deps.sleep(settleMs);
             if (cancelled()) return;
           }
           linked = await loadLinkedItems({
             status,
-            initialPage,
+            initialPage: page,
             wantedIds,
             isCancelled: cancelled,
             onProgress: (progress) =>
@@ -556,16 +563,17 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         // A stopped lookup can have read only part of an origin's duplicate group.
         const pendingIds = new Set(linked.pendingIds);
         const resolvedItems = linked.items.filter(({ origin }) => !pendingIds.has(timelineOriginId(origin)));
-        const resolvedUnplaced = initialPage.unplacedPreview.filter(
+        const resolvedUnplaced = unplacedList.items.filter(
           ({ origin }) => !pendingIds.has(timelineOriginId(origin)),
         );
         const full = build(loadedEdges, resolvedItems);
+        const itemsById = itemsByOriginId(resolvedItems);
         const detail: ModelState = {
           builtFor: sessionKey,
           model: full,
           hasItems: true,
-          itemsById: itemsByOriginId(resolvedItems),
-          origins: originLookup(resolvedItems, resolvedUnplaced),
+          itemsById,
+          origins: originLookup(itemsById.values(), resolvedUnplaced),
           edges: edgeState(loadedEdges),
           gaps,
           scope,
