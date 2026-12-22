@@ -14,6 +14,7 @@ import {
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
+import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
 import { cancelActiveLoad, useEvtxStore } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
@@ -23,10 +24,9 @@ import { SourcePicker } from "./SourcePicker";
 import { ChannelPicker } from "./ChannelPicker";
 import { EvtxFilterBar } from "./EvtxFilterBar";
 import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
-import { EventDiagnosisPanel } from "./EventDiagnosisPanel";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
-import { EvtxDetailPane } from "./EvtxDetailPane";
+import { EvtxInsightsRail } from "./EvtxInsightsRail";
 import { EvtxViewBar } from "./EvtxViewBar";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
@@ -39,12 +39,12 @@ import {
   MIN_RAIL_WIDTH,
   maxDockHeightFor,
   useEvtxLayoutStore,
-  type EvtxRailTabId,
   type EvtxViewId,
 } from "./evtx-layout-store";
 import { selectVisibleRecords } from "./evtx-filter";
 import { scopeLogEntries } from "./unified-timeline";
-import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { coverageInputKeys, mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { CoverageClaimsProvider } from "./evtx-coverage-claims";
 import {
   countTextLogSources,
   loadedChannelCountFor,
@@ -63,9 +63,6 @@ import {
   EventLogAnalysisCancelled,
 } from "./event-analysis-session";
 
-const DEFAULT_DETAIL_HEIGHT = 300;
-const MIN_DETAIL_HEIGHT = 100;
-const MAX_DETAIL_RATIO = 0.4;
 const DIAGNOSIS_DEBOUNCE_MS = 75;
 
 const NOT_IMPLEMENTED = "Not implemented in this phase";
@@ -80,16 +77,6 @@ export interface EvtxViewEntry {
   keepAlive: boolean;
   render: () => ReactNode;
 }
-
-/**
- * Rail contents by tab. The rail is off in this phase (its toggle is disabled), so these never
- * show; Phase 4 replaces each entry with the Insights, Chains and Details tabs.
- */
-const RAIL_SLOTS: Record<EvtxRailTabId, () => ReactNode> = {
-  insights: () => <RegionPlaceholder title="Insights" />,
-  chains: () => <RegionPlaceholder title="Chains" />,
-  details: () => <RegionPlaceholder title="Details" />,
-};
 
 /** Dock contents. Off in this phase; Phase 11 replaces the entry with the correlation dock. */
 const DOCK_SLOTS: Record<"correlation", () => ReactNode> = {
@@ -250,22 +237,19 @@ export function EventLogWorkspace() {
   const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
   const visibleRecords = useMemo(
     () =>
-      isLoading
-        ? []
-        : selectVisibleRecords({
-            records,
-            selectedChannels,
-            filterLevels,
-            nowEpoch,
-            filterEventIds,
-            filterSearch,
-            quickFilter,
-            visibleColumns: columnOrder,
-            timeZoneMode,
-            timeWindow,
-          }),
+      selectVisibleRecords({
+        records,
+        selectedChannels,
+        filterLevels,
+        nowEpoch,
+        filterEventIds,
+        filterSearch,
+        quickFilter,
+        visibleColumns: columnOrder,
+        timeZoneMode,
+        timeWindow,
+      }),
     [
-      isLoading,
       records,
       selectedChannels,
       filterLevels,
@@ -284,8 +268,8 @@ export function EventLogWorkspace() {
   // summary of `visibleRecords` above instead of the bar running a second pass. The summary is
   // keyed by the store's load generation, which every new load, refresh, source change and reset
   // bumps, so the bar never shows it against another source. Nothing is published while a query
-  // runs (`visibleRecords` is empty then) or when the read produced nothing (a refused or failed
-  // load): "0 events, 0 errors" would read as a clean result, and those counts are unknown. The
+  // runs or when the read produced nothing (a refused or failed load). Empty counts would
+  // suggest a clean result while the totals are still unknown. The
   // summary is cleared on unmount.
   const loadGeneration = useEvtxStore((s) => s.loadGeneration);
   const loadedChannels = useEvtxStore((s) => s.loadedChannels);
@@ -342,7 +326,6 @@ export function EventLogWorkspace() {
   const archiveMemberCount = useEvtxStore((s) => s.archiveMembers.length);
   const sourceManifest = useEvtxStore((s) => s.sourceManifest);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
-  const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
   const diagnosisCoverageGaps = useMemo(
     () =>
       mergeDiagnosisCoverageGaps(
@@ -355,6 +338,11 @@ export function EventLogWorkspace() {
   );
 
   const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
+  // The shared keys of the gaps `diagnosis` was built from (its snapshot's input), by the ordinal
+  // the engine echoes on each row, set and cleared with it, so the rail claims only gaps of that
+  // summary whose rows it lists, never a gap that arrived since.
+  const [diagnosisCoverageInput, setDiagnosisCoverageInput] =
+    useState<readonly string[] | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
   const [analysisStatus, setAnalysisStatus] =
     useState<EventLogAnalysisSessionStatus | null>(null);
@@ -373,7 +361,6 @@ export function EventLogWorkspace() {
 
   const activeView = useEvtxLayoutStore((s) => s.activeView);
   const panels = useEvtxLayoutStore((s) => s.panels);
-  const railTab = useEvtxLayoutStore((s) => s.railTab);
   const railWidth = useEvtxLayoutStore((s) => s.railWidth);
   const dockHeight = useEvtxLayoutStore((s) => s.dockHeight);
   const setRailWidth = useEvtxLayoutStore((s) => s.setRailWidth);
@@ -394,45 +381,6 @@ export function EventLogWorkspace() {
   const dockMax = maxDockHeightFor(viewportHeight);
   const effectiveDockHeight = Math.min(Math.max(dockHeight, MIN_DOCK_HEIGHT), dockMax);
 
-  const [detailHeight, setDetailHeight] = useState(DEFAULT_DETAIL_HEIGHT);
-  const detailRef = useRef<HTMLDivElement>(null);
-  const resizeRef = useRef<{ startY: number; startHeight: number } | null>(
-    null,
-  );
-
-  useEffect(() => {
-    const onMouseMove = (e: MouseEvent) => {
-      const table = detailRef.current?.parentElement;
-      if (!resizeRef.current || !table) return;
-      const delta = resizeRef.current.startY - e.clientY;
-      const newHeight = Math.max(
-        MIN_DETAIL_HEIGHT,
-        Math.min(
-          resizeRef.current.startHeight + delta,
-          table.clientHeight * MAX_DETAIL_RATIO,
-        ),
-      );
-      setDetailHeight(newHeight);
-    };
-    const onMouseUp = () => {
-      if (resizeRef.current) {
-        resizeRef.current = null;
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-      }
-    };
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
-    return () => {
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
-      if (resizeRef.current) {
-        resizeRef.current = null;
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-      }
-    };
-  }, []);
   useEffect(() => {
     const pump = analysisPumpRef.current;
     pump.mounted = true;
@@ -466,6 +414,7 @@ export function EventLogWorkspace() {
     }
 
     setDiagnosis(null);
+    setDiagnosisCoverageInput(null);
     setDiagnosisError(null);
     setAnalysisStatus(null);
     setInitialTimelinePage(null);
@@ -541,6 +490,9 @@ export function EventLogWorkspace() {
           setAnalysisStatus(result.status);
           setInitialTimelinePage(result.initialPage);
           setDiagnosis(result.diagnosis);
+          setDiagnosisCoverageInput(
+            coverageInputKeys(projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals),
+          );
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -555,6 +507,7 @@ export function EventLogWorkspace() {
             error instanceof Error ? error.message : String(error);
           setTimelinePending(false);
           setDiagnosis(null);
+          setDiagnosisCoverageInput(null);
           setDiagnosisError(
             `Operational diagnosis could not be built: ${message}`,
           );
@@ -602,8 +555,8 @@ export function EventLogWorkspace() {
         coverageGaps.length > 0 ||
         diagnosisCoverageGaps.length > 0));
 
-  // Today's stack: the unified timeline, the record grid and the detail pane. Phase 4 moves the
-  // detail pane and the diagnosis card into the rail; Phase 7 restyles the grid.
+  // Today's stack: the unified timeline and the record grid. The diagnosis and the record details
+  // live in the rail; Phases 10 and 11 move the unified timeline; Phase 7 restyles the grid.
   const renderTableView = () => (
     <>
       <div
@@ -631,41 +584,6 @@ export function EventLogWorkspace() {
       <div style={{ flex: "2 1 0", minHeight: 0, overflow: "hidden" }}>
         <EvtxTimeline nowEpoch={nowEpoch} />
       </div>
-
-      {/* Resize handle + detail pane */}
-      {selectedRecordId != null && (
-        <>
-          <div
-            style={{
-              height: "4px",
-              cursor: "row-resize",
-              backgroundColor: tokens.colorNeutralStroke2,
-              flexShrink: 0,
-            }}
-            onMouseDown={(e) => {
-              if (!detailRef.current) return;
-              e.preventDefault();
-              resizeRef.current = {
-                startY: e.clientY,
-                startHeight: detailRef.current.getBoundingClientRect().height,
-              };
-              document.body.style.cursor = "row-resize";
-              document.body.style.userSelect = "none";
-            }}
-          />
-          <div
-            ref={detailRef}
-            style={{
-              height: `${detailHeight}px`,
-              maxHeight: `${MAX_DETAIL_RATIO * 100}%`,
-              flexShrink: 0,
-              overflow: "hidden",
-            }}
-          >
-            <EvtxDetailPane />
-          </div>
-        </>
-      )}
     </>
   );
 
@@ -677,8 +595,18 @@ export function EventLogWorkspace() {
     correlation: { keepAlive: false, render: () => <ViewPlaceholder view="correlation" /> },
   };
 
+  // The one polite live region for newly reported gaps, whichever surface shows them. It is the
+  // first child of every branch below, so it stays mounted through the picker and the spinner and
+  // is already in place when a load's first gaps arrive.
+  const announcer = <EvtxCoverageBanner variant="announcer" />;
+
   if (!hasData && !isLoading) {
-    return <SourcePicker />;
+    return (
+      <>
+        {announcer}
+        <SourcePicker />
+      </>
+    );
   }
 
   const loadErrorAlert = (loadError || clearError) && (
@@ -696,30 +624,33 @@ export function EventLogWorkspace() {
 
   if (isLoading && records.length === 0) {
     return (
-      <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
-        {loadErrorAlert}
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: tokens.spacingVerticalS,
-          }}
-        >
-          <Spinner label="Loading event logs..." />
-          {sourceMode === "live" && channels.length > 0 && (
-            <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
-              Stop load
-            </Button>
-          )}
+      <>
+        {announcer}
+        <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
+          {loadErrorAlert}
+          <div
+            style={{
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: tokens.spacingVerticalS,
+            }}
+          >
+            <Spinner label="Loading event logs..." />
+            {sourceMode === "live" && channels.length > 0 && (
+              <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
+                Stop load
+              </Button>
+            )}
+          </div>
         </div>
-      </div>
+      </>
     );
   }
 
-  return (
+  const workspace = (
     <div
       style={{
         flex: 1,
@@ -743,8 +674,9 @@ export function EventLogWorkspace() {
       {isLoading && <ProgressBar style={{ width: "100%", flexShrink: 0 }} />}
       <EvtxViewBar nowEpoch={nowEpoch} />
       <EvtxFilterBar nowEpoch={nowEpoch} />
+      {/* The gaps no other surface shows (evtx-coverage-claims.tsx): the rail claims what its
+          coverage note and its coverage disclosure render, while they are on screen. */}
       <EvtxCoverageBanner />
-      <EventDiagnosisPanel summary={diagnosis} />
 
       {timelineError && (
         <div
@@ -834,14 +766,15 @@ export function EventLogWorkspace() {
           </div>
         </div>
 
-        {/* Hidden, not unmounted, so the rail's future tab state survives a toggle. */}
+        {/* Hidden, not unmounted, so the rail's tab and scroll state survive a toggle. */}
         <aside
           id={EVTX_RAIL_ID}
           ref={railRef}
           data-evtx-region="rail"
           aria-label="Insights rail"
           style={{
-            display: panels.insights ? "block" : "none",
+            display: panels.insights ? "flex" : "none",
+            flexDirection: "column",
             position: "relative",
             width: `${railWidth}px`,
             // The aside is a child of the body row, so this resolves against the row.
@@ -869,9 +802,26 @@ export function EventLogWorkspace() {
               if (proposed !== null) setRailWidth(proposed);
             }}
           />
-          <div style={{ height: "100%", overflowY: "auto" }}>{RAIL_SLOTS[railTab]()}</div>
+          {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
+          <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
+            <EvtxInsightsRail
+              summary={diagnosis}
+              records={analysisRecords}
+              scopeLogCount={scopedLogEntries.length}
+              pending={timelinePending}
+              error={diagnosisError}
+              summaryCoverageInput={diagnosisCoverageInput}
+            />
+          </div>
         </aside>
       </div>
     </div>
+  );
+
+  return (
+    <>
+      {announcer}
+      <CoverageClaimsProvider>{workspace}</CoverageClaimsProvider>
+    </>
   );
 }

@@ -38,10 +38,23 @@ import {
 // Timestamps render in local time; pin the zone and locale so the PNGs do not depend on the host.
 test.use({ timezoneId: "UTC", locale: "en-US" });
 
+/**
+ * The one capture that shows the Insights coverage note (spec 8.13 item 2, Phase 4b #831).
+ *
+ * Its data is the fixture as every capture gets it, which already carries the backend's files-mode
+ * refusal exactly as parser.rs emits it: the manifest's `AccessDenied { path, reason: "source
+ * metadata access was denied" }` for Security.evtx, mirrored in the parse result's `coverageGaps`
+ * and `errorMessages` (see buildSourceManifest and buildParseResult). Only the elevation answer
+ * differs, so the replayed diagnosis and its strict checks are the ones every capture uses. The
+ * capture shows one note, "Security.evtx not read. Findings may be incomplete."; the mockup's live
+ * wording ("Security channel not read.") is covered by the unit tests in EvtxCoverageBanner.test.tsx.
+ */
+const COVERAGE_NOTE_CAPTURE = "event-logs coverage note";
+
 test.describe("event-logs screenshots", () => {
   let timelineGridName: string;
 
-  test.beforeEach(async ({ page }) => {
+  test.beforeEach(async ({ page }, testInfo) => {
     const parseResult = buildParseResult();
     const replies = loadEngineReplies();
     if (engineInputSha256(parseResult) !== replies.provenance.inputSha256) {
@@ -50,11 +63,18 @@ test.describe("event-logs screenshots", () => {
           "Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
       );
     }
+    // The shim answers platformSupported: false, which hides the note; only the note capture
+    // reports elevation as available. Every capture is served the same fixture and replies.
+    const elevation =
+      testInfo.title === COVERAGE_NOTE_CAPTURE
+        ? { platformSupported: true, isElevated: false }
+        : null;
     timelineGridName = `Event log timeline - ${parseResult.records.length} records`;
 
     await page.addInitScript(
-      ({ parseResult, replies, selections, manifest }) => {
+      ({ parseResult, replies, selections, manifest, elevation }) => {
         const overrides = (window.__e2e_ipc_overrides__ ??= {});
+        if (elevation) overrides["get_app_elevation_state"] = () => elevation;
         const same = (a: unknown, b: unknown): boolean =>
           JSON.stringify(a) === JSON.stringify(b);
         const stale = (command: string, detail: string): Error =>
@@ -62,10 +82,16 @@ test.describe("event-logs screenshots", () => {
             `[event-logs fixture] ${command}: ${detail}. ` +
               "Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
           );
-        const requireSession = (command: string, args: { sessionId: string }) => {
+        let phase: "closed" | "appending" | "finalized" = "closed";
+        const requireSession = (
+          command: string,
+          args: { sessionId: string },
+          expected: "appending" | "finalized",
+        ) => {
           if (args.sessionId !== replies.sessionId) {
             throw stale(command, `unexpected session id ${args.sessionId}`);
           }
+          if (phase !== expected) throw stale(command, `expected ${expected} session, got ${phase}`);
         };
 
         const mismatch = (command: string, detail: string): Error =>
@@ -75,6 +101,12 @@ test.describe("event-logs screenshots", () => {
           );
 
         let appendCalls = 0;
+        let appendedRecords = 0;
+        const reset = (next: "closed" | "appending") => {
+          phase = next;
+          appendCalls = 0;
+          appendedRecords = 0;
+        };
         overrides["evtx_expand_sources"] = (args: { sources: unknown[] }) => {
           if (!same(args.sources, selections)) {
             throw mismatch("evtx_expand_sources", "requested sources differ from the fixture's");
@@ -88,7 +120,7 @@ test.describe("event-logs screenshots", () => {
           return parseResult;
         };
         overrides["evtx_create_analysis_session"] = () => {
-          appendCalls = 0;
+          reset("appending");
           return replies.create;
         };
         overrides["evtx_append_analysis_chunk"] = (args: {
@@ -96,7 +128,7 @@ test.describe("event-logs screenshots", () => {
           records: { record: unknown; originalSerializedBytes: unknown }[];
           entries: unknown[];
         }) => {
-          requireSession("evtx_append_analysis_chunk", args);
+          requireSession("evtx_append_analysis_chunk", args, "appending");
           const expected = replies.appendChunkRecordCounts[appendCalls];
           if (args.records.length !== expected || args.entries.length !== 0) {
             throw stale(
@@ -107,9 +139,7 @@ test.describe("event-logs screenshots", () => {
           }
           // The engine was given the records unprojected; any UI-side projection or reshaping
           // would make the captured replies describe different input.
-          const start = replies.appendChunkRecordCounts
-            .slice(0, appendCalls)
-            .reduce((total, count) => total + count, 0);
+          const start = appendedRecords;
           args.records.forEach((input, index) => {
             const wanted = { record: parseResult.records[start + index], originalSerializedBytes: null };
             if (!same(input, wanted)) {
@@ -119,10 +149,16 @@ test.describe("event-logs screenshots", () => {
               );
             }
           });
+          appendedRecords += args.records.length;
           return replies.append[appendCalls++];
         };
         overrides["evtx_finalize_analysis_session"] = (args: { sessionId: string }) => {
-          requireSession("evtx_finalize_analysis_session", args);
+          const command = "evtx_finalize_analysis_session";
+          requireSession(command, args, "appending");
+          if (appendCalls !== replies.appendChunkRecordCounts.length || appendedRecords !== parseResult.records.length) {
+            throw stale(command, `incomplete input: ${appendCalls} chunks, ${appendedRecords} records`);
+          }
+          phase = "finalized";
           return replies.finalize;
         };
         overrides["evtx_query_analysis_timeline"] = (args: {
@@ -130,7 +166,7 @@ test.describe("event-logs screenshots", () => {
           offset: number;
           limit: number;
         }) => {
-          requireSession("evtx_query_analysis_timeline", args);
+          requireSession("evtx_query_analysis_timeline", args, "finalized");
           const captured = replies.timelinePages.find(
             (entry) => entry.offset === args.offset && entry.limit === args.limit,
           );
@@ -146,7 +182,7 @@ test.describe("event-logs screenshots", () => {
           sessionId: string;
           coverageGaps: unknown[];
         }) => {
-          requireSession("evtx_diagnose_analysis_session", args);
+          requireSession("evtx_diagnose_analysis_session", args, "finalized");
           if (!same(args.coverageGaps, replies.diagnoseCoverageGaps)) {
             throw stale(
               "evtx_diagnose_analysis_session",
@@ -155,7 +191,10 @@ test.describe("event-logs screenshots", () => {
           }
           return replies.diagnosis;
         };
-        overrides["evtx_close_analysis_session"] = () => null;
+        overrides["evtx_close_analysis_session"] = (args: { sessionId: string }) => {
+          if (args.sessionId === replies.sessionId) reset("closed");
+          return null;
+        };
         // No saved markers for the fictional files.
         overrides["load_markers"] = () => null;
       },
@@ -164,6 +203,7 @@ test.describe("event-logs screenshots", () => {
         replies,
         selections: buildSourceSelections(),
         manifest: buildSourceManifest(),
+        elevation,
       },
     );
 
@@ -195,7 +235,7 @@ test.describe("event-logs screenshots", () => {
     // region mounted for the Add log source report, so only an alert with text is an error.
     const alert = page.getByRole("alert").filter({ hasText: /\S/ });
     await expect(
-      page.getByLabel("Operational diagnosis").or(alert).first(),
+      page.getByLabel("Operational diagnosis", { exact: true }).or(alert).first(),
     ).toBeVisible({ timeout: 15_000 });
     if ((await alert.count()) > 0) {
       throw new Error(
@@ -207,7 +247,7 @@ test.describe("event-logs screenshots", () => {
     await expect(page.getByRole("grid", { name: timelineGridName })).toBeVisible({
       timeout: 15_000,
     });
-    await expect(page.getByLabel("Operational diagnosis")).toBeVisible({
+    await expect(page.getByLabel("Operational diagnosis", { exact: true })).toBeVisible({
       timeout: 15_000,
     });
     await expect(page.getByTitle("Windows event", { exact: true }).first()).toBeVisible({
@@ -250,21 +290,69 @@ test.describe("event-logs screenshots", () => {
   });
 
   test("event-logs selected record", async ({ page }) => {
+    // Select a record that IS finding evidence, so the Details callout shows: the DeviceManagement
+    // 404 at record 89131, the first piece of evidence of the top finding. The engine's evidence is
+    // the redacted display projection (machine as a [host:...] token, source as the file path), and
+    // the callout matches on event ID, provider, channel and record ID, so this record matches
+    // uniquely. A real row click drives it into Details: newest first, this record is row 1026 of
+    // 1331, below the fold of a virtualized list, so scroll it into the rendered window first (the
+    // way the Phase 2 capture did), then click it.
     const grid = page.getByRole("grid", { name: timelineGridName });
-    // Newest first, the first Error record (MsiInstaller 11708) is the 39th row, below the fold of
-    // a virtualized list, so scroll it into the rendered window before clicking.
     await grid.evaluate((el) => {
-      el.scrollTop = 36 * 36;
+      // Rows are not a fixed height (the level badge column varies), so scale by the list's own
+      // height: a few rows above row 1026 of 1331.
+      el.scrollTop = Math.floor((el.scrollHeight * 1022) / 1331);
     });
     const row = grid
       .getByRole("row")
-      .filter({ hasText: "Installation failed." })
+      .filter({ hasText: "15:43:23" })
+      .filter({ hasText: "MDM Configurati" })
       .first();
+    await expect(row).toBeVisible();
     await row.click();
+    const detail = page.getByRole("region", { name: "Event log details" });
+    await expect(detail).toContainText("Command failure status");
+    await expect(detail.getByRole("button", { name: /Part of finding/ })).toBeVisible();
     await captureScreenshot(page, "event-logs-selected.png", {
-      ready: page
-        .getByRole("region", { name: "Event log details" })
-        .filter({ hasText: "Installation failed." }),
+      ready: detail,
     });
+  });
+
+  test("event-logs insights lower cards", async ({ page }) => {
+    // The finding cards fill the top of the rail; scroll the panel to its end so the coverage
+    // disclosure, level mix and top event IDs are reviewable. The correlation summary card does
+    // not appear here: this fixture yields no correlation edges, so it waits for Phase 10's
+    // fixture edges (#839).
+    const panel = page.locator("#evtx-rail-panel-insights");
+    await expect(panel).toBeVisible();
+    await panel.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+    const rail = await page.locator('[data-evtx-region="rail"]').boundingBox();
+    // The rail is 340 px wide at its default (spec 5.2).
+    expect(Math.round(rail?.width ?? 0)).toBe(340);
+    // And the channel pane is 250 px including its 1 px border (spec 5.2).
+    // Measure the pane itself (the wrapper's child), not the wrapper around it.
+    const channels = await page.locator('[data-evtx-region="channels"] > *').first().boundingBox();
+    expect(Math.round(channels?.width ?? 0)).toBe(250);
+    await expect(page.getByRole("region", { name: "Level mix" })).toBeVisible();
+    await captureScreenshot(page, "event-logs-insights.png", {
+      ready: page.getByRole("region", { name: "Level mix" }),
+    });
+  });
+
+  test(COVERAGE_NOTE_CAPTURE, async ({ page }) => {
+    // The rail on its Insights tab, so the note shows and the grid banner does not: exactly one
+    // note, for the fixture's unreadable Security.evtx.
+    const note = page.getByText("Security.evtx not read. Findings may be incomplete.");
+    await expect(note).toBeVisible();
+    await expect(page.locator("[data-coverage-note]")).toHaveCount(1);
+    await expect(page.getByText(/channel not read/)).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Elevate to read Security.evtx", exact: true }),
+    ).toBeVisible();
+    await expect(page.locator("[data-coverage-banner]")).toHaveCount(0);
+    await note.scrollIntoViewIfNeeded();
+    await captureScreenshot(page, "event-logs-coverage-note.png", { ready: note });
   });
 });
