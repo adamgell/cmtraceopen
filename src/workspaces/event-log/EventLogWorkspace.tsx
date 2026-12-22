@@ -1,4 +1,5 @@
 import {
+  lazy,
   useCallback,
   useMemo,
   useRef,
@@ -41,10 +42,16 @@ import {
   useEvtxLayoutStore,
   type EvtxViewId,
 } from "./evtx-layout-store";
+import { filesWindowAnchor } from "./evtx-comparison";
 import { selectVisibleRecords } from "./evtx-filter";
 import { scopeLogEntries } from "./unified-timeline";
 import { coverageInputKeys, mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 import { CoverageClaimsProvider } from "./evtx-coverage-claims";
+import { buildCorrelationChains } from "./evtx-correlation-chains";
+import { chartWindowLabel } from "./evtx-chart-data";
+import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
+import { useEvtxVisualTokens } from "./evtx-visual-tokens";
+import { useEvtxChartComparison } from "./useEvtxChartComparison";
 import {
   countTextLogSources,
   loadedChannelCountFor,
@@ -62,6 +69,10 @@ import {
   buildEventLogAnalysisSession,
   EventLogAnalysisCancelled,
 } from "./event-analysis-session";
+
+// The chart library stays out of the initial bundle (spec 8.10).
+const EvtxChartsView = lazy(() => import("./EvtxChartsView"));
+const EMPTY_CHART_RECORDS: readonly EvtxRecord[] = [];
 
 const DIAGNOSIS_DEBOUNCE_MS = 75;
 
@@ -233,8 +244,11 @@ export function EventLogWorkspace() {
   const quickFilter = useEvtxStore((s) => s.quickFilter);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
-  // Inspecting the current records does not move their time-window boundary.
-  const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
+  // Measure saved windows from the capture's end. Inspecting a live result keeps its boundary.
+  const nowEpoch = useMemo(
+    () => (sourceMode === "files" ? filesWindowAnchor(records, Date.now()) : Date.now()),
+    [sourceMode, records, timeWindow],
+  );
   const visibleRecords = useMemo(
     () =>
       selectVisibleRecords({
@@ -323,7 +337,7 @@ export function EventLogWorkspace() {
   const channels = useEvtxStore((s) => s.channels);
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const coverageDetails = useEvtxStore((s) => s.coverageDetails);
-  const archiveMemberCount = useEvtxStore((s) => s.archiveMembers.length);
+  const archiveMembers = useEvtxStore((s) => s.archiveMembers);
   const sourceManifest = useEvtxStore((s) => s.sourceManifest);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const diagnosisCoverageGaps = useMemo(
@@ -551,7 +565,7 @@ export function EventLogWorkspace() {
     (sourceMode !== null &&
       (records.length > 0 ||
         channels.length > 0 ||
-        archiveMemberCount > 0 ||
+        archiveMembers.length > 0 ||
         coverageGaps.length > 0 ||
         diagnosisCoverageGaps.length > 0));
 
@@ -587,11 +601,52 @@ export function EventLogWorkspace() {
     </>
   );
 
+  const visualTokens = useEvtxVisualTokens();
+  const logListFontSize = useUiStore((s) => s.logListFontSize);
+  const chartMetrics = useMemo(() => getLogListMetrics(logListFontSize), [logListFontSize]);
+  const chartChannelOrder = useMemo(() => {
+    if (activeView !== "charts") return [];
+    const names = channels.map((channel) => channel.name);
+    const textLogs = textLogChannelNames(records, { channels: names, archiveMembers });
+    return orderChannelNames(names.filter((name) => !textLogs.has(name)));
+  }, [activeView, channels, records, archiveMembers]);
+  const chartHideRules = useMemo(() => [quickFilter], [quickFilter]);
+  const chartComparison = useEvtxChartComparison(activeView === "charts", nowEpoch);
+  const chartsViewChains = useMemo(() => {
+    if (activeView !== "charts" || isLoading || logStoreLoading || timelinePending || timelineError !== null ||
+        analysisStatus === null || initialTimelinePage === null ||
+        initialTimelinePage.sessionId !== analysisStatus.sessionId ||
+        initialTimelinePage.revision !== analysisStatus.revision) return null;
+    return buildCorrelationChains({
+      items: initialTimelinePage.items,
+      timelineEdges: initialTimelinePage.edgesPreview,
+      totalTimelineEdges: initialTimelinePage.totalEdges,
+      findings: [],
+    });
+  }, [activeView, isLoading, logStoreLoading, timelinePending, timelineError, analysisStatus, initialTimelinePage]);
+  const renderChartsView = () => (
+    <EvtxChartsView
+      key={loadGeneration}
+      records={isLoading ? EMPTY_CHART_RECORDS : visibleRecords}
+      chains={chartsViewChains}
+      hideRules={chartHideRules}
+      channelOrder={chartChannelOrder}
+      timeZoneMode={timeZoneMode}
+      loadedChannelCount={loadedChannelCount}
+      textLogCount={textLogSourceCount}
+      loading={isLoading}
+      windowLabel={chartWindowLabel(timeWindow)}
+      comparison={chartComparison}
+      metrics={chartMetrics}
+      visualTokens={visualTokens}
+    />
+  );
+
   const views: Record<EvtxViewId, EvtxViewEntry> = {
     table: { keepAlive: true, render: renderTableView },
     grouped: { keepAlive: false, render: () => <ViewPlaceholder view="grouped" /> },
     timeline: { keepAlive: false, render: () => <ViewPlaceholder view="timeline" /> },
-    charts: { keepAlive: false, render: () => <ViewPlaceholder view="charts" /> },
+    charts: { keepAlive: false, render: renderChartsView },
     correlation: { keepAlive: false, render: () => <ViewPlaceholder view="correlation" /> },
   };
 
