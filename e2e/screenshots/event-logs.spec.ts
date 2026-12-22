@@ -62,10 +62,16 @@ test.describe("event-logs screenshots", () => {
             `[event-logs fixture] ${command}: ${detail}. ` +
               "Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
           );
-        const requireSession = (command: string, args: { sessionId: string }) => {
+        let phase: "closed" | "appending" | "finalized" = "closed";
+        const requireSession = (
+          command: string,
+          args: { sessionId: string },
+          expected: "appending" | "finalized",
+        ) => {
           if (args.sessionId !== replies.sessionId) {
             throw stale(command, `unexpected session id ${args.sessionId}`);
           }
+          if (phase !== expected) throw stale(command, `expected ${expected} session, got ${phase}`);
         };
 
         const mismatch = (command: string, detail: string): Error =>
@@ -75,6 +81,12 @@ test.describe("event-logs screenshots", () => {
           );
 
         let appendCalls = 0;
+        let appendedRecords = 0;
+        const reset = (next: "closed" | "appending") => {
+          phase = next;
+          appendCalls = 0;
+          appendedRecords = 0;
+        };
         overrides["evtx_expand_sources"] = (args: { sources: unknown[] }) => {
           if (!same(args.sources, selections)) {
             throw mismatch("evtx_expand_sources", "requested sources differ from the fixture's");
@@ -88,7 +100,7 @@ test.describe("event-logs screenshots", () => {
           return parseResult;
         };
         overrides["evtx_create_analysis_session"] = () => {
-          appendCalls = 0;
+          reset("appending");
           return replies.create;
         };
         overrides["evtx_append_analysis_chunk"] = (args: {
@@ -96,7 +108,7 @@ test.describe("event-logs screenshots", () => {
           records: { record: unknown; originalSerializedBytes: unknown }[];
           entries: unknown[];
         }) => {
-          requireSession("evtx_append_analysis_chunk", args);
+          requireSession("evtx_append_analysis_chunk", args, "appending");
           const expected = replies.appendChunkRecordCounts[appendCalls];
           if (args.records.length !== expected || args.entries.length !== 0) {
             throw stale(
@@ -107,9 +119,7 @@ test.describe("event-logs screenshots", () => {
           }
           // The engine was given the records unprojected; any UI-side projection or reshaping
           // would make the captured replies describe different input.
-          const start = replies.appendChunkRecordCounts
-            .slice(0, appendCalls)
-            .reduce((total, count) => total + count, 0);
+          const start = appendedRecords;
           args.records.forEach((input, index) => {
             const wanted = { record: parseResult.records[start + index], originalSerializedBytes: null };
             if (!same(input, wanted)) {
@@ -119,10 +129,16 @@ test.describe("event-logs screenshots", () => {
               );
             }
           });
+          appendedRecords += args.records.length;
           return replies.append[appendCalls++];
         };
         overrides["evtx_finalize_analysis_session"] = (args: { sessionId: string }) => {
-          requireSession("evtx_finalize_analysis_session", args);
+          const command = "evtx_finalize_analysis_session";
+          requireSession(command, args, "appending");
+          if (appendCalls !== replies.appendChunkRecordCounts.length || appendedRecords !== parseResult.records.length) {
+            throw stale(command, `incomplete input: ${appendCalls} chunks, ${appendedRecords} records`);
+          }
+          phase = "finalized";
           return replies.finalize;
         };
         overrides["evtx_query_analysis_timeline"] = (args: {
@@ -130,7 +146,7 @@ test.describe("event-logs screenshots", () => {
           offset: number;
           limit: number;
         }) => {
-          requireSession("evtx_query_analysis_timeline", args);
+          requireSession("evtx_query_analysis_timeline", args, "finalized");
           const captured = replies.timelinePages.find(
             (entry) => entry.offset === args.offset && entry.limit === args.limit,
           );
@@ -146,7 +162,7 @@ test.describe("event-logs screenshots", () => {
           sessionId: string;
           coverageGaps: unknown[];
         }) => {
-          requireSession("evtx_diagnose_analysis_session", args);
+          requireSession("evtx_diagnose_analysis_session", args, "finalized");
           if (!same(args.coverageGaps, replies.diagnoseCoverageGaps)) {
             throw stale(
               "evtx_diagnose_analysis_session",
@@ -155,7 +171,10 @@ test.describe("event-logs screenshots", () => {
           }
           return replies.diagnosis;
         };
-        overrides["evtx_close_analysis_session"] = () => null;
+        overrides["evtx_close_analysis_session"] = (args: { sessionId: string }) => {
+          if (args.sessionId === replies.sessionId) reset("closed");
+          return null;
+        };
         // No saved markers for the fictional files.
         overrides["load_markers"] = () => null;
       },
