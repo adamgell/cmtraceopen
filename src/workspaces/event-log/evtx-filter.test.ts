@@ -1,5 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
+  type EvtxEventIdSelector,
+  isEventRecord,
   isWithinTimeWindow,
   parseEventIdSelectors,
   selectVisibleRecords,
@@ -52,20 +54,10 @@ const visible = (
   });
 
 describe("Event ID selectors", () => {
-  it("keeps archived text out of the Show all target for a genuine Windows Event 0", () => {
-    const event = record({ originKind: "event", eventId: 0 });
-    const text = record({ originKind: "log", id: 2, eventId: 0 });
-    const rows = [event, text];
-    expect(selectVisibleRecords({
-      records: rows,
-      selectedChannels: new Set(["Application"]),
-      filterLevels: new Set(["Information"]),
-      filterEventIds: "0",
-      filterSearch: "",
-    })).toEqual([event]);
-    expect(visible(quick({ mode: "eventIds", query: "0" }), rows)).toEqual([event]);
-    expect(visible(quick({ mode: "eventIds", query: "0", action: "hide" }), rows)).toEqual([text]);
-    expect(visible(quick(), rows)).toEqual(rows);
+  it("requires an ID for singles and both endpoints for ranges", () => {
+    expectTypeOf<{ kind: "single" }>().not.toExtend<EvtxEventIdSelector>();
+    expectTypeOf<{ kind: "range"; high: number }>().not.toExtend<EvtxEventIdSelector>();
+    expectTypeOf<{ kind: "range"; low: number }>().not.toExtend<EvtxEventIdSelector>();
   });
 
   it("returns no selectors for an empty filter", () => {
@@ -289,6 +281,21 @@ describe("event id range matching", () => {
     ).toHaveLength(4999);
   });
 });
+
+describe("isEventRecord", () => {
+  it("is false only for an archived text-log line", () => {
+    expect(isEventRecord(record({ originKind: "log" }))).toBe(false);
+    expect(isEventRecord(record({ originKind: "event" }))).toBe(true);
+    // A live or file record carries no origin; it is a Windows event.
+    expect(isEventRecord(record())).toBe(true);
+  });
+
+  it("does not read the event ID, which is 0 on a text-log line and may be 0 on an event", () => {
+    expect(isEventRecord(record({ originKind: "log", eventId: 4624 }))).toBe(false);
+    expect(isEventRecord(record({ originKind: "event", eventId: 0 }))).toBe(true);
+  });
+});
+
 describe("time-window boundaries", () => {
   it("includes the exact lower boundary and excludes older records", () => {
     const now = 10_000;
