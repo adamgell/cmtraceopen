@@ -342,8 +342,16 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             // Context, Ownership and Status are ordinary metadata. A broken GUID
             // could hide an enrollment, so it cannot support an empty result.
             let segment = child.split('\\').next().unwrap_or_default();
+            // Ignore stray brackets only to detect damage. A repaired name must
+            // never be counted as an enrollment or matched to a task.
             if segment.contains(['{', '}'])
                 || (segment.len() == 32 && segment.bytes().all(|b| b.is_ascii_hexdigit()))
+                || (segment.contains(['[', ']']) && {
+                    let stripped = segment.replace(['[', ']'], "");
+                    unbraced_guid(&stripped).is_some()
+                        || (matches!(stripped.len(), 31 | 32)
+                            && stripped.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
                 || segment
                     .split('-')
                     .map(|group| group.chars().count())
@@ -1022,6 +1030,38 @@ mod tests {
                 load_enrollment_evidence(bundle.path()).is_some(),
             ),
             (0, false)
+        );
+    }
+
+    #[test]
+    fn enrollments_export_brackets_in_guid_are_inconclusive() {
+        let guid = "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB";
+        let key =
+            |child: &str| export_with_root(&format!(r"[{}\{child}]", super::ENROLLMENTS_ROOT_KEY));
+        for child in [
+            format!("[{guid}"),
+            format!("{guid}]"),
+            format!("[{guid}]"),
+            "[0123456789abcdef0123456789abcdef]".to_owned(),
+            "0123456789abcdef]0123456789abcdef".to_owned(),
+            "0123456789abcdef]123456789abcdef".to_owned(),
+            guid.replacen("1111", "11]11", 1),
+            guid.replacen("3333", "3[333", 1),
+        ] {
+            let bundle = bundle_with_enrollments_export(key(&child).as_bytes());
+            assert_eq!(load_enrollment_evidence(bundle.path()), None, "{child}");
+        }
+        for child in [
+            format!("Status[{guid}]"),
+            "Status[0123456789abcdef0123456789abcdef]".to_owned(),
+            format!(r"Context\[{guid}]"),
+            format!("{guid} "),
+        ] {
+            assert_eq!(collected(&key(&child)).enrollment_count, 0, "{child}");
+        }
+        assert_eq!(
+            guids(&collected(&key(&format!(r"{guid}\Status[0]")))),
+            [guid]
         );
     }
 
