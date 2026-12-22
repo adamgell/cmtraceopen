@@ -57,7 +57,7 @@ import {
 } from "./evtx-columns";
 import { useEvtxActiveTextColor } from "./evtx-active-state";
 import { LAYOUT_TAB_STATES, twoToneFocusInside } from "./evtx-bar-states";
-import { EVTX_EXPORT_FORMATS } from "./evtx-export";
+import { EVTX_EXPORT_FORMATS, snapshotExportRecords } from "./evtx-export";
 import {
   EVTX_GROUP_LABELS,
   selectVisibleRecords,
@@ -275,7 +275,7 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
     setExportError(null);
     const state = useEvtxStore.getState();
     const visibleColumns = state.columnConfig.order;
-    const exportRecords = sortRecords(
+    const sorted = sortRecords(
       selectVisibleRecords({
         records: state.records,
         selectedChannels: state.selectedChannels,
@@ -291,6 +291,7 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
       state.sortField,
       state.sortDirection,
     );
+    const exportRecords = snapshotExportRecords(sorted);
     if (exportRecords.length === 0) {
       setExportState("Nothing to export");
       announce("Nothing to export");

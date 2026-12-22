@@ -1478,6 +1478,63 @@ describe("EventLogWorkspace fixtures", () => {
     return dialog;
   };
 
+  it("keeps the IDs visible at export selection through live merges during save and between chunks", async () => {
+    seedFixtureEvents();
+    const records = Array.from({ length: MAX_EXPORT_CHUNK_RECORDS + 1 }, (_, id) => ({
+      ...fixtureRecord(), id, eventRecordId: 42 + id,
+    }));
+    useEvtxStore.setState({ records });
+    const dialog = deferred<string | null>();
+    dialogMock().mockReturnValue(dialog.promise);
+    const sessionId = "live-export";
+    const expectedRecords = records.length;
+    let receivedBytes = 0;
+    let earlierId = 0;
+    const transported: EvtxRecord[] = [];
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "evtx_query_channels") {
+        stream.complete?.({ payload: {
+          requestId: args?.requestId, channel: "Application", sequenceCount: 0, totalRecords: 0,
+        } });
+        return {
+          records: [{ ...fixtureRecord(), eventRecordId: ++earlierId }],
+          channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+          totalRecords: 1, parseErrors: 0, errorMessages: [],
+        };
+      }
+      if (command === "evtx_create_export_session") {
+        return { sessionId, nextSequence: 0, receivedRecords: 0, receivedBytes, expectedRecords };
+      }
+      if (command === "evtx_append_export_chunk") {
+        const payload = atob(args?.payloadBase64 as string);
+        receivedBytes += payload.length;
+        for (const line of payload.trimEnd().split("\n")) transported.push(JSON.parse(line));
+        if (args?.sequence === 0) await useEvtxStore.getState().queryChannels(["Application"]);
+        return {
+          sessionId, nextSequence: (args?.sequence as number) + 1,
+          receivedRecords: transported.length, receivedBytes, expectedRecords,
+        };
+      }
+      if (command === "evtx_finalize_export_session") {
+        return { sessionId, records: transported.length, bytes: receivedBytes };
+      }
+      return undefined;
+    });
+
+    render(<EvtxViewBar nowEpoch={Date.now()} />);
+    await selectExportFormat("JSON");
+    await act(async () => { await useEvtxStore.getState().queryChannels(["Application"]); });
+    expect(useEvtxStore.getState().records[1]).toMatchObject({ eventRecordId: 42, id: 1 });
+    await act(async () => { dialog.resolve("/tmp/events.json"); });
+    await waitFor(() => expect(exportStatus()).toHaveTextContent(/^Exported /));
+    expect(useEvtxStore.getState().records[2]).toMatchObject({ eventRecordId: 42, id: 2 });
+    expect(transported).toHaveLength(expectedRecords);
+    expect([transported[0], transported[MAX_EXPORT_CHUNK_RECORDS]]).toMatchObject([
+      { eventRecordId: 42, id: 0 },
+      { eventRecordId: 42 + MAX_EXPORT_CHUNK_RECORDS, id: MAX_EXPORT_CHUNK_RECORDS },
+    ]);
+  });
+
   it("opens one save dialog when a second export is asked for before the first resolves", async () => {
     seedEventLog();
     const dialog = Promise.withResolvers<string | null>();

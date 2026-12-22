@@ -1105,6 +1105,14 @@ mod tests {
         ];
         event.message = crate::event_log::rendered::build_event_data_summary(&event.event_data);
         let provider = record(&event.message);
+        for format in [ExportFormat::Csv, ExportFormat::Tsv, ExportFormat::Html] {
+            let summary = export_records(std::slice::from_ref(&event), format).unwrap();
+            let free_text = export_records(std::slice::from_ref(&provider), format).unwrap();
+            assert!(summary.contains("; Status: 0x80070005"), "{format:?}");
+            assert!(!free_text.contains("0x80070005"), "{format:?}");
+            assert!(!summary.contains("fixture-account"), "{format:?}");
+            assert!(!free_text.contains("fixture-account"), "{format:?}");
+        }
         let json = export_records(&[event, provider], ExportFormat::Json).unwrap();
         let rows: Vec<EvtxRecord> = serde_json::from_str(&json).unwrap();
         assert!(rows[0].message.ends_with("; Status: 0x80070005"));

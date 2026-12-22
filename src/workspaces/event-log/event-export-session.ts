@@ -36,7 +36,7 @@ const defaultTransport: EventLogExportTransport = {
 };
 
 export interface EventLogExportRequest {
-  records: readonly EvtxRecord[];
+  records: Iterable<EvtxRecord> & { readonly length: number };
   format: EvtxExportFormatValue;
   destination: string;
   sourcePaths: string[];

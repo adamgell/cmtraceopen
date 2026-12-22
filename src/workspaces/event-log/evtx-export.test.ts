@@ -137,6 +137,50 @@ describe("event export invocation", () => {
     30_000,
   );
 
+  it.each(["csv", "tsv", "html"] as const)(
+    "retains the labelled fields needed to preserve Status after a protected account in %s",
+    (format) => {
+      const source = record({
+        message: "Account Name: fixture-account; Status: 0x80070005",
+        eventData: [
+          { name: "Account Name", value: "fixture-account" },
+          { name: "Status", value: "0x80070005" },
+        ],
+        insertionStrings: ["positional-only-secret"],
+      });
+      const payload = decodeChunks([...exportPayloadChunks(format, [source])]);
+      const projected = JSON.parse(payload);
+      expect(projected).not.toHaveProperty("rawXml");
+      expect(projected).not.toHaveProperty("insertionStrings");
+      expect(payload).not.toContain("positional-only-secret");
+      expect(projected.message).toBe(source.message);
+      expect(projected.eventData).toEqual(source.eventData);
+    },
+  );
+
+  it("keeps the complete field sequence for a clipped native summary", () => {
+    const source = record({
+      message: "Account Name: " + "x".repeat(77) + "...; Status: 0x80070005",
+      eventData: [
+        { name: "Account Name", value: "x".repeat(81) },
+        { name: "Status", value: "0x80070005" },
+        { name: "IdentityConflict", value: "unverified suffix" },
+      ],
+    });
+    const payload = decodeChunks([...exportPayloadChunks("csv", [source])]);
+    expect(JSON.parse(payload).eventData).toEqual(source.eventData);
+  });
+
+  it("omits unrelated field payloads for a provider message with the same label", () => {
+    const source = record({
+      message: "Account Name: fixture-account; Status: 0x80070005",
+      eventData: [{ name: "Account Name", value: "x".repeat(MAX_EXPORT_CHUNK_BYTES) }],
+    });
+    const chunks = [...exportPayloadChunks("csv", [source])];
+    expect(chunks).toHaveLength(1);
+    expect(JSON.parse(decodeChunks(chunks))).not.toHaveProperty("eventData");
+  });
+
   it("omits payload-heavy fields only for formats whose writers never read them", () => {
     const projectedCsv = JSON.parse(
       decodeChunks([...exportPayloadChunks("csv", [record()])]).trimEnd()

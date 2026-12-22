@@ -25,6 +25,21 @@ export interface EvtxExportChunk {
   completedRecords: number;
 }
 
+// The sorted list is private to this export, but live queries can renumber its rows
+// while the save dialog is open or between chunks. Retain only the original IDs.
+export function snapshotExportRecords(records: readonly EvtxRecord[]) {
+  const ids = records.map((record) => record.id);
+  return {
+    length: records.length,
+    *[Symbol.iterator]() {
+      for (const [index, record] of records.entries()) {
+        const id = ids[index];
+        yield record.id === id ? record : { ...record, id };
+      }
+    },
+  };
+}
+
 type EvtxReducedRecord = Omit<EvtxRecord, "rawXml" | "eventData" | "insertionStrings">;
 const REDUCED_EXPORT_FORMATS = new Set<EvtxExportFormatValue>([
   "csv",
@@ -39,8 +54,15 @@ function projectRecord(
   // Unlabelled positional copies must not bypass the native label-aware redaction boundary.
   const { insertionStrings: _insertionStrings, ...exportable } = record;
   if (!REDUCED_EXPORT_FORMATS.has(format)) return exportable;
-  const { rawXml: _rawXml, eventData: _eventData, ...projected } = exportable;
-  return projected;
+  const { rawXml: _rawXml, eventData, ...projected } = exportable;
+  // Keep all fields for possible generated summaries, including clipped previews.
+  // Native fallback_field_count verifies the complete summary and identity conflicts.
+  const first = eventData[0];
+  if (!first || !record.message.startsWith(`${first.name}: `)) return projected;
+  if (!record.message.startsWith(first.value, first.name.length + 2) && !record.message.includes("...")) {
+    return projected;
+  }
+  return { ...projected, eventData };
 }
 
 function utf8CodePointWidth(value: string, index: number): {
