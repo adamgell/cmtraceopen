@@ -167,6 +167,19 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.getByText("Flows")).toBeInTheDocument();
   });
 
+  it.each([
+    { status: null, color: "var(--colorNeutralForeground1)" },
+    { status: "SUCCESS", color: "var(--colorPaletteGreenForeground1)" },
+    { status: "FAILED", color: "var(--colorPaletteRedForeground1)" },
+  ])("shows the Device authentication flow tone for status $status", ({ status, color }) => {
+    const result = analysisResult();
+    result.facts.deviceDetails.deviceAuthStatus = status;
+    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", result, sourceContext());
+    render(<DsregcmdWorkspace />);
+
+    expect(screen.getByText("Device authentication").style.color).toBe(color);
+  });
+
   it("DSREG-005 shows the Event Logs surface with channel and severity filters", () => {
     seedReady();
     render(

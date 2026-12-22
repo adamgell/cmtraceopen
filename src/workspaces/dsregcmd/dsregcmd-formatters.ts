@@ -350,6 +350,15 @@ export function toneForJoinType(
   return joinType === "NotJoined" ? "bad" : "good";
 }
 
+export function toneForDeviceAuthStatus(
+  status: string | null,
+): FactRow["tone"] {
+  if (!status) {
+    return "neutral";
+  }
+  return status.toUpperCase() === "SUCCESS" ? "good" : "bad";
+}
+
 export function toneForPrtState(
   prtPresent: boolean | null,
   stalePrt: boolean | null | undefined,

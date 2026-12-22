@@ -33,6 +33,7 @@ import {
   buildTimelineItems,
   qualifyByCaptureConfidence,
   toneForCaptureConfidence,
+  toneForDeviceAuthStatus,
   toneForJoinType,
   toneForMdmVisibility,
   toneForNgcReadiness,
@@ -785,12 +786,7 @@ export function DsregcmdWorkspace() {
                 confidence.confidence,
                 `device auth status is ${formatValue(result.facts.deviceDetails.deviceAuthStatus)} and TPM protected is ${formatBool(result.facts.deviceDetails.tpmProtected)}.`,
               )}
-              tone={
-                result.facts.deviceDetails.deviceAuthStatus?.toUpperCase() ===
-                "SUCCESS"
-                  ? "good"
-                  : "bad"
-              }
+              tone={toneForDeviceAuthStatus(result.facts.deviceDetails.deviceAuthStatus)}
             />
             <FlowBox
               title="Management"

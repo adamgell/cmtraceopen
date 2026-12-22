@@ -28,6 +28,7 @@ import {
   hasEnrollmentMissingOnJoined,
   toneForBool,
   toneForCaptureConfidence,
+  toneForDeviceAuthStatus,
   toneForDomainJoined,
   toneForEnterpriseJoined,
   toneForEnterprisePrt,
@@ -274,12 +275,7 @@ export function buildJoinStateGroup(
       {
         label: "Device Auth Status",
         value: formatValue(facts.deviceDetails.deviceAuthStatus),
-        tone:
-          facts.deviceDetails.deviceAuthStatus?.toUpperCase() === "SUCCESS"
-            ? "good"
-            : facts.deviceDetails.deviceAuthStatus
-              ? "bad"
-              : "neutral",
+        tone: toneForDeviceAuthStatus(facts.deviceDetails.deviceAuthStatus),
       },
     ]),
   };
