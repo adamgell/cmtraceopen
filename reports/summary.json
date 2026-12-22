@@ -1,22 +1,22 @@
 {
   "manual-only": {
-    "cumulative": 90570,
-    "delta": 581
+    "cumulative": 91425,
+    "delta": 821
   },
   "mixed-manual-update": {
-    "cumulative": 7131,
-    "delta": 74
+    "cumulative": 7268,
+    "delta": 137
   },
   "updater-only": {
-    "cumulative": 21249,
-    "delta": 10
+    "cumulative": 21318,
+    "delta": 69
   },
   "supporting-file": {
     "cumulative": 590,
-    "delta": 8
+    "delta": 0
   },
   "unknown": {
     "cumulative": 338,
-    "delta": 7
+    "delta": 0
   }
 }
