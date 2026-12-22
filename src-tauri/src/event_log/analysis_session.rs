@@ -4,6 +4,8 @@
 //! serialized back again for diagnosis. Sessions accept bounded record chunks, immediately project
 //! them into compact timeline and diagnosis models, and expose the finalized timeline by page.
 
+pub mod report;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,6 +37,7 @@ use super::timeline::{
 };
 use crate::state::app_state::AppState;
 
+const RECORD_IDENTITY_SOURCE: &str = "event-record-identity";
 const MAX_ANALYSIS_TIMELINE_PAGE_ITEMS: usize = 1_000;
 const MAX_ANALYSIS_TIMELINE_PAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES: usize = 512 * 1024;
@@ -449,7 +452,7 @@ impl EventLogAnalysisSession {
                 .coverage_gaps
                 .extend(self.identity_gap_counts.iter().map(|(detail, count)| {
                     TimelineCoverageGap {
-                        source: "event-record-identity".to_string(),
+                        source: RECORD_IDENTITY_SOURCE.to_string(),
                         reason: grouped_identity_gap_detail(detail, *count),
                     }
                 }));
@@ -737,7 +740,7 @@ impl EventLogAnalysisSession {
                 .coverage_gaps
                 .iter()
                 .filter(|gap| {
-                    gap.source != "event-record-identity"
+                    gap.source != RECORD_IDENTITY_SOURCE
                         && gap.source != TIMELINE_ITEM_PROJECTION_SOURCE
                         && gap.source != TIMELINE_MESSAGE_PROJECTION_SOURCE
                         && gap.source != TIMELINE_TRANSPORT_PROJECTION_SOURCE
@@ -1810,6 +1813,7 @@ mod tests {
     use crate::event_log::models::{EvtxField, EvtxLevel, EvtxOriginKind};
 
     mod remote_publication;
+    mod report;
 
     fn record(id: u64, timestamp: i64, message: &str) -> EvtxRecord {
         EvtxRecord {
