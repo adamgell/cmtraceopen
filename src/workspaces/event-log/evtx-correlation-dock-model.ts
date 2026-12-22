@@ -26,7 +26,6 @@
  *   shown as 0.
  */
 import {
-  buildEvidenceIndex,
   engineTimelineRecordIdentity,
   isWindowsEvent,
   recordDetailsLabel,
@@ -65,6 +64,7 @@ import {
 } from "./evtx-correlation-copy";
 import { UNKNOWN_CORRELATION_GAPS } from "./evtx-correlation-gaps";
 import {
+  buildOriginIndex,
   isUnmatchableEvent,
   itemsByOriginId,
   logOriginNamesRecord,
@@ -103,10 +103,12 @@ const DOCK_NEARBY_LINE_CAP = 4;
 /** The part of the counts-only model the dock reads: one session's rows, partners, gaps and scope. */
 export type DockCounts = Pick<
   CorrelationCounts,
-  "model" | "builtFor" | "linkPartners" | "gaps" | "scope" | "unplacedList" | "unplacedListComplete" | "updating"
+  "inputRecords" | "model" | "builtFor" | "linkPartners" | "gaps" | "scope" | "unplacedList" | "unplacedListComplete" | "updating"
 >;
 
 interface DockModelInput {
+  /** Published inputs paired to the window while its links load. */
+  inputRecords?: readonly EvtxRecord[];
   /** The selected record, or null for none. */
   record: EvtxRecord | null;
   /** What was read around the record, or null before any read. */
@@ -156,9 +158,8 @@ interface DockRow {
 /**
  * Which entry of the window is the selected event, decided in this order (an untimed record never
  * reaches here: it is `DockModel`'s "untimed"):
- * - `unmatchable`: an event record with no usable record identity, which the join can never name.
- *   Decided from the record alone, before any entry is looked at. No entry is drawn as context,
- *   since any of them could be the event itself (an origin input ordinal, #957, is the way out);
+ * - `unmatchable`: neither an exact slot nor a usable event identity names this record;
+ * - `unresolvedInput`: a session slot could not be verified, so absence is unknown;
  * - `found`: exactly one entry names the record;
  * - `ambiguous`: several do. They are left out of the context and counted;
  * - `notInTimeline`: none does, in a window that was read WHOLE, for a record the join could match;
@@ -166,6 +167,7 @@ interface DockRow {
  *   that was not read, so nothing is said about whether it is in the timeline.
  */
 type DockSelected =
+  | { status: "unresolvedInput" }
   | { status: "found"; originId: string }
   | { status: "ambiguous"; candidates: number }
   | { status: "unmatchable" }
@@ -183,7 +185,8 @@ export type MarkerSelectability =
   | "selected"
   | "ambiguous"
   | "notLoaded"
-  | "noIdentity";
+  | "noIdentity"
+  | "unresolvedInput";
 
 /** What the dock knows about one drawn marker, for its accessible name. */
 interface MarkerFacts {
@@ -270,23 +273,21 @@ export function dockSelectionLabel(record: EvtxRecord): string {
  * matchers: an event record against an index of that one record, an archive text row (`originKind`
  * "log") with the strict log matcher. Never a rebuilt stable id.
  */
-function originsNaming(record: EvtxRecord, items: readonly TimelineItem[]): Set<string> {
-  const found = new Set<string>();
-  if (record.originKind === "log") {
-    for (const item of items) {
-      if (logOriginNamesRecord(item.origin, record)) found.add(timelineOriginId(item.origin));
+function originsNaming(record: EvtxRecord, items: readonly TimelineItem[], inputs?: readonly EvtxRecord[]) {
+  const naming = new Set<string>();
+  let unresolved = false;
+  const index = buildOriginIndex([record], inputs);
+  for (const { origin } of items) {
+    if (record.originKind === "log") {
+      if (logOriginNamesRecord(origin, record)) naming.add(timelineOriginId(origin));
+      continue;
     }
-    return found;
+    if (origin.kind !== "event") continue;
+    const resolution = resolveOriginRecords(origin, index);
+    if (resolution.kind === "unresolvedInput") unresolved = true;
+    if (resolution.kind === "matches" && resolution.records.includes(record)) naming.add(timelineOriginId(origin));
   }
-  const index = buildEvidenceIndex([record]);
-  for (const item of items) {
-    if (item.origin.kind !== "event") continue;
-    const resolution = resolveOriginRecords(item.origin, index);
-    if (resolution.kind === "matches" && resolution.records.includes(record)) {
-      found.add(timelineOriginId(item.origin));
-    }
-  }
-  return found;
+  return { naming, unresolved };
 }
 
 /**
@@ -295,6 +296,7 @@ function originsNaming(record: EvtxRecord, items: readonly TimelineItem[]): Set<
  */
 function openDisabledReason(selected: DockSelected, paired: boolean): OpenDisabled {
   switch (selected.status) {
+    case "unresolvedInput":
     case "unmatchable":
     case "notRead":
     case "ambiguous":
@@ -333,24 +335,21 @@ export function buildDockModel(input: DockModelInput): DockModel {
   const items = [...byId.values()];
 
   // ---- the selected event, in the window ----
-  const unmatchable = isUnmatchableEvent(record);
-  const naming = unmatchable ? new Set<string>() : originsNaming(record, items);
-  const selected: DockSelected = unmatchable
-    ? { status: "unmatchable" }
-    : naming.size === 1
-      ? { status: "found", originId: [...naming][0] as string }
-      : naming.size > 1
-        ? { status: "ambiguous", candidates: naming.size }
-        : window.complete
-          ? { status: "notInTimeline" }
-          : { status: "notRead" };
+  const inputRecords = pairedCounts?.inputRecords ?? input.inputRecords;
+  const { naming, unresolved } = originsNaming(record, items, inputRecords);
+  let selected: DockSelected;
+  if (naming.size === 1) selected = { status: "found", originId: [...naming][0]! };
+  else if (naming.size > 1) selected = { status: "ambiguous", candidates: naming.size };
+  else if (unresolved) selected = { status: "unresolvedInput" };
+  else if (isUnmatchableEvent(record) && !inputRecords?.includes(record)) selected = { status: "unmatchable" };
+  else selected = window.complete ? { status: "notInTimeline" } : { status: "notRead" };
   const originId = selected.status === "found" ? selected.originId : null;
   // An entry's link to the selected event can be said only when the event is identified.
   const identified = selected.status === "found" || selected.status === "notInTimeline";
   // What may be drawn: nothing when the event cannot be told from the entries, and not the entries
   // that could each be the event when several name it.
   const drawItems =
-    selected.status === "unmatchable"
+    selected.status === "unmatchable" || selected.status === "unresolvedInput"
       ? []
       : selected.status === "ambiguous"
         ? items.filter((item) => !naming.has(timelineOriginId(item.origin)))
@@ -636,6 +635,8 @@ function selectabilityPhrase(selectability: MarkerSelectability, kind: PlotMarke
       return "more than one loaded record matches, so activating it selects nothing";
     case "notLoaded":
       return "no loaded record matches, so activating it selects nothing";
+    case "unresolvedInput":
+      return "its session input could not be verified, so activating it selects nothing";
     case "noIdentity":
       return "it has no usable record identity, so activating it selects nothing";
   }
@@ -660,7 +661,7 @@ type MarkerClick =
  * grid, this line is not), and `log` when none is: a line of a Log Viewer file, which the grid has no
  * record of.
  */
-export function resolveMarkerClick(origin: TimelineOrigin, records: readonly EvtxRecord[]): MarkerClick {
+export function resolveMarkerClick(origin: TimelineOrigin, records: readonly EvtxRecord[], inputs?: readonly EvtxRecord[]): MarkerClick {
   if (origin.kind === "log") {
     const rows = records.filter((record) => record.originKind === "log");
     const named = rows.filter((row) => logOriginNamesRecord(origin, row));
@@ -671,7 +672,8 @@ export function resolveMarkerClick(origin: TimelineOrigin, records: readonly Evt
       selectability: rows.some((row) => timelineTextMatches(origin.file, row.sourceLabel)) ? "notLoaded" : "log",
     };
   }
-  const resolution = resolveOriginRecords(origin, buildEvidenceIndex(records));
+  const resolution = resolveOriginRecords(origin, buildOriginIndex(records, inputs));
+  if (resolution.kind === "unresolvedInput") return { kind: "nothing", selectability: "unresolvedInput" };
   if (resolution.kind === "noUsableIdentity") return { kind: "nothing", selectability: "noIdentity" };
   if (resolution.kind === "matches" && resolution.records.length === 1) {
     return { kind: "select", recordId: (resolution.records[0] as EvtxRecord).id };

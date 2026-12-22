@@ -200,6 +200,7 @@ export function makeCounts(
   });
   return {
     model,
+    inputRecords: [],
     builtFor: options.builtFor ?? "session:1",
     edges: {
       loaded: options.edges.length,

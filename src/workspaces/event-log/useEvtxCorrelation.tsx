@@ -168,6 +168,7 @@ interface UnplacedListData {
 
 /** The counts-only model of the newest session, for a consumer that needs no items. */
 export interface CorrelationCounts {
+  inputRecords: readonly EvtxRecord[];
   /** Built from edges alone: correct counts and row count, no titles, spans or positions. */
   model: CorrelationChainModel;
   builtFor: string;
@@ -197,6 +198,8 @@ export interface CorrelationCounts {
 }
 
 export interface EvtxCorrelationData {
+  /** The published session can be newer than both the full model and the counts. */
+  currentInputs?: { builtFor: string; inputRecords: readonly EvtxRecord[] };
   /** Original record slots of the displayed model, even during a later scan. */
   inputRecords: readonly EvtxRecord[];
   /** How far the NEWEST session has got. The fields below describe `model`, which may be older. */
@@ -662,6 +665,9 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     const primary = run.detail ?? run.counts;
     return {
       stage: run.phase,
+      currentInputs: key !== null && options.inputRecords !== undefined
+        ? { builtFor: key, inputRecords: options.inputRecords }
+        : undefined,
       builtFor: primary?.builtFor ?? null,
       model: primary?.model ?? null,
       hasItems: primary?.hasItems ?? false,
@@ -682,6 +688,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           : {
               model: run.counts.model,
               builtFor: run.counts.builtFor,
+              inputRecords: run.counts.inputRecords,
               edges: run.counts.edges,
               linkPartners: run.counts.linkPartners,
               gaps: run.counts.gaps,
@@ -694,7 +701,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       error: run.error,
       retry,
     };
-  }, [run, key, retry]);
+  }, [run, key, retry, options.inputRecords]);
 }
 
 const EvtxCorrelationContext = createContext<EvtxCorrelationData>(UNAVAILABLE_CORRELATION);

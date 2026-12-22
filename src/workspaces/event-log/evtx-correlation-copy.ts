@@ -665,6 +665,7 @@ export type OpenDisabled =
   | "notInTimeline"
   | "notRead"
   | "unmatchable"
+  | "unresolvedInput"
   | "notInChain"
   | "ambiguous";
 
@@ -678,6 +679,8 @@ export function openDisabledText(reason: OpenDisabled): string {
       return "The read of this window did not reach this event.";
     case "unmatchable":
       return "This event cannot be matched to an entry.";
+    case "unresolvedInput":
+      return "The original input record could not be verified.";
     case "notInChain":
       return "Not in a loaded chain.";
     case "ambiguous":

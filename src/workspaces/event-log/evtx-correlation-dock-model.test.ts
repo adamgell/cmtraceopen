@@ -266,6 +266,65 @@ describe("which entry is the selected event: the statuses (#842, review A1)", ()
   const stopsEarly = (record: EvtxRecord, items: TimelineItem[]) =>
     windowAround(record, items, { complete: false, windowItems: 2_500, omittedItems: 2_500 - items.length, stoppedBy: "error", error: "timeline down" });
 
+  describe("the original event input in the window's session", () => {
+    function ordinalWindow(record: EvtxRecord & { timestampEpoch: number }, inputOrdinal: number) {
+      const item = eventItem(1, record.timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      const origin = { ...item.origin, recordId: record.eventRecordId, inputOrdinal };
+      return windowAround(record, [{ ...item, origin }]);
+    }
+
+    it("finds an unnumbered event by its original slot after an archive text row", () => {
+      const record = unnumbered(T0);
+      const paired = { ...counts([]), inputRecords: [logRow(1, T0), record] };
+      const model = ready({ record, window: ordinalWindow(record, 1), counts: paired, unreadSources: false });
+      expect(model.selected).toEqual({ status: "found", originId: rid(1) });
+      expect(model.facts.get(rid(1))?.selectability).toBe("selected");
+    });
+
+    it("keeps verified context when a capped window stops before an unnumbered session input", () => {
+      const earlier = recordFor(2);
+      const selected = unnumbered(earlier.timestampEpoch + 1_000);
+      const item = eventItem(2, earlier.timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      const first = { ...item, origin: { ...item.origin, inputOrdinal: 0 } };
+      const input = {
+        record: selected,
+        counts: { ...counts([]), inputRecords: [earlier, selected] },
+        unreadSources: false,
+      };
+      const window = windowAround(selected, [first], {
+        complete: false, windowItems: 2, omittedItems: 1, stoppedBy: "callLimit",
+      });
+      const partial = ready({ ...input, window });
+      expect(partial.selected).toEqual({ status: "notRead" });
+      expect(partial.open).toEqual({ disabled: "notRead" });
+      expect(partial.notices).toContain(NOT_READ_NOTE);
+      expect(partial.notices).not.toContain(NOT_IN_TIMELINE_NOTE);
+      expect(partial.plot.nearby.map((marker) => marker.id)).toEqual([rid(2)]);
+      expect(partial.nearby.map((entry) => entry.id)).toEqual([rid(2)]);
+
+      const whole = windowAround(selected, [first, ...ordinalWindow(selected, 1).items]);
+      expect(ready({ ...input, window: whole }).selected).toEqual({ status: "found", originId: rid(1) });
+    });
+
+    const record = recordFor(1);
+    const paired = { ...counts(fixtureEdges("exactPair")), inputRecords: [record] };
+    it.each([
+      ["out-of-range ordinal", 1, paired],
+      ["missing counts", 0, null],
+      ["missing inputs", 0, { ...paired, inputRecords: [] }],
+      ["another session's counts", 0, { ...paired, builtFor: "session:2" }],
+    ] as const)("leaves a field-identical event unresolved with %s", (_why, ordinal, snapshot) => {
+      const model = ready({ record, window: ordinalWindow(record, ordinal), counts: snapshot, unreadSources: false });
+      expect(model.selected.status).not.toBe("found");
+      expect(model.selected.status).not.toBe("notInTimeline");
+      expect(model.notices).not.toContain(NOT_IN_TIMELINE_NOTE);
+      expect(model.row).toBeNull();
+      expect(model.open).toHaveProperty("disabled");
+    });
+  });
+
   describe("notRead: the read stopped before the event, so nothing is said about whether it is in the timeline", () => {
     const record = recordFor(1);
     const t = record.timestampEpoch;
