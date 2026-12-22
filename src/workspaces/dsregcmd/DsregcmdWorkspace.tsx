@@ -6,7 +6,7 @@ import {
   useState,
 } from "react";
 import { Button, tokens } from "@fluentui/react-components";
-import { ArrowLeft16Regular } from "@fluentui/react-icons";
+import { ArrowLeft16Regular, QuestionCircle16Regular } from "@fluentui/react-icons";
 import { DsregcmdRawInput, indexRawLines, rawKey } from "./DsregcmdRawInput";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -33,6 +33,7 @@ import {
   buildTimelineItems,
   qualifyByCaptureConfidence,
   toneForCaptureConfidence,
+  toneForDeviceAuthStatus,
   toneForJoinType,
   toneForMdmVisibility,
   toneForNgcReadiness,
@@ -46,9 +47,11 @@ import {
   SectionFrame,
   EmptyWorkspace,
   FlowBox,
+  useEvidenceColors,
 } from "./PolicyEvidencePane";
 
 export function DsregcmdWorkspace() {
+  const evidenceColors = useEvidenceColors();
   const result = useDsregcmdStore((s) => s.result);
   const rawInput = useDsregcmdStore((s) => s.rawInput);
   const sourceContext = useDsregcmdStore((s) => s.sourceContext);
@@ -122,12 +125,12 @@ export function DsregcmdWorkspace() {
       result && displayPhase && displayConfidence
         ? getSummaryText(
             result,
-            sourceContext.displayLabel,
+            sourceContext.source?.kind ?? "unknown",
             displayPhase,
             displayConfidence,
           )
         : "",
-    [displayConfidence, displayPhase, result, sourceContext.displayLabel],
+    [displayConfidence, displayPhase, result, sourceContext.source?.kind],
   );
   const timelineItems = useMemo(
     () => (result ? buildTimelineItems(result.facts, result) : []),
@@ -734,321 +737,229 @@ export function DsregcmdWorkspace() {
         </SectionFrame>
         </div>
 
-        <div id={dsregcmdSectionDomId("timeline")} data-dsregcmd-section="timeline">
-        <SectionFrame
-          title="Timeline"
-          caption="Important timestamps surfaced from PRT, certificate, and diagnostics fields."
-        >
-          {timelineItems.length === 0 ? (
-            <div style={{ fontSize: "13px", color: tokens.colorNeutralForeground2 }}>
-              No timeline-friendly timestamps were found in this capture.
-            </div>
-          ) : (
+        <div id={dsregcmdSectionDomId("flows")} data-dsregcmd-section="flows">
+          <SectionFrame
+            title="Flows"
+            caption="Registration, management, and token health for this capture."
+          >
             <div
-              style={{ display: "flex", flexDirection: "column", gap: "10px" }}
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
+                gap: 10,
+              }}
             >
-              {timelineItems.map((item, index) => {
-                const palette =
-                  item.tone === "warn"
-                    ? { line: tokens.colorPaletteMarigoldForeground1, dot: tokens.colorPaletteMarigoldForeground1, card: tokens.colorPaletteYellowBackground1 }
-                    : item.tone === "good"
-                      ? { line: tokens.colorPaletteGreenForeground1, dot: tokens.colorPaletteGreenForeground1, card: tokens.colorPaletteGreenBackground1 }
-                      : { line: tokens.colorNeutralStroke1, dot: tokens.colorNeutralForeground3, card: tokens.colorNeutralBackground3 };
+              <FlowBox
+                title="Current phase"
+                detail={`${stage.label}. ${stage.summary}`}
+                tone={stage.tone}
+              />
+              <FlowBox
+                title="Join posture"
+                detail={`${result.derived.joinTypeLabel}. Azure AD joined: ${formatBool(result.facts.joinState.azureAdJoined)}. Domain joined: ${formatBool(result.facts.joinState.domainJoined)}.`}
+                tone={toneForJoinType(result.derived.joinType)}
+              />
+              <FlowBox
+                title="Device authentication"
+                detail={qualifyByCaptureConfidence(
+                  confidence.confidence,
+                  `device auth status is ${formatValue(result.facts.deviceDetails.deviceAuthStatus)} and TPM protected is ${formatBool(result.facts.deviceDetails.tpmProtected)}.`,
+                )}
+                tone={toneForDeviceAuthStatus(result.facts.deviceDetails.deviceAuthStatus)}
+              />
+              <FlowBox
+                title="Management"
+                detail={qualifyByCaptureConfidence(
+                  confidence.confidence,
+                  `MDM visibility is ${getMdmVisibilityLabel(result.derived)} and compliance URL present is ${formatBool(result.derived.complianceUrlPresent)}. Missing fields are not proof that management is broken.`,
+                )}
+                tone={toneForMdmVisibility(result)}
+              />
+              <FlowBox
+                title="PRT and session"
+                detail={qualifyByCaptureConfidence(
+                  confidence.confidence,
+                  `PRT present is ${formatBool(result.derived.azureAdPrtPresent)}, stale is ${formatBool(result.derived.stalePrt)}, and remote SYSTEM is ${formatBool(result.derived.remoteSessionSystem)}.`,
+                )}
+                tone={toneForPrtState(
+                  result.derived.azureAdPrtPresent,
+                  result.derived.stalePrt,
+                )}
+              />
+              <FlowBox
+                title="NGC readiness"
+                detail={qualifyByCaptureConfidence(
+                  confidence.confidence,
+                  `NGC is ${formatBool(result.facts.userState.ngcSet)}, policy enabled is ${getPolicyDisplayValue(result.facts.userState.policyEnabled, result.policyEvidence.policyEnabled)}, PreReq Result is ${formatValue(result.facts.registration.preReqResult)}, and device eligible is ${formatBool(result.facts.userState.deviceEligible)}.`,
+                )}
+                tone={toneForNgcReadiness(result)}
+              />
+              <FlowBox
+                title="Capture trust"
+                detail={`${formatConfidenceLabel(confidence.confidence)} confidence. ${confidence.reason}`}
+                tone={toneForCaptureConfidence(confidence.confidence)}
+              />
+            </div>
+          </SectionFrame>
+        </div>
 
-                return (
-                  <div
-                    key={item.id}
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "20px 1fr",
-                      gap: "10px",
-                      alignItems: "stretch",
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        alignItems: "center",
-                      }}
+        <div id={dsregcmdSectionDomId("timeline")} data-dsregcmd-section="timeline">
+          <SectionFrame
+            title="Timeline"
+            caption="Timestamps from PRT, certificate, and diagnostics fields."
+          >
+            {timelineItems.length === 0 ? (
+              <div style={{ fontSize: 13, color: tokens.colorNeutralForeground2 }}>
+                No timeline-friendly timestamps were found in this capture.
+              </div>
+            ) : (
+              <ol style={{ padding: 0, margin: 0, listStyle: "none" }}>
+                {timelineItems.map((item, index) => {
+                  const palette = evidenceColors[item.tone];
+                  const last = index === timelineItems.length - 1;
+                  return (
+                    <li
+                      key={item.id}
+                      style={{ position: "relative", paddingLeft: 22, paddingBottom: last ? 0 : 8 }}
                     >
-                      <div
-                        style={{
-                          width: "10px",
-                          height: "10px",
-                          borderRadius: tokens.borderRadiusCircular,
-                          backgroundColor: palette.dot,
-                          marginTop: "8px",
-                        }}
-                      />
-                      {index < timelineItems.length - 1 && (
-                        <div
+                      {!last && (
+                        <span
+                          aria-hidden="true"
                           style={{
-                            flex: 1,
-                            width: "2px",
-                            backgroundColor: palette.line,
-                            marginTop: "4px",
+                            position: "absolute", top: 18, bottom: -18, left: 7,
+                            width: 2, backgroundColor: tokens.colorNeutralStroke1,
                           }}
                         />
                       )}
-                    </div>
-                    <div
-                      style={{
-                        border: `1px solid ${tokens.colorNeutralStroke2}`,
-                        backgroundColor: palette.card,
-                        padding: "10px 12px",
-                      }}
-                    >
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          position: "absolute", top: 14, left: 4, borderRadius: "50%",
+                          width: 8, height: 8, backgroundColor: palette.border,
+                        }}
+                      />
                       <div
                         style={{
-                          fontSize: "12px",
-                          fontWeight: 700,
-                          color: tokens.colorNeutralForeground1,
+                          backgroundColor: palette.backgroundColor,
+                          color: palette.color,
+                          border: `1px solid ${palette.border}`,
+                          borderRadius: 6,
+                          padding: "8px 12px",
+                          fontSize: 12,
+                          overflowWrap: "anywhere",
                         }}
                       >
-                        {item.label}
+                        <strong>{item.label}</strong>
+                        <div style={{ marginTop: 4, fontVariantNumeric: "tabular-nums" }}>
+                          {item.value}
+                        </div>
                       </div>
-                      <div
-                        style={{
-                          marginTop: "4px",
-                          fontSize: "12px",
-                          color: tokens.colorNeutralForeground2,
-                          wordBreak: "break-word",
-                        }}
-                      >
-                        {item.value}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </SectionFrame>
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+          </SectionFrame>
         </div>
-
-        <div id={dsregcmdSectionDomId("flows")} data-dsregcmd-section="flows">
-        <SectionFrame
-          title="Flows"
-          caption="Pragmatic first-pass flow boxes for registration, management, and token health."
-        >
-          <div
-            style={{
-              display: "flex",
-              gap: "10px",
-              flexWrap: "wrap",
-              alignItems: "stretch",
-            }}
-          >
-            <FlowBox
-              title="Current phase"
-              detail={`${stage.label}. ${stage.summary}`}
-              tone={stage.tone}
-            />
-            <FlowBox
-              title="Join posture"
-              detail={`${result.derived.joinTypeLabel}. Azure AD joined: ${formatBool(result.facts.joinState.azureAdJoined)}. Domain joined: ${formatBool(result.facts.joinState.domainJoined)}.`}
-              tone={toneForJoinType(result.derived.joinType)}
-            />
-            <FlowBox
-              title="Device authentication"
-              detail={qualifyByCaptureConfidence(
-                confidence.confidence,
-                `device auth status is ${formatValue(result.facts.deviceDetails.deviceAuthStatus)} and TPM protected is ${formatBool(result.facts.deviceDetails.tpmProtected)}.`,
-              )}
-              tone={
-                result.facts.deviceDetails.deviceAuthStatus?.toUpperCase() ===
-                "SUCCESS"
-                  ? "good"
-                  : "bad"
-              }
-            />
-            <FlowBox
-              title="Management"
-              detail={qualifyByCaptureConfidence(
-                confidence.confidence,
-                `MDM visibility is ${getMdmVisibilityLabel(result.derived)} and compliance URL present is ${formatBool(result.derived.complianceUrlPresent)}. Missing fields are not proof that management is broken.`,
-              )}
-              tone={toneForMdmVisibility(result)}
-            />
-            <FlowBox
-              title="PRT and session"
-              detail={qualifyByCaptureConfidence(
-                confidence.confidence,
-                `PRT present is ${formatBool(result.derived.azureAdPrtPresent)}, stale is ${formatBool(result.derived.stalePrt)}, and remote SYSTEM is ${formatBool(result.derived.remoteSessionSystem)}.`,
-              )}
-              tone={toneForPrtState(
-                result.derived.azureAdPrtPresent,
-                result.derived.stalePrt,
-              )}
-            />
-            <FlowBox
-              title="NGC readiness"
-              detail={qualifyByCaptureConfidence(
-                confidence.confidence,
-                `NGC is ${formatBool(result.facts.userState.ngcSet)}, policy enabled is ${getPolicyDisplayValue(result.facts.userState.policyEnabled, result.policyEvidence.policyEnabled)}, PreReq Result is ${formatValue(result.facts.registration.preReqResult)}, and device eligible is ${formatBool(result.facts.userState.deviceEligible)}.`,
-              )}
-              tone={toneForNgcReadiness(result)}
-            />
-            <FlowBox
-              title="Capture trust"
-              detail={`${formatConfidenceLabel(confidence.confidence)} confidence. ${confidence.reason}`}
-              tone={toneForCaptureConfidence(confidence.confidence)}
-            />
-          </div>
-        </SectionFrame>
-        </div>
-
-        <SectionFrame
-          title="Explainer"
-          caption="Short practical notes for what this workspace is showing and how to use it."
-        >
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
-              gap: "12px",
-            }}
-          >
-            <div
-              style={{
-                border: `1px solid ${tokens.colorNeutralStroke2}`,
-                padding: "12px",
-                backgroundColor: tokens.colorNeutralCardBackground,
-              }}
-            >
-              <div
-                style={{ fontSize: "12px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}
-              >
-                What the health cards mean
-              </div>
-              <div
-                style={{
-                  marginTop: "8px",
-                  fontSize: "12px",
-                  lineHeight: 1.6,
-                  color: tokens.colorNeutralForeground2,
-                }}
-              >
-                Cards summarize join posture, token state, MDM visibility,
-                certificate lifetime, and issue counts. They are not a
-                replacement for the raw dsregcmd output, but they do make triage
-                faster.
-              </div>
-            </div>
-            <div
-              style={{
-                border: `1px solid ${tokens.colorNeutralStroke2}`,
-                padding: "12px",
-                backgroundColor: tokens.colorNeutralCardBackground,
-              }}
-            >
-              <div
-                style={{ fontSize: "12px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}
-              >
-                When the capture may mislead
-              </div>
-              <div
-                style={{
-                  marginTop: "8px",
-                  fontSize: "12px",
-                  lineHeight: 1.6,
-                  color: tokens.colorNeutralForeground2,
-                }}
-              >
-                SYSTEM and remote-session captures can distort user-scoped token
-                state. Evidence bundle captures can also be older than the
-                current device state, so compare timestamps before acting.
-              </div>
-            </div>
-            <div
-              style={{
-                border: `1px solid ${tokens.colorNeutralStroke2}`,
-                padding: "12px",
-                backgroundColor: tokens.colorNeutralCardBackground,
-              }}
-            >
-              <div
-                style={{ fontSize: "12px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}
-              >
-                Suggested next step
-              </div>
-              <div
-                style={{
-                  marginTop: "8px",
-                  fontSize: "12px",
-                  lineHeight: 1.6,
-                  color: tokens.colorNeutralForeground2,
-                }}
-              >
-                Start with the highest-severity issue card, validate the
-                evidence line items against the grouped facts below, and then
-                re-run capture after remediation to confirm the signal changes.
-              </div>
-            </div>
-          </div>
-        </SectionFrame>
 
         <div id={dsregcmdSectionDomId("export")} data-dsregcmd-section="export">
-        <SectionFrame
-          title="Export"
-          caption="No-dependency export controls for handing off or attaching analysis output."
-        >
-          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-            <Button
-              appearance="secondary"
-              onClick={() => void handleCopyJson()}
-            >
-              Copy JSON
-            </Button>
-            <Button
-              appearance="secondary"
-              onClick={() => void handleCopyStatus()}
-            >
-              Copy status text
-            </Button>
-            <Button
-              appearance="secondary"
-              onClick={() => void handleCopySummary()}
-            >
-              Copy summary
-            </Button>
-            <Button
-              appearance="secondary"
-              onClick={() => void handleSaveExport("json")}
-            >
-              Save JSON...
-            </Button>
-            <Button
-              appearance="secondary"
-              onClick={() => void handleSaveExport("summary")}
-            >
-              Save summary...
-            </Button>
-            <Button
-              appearance={showRawInput ? "primary" : "secondary"}
-              aria-expanded={showRawInput}
-              onClick={() => setReveal(showRawInput ? null : { revision, highlighted: new Set() })}
-            >
-              {showRawInput ? "Hide raw input" : "Show raw input"}
-            </Button>
-          </div>
-          {exportStatus && (
-            <div
-              style={{
-                marginTop: "10px",
-                fontSize: "12px",
-                color: exportStatus.tone === "error" ? tokens.colorPaletteRedForeground1 : tokens.colorPaletteGreenForeground1,
-              }}
-            >
-              {exportStatus.message}
+          <SectionFrame
+            title="Export"
+            caption="Copy or save analysis results, or inspect the original input locally."
+          >
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              <Button
+                size="small"
+                appearance="secondary"
+                onClick={() => void handleCopyJson()}
+              >
+                Copy JSON
+              </Button>
+              <Button
+                size="small"
+                appearance="secondary"
+                onClick={() => void handleCopyStatus()}
+              >
+                Copy status text
+              </Button>
+              <Button
+                size="small"
+                appearance="secondary"
+                onClick={() => void handleCopySummary()}
+              >
+                Copy summary
+              </Button>
+              <Button
+                size="small"
+                appearance="secondary"
+                onClick={() => void handleSaveExport("json")}
+              >
+                Save JSON...
+              </Button>
+              <Button
+                size="small"
+                appearance="secondary"
+                onClick={() => void handleSaveExport("summary")}
+              >
+                Save summary...
+              </Button>
+              <Button
+                size="small"
+                appearance="secondary"
+                aria-expanded={showRawInput}
+                onClick={() => setReveal(showRawInput ? null : { revision, highlighted: new Set() })}
+              >
+                {showRawInput ? "Hide raw input" : "Show raw input"}
+              </Button>
             </div>
-          )}
-          {showRawInput && (
-            <DsregcmdRawInput lines={lines} highlighted={reveal.highlighted} />
-          )}
-        </SectionFrame>
+            {exportStatus && (
+              <div
+                role="status"
+                style={{
+                  marginTop: "10px",
+                  fontSize: "12px",
+                  color: exportStatus.tone === "error" ? tokens.colorPaletteRedForeground1 : tokens.colorPaletteGreenForeground1,
+                }}
+              >
+                {exportStatus.message}
+              </div>
+            )}
+            {showRawInput && (
+              <DsregcmdRawInput lines={lines} highlighted={reveal.highlighted} />
+            )}
+          </SectionFrame>
         </div>
+
+        <details
+          style={{
+            flexShrink: 0, padding: "12px 14px", fontSize: 13, lineHeight: 1.5,
+            color: tokens.colorNeutralForeground2,
+          }}
+        >
+          <summary style={{ cursor: "pointer", fontWeight: 600, color: tokens.colorNeutralForeground1 }}>
+            <QuestionCircle16Regular aria-hidden="true" style={{ verticalAlign: "middle" }} />{" "}
+            How to read this page
+          </summary>
+          <p>
+            <strong>What the health cards mean</strong><br />
+            Cards summarize join posture, token state, MDM visibility,
+            certificate lifetime, and issue counts. They are not a
+            replacement for the raw dsregcmd output, but they do make triage
+            faster.
+          </p>
+          <p>
+            <strong>When the capture may mislead</strong><br />
+            SYSTEM and remote-session captures can distort user-scoped token
+            state. Evidence bundle captures can also be older than the
+            current device state, so compare timestamps before acting.
+          </p>
+          <p>
+            <strong>Suggested next step</strong><br />
+            Start with the highest-severity issue card, validate the
+            evidence line items against the grouped facts below, and then
+            re-run capture after remediation to confirm the signal changes.
+          </p>
+        </details>
       </div>
       )}
     </div>

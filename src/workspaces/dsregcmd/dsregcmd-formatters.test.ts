@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildTimelineItems,
   enrollmentGuidKey,
   getMdmVisibilityLabel,
   selectTopFindings,
@@ -204,6 +205,39 @@ describe("selectTopFindings", () => {
 
   it("is safe on an empty list", () => {
     expect(selectTopFindings([], 8)).toEqual([]);
+  });
+});
+
+describe("Timeline evidence", () => {
+  it("does not invent midnight for truncated timestamps or roll an invalid date forward", () => {
+    const result = buildAnalysisResult();
+    result.facts.diagnostics.clientTime = "2025-03-09";
+    result.facts.ssoState.azureAdPrtUpdateTime = "2025-02-30 08:00:00 UTC";
+    result.facts.deviceDetails.deviceCertificateValidity = "[2025-03-09 -- 2026-03-09]";
+    result.facts.diagnostics.previousPrtAttempt = "2025-03-09";
+    expect(buildTimelineItems(result.facts, result)).toEqual([]);
+    result.facts.diagnostics.previousPrtAttempt = "2025-03-10 08:30:00.000 UTC";
+    expect(buildTimelineItems(result.facts, result)).toMatchObject([
+      { id: "previous-prt", value: "2025-03-10 08:30:00.000 UTC" },
+    ]);
+  });
+
+  it("omits absent timestamps and does not treat an unparsed range as two endpoints", () => {
+    const result = buildAnalysisResult();
+    result.facts.deviceDetails.deviceCertificateValidity = "unparsed range";
+    expect(buildTimelineItems(result.facts, result)).toEqual([]);
+    result.derived.certificateValidTo = "2026-09-01T12:00:00Z";
+    expect(buildTimelineItems(result.facts, result).map(({ id }) => id)).toEqual(["cert-valid-to"]);
+  });
+
+  it.each([
+    [null, "neutral"], [true, "warn"], [false, "good"],
+  ] as const)("reports the PRT update with freshness %s", (stalePrt, tone) => {
+    const result = buildAnalysisResult();
+    result.facts.ssoState.azureAdPrtUpdateTime = "2026-01-15T06:00:00Z";
+    result.derived.prtLastUpdate = "2026-01-15T06:00:00Z";
+    result.derived.stalePrt = stalePrt;
+    expect(buildTimelineItems(result.facts, result)).toMatchObject([{ id: "prt-update", tone }]);
   });
 });
 

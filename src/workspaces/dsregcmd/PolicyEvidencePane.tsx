@@ -1,3 +1,5 @@
+import { getThemeById } from "../../lib/themes";
+import { useUiStore } from "../../stores/ui-store";
 import type { ReactNode } from "react";
 import { tokens } from "@fluentui/react-components";
 import type { FactRow } from "./dsregcmd-formatters";
@@ -122,6 +124,32 @@ export function EmptyWorkspace({ title, body }: { title: string; body: string })
   );
 }
 
+export function useEvidenceColors() {
+  const severity = useUiStore((s) => getThemeById(s.themeId).severityPalette);
+  return {
+    neutral: {
+      border: tokens.colorNeutralStroke1,
+      color: tokens.colorNeutralForeground2,
+      backgroundColor: tokens.colorNeutralBackground3,
+    },
+    good: {
+      border: tokens.colorPaletteGreenBackground3,
+      color: tokens.colorPaletteGreenForeground1,
+      backgroundColor: tokens.colorPaletteGreenBackground1,
+    },
+    warn: {
+      border: tokens.colorPaletteMarigoldForeground2,
+      color: severity.warning.text,
+      backgroundColor: severity.warning.background,
+    },
+    bad: {
+      border: tokens.colorPaletteRedBorder2,
+      color: severity.error.text,
+      backgroundColor: severity.error.background,
+    },
+  };
+}
+
 export function FlowBox({
   title,
   detail,
@@ -131,36 +159,23 @@ export function FlowBox({
   detail: string;
   tone?: FactRow["tone"];
 }) {
-  const colors = {
-    neutral: { border: tokens.colorNeutralStroke2, background: tokens.colorNeutralCardBackground, text: tokens.colorNeutralForeground1 },
-    good: { border: tokens.colorPaletteGreenBorder2, background: tokens.colorPaletteGreenBackground1, text: tokens.colorPaletteGreenForeground1 },
-    warn: { border: tokens.colorPaletteYellowBorder2, background: tokens.colorPaletteYellowBackground1, text: tokens.colorPaletteMarigoldForeground2 },
-    bad: { border: tokens.colorPaletteRedBorder2, background: tokens.colorPaletteRedBackground1, text: tokens.colorPaletteRedForeground1 },
-  } as const;
-  const palette = colors[tone ?? "neutral"];
-
+  const palette = useEvidenceColors()[tone];
   return (
     <div
+      data-tone={tone}
       style={{
-        flex: 1,
-        minWidth: "180px",
-        border: `1px solid ${palette.border}`,
-        backgroundColor: palette.background,
-        padding: "12px",
-        borderRadius: "8px",
+        backgroundColor: tokens.colorNeutralCardBackground,
+        border: `1px solid ${tokens.colorNeutralStroke2}`,
+        borderLeft: `3px solid ${palette.border}`,
+        borderRadius: 6,
+        padding: "12px 14px",
+        overflowWrap: "anywhere",
       }}
     >
-      <div style={{ fontSize: "12px", fontWeight: 700, color: palette.text }}>
+      <h3 style={{ margin: 0, fontSize: 13, fontWeight: 600, color: tokens.colorNeutralForeground1 }}>
         {title}
-      </div>
-      <div
-        style={{
-          marginTop: "6px",
-          fontSize: "12px",
-          color: tokens.colorNeutralForeground2,
-          lineHeight: 1.5,
-        }}
-      >
+      </h3>
+      <div style={{ marginTop: 6, fontSize: 12, color: tokens.colorNeutralForeground2, lineHeight: 1.5 }}>
         {detail}
       </div>
     </div>

@@ -28,9 +28,11 @@ import {
   hasEnrollmentMissingOnJoined,
   toneForBool,
   toneForCaptureConfidence,
+  toneForDeviceAuthStatus,
   toneForDomainJoined,
   toneForEnterpriseJoined,
   toneForEnterprisePrt,
+  toneForJoinType,
   toneForMdmVisibility,
   toneForNgcReadiness,
   toneForWorkplaceJoined,
@@ -249,7 +251,7 @@ export function buildJoinStateGroup(
       {
         label: "Join Type",
         value: formatValue(derived.joinTypeLabel),
-        tone: "good",
+        tone: toneForJoinType(derived.joinType),
       },
       {
         label: "Azure AD Joined",
@@ -274,12 +276,7 @@ export function buildJoinStateGroup(
       {
         label: "Device Auth Status",
         value: formatValue(facts.deviceDetails.deviceAuthStatus),
-        tone:
-          facts.deviceDetails.deviceAuthStatus?.toUpperCase() === "SUCCESS"
-            ? "good"
-            : facts.deviceDetails.deviceAuthStatus
-              ? "bad"
-              : "neutral",
+        tone: toneForDeviceAuthStatus(facts.deviceDetails.deviceAuthStatus),
       },
     ]),
   };

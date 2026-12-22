@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DsregcmdSidebar } from "./DsregcmdSidebar";
 import { DsregcmdWorkspace } from "./DsregcmdWorkspace";
 import { useDsregcmdStore } from "./dsregcmd-store";
+import { buildAnalysisResult } from "./dsregcmd-test-builders";
 import { analysisResult, sourceContext } from "./dsregcmd-test-fixtures";
 import { useUiStore } from "../../stores/ui-store";
 
@@ -230,6 +231,45 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.getByText("Flows")).toBeInTheDocument();
   });
 
+  it("shows an empty timeline for a partial capture and neutral flows for unreported data", () => {
+    useDsregcmdStore.getState().setResults("", buildAnalysisResult(), sourceContext());
+    render(<DsregcmdWorkspace />);
+    expect(screen.getByText(/No timeline-friendly timestamps/)).toBeVisible();
+    for (const title of ["Join posture", "Device authentication"]) {
+      expect(screen.getByText(title).parentElement).toHaveAttribute("data-tone", "neutral");
+    }
+  });
+
+  it.each([
+    ["SUCCESS", "good"], ["FAILED", "bad"],
+  ])("keeps the device authentication flow accurate for %s", (status, tone) => {
+    const result = analysisResult();
+    result.facts.deviceDetails.deviceAuthStatus = status;
+    useDsregcmdStore.getState().setResults("", result, sourceContext());
+    render(<DsregcmdWorkspace />);
+    expect(screen.getByText("Device authentication").parentElement).toHaveAttribute("data-tone", tone);
+  });
+
+  it("follows sidebar order and keeps help collapsed after the export actions", () => {
+    seedReady();
+    render(<DsregcmdWorkspace />);
+    const help = screen.getByText("How to read this page").closest("details")!;
+    expect(help.open).toBe(false);
+    const order = ["Flows", "Timeline", "Export"].map((name) =>
+      screen.getByRole("heading", { name }),
+    );
+    order.push(help);
+    for (const [index, node] of order.slice(1).entries()) {
+      expect(order[index].compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+    fireEvent.click(screen.getByText("How to read this page"));
+    expect(help.open).toBe(true);
+    expect(within(help).getByText("When the capture may mislead")).toBeVisible();
+    expect(within(help).getByText("What the health cards mean")).toBeVisible();
+    expect(within(help).getByText("Suggested next step")).toBeVisible();
+    expect(screen.getByText(/Missing fields are not proof/)).toBeVisible();
+  });
+
   it("DSREG-005 shows the Event Logs surface with channel and severity filters", () => {
     seedReady();
     render(
@@ -419,6 +459,26 @@ describe("DsregcmdWorkspace export boundary", () => {
       "write_text_output_file", { path: "current.txt", contents: expect.any(String) },
     ));
     expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the local source label out of copied and saved summaries", async () => {
+    const source = sourceContext("file");
+    source.displayLabel = "private-owner-123.txt";
+    useDsregcmdStore.getState().setResults("", analysisResult(), source);
+    vi.mocked(save).mockResolvedValueOnce("summary.txt");
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    render(<DsregcmdWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: "Copy summary" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save summary..." }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "write_text_output_file", { path: "summary.txt", contents: expect.any(String) },
+    ));
+    const summary = vi.mocked(writeText).mock.calls[0][0];
+    expect(summary).not.toContain(source.displayLabel);
+    expect(summary).toContain("Source: file");
+    expect(invoke).toHaveBeenCalledWith(
+      "write_text_output_file", { path: "summary.txt", contents: summary },
+    );
   });
 
   it("removes the last capture's export confirmation on replacement", async () => {

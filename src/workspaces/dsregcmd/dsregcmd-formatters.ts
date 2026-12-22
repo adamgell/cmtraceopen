@@ -346,7 +346,19 @@ export function toneForEnterprisePrt(
 export function toneForJoinType(
   joinType: DsregcmdAnalysisResult["derived"]["joinType"],
 ): FactRow["tone"] {
-  return joinType === "NotJoined" ? "bad" : "good";
+  if (joinType === "EntraIdJoined" || joinType === "HybridEntraIdJoined") {
+    return "good";
+  }
+  return joinType === "NotJoined" ? "bad" : "neutral";
+}
+
+export function toneForDeviceAuthStatus(
+  status: string | null,
+): FactRow["tone"] {
+  if (!status) {
+    return "neutral";
+  }
+  return status.toUpperCase() === "SUCCESS" ? "good" : "bad";
 }
 
 export function toneForPrtState(
@@ -361,6 +373,10 @@ export function toneForPrtState(
     return "bad";
   }
 
+  return toneForPrtFreshness(stalePrt);
+}
+
+function toneForPrtFreshness(stalePrt: boolean | null | undefined): "neutral" | "warn" | "good" {
   if (stalePrt === null || stalePrt === undefined) {
     // Freshness is unknown (no Client Time in the capture): do not claim
     // the PRT is healthy.
@@ -730,7 +746,7 @@ export function getFactGroups(
 
 export function getSummaryText(
   result: DsregcmdAnalysisResult,
-  sourceLabel: string,
+  sourceKind: NonNullable<DsregcmdSourceContext["source"]>["kind"] | "unknown",
   displayPhase: DisplayPhaseAssessment,
   displayConfidence: DisplayConfidenceAssessment,
 ): string {
@@ -748,7 +764,7 @@ export function getSummaryText(
   );
 
   return [
-    `Source: ${sourceLabel}`,
+    `Source: ${sourceKind}`,
     `Join type: ${result.derived.joinTypeLabel}`,
     `Current stage: ${displayPhase.label}`,
     `Stage summary: ${displayPhase.summary}`,
@@ -781,23 +797,21 @@ export function buildTimelineItems(
   facts: DsregcmdFacts,
   result: DsregcmdAnalysisResult,
 ) {
+  // Only the previous attempt lacks a parser-derived instant. Preserve its
+  // reported text so browser date normalization cannot manufacture a time.
+  const previous = facts.diagnostics.previousPrtAttempt?.trim();
+  const hasTime = previous && /[ T]\d{1,2}:\d{2}:\d{2}/.test(previous);
   return [
     {
       id: "cert-valid-from",
       label: "Certificate valid from",
-      value:
-        formatLocalDateTime(result.derived.certificateValidFrom) ??
-        result.derived.certificateValidFrom ??
-        facts.deviceDetails.deviceCertificateValidity,
+      value: formatLocalDateTime(result.derived.certificateValidFrom),
       tone: "neutral" as const,
     },
     {
       id: "cert-valid-to",
       label: "Certificate valid to",
-      value:
-        formatLocalDateTime(result.derived.certificateValidTo) ??
-        result.derived.certificateValidTo ??
-        facts.deviceDetails.deviceCertificateValidity,
+      value: formatLocalDateTime(result.derived.certificateValidTo),
       tone: result.derived.certificateExpiringSoon
         ? ("warn" as const)
         : ("neutral" as const),
@@ -805,19 +819,19 @@ export function buildTimelineItems(
     {
       id: "previous-prt",
       label: "Previous PRT attempt",
-      value: formatDateTimeValue(facts.diagnostics.previousPrtAttempt),
+      value: hasTime ? previous : null,
       tone: "neutral" as const,
     },
     {
       id: "prt-update",
       label: "Azure AD PRT update",
-      value: formatDateTimeValue(facts.ssoState.azureAdPrtUpdateTime),
-      tone: result.derived.stalePrt ? ("warn" as const) : ("good" as const),
+      value: formatLocalDateTime(result.derived.prtLastUpdate),
+      tone: toneForPrtFreshness(result.derived.stalePrt),
     },
     {
       id: "client-time",
       label: "Client reference time",
-      value: formatDateTimeValue(facts.diagnostics.clientTime),
+      value: formatLocalDateTime(result.derived.prtReferenceTime),
       tone: "neutral" as const,
     },
   ].filter((item) => item.value);
