@@ -445,7 +445,7 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
     Ok(writer.0.finalize().into())
 }
 
-fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
+fn origin_of(record: &EvtxRecord, input_ordinal: usize) -> TimelineOrigin {
     if record.origin_kind == EvtxOriginKind::Log {
         return TimelineOrigin::Log {
             file: record.source_label.clone(),
@@ -468,7 +468,8 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         }
     };
     TimelineOrigin::Event {
-        stable_id: stable_event_id_with_occurrence(record, occurrence),
+        stable_id: stable_event_id_with_occurrence(record, 0),
+        input_ordinal: Some(input_ordinal),
         source: record.source_label.clone(),
         hidden_windows_case: false,
         machine: machine_of(&record.computer),
@@ -501,14 +502,7 @@ fn parsed_timestamp_epoch(record: &EvtxRecord) -> Option<i64> {
 
 /// Converts one event, or reports why it has no position.
 pub fn from_event(record: &EvtxRecord) -> Result<TimelineItem, Box<UnplacedItem>> {
-    from_event_with_occurrence(record, 0)
-}
-
-fn from_event_with_occurrence(
-    record: &EvtxRecord,
-    occurrence: usize,
-) -> Result<TimelineItem, Box<UnplacedItem>> {
-    from_event_with_origin(record, origin_of(record, occurrence))
+    from_event_with_origin(record, origin_of(record, 0))
 }
 
 fn from_event_with_timestamp(
@@ -962,6 +956,7 @@ impl PendingEvent {
 /// occurrence suffixes are assigned only after all chunks have arrived, preserving the same stable
 /// identities as a one-shot build regardless of chunk boundaries.
 pub(crate) struct TimelineBuilder {
+    input_record_count: usize,
     log_placed: Vec<TimelineItem>,
     log_unplaced: Vec<UnplacedItem>,
     events: Vec<PendingEvent>,
@@ -980,6 +975,7 @@ pub(crate) struct TimelineBuilder {
 impl Default for TimelineBuilder {
     fn default() -> Self {
         Self {
+            input_record_count: 0,
             log_placed: Vec::new(),
             log_unplaced: Vec::new(),
             events: Vec::new(),
@@ -1048,7 +1044,8 @@ impl TimelineBuilder {
     }
 
     pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) {
-        let mut origin = origin_of(record, 0);
+        let mut origin = origin_of(record, self.input_record_count);
+        self.input_record_count += 1;
         if projected && !is_transport_projected(&origin) {
             if let TimelineOrigin::Event {
                 observation_digest,
@@ -1211,6 +1208,7 @@ impl TimelineBuilder {
             MAX_TIMELINE_CORRELATION_ORIGINS,
             &prior_gaps,
         );
+        timeline.input_record_count = self.input_record_count;
         timeline.projection = cmtraceopen_parser::unified_timeline::TimelineProjection {
             compacted_items: self.bounded_projection_item_count,
             projected_messages: self.projected_message_count,
@@ -1286,6 +1284,7 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[E
         .map(|item| item.message.len())
         .sum();
     let mut builder = TimelineBuilder {
+        input_record_count: timeline.input_record_count,
         retained_message_preview_bytes: retained.min(MAX_TIMELINE_MESSAGE_PREVIEW_BYTES),
         bounded_projection_item_count: prior_counts.compacted_items,
         projected_message_count: prior_counts.projected_messages,
@@ -1670,6 +1669,25 @@ mod tests {
         builder.push_event_record(&records[2]);
 
         assert_eq!(builder.finish(), expected);
+    }
+
+    #[test]
+    fn restored_append_counts_trailing_archive_text_but_not_standalone_logs() {
+        let event = record(1_000, "same event", EvtxLevel::Information);
+        let mut text = event.clone();
+        text.origin_kind = EvtxOriginKind::Log;
+        let built = build(&[entry(Some(1_500), "log")], &[event.clone(), text]);
+        let mut restored = serde_json::from_value(serde_json::to_value(built).unwrap()).unwrap();
+        append(&mut restored, &[], &[event]);
+        let ordinals: Vec<_> = restored
+            .items
+            .iter()
+            .filter_map(|row| match &row.origin {
+                TimelineOrigin::Event { input_ordinal, .. } => *input_ordinal,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ordinals, [0, 2]);
     }
 
     #[test]
@@ -2069,7 +2087,15 @@ mod tests {
         for event in [&related, &second, &first] {
             builder.push_event_record(event);
         }
-        assert_eq!(builder.finish(), expected);
+        let mut reversed = expected.clone();
+        for (position, item) in reversed.items.iter_mut().enumerate() {
+            let TimelineOrigin::Event { input_ordinal, .. } = &mut item.origin else {
+                panic!("expected an event");
+            };
+            assert_eq!(*input_ordinal, Some(position));
+            *input_ordinal = Some(2 - position);
+        }
+        assert_eq!(builder.finish(), reversed);
 
         let mut appended = build(&[], std::slice::from_ref(&first));
         append(&mut appended, &[], &[second.clone(), related]);

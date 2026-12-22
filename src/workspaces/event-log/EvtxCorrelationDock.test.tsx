@@ -736,6 +736,75 @@ describe("collapse and close", () => {
   });
 });
 
+describe("archive input slots in the dock", () => {
+  const first = { ...recordFor(9), id: 8, sourceLabel: "same.zip::System.evtx" };
+  const twin = { ...first, id: 3 };
+  const text = { ...first, id: 90, originKind: "log" as const };
+  const other = recordFor(2);
+
+  function archiveItem(marker: number, inputOrdinal: number): TimelineItem {
+    const item = eventItem(9, first.timestampEpoch);
+    if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+    return {
+      ...item,
+      origin: { ...item.origin, source: first.sourceLabel, stableId: rid(marker), inputOrdinal },
+    };
+  }
+
+  function showArchive(targetSlot: number, loaded: EvtxRecord[]) {
+    seedRecords(loaded, first.id);
+    const items = [archiveItem(9, 0), archiveItem(90, targetSlot)];
+    const inputRecords = [first, text, twin, other];
+    const counts = { ...makeData({ items, edges: [] }).counts!, inputRecords };
+    // The window and counts are current, but the prior full model has the copies reversed.
+    const { data, rerender } = renderDock({
+      items,
+      data: { edges: [], counts, builtFor: "session:0", updating: true },
+    });
+    rerender({ data: { ...data, inputRecords: [twin, text, first, other] } });
+  }
+
+  it("uses only matching currentInputs before counts arrive", async () => {
+    seedRecords([twin, text, first], first.id);
+    const items = [archiveItem(9, 0), archiveItem(90, 2)];
+    const { data, rerender, queryWindow } = renderDock({ items, data: { edges: [], counts: null } });
+    rerender({ data: { ...data, currentInputs: { builtFor: "session:0", inputRecords: [twin, text, first] } } });
+    const reason = await screen.findByTestId("correlation-dock-open-reason");
+    expect(reason).toHaveTextContent(openDisabledText("unresolvedInput"));
+    rerender({ data: { ...data, currentInputs: { builtFor: "session:1", inputRecords: [first, text, twin] } } });
+    expect(screen.getByTestId("correlation-dock-open-reason")).toHaveTextContent(openDisabledText("loading"));
+    expect(markerFor(9)).toHaveAccessibleName(/the selected event$/);
+    fireEvent.click(markerFor(90));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(twin.id);
+    expect(markerFor(90)).toHaveAccessibleName(/the selected event$/);
+    expect(queryWindow).toHaveBeenCalledTimes(1);
+  });
+
+  it("selects the numbered copy in the window session and switches to its twin on activation", async () => {
+    showArchive(2, [twin, text, first]);
+    await ready();
+    expect(markerFor(9)).toHaveAccessibleName(/the selected event$/);
+    fireEvent.click(markerFor(90));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(twin.id);
+    expect(markerFor(90)).toHaveAccessibleName(/the selected event$/);
+  });
+
+  it.each([
+    [1, "an archive text row"],
+    [2, "a copy no longer loaded"],
+    [3, "a different event"],
+    [4, "a missing input"],
+  ] as const)("does not substitute the remaining copy for slot %i containing %s", async (slot, _description) => {
+    showArchive(slot, [other, first, text]);
+    await ready();
+    expect(markerFor(9)).toHaveAccessibleName(/the selected event$/);
+    fireEvent.click(markerFor(90));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(first.id);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    expect(markerFor(90)).toHaveAccessibleName(/activating it selects nothing$/);
+  });
+});
+
 describe("a click on a marker (A1 ruling 6)", () => {
   it("selects the record when exactly one loaded record matches, and the dock recenters on it", async () => {
     const { queryWindow } = renderDock();
@@ -889,6 +958,21 @@ describe("a click on the marker of a log entry (F0)", () => {
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
     await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(2));
     expect(queryWindow.mock.calls[1]![1]).toBe(T + 2_000 - 75_000);
+  });
+
+  it("announces the grid selection after an ambiguous archive click at the same instant", async () => {
+    const event = recordFor(3);
+    const copy = archiveRow(4, { id: 899 });
+    seedRecords([event, archiveRow(4), copy], event.id);
+    const { queryWindow } = renderDock({ items: [eventItem(3, event.timestampEpoch), logItem(4)], data: { edges: [] } });
+    await ready();
+    fireEvent.click(logMarker());
+    expect(useEvtxStore.getState().selectedRecordId).toBe(event.id);
+    expect(logMarker()).toHaveAccessibleName(/more than one loaded record matches/);
+    act(() => useEvtxStore.getState().setSelectedRecordId(copy.id));
+    expect(screen.getByTestId("correlation-dock-subtitle")).toHaveTextContent(/around log line 4 ·/i);
+    expect(logMarker()).toHaveAccessibleName(/the selected log line$/);
+    expect(queryWindow).toHaveBeenCalledTimes(1);
   });
 
   it("selects nothing when two identical archive rows match, and says so", async () => {

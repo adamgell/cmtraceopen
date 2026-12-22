@@ -2864,6 +2864,29 @@ mod tests {
     }
 
     #[test]
+    fn event_origins_keep_input_ordinals_across_chunks_and_sorting() {
+        let mut session = EventLogAnalysisSession::new("ordinal-test".into());
+        let mut first = record(42, 300, "same observation");
+        first.source_label = "capture.zip/Application.evtx".into();
+        let mut log = record(71, 200, "archive text");
+        log.origin_kind = EvtxOriginKind::Log;
+        let mut untimed = record(82, 0, "unplaced");
+        untimed.timestamp.clear();
+        untimed.timestamp_epoch = None;
+        session.append(vec![first.clone(), log], vec![]).unwrap();
+        session
+            .append(vec![untimed, first, record(99, 100, "earliest")], vec![])
+            .unwrap();
+        session.finalize().unwrap();
+        let page = serde_json::to_value(session.page(0, 10).unwrap()).unwrap();
+        assert_eq!(page["items"][0]["origin"]["inputOrdinal"], 4);
+        assert_eq!(page["unplacedPreview"][0]["origin"]["inputOrdinal"], 2);
+        let mut copies = [2, 3].map(|i| page["items"][i]["origin"]["inputOrdinal"].as_u64());
+        copies.sort();
+        assert_eq!(copies, [Some(0), Some(3)]);
+    }
+
+    #[test]
     fn timeline_items_are_sorted_by_timestamp_after_finalize() {
         let session = scrambled_session(200);
         let items = all_page_items(&session);

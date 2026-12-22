@@ -135,6 +135,7 @@ export default function EvtxCorrelationDock({
   // The counts object is new on every scan-progress tick; what the model reads of it is not, so the
   // model is rebuilt only when one of those parts is.
   const countsModel = counts?.model;
+  const countsInputs = counts?.inputRecords;
   const countsBuiltFor = counts?.builtFor;
   const countsPartners = counts?.linkPartners;
   const countsGaps = counts?.gaps;
@@ -145,6 +146,7 @@ export default function EvtxCorrelationDock({
   const dockCounts = useMemo<DockCounts | null>(
     () =>
       countsModel === undefined ||
+      countsInputs === undefined ||
       countsBuiltFor === undefined ||
       countsPartners === undefined ||
       countsGaps === undefined ||
@@ -155,6 +157,7 @@ export default function EvtxCorrelationDock({
         ? null
         : {
             model: countsModel,
+            inputRecords: countsInputs,
             builtFor: countsBuiltFor,
             linkPartners: countsPartners,
             gaps: countsGaps,
@@ -163,15 +166,20 @@ export default function EvtxCorrelationDock({
             unplacedListComplete: countsUnplacedComplete,
             updating: countsUpdating,
           },
-    [countsModel, countsBuiltFor, countsPartners, countsGaps, countsScope, countsUnplaced, countsUnplacedComplete, countsUpdating],
+    [countsModel, countsInputs, countsBuiltFor, countsPartners, countsGaps, countsScope, countsUnplaced, countsUnplacedComplete, countsUpdating],
   );
   const window = read !== null && read.centerMs === centerMs && read.halfWidthMs === halfWidthMs
     ? visibleCorrelationWindow(read, status, dockCounts, analysisSessionState(status, stage)) : null;
 
+  const inputRecords = window === null ? undefined
+    : dockCounts?.builtFor === window.sessionKey ? dockCounts.inputRecords
+    : correlation.currentInputs?.builtFor === window.sessionKey ? correlation.currentInputs.inputRecords
+    : undefined;
+
   // Nothing is built while collapsed: no read was made, and the body is not shown.
   const model = useMemo(
-    () => (collapsed ? null : buildDockModel({ record, window, counts: dockCounts, unreadSources })),
-    [collapsed, record, window, dockCounts, unreadSources],
+    () => (collapsed ? null : buildDockModel({ record, window, counts: dockCounts, inputRecords, unreadSources })),
+    [collapsed, record, window, dockCounts, inputRecords, unreadSources],
   );
   const ready = model !== null && model.kind === "ready" ? model : null;
 
@@ -179,6 +187,7 @@ export default function EvtxCorrelationDock({
   useLayoutEffect(() => useEvtxStore.subscribe((state, previous) => {
     if (state.records !== previous.records) setClicks(EMPTY_CLICKS);
   }), []);
+  useLayoutEffect(() => setClicks(EMPTY_CLICKS), [inputRecords, record]);
   const clickResults = clicks.window === window ? clicks.byId : NO_CLICKS;
   const windowItems = useMemo(
     () => (window === null ? new Map() : itemsByOriginId(window.items)),
@@ -189,7 +198,7 @@ export default function EvtxCorrelationDock({
       const item = windowItems.get(marker.id);
       if (item === undefined || ready === null) return;
       if (ready.facts.get(marker.id)?.selectability === "selected") return;
-      const click = resolveMarkerClick(item.origin, useEvtxStore.getState().records);
+      const click = resolveMarkerClick(item.origin, useEvtxStore.getState().records, inputRecords);
       if (click.kind === "select") {
         selectRecordAndShowDetails(click.recordId);
         return;
@@ -199,7 +208,7 @@ export default function EvtxCorrelationDock({
         byId: new Map(previous.window === window ? previous.byId : NO_CLICKS).set(marker.id, click.selectability),
       }));
     },
-    [windowItems, ready, window],
+    [windowItems, ready, window, inputRecords],
   );
   const markerName = useCallback(
     (marker: PlotMarker) =>

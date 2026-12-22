@@ -2,9 +2,8 @@ import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InvalidCommandResponseError } from "../../lib/commands";
 import type { EventLogAnalysisSessionStatus, EventLogAnalysisTimelinePage } from "../../lib/commands";
-import { linkCountsByRecord, recordLinkStatus } from "./evtx-correlation-origin-index";
+import { buildOriginIndex, linkCountsByRecord, recordLinkStatus } from "./evtx-correlation-origin-index";
 import { eventItem, recordFor, rid, T0 } from "./evtx-correlation-test-fixtures";
-import { buildEvidenceIndex } from "./evtx-insights-data";
 import { useEvtxCorrelation } from "./useEvtxCorrelation";
 
 const SESSION_ID = "00000000-0000-4000-8000-0000000008a1";
@@ -56,7 +55,7 @@ async function linkStatuses({ props, records }: ReturnType<typeof session>) {
   const { linkPartners, origins, edges, scan, gaps } = result.current;
   expect(edges.complete).toBe(true);
   expect(scan.state).toBe("complete");
-  const index = linkCountsByRecord(linkPartners, origins, buildEvidenceIndex(records), {
+  const index = linkCountsByRecord(linkPartners, origins, buildOriginIndex(records), {
     records,
     edgeInputComplete: edges.complete,
     scanComplete: scan.state === "complete",
