@@ -141,6 +141,15 @@ describe("toggleColumn", () => {
 });
 
 describe("columnValue", () => {
+  it("keeps absent descriptions and derived links empty on comparison rows", () => {
+    const { timestampEpoch, provider, channel, eventId, level } = record();
+    const row = { timestampEpoch, provider, channel, eventId, level };
+    expect(columnValue(row, "message")).toBe("");
+    expect(columnValue(row, "links")).toBe("");
+    expect(matchesQuickFilter(row, {
+      ...DEFAULT_QUICK_FILTER, query: "0", scope: "visibleColumns",
+    }, ["message", "links"])).toBe(false);
+  });
   it("renders present values", () => {
     const r = record({ task: 13312, processId: 1234, keywords: "0x80" });
     expect(columnValue(r, "eventId")).toBe("326");
