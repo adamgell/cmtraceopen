@@ -34,8 +34,6 @@ import {
 } from "./evtx-group-summaries";
 import { useEvtxLayoutStore } from "./evtx-layout-store";
 import {
-  isNewestOnlyGapReason,
-  newestOnlyGapReason,
   useEvtxStore,
   type ChannelReadRecord,
 } from "./evtx-store";
@@ -801,7 +799,7 @@ describe("a channel the store loaded only up to its bound", () => {
    * The backend answers every channel query with `rows` as one batch, and lists Security. A query
    * takes `readTakesMs`: the clock moves on between the query being sent and its reply.
    */
-  function replyWith(rows: EvtxRecord[], readTakesMs = 0): void {
+  function replyWith(rows: EvtxRecord[], readTakesMs = 0, nativeLimit?: string): void {
     vi.mocked(invoke).mockImplementation(async (command: string, args?: unknown) => {
       if (command === "evtx_enumerate_channels") {
         return [{ name: "Security", eventCount: 0, sourceType: "live", enabledState: "enabled" }];
@@ -819,8 +817,9 @@ describe("a channel the store loaded only up to its bound", () => {
         records: [],
         channels: [{ name: channel, eventCount: rows.length, sourceType: "live" }],
         totalRecords: rows.length,
-        parseErrors: 0,
+        parseErrors: nativeLimit ? 1 : 0,
         errorMessages: [],
+        coverageGaps: nativeLimit ? [{ source: channel, kind: "limitReached", reason: nativeLimit }] : [],
       };
     });
   }
@@ -851,6 +850,18 @@ describe("a channel the store loaded only up to its bound", () => {
   afterEach(() => {
     vi.mocked(invoke).mockReset();
     useEvtxStore.getState().reset();
+  });
+
+  it.each([BOUND - 1, BOUND])("keeps a native loss with identical cap wording unknown at %i rows", async (count) => {
+    replyWith(securityEvents(count), 0, "newest 2000 events shown (the channel may hold more)");
+    liveSecurity(true);
+    await useEvtxStore.getState().refreshLoadedChannels();
+    const state = useEvtxStore.getState();
+    expect(state.records).toHaveLength(count);
+    expect(state.coverageDetails).toHaveLength(count === BOUND ? 2 : 1);
+    render(<EvtxGroupedView records={state.records} nowEpoch={NOW} />);
+    expect(screen.getByText(/^24 h trend: 6 of 24 intervals had events, busiest \d+; 18 intervals not read$/)).toBeInTheDocument();
+    expect(document.querySelector('[data-trend-zero][data-bin="20"]')).toBeNull();
   });
 
   it("treats a channel that came back at the bound as read from its oldest kept event only", async () => {
@@ -1026,6 +1037,7 @@ describe("a channel the store loaded only up to its bound", () => {
       await useEvtxStore.getState().enumerateChannels();
       expect(useEvtxStore.getState().channelReadThrough.get("Security")).toEqual({
         readThrough: expect.any(Number),
+        emptyReadStart: expect.any(Number),
         oldestPlacedMs: null,
         returnedCount: 0,
         serverFiltered: false,
@@ -1106,27 +1118,6 @@ describe("a channel the store loaded only up to its bound", () => {
       await useEvtxStore.getState().parseFiles(["C:/logs/System.evtx"]);
       expect(useEvtxStore.getState().channelReadThrough.size).toBe(0);
     });
-  });
-});
-
-describe("isNewestOnlyGapReason", () => {
-  it.each([1, 2_000, 123_456])("accepts the note the store writes for a bound of %i", (bound) => {
-    expect(isNewestOnlyGapReason(newestOnlyGapReason(bound))).toBe(true);
-  });
-
-  it.each([
-    "3 batches of events were not received",
-    "4 of 2000 events did not reach the view",
-    "stopped after 2000 events, the channel could not be read further (EvtNext)",
-    "newest 2000 events shown",
-    "newest 2000 events shown (the channel may hold more) ",
-    "Newest 2000 events shown (the channel may hold more)",
-    "newest two thousand events shown (the channel may hold more)",
-    "kept the newest 2000 events (the channel may hold more)",
-    `${newestOnlyGapReason(2000)} and 3 more`,
-    "",
-  ])("rejects %j", (reason) => {
-    expect(isNewestOnlyGapReason(reason)).toBe(false);
   });
 });
 
@@ -1254,8 +1245,41 @@ describe("the visible scope the view passes to the trend", () => {
     vi.mocked(invoke).mockReset();
   });
   afterEach(() => {
+    cleanup();
     vi.mocked(invoke).mockReset();
     useEvtxStore.getState().reset();
+  });
+
+  it.each([
+    ["message search", "System", "running", "", "oneString", "allColumns", true],
+    ["all-column search", "System", "", "running", "oneString", "allColumns", true],
+    ["visible message", "System", "", "running", "oneString", "visibleColumns", true],
+    ["no search", "System", "", "", "oneString", "allColumns", false],
+    ["ID only", "System", "", "7036", "eventIds", "allColumns", false],
+    ["provider only", "System", "", "Service Control Manager", "oneString", "visibleColumns", false],
+    ["unaffected channel", "Application", "running", "", "oneString", "allColumns", false],
+  ] as const)("provider gap under %s", (label, selected, filterSearch, query, mode, scope, unknown) => {
+    const rows = (channel: string) => [3, 5, 7].map((hour) => rec({
+      channel, level: "Error", at: DAY_START + hour * HOUR,
+      message: hour === 5 ? "" : "The service entered the running state.",
+    }));
+    const records = [...rows("System"), ...rows("Application")];
+    const names = ["System", "Application"];
+    useEvtxStore.setState({
+      sourceMode: "live", timeWindow: "24h", groupBy: ["level"], records,
+      channels: names.map(live), selectedChannels: new Set([selected]), loadedChannels: new Set(names),
+      channelReadThrough: new Map(names.map((name) => [name, loadReadOf(name, records)])),
+      coverageDetails: [{ source: "System", kind: "provider", reason: "message text unavailable" }],
+      coverageGaps: ["System: message text unavailable"],
+      filterSearch,
+      quickFilter: { ...useEvtxStore.getState().quickFilter, query, mode, scope },
+      columnConfig: { order: [label === "provider only" ? "provider" : "message"], widths: {} },
+    });
+    render(<GroupedFromStore />);
+    const { bars, zeros } = errorRowMarks();
+    expect(bars).toEqual(unknown || selected === "Application" ? [3, 7] : [3, 5, 7]);
+    if (unknown) expect(zeros).not.toContain(5);
+    else expect(zeros).toContain(selected === "Application" ? 5 : 4);
   });
 
   it("live: a second selected loaded channel narrows a group whose events are all in the first", () => {
@@ -1403,6 +1427,7 @@ describe("a selected channel whose load did not finish", () => {
     vi.mocked(invoke).mockReset();
   });
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     vi.mocked(invoke).mockReset();
     useEvtxStore.getState().reset();
@@ -1492,7 +1517,40 @@ describe("a selected channel whose load did not finish", () => {
     expect(errorZeros()).toBe(0);
   });
 
+  it.each(["1h", "24h"] as const)("bounds an empty %s live read by its original window and reply lag", async (window) => {
+    applicationLoaded({ channels: ["Application", "System"], selected: ["Application", "System"] });
+    useEvtxStore.setState({ timeWindow: window });
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+    try {
+      vi.setSystemTime(NOW - HOUR);
+      backend({ System: (args) => {
+        vi.setSystemTime(NOW - HOUR + 10 * 60_000);
+        return ok([])(args);
+      } });
+      await useEvtxStore.getState().queryChannels(["System"]);
+      expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({
+        filter: expect.objectContaining({ time: { kind: "last", milliseconds: window === "1h" ? HOUR : 24 * HOUR } }),
+      }));
+      expect(useEvtxStore.getState().channelReadThrough.get("System")).toMatchObject({
+        returnedCount: 0, serverFiltered: false, readThrough: NOW - HOUR,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    // A saved window is now displayed without a replacement read of System.
+    useEvtxStore.setState({ timeWindow: "24h" });
+    const zeros = errorZeros();
+    const row = document.querySelector('[data-evtx-grouped-row="group"][data-group-value="Error"]')!;
+    const zeroAt = (bin: number) => row.querySelector(`[data-trend-zero][data-bin="${bin}"]`) !== null;
+    expect(zeroAt(5)).toBe(window === "24h");
+    expect(zeroAt(22)).toBe(window === "24h");
+    expect(zeroAt(23)).toBe(false);
+    if (window === "1h") expect(zeros).toBe(0);
+  });
+
   it("the automatic load with an empty Setup: Setup proves its span and blanks no trend", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+    vi.setSystemTime(NOW);
     backend({ Application: ok(applicationRows()), Setup: ok([]) }, ["Application", "Setup"]);
     await useEvtxStore.getState().enumerateChannels();
     useEvtxStore.setState({ groupBy: ["level"] });
@@ -1511,6 +1569,8 @@ describe("a selected channel whose load did not finish", () => {
       selected: ["Application", "TaskScheduler"],
     });
     useEvtxStore.setState({ filterLevels: new Set<EvtxLevel>(["Critical", "Error", "Warning"]) });
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+    vi.setSystemTime(NOW);
     backend({ TaskScheduler: ok([]) });
     await useEvtxStore.getState().queryChannels(["TaskScheduler"]);
     expect(useEvtxStore.getState().loadedChannels.has("TaskScheduler")).toBe(true);

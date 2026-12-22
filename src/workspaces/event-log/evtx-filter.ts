@@ -211,8 +211,8 @@ export function parseEventIdSelectors(raw: string): EvtxEventIdSelectorParseResu
   }
   return { selectors, invalid };
 }
-function eventIdMatchesSelectors(record: EvtxRecord, parsed: EvtxEventIdSelectorParseResult): boolean {
-  if (record.originKind === "log") return false;
+function eventIdMatchesSelectors(record: EvtxFilterRecord, parsed: EvtxEventIdSelectorParseResult): boolean {
+  if (!isEventRecord(record)) return false;
   const { eventId } = record;
   return !parsed.invalid && parsed.selectors.some((selector) =>
     selector.kind === "single"

@@ -24,6 +24,7 @@ import type { ChannelReadRecord } from "./evtx-store";
 import { buildGroupedRows, type EvtxGroupField } from "./evtx-filter";
 import type { EvtxTimeZoneMode } from "./evtx-time";
 import {
+  AUTOMATIC_READ_CAP,
   EVTX_TIME_WINDOW_MS,
   type EventLogSourceCoverage,
   type EvtxChannelInfo,
@@ -97,35 +98,13 @@ export interface ChannelReadInput {
   legacyCoverage: readonly string[];
   /** Structured warnings and losses from the live tail. */
   tailCoverage: readonly EvtxCoverageGap[];
-  /**
-   * True for the reason a load gives when it stopped at its bound and kept the newest events
-   * (`isNewestOnlyGapReason` in `evtx-store.ts`, beside the code that writes it). That note loses
-   * nothing after the oldest kept event, which is where a read starts anyway, so it is not a loss.
-   * Passed in, so this module stays free of the store and the wording lives in one place.
-   */
-  isNewestOnlyReason: (reason: string) => boolean;
+  /** A missing description can hide matches only when a filter searches message text. */
+  providerGapsMatter: boolean;
 }
-
-/**
- * The tail of the reason the parser gives a source-manifest budget gap (kind `limit`) when its
- * byte or record budget runs out: `parse_evtx_manifest` in `src-tauri/src/event_log/parser.rs`.
- * The gap names one file but stands for every later file, which it does not name, so no channel
- * can be charged with it and it is a loss no channel claims. #936 gives these gaps a proper
- * attribution; until then the wording is matched here, in one place.
- */
-export const MANIFEST_BUDGET_OMITTED_REASON = "later records/files were omitted";
-
 /** Watch lifecycle diagnostics do not invalidate the earlier channel read. */
 const COMPLETE_DESPITE_KINDS: ReadonlySet<EvtxCoverageGapKind> = new Set([
-  "provider", "empty", "tailStart", "tailStop", "tailPollingFallback",
+  "empty", "tailStart", "tailStop", "tailPollingFallback",
 ]);
-
-/**
- * Gap strings that do not mean an event was lost: a tail that could not start or fell back to
- * polling, and a provider message shown as raw data. Every other string counts as a loss.
- */
-const NEUTRAL_REASON =
-  /\blive tail unavailable\b|polling fallback is active|raw event data is shown instead|provider database lookup failed/i;
 
 interface SourcedReason extends Pick<EvtxCoverageGap, "remoteMachine" | "unreadChannel"> {
   source: string;
@@ -222,7 +201,7 @@ export function classifyChannelReads(input: ChannelReadInput): ChannelReads {
   // nothing new, and read without its kind it would turn a gap that loses no event into a loss.
   const twins = new Set(structured.map(formatCoverageGap));
   const gaps: SourcedReason[] = [
-    ...structured,
+    ...structured.filter((gap) => gap.kind !== "limitReached" || !gap[AUTOMATIC_READ_CAP]),
     ...input.legacyCoverage
       .filter((text) => !twins.has(text.trim()))
       .map(parseGapString),
@@ -232,11 +211,8 @@ export function classifyChannelReads(input: ChannelReadInput): ChannelReads {
   let unattributedLoss = false;
   for (const gap of gaps) {
     if (gap.remoteMachine !== undefined && gap.remoteMachine !== input.remoteMachine) continue;
-    const loss = gap.kind === null
-      ? !input.isNewestOnlyReason(gap.reason) && !NEUTRAL_REASON.test(gap.reason)
-      : !COMPLETE_DESPITE_KINDS.has(gap.kind) &&
-        !(gap.kind === "limitReached" && input.isNewestOnlyReason(gap.reason));
-    if (!loss) continue;
+    if (gap.kind === "provider" && !input.providerGapsMatter) continue;
+    if (gap.kind !== null && COMPLETE_DESPITE_KINDS.has(gap.kind)) continue;
     if (gap.remoteMachine !== undefined || gap.unreadChannel !== undefined ||
         gap.kind === "tailDelivery" || gap.kind === "tailReceiptMissing" ||
         gap.kind === "tailDiagnosticsCoalesced") {
@@ -248,10 +224,6 @@ export function classifyChannelReads(input: ChannelReadInput): ChannelReads {
       } else {
         incomplete.add(channel);
       }
-      continue;
-    }
-    if (gap.kind === "limit" && gap.reason.endsWith(MANIFEST_BUDGET_OMITTED_REASON)) {
-      unattributedLoss = true;
       continue;
     }
     const owners = ownersOf(gap.source);
@@ -392,8 +364,8 @@ function union(intervals: Iterable<Interval>): Interval[] {
  *   window's start: a log keeps only what its size allows, and a wrapped log answers a whole-window
  *   query with no gap although its older events were overwritten. If none had a placed time, or
  *   the oldest is after the read time (a remote clock running ahead), the read proves nothing.
- * - An empty read proves the whole binned range up to its read time, but only when its query
- *   asked for every event in its time window (`serverFiltered` false) and no gap marks a loss. A
+ * - An empty time-only read proves the interval from the reply minus the requested duration
+ *   through the issue time. Only an all-time query has no lower bound. A
  *   log overwrites its oldest events first, so an event in the window could only have been
  *   overwritten by newer ones, which a time-only query would have returned. With an Event ID or
  *   level filter the newer events need not match, so a filtered empty read proves nothing.
@@ -441,7 +413,10 @@ function channelReadSpans(
     const read = input.loadReads.get(channel);
     if (read === undefined) return null;
     if (read.returnedCount === 0) {
-      return read.serverFiltered ? null : [{ startMs: span.startMs, endMs: read.readThrough }];
+      if (read.serverFiltered || read.emptyReadStart === undefined) return null;
+      const startMs = read.emptyReadStart === "all" ? span.startMs : read.emptyReadStart;
+      if (!Number.isFinite(startMs) || startMs > read.readThrough) return null;
+      return [{ startMs, endMs: read.readThrough }];
     }
     if (read.oldestPlacedMs === null || read.oldestPlacedMs > read.readThrough) return null;
     return [{ startMs: read.oldestPlacedMs, endMs: read.readThrough }];

@@ -5,7 +5,6 @@ import {
   GROUP_RECENT_ITEMS,
   GROUP_TREND_BINS,
   groupedViewField,
-  MANIFEST_BUDGET_OMITTED_REASON,
   trendWindowLabel,
   type ChannelReadKind,
   type ChannelReads,
@@ -67,6 +66,7 @@ function loadRead(
     readThrough,
     oldestPlacedMs: placed.length > 0 ? Math.min(...placed) : null,
     returnedCount: own.length,
+    ...(own.length === 0 && !serverFiltered ? { emptyReadStart: readThrough - 24 * HOUR } : {}),
     serverFiltered,
   };
 }
@@ -514,7 +514,10 @@ describe("buildGroupSummaries: every channel in the visible scope must be read",
     });
 
     it("with no window it proves the whole binned range", () => {
-      const trend = applicationTrend({ readThrough: bothRead, timeWindow: "all" });
+      const trend = applicationTrend({ timeWindow: "all", loadReads: new Map<string, ChannelReadRecord>([
+        ["Application", loadRead("Application", records)],
+        ["Setup", { ...loadRead("Setup", []), emptyReadStart: "all" }],
+      ]) });
       expect(trend.filter((bin) => bin === null)).toHaveLength(0);
     });
 
@@ -577,7 +580,8 @@ describe("buildGroupSummaries: every channel in the visible scope must be read",
       const filtered = { readThrough: NOW, oldestPlacedMs: null, returnedCount: 0, serverFiltered: true };
       expect(unknownButCounts(trendWith(filtered))).toBe(true);
       // The same empty read with time as the only criterion proves its span.
-      expect(trendWith({ ...filtered, serverFiltered: false })[5]).toBe(0);
+      expect(unknownButCounts(trendWith({ ...filtered, serverFiltered: false }))).toBe(true);
+      expect(trendWith({ ...filtered, serverFiltered: false, emptyReadStart: DAY_START })[5]).toBe(0);
     });
 
     it("a load whose records all have unreadable times proves nothing", () => {
@@ -827,10 +831,6 @@ describe("buildGroupSummaries: a file set is read file by file", () => {
 });
 
 describe("classifyChannelReads", () => {
-  /**
-   * A stand-in for the store's `isNewestOnlyGapReason`: this module takes the predicate as input,
-   * so the store's wording is not repeated here. The store path is tested in EvtxGroupedView.test.
-   */
   const CAP = "kept the newest events only";
   const live = (name: string) => ({ name, eventCount: 1, sourceType: "live" as const });
   const base = {
@@ -840,7 +840,7 @@ describe("classifyChannelReads", () => {
     manifestCoverage: [],
     legacyCoverage: [],
     tailCoverage: [],
-    isNewestOnlyReason: (reason: string) => reason === CAP,
+    providerGapsMatter: false,
   };
 
   it("calls a channel with no gap complete", () => {
@@ -849,9 +849,9 @@ describe("classifyChannelReads", () => {
     expect(read.unattributedLoss).toBe(false);
   });
 
-  it("does not count the bound's note as a loss: a read starts at the oldest kept event anyway", () => {
+  it("does not infer a complete read from an unmatched cap-shaped message", () => {
     const read = classifyChannelReads({ ...base, legacyCoverage: [`Security: ${CAP}`] });
-    expect(read.kind("Security")).toBe("complete");
+    expect(read.kind("Security")).toBe("incomplete");
     expect(read.unattributedLoss).toBe(false);
   });
 
@@ -941,9 +941,9 @@ describe("classifyChannelReads", () => {
     ["a subscription that fell back to polling", "System: EvtSubscribe unavailable; polling fallback is active (5)"],
     ["a message shown as raw data", "System: provider message unavailable; raw event data is shown instead"],
     ["a provider lookup that failed", "System: provider database lookup failed (Microsoft-Windows-X)"],
-  ])("does not count %s as a loss", (_what, gap) => {
+  ])("keeps %s unknown without typed evidence", (_what, gap) => {
     const read = classifyChannelReads({ ...base, legacyCoverage: [gap] });
-    expect(read.kind("System")).toBe("complete");
+    expect(read.kind("System")).toBe("incomplete");
   });
 
   it("uses typed tail evidence even when the reason resembles a harmless warning", () => {
@@ -989,15 +989,19 @@ describe("classifyChannelReads", () => {
     expect(read.unattributedLoss).toBe(true);
   });
 
-  it("distinguishes a structured newest-only bound from a missing batch", () => {
-    const bound = { source: "Security", kind: "limitReached" as const, reason: CAP };
+  it("does not exempt an unrelated structured limit with cap wording", () => {
+    const gap = { source: "Security", kind: "limitReached" as const, reason: CAP };
+    const read = classifyChannelReads({ ...base, coverageDetails: [gap], legacyCoverage: [formatCoverageGap(gap)] });
+    expect(read.kind("Security")).toBe("incomplete");
+  });
+
+  it("keeps a missing batch incomplete independently of the automatic cap", () => {
     const read = classifyChannelReads({
       ...base,
-      coverageDetails: [bound, { source: "System", kind: "limitReached", reason: "missing batch" }],
-      legacyCoverage: [formatCoverageGap(bound)],
+      coverageDetails: [{ source: "System", kind: "limitReached", reason: "3 batches of events were not received" }],
     });
-    expect(read.kind("Security")).toBe("complete");
     expect(read.kind("System")).toBe("incomplete");
+    expect(read.kind("Security")).toBe("complete");
   });
 
   it("calls a manifest gap on the channel's file incomplete", () => {
@@ -1046,48 +1050,18 @@ describe("classifyChannelReads", () => {
       expect(read.kind("Microsoft-Windows-AAD/Operational")).toBe("incomplete");
     });
 
-    it("a manifest budget gap stands for later files it does not name", () => {
-      // The reviewer's path order: the first two files fit the 512 MiB budget, the TaskScheduler
-      // file would not, so it takes the gap and PC02's System.evtx is never parsed or named.
-      const byteBudget = "source manifest byte budget of 536870912 bytes was exhausted";
-      const file = (name: string, path: string) => ({
-        name,
-        eventCount: 1,
-        sourceType: { file: { path } },
-      });
+    it("attributes aggregate exhaustion to the named skipped files without invalidating other channels", () => {
+      const reason = "source manifest aggregate byte budget of 536870912 bytes was exhausted; later records/files were omitted";
       const read = classifyChannelReads({
         ...base,
-        channels: [
-          file("Security", "/cases/PC01/Security.evtx"),
-          file("System", "/cases/PC01/System.evtx"),
-        ],
         coverageDetails: [
-          {
-            source: "/cases/PC02/Microsoft-Windows-TaskScheduler%4Operational.evtx",
-            kind: "limit",
-            reason: `${byteBudget}; ${MANIFEST_BUDGET_OMITTED_REASON}`,
-          },
-        ],
-        legacyCoverage: [
-          `/cases/PC02/Microsoft-Windows-TaskScheduler%4Operational.evtx: ${byteBudget}; later files were not parsed`,
+          { source: "/cases/PC02/Microsoft-Windows-TaskScheduler%4Operational.evtx", kind: "limit", reason },
+          { source: "/cases/PC02/System.evtx", kind: "limit", reason },
         ],
       });
-      expect(read.unattributedLoss).toBe(true);
-    });
-
-    it("so does a record budget gap on the last file that was parsed", () => {
-      const read = classifyChannelReads({
-        ...base,
-        channels: [{ name: "System", eventCount: 1, sourceType: { file: { path: "/cases/PC01/System.evtx" } } }],
-        coverageDetails: [
-          {
-            source: "/cases/PC01/System.evtx",
-            kind: "limit",
-            reason: `source manifest record budget of 1000000 records was exhausted; ${MANIFEST_BUDGET_OMITTED_REASON}`,
-          },
-        ],
-      });
-      expect(read.unattributedLoss).toBe(true);
+      expect(read.unattributedLoss).toBe(false);
+      expect(read.kind("System")).toBe("incomplete");
+      expect(read.kind("Security")).toBe("complete");
     });
 
     it("treats a failed file whose name is no channel (export1.evtx) as outside the scope", () => {
@@ -1103,7 +1077,6 @@ describe("classifyChannelReads", () => {
 });
 
 describe("buildGroupSummaries: a file set where one file failed to open", () => {
-  const isNewestOnlyReason = () => false;
   const opened = (name: string, path: string) => ({
     name,
     eventCount: 2,
@@ -1123,7 +1096,7 @@ describe("buildGroupSummaries: a file set where one file failed to open", () => 
       manifestCoverage: [],
       legacyCoverage: [`${failedPath}: access is denied`],
       tailCoverage: [],
-      isNewestOnlyReason,
+      providerGapsMatter: false,
     });
     return buildGroupSummaries(
       input({

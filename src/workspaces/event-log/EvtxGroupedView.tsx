@@ -39,6 +39,7 @@ import { contrastRatio, readableOn } from "../../lib/color-contrast";
 import { getThemeById } from "../../lib/themes";
 import type { CMTraceTheme } from "../../lib/themes/types";
 import { useUiStore } from "../../stores/ui-store";
+import { messageTextCriterionActive } from "./evtx-comparison";
 import { EVTX_GROUP_LABELS, type EvtxGroupField } from "./evtx-filter";
 import {
   buildGroupSummaries,
@@ -52,7 +53,7 @@ import {
   type TrendBin,
 } from "./evtx-group-summaries";
 import { useEvtxLayoutStore } from "./evtx-layout-store";
-import { isNewestOnlyGapReason, useEvtxStore } from "./evtx-store";
+import { groupedLoadReads, useEvtxStore } from "./evtx-store";
 import { formatEventTime, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import type { EvtxRecord } from "./types";
@@ -969,7 +970,22 @@ export function EvtxGroupedView({ records, nowEpoch }: EvtxGroupedViewProps) {
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const selectedChannels = useEvtxStore((s) => s.selectedChannels);
-  const channelReadThrough = useEvtxStore((s) => s.channelReadThrough);
+  const providerGapsMatter = useEvtxStore((s) => messageTextCriterionActive({
+    selectedChannels: s.selectedChannels,
+    filterLevels: s.filterLevels,
+    filterEventIds: s.filterEventIds,
+    filterSearch: s.filterSearch,
+    quickFilter: s.quickFilter,
+    visibleColumns: s.columnConfig.order,
+    timeZoneMode: s.timeZoneMode,
+  }));
+  const stamps = useEvtxStore((s) => s.channelReadThrough);
+  const filterEventIds = useEvtxStore((s) => s.filterEventIds);
+  const filterLevels = useEvtxStore((s) => s.filterLevels);
+  const channelReadThrough = useMemo(
+    () => groupedLoadReads(stamps, filterEventIds, filterLevels),
+    [stamps, filterEventIds, filterLevels],
+  );
   const setFilterEventIds = useEvtxStore((s) => s.setFilterEventIds);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
   const setSelectedRecordId = useEvtxStore((s) => s.setSelectedRecordId);
@@ -989,9 +1005,9 @@ export function EvtxGroupedView({ records, nowEpoch }: EvtxGroupedViewProps) {
         manifestCoverage: sourceManifest?.coverage ?? [],
         legacyCoverage: coverageGaps,
         tailCoverage: tailCoverageGaps,
-        isNewestOnlyReason: isNewestOnlyGapReason,
+        providerGapsMatter,
       }),
-    [remoteMachine, channels, coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps],
+    [remoteMachine, channels, coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps, providerGapsMatter],
   );
   // The channels the visible records can come from: every selected channel, loaded or not. A
   // cancelled or failed load leaves a selected channel's records on screen without loading it.
