@@ -1,6 +1,6 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useMemo, useRef, useCallback } from "react";
-import { tokens } from "@fluentui/react-components";
+import { Button, tokens } from "@fluentui/react-components";
 import { LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
 import { useDsregcmdStore } from "./dsregcmd-store";
 import type { EventLogAnalysis, EventLogEntry, EventLogChannel, EventLogSeverity } from "../../types/event-log";
@@ -53,10 +53,13 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
   const setFilterSeverity = useDsregcmdStore((s) => s.setEventLogFilterSeverity);
   const selectEntry = useDsregcmdStore((s) => s.selectEventLogEntry);
 
+  const linkedIds = useDsregcmdStore((s) => s.linkedEventIds);
+  const openFindingEvents = useDsregcmdStore((s) => s.openFindingEvents);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const filteredEntries = useMemo(() => {
     return eventLogAnalysis.entries.filter((entry) => {
+      if (linkedIds && !linkedIds.has(entry.id)) return false;
       if (filterChannel !== "All") {
         const entryKey = channelKey(entry.channel);
         const filterKey = typeof filterChannel === "string" ? filterChannel : channelKey(filterChannel);
@@ -65,7 +68,7 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
       if (filterSeverity !== "All" && entry.severity !== filterSeverity) return false;
       return true;
     });
-  }, [eventLogAnalysis.entries, filterChannel, filterSeverity]);
+  }, [eventLogAnalysis.entries, filterChannel, filterSeverity, linkedIds]);
 
   const virtualizer = useVirtualizer({
     count: filteredEntries.length,
@@ -123,6 +126,9 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
           flexShrink: 0,
         }}
       >
+        {linkedIds && (
+          <Button size="small" onClick={() => openFindingEvents()}>Show all events</Button>
+        )}
         <label style={{ fontSize: 12, color: tokens.colorNeutralForeground3 }}>Channel:</label>
         <select
           value={typeof filterChannel === "string" ? filterChannel : channelKey(filterChannel)}
@@ -281,16 +287,23 @@ function EventLogRow({ entry, isExpanded, onClick }: EventLogRowProps) {
 
   return (
     <div
-      onClick={() => onClick(entry.id)}
       style={{
         borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
-        cursor: "pointer",
         background: isExpanded ? tokens.colorNeutralBackground2 : "transparent",
       }}
     >
-      {/* Collapsed row */}
-      <div
+      <button
+        type="button"
+        aria-expanded={isExpanded}
+        onClick={() => onClick(entry.id)}
         style={{
+          width: "100%",
+          textAlign: "left",
+          fontFamily: "inherit",
+          color: "inherit",
+          border: 0,
+          background: "transparent",
+          cursor: "pointer",
           display: "flex",
           alignItems: "center",
           gap: 8,
@@ -336,7 +349,7 @@ function EventLogRow({ entry, isExpanded, onClick }: EventLogRowProps) {
         >
           {entry.message}
         </span>
-      </div>
+      </button>
 
       {/* Expanded details */}
       {isExpanded && (

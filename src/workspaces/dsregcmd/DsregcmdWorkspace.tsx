@@ -78,6 +78,29 @@ export function DsregcmdWorkspace() {
     factGroups,
   } = useDsregcmdDerived();
 
+  const openFindingEvents = useDsregcmdStore((s) => s.openFindingEvents);
+  const logs = result?.eventLogAnalysis;
+  const eventIdsByFinding = useMemo(() => {
+    const byFinding = new Map<string, Set<number>>();
+    if (!logs?.correlationLinks.length) return byFinding;
+    const byEntry = new Map<number, string[]>();
+    for (const { correlationKind, linkedDiagnosticId, eventLogEntryId } of logs.correlationLinks) {
+      if (correlationKind !== "ErrorCodeMatch" || !linkedDiagnosticId) continue;
+      const findings = byEntry.get(eventLogEntryId) ?? [];
+      findings.push(linkedDiagnosticId);
+      byEntry.set(eventLogEntryId, findings);
+    }
+    // Keep only displayed entries, in table order, regardless of link order.
+    for (const entry of logs.entries) {
+      for (const finding of byEntry.get(entry.id) ?? []) {
+        const ids = byFinding.get(finding) ?? new Set<number>();
+        ids.add(entry.id);
+        byFinding.set(finding, ids);
+      }
+    }
+    return byFinding;
+  }, [logs]);
+
   const summaryText = useMemo(
     () =>
       result && displayPhase && displayConfidence
@@ -384,6 +407,7 @@ export function DsregcmdWorkspace() {
             <Button
               appearance="subtle"
               size="small"
+              autoFocus
               icon={<ArrowLeft16Regular />}
               onClick={() => setActiveTab("analysis")}
             >
@@ -617,7 +641,12 @@ export function DsregcmdWorkspace() {
               }}
             >
               {diagnostics.map((issue) => (
-                <IssueCard key={issue.id} issue={issue} />
+                <IssueCard
+                  key={issue.id}
+                  issue={issue}
+                  linkedIds={eventIdsByFinding.get(issue.id)}
+                  onOpenEvents={logs ? openFindingEvents : undefined}
+                />
               ))}
             </div>
           )}

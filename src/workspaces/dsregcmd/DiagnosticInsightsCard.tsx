@@ -1,8 +1,16 @@
-import { Badge, tokens } from "@fluentui/react-components";
+import { Badge, Button, tokens } from "@fluentui/react-components";
 import type { DsregcmdDiagnosticInsight } from "./types";
 import { getSeverityColor } from "./dsregcmd-formatters";
 
-export function IssueCard({ issue }: { issue: DsregcmdDiagnosticInsight }) {
+export function IssueCard({
+  issue,
+  linkedIds,
+  onOpenEvents,
+}: {
+  issue: DsregcmdDiagnosticInsight;
+  linkedIds?: ReadonlySet<number>;
+  onOpenEvents?: (ids?: ReadonlySet<number>) => void;
+}) {
   const colors = getSeverityColor(issue.severity);
 
   return (
@@ -125,6 +133,13 @@ export function IssueCard({ issue }: { issue: DsregcmdDiagnosticInsight }) {
             ))}
           </ul>
         </div>
+      )}
+      {onOpenEvents && (
+        <Button appearance="subtle" size="small" onClick={() => onOpenEvents(linkedIds)}>
+          {linkedIds?.size
+            ? `View ${linkedIds.size} linked event${linkedIds.size === 1 ? "" : "s"}`
+            : "Open event logs"}
+        </Button>
       )}
     </article>
   );

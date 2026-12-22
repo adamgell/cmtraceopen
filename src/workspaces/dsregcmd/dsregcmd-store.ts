@@ -63,6 +63,8 @@ interface DsregcmdState {
   showNotReported: boolean;
   eventLogFilterChannel: EventLogChannel | "All";
   eventLogFilterSeverity: EventLogSeverity | "All";
+  linkedEventIds: ReadonlySet<number> | null;
+  openFindingEvents: (ids?: ReadonlySet<number>) => void;
   selectedEventLogEntryId: number | null;
 
   beginAnalysis: (source: DsregcmdSourceDescriptor, detail?: string | null) => void;
@@ -99,6 +101,16 @@ export const useDsregcmdStore = create<DsregcmdState>((set) => ({
   eventLogFilterChannel: "All" as EventLogChannel | "All",
   eventLogFilterSeverity: "All" as EventLogSeverity | "All",
   selectedEventLogEntryId: null,
+  linkedEventIds: null,
+
+  openFindingEvents: (ids) =>
+    set({
+      activeTab: "event-logs",
+      eventLogFilterChannel: "All",
+      eventLogFilterSeverity: "All",
+      linkedEventIds: ids?.size ? ids : null,
+      selectedEventLogEntryId: ids?.values().next().value ?? null,
+    }),
 
   beginAnalysis: (source, detail = null) =>
     set({
@@ -149,6 +161,8 @@ export const useDsregcmdStore = create<DsregcmdState>((set) => ({
         lastError: null,
       },
       isAnalyzing: false,
+      linkedEventIds: null,
+      selectedEventLogEntryId: null,
       resultRevision: state.resultRevision + 1,
     })),
 
@@ -187,16 +201,23 @@ export const useDsregcmdStore = create<DsregcmdState>((set) => ({
       activeSection: "overview",
       pendingScrollSection: null,
       showNotReported: false,
+      linkedEventIds: null,
       selectedEventLogEntryId: null,
     }),
 
-  setActiveTab: (tab) => set({ activeTab: tab }),
+  setActiveTab: (tab) => set((state) => ({
+    activeTab: tab,
+    linkedEventIds: null,
+    selectedEventLogEntryId: state.linkedEventIds ? null : state.selectedEventLogEntryId,
+  })),
 
   setActiveSection: (section) => set({ activeSection: section }),
 
   navigateToSection: (section) =>
     set({
       activeTab: "analysis",
+      linkedEventIds: null,
+      selectedEventLogEntryId: null,
       activeSection: section,
       pendingScrollSection: section,
     }),
