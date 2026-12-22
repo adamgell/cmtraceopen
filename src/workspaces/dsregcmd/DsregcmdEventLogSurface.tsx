@@ -1,5 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useMemo, useRef, useCallback } from "react";
+import { useId, useMemo, useRef, useCallback } from "react";
 import { Button, tokens } from "@fluentui/react-components";
 import { LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
 import { useDsregcmdStore } from "./dsregcmd-store";
@@ -56,6 +56,9 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
   const linkedIds = useDsregcmdStore((s) => s.linkedEventIds);
   const openFindingEvents = useDsregcmdStore((s) => s.openFindingEvents);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const channelRef = useRef<HTMLSelectElement>(null);
+  const channelId = useId();
+  const severityId = useId();
 
   const filteredEntries = useMemo(() => {
     return eventLogAnalysis.entries.filter((entry) => {
@@ -127,10 +130,20 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
         }}
       >
         {linkedIds && (
-          <Button size="small" onClick={() => openFindingEvents()}>Show all events</Button>
+          <Button
+            size="small"
+            onClick={() => {
+              openFindingEvents();
+              channelRef.current?.focus();
+            }}
+          >
+            Show all events
+          </Button>
         )}
-        <label style={{ fontSize: 12, color: tokens.colorNeutralForeground3 }}>Channel:</label>
+        <label htmlFor={channelId} style={{ fontSize: 12, color: tokens.colorNeutralForeground3 }}>Channel:</label>
         <select
+          ref={channelRef}
+          id={channelId}
           value={typeof filterChannel === "string" ? filterChannel : channelKey(filterChannel)}
           onChange={(e) => {
             const val = e.target.value;
@@ -150,8 +163,9 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
           ))}
         </select>
 
-        <label style={{ fontSize: 12, color: tokens.colorNeutralForeground3, marginLeft: 8 }}>Severity:</label>
+        <label htmlFor={severityId} style={{ fontSize: 12, color: tokens.colorNeutralForeground3, marginLeft: 8 }}>Severity:</label>
         <select
+          id={severityId}
           value={filterSeverity}
           onChange={(e) =>
             setFilterSeverity(e.target.value as EventLogSeverity | "All")

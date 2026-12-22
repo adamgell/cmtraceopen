@@ -99,9 +99,58 @@ it("shows just the linked rows in analysis order until Show all events", () => {
   fireEvent.click(second);
   expect(second).toHaveAttribute("aria-expanded", "true");
   expect(useDsregcmdStore.getState().selectedEventLogEntryId).toBe(8);
-  fireEvent.click(screen.getByRole("button", { name: "Show all events" }));
+  const showAll = screen.getByRole("button", { name: "Show all events" });
+  showAll.focus();
+  fireEvent.click(showAll);
+  expect(screen.getByRole("combobox", { name: /^Channel:?$/i })).toHaveFocus();
+  expect(screen.getByRole("combobox", { name: /^Severity:?$/i })).toBeInTheDocument();
   expect(screen.getByText("3 of 3 entries")).toBeInTheDocument();
   expect(screen.getByText("7007")).toBeInTheDocument();
+});
+
+it("returns focus to the originating finding after Back", () => {
+  const action = renderFinding("multiple").getByRole("button", { name: "View 2 linked events" });
+  action.focus();
+  fireEvent.click(action);
+  const back = screen.getByRole("button", { name: "Back to analysis" });
+  expect(back).toHaveFocus();
+  const focus = vi.spyOn(HTMLElement.prototype, "focus");
+  try {
+    fireEvent.click(back);
+    const trigger = screen.getByRole("button", { name: "View 2 linked events" });
+    expect(trigger).toHaveFocus();
+    // Resizing while the log is open can move this card outside the old viewport.
+    const index = focus.mock.contexts.lastIndexOf(trigger);
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(focus.mock.calls[index][0]?.preventScroll).not.toBe(true);
+  } finally {
+    focus.mockRestore();
+  }
+});
+
+it.each([true, false])("clears stale channel and severity on a new capture (clear first %s)", (clear) => {
+  const store = useDsregcmdStore.getState();
+  store.setResults("AzureAdJoined : YES", analysisResult(), sourceContext());
+  store.setEventLogFilterChannel("SystemLog");
+  store.setEventLogFilterSeverity("Warning");
+  if (clear) store.clear();
+  store.setResults("AzureAdJoined : YES", analysisResult(), sourceContext());
+  expect(useDsregcmdStore.getState()).toMatchObject({
+    eventLogFilterChannel: "All",
+    eventLogFilterSeverity: "All",
+  });
+});
+
+it("does not pull focus back to a finding after explicit section navigation", () => {
+  render(<button onClick={() => useDsregcmdStore.getState().navigateToSection("overview")}>Go to overview</button>);
+  const action = renderFinding("multiple").getByRole("button", { name: "View 2 linked events" });
+  fireEvent.click(action);
+  const overview = screen.getByRole("button", { name: "Go to overview" });
+  overview.focus();
+  fireEvent.click(overview);
+  expect(screen.getByRole("button", { name: "View 2 linked events" })).not.toHaveFocus();
+  expect(useDsregcmdStore.getState().activeSection).toBe("overview");
+  expect(useDsregcmdStore.getState().linkedEventIds).toBeNull();
 });
 
 it("offers no event action without an event analysis", () => {

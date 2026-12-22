@@ -9,7 +9,7 @@ export function IssueCard({
 }: {
   issue: DsregcmdDiagnosticInsight;
   linkedIds?: ReadonlySet<number>;
-  onOpenEvents?: (ids?: ReadonlySet<number>) => void;
+  onOpenEvents?: (buttonId: string, ids?: ReadonlySet<number>) => void;
 }) {
   const colors = getSeverityColor(issue.severity);
 
@@ -135,7 +135,12 @@ export function IssueCard({
         </div>
       )}
       {onOpenEvents && (
-        <Button appearance="subtle" size="small" onClick={() => onOpenEvents(linkedIds)}>
+        <Button
+          id={`dsregcmd-finding-events-${issue.id}`}
+          appearance="subtle"
+          size="small"
+          onClick={(event) => onOpenEvents(event.currentTarget.id, linkedIds)}
+        >
           {linkedIds?.size
             ? `View ${linkedIds.size} linked event${linkedIds.size === 1 ? "" : "s"}`
             : "Open event logs"}

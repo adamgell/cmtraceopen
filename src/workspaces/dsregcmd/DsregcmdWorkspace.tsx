@@ -70,6 +70,7 @@ export function DsregcmdWorkspace() {
   // Where the analysis view was scrolled, kept across the unmount that happens
   // while the event-log view shows so "Back to analysis" can return there.
   const analysisScrollTopRef = useRef(0);
+  const findingTrigger = useRef<string | null>(null);
 
   const diagnostics = result?.diagnostics ?? [];
   const {
@@ -79,6 +80,10 @@ export function DsregcmdWorkspace() {
   } = useDsregcmdDerived();
 
   const openFindingEvents = useDsregcmdStore((s) => s.openFindingEvents);
+  const showFindingEvents = (buttonId: string, ids?: ReadonlySet<number>) => {
+    findingTrigger.current = buttonId;
+    openFindingEvents(ids);
+  };
   const logs = result?.eventLogAnalysis;
   const eventIdsByFinding = useMemo(() => {
     const byFinding = new Map<string, Set<number>>();
@@ -202,8 +207,9 @@ export function DsregcmdWorkspace() {
     };
   }, [hasResult, setActiveSection, showEventLogs]);
 
-  // A new result starts at the top.
-  useEffect(() => {
+  // Navigation from the previous capture must not target a new finding.
+  useLayoutEffect(() => {
+    findingTrigger.current = null;
     analysisScrollTopRef.current = 0;
   }, [result]);
 
@@ -218,6 +224,15 @@ export function DsregcmdWorkspace() {
       container.scrollTop = analysisScrollTopRef.current;
     }
   }, [hasResult, showEventLogs]);
+
+  useLayoutEffect(() => {
+    if (showEventLogs || !findingTrigger.current) return;
+    if (!pendingScrollSection) {
+      // The grid can reflow while it is unmounted. Let focus reveal the card.
+      document.getElementById(findingTrigger.current)?.focus();
+    }
+    findingTrigger.current = null;
+  }, [pendingScrollSection, showEventLogs]);
 
   // A nav click may arrive while the event-log view is showing, when the target
   // section is not mounted yet; scroll once the analysis view has rendered.
@@ -645,7 +660,7 @@ export function DsregcmdWorkspace() {
                   key={issue.id}
                   issue={issue}
                   linkedIds={eventIdsByFinding.get(issue.id)}
-                  onOpenEvents={logs ? openFindingEvents : undefined}
+                  onOpenEvents={logs ? showFindingEvents : undefined}
                 />
               ))}
             </div>
