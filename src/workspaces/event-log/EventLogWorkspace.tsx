@@ -482,6 +482,7 @@ export function EventLogWorkspace() {
   // What the published session was built from, set in the same batch as its status and page so
   // the correlation hook stores it with the models it builds from them.
   const [analysisScope, setAnalysisScope] = useState<ScopeDisclosureInput | null>(null);
+  const [sessionRecords, setSessionRecords] = useState<readonly EvtxRecord[]>([]);
   const [timelinePending, setTimelinePending] = useState(false);
   const [timelineError, setTimelineError] = useState<string | null>(null);
   const analysisPumpRef = useRef<EventLogAnalysisPump>({
@@ -582,6 +583,7 @@ export function EventLogWorkspace() {
     setAnalysisStatus(null);
     setInitialTimelinePage(null);
     setAnalysisScope(null);
+    setSessionRecords([]);
     setTimelineError(null);
     // Chain counts come from the analysis session just discarded. Phase 10 publishes the next
     // ones through evtx-status-summary once it has built the chain model; until the new session
@@ -654,6 +656,7 @@ export function EventLogWorkspace() {
           });
           setAnalysisStatus(result.status);
           setInitialTimelinePage(result.initialPage);
+          setSessionRecords(snapshot.records);
           // The one scope of this session, for the Correlation view and the Insights rail alike.
           // visible and the text logs are what the session was BUILT from (the snapshot); loaded is
           // what the store holds NOW, at the publish, in the same batch as the status and the page:
@@ -729,6 +732,7 @@ export function EventLogWorkspace() {
     initialPage: initialTimelinePage,
     pending: timelinePending,
     scope: analysisScope,
+    inputRecords: sessionRecords,
     needItems: activeView === "correlation",
   });
 
