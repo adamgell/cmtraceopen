@@ -1042,6 +1042,7 @@ export interface LiveComparisonSession {
 
 interface ChannelStream {
   received: number;
+  foreignRows: number;
   sequences: Set<number>;
   terminal?: { sequenceCount: number; totalRecords: number };
   reply?: { expected: number | null; gaps: string[]; replyRecords: number };
@@ -1097,13 +1098,19 @@ function expectedEvents(stream: ChannelStream): number | null {
 }
 
 function describeChannel(channel: string, stream: ChannelStream): void {
+  const gaps: string[] = [];
+  if (stream.foreignRows > 0) {
+    const n = stream.foreignRows;
+    gaps.push(`${channel}: ${n} ${plural(n, "event", "events")} belonged to a different channel and ${plural(n, "was", "were")} not counted`);
+  }
+  const anyUsable = stream.received > stream.foreignRows;
   if (stream.failure !== undefined) {
-    stream.gaps = [`${channel}: ${stream.failure}`];
-    stream.unread = stream.received === 0;
+    stream.gaps = [`${channel}: ${stream.failure}`, ...gaps];
+    stream.unread = !anyUsable;
     return;
   }
   const reply = stream.reply;
-  const gaps = reply ? [...reply.gaps] : [];
+  if (reply) gaps.push(...reply.gaps);
   if (reply && reply.replyRecords > 0) {
     const n = reply.replyRecords;
     gaps.push(
@@ -1146,7 +1153,7 @@ function describeChannel(channel: string, stream: ChannelStream): void {
   }
   stream.gaps = gaps;
   // A channel that delivered nothing and has something to report is not a channel with no events.
-  stream.unread = stream.received === 0 && gaps.length > 0;
+  stream.unread = !anyUsable && gaps.length > 0;
 }
 
 function finishIfSettled(session: ActiveSession): void {
@@ -1310,6 +1317,7 @@ export function beginLiveComparison(input: LiveComparisonInput): LiveComparisonS
         channel,
         {
           received: 0,
+          foreignRows: 0,
           fetched: 0,
           sequences: new Set<number>(),
           settled: false,
@@ -1378,7 +1386,11 @@ export function observeComparisonBatch(batch: ComparisonBatch): void {
   stream.sequences.add(batch.sequence);
   if (Array.isArray(batch.records) && batch.records.length > 0) {
     stream.received += batch.records.length;
-    session.aggregator.add(batch.records);
+    // Reconcile delivery against the full batch, but only credit this channel's rows.
+    const matches = (row: EvtxFilterRecord) => row.channel === batch.channel;
+    const records = batch.records.every(matches) ? batch.records : batch.records.filter(matches);
+    stream.foreignRows += batch.records.length - records.length;
+    session.aggregator.add(records);
   }
   trySettleChannel(session, batch.channel, stream);
 }

@@ -2253,6 +2253,37 @@ describe("a live comparison", () => {
     if (outcome.status === "complete") expect(outcome.result.counts.total).toBe(1);
   });
 
+  it("withholds a foreign row without losing the comparison batch's valid rows", () => {
+    const session = begin({ channels: ["System", "Application"] });
+    deliver(session, "System", [
+      ...systemEvents(1),
+      ...systemEvents(1, { channel: "Application" }),
+    ]);
+    deliver(session, "Application", []);
+    const outcome = settled();
+    expect(outcome.status).toBe("partial");
+    if (outcome.status !== "partial") return;
+    expect(outcome.result.counts.total).toBe(1);
+    expect(outcome.result.counts.channels.get("System")).toBe(1);
+    expect(outcome.result.counts.channels.get("Application")).toBe(0);
+    expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+    expect(outcome.result.gaps.join(" ")).toContain("System: 1 event belonged to a different channel");
+  });
+
+  it("does not treat a channel delivering only foreign rows as read", () => {
+    const session = begin({ channels: ["System", "Application"] });
+    deliver(session, "System", systemEvents(2, { channel: "Application" }));
+    deliver(session, "Application", systemEvents(1, { channel: "Application" }));
+    const outcome = settled();
+    expect(outcome.status).toBe("partial");
+    if (outcome.status !== "partial") return;
+    expect(outcome.result.counts.total).toBe(1);
+    expect(outcome.result.unreadChannels).toEqual(["System"]);
+    expect(outcome.result.counts.channels.has("System")).toBe(false);
+    expect(outcome.result.counts.channels.get("Application")).toBe(1);
+    expect(outcome.result.gaps.join(" ")).toContain("System: 2 events belonged to a different channel");
+  });
+
   it("drops batches that arrive after the channel has settled", () => {
     const session = begin({ channels: ["System", "Application"] });
     deliver(session, "System", systemEvents(1));
