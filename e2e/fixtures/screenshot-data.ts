@@ -8,14 +8,16 @@
  *    Always returned by the mocked `open_log_file`. The screenshot specs block the IPC
  *    bridge (`:1422`), so the real parser is never used for captures.
  *  - `MOCK_INTUNE` — arguments for the Intune store's `setResults(...)`.
- *  - `MOCK_DSREGCMD` — arguments for the DSRegCmd store's `setResults(...)`. Always synthetic:
+ *  - `dsregcmdScreenshotData` — synthetic cases recorded from the DSRegCmd engine.
  *    a real `dsregcmd /status` capture would leak the host's device/tenant identifiers into a
  *    committed public screenshot, so this workspace never uses live data.
  *
  * The data is intentionally fictional (Contoso, placeholder GUIDs) so nothing here identifies
  * a real device, tenant, or user.
  */
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import type { DsregcmdAnalysisResult, DsregcmdSourceContext } from "../../src/workspaces/dsregcmd/types";
 import path from "node:path";
 
 import type { ErrorCodeOutcome, LogEntry, ParseResult } from "../../src/types/log";
@@ -458,267 +460,27 @@ export const MOCK_INTUNE = {
 };
 
 // ---------------------------------------------------------------------------
-// DSRegCmd — arguments for `useDsregcmdStore.getState().setResults(rawInput, result, context)`.
-// A fictional Microsoft Entra joined device, MDM enrolled, with exactly one Info
-// finding (on-prem-sso-missing) and no Warning or Error findings.
-// ---------------------------------------------------------------------------
+// Keep synthetic input and projected engine output paired. Regenerate with
+// node e2e/fixtures/capture-dsregcmd-replies.mjs after a parser change.
+type DsregcmdCase = "healthy" | "warning" | "error";
+const engine: {
+  cases: Record<DsregcmdCase, { rawInput: string; result: DsregcmdAnalysisResult }>;
+} = JSON.parse(readFileSync(path.join(HERE, "dsregcmd-engine.json"), "utf8"));
 
-const DSREGCMD_RAW = [
-  "+----------------------------------------------------------------------+",
-  "| Device State                                                         |",
-  "+----------------------------------------------------------------------+",
-  "",
-  "             AzureAdJoined : YES",
-  "          EnterpriseJoined : NO",
-  "              DomainJoined : NO",
-  "               Device Name : WORKSTATION",
-  "",
-  "+----------------------------------------------------------------------+",
-  "| SSO State                                                            |",
-  "+----------------------------------------------------------------------+",
-  "",
-  "                AzureAdPrt : YES",
-  "      AzureAdPrtUpdateTime : 2026-07-13 06:02:11.000 UTC",
-  "             EnterprisePrt : NO",
-  "",
-].join("\n");
-
-const DSREGCMD_RESULT = {
-  facts: {
-    joinState: {
-      azureAdJoined: true,
-      domainJoined: false,
-      workplaceJoined: false,
-      enterpriseJoined: false,
-    },
-    deviceDetails: {
-      deviceId: "2b8f1e44-9c7a-4d21-9f6e-1a2b3c4d5e6f",
-      thumbprint: "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
-      deviceCertificateValidity:
-        "[ 2025-01-10 09:14:02.000 UTC -- 2035-01-08 09:14:02.000 UTC ]",
-      keyContainerId: "0f6c1d2e-3a4b-5c6d-7e8f-9012a3b4c5d6",
-      keyProvider: "Microsoft Platform Crypto Provider",
-      tpmProtected: true,
-      deviceAuthStatus: "SUCCESS",
-    },
-    tenantDetails: {
-      tenantId: "9a8b7c6d-5e4f-3a2b-1c0d-9e8f7a6b5c4d",
-      tenantName: "Contoso",
-      domainName: "contoso.onmicrosoft.com",
-      idp: "login.microsoftonline.com",
-    },
-    managementDetails: {
-      mdmUrl:
-        "https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc",
-      mdmComplianceUrl:
-        "https://portal.manage.microsoft.com/?portalAction=Compliance",
-      mdmTouUrl: "https://portal.manage.microsoft.com/TermsofUse.aspx",
-      settingsUrl: null,
-      deviceManagementSrvVer: "1.0",
-      deviceManagementSrvUrl: null,
-      deviceManagementSrvId: "0000000a-0000-0000-c000-000000000000",
-    },
-    serviceEndpoints: {
-      authCodeUrl: "https://login.microsoftonline.com/common/oauth2/authorize",
-      accessTokenUrl: "https://login.microsoftonline.com/common/oauth2/token",
-      joinSrvVersion: "1.0",
-      joinSrvUrl:
-        "https://enterpriseregistration.windows.net/EnrollmentServer/device/",
-      joinSrvId: "urn:ms-drs:enterpriseregistration.windows.net",
-      keySrvVersion: "1.0",
-      keySrvUrl:
-        "https://enterpriseregistration.windows.net/EnrollmentServer/key/",
-      keySrvId: "urn:ms-drs:enterpriseregistration.windows.net",
-      webAuthnSrvVersion: "1.0",
-      webAuthnSrvUrl: "https://enterpriseregistration.windows.net/webauthn/",
-      webAuthnSrvId: "urn:ms-drs:enterpriseregistration.windows.net",
-    },
-    userState: {
-      ngcSet: true,
-      ngcKeyId: "c3d4e5f6-1234-4a5b-8c9d-0e1f2a3b4c5d",
-      canReset: "DestructiveOnly",
-      wamDefaultSet: true,
-      wamDefaultAuthority: "organizations",
-      wamDefaultId: "https://login.microsoft.com",
-      wamDefaultGuid: "9a8b7c6d-5e4f-3a2b-1c0d-9e8f7a6b5c4d",
-      isDeviceJoined: true,
-      isUserAzureAd: true,
-      policyEnabled: true,
-      postLogonEnabled: true,
-      deviceEligible: true,
-      sessionIsNotRemote: true,
-    },
-    ssoState: {
-      azureAdPrt: true,
-      azureAdPrtAuthority:
-        "https://login.microsoftonline.com/9a8b7c6d-5e4f-3a2b-1c0d-9e8f7a6b5c4d",
-      azureAdPrtUpdateTime: "2026-07-13 06:02:11.000 UTC",
-      acquirePrtDiagnostics: "PRESENT",
-      enterprisePrt: false,
-      enterprisePrtUpdateTime: null,
-      enterprisePrtExpiryTime: null,
-      enterprisePrtAuthority: null,
-      onPremTgt: false,
-      cloudTgt: true,
-      adfsRefreshToken: false,
-      adfsRaIsReady: false,
-      kerbTopLevelNames: ".contoso.com,.windows.net",
-    },
-    diagnostics: {
-      previousPrtAttempt: "2026-07-13 06:02:11.000 UTC",
-      attemptStatus: "0x0",
-      userIdentity: "alice@contoso.com",
-      credentialType: "Password",
-      correlationId: "7f3a1b2c-8d9e-4f01-a2b3-c4d5e6f70819",
-      endpointUri: "https://login.microsoftonline.com/common/oauth2/token",
-      httpMethod: "POST",
-      httpError: null,
-      httpStatus: 200,
-      requestId: "b1c2d3e4-f5a6-7890-1234-56789abcdef0",
-      diagnosticsReference: null,
-      userContext: null,
-      clientTime: "2026-07-13 06:02:10.000 UTC",
-    },
-    preJoinTests: {
-      adConnectivityTest: null,
-      adConfigurationTest: null,
-      drsDiscoveryTest: "SUCCESS",
-      drsConnectivityTest: "SUCCESS",
-      tokenAcquisitionTest: "SUCCESS",
-      fallbackToSyncJoin: null,
-    },
-    registration: {
-      previousRegistration: null,
-      errorPhase: null,
-      certEnrollment: "none",
-      logonCertTemplateReady: "NotApplicable",
-      preReqResult: "Will Provision",
-      clientErrorCode: "0x0",
-      serverErrorCode: null,
-      serverMessage: null,
-      serverErrorDescription: null,
-    },
-    postJoinDiagnostics: { aadRecoveryEnabled: false, keySignTest: "PASSED" },
-  },
-  derived: {
-    joinType: "EntraIdJoined",
-    joinTypeLabel: "Microsoft Entra joined",
-    dominantPhase: "post_join",
-    phaseSummary:
-      "Device is Entra joined and past registration; token and policy health are being evaluated.",
-    captureConfidence: "high",
-    captureConfidenceReason:
-      "Capture ran in the signed-in user context with a full SSO State section present.",
-    // The fixture carries no enrollment registry evidence, so enrollment is
-    // unknown; the MDM URLs above are what make visibility read Present.
-    mdmEnrolled: null,
-    confirmedEnrollmentCount: null,
-    mdmUrlsPresent: true,
-    missingMdm: false,
-    complianceUrlPresent: true,
-    missingComplianceUrl: false,
-    azureAdPrtPresent: true,
-    stalePrt: false,
-    prtLastUpdate: "2026-07-13 06:02:11.000 UTC",
-    prtReferenceTime: "2026-07-13 08:40:00.000 UTC",
-    prtAgeHours: 2.6,
-    tpmProtected: true,
-    certificateValidFrom: "2025-01-10 09:14:02.000 UTC",
-    certificateValidTo: "2035-01-08 09:14:02.000 UTC",
-    certificateExpiringSoon: false,
-    certificateDaysRemaining: 3101,
-    networkErrorCode: null,
-    hasNetworkError: false,
-    remoteSessionSystem: false,
-  },
-  diagnostics: [
-    {
-      id: "on-prem-sso-missing",
-      severity: "Info",
-      category: "SSO",
-      title: "No on-premises SSO artifacts present",
-      summary:
-        "OnPremTgt and EnterprisePrt are not set. Expected for a cloud-only Entra joined device without Hybrid configuration.",
-      evidence: ["EnterprisePrt : NO", "OnPremTgt : NO"],
-      nextChecks: [
-        "Confirm whether on-prem resource access is required for this user",
-      ],
-      suggestedFixes: [
-        "If on-prem SSO is needed, configure Entra Connect / Cloud Kerberos Trust",
-      ],
-    },
-  ],
-  policyEvidence: {
-    policyEnabled: {
-      displayValue: true,
-      currentValue: true,
-      providerValue: null,
-      source: "dsregcmd",
-      note: null,
-    },
-    postLogonEnabled: {
-      displayValue: true,
-      currentValue: true,
-      providerValue: null,
-      source: "dsregcmd",
-      note: null,
-    },
-    pinRecoveryEnabled: {
-      displayValue: false,
-      currentValue: false,
-      providerValue: null,
-      source: "windows_policy_machine",
-      note: null,
-    },
-    requireSecurityDevice: {
-      displayValue: true,
-      currentValue: true,
-      providerValue: null,
-      source: "windows_policy_machine",
-      note: null,
-    },
-    useCertificateForOnPremAuth: {
-      displayValue: false,
-      currentValue: false,
-      providerValue: null,
-      source: null,
-      note: null,
-    },
-    useCloudTrustForOnPremAuth: {
-      displayValue: false,
-      currentValue: false,
-      providerValue: null,
-      source: null,
-      note: null,
-    },
-    artifactPaths: ["HKLM\\SOFTWARE\\Policies\\Microsoft\\PassportForWork"],
-  },
-  osVersion: {
-    currentBuild: "26100",
-    displayVersion: "24H2",
-    productName: "Windows 11 Enterprise",
-    ubr: 1742,
-    editionId: "Enterprise",
-  },
-  proxyEvidence: null,
-  enrollmentEvidence: null,
-  activeEvidence: null,
-  scheduledTaskEvidence: null,
-  eventLogAnalysis: null,
-};
-
-export const MOCK_DSREGCMD = {
-  rawInput: DSREGCMD_RAW,
-  result: DSREGCMD_RESULT,
-  context: {
-    source: { kind: "capture" as const },
-    requestedPath: null,
-    resolvedPath: null,
-    bundlePath: null,
-    displayLabel: "Sample capture (Contoso)",
+export function dsregcmdScreenshotData(name: DsregcmdCase) {
+  const { rawInput, result } = engine.cases[name];
+  const displayLabel = "Synthetic dsregcmd sample";
+  const bundlePath = name === "warning" ? "C:\\Fixture\\Enrollment" : null;
+  const context: DsregcmdSourceContext = {
+    source: bundlePath ? { kind: "folder", path: bundlePath } : { kind: "text", label: displayLabel },
+    requestedPath: bundlePath,
+    resolvedPath: bundlePath,
+    bundlePath,
+    displayLabel,
     evidenceFilePath: null,
-    rawLineCount: DSREGCMD_RAW.split("\n").length,
-    rawCharCount: DSREGCMD_RAW.length,
+    rawLineCount: rawInput.trimEnd().split("\n").length,
+    rawCharCount: rawInput.length,
     capturedAt: null,
-  },
-};
+  };
+  return { rawInput, result, context };
+}

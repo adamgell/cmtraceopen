@@ -30,7 +30,7 @@ import {
   DEMO_LOG_DISPLAY_PATH,
   MOCK_LOG_PARSE_RESULT,
   MOCK_INTUNE,
-  MOCK_DSREGCMD,
+  dsregcmdScreenshotData,
 } from "../fixtures/screenshot-data";
 import {
   buildBaseEspSnapshot,
@@ -273,32 +273,35 @@ test.describe("repo screenshots", () => {
     });
   });
 
-  test("dsregcmd", async ({ page }) => {
-    await page.goto("/");
-    await dismissSplash(page);
+  for (const state of ["healthy", "empty", "analyzing", "warning", "error"] as const) {
+    test(`dsregcmd ${state}`, async ({ page }) => {
+      await page.goto("/");
+      await dismissSplash(page);
 
-    await page.evaluate(async (mock) => {
-      const { useUiStore } = await import("/src/stores/ui-store.ts");
-      const { useDsregcmdStore } =
-        await import("/src/workspaces/dsregcmd/dsregcmd-store.ts");
-      useUiStore.getState().setActiveWorkspace("dsregcmd");
-      useDsregcmdStore
-        .getState()
-        .setResults(mock.rawInput, mock.result as never, mock.context as never);
-    }, MOCK_DSREGCMD);
+      const sample = state === "empty" || state === "analyzing"
+        ? null
+        : dsregcmdScreenshotData(state);
+      await page.evaluate(async ({ state, sample }) => {
+        const { useUiStore } = await import("/src/stores/ui-store.ts");
+        const { useDsregcmdStore } =
+          await import("/src/workspaces/dsregcmd/dsregcmd-store.ts");
+        useUiStore.getState().setActiveWorkspace("dsregcmd");
+        const store = useDsregcmdStore.getState();
+        store.clear();
+        if (sample) {
+          store.setResults(sample.rawInput, sample.result, sample.context);
+        } else if (state === "analyzing") {
+          store.beginAnalysis({ kind: "text", label: "Synthetic dsregcmd sample" });
+        }
+      }, { state, sample });
 
-    await expect(page.getByText(/Microsoft Entra joined/).first()).toBeVisible({
-      timeout: 15_000,
+      const ready = sample
+        ? page.locator('[data-dsregcmd-section="overview"]').getByText("Join Type", { exact: true })
+        : page.getByText(state === "empty" ? "No dsregcmd source loaded" : "Analyzing dsregcmd source", { exact: true });
+      await expect(ready).toBeVisible({ timeout: 15_000 });
+      await captureScreenshot(page, state === "healthy" ? "dsregcmd.png" : `dsregcmd-${state}.png`, { ready });
     });
-
-    const issues = page.locator('[data-dsregcmd-section="findings"]');
-    await expect(issues.getByText("Issues Overview", { exact: true })).toBeVisible();
-    await captureScreenshot(page, "dsregcmd.png", {
-      ready: issues
-        .getByRole("article")
-        .getByText("No on-premises SSO artifacts present", { exact: true }),
-    });
-  });
+  }
 
   for (const viewport of [
     { width: 1200, height: 800 },

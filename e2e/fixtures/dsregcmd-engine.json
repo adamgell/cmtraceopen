@@ -1,0 +1,683 @@
+{"provenance":{"schemaVersion":1,"engine":"cmtraceopen_parser::dsregcmd::analyze_text_with_evidence","evaluatedAt":"2026-07-13T06:02:11Z","synthetic":true,"inputSha256":"3a94b0b05e9ddceb5f8d27e5474089720403e71e48c0d5de5d698270eec14658","engineSourceSha256":"7462661693c9b8cdb1e8cb98b88d45a40365f046d115e3e370be3ae8ef88e9d5","casesSha256":"6ef8d79ec44f1ff69e02ea9d0dd30a1a3a11e3f826571df1c98bfb2fc5fedb97"},"cases":{
+  "error": {
+    "rawInput": " AzureAdJoined : YES\n DomainJoined : NO\n WorkplaceJoined : NO\n EnterpriseJoined : NO\n Device Name : WORKSTATION\n DeviceId : abcdefab-1111-2222-3333-abcdefabcdef\n DeviceAuthStatus : FAILED. Device is either disabled or deleted\n TenantId : 11111111-2222-3333-4444-555555555555\n TenantName : Contoso\n MdmUrl : https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc\n MdmComplianceUrl : https://portal.manage.microsoft.com/Compliance\n AzureAdPrt : YES\n AzureAdPrtUpdateTime : 2026-07-13 06:02:11.000 UTC\n Client Time : 2026-07-13 06:02:11.000 UTC\n User Context : UN-ELEVATED User\n SessionIsNotRemote : YES\n",
+    "result": {
+      "activeEvidence": null,
+      "derived": {
+        "azureAdPrtPresent": true,
+        "captureConfidence": "high",
+        "captureConfidenceReason": "Capture looks recent and interactive, so user-scoped evidence should be trustworthy.",
+        "certificateDaysRemaining": null,
+        "certificateExpiringSoon": null,
+        "certificateValidFrom": null,
+        "certificateValidTo": null,
+        "complianceUrlPresent": true,
+        "confirmedEnrollmentCount": null,
+        "dominantPhase": "post_join",
+        "hasNetworkError": false,
+        "joinType": "EntraIdJoined",
+        "joinTypeLabel": "Entra ID Joined",
+        "mdmEnrolled": null,
+        "mdmUrlsPresent": true,
+        "missingComplianceUrl": false,
+        "missingMdm": false,
+        "networkErrorCode": null,
+        "phaseSummary": "Current evidence points to a post-join token, session, or refresh problem.",
+        "prtAgeHours": 0.0,
+        "prtLastUpdate": "2026-07-13T06:02:11Z",
+        "prtReferenceTime": "2026-07-13T06:02:11Z",
+        "remoteSessionSystem": false,
+        "stalePrt": false,
+        "tpmProtected": null
+      },
+      "diagnostics": [
+        {
+          "category": "authentication",
+          "evidence": [
+            "DeviceAuthStatus: FAILED. Device is either disabled or deleted"
+          ],
+          "id": "device-auth-failed",
+          "nextChecks": [
+            "Compare device authentication status with certificate, TPM, and join state details.",
+            "Look for upstream registration or certificate errors in the capture."
+          ],
+          "relatedErrorCodes": [],
+          "severity": "Error",
+          "suggestedFixes": [
+            "Repair device registration and certificate trust before retrying authentication."
+          ],
+          "summary": "DeviceAuthStatus reports a failing or incomplete state, so the device is not currently authenticating cleanly with Entra ID.",
+          "title": "Device authentication status is not SUCCESS"
+        },
+        {
+          "category": "configuration",
+          "evidence": [
+            "JoinType: Entra ID Joined"
+          ],
+          "id": "join-type-entraid",
+          "nextChecks": [
+            "This is the expected join state for cloud-only Entra ID joined devices."
+          ],
+          "relatedErrorCodes": [],
+          "severity": "Info",
+          "suggestedFixes": [],
+          "summary": "AzureAdJoined is YES and DomainJoined is NO.",
+          "title": "Join type is Entra ID Joined"
+        }
+      ],
+      "enrollmentEvidence": null,
+      "eventLogAnalysis": null,
+      "facts": {
+        "deviceDetails": {
+          "deviceAuthStatus": "FAILED. Device is either disabled or deleted",
+          "deviceCertificateValidity": null,
+          "deviceId": "[device:6a911254dc54149d]",
+          "keyContainerId": null,
+          "keyProvider": null,
+          "thumbprint": null,
+          "tpmProtected": null
+        },
+        "diagnostics": {
+          "attemptStatus": null,
+          "clientTime": "2026-07-13 06:02:11.000 UTC",
+          "correlationId": null,
+          "credentialType": null,
+          "diagnosticsReference": null,
+          "endpointUri": null,
+          "httpError": null,
+          "httpMethod": null,
+          "httpStatus": null,
+          "previousPrtAttempt": null,
+          "requestId": null,
+          "userContext": "UN-ELEVATED User",
+          "userIdentity": null
+        },
+        "joinState": {
+          "azureAdJoined": true,
+          "domainJoined": false,
+          "enterpriseJoined": false,
+          "workplaceJoined": false
+        },
+        "managementDetails": {
+          "deviceManagementSrvId": null,
+          "deviceManagementSrvUrl": null,
+          "deviceManagementSrvVer": null,
+          "mdmComplianceUrl": "https://portal.manage.microsoft.com/Compliance",
+          "mdmTouUrl": null,
+          "mdmUrl": "https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc",
+          "settingsUrl": null
+        },
+        "postJoinDiagnostics": {
+          "aadRecoveryEnabled": null,
+          "keySignTest": null
+        },
+        "preJoinTests": {
+          "adConfigurationTest": null,
+          "adConnectivityTest": null,
+          "drsConnectivityTest": null,
+          "drsDiscoveryTest": null,
+          "fallbackToSyncJoin": null,
+          "tokenAcquisitionTest": null
+        },
+        "registration": {
+          "certEnrollment": null,
+          "clientErrorCode": null,
+          "errorPhase": null,
+          "logonCertTemplateReady": null,
+          "preReqResult": null,
+          "previousRegistration": null,
+          "serverErrorCode": null,
+          "serverErrorDescription": null,
+          "serverMessage": null
+        },
+        "serviceEndpoints": {
+          "accessTokenUrl": null,
+          "authCodeUrl": null,
+          "joinSrvId": null,
+          "joinSrvUrl": null,
+          "joinSrvVersion": null,
+          "keySrvId": null,
+          "keySrvUrl": null,
+          "keySrvVersion": null,
+          "webAuthnSrvId": null,
+          "webAuthnSrvUrl": null,
+          "webAuthnSrvVersion": null
+        },
+        "ssoState": {
+          "acquirePrtDiagnostics": null,
+          "adfsRaIsReady": null,
+          "adfsRefreshToken": null,
+          "azureAdPrt": true,
+          "azureAdPrtAuthority": null,
+          "azureAdPrtUpdateTime": "2026-07-13 06:02:11.000 UTC",
+          "cloudTgt": null,
+          "enterprisePrt": null,
+          "enterprisePrtAuthority": null,
+          "enterprisePrtExpiryTime": null,
+          "enterprisePrtUpdateTime": null,
+          "kerbTopLevelNames": null,
+          "onPremTgt": null
+        },
+        "tenantDetails": {
+          "domainName": null,
+          "idp": null,
+          "tenantId": "[tenant:5ff56bf05c1d58f9]",
+          "tenantName": "[tenant:0bc076b507496940]"
+        },
+        "userState": {
+          "canReset": null,
+          "deviceEligible": null,
+          "isDeviceJoined": null,
+          "isUserAzureAd": null,
+          "ngcKeyId": null,
+          "ngcSet": null,
+          "policyEnabled": null,
+          "postLogonEnabled": null,
+          "sessionIsNotRemote": true,
+          "wamDefaultAuthority": null,
+          "wamDefaultGuid": null,
+          "wamDefaultId": null,
+          "wamDefaultSet": null
+        }
+      },
+      "osVersion": null,
+      "policyEvidence": {
+        "artifactPaths": [],
+        "pinRecoveryEnabled": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "policyEnabled": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "postLogonEnabled": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "requireSecurityDevice": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "useCertificateForOnPremAuth": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "useCloudTrustForOnPremAuth": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        }
+      },
+      "proxyEvidence": null,
+      "scheduledTaskEvidence": null
+    }
+  },
+  "healthy": {
+    "rawInput": " AzureAdJoined : YES\n DomainJoined : NO\n WorkplaceJoined : NO\n EnterpriseJoined : NO\n Device Name : WORKSTATION\n DeviceId : abcdefab-1111-2222-3333-abcdefabcdef\n DeviceAuthStatus : SUCCESS\n TenantId : 11111111-2222-3333-4444-555555555555\n TenantName : Contoso\n MdmUrl : https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc\n MdmComplianceUrl : https://portal.manage.microsoft.com/Compliance\n AzureAdPrt : YES\n AzureAdPrtUpdateTime : 2026-07-13 06:02:11.000 UTC\n Client Time : 2026-07-13 06:02:11.000 UTC\n User Context : UN-ELEVATED User\n SessionIsNotRemote : YES\n",
+    "result": {
+      "activeEvidence": null,
+      "derived": {
+        "azureAdPrtPresent": true,
+        "captureConfidence": "high",
+        "captureConfidenceReason": "Capture looks recent and interactive, so user-scoped evidence should be trustworthy.",
+        "certificateDaysRemaining": null,
+        "certificateExpiringSoon": null,
+        "certificateValidFrom": null,
+        "certificateValidTo": null,
+        "complianceUrlPresent": true,
+        "confirmedEnrollmentCount": null,
+        "dominantPhase": "post_join",
+        "hasNetworkError": false,
+        "joinType": "EntraIdJoined",
+        "joinTypeLabel": "Entra ID Joined",
+        "mdmEnrolled": null,
+        "mdmUrlsPresent": true,
+        "missingComplianceUrl": false,
+        "missingMdm": false,
+        "networkErrorCode": null,
+        "phaseSummary": "Current evidence points to a post-join token, session, or refresh problem.",
+        "prtAgeHours": 0.0,
+        "prtLastUpdate": "2026-07-13T06:02:11Z",
+        "prtReferenceTime": "2026-07-13T06:02:11Z",
+        "remoteSessionSystem": false,
+        "stalePrt": false,
+        "tpmProtected": null
+      },
+      "diagnostics": [
+        {
+          "category": "configuration",
+          "evidence": [
+            "JoinType: Entra ID Joined"
+          ],
+          "id": "join-type-entraid",
+          "nextChecks": [
+            "This is the expected join state for cloud-only Entra ID joined devices."
+          ],
+          "relatedErrorCodes": [],
+          "severity": "Info",
+          "suggestedFixes": [],
+          "summary": "AzureAdJoined is YES and DomainJoined is NO.",
+          "title": "Join type is Entra ID Joined"
+        }
+      ],
+      "enrollmentEvidence": null,
+      "eventLogAnalysis": null,
+      "facts": {
+        "deviceDetails": {
+          "deviceAuthStatus": "SUCCESS",
+          "deviceCertificateValidity": null,
+          "deviceId": "[device:6a911254dc54149d]",
+          "keyContainerId": null,
+          "keyProvider": null,
+          "thumbprint": null,
+          "tpmProtected": null
+        },
+        "diagnostics": {
+          "attemptStatus": null,
+          "clientTime": "2026-07-13 06:02:11.000 UTC",
+          "correlationId": null,
+          "credentialType": null,
+          "diagnosticsReference": null,
+          "endpointUri": null,
+          "httpError": null,
+          "httpMethod": null,
+          "httpStatus": null,
+          "previousPrtAttempt": null,
+          "requestId": null,
+          "userContext": "UN-ELEVATED User",
+          "userIdentity": null
+        },
+        "joinState": {
+          "azureAdJoined": true,
+          "domainJoined": false,
+          "enterpriseJoined": false,
+          "workplaceJoined": false
+        },
+        "managementDetails": {
+          "deviceManagementSrvId": null,
+          "deviceManagementSrvUrl": null,
+          "deviceManagementSrvVer": null,
+          "mdmComplianceUrl": "https://portal.manage.microsoft.com/Compliance",
+          "mdmTouUrl": null,
+          "mdmUrl": "https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc",
+          "settingsUrl": null
+        },
+        "postJoinDiagnostics": {
+          "aadRecoveryEnabled": null,
+          "keySignTest": null
+        },
+        "preJoinTests": {
+          "adConfigurationTest": null,
+          "adConnectivityTest": null,
+          "drsConnectivityTest": null,
+          "drsDiscoveryTest": null,
+          "fallbackToSyncJoin": null,
+          "tokenAcquisitionTest": null
+        },
+        "registration": {
+          "certEnrollment": null,
+          "clientErrorCode": null,
+          "errorPhase": null,
+          "logonCertTemplateReady": null,
+          "preReqResult": null,
+          "previousRegistration": null,
+          "serverErrorCode": null,
+          "serverErrorDescription": null,
+          "serverMessage": null
+        },
+        "serviceEndpoints": {
+          "accessTokenUrl": null,
+          "authCodeUrl": null,
+          "joinSrvId": null,
+          "joinSrvUrl": null,
+          "joinSrvVersion": null,
+          "keySrvId": null,
+          "keySrvUrl": null,
+          "keySrvVersion": null,
+          "webAuthnSrvId": null,
+          "webAuthnSrvUrl": null,
+          "webAuthnSrvVersion": null
+        },
+        "ssoState": {
+          "acquirePrtDiagnostics": null,
+          "adfsRaIsReady": null,
+          "adfsRefreshToken": null,
+          "azureAdPrt": true,
+          "azureAdPrtAuthority": null,
+          "azureAdPrtUpdateTime": "2026-07-13 06:02:11.000 UTC",
+          "cloudTgt": null,
+          "enterprisePrt": null,
+          "enterprisePrtAuthority": null,
+          "enterprisePrtExpiryTime": null,
+          "enterprisePrtUpdateTime": null,
+          "kerbTopLevelNames": null,
+          "onPremTgt": null
+        },
+        "tenantDetails": {
+          "domainName": null,
+          "idp": null,
+          "tenantId": "[tenant:5ff56bf05c1d58f9]",
+          "tenantName": "[tenant:0bc076b507496940]"
+        },
+        "userState": {
+          "canReset": null,
+          "deviceEligible": null,
+          "isDeviceJoined": null,
+          "isUserAzureAd": null,
+          "ngcKeyId": null,
+          "ngcSet": null,
+          "policyEnabled": null,
+          "postLogonEnabled": null,
+          "sessionIsNotRemote": true,
+          "wamDefaultAuthority": null,
+          "wamDefaultGuid": null,
+          "wamDefaultId": null,
+          "wamDefaultSet": null
+        }
+      },
+      "osVersion": null,
+      "policyEvidence": {
+        "artifactPaths": [],
+        "pinRecoveryEnabled": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "policyEnabled": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "postLogonEnabled": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "requireSecurityDevice": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "useCertificateForOnPremAuth": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "useCloudTrustForOnPremAuth": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        }
+      },
+      "proxyEvidence": null,
+      "scheduledTaskEvidence": null
+    }
+  },
+  "warning": {
+    "rawInput": " AzureAdJoined : YES\n DomainJoined : NO\n WorkplaceJoined : NO\n EnterpriseJoined : NO\n Device Name : WORKSTATION\n DeviceId : abcdefab-1111-2222-3333-abcdefabcdef\n DeviceAuthStatus : SUCCESS\n TenantId : 11111111-2222-3333-4444-555555555555\n TenantName : Contoso\n MdmUrl : https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc\n MdmComplianceUrl : https://portal.manage.microsoft.com/Compliance\n AzureAdPrt : YES\n AzureAdPrtUpdateTime : 2026-07-13 06:02:11.000 UTC\n Client Time : 2026-07-13 06:02:11.000 UTC\n User Context : UN-ELEVATED User\n SessionIsNotRemote : YES\n",
+    "result": {
+      "activeEvidence": null,
+      "derived": {
+        "azureAdPrtPresent": true,
+        "captureConfidence": "high",
+        "captureConfidenceReason": "Capture looks recent and interactive, so user-scoped evidence should be trustworthy.",
+        "certificateDaysRemaining": null,
+        "certificateExpiringSoon": null,
+        "certificateValidFrom": null,
+        "certificateValidTo": null,
+        "complianceUrlPresent": true,
+        "confirmedEnrollmentCount": 0,
+        "dominantPhase": "post_join",
+        "hasNetworkError": false,
+        "joinType": "EntraIdJoined",
+        "joinTypeLabel": "Entra ID Joined",
+        "mdmEnrolled": false,
+        "mdmUrlsPresent": true,
+        "missingComplianceUrl": false,
+        "missingMdm": false,
+        "networkErrorCode": null,
+        "phaseSummary": "Current evidence points to a post-join token, session, or refresh problem.",
+        "prtAgeHours": 0.0,
+        "prtLastUpdate": "2026-07-13T06:02:11Z",
+        "prtReferenceTime": "2026-07-13T06:02:11Z",
+        "remoteSessionSystem": false,
+        "stalePrt": false,
+        "tpmProtected": null
+      },
+      "diagnostics": [
+        {
+          "category": "configuration",
+          "evidence": [
+            "JoinType: Entra ID Joined"
+          ],
+          "id": "join-type-entraid",
+          "nextChecks": [
+            "This is the expected join state for cloud-only Entra ID joined devices."
+          ],
+          "relatedErrorCodes": [],
+          "severity": "Info",
+          "suggestedFixes": [],
+          "summary": "AzureAdJoined is YES and DomainJoined is NO.",
+          "title": "Join type is Entra ID Joined"
+        },
+        {
+          "category": "configuration",
+          "evidence": [
+            "EnrollmentCount: 0"
+          ],
+          "id": "enrollment-missing-on-joined",
+          "nextChecks": [
+            "Check whether automatic MDM enrollment is configured for this tenant and user scope.",
+            "Verify enrollment status in the Intune portal for this device."
+          ],
+          "relatedErrorCodes": [],
+          "severity": "Warning",
+          "suggestedFixes": [
+            "Trigger MDM enrollment or re-register the device."
+          ],
+          "summary": "The device is Entra ID joined but has no enrollment entries in the registry, which may indicate MDM enrollment has not completed or was removed.",
+          "title": "No MDM enrollment found on a joined device"
+        }
+      ],
+      "enrollmentEvidence": {
+        "enrollmentCount": 0,
+        "enrollments": []
+      },
+      "eventLogAnalysis": null,
+      "facts": {
+        "deviceDetails": {
+          "deviceAuthStatus": "SUCCESS",
+          "deviceCertificateValidity": null,
+          "deviceId": "[device:6a911254dc54149d]",
+          "keyContainerId": null,
+          "keyProvider": null,
+          "thumbprint": null,
+          "tpmProtected": null
+        },
+        "diagnostics": {
+          "attemptStatus": null,
+          "clientTime": "2026-07-13 06:02:11.000 UTC",
+          "correlationId": null,
+          "credentialType": null,
+          "diagnosticsReference": null,
+          "endpointUri": null,
+          "httpError": null,
+          "httpMethod": null,
+          "httpStatus": null,
+          "previousPrtAttempt": null,
+          "requestId": null,
+          "userContext": "UN-ELEVATED User",
+          "userIdentity": null
+        },
+        "joinState": {
+          "azureAdJoined": true,
+          "domainJoined": false,
+          "enterpriseJoined": false,
+          "workplaceJoined": false
+        },
+        "managementDetails": {
+          "deviceManagementSrvId": null,
+          "deviceManagementSrvUrl": null,
+          "deviceManagementSrvVer": null,
+          "mdmComplianceUrl": "https://portal.manage.microsoft.com/Compliance",
+          "mdmTouUrl": null,
+          "mdmUrl": "https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc",
+          "settingsUrl": null
+        },
+        "postJoinDiagnostics": {
+          "aadRecoveryEnabled": null,
+          "keySignTest": null
+        },
+        "preJoinTests": {
+          "adConfigurationTest": null,
+          "adConnectivityTest": null,
+          "drsConnectivityTest": null,
+          "drsDiscoveryTest": null,
+          "fallbackToSyncJoin": null,
+          "tokenAcquisitionTest": null
+        },
+        "registration": {
+          "certEnrollment": null,
+          "clientErrorCode": null,
+          "errorPhase": null,
+          "logonCertTemplateReady": null,
+          "preReqResult": null,
+          "previousRegistration": null,
+          "serverErrorCode": null,
+          "serverErrorDescription": null,
+          "serverMessage": null
+        },
+        "serviceEndpoints": {
+          "accessTokenUrl": null,
+          "authCodeUrl": null,
+          "joinSrvId": null,
+          "joinSrvUrl": null,
+          "joinSrvVersion": null,
+          "keySrvId": null,
+          "keySrvUrl": null,
+          "keySrvVersion": null,
+          "webAuthnSrvId": null,
+          "webAuthnSrvUrl": null,
+          "webAuthnSrvVersion": null
+        },
+        "ssoState": {
+          "acquirePrtDiagnostics": null,
+          "adfsRaIsReady": null,
+          "adfsRefreshToken": null,
+          "azureAdPrt": true,
+          "azureAdPrtAuthority": null,
+          "azureAdPrtUpdateTime": "2026-07-13 06:02:11.000 UTC",
+          "cloudTgt": null,
+          "enterprisePrt": null,
+          "enterprisePrtAuthority": null,
+          "enterprisePrtExpiryTime": null,
+          "enterprisePrtUpdateTime": null,
+          "kerbTopLevelNames": null,
+          "onPremTgt": null
+        },
+        "tenantDetails": {
+          "domainName": null,
+          "idp": null,
+          "tenantId": "[tenant:5ff56bf05c1d58f9]",
+          "tenantName": "[tenant:0bc076b507496940]"
+        },
+        "userState": {
+          "canReset": null,
+          "deviceEligible": null,
+          "isDeviceJoined": null,
+          "isUserAzureAd": null,
+          "ngcKeyId": null,
+          "ngcSet": null,
+          "policyEnabled": null,
+          "postLogonEnabled": null,
+          "sessionIsNotRemote": true,
+          "wamDefaultAuthority": null,
+          "wamDefaultGuid": null,
+          "wamDefaultId": null,
+          "wamDefaultSet": null
+        }
+      },
+      "osVersion": null,
+      "policyEvidence": {
+        "artifactPaths": [],
+        "pinRecoveryEnabled": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "policyEnabled": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "postLogonEnabled": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "requireSecurityDevice": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "useCertificateForOnPremAuth": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        },
+        "useCloudTrustForOnPremAuth": {
+          "currentValue": null,
+          "displayValue": null,
+          "note": null,
+          "providerValue": null,
+          "source": null
+        }
+      },
+      "proxyEvidence": null,
+      "scheduledTaskEvidence": {
+        "enterpriseMgmtGuids": [],
+        "querySucceeded": true
+      }
+    }
+  }
+}}
