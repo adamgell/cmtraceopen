@@ -349,6 +349,8 @@ function startComparison(): Promise<void> {
 
 describe("routing comparison batches", () => {
   const sharedVisibility = {
+    timeRange: null,
+    scopeRecords: null,
     selectedChannels: new Set(["System"]),
     filterLevels: new Set<EvtxLevel>(ALL_LEVELS),
     filterEventIds: "",
@@ -534,6 +536,8 @@ describe("routing comparison batches", () => {
     // The grid, the diagnosis and the analysis session are all built from these records.
     const visible = selectVisibleRecords({
       records: state.records,
+      timeRange: state.timeRange,
+      scopeRecords: state.recordScope?.records ?? null,
       selectedChannels: state.selectedChannels,
       filterLevels: state.filterLevels,
       filterEventIds: "",
@@ -823,6 +827,20 @@ describe("comparing a live source with its previous period", () => {
   });
 });
 
+const transientChanges: Array<[string, () => void]> = [
+  ["the transient time range", () => {
+    expect(useEvtxStore.getState().setTimeRange({ startMs: ANCHOR - HOUR, endMs: ANCHOR })).toBe(true);
+  }],
+  ["the transient record scope", () => {
+    const selected = record("System");
+    useEvtxStore.setState({ records: [selected, record("Application")] });
+    expect(useEvtxStore.getState().setRecordScope({
+      kind: "finding", title: "A finding", records: new Set([selected]),
+      counts: { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false },
+    })).toBe(true);
+  }],
+];
+
 describe("when a comparison cannot be made", () => {
   function expectUnavailable(reason: string) {
     expect(getComparisonState()).toMatchObject({
@@ -831,6 +849,16 @@ describe("when a comparison cannot be made", () => {
     });
     expect(queryCommandCalls()).toBe(0);
   }
+
+  it.each(transientChanges)("does not compare the full window under %s", async (_name, apply) => {
+    apply();
+    const run = startComparison();
+    expectUnavailable("notReady");
+    expect(invoke).not.toHaveBeenCalledWith("evtx_register_channel_query", expect.anything());
+    await run;
+    useEvtxStore.getState().clearTransientCriteria();
+    expect(getComparisonState()).toEqual({ phase: "idle" });
+  });
 
   it("says so while the source is loading", async () => {
     await resetStore({ isLoading: true });
@@ -1888,6 +1916,7 @@ describe("a comparison is invalidated by what it compared", () => {
   });
 
   const changes: Array<[string, () => void | Promise<void>]> = [
+    ...transientChanges,
     ["the source mode", () => useEvtxStore.setState({ sourceMode: "files" })],
     ["the source paths", () => useEvtxStore.setState({ sourcePaths: ["other.evtx"] })],
     ["the remote machine", () => useEvtxStore.setState({ remoteMachine: "SRV02" })],

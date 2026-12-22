@@ -163,6 +163,8 @@ export type ComparisonVisibility = Pick<
 function selectComparisonRecords(records: readonly EvtxFilterRecord[], visibility: ComparisonVisibility) {
   return selectVisibleRecords({
     records,
+    timeRange: null,
+    scopeRecords: null,
     selectedChannels: visibility.selectedChannels,
     filterLevels: visibility.filterLevels,
     filterEventIds: visibility.filterEventIds,
