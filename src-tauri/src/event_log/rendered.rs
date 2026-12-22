@@ -28,6 +28,34 @@ use super::{parse_timestamp_to_epoch_ms, sanitize_control_chars};
 /// rather than as an event that did not name its source.
 const UNKNOWN: &str = "Unknown";
 
+pub(super) struct RecordHeader {
+    pub provider: String,
+    pub event_id: u32,
+    pub level: EvtxLevel,
+    pub timestamp: String,
+    pub timestamp_epoch: Option<i64>,
+}
+
+pub(super) fn take_record_header(system: &mut SystemFields) -> RecordHeader {
+    // The extracted name already gives the manifest provider precedence over the
+    // classic source name. Apply the same missing-field defaults to all live rows.
+    let provider = system
+        .provider
+        .take()
+        .unwrap_or_else(|| UNKNOWN.to_string());
+    let event_id = system.event_id.unwrap_or(0);
+    let level = EvtxLevel::from_level_value(system.level.unwrap_or(0));
+    let timestamp = system.time_created.take().unwrap_or_default();
+    let timestamp_epoch = parse_timestamp_to_epoch_ms(&timestamp);
+    RecordHeader {
+        provider,
+        event_id,
+        level,
+        timestamp,
+        timestamp_epoch,
+    }
+}
+
 /// Builds a record from one rendered event.
 ///
 /// Returns `None` when the XML will not parse. The caller counts those rather than pushing a record
@@ -67,28 +95,21 @@ pub fn parse_xml_to_record(
 /// and record construction.
 pub fn record_from_parts(
     parsed: &EventNode,
-    system: SystemFields,
+    mut system: SystemFields,
     event_fields: EventFields,
     xml: &str,
     channel: &str,
     maps: &MapRegistry,
     rendered_message: Option<&str>,
 ) -> EvtxRecord {
-    // `Provider` carries `Name` for a manifest provider and `EventSourceName` for a classic one.
-    // Some carry both, and then `Name` is the identity. `extract_system_fields` already encodes
-    // that; the live path used to search the raw text for `Name=`, which also matches the tail of
-    // `EventSourceName=`.
-    let provider = system.provider.unwrap_or_else(|| UNKNOWN.to_string());
-    let event_id = system.event_id.unwrap_or(0);
-    // Defaulted to the same value the file path uses, so one event cannot show two severities
-    // depending on how it was opened. `EvtxLevel` maps every unrecognised value to Information, so
-    // this is Information in practice; it is written as 0 to keep the two paths textually identical
-    // if that mapping ever gains a distinct "unspecified" variant.
-    let level = EvtxLevel::from_level_value(system.level.unwrap_or(0));
-    let computer_missing = system.computer.is_none();
+    let RecordHeader {
+        provider,
+        event_id,
+        level,
+        timestamp,
+        timestamp_epoch,
+    } = take_record_header(&mut system);
     let computer = system.computer.unwrap_or_else(|| UNKNOWN.to_string());
-    let timestamp = system.time_created.unwrap_or_default();
-    let timestamp_epoch = parse_timestamp_to_epoch_ms(&timestamp);
     let event_record_id = system.event_record_id.unwrap_or(0);
 
     // Preserve positions independently of the display fields, which omit empty values.
@@ -145,8 +166,6 @@ pub fn record_from_parts(
         // The queried channel names the record. The caller knows which channel it asked for, and a
         // forwarded event names the channel it came from rather than the one holding it.
         channel: channel.to_string(),
-        event_channel: system.channel,
-        computer_missing,
         event_id,
         level,
         computer,
@@ -292,45 +311,6 @@ mod tests {
         assert_eq!(record.user_sid.as_deref(), Some("S-1-5-18"));
         assert_eq!(record.keywords.as_deref(), Some("0x8020000000000000"));
         assert_eq!(field(&record, "TargetUserName"), Some("adam"));
-    }
-
-    /// A collector log holds events that name another log in their own `System/Channel`.
-    const FORWARDED: &str = r#"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Provider'/>
-    <EventID>7</EventID>
-    <EventRecordID>101</EventRecordID>
-    <Channel>Security</Channel>
-    <Computer>HOST-A</Computer>
-  </System>
-</Event>"#;
-
-    #[test]
-    fn a_record_keeps_the_events_own_channel_beside_the_log_that_was_queried() {
-        let record = record_for(FORWARDED, "ForwardedEvents");
-        // The queried log still names the record: it is the log to export from.
-        assert_eq!(record.channel, "ForwardedEvents");
-        // The event's own channel is what tells two events of one machine apart.
-        assert_eq!(record.event_channel.as_deref(), Some("Security"));
-    }
-
-    #[test]
-    fn literal_unknown_and_missing_computers_are_distinct_on_the_wire() {
-        for (computer, missing) in [("<Computer>Unknown</Computer>", false), ("", true)] {
-            let xml = FORWARDED.replace("<Computer>HOST-A</Computer>", computer);
-            let record = record_for(&xml, "ForwardedEvents");
-            assert_eq!(record.computer, "Unknown");
-            let json = serde_json::to_value(&record).unwrap();
-            assert_eq!(json["computerMissing"].as_bool().unwrap_or(false), missing);
-        }
-    }
-
-    #[test]
-    fn an_event_that_names_no_channel_has_none_rather_than_the_queried_log() {
-        let xml = FORWARDED.replace("<Channel>Security</Channel>", "");
-        let record = record_for(&xml, "ForwardedEvents");
-        assert_eq!(record.channel, "ForwardedEvents");
-        assert_eq!(record.event_channel, None);
     }
 
     #[test]
