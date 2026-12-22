@@ -70,6 +70,7 @@ import {
   eventItem,
   fixtureEdges,
   recordFor,
+  rid,
 } from "./evtx-correlation-test-fixtures";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
@@ -354,6 +355,33 @@ describe("the Correlation view in the workspace", () => {
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
       "Links and strengths are computed over the 2 events visible.",
     );
+  });
+
+  it("keeps a hidden twin out of the chain using the session input order", async () => {
+    const first = recordFor(1);
+    const second = recordFor(2);
+    const hidden = { ...first, id: 8, level: "Warning" as const };
+    useEvtxStore.setState({
+      records: [hidden, second, first],
+      filterLevels: new Set(["Information"]),
+    });
+    const result = analysisResult("filtered-twins");
+    Object.assign(result.initialPage.items[0]!.origin, { inputOrdinal: 1 });
+    Object.assign(result.initialPage.items[1]!.origin, { inputOrdinal: 0 });
+    mocks.buildAnalysis.mockResolvedValueOnce(result);
+    await openView();
+    await screen.findByRole("figure");
+    const input = mocks.buildAnalysis.mock.calls[0]![0] as { records: unknown[] };
+    expect(input.records).toEqual([second, first]);
+    const button = screen.getByRole("button", { name: "Filter table to chain" });
+    await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled", "true"));
+    fireEvent.click(document.querySelector(`[data-marker="${rid(1)}"]`)!);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(first.id);
+    fireEvent.click(button);
+    const scope = useEvtxStore.getState().recordScope;
+    expect(scope?.records.has(hidden)).toBe(false);
+    expect(scope?.records.has(first)).toBe(true);
+    expect(scope?.records.has(second)).toBe(true);
   });
 
   it("filters the table to the chain, switches to Table and moves focus to the Table tab", async () => {

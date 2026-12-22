@@ -41,6 +41,7 @@ import {
 } from "./evtx-correlation-copy";
 import type { CorrelationChain, CorrelationChainStrength } from "./evtx-correlation-chains";
 import {
+  buildOriginIndex,
   resolveOriginRecords,
   scopeForChain,
 } from "./evtx-correlation-origin-index";
@@ -64,7 +65,8 @@ import {
 import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import type { EvtxRecordScopeCounts } from "./evtx-filter";
-import { buildEvidenceIndex, describeScopeCounts, type EvidenceIndex } from "./evtx-insights-data";
+import { describeScopeCounts } from "./evtx-insights-data";
+import type { EvtxRecord } from "./types";
 import { useRailTextColors } from "./evtx-rail-text";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
@@ -118,8 +120,8 @@ const useStyles = makeStyles({
  * marker is clicked or the table is filtered, so a memo over the records would rebuild it (tens of
  * milliseconds at 100,000 events) for nothing, on every batch.
  */
-function loadedEvidenceIndex(): EvidenceIndex {
-  return buildEvidenceIndex(useEvtxStore.getState().records);
+function loadedOriginIndex(inputs: readonly EvtxRecord[]) {
+  return buildOriginIndex(useEvtxStore.getState().records, inputs);
 }
 
 /**
@@ -521,11 +523,13 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       if (data.updating || !hasItems) return;
       const item = itemsById.get(marker.id);
       if (item === undefined) return;
-      const resolution = resolveOriginRecords(item.origin, loadedEvidenceIndex());
+      const resolution = resolveOriginRecords(item.origin, loadedOriginIndex(data.inputRecords));
       if (resolution.kind === "notEvent") {
         reply("A text-log line is not an event record, so there is no record to select.");
       } else if (resolution.kind === "noUsableIdentity") {
         reply("This entry has no usable record identity, so no record is selected.");
+      } else if (resolution.kind === "unresolvedInput") {
+        reply("The original input record could not be verified, so no record is selected.");
       } else if (resolution.records.length === 1) {
         setActionMessage(null);
         selectRecordAndShowDetails((resolution.records[0] as { id: number }).id);
@@ -535,12 +539,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         reply(`${resolution.records.length.toLocaleString()} loaded events match this entry, so none is selected.`);
       }
     },
-    [data.updating, hasItems, itemsById, reply],
+    [data.updating, data.inputRecords, hasItems, itemsById, reply],
   );
 
   const filterToChain = () => {
-    if (chain === null || model === null || !hasItems) return;
-    const chainScope = scopeForChain(chain, origins, loadedEvidenceIndex(), {
+    if (data.updating || chain === null || model === null || !hasItems) return;
+    const chainScope = scopeForChain(chain, origins, loadedOriginIndex(data.inputRecords), {
       edgeInputComplete: model.edgeInputComplete,
     });
     const applied = useEvtxStore.getState().setRecordScope({

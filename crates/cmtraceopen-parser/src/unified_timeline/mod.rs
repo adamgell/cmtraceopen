@@ -147,6 +147,9 @@ pub enum TimelineOrigin {
         /// `EvtxRecord.id` is a mutable UI index and must not be used here: live appends can
         /// reorder records and renumber it.
         stable_id: String,
+        /// Zero-based position in the input records, independent of display order and identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_ordinal: Option<usize>,
         source: String,
         /// Compaction removed the separator that identified a relative Windows path.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -481,6 +484,9 @@ pub struct TimelineProjection {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedTimeline {
+    /// Next record ordinal, including archived text rows but excluding separate log entries.
+    #[serde(default)]
+    pub input_record_count: usize,
     /// Items in chronological order.
     pub items: Vec<TimelineItem>,
     /// Items with no honest position, in input order.
@@ -2239,7 +2245,9 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry]) {
             Err(item) => unplaced.push(*item),
         }
     }
+    let input_record_count = timeline.input_record_count;
     *timeline = merge(placed, unplaced);
+    timeline.input_record_count = input_record_count;
 }
 fn key_part(value: &str) -> String {
     format!("{}:{value}", value.len())
@@ -2561,6 +2569,7 @@ pub fn merge(
     let mut unplaced: Vec<UnplacedItem> = unplaced.into_iter().collect();
     unplaced.sort_by(|left, right| origin_sort_cmp(&left.origin, &right.origin));
     UnifiedTimeline {
+        input_record_count: 0,
         items,
         unplaced,
         edges: Vec::new(),
@@ -2624,6 +2633,7 @@ mod tests {
                 record_id_text: Some("1".to_string()),
                 compacted_identities: CompactedIdentities::default(),
                 observation_digest: None,
+                input_ordinal: None,
                 duplicate_of: None,
             },
         }
@@ -2812,6 +2822,7 @@ mod tests {
             record_id_text: Some("42".into()),
             compacted_identities: CompactedIdentities::default(),
             observation_digest: None,
+            input_ordinal: None,
             duplicate_of: None,
         };
         let json = serde_json::to_value(&origin).expect("serializes");
